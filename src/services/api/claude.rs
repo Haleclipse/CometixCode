@@ -5758,8 +5758,34 @@ mod tests {
         assert!(enabled_value.get("temperature").is_none());
     }
 
+    /// Pins the env inputs of CC `claude.ts:1358-1369` system prompt
+    /// assembly and `splitSysPromptPrefix`: the provider picks the CLI prefix
+    /// and gates global cache scope, `DISABLE_EXPERIMENTAL_BETAS` gates it too,
+    /// and an unset `CLAUDE_CODE_ATTRIBUTION_HEADER` keeps Cometix's billing
+    /// header off.
+    fn pin_system_prompt_assembly_env() -> [EnvVarGuard; 5] {
+        [
+            EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY"),
+            EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"),
+            EnvVarGuard::unset("CLAUDE_CODE_ATTRIBUTION_HEADER"),
+        ]
+    }
+
+    fn system_block_texts(body: &JsonValue) -> Vec<&str> {
+        body["system"]
+            .as_array()
+            .expect("system is a block array")
+            .iter()
+            .map(|block| block["text"].as_str().expect("text block"))
+            .collect()
+    }
+
     #[test]
     fn sdk_params_use_system_prompt_blocks_with_cache_control_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _env = pin_system_prompt_assembly_env();
         let messages = vec![Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
@@ -5793,23 +5819,27 @@ mod tests {
         .expect("SDK params build");
         let value = serde_json::to_value(params).expect("params serialize");
 
-        assert!(value["system"].is_array());
-        assert_eq!(value["system"][0]["type"], serde_json::json!("text"));
+        // No boundary marker, so CC `utils/api.ts:411-433` default mode: the
+        // CLI prefix is its own org block, the rest is joined into another.
+        let prefix = crate::constants::system::get_cli_sysprompt_prefix(false, false);
         assert_eq!(
-            value["system"][0]["text"],
-            serde_json::json!("System A\n\nSystem B")
+            system_block_texts(&value),
+            vec![prefix, "System A\n\nSystem B"]
         );
-        assert_eq!(
-            value["system"][0]["cache_control"]["type"],
-            serde_json::json!("ephemeral")
-        );
+        for block in value["system"].as_array().unwrap() {
+            assert_eq!(block["type"], serde_json::json!("text"));
+            assert_eq!(
+                block["cache_control"]["type"],
+                serde_json::json!("ephemeral")
+            );
+            assert!(block["cache_control"].get("scope").is_none());
+        }
     }
 
     #[test]
     fn sdk_request_adapter_preserves_global_system_prompt_cache_scope() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE", "1");
-        crate::utils::process_env::remove("ANTHROPIC_USE_GLOBAL_CACHE_SCOPE");
+        let _env = pin_system_prompt_assembly_env();
         let messages = vec![Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
@@ -5849,21 +5879,35 @@ mod tests {
             sdk_message_body_with_private_overrides(&plan.params, &plan.private_body_overrides)
                 .expect("effective body serialize");
 
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE");
-        assert_eq!(value["system"][0]["text"], serde_json::json!("static"));
+        // First party with a boundary marker, so CC `utils/api.ts:361-405`
+        // global mode: prefix uncached, static global, dynamic uncached.
+        let prefix = crate::constants::system::get_cli_sysprompt_prefix(false, false);
         assert_eq!(
-            value["system"][0]["cache_control"]["scope"],
+            system_block_texts(&value),
+            vec![prefix, "static", "dynamic"]
+        );
+        assert!(value["system"][0].get("cache_control").is_none());
+        assert_eq!(
+            value["system"][1]["cache_control"]["scope"],
             serde_json::json!("global")
         );
-        assert_eq!(value["system"][1]["text"], serde_json::json!("dynamic"));
-        assert!(value["system"][1].get("cache_control").is_none());
+        assert!(value["system"][2].get("cache_control").is_none());
+
+        // The SDK's `CacheControlEphemeral` has no `scope`, so the send path
+        // must overlay the same scoped blocks onto the request body.
+        let mut request_options = anthropic_sdk::RequestOptions::default();
+        apply_sdk_private_body_overrides(&mut request_options, &plan.private_body_overrides);
+        assert!(request_options.json_body_patches.iter().any(|patch| matches!(
+            patch,
+            anthropic_sdk::JsonBodyPatch::Set { path, value: system }
+                if path == "system" && *system == value["system"]
+        )));
     }
 
     #[test]
     fn sdk_params_skip_global_system_prompt_cache_when_mcp_tool_cache_marker_is_needed() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE", "1");
-        crate::utils::process_env::remove("ANTHROPIC_USE_GLOBAL_CACHE_SCOPE");
+        let _env = pin_system_prompt_assembly_env();
         let messages = vec![Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
@@ -5910,17 +5954,21 @@ mod tests {
         .expect("SDK params build");
         let value = serde_json::to_value(params).expect("params serialize");
 
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE");
+        // A non-deferred MCP tool sets `needsToolBasedCacheMarker`
+        // (`claude.ts:1212-1214`), so CC `utils/api.ts:326-359` tool-based
+        // mode: boundary dropped, prefix and the joined rest are org blocks.
+        let prefix = crate::constants::system::get_cli_sysprompt_prefix(false, false);
         assert_eq!(
-            value["system"][0]["text"],
-            serde_json::json!("static\n\ndynamic")
+            system_block_texts(&value),
+            vec![prefix, "static\n\ndynamic"]
         );
-        assert_eq!(
-            value["system"][0]["cache_control"]["type"],
-            serde_json::json!("ephemeral")
-        );
-        assert!(value["system"][0]["cache_control"].get("scope").is_none());
-        assert!(value["system"].as_array().unwrap().len() == 1);
+        for block in value["system"].as_array().unwrap() {
+            assert_eq!(
+                block["cache_control"]["type"],
+                serde_json::json!("ephemeral")
+            );
+            assert!(block["cache_control"].get("scope").is_none());
+        }
     }
 
     #[test]
@@ -9031,8 +9079,7 @@ mod tests {
     #[test]
     fn build_system_prompt_blocks_splits_global_static_and_uncached_dynamic_boundary() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE", "1");
-        crate::utils::process_env::remove("ANTHROPIC_USE_GLOBAL_CACHE_SCOPE");
+        let _env = pin_system_prompt_assembly_env();
         let prompt = vec![
             "static one".to_string(),
             "static two".to_string(),
@@ -9042,7 +9089,6 @@ mod tests {
 
         let blocks = build_system_prompt_blocks(&prompt, true, false, None);
 
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE");
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].text, "static one\n\nstatic two");
         assert_eq!(blocks[1].text, "dynamic one");
@@ -9137,8 +9183,7 @@ mod tests {
     #[test]
     fn build_system_prompt_blocks_skips_global_boundary_when_tool_cache_owns_system_prompt() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE", "1");
-        crate::utils::process_env::remove("ANTHROPIC_USE_GLOBAL_CACHE_SCOPE");
+        let _env = pin_system_prompt_assembly_env();
         let prompt = vec![
             "static".to_string(),
             crate::constants::prompts::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
@@ -9147,7 +9192,6 @@ mod tests {
 
         let blocks = build_system_prompt_blocks(&prompt, true, true, None);
 
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].text, "static\n\ndynamic");
         assert!(blocks[0].cache_control.is_some());

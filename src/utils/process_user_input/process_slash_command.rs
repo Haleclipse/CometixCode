@@ -2051,9 +2051,14 @@ mod tests {
         let help =
             process_slash_command("/model --help", Some("cmd-2".to_string()), get_commands());
 
+        // The label is `commands::model`'s output; this test only pins that
+        // `/model current` routes to it as local stdout.
         assert_eq!(
             local_output(&info),
-            "<local-command-stdout>Current model: Sonnet 4.6 (default)</local-command-stdout>"
+            format!(
+                "<local-command-stdout>Current model: {}</local-command-stdout>",
+                crate::commands::model::render_model_label(None)
+            )
         );
         assert!(local_output(&help).contains("Run /model to open"));
         assert!(info.local_action.is_none());

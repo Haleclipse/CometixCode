@@ -674,7 +674,9 @@ mod tests {
         crate::utils::tool_schema_cache::clear_tool_schema_cache();
     }
 
-    #[test]
+    /// CC `agentSwarmsEnabled.ts:24-28` turns swarms on unconditionally in
+    /// the ant build, so "swarms off" only exists in the external build; the
+    /// internal build keeps the fields without the env opt-in.
     #[test]
     fn tool_to_api_schema_strips_swarm_fields_when_agent_swarms_are_off() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
@@ -702,9 +704,10 @@ mod tests {
             .and_then(|properties| properties.as_object())
             .expect("projected Agent schema has properties");
         // CC `api.ts:163-167` `filterSwarmFieldsFromSchema` when swarms are off.
-        assert!(!props.contains_key("name"));
-        assert!(!props.contains_key("team_name"));
-        assert!(!props.contains_key("mode"));
+        let kept = crate::utils::build_profile::build_audience().is_internal();
+        assert_eq!(props.contains_key("name"), kept);
+        assert_eq!(props.contains_key("team_name"), kept);
+        assert_eq!(props.contains_key("mode"), kept);
         assert!(props.contains_key("prompt"));
     }
 

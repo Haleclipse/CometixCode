@@ -11101,6 +11101,12 @@ mod tests {
         };
         let (event_tx, event_rx) = async_channel::unbounded();
         let (command_tx, command_rx) = async_channel::unbounded();
+        // Snapshot creation is a one-time provider cost of the first Bash
+        // call (a login shell sourcing the host rc files) and is outside the
+        // permission-before-drain ordering measured here.
+        crate::utils::shell::get_shell_config().unwrap();
+        // Only reached when an awaited event never arrives.
+        const EVENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -11121,10 +11127,9 @@ mod tests {
                 let mut saw_permission = false;
                 let mut saw_tool_result_before_final_assistant = false;
                 while !saw_tool_result_before_final_assistant {
-                    let event =
-                        tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
-                            .await
-                            .expect("timed out waiting for streaming permission event")
+                    let event = tokio::time::timeout(EVENT_BUDGET, event_rx.recv())
+                        .await
+                        .expect("timed out waiting for streaming permission event")
                             .expect("event channel closed before streaming permission completed");
 
                     match event {
@@ -11157,7 +11162,7 @@ mod tests {
                 }
 
                 finish_first_stream.notify_one();
-                let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), actor)
+                let terminal = tokio::time::timeout(EVENT_BUDGET, actor)
                     .await
                     .expect("timed out waiting for query actor")
                     .expect("query actor join failed");

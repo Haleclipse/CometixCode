@@ -4241,6 +4241,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn normal_typing_aborts_active_speculation() {
+        // Mirror the process runtime published by the production entrypoint.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
@@ -4285,27 +4287,33 @@ mod tests {
                 }
             }
         };
-        let events = stream::unfold(
-            vec![(key(KeyCode::Char('x')), 30), (key(KeyCode::Right), 80)].into_iter(),
-            |mut events| async move {
-                let (event, delay) = events.next()?;
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                Some((event, events))
-            },
-        );
+        let events = stream::iter(vec![key(KeyCode::Char('x'))]);
         let mut render_loop =
             Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(90, 24),
             ));
-        for _ in 0..12 {
-            if crate::utils::race(render_loop.next(), async {
-                tokio::time::sleep(Duration::from_millis(120)).await;
+        // Wait for the frame showing the typed 'x', then for the speculation
+        // reset; the 20ms tick only re-checks the store between frames, and
+        // the budget is reached only when the reset never lands.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut typed = false;
+        while !(typed
+            && matches!(
+                store.get().speculation,
+                crate::state::app_state_store::SpeculationState::Idle
+            ))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "typing never reset the speculation (typed frame seen: {typed})"
+            );
+            let frame = crate::utils::race(render_loop.next(), async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
                 None
             })
-            .await
-            .is_none()
-            {
-                break;
+            .await;
+            if let Some(canvas) = frame {
+                typed |= canvas_lines(&canvas).join("\n").contains("❯ x");
             }
         }
 

@@ -1,0 +1,9 @@
+# nextest profile for `just test` (the gate). See the justfile header for why
+# nextest rather than `cargo test`.
+#
+# A hung test must fail, not park the gate. On 2026-09-24 a single sandbox
+# proxy test (`seatbelt_routes_allowed_http_through_domain_filtering_proxy`,
+# 0.17s in isolation) blocked `just test` for 5h36m because nothing bounded
+# it. Typical tests finish in ~2s; three minutes is generous headroom.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 3 }

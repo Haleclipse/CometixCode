@@ -10387,7 +10387,6 @@ mod tests {
         let _cwd = OriginalCwdGuard::set(directory.path());
         crate::utils::settings::settings_cache::reset_settings_cache();
         crate::utils::plugins::plugin_loader::clear_plugin_cache(None);
-        let _auth = ScopedReplAuthConfig::disable_anthropic_auth();
         let name = format!("entry-fixture-{}", uuid::Uuid::new_v4());
         let server = crate::services::mcp::types::ScopedMcpServerConfig::from_config(
             crate::services::mcp::types::ConfigScope::Dynamic,
@@ -13508,7 +13507,7 @@ mod tests {
     }
 
     #[derive(Default, Props)]
-    struct IsolatedAuthReplProps {
+    struct IsolatedReplProps {
         initial_messages: Option<Arc<Vec<Message>>>,
         initial_renderable_messages: Option<Arc<Vec<RenderableMessage>>>,
         /// Contract B clause 2: harnesses mount the real `AppStateProvider`
@@ -13519,36 +13518,12 @@ mod tests {
         app_store: Option<crate::state::store::AppStore>,
     }
 
-    struct ScopedReplAuthConfig {
-        previous: Option<crate::utils::config::GlobalConfig>,
-    }
-
-    impl ScopedReplAuthConfig {
-        fn disable_anthropic_auth() -> Self {
-            let mut config = crate::utils::config::load_global_config();
-            config.api_key_helper = Some("repl-render-test-auth-source".to_string());
-            Self {
-                previous: crate::utils::config::replace_test_global_config(Some(config)),
-            }
-        }
-    }
-
-    impl Drop for ScopedReplAuthConfig {
-        fn drop(&mut self) {
-            let _ = crate::utils::config::replace_test_global_config(self.previous.take());
-        }
-    }
-
-    /// Scoped thread-local auth guard for REPL render tests. A configured API
-    /// key helper makes canonical Anthropic auth disabled, so startup reverify
-    /// exits before executing it. Drop restores any enclosing test override.
+    /// `Repl` under its own `AppStateProvider` for render tests. Startup API
+    /// key verification exits early (`use_api_key_verification.rs:78`)
+    /// because the gate's mock identity is a Claude AI subscriber; a test that
+    /// needs another identity establishes it itself.
     #[component]
-    fn IsolatedAuthRepl(
-        props: &IsolatedAuthReplProps,
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
-        let _auth_config =
-            hooks.use_const(|| Arc::new(ScopedReplAuthConfig::disable_anthropic_auth()));
+    fn IsolatedRepl(props: &IsolatedReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         // Built unconditionally so no hook is seeded from props (iocraft may
         // first-mount with `Default` props); harnesses that pass their own
         // store simply discard it.
@@ -13593,7 +13568,7 @@ mod tests {
                     crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
                 )) {
                 ContextProvider(value: Context::owned(current_theme)) {
-                    IsolatedAuthRepl
+                    IsolatedRepl
                 }
             }
         }
@@ -13667,7 +13642,7 @@ mod tests {
                     crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
                 )) {
                 ContextProvider(value: Context::owned(current_theme)) {
-                    IsolatedAuthRepl(app_store: Some(app_store.clone()))
+                    IsolatedRepl(app_store: Some(app_store.clone()))
                 }
             }
         }
@@ -13687,7 +13662,7 @@ mod tests {
         crate::keybindings::load_user_bindings::set_cached_keybindings_for_testing(bindings);
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                IsolatedAuthRepl
+                IsolatedRepl
             }
         }
     }
@@ -13706,7 +13681,7 @@ mod tests {
                     crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
                 )) {
                 ContextProvider(value: Context::owned(current_theme)) {
-                    IsolatedAuthRepl
+                    IsolatedRepl
                 }
             }
         }
@@ -13728,7 +13703,7 @@ mod tests {
         });
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                IsolatedAuthRepl(app_store: Some(app_store.clone()))
+                IsolatedRepl(app_store: Some(app_store.clone()))
             }
         }
     }
@@ -13759,7 +13734,7 @@ mod tests {
         });
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                IsolatedAuthRepl(app_store: Some(app_store.clone()))
+                IsolatedRepl(app_store: Some(app_store.clone()))
             }
         }
     }
@@ -13780,7 +13755,7 @@ mod tests {
         element! {
             ContextProvider(value: Context::owned(runtime)) {
                 ContextProvider(value: Context::owned(current_theme)) {
-                    IsolatedAuthRepl(
+                    IsolatedRepl(
                         initial_messages: Some(props.initial_messages.clone()),
                         initial_renderable_messages: Some(props.initial_renderable_messages.clone()),
                     )
@@ -14049,7 +14024,7 @@ mod tests {
         });
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                IsolatedAuthRepl(app_store: Some(elicitation_state.read().clone()))
+                IsolatedRepl(app_store: Some(elicitation_state.read().clone()))
             }
         }
     }
@@ -14128,7 +14103,7 @@ mod tests {
         }
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                IsolatedAuthRepl(app_store: Some(store.read().clone()))
+                IsolatedRepl(app_store: Some(store.read().clone()))
             }
         }
     }
@@ -14171,7 +14146,7 @@ mod tests {
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
                 ContextProvider(value: Context::owned(props.snapshot.clone())) {
-                    IsolatedAuthRepl
+                    IsolatedRepl
                 }
             }
         }
@@ -14190,7 +14165,7 @@ mod tests {
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
                 ContextProvider(value: Context::owned(props.context.clone())) {
-                    IsolatedAuthRepl
+                    IsolatedRepl
                 }
             }
         }
@@ -14409,13 +14384,40 @@ mod tests {
     /// empty list waits for any such frame), then send `send`.
     struct ReplScriptStep {
         wait_for: Vec<String>,
+        /// Every needle must sit on one line, e.g. a settings row's label and
+        /// its value.
+        same_line: bool,
         send: Vec<TerminalEvent>,
+    }
+
+    impl ReplScriptStep {
+        fn matches(&self, canvas: &Canvas) -> bool {
+            let has_all = |text: &str| {
+                self.wait_for
+                    .iter()
+                    .all(|needle| text.contains(needle.as_str()))
+            };
+            let lines = canvas_lines(canvas);
+            if self.same_line {
+                lines.iter().any(|line| has_all(line))
+            } else {
+                has_all(&lines.join("\n"))
+            }
+        }
     }
 
     fn script_step(wait_for: &[&str], send: Vec<TerminalEvent>) -> ReplScriptStep {
         ReplScriptStep {
             wait_for: wait_for.iter().map(|needle| needle.to_string()).collect(),
+            same_line: false,
             send,
+        }
+    }
+
+    fn script_step_on_line(wait_for: &[&str], send: Vec<TerminalEvent>) -> ReplScriptStep {
+        ReplScriptStep {
+            same_line: true,
+            ..script_step(wait_for, send)
         }
     }
 
@@ -14447,10 +14449,7 @@ mod tests {
             let mut since = 0usize;
             for (index, step) in steps.into_iter().enumerate() {
                 let deadline = std::time::Instant::now() + STEP_BUDGET;
-                while !canvases[since..].iter().any(|canvas| {
-                    let text = canvas_lines(canvas).join("\n");
-                    step.wait_for.iter().all(|needle| text.contains(needle.as_str()))
-                }) {
+                while !canvases[since..].iter().any(|canvas| step.matches(canvas)) {
                     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                     let next = if remaining.is_zero() || canvases.len() >= MAX_FRAMES {
                         None
@@ -14496,37 +14495,6 @@ mod tests {
     {
         futures::executor::block_on(async {
             let mut app = element!(ReplHarness);
-            let mut render_loop =
-                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(timeout_ms)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= max_frames {
-                    break;
-                }
-            }
-            canvases
-        })
-    }
-
-    fn collect_repl_command_keybinding_canvases<S>(
-        events: S,
-        timeout_ms: u64,
-        max_frames: usize,
-    ) -> Vec<Canvas>
-    where
-        S: Stream<Item = TerminalEvent> + Send + 'static,
-    {
-        futures::executor::block_on(async {
-            let mut app = element!(ReplCommandKeybindingHarness);
             let mut render_loop =
                 Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
             let mut canvases = Vec::new();
@@ -14798,15 +14766,22 @@ mod tests {
     fn command_keybinding_executes_slash_command_without_clearing_prompt() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let mut events = "draft"
+        let draft = "draft"
             .chars()
-            .map(|character| (key(KeyCode::Char(character)), 5))
-            .collect::<Vec<_>>();
-        let mut command_key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('y'));
-        command_key.modifiers = KeyModifiers::CONTROL;
-        events.push((TerminalEvent::Key(command_key), 50));
-        events.push((key(KeyCode::Esc), 200));
-        let canvases = collect_repl_command_keybinding_canvases(timed_stream(events), 500, 32);
+            .map(|character| key(KeyCode::Char(character)))
+            .collect();
+        // Esc goes out only once the help panel is on screen: an Esc that
+        // lands before it mounts is consumed by PromptInput and the panel
+        // stays open.
+        let canvases = run_repl_script(
+            element!(ReplCommandKeybindingHarness).into_any(),
+            vec![
+                script_step(&[], draft),
+                script_step(&["draft"], vec![ctrl_key('y')]),
+                script_step(&["For more help:", "Esc to cancel"], vec![key(KeyCode::Esc)]),
+                script_step(&["draft"], Vec::new()),
+            ],
+        );
         let rendered = canvases
             .iter()
             .map(|canvas| canvas_lines(canvas).join("\n"))
@@ -16713,14 +16688,13 @@ mod tests {
 
     #[test]
     fn command_panel_dismiss_strings_match_official_on_done_outputs() {
+        // The model label is `commands::model`'s output; this test only pins
+        // that dismissing the panel writes it as local stdout.
+        let kept_model = crate::commands::model::handle_cancel_output();
         let cases = [
             (LocalCommandUi::Help, "help", "Help dialog dismissed"),
             (LocalCommandUi::Hooks, "hooks", "Hooks dialog dismissed"),
-            (
-                LocalCommandUi::Model,
-                "model",
-                "Kept model as Sonnet 4.6 (default)",
-            ),
+            (LocalCommandUi::Model, "model", kept_model.as_str()),
             (
                 LocalCommandUi::Effort {
                     args: None,
@@ -16773,35 +16747,55 @@ mod tests {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _lock = env_lock().lock().unwrap();
         let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", &PathBuf::from("0"));
-        let events = timed_stream(vec![
-            (key(KeyCode::Enter), 30),
-            (TerminalEvent::Resize(100, 30), 100),
-        ]);
+        let (event_tx, event_rx) = futures::channel::mpsc::unbounded::<TerminalEvent>();
         let mut app = element!(ReplCompletedSpeculationHarness);
         let mut render_loop =
             Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 30),
+                MockTerminalConfig::with_events(event_rx).with_size(100, 30),
             ));
-        let mut frames = Vec::new();
-        loop {
-            let next = crate::utils::race(render_loop.next(), async {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+        // Enter goes out once the seeded suggestion is on screen; collection
+        // then runs until the injected reply and the promoted pipelined
+        // suggestion have both rendered. The budget is reached only on failure.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut rendered = Vec::<String>::new();
+        let mut sent_enter = false;
+        while !rendered.iter().any(|text| {
+            text.contains("already speculated reply") && text.contains("run the final checks")
+        }) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let next = crate::utils::race(render_loop.next(), async move {
+                tokio::time::sleep(remaining).await;
                 None
             })
             .await;
             let Some(canvas) = next else {
                 break;
             };
-            frames.push(canvas);
-            if frames.len() >= 24 {
-                break;
+            let text = canvas_lines(&canvas).join("\n");
+            if !sent_enter && text.contains("continue the work") {
+                let _ = event_tx.unbounded_send(key(KeyCode::Enter));
+                sent_enter = true;
             }
+            rendered.push(text);
         }
-        let rendered = frames
-            .iter()
-            .map(canvas_lines)
-            .map(|lines| lines.join("\n"))
-            .collect::<Vec<_>>();
+        // Settle like `run_repl_script` so the no-duplicate-query check below
+        // also sees the frames that would follow a wrongly started query.
+        let mut settled = false;
+        for _ in 0..24 {
+            let next = crate::utils::race(render_loop.next(), async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                None
+            })
+            .await;
+            let Some(canvas) = next else {
+                settled = true;
+                break;
+            };
+            rendered.push(canvas_lines(&canvas).join("\n"));
+        }
         assert!(
             rendered
                 .iter()
@@ -16824,10 +16818,7 @@ mod tests {
             rendered.iter().all(|text| !text.contains("Working…")),
             "completed speculation must not start a duplicate ordinary query"
         );
-        assert!(
-            frames.len() < 24,
-            "mock render loop must settle within its bound"
-        );
+        assert!(settled, "mock render loop must settle within its bound");
     }
 
     #[test]
@@ -16905,32 +16896,26 @@ mod tests {
     fn config_save_enter_appends_change_summary_and_restores_prompt_without_writes() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let mut timed_events = text_input_events("/config")
-            .into_iter()
-            .map(|event| (event, 0))
-            .collect::<Vec<_>>();
-        // 300ms gaps + explicit settle, same as the sibling /model and
-        // workspace tests. The 50ms clock let Enter land before the panel
-        // had rendered, and `last_repl_text`'s silence window treated a gap
-        // mid-turn as settled — under a saturated suite the assertion got the
-        // still-open panel instead of the post-save frame.
-        timed_events.push((key(KeyCode::Enter), 300));
-        timed_events.push((key(KeyCode::Char(' ')), 300));
-        timed_events.push((key(KeyCode::Enter), 300));
-        let event_stream = stream::unfold(timed_events.into_iter(), |mut events| async move {
-            let (event, delay_ms) = events.next()?;
-            if delay_ms > 0 {
-                futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
-            }
-            Some((event, events))
-        });
-        // The readonly note only appears on the post-save summary, so it is the
-        // frame the assertions want.
-        let text = last_repl_text_waiting_for(
-            event_stream,
-            "UI-only preview; settings were not written",
-            10_000,
+        // CC `Config.tsx:1740-1752`, `:1720`, `:2266-2280`: Enter leaves the
+        // initial search mode, Space toggles the focused Auto-compact row,
+        // Enter saves. Each key waits for the mode it targets; a key that
+        // lands early is consumed by whatever is focused and every later key
+        // shifts by one.
+        let canvases = run_repl_script(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/config")),
+                script_step(&["Type to filter"], vec![key(KeyCode::Enter)]),
+                script_step(&["Space change"], vec![key(KeyCode::Char(' '))]),
+                script_step_on_line(&["❯ Auto-compact", "false"], vec![key(KeyCode::Enter)]),
+                // The readonly note only appears on the post-save summary.
+                script_step(&["UI-only preview; settings were not written"], Vec::new()),
+            ],
         );
+        let text = canvases
+            .last()
+            .map(|canvas| canvas_lines(canvas).join("\n"))
+            .expect("final REPL frame");
 
         assert!(
             text.contains("/config"),
@@ -16974,23 +16959,22 @@ mod tests {
     fn model_command_selection_appends_local_command_output_and_restores_prompt() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let mut timed_events = text_input_events("/model")
-            .into_iter()
-            .map(|event| (event, 0))
-            .collect::<Vec<_>>();
-        // 300ms gaps + explicit settle: same load-sensitivity class as the
-        // permissions/workspace tests (silence windows and tight event clocks
-        // both truncate under a saturated suite).
-        timed_events.push((key(KeyCode::Down), 300));
-        timed_events.push((key(KeyCode::Enter), 300));
-        let event_stream = stream::unfold(timed_events.into_iter(), |mut events| async move {
-            let (event, delay_ms) = events.next()?;
-            if delay_ms > 0 {
-                futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
-            }
-            Some((event, events))
-        });
-        let text = last_repl_text_waiting_for(event_stream, "Set model to", 10_000);
+        // Down waits for the picker and Enter for the moved focus: a Down
+        // consumed by PromptInput would make Enter pick the first option,
+        // which a bare "Set model to" needle also matches.
+        let canvases = run_repl_script(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/model")),
+                script_step(&["Select model"], vec![key(KeyCode::Down)]),
+                script_step(&["❯ 2. Sonnet"], vec![key(KeyCode::Enter)]),
+                script_step(&["Set model to Sonnet 4.6"], Vec::new()),
+            ],
+        );
+        let text = canvases
+            .last()
+            .map(|canvas| canvas_lines(canvas).join("\n"))
+            .expect("final REPL frame");
 
         assert!(
             text.contains("/model"),
@@ -17135,7 +17119,7 @@ mod tests {
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
             )) {
                 ContextProvider(value: Context::owned(*theme::current())) {
-                    IsolatedAuthRepl(app_store: Some(store.clone()))
+                    IsolatedRepl(app_store: Some(store.clone()))
                 }
             }
         };
@@ -17246,7 +17230,7 @@ mod tests {
             let mut app = element! {
                 ContextProvider(value: Context::owned(probe.clone())) {
                     ContextProvider(value: Context::owned(*theme::current())) {
-                        IsolatedAuthRepl(app_store: Some(store.clone()))
+                        IsolatedRepl(app_store: Some(store.clone()))
                     }
                 }
             };
@@ -17402,7 +17386,7 @@ mod tests {
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
             )) {
                 ContextProvider(value: Context::owned(*theme::current())) {
-                    IsolatedAuthRepl
+                    IsolatedRepl
                 }
             }
         };
@@ -17501,7 +17485,7 @@ mod tests {
             let mut app = element! {
                 ContextProvider(value: Context::owned(probe.clone())) {
                     ContextProvider(value: Context::owned(*theme::current())) {
-                        IsolatedAuthRepl(app_store: Some(store.clone()))
+                        IsolatedRepl(app_store: Some(store.clone()))
                     }
                 }
             };
@@ -17835,8 +17819,13 @@ mod tests {
 
     #[test]
     fn resume_by_id_restores_without_picker_or_session_write() {
-        // Mirror the process runtime published by the production entrypoint.
+        // Mirror the process runtime published by the production entrypoint
+        // and render inside it, as `main.rs` does with `rt.block_on`: the
+        // `/resume <arg>` title search spawns blocking work from the render
+        // loop.
         crate::utils::process_runtime::initialize_test_process_runtime();
+        let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work().unwrap();
+        let _runtime = runtime.enter();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         // The fixture encodes the process cwd; the lookup reads the project
         // dir — pin them to the same root.
@@ -17892,8 +17881,13 @@ mod tests {
 
     #[test]
     fn resume_by_exact_custom_title_restores_without_picker_or_session_write() {
-        // Mirror the process runtime published by the production entrypoint.
+        // Mirror the process runtime published by the production entrypoint
+        // and render inside it, as `main.rs` does with `rt.block_on`: the
+        // `/resume <arg>` title search spawns blocking work from the render
+        // loop.
         crate::utils::process_runtime::initialize_test_process_runtime();
+        let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work().unwrap();
+        let _runtime = runtime.enter();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let _project_dir = PinnedProjectDir::at_manifest_root();
         let config_home =
@@ -17954,8 +17948,13 @@ mod tests {
 
     #[test]
     fn resume_by_ambiguous_custom_title_appends_official_error_without_restoring() {
-        // Mirror the process runtime published by the production entrypoint.
+        // Mirror the process runtime published by the production entrypoint
+        // and render inside it, as `main.rs` does with `rt.block_on`: the
+        // `/resume <arg>` title search spawns blocking work from the render
+        // loop.
         crate::utils::process_runtime::initialize_test_process_runtime();
+        let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work().unwrap();
+        let _runtime = runtime.enter();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let _project_dir = PinnedProjectDir::at_manifest_root();
         let config_home = std::env::temp_dir().join(format!(
@@ -18042,8 +18041,13 @@ mod tests {
 
     #[test]
     fn resume_by_missing_arg_appends_official_error_without_selector_or_session_write() {
-        // Mirror the process runtime published by the production entrypoint.
+        // Mirror the process runtime published by the production entrypoint
+        // and render inside it, as `main.rs` does with `rt.block_on`: the
+        // `/resume <arg>` title search spawns blocking work from the render
+        // loop.
         crate::utils::process_runtime::initialize_test_process_runtime();
+        let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work().unwrap();
+        let _runtime = runtime.enter();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let _project_dir = PinnedProjectDir::at_manifest_root();
         let config_home =
@@ -18707,7 +18711,7 @@ mod tests {
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
             )) {
                 ContextProvider(value: Context::owned(*theme::current())) {
-                    IsolatedAuthRepl(app_store: Some(store.clone()))
+                    IsolatedRepl(app_store: Some(store.clone()))
                 }
             }
         };
@@ -19123,7 +19127,7 @@ mod tests {
             let mut app = element! {
                 ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
                     ContextProvider(value: Context::owned(theme)) {
-                        IsolatedAuthRepl(app_store: Some(store.clone()))
+                        IsolatedRepl(app_store: Some(store.clone()))
                     }
                 }
             };

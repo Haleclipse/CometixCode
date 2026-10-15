@@ -873,8 +873,6 @@ mod tests {
     fn default_system_prompt_uses_official_section_order_and_environment() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE");
-        crate::utils::process_env::remove("ANTHROPIC_USE_GLOBAL_CACHE_SCOPE");
         crate::utils::process_env::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
         let tools = crate::tools::get_all_base_tools();
         let prompt = get_system_prompt(&tools, "claude-sonnet-4-6", &[], &[]);
@@ -916,10 +914,14 @@ mod tests {
     fn default_system_prompt_includes_global_cache_boundary_when_enabled() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
-        crate::utils::process_env::set("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE", "1");
+        // CC `utils/betas.ts:227-232` `shouldUseGlobalCacheScope()`: first
+        // party and experimental betas not disabled.
+        let _bedrock = EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK");
+        let _vertex = EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX");
+        let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
+        let _betas = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
         crate::utils::process_env::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
         let prompt = get_system_prompt(&[], "claude-opus-4-6", &[], &[]);
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE");
         crate::utils::process_env::remove("CLAUDE_CODE_DISABLE_AUTO_MEMORY");
 
         assert!(
@@ -981,8 +983,6 @@ mod tests {
     fn default_system_prompt_includes_internal_static_guidance() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE");
-        crate::utils::process_env::remove("ANTHROPIC_USE_GLOBAL_CACHE_SCOPE");
         crate::utils::process_env::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
         let prompt = get_system_prompt_with_settings(
             &[],
@@ -1027,8 +1027,6 @@ mod tests {
     fn default_system_prompt_threads_language_and_output_style_dynamic_sections() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_GLOBAL_CACHE_SCOPE");
-        crate::utils::process_env::remove("ANTHROPIC_USE_GLOBAL_CACHE_SCOPE");
         crate::utils::process_env::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
         let settings = crate::utils::settings::types::SettingsJson {
             language: Some("French".to_string()),
