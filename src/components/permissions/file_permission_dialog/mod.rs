@@ -24,8 +24,7 @@ use super::worker_badge::WorkerBadgeProps;
 use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
 use crate::tool::ToolPermissionContext;
 use crate::types::permissions::{
-    PermissionMode, PermissionPromptChoice, PermissionPromptResponse, PermissionUpdate,
-    PermissionUpdateDestination,
+    PermissionPromptChoice, PermissionPromptResponse, PermissionUpdate,
 };
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
@@ -586,7 +585,9 @@ fn is_descendant_of(path: &Path, parent: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::permissions::PermissionBehavior;
+    use crate::types::permissions::{
+        PermissionBehavior, PermissionMode, PermissionUpdateDestination,
+    };
     use crate::utils::test_env::PinnedProjectDir;
     use crate::utils::theme;
     use futures::{StreamExt, stream};

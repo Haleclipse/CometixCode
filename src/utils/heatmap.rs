@@ -5,7 +5,9 @@
 //! visible glyph matrix without hardcoded RGB values.
 
 use crate::utils::stats::DailyActivity;
-use chrono::{Datelike, Local, NaiveDate, TimeZone, Utc};
+#[cfg(test)]
+use chrono::NaiveDate;
+use chrono::{Datelike, Local, TimeZone, Utc};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -10,9 +10,7 @@ use std::collections::HashSet;
 use iocraft::prelude::*;
 
 pub use crate::bootstrap::state::ChannelEntry;
-use crate::services::mcp::channel_allowlist::{
-    ChannelAllowlistEntry, get_channel_allowlist, is_channels_enabled,
-};
+use crate::services::mcp::channel_allowlist::{get_channel_allowlist, is_channels_enabled};
 use crate::services::mcp::channel_notification::{
     ChannelAllowlistSource, EffectiveChannelAllowlist,
     allowed_channel_plugins_from_settings_values, get_effective_channel_allowlist,
@@ -260,6 +258,7 @@ pub fn ChannelsNotice(props: &ChannelsNoticeProps, hooks: Hooks) -> impl Into<An
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::mcp::channel_allowlist::ChannelAllowlistEntry;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;
 

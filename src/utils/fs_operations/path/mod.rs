@@ -24,6 +24,8 @@ pub(crate) mod windows_relative;
 pub(crate) mod windows_syntax;
 
 pub(crate) use borrowed::SugarPath;
+// The owned-path API is exercised only by the ported library tests.
+#[cfg(test)]
 pub(crate) use owned::SugarPathBuf;
 
 #[cfg(test)]

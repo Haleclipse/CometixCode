@@ -700,7 +700,7 @@ pub fn ManagePlugins(
         &snapshot.pending,
         &flagged,
     );
-    let mut searching = hooks.use_state(|| false);
+    let searching = hooks.use_state(|| false);
     let mut search = crate::hooks::use_search_input::use_search_input(&mut hooks, "");
     let query = search.text();
     let lower = query.to_lowercase();

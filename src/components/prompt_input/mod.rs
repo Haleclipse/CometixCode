@@ -68,7 +68,6 @@ use crate::components::teams::teams_dialog::{
 };
 use crate::components::thinking_toggle::ThinkingToggle;
 use crate::components::vim_text_input::{VimMode, VimTextInput};
-use crate::context::notifications::use_notifications;
 use crate::hooks::notifs::external_editor_hint::{
     ApiKeyVerificationStatus, external_editor_hint_notification_from_state,
 };
@@ -750,7 +749,7 @@ pub fn PromptInput<'a>(
         cursor_offset.set(cursor_offset.get().saturating_sub(1).min(value.len()));
         input.set(value);
     }
-    let mut prev_input = hooks.use_state(|| String::new());
+    let prev_input = hooks.use_state(|| String::new());
     let mut autocomplete_dismissed_input = hooks.use_state(|| Option::<String>::None);
     let mut should_submit_suggestion = hooks.use_state(|| false);
     let mut should_cycle_permission_mode = hooks.use_state(|| false);
@@ -3424,7 +3423,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;
     use futures::{StreamExt, stream};
-    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;

@@ -4096,9 +4096,7 @@ pub(crate) fn transcript_tool_result_to_model_message(
 mod tests {
     use super::*;
     use crate::tool::ToolPermissionContext;
-    use crate::types::message::{
-        RenderableMessage, RenderableMessageKind, SystemMessage, ToolUseStatus,
-    };
+    use crate::types::message::{RenderableMessage, RenderableMessageKind, SystemMessage};
     use crate::types::permissions::PermissionRuleValue;
     use crate::utils::permissions::permissions::mock_permission_request;
     use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
@@ -6301,7 +6299,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let mut context = ToolUseContext::default();
+        let context = ToolUseContext::default();
         for path in [&approved, &rewritten] {
             context
                 .read_file_state
@@ -10234,7 +10232,6 @@ fn attach_model_content_blocks(
 mod executor_tests {
     use super::*;
     use crate::tools::tool_search_tool::tool_search_matches;
-    use crate::types::message::{ReadResultKind, SearchResultMode};
     use crate::types::permissions::PermissionMode;
     use crate::utils::cron_tasks::reset_cron_tasks_for_test;
     use crate::utils::permissions::permissions::{
@@ -11832,7 +11829,7 @@ rl.on('line', line => {
         let root =
             std::env::temp_dir().join(format!("cometix-write-edit-{}", uuid::Uuid::new_v4()));
         let path = root.join("nested").join("file.txt");
-        let mut context = crate::tool::ToolUseContext::default();
+        let context = crate::tool::ToolUseContext::default();
         let write_request = mock_permission_request_with_input(
             "perm-write".to_string(),
             "toolu_write".to_string(),

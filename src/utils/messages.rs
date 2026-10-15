@@ -7,7 +7,6 @@ pub mod system_init;
 use crate::types::message::{
     Attachment, AttachmentMessage, Message, ToolResultContentBlock, UserContent, UserMessage,
 };
-use chrono::Utc;
 use serde_json::Value;
 
 /// Maps to: CC `utils/messages.ts#normalizeContentFromAPI:2651-2763`.
@@ -5051,6 +5050,7 @@ mod api_normalization_tests {
     use crate::types::message::{AttachmentMessage, ToolResult};
     use crate::utils::messages::{create_assistant_message, create_user_message};
     use crate::utils::test_env::TEST_ENV_LOCK;
+    use chrono::Utc;
     use serde_json::json;
 
     fn user(id: &str, text: &str) -> Message {

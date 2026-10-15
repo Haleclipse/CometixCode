@@ -9,9 +9,7 @@ use crate::components::custom_select::{
     UseSelectStateProps, use_select_input, use_select_state,
 };
 use crate::components::design_system::dialog::Dialog;
-use crate::constants::output_styles::{
-    DEFAULT_OUTPUT_STYLE_NAME, OutputStyleConfig, built_in_output_styles_ordered,
-};
+use crate::constants::output_styles::{OutputStyleConfig, built_in_output_styles_ordered};
 use iocraft::prelude::*;
 
 pub(crate) const DEFAULT_OUTPUT_STYLE_LABEL: &str = "Default";
@@ -177,6 +175,7 @@ pub(crate) fn OutputStylePicker<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::output_styles::DEFAULT_OUTPUT_STYLE_NAME;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;
     use futures::StreamExt;

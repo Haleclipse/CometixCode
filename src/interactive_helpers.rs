@@ -324,7 +324,7 @@ fn SetupScreensHost<'a>(
 
     // Gate visibility from props each render; dismissal is local state.
     // (Do not seed use_state from props — iocraft may first-mount with Default props.)
-    let mut onboarding_dismissed = hooks.use_state(|| false);
+    let onboarding_dismissed = hooks.use_state(|| false);
     let mut chrome_dismissed = hooks.use_state(|| false);
     let mut trust_dismissed = hooks.use_state(|| false);
     let mut claude_md_dismissed = hooks.use_state(|| false);
@@ -339,7 +339,7 @@ fn SetupScreensHost<'a>(
 
     // Maps to: CC `interactiveHelpers.tsx:218` + `mcpServerApproval.tsx:16-19`
     // — both derive the pending list from the settings snapshot read off disk.
-    let mut pending_mcpjson_servers_state = hooks.use_state({
+    let pending_mcpjson_servers_state = hooks.use_state({
         let startup_settings = startup_settings.clone();
         move || crate::main::pending_mcpjson_approval_servers(&startup_settings.settings)
     });

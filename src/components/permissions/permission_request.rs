@@ -580,7 +580,7 @@ mod tests {
     use super::*;
     use crate::components::messages_list::Messages;
     use crate::components::prompt_input::PromptInput;
-    use crate::types::message::{RenderableMessage, RenderableMessageKind, ToolUseStatus};
+    use crate::types::message::RenderableMessage;
     use crate::types::permissions::{PermissionMode, PermissionRuleValue};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;

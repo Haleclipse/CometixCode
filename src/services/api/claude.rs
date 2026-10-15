@@ -21,10 +21,9 @@ use crate::types::tools::Tool;
 use crate::utils::betas::{
     ADVISOR_BETA_HEADER, CONTEXT_MANAGEMENT_BETA_HEADER, EFFORT_BETA_HEADER,
     PROMPT_CACHING_SCOPE_BETA_HEADER, REDACT_THINKING_BETA_HEADER, STRUCTURED_OUTPUTS_BETA_HEADER,
-    TASK_BUDGETS_BETA_HEADER, TOOL_SEARCH_BETA_HEADER_3P, get_bedrock_extra_body_params_betas,
-    get_merged_betas, get_model_betas, get_tool_search_beta_header,
-    model_supports_structured_outputs, should_include_first_party_only_betas,
-    should_use_global_cache_scope,
+    TASK_BUDGETS_BETA_HEADER, get_bedrock_extra_body_params_betas, get_merged_betas,
+    get_model_betas, get_tool_search_beta_header, model_supports_structured_outputs,
+    should_include_first_party_only_betas, should_use_global_cache_scope,
 };
 use crate::utils::content_array::insert_block_after_tool_results;
 use crate::utils::context::{CAPPED_DEFAULT_MAX_TOKENS, get_model_max_output_tokens};
@@ -5046,6 +5045,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::utils::betas::TOOL_SEARCH_BETA_HEADER_3P;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     fn wire_test_user_message(text: &str) -> Message {

@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 #[cfg(test)]
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Maps to CC `loadPluginAgents.ts#loadPluginAgents`.
 pub fn load_plugin_agents() -> Vec<AgentDefinition> {
@@ -326,12 +326,11 @@ fn inject_agent_memory_tools(tools: &mut Option<Vec<String>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::plugin::{PluginComponent, PluginError};
     use crate::utils::plugins::plugin_loader::{
         create_plugin_from_path_for_test as create_plugin_from_path, parse_marketplace_plugin_entry,
     };
-    use crate::utils::plugins::schemas::PluginManifest;
     use std::io::Write;
+    use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -351,7 +350,6 @@ mod tests {
         file.write_all(content.as_bytes()).expect("write");
     }
 
-    #[test]
     #[test]
     fn load_plugin_agents_from_default_directory_namespaces_and_ignores_trust_escalation_fields() {
         let root = temp_dir("default");

@@ -9,8 +9,6 @@ use std::sync::{LazyLock, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::env_utils;
-
 fn serialize_global_config_env<S>(
     env: &Option<IndexMap<String, String>>,
     serializer: S,
@@ -1136,7 +1134,7 @@ fn global_config_disk_value(config: &GlobalConfig) -> anyhow::Result<serde_json:
 }
 
 fn known_global_config_keys() -> anyhow::Result<Vec<String>> {
-    let mut known_value = serde_json::to_value(GlobalConfig::default())?;
+    let known_value = serde_json::to_value(GlobalConfig::default())?;
     let mut default_value = create_official_default_global_config_value()?;
     remove_null_object_fields_recursively(&mut default_value);
 
@@ -1532,12 +1530,12 @@ fn would_lose_auth_state(cached: &GlobalConfig, fresh: &GlobalConfig) -> bool {
     lost_oauth || lost_onboarding
 }
 
-/// Maps to: CC `config.ts` `TEST_GLOBAL_CONFIG_FOR_TESTING` — test-only
-/// override returned by `getGlobalConfig()` under NODE_ENV=test so component
-/// harnesses can inject a custom global config without touching disk.
-/// Thread-local because Rust tests run in parallel.
 #[cfg(test)]
 thread_local! {
+    /// Maps to: CC `config.ts` `TEST_GLOBAL_CONFIG_FOR_TESTING` — test-only
+    /// override returned by `getGlobalConfig()` under NODE_ENV=test so component
+    /// harnesses can inject a custom global config without touching disk.
+    /// Thread-local because Rust tests run in parallel.
     static TEST_GLOBAL_CONFIG: std::cell::RefCell<Option<GlobalConfig>> =
         const { std::cell::RefCell::new(None) };
 }

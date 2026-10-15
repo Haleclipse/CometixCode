@@ -543,7 +543,7 @@ pub fn remove_transcript_message(
             .map_err(|_| anyhow::anyhow!("Project dropped removeMessageByUuid response"))?
             .map_err(anyhow::Error::msg)?;
 
-        let refresh_parent = if let Ok(mut meta) = get_project().current_session_meta.write() {
+        let refresh_parent = if let Ok(meta) = get_project().current_session_meta.write() {
             get_session_messages(&crate::bootstrap::state::get_session_id())
                 .write()
                 .unwrap_or_else(|error| error.into_inner())

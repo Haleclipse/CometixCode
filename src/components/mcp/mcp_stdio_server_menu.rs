@@ -118,7 +118,7 @@ pub fn MCPStdioServerMenu<'a>(
         crate::services::mcp::mcp_connection_manager::use_mcp_reconnect(&mut hooks);
     let toggle_mcp_server =
         crate::services::mcp::mcp_connection_manager::use_mcp_toggle_enabled(&mut hooks);
-    let mut is_reconnecting = hooks.use_state(|| false);
+    let is_reconnecting = hooks.use_state(|| false);
     let mut pending_runtime_result = hooks.use_state(|| Option::<String>::None);
     let mut pending_runtime_cancel = hooks.use_state(|| false);
     let runtime_action = hooks.use_async_handler({
@@ -356,7 +356,6 @@ pub fn MCPStdioServerMenu<'a>(
 mod tests {
     use super::*;
     use crate::components::mcp::types::mcp_client_state_from_parts;
-    use crate::services::mcp::client::McpConnectionDiscovery;
     use crate::services::mcp::types::{ConfigScope, ScopedMcpServerConfig, Transport};
     use crate::state::app_state_store::McpState;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};

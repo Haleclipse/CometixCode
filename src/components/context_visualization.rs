@@ -6,9 +6,8 @@
 
 use crate::components::context_suggestions::ContextSuggestions;
 use crate::utils::analyze_context::{
-    CollapseStatusSnapshot, ContextAgentInfo, ContextCategory, ContextData, ContextGridSquare,
-    ContextMemoryFileInfo, ContextSkillFrontmatterInfo, ContextSkillsInfo, ContextSource,
-    ContextToolInfo,
+    CollapseStatusSnapshot, ContextAgentInfo, ContextCategory, ContextData,
+    ContextSkillFrontmatterInfo, ContextSource,
 };
 use crate::utils::context_suggestions::generate_context_suggestions;
 use crate::utils::file::get_display_path;
@@ -362,6 +361,9 @@ pub fn ContextVisualization(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::analyze_context::{
+        ContextGridSquare, ContextMemoryFileInfo, ContextSkillsInfo, ContextToolInfo,
+    };
     use crate::utils::theme;
 
     #[test]

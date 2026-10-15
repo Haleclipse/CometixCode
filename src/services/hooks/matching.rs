@@ -5,7 +5,7 @@
 //! User-authorized structural decomposition: CC keeps these functions in its
 //! ~5k-line hook monolith; Rust keeps matcher policy in `services/hooks`.
 
-use super::{HookConfigEntry, HookEvent};
+use super::HookEvent;
 use crate::schemas::hooks::{RegisteredHook, RegisteredHooks};
 
 /// A matched hook ready for execution.
@@ -237,6 +237,7 @@ pub fn hook_dedup_key(matched: &MatchedHook, payload: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::HookConfigEntry;
     use super::*;
     use crate::services::hooks::{HookCommand, HooksConfig, test_support::registered_config};
 

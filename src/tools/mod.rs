@@ -959,7 +959,6 @@ mod tests {
     /// description for that tool.
     #[test]
     fn tool_call_prompt_matches_eager_wire_description_for_every_registered_tool() {
-        use crate::tool::ToolCall as _;
         let _env_guard = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());

@@ -206,7 +206,6 @@ pub fn UserToolRejectMessage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iocraft::prelude::ElementExt as _;
 
     fn render_reject(tool_name: &str, tool_input: Option<serde_json::Value>) -> String {
         let current_theme = *crate::utils::theme::current();

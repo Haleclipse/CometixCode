@@ -9,10 +9,7 @@
 //! the official legacy `splitCommand_DEPRECATED` fallback.
 
 use crate::tool::ToolPermissionContext;
-use crate::types::permissions::{
-    AdditionalWorkingDirectory, PermissionMode, PermissionRuleSource, PermissionUpdate,
-    PermissionUpdateDestination,
-};
+use crate::types::permissions::{PermissionMode, PermissionUpdate, PermissionUpdateDestination};
 use crate::utils::bash::parsed_command::OutputRedirection;
 use crate::utils::path::get_directory_for_path;
 use crate::utils::permissions::filesystem::all_working_directories;
@@ -1248,6 +1245,7 @@ fn passthrough(message: String) -> PermissionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::permissions::{AdditionalWorkingDirectory, PermissionRuleSource};
 
     fn context_with_allowed_dir(dir: &Path) -> ToolPermissionContext {
         let mut context = ToolPermissionContext::default();

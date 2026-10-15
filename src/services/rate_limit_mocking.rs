@@ -78,6 +78,7 @@ pub use crate::services::mock_rate_limits::should_process_mock_limits;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "anthropic_internal")]
     use super::*;
     #[cfg(feature = "anthropic_internal")]
     use crate::utils::test_env::TEST_ENV_LOCK;

@@ -1708,7 +1708,7 @@ mod runtime {
             request = request.header(key, value);
         }
         let response = ensure_success_or_auth_error(request.send().await?).await?;
-        let mut sse_stream = sse_stream::SseStream::from_byte_stream(response.bytes_stream());
+        let mut sse_stream = sse_stream::SseStream::from_bytes_stream(response.bytes_stream());
         let mut initial_messages = Vec::new();
         let post_url = loop {
             let Some(event) = sse_stream.next().await else {

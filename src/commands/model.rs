@@ -10,8 +10,7 @@ use crate::components::custom_select::SelectOptionData;
 #[cfg(test)]
 use crate::components::model_picker::displayed_effort;
 use crate::components::model_picker::{
-    MODEL_NO_PREFERENCE, ModelEffortLevel, ModelPicker, ModelPickerSelection, cycle_effort,
-    model_picker_options,
+    MODEL_NO_PREFERENCE, ModelEffortLevel, ModelPicker, ModelPickerSelection,
 };
 use crate::state::app_state::use_app_state_maybe_outside_of_provider;
 use crate::state::store::AppStore;
@@ -253,6 +252,7 @@ pub fn ModelPickerWrapper<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::model_picker::{cycle_effort, model_picker_options};
     use crate::utils::theme;
     use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};

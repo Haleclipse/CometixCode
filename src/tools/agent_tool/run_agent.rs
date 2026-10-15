@@ -19,8 +19,7 @@ use crate::services::api::claude::SystemPrompt;
 use crate::tool::{ToolCallProgressFn, ToolUseContext};
 use crate::types::message::{AssistantContent, Message, TokenUsage, UserContent};
 use crate::types::permissions::{
-    PermissionBehavior, PermissionMode, PermissionPromptChoice, PermissionPromptResponse,
-    PermissionRequest,
+    PermissionMode, PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
 };
 use crate::types::tools::Tool;
 use crate::utils::model::agent::get_agent_model;
@@ -2035,6 +2034,7 @@ mod tests {
     use crate::types::message::{
         AssistantContent, AssistantMessage, StopReason, ToolResult, ToolUseBlock, UserMessage,
     };
+    use crate::types::permissions::PermissionBehavior;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::io::Write;
 

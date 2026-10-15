@@ -23,9 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::types::message::{
-    Attachment, GroupedToolUseMessage, ReadResultKind, RenderableMessage, RenderableMessageKind,
-    SearchResultMode, StructuredDiffHunk, SystemMessage, SystemMessageLevel, ToolResultStatus,
-    ToolUseProgressMessage, ToolUseStatus,
+    Attachment, GroupedToolUseMessage, RenderableMessage, RenderableMessageKind, SystemMessage,
+    ToolUseProgressMessage,
 };
 #[cfg(test)]
 use crate::types::message::{
@@ -1970,6 +1969,7 @@ pub fn Messages(props: &MessagesProps) -> impl Into<AnyElement<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::message::{SystemMessageLevel, ToolResultStatus, ToolUseStatus};
     use crate::utils::status_notice_definitions::{MAX_MEMORY_CHARACTER_COUNT, MemoryFileInfo};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;

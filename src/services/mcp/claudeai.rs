@@ -247,8 +247,6 @@ pub fn has_claude_ai_mcp_ever_connected(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn env_defined_falsy_matches_official_claudeai_gate() {
         assert!(crate::utils::env_utils::is_env_defined_falsy(Some("false")));
