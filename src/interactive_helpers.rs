@@ -560,7 +560,10 @@ fn SetupScreensHost<'a>(
         }
     };
     // Onboarding already carries its showSetupDialog wrappers.
-    if matches!(setup_gate, SetupScreenGate::Ready | SetupScreenGate::Onboarding) {
+    if matches!(
+        setup_gate,
+        SetupScreenGate::Ready | SetupScreenGate::Onboarding
+    ) {
         return gate_element;
     }
     // Maps to: CC `interactiveHelpers.tsx:121-131` `showSetupDialog` — every
@@ -598,7 +601,10 @@ mod setup_screens_snapshot_tests {
             api_key_needing_onboarding_approval(&config, &with_key("sk-ant-test-key\r")),
             Some(normalize_api_key_for_config("sk-ant-test-key\r"))
         );
-        assert_eq!(api_key_needing_onboarding_approval(&config, &with_key("")), None);
+        assert_eq!(
+            api_key_needing_onboarding_approval(&config, &with_key("")),
+            None
+        );
     }
 
     #[test]
@@ -1233,7 +1239,10 @@ mod tests {
     #[test]
     fn setup_applies_the_full_settings_env_before_completing() {
         let (done, applied) = render_setup_with_settings_env(false);
-        assert!(done, "setup with no step to show completes on the first frame");
+        assert!(
+            done,
+            "setup with no step to show completes on the first frame"
+        );
         assert_eq!(applied.as_deref(), Some("applied"));
     }
 

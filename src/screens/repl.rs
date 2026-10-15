@@ -2332,16 +2332,17 @@ fn TranscriptModeFooter(
     let bindings = hooks
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
         .map(|runtime| runtime.bindings());
-    let shortcut = |action: &str, context: crate::keybindings::types::ContextName, fallback: &str| {
-        bindings.as_ref().map_or_else(
-            || fallback.to_string(),
-            |bindings| {
-                crate::keybindings::shortcut_format::get_shortcut_display_from_bindings(
-                    action, &context, fallback, bindings,
-                )
-            },
-        )
-    };
+    let shortcut =
+        |action: &str, context: crate::keybindings::types::ContextName, fallback: &str| {
+            bindings.as_ref().map_or_else(
+                || fallback.to_string(),
+                |bindings| {
+                    crate::keybindings::shortcut_format::get_shortcut_display_from_bindings(
+                        action, &context, fallback, bindings,
+                    )
+                },
+            )
+        };
     let toggle = shortcut(
         "app:toggleTranscript",
         crate::keybindings::types::ContextName::Global,
@@ -3896,8 +3897,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to: CC `REPL.tsx:939-942` mount-time env gate.
     let terminal_title_disabled = hooks.use_const(|| {
         crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE")
-                .as_deref(),
+            crate::utils::process_env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE").as_deref(),
         )
     });
     // CC fires generateSessionTitle as a void promise from onQueryImpl. The
@@ -14778,7 +14778,10 @@ mod tests {
             vec![
                 script_step(&[], draft),
                 script_step(&["draft"], vec![ctrl_key('y')]),
-                script_step(&["For more help:", "Esc to cancel"], vec![key(KeyCode::Esc)]),
+                script_step(
+                    &["For more help:", "Esc to cancel"],
+                    vec![key(KeyCode::Esc)],
+                ),
                 script_step(&["draft"], Vec::new()),
             ],
         );
@@ -15909,7 +15912,9 @@ mod tests {
         assert_eq!(coalescer.flush(Some("one\n")), None);
         // A newline arrives and the next flush writes again.
         coalescer.push(base, "\n", StreamingTextDisplayMode::Line);
-        let flushed = coalescer.flush(Some("one\n")).expect("second line completed");
+        let flushed = coalescer
+            .flush(Some("one\n"))
+            .expect("second line completed");
         assert_eq!(flushed.raw, "one\ntwo more still\n");
         coalescer.clear();
         assert_eq!(coalescer.flush(None), None);
@@ -16027,9 +16032,15 @@ mod tests {
 
         // Exit states always take precedence, even over the message selector
         // (CC :2686 `if (isExiting || exitFlow) return undefined`).
-        let exit_flow = FocusedInputDialogInput { exit_flow: true, ..every_dialog };
+        let exit_flow = FocusedInputDialogInput {
+            exit_flow: true,
+            ..every_dialog
+        };
         assert_eq!(get_focused_input_dialog(&exit_flow), None);
-        let exiting = FocusedInputDialogInput { is_exiting: true, ..every_dialog };
+        let exiting = FocusedInputDialogInput {
+            is_exiting: true,
+            ..every_dialog
+        };
         assert_eq!(get_focused_input_dialog(&exiting), None);
 
         // Typing suppresses everything below the message selector.
@@ -16043,7 +16054,10 @@ mod tests {
             is_prompt_input_active: true,
             ..every_dialog
         };
-        assert_eq!(get_focused_input_dialog(&typing_with_selector), Some(MessageSelector));
+        assert_eq!(
+            get_focused_input_dialog(&typing_with_selector),
+            Some(MessageSelector)
+        );
 
         // A local command UI (CC toolJSX without shouldContinueAnimation)
         // blocks everything after the sandbox permission, which is not behind
@@ -16053,7 +16067,10 @@ mod tests {
             allow_dialogs_with_animation: false,
             ..every_dialog
         };
-        assert_eq!(get_focused_input_dialog(&local_command_ui), Some(SandboxPermission));
+        assert_eq!(
+            get_focused_input_dialog(&local_command_ui),
+            Some(SandboxPermission)
+        );
         let local_command_ui_no_sandbox = FocusedInputDialogInput {
             has_sandbox_permission_request: false,
             ..local_command_ui
@@ -16061,7 +16078,10 @@ mod tests {
         assert_eq!(get_focused_input_dialog(&local_command_ui_no_sandbox), None);
 
         assert_eq!(ToolPermission.as_str(), "tool-permission");
-        assert_eq!(WorkerSandboxPermission.as_str(), "worker-sandbox-permission");
+        assert_eq!(
+            WorkerSandboxPermission.as_str(),
+            "worker-sandbox-permission"
+        );
     }
 
     fn spinner_input() -> ShowSpinnerInput {
@@ -16749,10 +16769,9 @@ mod tests {
         let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", &PathBuf::from("0"));
         let (event_tx, event_rx) = futures::channel::mpsc::unbounded::<TerminalEvent>();
         let mut app = element!(ReplCompletedSpeculationHarness);
-        let mut render_loop =
-            Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(event_rx).with_size(100, 30),
-            ));
+        let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+            MockTerminalConfig::with_events(event_rx).with_size(100, 30),
+        ));
         // Enter goes out once the seeded suggestion is on screen; collection
         // then runs until the injected reply and the promoted pipelined
         // suggestion have both rendered. The budget is reached only on failure.
@@ -17693,7 +17712,10 @@ mod tests {
             vec![
                 script_step(&[], text_input_events("/resume")),
                 // Enter only once the loaded picker has the fixture focused.
-                script_step(&["Resume Session", &focused_fixture], vec![key(KeyCode::Enter)]),
+                script_step(
+                    &["Resume Session", &focused_fixture],
+                    vec![key(KeyCode::Enter)],
+                ),
                 script_step(&[assistant_text], Vec::new()),
             ],
         );
@@ -18149,7 +18171,10 @@ mod tests {
             element!(ReplHarness).into_any(),
             vec![
                 script_step(&[], text_input_events("/resume")),
-                script_step(&["Resume Session", &focused_current], vec![key(KeyCode::Enter)]),
+                script_step(
+                    &["Resume Session", &focused_current],
+                    vec![key(KeyCode::Enter)],
+                ),
                 // Reopen only after the selection restored the transcript.
                 script_step(
                     &["restored current session assistant reply"],
@@ -18275,7 +18300,10 @@ mod tests {
                 // session is listed; only then type the search.
                 script_step(
                     &["Resume Session", &other_prompt],
-                    other_prompt.chars().map(|ch| key(KeyCode::Char(ch))).collect(),
+                    other_prompt
+                        .chars()
+                        .map(|ch| key(KeyCode::Char(ch)))
+                        .collect(),
                 ),
                 script_step(
                     &[&search_query],

@@ -24,12 +24,12 @@ use crate::components::logo_v2::overage_credit_upsell::{
     create_overage_credit_feed, should_show_overage_credit_upsell,
 };
 use crate::components::logo_v2::voice_mode_notice::VoiceModeNotice;
+use crate::components::offscreen_freeze::OffscreenFreeze;
 use crate::constants::product;
 use crate::project_onboarding_state;
 use crate::utils::file::get_display_path;
 use crate::utils::logo_v2_utils;
 use crate::utils::process_env::JsTruthy;
-use crate::components::offscreen_freeze::OffscreenFreeze;
 use crate::utils::release_notes as release_notes_utils;
 use iocraft::prelude::*;
 use std::collections::hash_map::DefaultHasher;

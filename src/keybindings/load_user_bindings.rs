@@ -21,8 +21,10 @@ pub struct KeybindingsLoadResult {
 static CACHED_RESULT: LazyLock<RwLock<Option<KeybindingsLoadResult>>> =
     LazyLock::new(|| RwLock::new(None));
 
-type ChangeSubscribers =
-    Vec<(u64, futures::channel::mpsc::UnboundedSender<KeybindingsLoadResult>)>;
+type ChangeSubscribers = Vec<(
+    u64,
+    futures::channel::mpsc::UnboundedSender<KeybindingsLoadResult>,
+)>;
 
 /// Maps to: CC `keybindingsChanged = createSignal<[result]>()`
 /// (loadUserBindings.ts:71): every mounted KeybindingSetup hears each reload.

@@ -74,7 +74,9 @@ pub fn get_system_prompt_with_settings(
     #[cfg(test)]
     crate::constants::system_prompt_sections::clear_system_prompt_sections();
 
-    if crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref()) {
+    if crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
+    ) {
         return get_simple_system_prompt_if_enabled();
     }
 
@@ -173,8 +175,9 @@ fn prompt_settings_snapshot() -> crate::utils::settings::types::SettingsJson {
 
 /// Maps to: CC `constants/prompts.ts` `getSystemPrompt(...)` simple-mode branch.
 pub fn get_simple_system_prompt_if_enabled() -> SystemPrompt {
-    if !crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref())
-    {
+    if !crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
+    ) {
         return Vec::new();
     }
 

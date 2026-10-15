@@ -124,8 +124,7 @@ pub fn cached_microcompact_config_from_env() -> CachedMicrocompactConfig {
     config.enabled = crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("COMETIX_CACHED_MICROCOMPACT").as_deref(),
     ) || crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_CACHED_MICROCOMPACT")
-            .as_deref(),
+        crate::utils::process_env::var("CLAUDE_CODE_CACHED_MICROCOMPACT").as_deref(),
     );
     if let Some(value) = crate::utils::process_env::var("COMETIX_CACHED_MC_TRIGGER_THRESHOLD") {
         if let Ok(parsed) = value.parse::<usize>() {

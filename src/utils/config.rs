@@ -1758,7 +1758,9 @@ pub fn record_first_start_time() {
 }
 
 pub fn is_config_write_enabled() -> bool {
-    crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var("COMETIX_WRITE_ENABLED").as_deref())
+    crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("COMETIX_WRITE_ENABLED").as_deref(),
+    )
 }
 
 fn is_write_enabled() -> bool {
@@ -1779,19 +1781,17 @@ pub fn should_skip_plugin_autoupdate() -> bool {
 }
 
 pub fn get_auto_updater_disabled_reason() -> Option<&'static str> {
-    if crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var("DISABLE_AUTOUPDATER").as_deref())
-        || crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("CLAUDE_CODE_DISABLE_AUTOUPDATER")
-                .as_deref(),
-        )
-    {
+    if crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("DISABLE_AUTOUPDATER").as_deref(),
+    ) || crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_AUTOUPDATER").as_deref(),
+    ) {
         return Some("environment");
     }
 
     if cfg!(debug_assertions)
         && !crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("ENABLE_AUTOUPDATER_IN_DEVELOPMENT")
-                .as_deref(),
+            crate::utils::process_env::var("ENABLE_AUTOUPDATER_IN_DEVELOPMENT").as_deref(),
         )
     {
         return Some("development");

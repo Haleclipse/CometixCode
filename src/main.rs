@@ -1713,7 +1713,8 @@ pub fn run(config: crate::cli::CliConfig) {
     // which CC starts from the first KeybindingSetup mount and keeps for the
     // process. The watcher and all reload I/O live outside the retained tree;
     // each `KeybindingSetup` mount subscribes to what it emits.
-    let _keybinding_watcher = crate::keybindings::load_user_bindings::initialize_keybinding_watcher();
+    let _keybinding_watcher =
+        crate::keybindings::load_user_bindings::initialize_keybinding_watcher();
 
     utils::debug::log_for_debugging(&format!(
         "[STARTUP] setup() completed in {}ms",
@@ -2586,7 +2587,8 @@ mod tests {
         let original = crate::bootstrap::state::get_main_loop_model_override();
         let cli = crate::cli::parse_cli_config(&argv(&["--model", "sonnet"]));
         crate::bootstrap::state::set_main_loop_model_override(Some(Some("moved".into())));
-        let state = build_headless_initial_app_state(&SettingsJson::default(), &[], true, &cli).unwrap();
+        let state =
+            build_headless_initial_app_state(&SettingsJson::default(), &[], true, &cli).unwrap();
         assert_eq!(
             crate::bootstrap::state::get_main_loop_model_override(),
             Some(Some("moved".to_string()))

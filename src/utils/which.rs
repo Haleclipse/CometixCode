@@ -91,7 +91,9 @@ mod tests {
         };
         crate::utils::process_env::capture_startup();
         let expected = crate::utils::process_env::var("COMETIX_WHICH_PROBE_RESULT");
-        if let Some(replacement) = crate::utils::process_env::var("COMETIX_WHICH_PROBE_REPLACE_PATH") {
+        if let Some(replacement) =
+            crate::utils::process_env::var("COMETIX_WHICH_PROBE_REPLACE_PATH")
+        {
             crate::utils::process_env::set("PATH", replacement);
         }
         let result = which_sync(&command).map(|p| p.to_string_lossy().into_owned());

@@ -1720,8 +1720,7 @@ pub fn load_all_plugins_cache_only()
 {
     use futures::FutureExt;
     let promise = if crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_SYNC_PLUGIN_INSTALL")
-            .as_deref(),
+        crate::utils::process_env::var("CLAUDE_CODE_SYNC_PLUGIN_INSTALL").as_deref(),
     ) {
         return futures::future::Either::Left(load_all_plugins());
     } else {
@@ -2412,7 +2411,10 @@ mod tests {
 
     #[test]
     fn versioned_plugin_paths_match_official_bun_utf16_regex_and_join() {
-        let oracle:serde_json::Value=serde_json::from_str(include_str!("../../../tests/fixtures/oracles/plugin-installed-0914/bun-oracle.json")).unwrap();
+        let oracle: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/oracles/plugin-installed-0914/bun-oracle.json"
+        ))
+        .unwrap();
         // Verbatim source getVersionedCachePathIn :139-165, including source
         // regex's UTF-16 code-unit replacement and Node lexical dot segments.
         for row in oracle["pathCases"].as_array().unwrap() {

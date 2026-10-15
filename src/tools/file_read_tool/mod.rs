@@ -1776,9 +1776,7 @@ impl crate::tool::ToolCall for FileReadTool {
         use crate::constants::api_limits::PDF_MAX_PAGES_PER_READ;
         use crate::types::permissions::PermissionBehavior;
         use crate::utils::pdf_utils::parse_pdf_page_range;
-        use crate::utils::permissions::filesystem::{
-            FilePermissionType, matching_rule_for_input,
-        };
+        use crate::utils::permissions::filesystem::{FilePermissionType, matching_rule_for_input};
 
         let Ok(input) = FileReadInput::from_args(args) else {
             return crate::tool::ValidationResult::fatal("Invalid Read tool input");

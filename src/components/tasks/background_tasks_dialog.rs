@@ -973,7 +973,10 @@ mod tests {
             // F3's effect. The list reached via Back proves F3 landed.
             send(KeyCode::Left);
             let list = wait_probe_frame(&mut frames, "Background tasks").await;
-            assert!(list.contains("Shells (2)"), "F3 task missing from list: {list}");
+            assert!(
+                list.contains("Shells (2)"),
+                "F3 task missing from list: {list}"
+            );
             send(KeyCode::F(4));
             wait_probe_frame(&mut frames, "Shells (1)").await;
             send(KeyCode::Enter);

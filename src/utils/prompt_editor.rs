@@ -176,7 +176,9 @@ fn command_exists(command: &str) -> bool {
 pub fn external_editor_command() -> Option<(String, Vec<String>)> {
     static RESOLVED: std::sync::OnceLock<Option<(String, Vec<String>)>> =
         std::sync::OnceLock::new();
-    RESOLVED.get_or_init(resolve_external_editor_command).clone()
+    RESOLVED
+        .get_or_init(resolve_external_editor_command)
+        .clone()
 }
 
 fn resolve_external_editor_command() -> Option<(String, Vec<String>)> {

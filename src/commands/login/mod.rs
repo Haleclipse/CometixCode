@@ -41,11 +41,17 @@ mod tests {
         assert_eq!(signed_out.kind, crate::commands::CommandKind::LocalUi);
         assert!(signed_out.call.is_some());
         assert!(signed_out.description_resolver.is_none());
-        assert_eq!(signed_out.description, "Sign in with your Anthropic account");
+        assert_eq!(
+            signed_out.description,
+            "Sign in with your Anthropic account"
+        );
 
         let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
         assert_eq!(super::command().description, "Switch Anthropic accounts");
         // Fixed when built: the earlier descriptor does not follow the key.
-        assert_eq!(signed_out.description, "Sign in with your Anthropic account");
+        assert_eq!(
+            signed_out.description,
+            "Sign in with your Anthropic account"
+        );
     }
 }

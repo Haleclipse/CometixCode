@@ -76,7 +76,8 @@ pub fn get_effective_context_window_size(model: &str) -> i64 {
             .min(MAX_OUTPUT_TOKENS_FOR_SUMMARY);
     let mut context_window = crate::utils::context::get_context_window_for_model(model, &[]);
 
-    if let Some(value) = crate::utils::process_env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").truthy() {
+    if let Some(value) = crate::utils::process_env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").truthy()
+    {
         if let Ok(parsed) = value.parse::<i64>() {
             if parsed > 0 {
                 context_window = context_window.min(parsed);
@@ -92,7 +93,8 @@ pub fn get_auto_compact_threshold(model: &str) -> i64 {
     let effective_context_window = get_effective_context_window_size(model);
     let autocompact_threshold = effective_context_window - AUTOCOMPACT_BUFFER_TOKENS;
 
-    if let Some(value) = crate::utils::process_env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").truthy() {
+    if let Some(value) = crate::utils::process_env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").truthy()
+    {
         if let Ok(parsed) = value.parse::<f64>() {
             if parsed > 0.0 && parsed <= 100.0 {
                 let percentage_threshold =
@@ -111,11 +113,11 @@ pub fn is_auto_compact_enabled() -> bool {
 }
 
 pub fn is_auto_compact_enabled_with_config(config: &crate::utils::config::GlobalConfig) -> bool {
-    if crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var("DISABLE_COMPACT").as_deref())
-        || crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("DISABLE_AUTO_COMPACT").as_deref(),
-        )
-    {
+    if crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("DISABLE_COMPACT").as_deref(),
+    ) || crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("DISABLE_AUTO_COMPACT").as_deref(),
+    ) {
         return false;
     }
     config.auto_compact_enabled.unwrap_or(true)
@@ -203,7 +205,9 @@ pub async fn auto_compact_if_needed(
     tracking: Option<AutoCompactTrackingState>,
     snip_tokens_freed: i64,
 ) -> AutocompactResult {
-    if crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var("DISABLE_COMPACT").as_deref()) {
+    if crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("DISABLE_COMPACT").as_deref(),
+    ) {
         return AutocompactResult {
             messages: messages_for_query,
             compacted: false,

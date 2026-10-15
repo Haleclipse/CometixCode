@@ -441,8 +441,7 @@ fn load_skill_dir_commands(cwd: &Path) -> Vec<SkillCommand> {
         }
     } else {
         if !crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("CLAUDE_CODE_DISABLE_POLICY_SKILLS")
-                .as_deref(),
+            crate::utils::process_env::var("CLAUDE_CODE_DISABLE_POLICY_SKILLS").as_deref(),
         ) {
             let managed = crate::utils::settings::managed_path::get_managed_file_path()
                 .join(".claude")
