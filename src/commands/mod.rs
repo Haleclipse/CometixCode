@@ -1343,9 +1343,13 @@ pub fn declared_commands_for_tests() -> Vec<Command> {
     commands()
         .into_iter()
         .map(|mut command| {
-            // Component tests need the complete declaration catalog without
-            // invoking auth/keychain/policy predicates. Preserve static hidden
-            // metadata, but treat dynamic gates as enabled/visible.
+            // Component tests need the complete declaration catalog, so the
+            // enablement and visibility predicates (auth, keychain, policy)
+            // are dropped and every gate reads as enabled/visible; static
+            // hidden metadata stays. Description and argument-hint getters
+            // are kept and run on each read, as CC's `get description()`;
+            // construction-time descriptions such as `/login`'s were already
+            // evaluated when `commands()` built the catalog.
             command.is_enabled = None;
             command.hidden_resolver = None;
             command
