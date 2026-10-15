@@ -6433,15 +6433,22 @@ rl.on('line', line => {
                 });
                 let request_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     loop {
-                        for crate::services::mcp::use_manage_mcp_connections::McpConnectionCallbackObservation::ElicitationRequested { event } in
-                            drain_mcp_connection_callback_observations().await
-                        {
-                            assert_eq!(event.server_name, SERVER);
-                            assert_eq!(event.request_id, "error-elicit-fixture-elicit");
-                            assert!(event.waiting_state.is_some());
-                            return event.request_id;
+                        let observations = drain_mcp_connection_callback_observations().await;
+                        if observations.is_empty() {
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            continue;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        // Exactly one request: a duplicate or stray observation
+                        // must fail here rather than be drained away unseen.
+                        let [crate::services::mcp::use_manage_mcp_connections::McpConnectionCallbackObservation::ElicitationRequested { event }] =
+                            observations.as_slice()
+                        else {
+                            panic!("expected exactly one elicitation request, got {observations:?}");
+                        };
+                        assert_eq!(event.server_name, SERVER);
+                        assert_eq!(event.request_id, "error-elicit-fixture-elicit");
+                        assert!(event.waiting_state.is_some());
+                        return event.request_id.clone();
                     }
                 })
                 .await
