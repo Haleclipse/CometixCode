@@ -82,7 +82,7 @@ pub(crate) struct TaskOutput {
 
 /// CC `tools/TaskOutputTool/TaskOutputTool.tsx` `TaskOutputToolOutput` (:62).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Output {
+pub struct Output {
     pub(crate) retrieval_status: String,
     pub(crate) task: Option<TaskOutput>,
 }

@@ -36,7 +36,7 @@ pub fn mcp_tool_schema() -> crate::types::tools::Tool {
 
 /// CC `tools/MCPTool/MCPTool.ts` outputSchema: string MCP tool execution result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct McpOutput(pub(crate) String);
+pub struct McpOutput(pub(crate) String);
 
 /// Behavioral half of CC `MCPTool` generic ToolDef. Dynamic server-specific
 /// MCP tools override name/description/prompt/call in the MCP client layer.

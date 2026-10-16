@@ -109,14 +109,14 @@ pub(crate) struct WebSearchHit {
 
 /// CC `tools/WebSearchTool/WebSearchTool.ts` `SearchResult` (:38).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WebSearchSearchResult {
+pub struct WebSearchSearchResult {
     pub(crate) tool_use_id: String,
     pub(crate) content: Vec<WebSearchHit>,
 }
 
 /// CC `tools/WebSearchTool/WebSearchTool.ts` output `results` item (:61).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum WebSearchResultItem {
+pub enum WebSearchResultItem {
     SearchResult(WebSearchSearchResult),
     Text(String),
 }

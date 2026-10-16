@@ -84,7 +84,7 @@ pub fn brief_tool_schema() -> crate::types::tools::Tool {
 /// Maps to: CC `tools/BriefTool/BriefTool.ts:42-61` `outputSchema` attachment.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BriefAttachmentOutput {
+pub struct BriefAttachmentOutput {
     pub(crate) path: String,
     pub(crate) size: u64,
     pub(crate) is_image: bool,
@@ -95,7 +95,7 @@ pub(crate) struct BriefAttachmentOutput {
 /// Maps to: CC `tools/BriefTool/BriefTool.ts:42-61` `outputSchema` / `Output`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BriefOutput {
+pub struct BriefOutput {
     pub(crate) message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) attachments: Option<Vec<BriefAttachmentOutput>>,

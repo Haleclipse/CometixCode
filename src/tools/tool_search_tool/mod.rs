@@ -46,7 +46,7 @@ pub fn tool_search_tool_schema() -> crate::types::tools::Tool {
 
 /// CC `tools/ToolSearchTool/ToolSearchTool.ts` outputSchema (:37).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ToolSearchOutput {
+pub struct ToolSearchOutput {
     pub(crate) matches: Vec<String>,
     pub(crate) query: String,
     pub(crate) total_deferred_tools: usize,

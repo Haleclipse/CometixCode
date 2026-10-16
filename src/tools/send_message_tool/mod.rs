@@ -112,7 +112,7 @@ pub(crate) struct MessageRoutingOutput {
 
 /// CC `tools/SendMessageTool/SendMessageTool.ts` output union (:95-127).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SendMessageOutput {
+pub struct SendMessageOutput {
     pub(crate) success: bool,
     pub(crate) message: String,
     pub(crate) recipients: Vec<String>,

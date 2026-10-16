@@ -40,7 +40,7 @@ pub fn todo_write_tool_schema() -> crate::types::tools::Tool {
 /// Maps to CC `TodoWriteTool.outputSchema` (:20):
 /// `{ oldTodos, newTodos, verificationNudgeNeeded? }`.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TodoWriteOutput {
+pub struct TodoWriteOutput {
     pub(crate) old_todos: Vec<serde_json::Value>,
     pub(crate) new_todos: Vec<serde_json::Value>,
     pub(crate) verification_nudge_needed: bool,

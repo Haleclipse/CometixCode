@@ -90,7 +90,7 @@ pub(crate) struct TaskUpdateStatusChange {
 
 /// CC `tools/TaskUpdateTool/TaskUpdateTool.ts` outputSchema (:69-83).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TaskUpdateOutput {
+pub struct TaskUpdateOutput {
     pub(crate) success: bool,
     pub(crate) task_id: String,
     pub(crate) updated_fields: Vec<String>,

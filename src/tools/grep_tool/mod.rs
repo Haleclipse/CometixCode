@@ -221,7 +221,7 @@ fn format_limit_info(
 /// Rust stand-in). Numbers remain unrestricted Zod `number()` values so cold
 /// JSONL keeps exact fidelity; live execution fills integral counters.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Output {
+pub struct Output {
     /// CC `mode` — optional in the schema; both consumers default it to
     /// `files_with_matches` on destructuring (UI.tsx:128, GrepTool.ts:256).
     pub(crate) mode: Option<crate::types::message::SearchResultMode>,

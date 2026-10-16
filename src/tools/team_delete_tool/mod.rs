@@ -29,7 +29,7 @@ pub fn team_delete_tool_schema() -> crate::types::tools::Tool {
 
 /// CC `tools/TeamDeleteTool/TeamDeleteTool.ts` output type (:24-28).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TeamDeleteOutput {
+pub struct TeamDeleteOutput {
     pub(crate) success: bool,
     pub(crate) message: String,
     pub(crate) team_name: Option<String>,

@@ -64,7 +64,7 @@ pub fn config_tool_schema() -> crate::types::tools::Tool {
 /// while `value: Some(Value::Null)` means "the model sees `theme = null`".
 /// [`read_config_setting_value`] is the producer that keeps them apart.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Output {
+pub struct Output {
     pub(crate) success: bool,
     pub(crate) operation: Option<String>,
     pub(crate) setting: Option<String>,

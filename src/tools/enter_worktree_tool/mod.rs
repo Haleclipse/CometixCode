@@ -47,7 +47,7 @@ pub fn enter_worktree_tool_schema() -> crate::types::tools::Tool {
 
 /// CC `tools/EnterWorktreeTool/EnterWorktreeTool.ts` outputSchema (:42).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Output {
+pub struct Output {
     pub(crate) worktree_path: String,
     pub(crate) worktree_branch: Option<String>,
     pub(crate) message: String,

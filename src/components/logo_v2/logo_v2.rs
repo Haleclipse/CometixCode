@@ -76,7 +76,7 @@ enum LogoLayoutMode {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LogoDisplayData {
+pub struct LogoDisplayData {
     pub(crate) version: String,
     pub(crate) cwd: String,
     pub(crate) billing_type: String,

@@ -255,7 +255,7 @@ pub fn powershell_tool_schema() -> crate::types::tools::Tool {
 
 /// CC `tools/PowerShellTool/PowerShellTool.tsx` outputSchema (:310) —
 /// ported subset plus display-only command/duration metadata.
-pub(crate) struct PowerShellOutput {
+pub struct PowerShellOutput {
     pub(crate) stdout: String,
     pub(crate) stderr: String,
     pub(crate) interrupted: bool,

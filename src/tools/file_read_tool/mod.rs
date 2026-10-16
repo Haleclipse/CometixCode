@@ -424,7 +424,7 @@ impl std::error::Error for MaxFileReadTokenExceededError {}
 /// map, so the value rides the result envelope itself — private and
 /// non-serialized, like the WeakMap entry.
 #[derive(Debug)]
-pub(crate) struct FileReadToolResult {
+pub struct FileReadToolResult {
     pub(crate) data: ReadOutput,
     pub(crate) new_messages: Vec<crate::types::message::Message>,
     memory_file_mtime_ms: Option<f64>,
@@ -440,7 +440,7 @@ impl FileReadToolResult {
 
 /// L1 (`FileReadTool fallible source-position state carrier`): CC throw ≙ a
 /// lossless Rust transport envelope retaining the original anyhow error chain.
-pub(crate) struct FileReadCallFailure {
+pub struct FileReadCallFailure {
     source: anyhow::Error,
 }
 
@@ -491,7 +491,7 @@ impl std::fmt::Debug for FileReadCallFailure {
 
 /// L1 (`FileReadTool fallible source-position state carrier`): one Read-only
 /// registry envelope under the unchanged repository-wide `ToolCall::call`.
-pub(crate) enum FileReadRegistryOutcome {
+pub enum FileReadRegistryOutcome {
     Success(FileReadToolResult),
     Failure(FileReadCallFailure),
 }

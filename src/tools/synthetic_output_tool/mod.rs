@@ -18,7 +18,7 @@ pub const SYNTHETIC_OUTPUT_TOOL_NAME: &str = "StructuredOutput";
 pub mod ui;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SyntheticOutput {
+pub struct SyntheticOutput {
     pub(crate) data: String,
     pub(crate) structured_output: serde_json::Value,
 }

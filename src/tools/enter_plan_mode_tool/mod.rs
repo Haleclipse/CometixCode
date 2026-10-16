@@ -28,7 +28,7 @@ pub fn enter_plan_mode_tool_schema() -> crate::types::tools::Tool {
 
 /// CC `tools/EnterPlanModeTool/EnterPlanModeTool.ts` outputSchema (:28-32).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Output {
+pub struct Output {
     pub(crate) message: String,
 }
 

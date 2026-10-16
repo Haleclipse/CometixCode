@@ -231,7 +231,7 @@ fn validate_html_preview(preview: Option<&str>) -> Option<&'static str> {
 /// for out-of-repo SDK typegen; they are identical to the internal schemas
 /// and have no in-repo reader, so Rust (no SDK pipeline) declares nothing.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Output {
+pub struct Output {
     /// CC `questions` — the questions that were asked.
     pub(crate) questions: Vec<serde_json::Value>,
     /// CC `answers` — question text to answer string. Insertion-ordered: CC

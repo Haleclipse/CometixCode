@@ -48,7 +48,7 @@ pub fn task_stop_tool_schema() -> crate::types::tools::Tool {
 /// CC `tools/TaskStopTool/TaskStopTool.ts` `export type Output` (:37) —
 /// outputSchema (:22-34).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Output {
+pub struct Output {
     pub(crate) message: String,
     pub(crate) task_id: String,
     pub(crate) task_type: String,

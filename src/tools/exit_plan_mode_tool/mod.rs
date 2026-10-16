@@ -88,7 +88,7 @@ pub fn exit_plan_mode_tool_schema() -> crate::types::tools::Tool {
 
 /// CC `tools/ExitPlanModeTool/ExitPlanModeV2Tool.ts` outputSchema (:110).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Output {
+pub struct Output {
     pub(crate) plan: Option<String>,
     pub(crate) is_agent: bool,
     pub(crate) file_path: Option<String>,

@@ -41,7 +41,7 @@ pub fn exit_worktree_tool_schema() -> crate::types::tools::Tool {
 
 /// CC `tools/ExitWorktreeTool/ExitWorktreeTool.ts` outputSchema (:47).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Output {
+pub struct Output {
     pub(crate) action: String,
     pub(crate) original_cwd: String,
     pub(crate) worktree_path: String,

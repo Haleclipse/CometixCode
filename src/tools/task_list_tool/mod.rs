@@ -34,7 +34,7 @@ pub(crate) struct TaskListTaskOutput {
 
 /// CC `tools/TaskListTool/TaskListTool.ts` outputSchema (:18).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TaskListOutput {
+pub struct TaskListOutput {
     pub(crate) tasks: Vec<TaskListTaskOutput>,
 }
 

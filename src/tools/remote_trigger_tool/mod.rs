@@ -52,7 +52,7 @@ pub fn remote_trigger_tool_schema() -> crate::types::tools::Tool {
 /// so the wire carrier is `serde_json::Number` (same rule as Glob's Number
 /// fields).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Output {
+pub struct Output {
     pub(crate) status: serde_json::Number,
     pub(crate) json: String,
 }

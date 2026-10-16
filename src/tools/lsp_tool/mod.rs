@@ -67,7 +67,7 @@ pub fn lsp_tool_schema() -> crate::types::tools::Tool {
 /// CC `tools/LSPTool/LSPTool.ts` `export type Output` (:124) — outputSchema
 /// (:89-121).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Output {
+pub struct Output {
     pub(crate) operation: String,
     pub(crate) result: String,
     pub(crate) file_path: String,

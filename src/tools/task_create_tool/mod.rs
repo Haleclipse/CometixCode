@@ -55,7 +55,7 @@ pub(crate) struct TaskCreateTaskOutput {
 
 /// CC `tools/TaskCreateTool/TaskCreateTool.ts` outputSchema (:36-43).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TaskCreateOutput {
+pub struct TaskCreateOutput {
     pub(crate) task: TaskCreateTaskOutput,
 }
 

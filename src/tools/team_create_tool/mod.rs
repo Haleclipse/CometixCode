@@ -49,7 +49,7 @@ pub fn team_create_tool_schema() -> crate::types::tools::Tool {
 
 /// CC `tools/TeamCreateTool/TeamCreateTool.ts` output type (:52-56).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TeamCreateOutput {
+pub struct TeamCreateOutput {
     pub(crate) team_name: String,
     pub(crate) team_file_path: String,
     pub(crate) lead_agent_id: String,

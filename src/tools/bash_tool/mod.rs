@@ -445,7 +445,7 @@ pub fn bash_tool_schema() -> crate::types::tools::Tool {
 
 /// Maps to CC `tools/BashTool/BashTool.tsx:439-500` `outputSchema`.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct BashOutput {
+pub struct BashOutput {
     /// CC `stdout` / `stderr`.
     /// For large outputs, `stdout` is the truncated preview shown in the UI;
     /// the full bytes live at `persisted_output_path` for the model/`Read`.
