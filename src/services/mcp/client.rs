@@ -34,6 +34,7 @@ use serde_json::{Map, Value};
 /// Test observation of the session-level MCP events
 /// ([`crate::services::mcp::use_manage_mcp_connections::OnConnectionAttemptHandlers`],
 /// which App registers): a tool call's URL elicitation queue push.
+#[cfg(test)]
 pub use crate::services::mcp::use_manage_mcp_connections::drain_mcp_connection_callback_observations;
 
 /// Maps to: CC `DEFAULT_MCP_TOOL_TIMEOUT_MS`.

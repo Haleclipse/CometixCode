@@ -642,8 +642,10 @@ type ListChangedHandler =
     fn(McpServerConnection, McpWriter) -> futures::future::BoxFuture<'static, ()>;
 
 use crate::services::mcp::elicitation_handler::ElicitationRequestEvent;
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::sync::{Mutex as StdMutex, OnceLock};
+#[cfg(test)]
 use tokio::sync::Mutex as AsyncMutex;
 
 static CONNECTION_ATTEMPT_HANDLERS: OnceLock<StdMutex<ConnectionAttemptRegistry>> = OnceLock::new();
@@ -752,35 +754,36 @@ pub(crate) async fn emit_elicitation_requested(event: ElicitationRequestEvent) {
     if with_connection_handlers(|hooks| hooks.on_elicitation_requested(event.clone())).is_some() {
         return;
     }
-    observe_for_test(McpConnectionCallbackObservation::ElicitationRequested { event }).await;
+    // No App hooks. In production that is a print run, where CC hands a URL
+    // elicitation to the SDK host's `handleElicitation` (`print.ts:2189`)
+    // instead of a queue, so the event is dropped rather than kept unread.
+    // Test builds queue it for `drain_mcp_connection_callback_observations`.
+    #[cfg(test)]
+    test_observations()
+        .lock()
+        .await
+        .push_back(McpConnectionCallbackObservation::ElicitationRequested { event });
 }
 
 /// Observation queue used only when App has not registered session hooks
 /// (unit tests that exercise the rmcp client without mounting App).
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum McpConnectionCallbackObservation {
     ElicitationRequested { event: ElicitationRequestEvent },
 }
 
+#[cfg(test)]
 static TEST_OBSERVATIONS: OnceLock<AsyncMutex<VecDeque<McpConnectionCallbackObservation>>> =
     OnceLock::new();
 
+#[cfg(test)]
 fn test_observations() -> &'static AsyncMutex<VecDeque<McpConnectionCallbackObservation>> {
     TEST_OBSERVATIONS.get_or_init(|| AsyncMutex::new(VecDeque::new()))
 }
 
-/// Queued in test builds only. A production run without App's hooks is a
-/// print run, where CC hands a URL elicitation to the SDK host's
-/// `handleElicitation` (`print.ts:2189`) instead of a queue: the event is
-/// dropped there rather than kept unread.
-async fn observe_for_test(observation: McpConnectionCallbackObservation) {
-    #[cfg(test)]
-    test_observations().lock().await.push_back(observation);
-    #[cfg(not(test))]
-    drop(observation);
-}
-
 /// Drain unhandled MCP session callback observations (tests without App hooks).
+#[cfg(test)]
 pub async fn drain_mcp_connection_callback_observations() -> Vec<McpConnectionCallbackObservation> {
     test_observations().lock().await.drain(..).collect()
 }
