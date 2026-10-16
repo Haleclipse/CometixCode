@@ -6,7 +6,6 @@ use crate::components::messages::user_tool_result_message::utils::{
     ToolRenderLine, ToolRenderOptions, ToolRenderTone,
 };
 use crate::tools::bash_tool;
-use crate::types::message::ToolResultStatus;
 
 pub fn render_tool_use_message(block: Option<bool>) -> String {
     if block == Some(false) {
@@ -128,8 +127,6 @@ pub(crate) fn output_to_value(output: &Output) -> serde_json::Value {
 /// Maps to: CC `TaskOutputTool.tsx:422-562` `TaskOutputResultDisplay`.
 pub(crate) fn render_tool_result_message(
     raw_output: Option<&serde_json::Value>,
-    fallback: &str,
-    status: ToolResultStatus,
     options: ToolRenderOptions,
 ) -> Vec<ToolRenderLine> {
     let Some(output) = raw_output.and_then(parse_output) else {
@@ -355,12 +352,7 @@ mod tests {
                 "result": "done",
             },
         });
-        let lines = render_tool_result_message(
-            Some(&raw),
-            "",
-            ToolResultStatus::Success,
-            ToolRenderOptions::default(),
-        );
+        let lines = render_tool_result_message(Some(&raw), ToolRenderOptions::default());
         assert_eq!(lines[0].text, "Read output (ctrl+o to expand)");
         assert_eq!(lines[0].tone, ToolRenderTone::Inactive);
     }
@@ -377,12 +369,7 @@ mod tests {
                 "output": "",
             },
         });
-        let lines = render_tool_result_message(
-            Some(&raw),
-            "",
-            ToolResultStatus::Success,
-            ToolRenderOptions::default(),
-        );
+        let lines = render_tool_result_message(Some(&raw), ToolRenderOptions::default());
         assert_eq!(lines[0].text, "Task is still running…");
     }
 
@@ -390,12 +377,7 @@ mod tests {
     fn task_output_null_task_and_default_branch_match_official_shapes() {
         // `!result.task` → the dim "No task output available" line.
         let null_task = serde_json::json!({"retrieval_status": "success", "task": null});
-        let lines = render_tool_result_message(
-            Some(&null_task),
-            "",
-            ToolResultStatus::Success,
-            ToolRenderOptions::default(),
-        );
+        let lines = render_tool_result_message(Some(&null_task), ToolRenderOptions::default());
         assert_eq!(lines[0].text, "No task output available");
 
         // The default branch always slices to 500 chars, even in verbose,
@@ -413,8 +395,6 @@ mod tests {
         });
         let verbose = render_tool_result_message(
             Some(&raw),
-            "",
-            ToolResultStatus::Success,
             ToolRenderOptions {
                 verbose: true,
                 ..ToolRenderOptions::default()

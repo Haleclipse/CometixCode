@@ -7,6 +7,7 @@ macro_rules! assert_eq_str {
     };
 }
 
+#[cfg(target_family = "windows")]
 macro_rules! pb {
     ( $( $x:expr ),* ) => {
       {
@@ -27,4 +28,7 @@ macro_rules! p {
     }};
 }
 
-pub(super) use {assert_eq_str, p, pb};
+pub(super) use {assert_eq_str, p};
+// Only the Windows absolutize test builds paths with `pb!`.
+#[cfg(target_family = "windows")]
+pub(super) use pb;

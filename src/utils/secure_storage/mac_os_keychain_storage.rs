@@ -194,7 +194,10 @@ impl SecureStorageBackend for MacOsKeychainStorage {
                 .unwrap_or(false)
         };
         #[cfg(any(not(target_os = "macos"), test))]
-        let deleted = false;
+        let deleted = {
+            let _ = (&username, &service_name);
+            false
+        };
 
         Ok(deleted)
     }

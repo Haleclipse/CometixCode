@@ -321,10 +321,7 @@ fn render_initial_prompt(
     .into_any()
 }
 
-fn render_installing(
-    package_manager: Option<PythonPackageManager>,
-    theme: crate::utils::theme::Theme,
-) -> AnyElement<'static> {
+fn render_installing(package_manager: Option<PythonPackageManager>) -> AnyElement<'static> {
     let pm = package_manager
         .map(|pm| pm.official_name().to_string())
         .unwrap_or_else(|| "Python".to_string());
@@ -377,7 +374,7 @@ fn render_api_instructions(theme: crate::utils::theme::Theme) -> AnyElement<'sta
     .into_any()
 }
 
-fn render_verifying(theme: crate::utils::theme::Theme) -> AnyElement<'static> {
+fn render_verifying() -> AnyElement<'static> {
     element! {
         View(flex_direction: FlexDirection::Row) {
             Spinner
@@ -578,7 +575,7 @@ pub fn It2SetupPrompt<'a>(
         It2SetupStep::Initial => {
             render_initial_prompt(current_pm, tmux_available, current_focused, *theme)
         }
-        It2SetupStep::Installing => render_installing(current_pm, *theme),
+        It2SetupStep::Installing => render_installing(current_pm),
         It2SetupStep::InstallFailed => render_install_failed(
             current_pm,
             current_error,
@@ -587,7 +584,7 @@ pub fn It2SetupPrompt<'a>(
             *theme,
         ),
         It2SetupStep::VerifyApi | It2SetupStep::ApiInstructions => render_api_instructions(*theme),
-        It2SetupStep::Verifying => render_verifying(*theme),
+        It2SetupStep::Verifying => render_verifying(),
         It2SetupStep::Success => render_success(*theme),
         It2SetupStep::Failed => {
             render_failed(current_error, tmux_available, current_focused, *theme)

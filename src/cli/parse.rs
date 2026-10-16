@@ -105,8 +105,7 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             if matches!(*sub, "ps" | "logs" | "attach" | "kill") {
                 config.background = true;
             }
-            // Consume remaining as opaque for now.
-            index = args.len();
+            // The subcommand's own arguments are left unparsed for now.
             break;
         }
 

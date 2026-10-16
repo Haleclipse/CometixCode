@@ -1471,7 +1471,6 @@ pub fn StatsContent(props: &StatsContentProps, hooks: Hooks) -> impl Into<AnyEle
     let theme = hooks.use_context::<Theme>();
     let data = props.data.clone();
     let result = data.result.clone();
-    let copy_status = data.copy_status.clone().unwrap_or_default();
 
     match result {
         StatsResult::Loading => element! {

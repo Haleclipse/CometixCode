@@ -521,7 +521,7 @@ pub fn get_api_key_from_config_or_macos_keychain() -> Option<AnthropicApiKeyWith
                 };
                 #[cfg(test)]
                 let value = {
-                    #[cfg(test)]
+                    let _ = (&username, &service_name);
                     record_auth_io(AuthIoOperation::KeychainSubprocess);
                     None
                 };

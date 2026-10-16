@@ -46,12 +46,11 @@ pub(crate) struct VerboseAgentToolResultProjection {
 /// every forwarded message in `progressMessages` for `extractLastToolInfo`
 /// (`:1053-1060`) and `calculateAgentStats` (`:795-804`).
 pub(crate) fn verbose_agent_transcript_tool_result_projection(
-    tool_name: &str,
     success: bool,
-    content: &str,
     tool_use_result: Option<&serde_json::Value>,
 ) -> Option<VerboseAgentToolResultProjection> {
-    let tool_use_result = tool_use_result?;
+    // CC `:293-296`: only rows that carry a `toolUseResult` are kept.
+    tool_use_result?;
     let status = if success {
         crate::types::message::ToolResultStatus::Success
     } else {
@@ -1194,9 +1193,7 @@ fn agent_verbose_progress_rows(
                     };
                     let tool_use = lookups.tool_use(result.tool_use_id.0.as_str())?;
                     let projection = verbose_agent_transcript_tool_result_projection(
-                        tool_use.name.as_str(),
                         !result.is_error,
-                        result.content.as_str(),
                         result.tool_use_result.as_ref(),
                     )?;
                     Some(AgentVerboseProgressRow::ToolResult {
@@ -3318,31 +3315,20 @@ mod tests {
 
     #[test]
     fn verbose_transcript_omits_ordinary_results_without_tool_use_results() {
-        assert!(
-            verbose_agent_transcript_tool_result_projection("Read", true, "ok", None).is_none()
-        );
-        assert!(
-            verbose_agent_transcript_tool_result_projection("Read", false, "failed", None)
-                .is_none()
-        );
+        assert!(verbose_agent_transcript_tool_result_projection(true, None).is_none());
+        assert!(verbose_agent_transcript_tool_result_projection(false, None).is_none());
     }
 
     #[test]
     fn verbose_transcript_retains_preserved_and_malformed_raw_tool_use_results() {
         let malformed = serde_json::json!({"type": "text", "file": {"filePath": "x"}});
-        let read = verbose_agent_transcript_tool_result_projection(
-            "Read",
-            true,
-            "raw nested payload",
-            Some(&malformed),
-        )
-        .expect("preserved Read toolUseResult projects a result row");
+        let read = verbose_agent_transcript_tool_result_projection(true, Some(&malformed))
+            .expect("preserved Read toolUseResult projects a result row");
         assert_eq!(read.status, ToolResultStatus::Success);
 
         let raw = serde_json::json!({"stdout": "boom", "stderr": ""});
-        let error =
-            verbose_agent_transcript_tool_result_projection("Bash", false, "boom", Some(&raw))
-                .expect("preserved error toolUseResult projects a result row");
+        let error = verbose_agent_transcript_tool_result_projection(false, Some(&raw))
+            .expect("preserved error toolUseResult projects a result row");
         assert_eq!(error.status, ToolResultStatus::Error);
     }
 

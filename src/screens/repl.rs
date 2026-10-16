@@ -6299,7 +6299,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let permission_sink_for_submit = interactive_permission_sink.clone();
         let thinking_config_for_submit = thinking_config.clone();
         let system_prompt_overrides_for_submit = system_prompt_overrides.clone();
-        let permission_context_for_submit_handler = permission_store.clone();
         let runtime_mcp_context_for_submit = runtime_mcp_context.clone();
         let initial_main_thread_agent_definition_for_submit =
             initial_main_thread_agent_definition.clone();
@@ -6354,8 +6353,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let permission_sink_for_submit = permission_sink_for_submit.clone();
             let thinking_config_for_submit = thinking_config_for_submit.clone();
             let system_prompt_overrides = system_prompt_overrides_for_submit.clone();
-            let permission_context_for_submit_handler =
-                permission_context_for_submit_handler.clone();
             let runtime_mcp_context_for_submit = runtime_mcp_context_for_submit.clone();
             let initial_main_thread_agent_definition_for_submit =
                 initial_main_thread_agent_definition_for_submit.clone();
@@ -6916,36 +6913,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to: CC REPL.tsx onSubmit -> handlePromptSubmit.
     // Repl owns UI state and executes typed local command UI actions returned
     // by the handle_prompt_submit/process_user_input/process_slash_command seam.
-    let mock_pump_tx_for_submit = mock_pump_tx.clone();
-    let prompt_submit_for_submit = prompt_submit.clone();
-    let channel_permission_callbacks_for_submit = channel_permission_callbacks.clone();
     let app_store_for_submit = app_store.clone();
-    let thinking_config_for_submit = thinking_config.clone();
-    let system_prompt_overrides_for_submit = system_prompt_overrides.clone();
     let mut prompt_input_generation_for_submit = prompt_input_generation;
     let mut restored_input_for_submit = restored_input;
     let permission_context_for_submit_handler = permission_store.clone();
     let runtime_mcp_context_for_submit = runtime_mcp_context.clone();
     let prompt_shell_sender_for_submit = prompt_shell_channel.0.clone();
     let mut active_prompt_shell_for_submit = active_prompt_shell_command;
-    let initial_main_thread_agent_definition_for_submit =
-        initial_main_thread_agent_definition.clone();
-    let main_thread_agent_definition_for_submit = main_thread_agent_definition;
-    let mut loaded_nested_memory_paths_for_submit = loaded_nested_memory_paths;
-    let resume_processing_tx_for_submit = resume_processing_tx.clone();
-    let context_processing_tx_for_submit = context_processing_tx.clone();
     let speculation_acceptance_tx_for_submit = speculation_acceptance_tx.clone();
-    let compact_processing_tx_for_submit = compact_processing_tx.clone();
-    let mut active_compact_abort_for_submit = active_compact_abort;
-    let plan_processing_tx_for_submit = plan_processing_tx.clone();
-    let keybindings_processing_tx_for_submit = keybindings_processing_tx.clone();
-    let context_terminal_cols_for_submit = terminal_cols;
-    let initial_tools_for_submit = initial_tools.clone();
     let commands_for_submit = commands.clone();
-    let copy_direct_action_for_submit = copy_direct_action.clone();
-    let rename_generation_action_for_submit = rename_generation_action.clone();
     let mut user_input_on_processing_for_submit = user_input_on_processing;
-    let mut response_length_ref_for_submit = response_length_ref;
     let ide_selection_for_submit = ide_selection;
     let has_interruptible_tool_in_progress_for_submit =
         Arc::clone(&has_interruptible_tool_in_progress);
@@ -6954,7 +6931,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let permission_queue_for_submit = permission_queue;
     let prompt_query_action_for_submit = prompt_query_action.clone();
     let mut on_submit = move |submission: PromptSubmission| {
-        let system_prompt_overrides = system_prompt_overrides_for_submit.clone();
         let from_keybinding = submission.from_keybinding;
         let submitted_image_ids = submission
             .pasted_contents

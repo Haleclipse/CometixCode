@@ -58,7 +58,6 @@ use crate::components::mcp_server_multiselect_dialog::{
     MCPServerMultiselectDialog, MCPServerMultiselectResult,
 };
 use crate::components::onboarding::Onboarding;
-use crate::state::app_state_store::McpWriter;
 use crate::utils::settings::SettingsWithErrors;
 use iocraft::prelude::*;
 use std::sync::Arc;
@@ -230,22 +229,11 @@ pub fn default_status_notice_context(
 #[derive(Default, Props)]
 struct SetupScreensHostProps<'a> {
     pub snapshot: SetupScreensSnapshot,
-    pub mcp_startup: crate::main::McpStartupConfig,
     /// Maps to: CC `interactiveHelpers.tsx:218` `getSettingsWithAllErrors()` /
     /// `mcpServerApproval.tsx:16-19` — the setup phase reads settings from the
     /// source (disk snapshot resolved before mount), never from the main
     /// AppStore. Contract B clause 4b: no pre-mount store reads.
     pub startup_settings: Arc<SettingsWithErrors>,
-    /// Post-approval MCP refresh target.
-    ///
-    /// SEAM: CC mounts a per-dialog auxiliary `<AppStateProvider>` for each
-    /// approval dialog (`services/mcpServerApproval.tsx:29-45`) and therefore
-    /// never writes the main store from the setup phase. Rust keeps the
-    /// existing behaviour — a silent pre-mount refresh of the main store — but
-    /// the writer now arrives as an explicit prop instead of being pulled from
-    /// an ambient `AppStore` context, so `SetupScreensHost` has zero store
-    /// context dependency (Contract B clause 4b).
-    pub mcp_writer: Option<McpWriter>,
     pub on_done: HandlerMut<'a, ()>,
 }
 
@@ -289,17 +277,13 @@ fn ExitMessage(props: &ExitMessageProps, hooks: Hooks) -> impl Into<AnyElement<'
 
 pub fn show_setup_screens(
     snapshot: SetupScreensSnapshot,
-    mcp_startup: crate::main::McpStartupConfig,
     startup_settings: Arc<SettingsWithErrors>,
-    mcp_writer: Option<McpWriter>,
     on_done: impl FnMut(()) + Send + Sync + 'static,
 ) -> AnyElement<'static> {
     element! {
         SetupScreensHost(
             snapshot: snapshot,
-            mcp_startup: mcp_startup,
             startup_settings: startup_settings,
-            mcp_writer: mcp_writer,
             on_done: on_done,
         )
     }
@@ -315,12 +299,10 @@ fn SetupScreensHost<'a>(
 ) -> impl Into<AnyElement<'static>> {
     // Contract B clause 4b: the setup phase runs BEFORE the AppStateProvider
     // mounts, so it must not touch the main store's context. Settings arrive as
-    // a source-shaped prop (CC reads them from disk) and the post-approval MCP
-    // refresh target is an explicit prop (see `SetupScreensHostProps`).
+    // a source-shaped prop (CC reads them from disk); MCP approvals only write
+    // local settings, which the REPL-mounted connection manager reads.
     let setup_screens_snapshot = props.snapshot.clone();
-    let mcp_startup = props.mcp_startup.clone();
     let startup_settings = props.startup_settings.clone();
-    let mcp_writer = props.mcp_writer.clone();
 
     // Gate visibility from props each render; dismissal is local state.
     // (Do not seed use_state from props — iocraft may first-mount with Default props.)
@@ -1219,9 +1201,7 @@ mod tests {
         futures::executor::block_on(async move {
             show_setup_screens(
                 SetupScreensSnapshot::default(),
-                crate::main::McpStartupConfig::default(),
                 Arc::new(SettingsWithErrors::default()),
-                None,
                 move |_| done_in_callback.store(true, Ordering::SeqCst),
             )
             .mock_terminal_render_loop(MockTerminalConfig::default())

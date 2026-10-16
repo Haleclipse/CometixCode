@@ -720,8 +720,6 @@ fn render_tool_result_lines_by_tool_name(
         }
         return Some(task_output_tool::ui::render_tool_result_message(
             tool_use_result,
-            content,
-            status,
             *options,
         ));
     }

@@ -1079,48 +1079,41 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     let phase = if !setup_complete.get() {
         // Contract B clause 4b: the setup phase runs before the provider mounts,
-        // so it receives settings/MCP-writer as explicit inputs instead of
-        // reading the store from an ambient context.
-        show_setup_screens(
-            setup_snapshot,
-            (*props.mcp_startup).clone(),
-            props.startup_settings.clone(),
-            Some(McpWriter::new(props.app_store.clone())),
-            {
-                let store = props.app_store.clone();
-                move |_| {
-                    // Maps to CC `main.tsx:4050` — `initialState` (including
-                    // `settings: getInitialSettings()`) is built AFTER
-                    // `await showSetupScreens()` (:3250). Cometix's retained
-                    // launch phase must build the store BEFORE setup (the
-                    // setup screens need an MCP writer), so the source's
-                    // post-setup settings read is replayed here, at the same
-                    // point in the sequence. Without it the adopted root
-                    // carries the pre-setup snapshot and every setup-screen
-                    // write (onboarding theme, trust, MCP approval) is lost.
-                    //
-                    // The explicit cache reset is STRONGER than CC, which
-                    // relies on its write path having invalidated the cache.
-                    // Cometix's setup-screen write paths have not all been
-                    // audited against `update_settings_for_source`, so the
-                    // reset makes the reconciliation independent of that
-                    // audit; narrowing it is follow-up work, not a behaviour
-                    // difference (a reset can only cost one disk read).
-                    crate::utils::settings::settings_cache::reset_settings_cache();
-                    let fresh = Arc::new(crate::utils::settings::get_initial_settings());
-                    store.replace_with(|state| state.settings = fresh);
+        // so it receives settings as an explicit input instead of reading the
+        // store from an ambient context.
+        show_setup_screens(setup_snapshot, props.startup_settings.clone(), {
+            let store = props.app_store.clone();
+            move |_| {
+                // Maps to CC `main.tsx:4050` — `initialState` (including
+                // `settings: getInitialSettings()`) is built AFTER
+                // `await showSetupScreens()` (:3250). Cometix's retained
+                // launch phase builds the store BEFORE setup, so the
+                // source's post-setup settings read is replayed here, at the same
+                // point in the sequence. Without it the adopted root
+                // carries the pre-setup snapshot and every setup-screen
+                // write (onboarding theme, trust, MCP approval) is lost.
+                //
+                // The explicit cache reset is STRONGER than CC, which
+                // relies on its write path having invalidated the cache.
+                // Cometix's setup-screen write paths have not all been
+                // audited against `update_settings_for_source`, so the
+                // reset makes the reconciliation independent of that
+                // audit; narrowing it is follow-up work, not a behaviour
+                // difference (a reset can only cost one disk read).
+                crate::utils::settings::settings_cache::reset_settings_cache();
+                let fresh = Arc::new(crate::utils::settings::get_initial_settings());
+                store.replace_with(|state| state.settings = fresh);
 
-                    // Maps to CC main.tsx background startup prefetches: quota
-                    // traffic starts only after setup/trust and remains off the
-                    // retained frame.
-                    crate::services::claude_ai_limits::spawn_quota_status_preflight();
-                    // CC `renderAndRun` → `startDeferredPrefetches()`
-                    // (`interactiveHelpers.tsx:142`, `main.tsx:689`): after setup.
-                    start_settings_change_detector();
-                    setup_complete.set(true)
-                }
-            },
-        )
+                // Maps to CC main.tsx background startup prefetches: quota
+                // traffic starts only after setup/trust and remains off the
+                // retained frame.
+                crate::services::claude_ai_limits::spawn_quota_status_preflight();
+                // CC `renderAndRun` → `startDeferredPrefetches()`
+                // (`interactiveHelpers.tsx:142`, `main.tsx:689`): after setup.
+                start_settings_change_detector();
+                setup_complete.set(true)
+            }
+        })
     } else if resolved_commands.read().is_none() || resolved_initial_tools.read().is_none() {
         element! {
             View(flex_direction: FlexDirection::Row) {

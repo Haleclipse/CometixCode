@@ -2979,7 +2979,6 @@ pub fn PromptInput<'a>(
     // the live sources (both height sites read the same carrier — see
     // prompt_input_footer.rs Footer).
     let _footer_layout_epoch = footer_layout_wake.epoch();
-    let verbose = use_app_state(&mut hooks, |state| state.verbose);
     // Maps to: CC Notifications.tsx:80-83 tokenUsage useMemo ([messages]
     // identity dep); PromptInput's height budget needs the same value.
     let token_usage = hooks.use_memo(
@@ -3010,10 +3009,9 @@ pub fn PromptInput<'a>(
             )
         })
     };
-    // Maps to: CC StatusLine.tsx:195 `useAppState(s => s.statusLineText)` +
-    // PromptInputFooter.tsx:136 `statusLineShouldDisplay(settings)`, both
-    // re-derived from live AppState per render (no startup snapshot).
-    let status_line_text = use_app_state(&mut hooks, |state| state.status_line_text.clone());
+    // Maps to: CC PromptInputFooter.tsx:136 `statusLineShouldDisplay(settings)`,
+    // re-derived from live AppState per render (no startup snapshot). The
+    // text itself is the Footer's read (CC StatusLine.tsx:195).
     let status_line_configured = use_app_state(&mut hooks, |state| {
         crate::components::status_line::status_line_should_display(&state.settings)
     });

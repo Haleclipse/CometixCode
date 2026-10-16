@@ -1140,9 +1140,7 @@ pub fn ManagePlugins(
         .unwrap_or_default();
     let chosen = filtered.clone();
     let menu_for_key = menu.clone();
-    let result = props.set_result.clone();
     let complete = props.on_manage_complete.clone();
-    let parent = props.set_view_state.clone();
     let search_mode = set_searching.clone();
     let select_active = list_active
         || matches!(
