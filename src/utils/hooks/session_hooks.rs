@@ -63,11 +63,6 @@ enum SessionHookKind {
 #[derive(Clone, Debug)]
 struct SessionHookEntry {
     hook: SessionHookKind,
-    /// Maps to CC `SessionHookMatcher.skillRoot`. The current command-hook
-    /// merge path still flattens this into `HooksConfig`; the shared hook
-    /// orchestrator will consume `get_session_hook_matchers(...)` to pass
-    /// `CLAUDE_PLUGIN_ROOT` for skill hooks.
-    skill_root: Option<String>,
 }
 
 /// Maps to: CC `SessionDerivedHookMatcher`.
@@ -114,12 +109,12 @@ fn add_hook_to_session(
         .iter_mut()
         .find(|entry| entry.matcher == matcher && entry.skill_root == skill_root)
     {
-        existing.hooks.push(SessionHookEntry { hook, skill_root });
+        existing.hooks.push(SessionHookEntry { hook });
     } else {
         event_matchers.push(SessionHookMatcher {
             matcher,
-            skill_root: skill_root.clone(),
-            hooks: vec![SessionHookEntry { hook, skill_root }],
+            skill_root,
+            hooks: vec![SessionHookEntry { hook }],
         });
     }
 }

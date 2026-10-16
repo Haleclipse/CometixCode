@@ -592,6 +592,8 @@ enum ErrorRowAction {
         name: String,
     },
     ManagedOnly {
+        // CC's 'managed-only' action carries the name (PluginSettings.tsx:109) and never reads it either.
+        #[allow(dead_code)]
         name: String,
     },
     None,

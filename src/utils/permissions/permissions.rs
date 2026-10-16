@@ -2491,53 +2491,6 @@ fn web_fetch_permission_rule_content(input: &serde_json::Value, fallback: &str) 
         .unwrap_or_else(|| format!("input:{fallback}"))
 }
 
-/// Maps to: CC accept-edits mode file permission checks inside
-/// `utils/permissions/permissions.ts`.
-
-fn normalized_absolute_permission_path(path: &str) -> Option<std::path::PathBuf> {
-    if path.starts_with("//") || path.starts_with("\\\\") {
-        return None;
-    }
-    let Ok(cwd) = std::env::current_dir() else {
-        return None;
-    };
-    let path = std::path::PathBuf::from(path);
-    let absolute_path = if path.is_absolute() {
-        path
-    } else {
-        cwd.join(path)
-    };
-    Some(normalize_permission_path(&absolute_path))
-}
-
-fn path_is_inside_working_dir_normalized(path: &std::path::Path) -> bool {
-    let Ok(cwd) = std::env::current_dir() else {
-        return false;
-    };
-    path.starts_with(normalize_permission_path(&cwd))
-}
-
-fn normalize_permission_path(path: &std::path::Path) -> std::path::PathBuf {
-    let mut normalized = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
-}
-
-fn path_has_sensitive_component(path: &std::path::Path) -> bool {
-    path.components().any(|component| {
-        let value = component.as_os_str().to_string_lossy();
-        matches!(value.as_ref(), ".git" | ".claude" | ".vscode" | ".idea")
-    })
-}
-
 /// Maps to: CC `utils/permissions/permissions.ts:238-269#toolMatchesRule`.
 ///
 /// CC hands this the `Tool` and resolves `nameForRuleMatch` through

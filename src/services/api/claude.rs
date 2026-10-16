@@ -280,19 +280,6 @@ fn prompt_cache_1h_allowlist() -> Vec<String> {
     crate::utils::settings::get_prompt_cache_1h_allowlist()
 }
 
-fn prompt_cache_1h_allowlist_from_feature_value(value: Option<&serde_json::Value>) -> Vec<String> {
-    value
-        .and_then(|value| value.get("allowlist"))
-        .and_then(|value| value.as_array())
-        .map(|allowlist| {
-            allowlist
-                .iter()
-                .filter_map(|entry| entry.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn prompt_cache_1h_allowlist_matches(allowlist: &[String], query_source: &str) -> bool {
     allowlist.iter().any(|pattern| {
         if let Some(prefix) = pattern.strip_suffix('*') {
@@ -1845,6 +1832,7 @@ impl Options {
     }
 }
 
+#[cfg(test)]
 fn local_message_param_to_sdk(
     param: &MessageParam,
 ) -> anyhow::Result<anthropic_sdk::resources::messages::MessageParam> {
@@ -2969,7 +2957,6 @@ enum ActiveClaudeStreamBlock {
         tool_use_id: String,
         content: JsonValue,
     },
-    Ignored,
 }
 
 impl ActiveClaudeStreamBlock {
@@ -8354,20 +8341,6 @@ mod tests {
 
         crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
         crate::utils::process_env::remove("ENABLE_PROMPT_CACHING_1H_BEDROCK");
-    }
-
-    #[test]
-    fn cache_control_1h_allowlist_parses_official_payload_shape() {
-        assert_eq!(
-            prompt_cache_1h_allowlist_from_feature_value(Some(&serde_json::json!({
-                "allowlist": ["repl_main_thread*", "sdk", 7]
-            }))),
-            ["repl_main_thread*", "sdk"]
-        );
-        assert!(
-            prompt_cache_1h_allowlist_from_feature_value(Some(&serde_json::json!({}))).is_empty()
-        );
-        assert!(prompt_cache_1h_allowlist_from_feature_value(None).is_empty());
     }
 
     #[test]

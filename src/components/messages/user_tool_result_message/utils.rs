@@ -201,11 +201,3 @@ pub(crate) fn block_content_text(block: &serde_json::Value) -> String {
         None => String::new(),
     }
 }
-
-pub(crate) fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .to_string()
-}

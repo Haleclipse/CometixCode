@@ -3442,15 +3442,6 @@ fn is_compact_boundary(entry: &serde_json::Value) -> bool {
         && entry.get("subtype").and_then(|v| v.as_str()) == Some(SUBTYPE_COMPACT_BOUNDARY)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max_chars - 3).collect();
-        format!("{truncated}...")
-    }
-}
-
 #[allow(dead_code)]
 pub fn validate_uuid(s: &str) -> bool {
     if s.len() != 36 {

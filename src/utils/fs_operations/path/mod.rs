@@ -2,6 +2,9 @@
 //! Maps to CC utils/fsOperations.ts's node:path dependency; see ORIGIN.md.
 //! Windows lexical corrections and remaining compatibility seams: ORIGIN.md.
 
+// A port of sugar_path 3.0.0 kept whole (see ORIGIN.md); production uses only normalize, try_absolutize and relative, and the rest of the API is exercised by the library's own tests.
+#![cfg_attr(not(test), allow(dead_code))]
+
 mod borrowed;
 mod cwd;
 mod lexical;

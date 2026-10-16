@@ -2158,34 +2158,6 @@ fn parse_stream_assistant_history(
     .ok_or_else(|| format!("stream-json line {line_number} has no assistant message"))
 }
 
-fn parse_stream_json_input(input: &str) -> Result<String, String> {
-    input
-        .lines()
-        .enumerate()
-        .map(
-            |(index, line)| match parse_stream_json_line(line, index + 1)? {
-                StructuredInput::User(user) => Ok(user.text),
-                StructuredInput::Control(_)
-                | StructuredInput::ControlResponse(_)
-                | StructuredInput::ControlCancel(_)
-                | StructuredInput::KeepAlive
-                | StructuredInput::EnvironmentUpdate(_)
-                | StructuredInput::History(_) => Err(format!(
-                    "stream-json line {} is a control message, not user input",
-                    index + 1
-                )),
-            },
-        )
-        .collect::<Result<Vec<_>, _>>()
-        .map(|parts| {
-            parts
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-}
-
 /// CC parses `options.jsonSchema` with a bare `jsonParse` (main.tsx:2776) —
 /// a JSON syntax error throws (our `fail` here is the equivalent), but no
 /// shape or schema validation happens at the CLI boundary: an invalid schema
@@ -2833,7 +2805,6 @@ mod tests {
     #[test]
     fn stream_json_input_extracts_sdk_text_blocks() {
         let input = r#"{"type":"user","uuid":"user-1","timestamp":"2026-01-01T00:00:00Z","message":{"content":[{"type":"text","text":"hello"}]}}"#;
-        assert_eq!(parse_stream_json_input(input).unwrap(), "hello");
         assert!(matches!(
             parse_stream_json_line(input, 1).unwrap(),
             StructuredInput::User(UserInput { text, uuid: Some(uuid), timestamp: Some(_) })

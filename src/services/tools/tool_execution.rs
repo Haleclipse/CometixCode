@@ -1273,54 +1273,6 @@ struct ToolInputSchemaValidationError {
     raw: String,
 }
 
-fn json_type_name(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "boolean",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    }
-}
-
-/// Exact Zod-v4 issue projection for Glob's strict two-field schema.
-/// Exact Zod-v4 issue projection for CC `GrepTool.inputSchema` after its
-/// semantic number/boolean preprocessors have run.
-fn tool_input_schema_error_from_issues(
-    tool_name: &str,
-    issues: Vec<serde_json::Value>,
-    missing: Vec<String>,
-    unexpected: Vec<String>,
-    mismatches: Vec<(String, &'static str, &'static str)>,
-) -> ToolInputSchemaValidationError {
-    let mut parts = missing
-        .into_iter()
-        .map(|parameter| format!("The required parameter `{parameter}` is missing"))
-        .collect::<Vec<_>>();
-    parts.extend(
-        unexpected
-            .into_iter()
-            .map(|parameter| format!("An unexpected parameter `{parameter}` was provided")),
-    );
-    parts.extend(mismatches.into_iter().map(|(parameter, expected, received)| {
-        format!(
-            "The parameter `{parameter}` type is expected as `{expected}` but provided as `{received}`"
-        )
-    }));
-    let raw = serde_json::to_string_pretty(&issues).unwrap_or_default();
-    let formatted = if parts.is_empty() {
-        raw.clone()
-    } else {
-        format!(
-            "{tool_name} failed due to the following {}:\n{}",
-            if parts.len() > 1 { "issues" } else { "issue" },
-            parts.join("\n")
-        )
-    };
-    ToolInputSchemaValidationError { formatted, raw }
-}
-
 /// Run a tool's carrier schema and shape the failure the way CC's gate does:
 /// `formatZodValidationError` for the model-facing copy, the issues dump for
 /// `toolUseResult` (`toolExecution.ts:617,672`). `Ok` is CC's
@@ -1991,11 +1943,6 @@ async fn dynamic_mcp_tool_result(
             format!("<tool_use_error>Error: {error}</tool_use_error>"),
         )),
     }
-}
-
-/// Normalize a path for display (forward slashes on all platforms).
-pub(crate) fn display_path(path: &std::path::Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
 }
 
 /// Terminal (deny/cancel) `tool_result` with official control copy.
@@ -5179,7 +5126,6 @@ mod tests {
                 content: "new".to_string(),
                 structured_patch: Vec::new(),
                 original_file: Some("old".to_string()),
-                read_timestamp_ms: 0,
                 git_diff: Some(crate::utils::git_diff::ToolUseDiff {
                     filename: "src/a.rs".to_string(),
                     status: crate::utils::git_diff::ToolUseDiffStatus::Modified,
@@ -5189,7 +5135,6 @@ mod tests {
                     patch: "@@ -1 +1 @@\n-old\n+new\n".to_string(),
                     repository: Some("owner/repository".to_string()),
                 }),
-                dynamic_skill_dirs: Vec::new(),
             },
         );
         let message = RenderableMessage::user_tool_result(

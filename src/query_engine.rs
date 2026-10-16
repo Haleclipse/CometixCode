@@ -284,11 +284,15 @@ impl QueryEngine {
     }
 
     /// Maps to CC `QueryEngine.ts:1158-1160` `QueryEngine.interrupt()`.
+    // CC public API (QueryEngine.ts:1158-1172); CC has no internal caller either.
+    #[allow(dead_code)]
     pub(crate) fn interrupt(&self) {
         self.control.interrupt();
     }
 
     /// Maps to CC `QueryEngine.ts:1162-1164` `QueryEngine.getMessages()`.
+    // CC public API (QueryEngine.ts:1158-1172); CC has no internal caller either.
+    #[allow(dead_code)]
     pub(crate) fn get_messages(&self) -> &[Message] {
         self.carry
             .as_ref()
@@ -318,6 +322,8 @@ impl QueryEngine {
     }
 
     /// Maps to CC `QueryEngine.ts:1166-1168` `QueryEngine.getReadFileState()`.
+    // CC public API (QueryEngine.ts:1158-1172); CC has no internal caller either.
+    #[allow(dead_code)]
     pub(crate) fn get_read_file_state(
         &self,
     ) -> Vec<crate::utils::query_helpers::ReadFileStateEntry> {
@@ -327,6 +333,8 @@ impl QueryEngine {
     }
 
     /// Maps to CC `QueryEngine.ts:1170-1172` `QueryEngine.getSessionId()`.
+    // CC public API (QueryEngine.ts:1158-1172); CC has no internal caller either.
+    #[allow(dead_code)]
     pub(crate) fn get_session_id(&self) -> String {
         crate::bootstrap::state::get_session_id()
     }
@@ -498,8 +506,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
             .map_err(|error| error.to_string())?,
     );
     let deps = crate::query::deps::ProductionDeps;
-    let submitter =
-        crate::utils::handle_prompt_submit::HandlePromptSubmit::new(deps, commands.clone());
+    let submitter = crate::utils::handle_prompt_submit::HandlePromptSubmit::new(commands.clone());
     let settings = crate::utils::settings::get_settings_with_errors();
     if settings.settings.cleanup_period_days == Some(0) {
         crate::bootstrap::state::set_session_persistence_disabled(true);

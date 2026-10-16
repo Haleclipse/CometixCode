@@ -790,12 +790,6 @@ async fn check_and_refresh_oauth_token_if_needed_impl(force: bool) -> anyhow::Re
     Ok(true)
 }
 
-fn secure_storage_credentials_has_claude_ai_scope(
-    get_env: &impl Fn(&str) -> Option<String>,
-) -> bool {
-    read_claude_ai_credentials_snapshot(get_env).is_some()
-}
-
 pub fn claude_ai_subscription_name(subscription_type: Option<&str>) -> &'static str {
     match subscription_type
         .map(str::trim)

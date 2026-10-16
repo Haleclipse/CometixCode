@@ -98,17 +98,12 @@ pub struct WriteOutput {
     pub(crate) content: String,
     pub(crate) structured_patch: Vec<StructuredDiffHunk>,
     pub(crate) original_file: Option<String>,
-    /// Captured synchronously immediately after the write, before remote Git
-    /// diff awaits, matching CC's `readFileState.set(...timestamp)` ordering.
-    pub(crate) read_timestamp_ms: i64,
     pub(crate) git_diff: Option<crate::utils::git_diff::ToolUseDiff>,
-    pub(crate) dynamic_skill_dirs: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct WriteErrorOutput {
     pub(crate) content: String,
-    pub(crate) dynamic_skill_dirs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,14 +239,10 @@ fn make_error(message: impl Into<String>, _start: Instant) -> ToolResult {
     }
 }
 
-fn make_error_after_discovery(
-    message: impl Into<String>,
-    dynamic_skill_dirs: Vec<String>,
-) -> ToolResult {
+fn make_error_after_discovery(message: impl Into<String>) -> ToolResult {
     ToolResult {
         data: ToolOutput::WriteError(WriteErrorOutput {
             content: format!("<tool_use_error>{}</tool_use_error>", message.into()),
-            dynamic_skill_dirs,
         }),
         new_messages: Vec::new(),
     }
@@ -503,22 +494,18 @@ impl ToolCall for FileWriteTool {
             {
                 return make_error_after_discovery(
                     "File has been unexpectedly modified. Read it again before attempting to write it.",
-                    dynamic_skill_dirs,
                 );
             }
             // DEVIATION(SECURITY): CC writes through to the special file.
             if is_non_regular_existing_path(&write_target) {
-                return make_error_after_discovery(
-                    "Cannot write to a non-regular file.",
-                    dynamic_skill_dirs,
-                );
+                return make_error_after_discovery("Cannot write to a non-regular file.");
             }
             if let Err(error) = crate::utils::fs_operations::get_fs_implementation().mkdir(
                 write_target
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new(".")), None,
             ).await {
-                return make_error_after_discovery(error.to_string(), dynamic_skill_dirs);
+                return make_error_after_discovery(error.to_string());
             }
 
             if crate::utils::file_history::file_history_enabled() {
@@ -544,7 +531,6 @@ impl ToolCall for FileWriteTool {
             if critical_write_target != write_target {
                 return make_error_after_discovery(
                     "File has been unexpectedly modified. Read it again before attempting to write it.",
-                    dynamic_skill_dirs,
                 );
             }
             let write_target = critical_write_target;
@@ -556,10 +542,7 @@ impl ToolCall for FileWriteTool {
                         (None, crate::utils::file_read::FileEncoding::Utf8)
                     }
                     Err(error) => {
-                        return make_error_after_discovery(
-                            error.to_string(),
-                            dynamic_skill_dirs,
-                        );
+                        return make_error_after_discovery(error.to_string());
                     }
                 };
 
@@ -571,16 +554,12 @@ impl ToolCall for FileWriteTool {
                     match crate::utils::file::get_file_modification_time_result(&write_target) {
                         Ok(timestamp) => timestamp,
                         Err(error) => {
-                            return make_error_after_discovery(
-                                error.to_string(),
-                                dynamic_skill_dirs,
-                            );
+                            return make_error_after_discovery(error.to_string());
                         }
                     };
                 let Some(original_read_state) = context.read_file_state.get(&full_path) else {
                     return make_error_after_discovery(
                         "File has been unexpectedly modified. Read it again before attempting to write it.",
-                        dynamic_skill_dirs,
                     );
                 };
                 if current_mtime > original_read_state.timestamp_ms.unwrap_or(0) {
@@ -591,7 +570,6 @@ impl ToolCall for FileWriteTool {
                     {
                         return make_error_after_discovery(
                             "File has been unexpectedly modified. Read it again before attempting to write it.",
-                            dynamic_skill_dirs,
                         );
                     }
                 }
@@ -603,7 +581,7 @@ impl ToolCall for FileWriteTool {
                 encoding,
                 crate::utils::file_read::LineEndingType::Lf,
             ) {
-                return make_error_after_discovery(error.to_string(), dynamic_skill_dirs);
+                return make_error_after_discovery(error.to_string());
             }
 
             // Maps to: CC `FileWriteTool.ts:308-326` — the whole LSP block,
@@ -669,10 +647,7 @@ impl ToolCall for FileWriteTool {
                 match crate::utils::file::get_file_modification_time_result(&write_target) {
                     Ok(timestamp) => timestamp,
                     Err(error) => {
-                        return make_error_after_discovery(
-                            error.to_string(),
-                            dynamic_skill_dirs,
-                        );
+                        return make_error_after_discovery(error.to_string());
                     }
                 };
             // Maps to: CC `FileWriteTool.ts:332-338` source-position
@@ -740,9 +715,7 @@ impl ToolCall for FileWriteTool {
                     content: input.content,
                     structured_patch,
                     original_file,
-                    read_timestamp_ms,
                     git_diff,
-                    dynamic_skill_dirs,
                 }),
                 new_messages: Vec::new(),
             }
@@ -927,22 +900,19 @@ mod tests {
         ));
         let path = root.join("nested/new.txt");
         let request = request(&path, "hello\n");
+        let context = ToolUseContext::default();
         let result = FileWriteTool
-            .call(
-                &request.input,
-                &request,
-                &ToolUseContext::default(),
-                None,
-                None,
-                None,
-            )
+            .call(&request.input, &request, &context, None, None, None)
             .await;
         let ToolOutput::Write(output) = result.data else {
             panic!("expected Write output")
         };
         assert_eq!(output.kind, WriteOutputKind::Create);
         assert_eq!(
-            Some(output.read_timestamp_ms),
+            context
+                .read_file_state
+                .get(&path)
+                .and_then(|entry| entry.timestamp_ms),
             crate::utils::file::get_file_modification_time(&path)
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
@@ -1493,9 +1463,7 @@ mod tests {
                 content: content.to_string(),
                 structured_patch: Vec::new(),
                 original_file: None,
-                read_timestamp_ms: 0,
                 git_diff: None,
-                dynamic_skill_dirs: Vec::new(),
             })
         };
         let eleven_lines = (0..11)

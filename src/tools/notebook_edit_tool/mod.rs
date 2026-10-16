@@ -138,11 +138,13 @@ pub struct Output {
 /// Validation runs at the shared pre-hook gate; this function performs the
 /// file read/JSON mutation/write and returns the official output shape,
 /// including error-as-data behavior.
+#[cfg(test)]
 pub(crate) fn notebook_edit_output(args: &serde_json::Value) -> Output {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     notebook_edit_output_with_cwd(args, &cwd)
 }
 
+#[cfg(test)]
 fn notebook_edit_output_with_cwd(args: &serde_json::Value, cwd: &std::path::Path) -> Output {
     notebook_edit_output_with_target(args, cwd, None, None)
 }

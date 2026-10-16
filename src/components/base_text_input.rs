@@ -85,14 +85,6 @@ fn local_highlights(highlights: &[TextHighlight], start: usize, end: usize) -> V
         .collect()
 }
 
-fn rendered_value(lines: &[RenderedLine]) -> String {
-    lines
-        .iter()
-        .map(|line| format!("{}{}{}", line.before, line.cursor, line.after))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Maps to: CC `components/BaseTextInput.tsx#BaseTextInput`.
 #[component]
 pub fn BaseTextInput(
@@ -395,25 +387,6 @@ mod tests {
                 .cursor_declaration()
                 .is_none_or(|declaration| !declaration.visible),
             "no visible physical cursor while blurred"
-        );
-    }
-
-    #[test]
-    fn rendered_value_joins_rendered_lines_like_base_input_state() {
-        assert_eq!(
-            rendered_value(&[
-                RenderedLine {
-                    before: "a".to_string(),
-                    cursor: "b".to_string(),
-                    after: "c".to_string(),
-                },
-                RenderedLine {
-                    before: "d".to_string(),
-                    cursor: String::new(),
-                    after: "e".to_string(),
-                },
-            ]),
-            "abc\nde"
         );
     }
 }

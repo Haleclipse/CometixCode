@@ -89,16 +89,6 @@ pub(crate) fn pending_mcp_server_names(
         .collect()
 }
 
-/// Search deferred tools by select:/keyword query.
-/// Maps to: CC `tools/ToolSearchTool/ToolSearchTool.ts` `call` (:328).
-pub(crate) fn tool_search_output(input: &serde_json::Value) -> ToolSearchOutput {
-    tool_search_output_from_tools_and_mcp_state(
-        input,
-        &crate::tools::get_all_base_tools(),
-        &crate::state::app_state_store::McpState::default(),
-    )
-}
-
 /// Maps to: CC `ToolSearchTool.call(input, { options: { tools }, getAppState })`.
 pub(crate) fn tool_search_output_from_tools_and_mcp_state(
     input: &serde_json::Value,

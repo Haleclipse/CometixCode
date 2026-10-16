@@ -1100,12 +1100,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "anthropic_internal")]
     #[derive(Clone, Debug)]
     struct SingleToolBoundaryDeps {
         name: &'static str,
         input: serde_json::Value,
     }
 
+    #[cfg(feature = "anthropic_internal")]
     impl crate::query::deps::QueryDeps for SingleToolBoundaryDeps {
         fn call_model(
             &self,
@@ -1138,12 +1140,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "anthropic_internal")]
     #[derive(Clone, Debug)]
     struct CowThenBoundaryDeps {
         file_path: String,
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    #[cfg(feature = "anthropic_internal")]
     impl crate::query::deps::QueryDeps for CowThenBoundaryDeps {
         fn call_model(
             &self,
@@ -1190,6 +1194,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "anthropic_internal")]
     async fn run_single_tool_boundary(
         name: &'static str,
         input: serde_json::Value,

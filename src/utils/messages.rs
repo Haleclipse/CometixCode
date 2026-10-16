@@ -1738,19 +1738,6 @@ fn remove_tag_section(content: &str, tag: &str) -> String {
     result
 }
 
-// ─── Tool-use lookup for transcript rendering ────────────────────────────
-// Maps to: CC `utils/messages.ts` `buildMessageLookups` (:1170) —
-// `MessageLookups.toolUseByToolUseID` entry shape used to resolve a
-// `tool_result` back to its originating tool_use.
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ToolUseLookup {
-    pub(crate) tool_name: String,
-    pub(crate) input: Option<serde_json::Value>,
-}
-
-pub(crate) type ToolUseLookups = std::collections::HashMap<String, ToolUseLookup>;
-
 /// Maps to: CC `utils/messages.ts:2861-2871` `getUserMessageText`.
 pub fn get_user_message_text(message: &crate::types::message::UserMessage) -> Option<String> {
     let text = message

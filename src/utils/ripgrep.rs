@@ -66,6 +66,8 @@ struct RipgrepAvailability {
     working: bool,
     #[allow(dead_code)]
     last_tested_ms: u128,
+    // Written like CC's ripgrepStatus.config (ripgrep.ts:525-529), which CC never reads either.
+    #[allow(dead_code)]
     config: RipgrepConfig,
 }
 

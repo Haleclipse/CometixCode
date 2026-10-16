@@ -2348,26 +2348,6 @@ mod tests {
         }
     }
 
-    fn claude_ai_proxy_config(id: Option<&str>) -> ScopedMcpServerConfig {
-        ScopedMcpServerConfig {
-            name: None,
-            scope: ConfigScope::ClaudeAi,
-            transport: Transport::ClaudeAiProxy,
-            command: None,
-            args: Vec::new(),
-            env: std::collections::BTreeMap::new(),
-            url: Some("https://mcp-proxy.anthropic.com/v1/mcp/mcpsrv_1".to_string()),
-            headers: std::collections::BTreeMap::new(),
-            headers_helper: None,
-            oauth: None,
-            ide_running_in_windows: None,
-            ide_name: None,
-            auth_token: None,
-            id: id.map(ToOwned::to_owned),
-            plugin_source: None,
-        }
-    }
-
     fn with_isolated_config(test: impl FnOnce(&std::path::Path)) {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let temp_dir =

@@ -237,10 +237,6 @@ fn linkify_issue_references(text: &str) -> String {
         .into_owned()
 }
 
-fn normalize_inline_text(text: &str) -> String {
-    text.trim().to_string()
-}
-
 pub fn markdown_to_lines(content: &str) -> Vec<MarkdownLine> {
     markdown_to_lines_with_width(content, DEFAULT_MARKDOWN_WIDTH)
 }
@@ -766,10 +762,6 @@ fn strip_ansi_for_width(input: &str) -> String {
     out
 }
 
-fn display_width_ansi(input: &str) -> usize {
-    UnicodeWidthStr::width(strip_ansi_for_width(input).as_str())
-}
-
 fn ansi_foreground_sequence(color: Color) -> String {
     match color {
         Color::Reset => "\x1b[39m".to_string(),
@@ -1217,7 +1209,10 @@ mod tests {
         let input = "| Col |\n| --- |\n| \x1b[31mred\x1b[0m |";
         let lines = markdown_to_lines_with_width(input, 80);
         assert_eq!(strip_ansi_for_width(&lines[3].text), "│ red │");
-        assert_eq!(display_width_ansi(&lines[3].text), 7);
+        assert_eq!(
+            crate::components::markdown_table::display_width_ansi(&lines[3].text),
+            7
+        );
     }
 
     #[test]

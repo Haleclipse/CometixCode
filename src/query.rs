@@ -552,6 +552,7 @@ where
     }
 }
 
+#[cfg(test)]
 async fn run_query_actor<D>(
     params: QueryParams,
     deps: D,
@@ -4910,15 +4911,6 @@ fn assistant_message_for_tool_use<'a>(
     })
 }
 
-fn tool_use_block_by_id<'a>(
-    tool_use_blocks: &'a [crate::types::message::ToolUseBlock],
-    tool_use_id: &str,
-) -> Option<&'a crate::types::message::ToolUseBlock> {
-    tool_use_blocks
-        .iter()
-        .find(|tool_use| tool_use.id.0 == tool_use_id)
-}
-
 fn model_tool_result_tool_use_id(
     user_message: &crate::types::message::UserMessage,
 ) -> Option<String> {
@@ -5387,15 +5379,6 @@ fn tool_use_description_for_current_transcript(
         crate::components::messages::user_tool_result_message::utils::ToolRenderOptions::default(),
     )
     .unwrap_or_default()
-}
-
-fn tool_use_input_from_transcript_summary(tool_name: &str, description: &str) -> serde_json::Value {
-    match tool_name {
-        "Bash" | "PowerShell" => serde_json::json!({ "command": description }),
-        "Read" => serde_json::json!({ "file_path": description }),
-        _ => serde_json::from_str(description)
-            .unwrap_or_else(|_| serde_json::json!({ "summary": description })),
-    }
 }
 
 /// C3c-3: transcript user rows carry their whole model `UserMessage` —
@@ -5928,16 +5911,6 @@ mod tests {
 
     /// A2.3 test extractors: rows carry the real `AssistantMessage`; these read
     /// the row's first non-identity block the way the renderer does.
-    fn row_assistant_text(message: &RenderableMessage) -> Option<&str> {
-        match &message.kind {
-            RenderableMessageKind::Assistant { message } => match message.first_content_block() {
-                Some(AssistantContent::Text(text)) => Some(text.as_str()),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     fn row_assistant_tool_use(
         message: &RenderableMessage,
     ) -> Option<&crate::types::message::ToolUseBlock> {
@@ -5948,18 +5921,6 @@ mod tests {
             },
             _ => None,
         }
-    }
-
-    fn row_is_api_error(message: &RenderableMessage) -> bool {
-        matches!(
-            &message.kind,
-            RenderableMessageKind::Assistant { message, .. }
-                if message.content.iter().any(|block| matches!(
-                    block,
-                    AssistantContent::MessageIdentity(identity)
-                        if identity.is_api_error_message
-                ))
-        )
     }
 
     /// Test extractors: user rows carry the real `UserMessage`; these read

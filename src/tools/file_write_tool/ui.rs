@@ -578,8 +578,7 @@ fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
 /// The Rust stand-in for CC's `outputSchema.safeParse(toolUseResult)`
 /// (`UserToolSuccessMessage.tsx:80`): `type` is a strict two-value enum,
 /// `originalFile` is required-but-nullable, `gitDiff` optional
-/// (`FileWriteTool.ts:68-89`). The Rust transport fields never ride the wire
-/// and reconstruct empty.
+/// (`FileWriteTool.ts:68-89`).
 pub(crate) fn parse_output(
     value: &serde_json::Value,
 ) -> Option<crate::tools::file_write_tool::WriteOutput> {
@@ -603,14 +602,12 @@ pub(crate) fn parse_output(
             serde_json::Value::String(original) => Some(original.clone()),
             _ => return None,
         },
-        read_timestamp_ms: 0,
         git_diff: match map.get("gitDiff") {
             None => None,
             Some(diff) => Some(crate::utils::git_diff::ToolUseDiff::from_official_json(
                 diff,
             )?),
         },
-        dynamic_skill_dirs: Vec::new(),
     })
 }
 

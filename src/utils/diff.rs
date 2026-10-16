@@ -164,17 +164,6 @@ pub(crate) fn simple_diff_lines(old: &str, new: &str) -> Vec<String> {
         .collect()
 }
 
-/// Wrap diff lines into a whole-input hunk for legacy callers.
-pub(crate) fn simple_diff_hunk(old: &str, new: &str, lines: &[String]) -> StructuredDiffHunk {
-    StructuredDiffHunk {
-        old_start: 1,
-        old_lines: old.lines().count(),
-        new_start: 1,
-        new_lines: new.lines().count(),
-        lines: lines.to_vec(),
-    }
-}
-
 #[derive(Clone, Debug)]
 struct DiffComponent {
     count: usize,

@@ -6,6 +6,7 @@
 //! `showFastModeNotice` from AppState, plus official `handleSelect` /
 //! `handleCancel` copy and `mainLoopModel` writes.
 
+#[cfg(test)]
 use crate::components::custom_select::SelectOptionData;
 #[cfg(test)]
 use crate::components::model_picker::displayed_effort;
@@ -110,6 +111,7 @@ fn apply_wrapper_model_state(store: &AppStore, model: Option<String>, is_fast_mo
     });
 }
 
+#[cfg(test)]
 fn handle_select_output(option: &SelectOptionData, effort: Option<ModelEffortLevel>) -> String {
     handle_select_message(selected_model_value(&option.value), effort, false)
 }

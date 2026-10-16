@@ -234,6 +234,7 @@ fn build_system_context_with_cache_breaker(
     context
 }
 
+#[cfg(not(test))]
 fn get_git_status() -> Option<String> {
     // Maps to CC `context.ts` `getGitStatus()`.
     if run_git(["rev-parse", "--is-inside-work-tree"])? != "true" {
@@ -271,6 +272,7 @@ fn get_git_status() -> Option<String> {
     Some(parts.join("\n\n"))
 }
 
+#[cfg(not(test))]
 fn run_git<const N: usize>(args: [&str; N]) -> Option<String> {
     let mut command = std::process::Command::new(crate::utils::git::git_exe());
     // CC inherits process.env (execFileNoThrow); the carrier is its counterpart.

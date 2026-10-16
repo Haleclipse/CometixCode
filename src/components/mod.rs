@@ -70,7 +70,6 @@ pub mod invalid_settings_dialog;
 pub mod keybinding_warnings;
 pub mod language_picker;
 pub mod log_selector;
-pub mod logo;
 pub mod logo_v2;
 pub mod lsp_recommendation;
 pub mod managed_settings_security_dialog;

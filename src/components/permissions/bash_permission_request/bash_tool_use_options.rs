@@ -9,7 +9,7 @@
 use crate::components::custom_select::SelectOptionData;
 use crate::components::permissions::shell_permission_helpers::generate_shell_suggestions_label;
 use crate::tools::bash_tool::tool_name::BASH_TOOL_NAME;
-use crate::types::permissions::{PermissionRuleValue, PermissionUpdate};
+use crate::types::permissions::PermissionUpdate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BashToolUseOptionValue {
@@ -143,16 +143,6 @@ fn description_already_exists(description: &str, existing_descriptions: &[String
     existing_descriptions
         .iter()
         .any(|existing| existing.to_lowercase().trim_end() == normalized)
-}
-
-fn suggestion_rules(suggestions: &[PermissionUpdate]) -> Vec<&PermissionRuleValue> {
-    suggestions
-        .iter()
-        .flat_map(|suggestion| match suggestion {
-            PermissionUpdate::AddRules { rules, .. } => rules.iter().collect::<Vec<_>>(),
-            _ => Vec::new(),
-        })
-        .collect()
 }
 
 fn has_non_bash_suggestions(suggestions: &[PermissionUpdate]) -> bool {

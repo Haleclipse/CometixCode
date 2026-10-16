@@ -4301,7 +4301,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
     let prompt_submit = hooks.use_const({
         let commands = commands.clone();
-        move || HandlePromptSubmit::new(production_deps(), commands)
+        move || HandlePromptSubmit::new(commands)
     });
     // Maps to: CC `REPL.tsx` `useScheduledTasks` — session cron scheduler core.
     let cron_scheduler = hooks.use_const(|| {

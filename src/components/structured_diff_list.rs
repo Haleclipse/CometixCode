@@ -49,6 +49,7 @@ pub fn structured_diff_list_lines(
     )
 }
 
+#[cfg(test)]
 fn lines_to_text(lines: &[ToolRenderLine]) -> String {
     lines
         .iter()

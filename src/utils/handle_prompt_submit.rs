@@ -13,6 +13,7 @@ use super::process_user_input::{
     ProcessInputMode, ProcessUserInputBaseResult, ProcessUserInputParams, process_user_input,
 };
 use crate::commands::Command;
+#[cfg(test)]
 use crate::query::deps::QueryDeps;
 #[cfg(test)]
 use crate::query::query;
@@ -130,18 +131,17 @@ pub struct HandlePromptSubmitResult {
 
 /// Rust holder for official `handlePromptSubmit(...)` dependencies.
 /// The upstream implementation is a function that closes over React setters and
-/// `QueryGuard`. Rust keeps the query deps in this small value so iocraft hooks
-/// can store it with `use_const` and clone it cheaply across renders.
+/// `QueryGuard`. Rust keeps the command list in this small value so iocraft
+/// hooks can store it with `use_const` and clone it cheaply across renders.
 #[derive(Clone, Debug)]
-pub struct HandlePromptSubmit<D> {
-    deps: D,
+pub struct HandlePromptSubmit {
     /// Maps to CC `handlePromptSubmit` `BaseExecutionParams.commands`.
     commands: Arc<Vec<Command>>,
 }
 
-impl<D: QueryDeps> HandlePromptSubmit<D> {
-    pub fn new(deps: D, commands: Arc<Vec<Command>>) -> Self {
-        Self { deps, commands }
+impl HandlePromptSubmit {
+    pub fn new(commands: Arc<Vec<Command>>) -> Self {
+        Self { commands }
     }
 
     /// Legacy/mock synchronous prompt path retained for unit tests only.
@@ -149,7 +149,11 @@ impl<D: QueryDeps> HandlePromptSubmit<D> {
     /// `submit_prompt_deferred_query(...)` and then `spawn_query(...)` so the
     /// SDK/main path never waits on `Vec<PendingQueryMessage>`.
     #[cfg(test)]
-    pub async fn submit_prompt(&self, input: String) -> HandlePromptSubmitResult {
+    pub async fn submit_prompt(
+        &self,
+        deps: &impl QueryDeps,
+        input: String,
+    ) -> HandlePromptSubmitResult {
         let turn_id = Uuid::new_v4().to_string();
         let token_budget = parse_token_budget(&input);
         let tool_use_context = crate::tool::ToolUseContext::default();
@@ -182,7 +186,7 @@ impl<D: QueryDeps> HandlePromptSubmit<D> {
         });
         let pending = query_params
             .as_ref()
-            .map(|params| query(&self.deps, params))
+            .map(|params| query(deps, params))
             .unwrap_or_default();
 
         HandlePromptSubmitResult {
@@ -606,7 +610,7 @@ mod tests {
         context.debug = true;
         context.custom_system_prompt = Some("retained full context".into());
         context.agent_id = Some(session.into());
-        let handler = HandlePromptSubmit::new(TestQueryDeps, Arc::new(Vec::new()));
+        let handler = HandlePromptSubmit::new(Arc::new(Vec::new()));
         let blocked = handler
             .complete_local_command_deferred_query(
                 "/allowed-tools".into(),
@@ -657,11 +661,12 @@ mod tests {
         // run — and would spawn them.
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
-        let handler = HandlePromptSubmit::new(
-            TestQueryDeps,
-            std::sync::Arc::new(crate::commands::declared_commands_for_tests()),
-        );
-        let result = handler.submit_prompt("hello".to_string()).await;
+        let handler = HandlePromptSubmit::new(std::sync::Arc::new(
+            crate::commands::declared_commands_for_tests(),
+        ));
+        let result = handler
+            .submit_prompt(&TestQueryDeps, "hello".to_string())
+            .await;
 
         assert!(result.should_query);
         assert!(matches!(
@@ -684,10 +689,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn handle_prompt_submit_deferred_query_carries_parsed_token_budget() {
-        let handler = HandlePromptSubmit::new(
-            TestQueryDeps,
-            std::sync::Arc::new(crate::commands::declared_commands_for_tests()),
-        );
+        let handler = HandlePromptSubmit::new(std::sync::Arc::new(
+            crate::commands::declared_commands_for_tests(),
+        ));
         let mut permission_context = ToolPermissionContext::default();
         permission_context.mode = crate::types::permissions::PermissionMode::Plan;
         let result = handler
@@ -716,10 +720,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn processed_prompt_allowed_tools_match_official_on_query_transport() {
-        let handler = HandlePromptSubmit::new(
-            TestQueryDeps,
-            std::sync::Arc::new(crate::commands::declared_commands_for_tests()),
-        );
+        let handler = HandlePromptSubmit::new(std::sync::Arc::new(
+            crate::commands::declared_commands_for_tests(),
+        ));
         let processed = ProcessUserInputBaseResult {
             messages: vec![RenderableMessage::user_block(
                 "cmd-1",
@@ -757,11 +760,12 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn handle_prompt_submit_slash_command_does_not_query() {
-        let handler = HandlePromptSubmit::new(
-            TestQueryDeps,
-            std::sync::Arc::new(crate::commands::declared_commands_for_tests()),
-        );
-        let result = handler.submit_prompt("/config".to_string()).await;
+        let handler = HandlePromptSubmit::new(std::sync::Arc::new(
+            crate::commands::declared_commands_for_tests(),
+        ));
+        let result = handler
+            .submit_prompt(&TestQueryDeps, "/config".to_string())
+            .await;
 
         assert!(!result.should_query);
         assert!(result.pending.is_empty());
@@ -778,10 +782,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn handle_prompt_submit_full_context_reaches_local_command_callbacks() {
-        let handler = HandlePromptSubmit::new(
-            TestQueryDeps,
-            std::sync::Arc::new(crate::commands::declared_commands_for_tests()),
-        );
+        let handler = HandlePromptSubmit::new(std::sync::Arc::new(
+            crate::commands::declared_commands_for_tests(),
+        ));
         let context = crate::tool::ToolUseContext::default().with_messages(vec![
             crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
@@ -815,10 +818,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn handle_prompt_submit_plan_description_copies_prepared_mode_into_query_context() {
-        let handler = HandlePromptSubmit::new(
-            TestQueryDeps,
-            std::sync::Arc::new(crate::commands::declared_commands_for_tests()),
-        );
+        let handler = HandlePromptSubmit::new(std::sync::Arc::new(
+            crate::commands::declared_commands_for_tests(),
+        ));
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
@@ -848,11 +850,12 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn handle_prompt_submit_unknown_slash_command_does_not_query() {
-        let handler = HandlePromptSubmit::new(
-            TestQueryDeps,
-            std::sync::Arc::new(crate::commands::declared_commands_for_tests()),
-        );
-        let result = handler.submit_prompt("/unknown-command".to_string()).await;
+        let handler = HandlePromptSubmit::new(std::sync::Arc::new(
+            crate::commands::declared_commands_for_tests(),
+        ));
+        let result = handler
+            .submit_prompt(&TestQueryDeps, "/unknown-command".to_string())
+            .await;
 
         assert!(!result.should_query);
         assert!(result.pending.is_empty());

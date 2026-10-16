@@ -6,7 +6,7 @@
 //! `Message` → `components/messages/*`.
 
 use super::design_system::divider::Divider;
-use super::logo::Logo;
+use super::logo_v2::logo_v2::Logo;
 use super::message_row::{MessageRow, message_row_static_memo_key};
 use super::messages::StreamingAssistantTextMessage;
 use super::status_notices::StatusNotices;
@@ -72,14 +72,12 @@ pub(crate) struct MessagesRenderSlice {
 }
 
 impl MessagesRenderSlice {
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.end.saturating_sub(self.start)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
+    #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = &RenderableMessage> {
         self.messages[self.start..self.end].iter()
     }

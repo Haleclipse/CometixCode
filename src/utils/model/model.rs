@@ -489,14 +489,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
-    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |key| {
-            pairs
-                .iter()
-                .find_map(|(name, value)| (*name == key).then(|| (*value).to_string()))
-        }
-    }
-
     /// Maps to: CC `isOpus1mMergeEnabled()` (`utils/model/model.ts`). Every
     /// input is process state at the source, so the test drives process state.
     ///

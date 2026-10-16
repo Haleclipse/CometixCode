@@ -45,6 +45,7 @@ impl JsonlWriter {
     }
 
     /// Maps to: CC `utils/errorLogSink.ts:56` delegated `flush`.
+    #[cfg(test)]
     fn flush(&self) -> io::Result<()> {
         self.writer.flush()
     }

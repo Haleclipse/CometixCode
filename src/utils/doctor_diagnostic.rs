@@ -459,23 +459,6 @@ fn normalize_path_text(path: &Path) -> String {
         .to_string()
 }
 
-fn which_in_path(binary: &str) -> Option<String> {
-    let path = crate::utils::process_env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate.display().to_string());
-        }
-        if cfg!(target_os = "windows") {
-            let candidate = dir.join(format!("{binary}.exe"));
-            if candidate.is_file() {
-                return Some(candidate.display().to_string());
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

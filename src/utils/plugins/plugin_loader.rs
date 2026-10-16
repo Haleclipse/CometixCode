@@ -2458,6 +2458,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn merge_plugin_sources_drops_managed_session_plugins_and_preserves_precedence() {
         let session_alpha = test_loaded_plugin("alpha", "alpha@inline", true);
         let session_beta = test_loaded_plugin("beta", "beta@inline", true);

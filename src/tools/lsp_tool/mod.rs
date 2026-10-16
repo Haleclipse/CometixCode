@@ -75,67 +75,10 @@ pub(crate) struct Output {
     pub(crate) file_count: Option<usize>,
 }
 
-/// Maps to: CC `tools/LSPTool/LSPTool.ts` `validateInput(...)` return shape.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LspValidationResult {
-    pub(crate) result: bool,
-    pub(crate) message: Option<String>,
-    pub(crate) error_code: Option<u32>,
-}
-
-impl LspValidationResult {
-    fn ok() -> Self {
-        Self {
-            result: true,
-            message: None,
-            error_code: None,
-        }
-    }
-
-    fn error(message: impl Into<String>, error_code: u32) -> Self {
-        Self {
-            result: false,
-            message: Some(message.into()),
-            error_code: Some(error_code),
-        }
-    }
-}
-
 fn is_unc_path_for_lsp(path: &str) -> bool {
     // Maps to: CC `validateInput(...)` UNC guard that avoids filesystem access
     // for paths beginning with `\\` or `//` to prevent NTLM credential leaks.
     path.starts_with("\\\\") || path.starts_with("//")
-}
-
-/// Maps to: CC `tools/LSPTool/LSPTool.ts` `validateInput(...)`.
-pub(crate) async fn validate_lsp_input(
-    input: &serde_json::Value,
-    cwd: &std::path::Path,
-) -> LspValidationResult {
-    let parsed = match schemas::parse_lsp_tool_input(input) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            return LspValidationResult::error(format!("Invalid input: {error}"), 3);
-        }
-    };
-    if is_unc_path_for_lsp(&parsed.file_path) {
-        return LspValidationResult::ok();
-    }
-    let absolute_path = expand_lsp_file_path(&parsed.file_path, cwd);
-    if is_unc_path_for_lsp(&absolute_path) {
-        return LspValidationResult::ok();
-    }
-    match tokio::fs::metadata(&absolute_path).await {
-        Ok(metadata) if metadata.is_file() => LspValidationResult::ok(),
-        Ok(_) => LspValidationResult::error(format!("Path is not a file: {}", parsed.file_path), 2),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            LspValidationResult::error(format!("File does not exist: {}", parsed.file_path), 1)
-        }
-        Err(error) => LspValidationResult::error(
-            format!("Cannot access file: {}. {error}", parsed.file_path),
-            4,
-        ),
-    }
 }
 
 /// Maps to: CC `tools/LSPTool/LSPTool.ts` `call` fallback/error output
@@ -561,6 +504,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn lsp_validate_input_matches_official_file_checks_and_unc_bypass() {
+        use crate::tool::ToolCall;
+
         let temp_dir = std::env::temp_dir().join(format!(
             "cometix-lsp-validate-{}",
             std::time::SystemTime::now()
@@ -571,6 +516,9 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
         let file_path = temp_dir.join("main.rs");
         std::fs::write(&file_path, "fn main() {}\n").unwrap();
+        let context =
+            crate::tool::ToolUseContext::default().with_cwd_override(Some(temp_dir.clone()));
+        let tool = super::LspTool;
         let valid = serde_json::json!({
             "operation": "hover",
             "filePath": file_path,
@@ -578,8 +526,8 @@ mod tests {
             "character": 1,
         });
         assert_eq!(
-            super::validate_lsp_input(&valid, &temp_dir).await,
-            super::LspValidationResult::ok()
+            tool.validate_input(&valid, &context),
+            crate::tool::ValidationResult::Ok
         );
 
         let missing = serde_json::json!({
@@ -588,15 +536,11 @@ mod tests {
             "line": 1,
             "character": 1,
         });
-        let missing_result = super::validate_lsp_input(&missing, &temp_dir).await;
-        assert!(!missing_result.result);
-        assert_eq!(missing_result.error_code, Some(1));
-        assert!(
-            missing_result
-                .message
-                .unwrap()
-                .contains("File does not exist")
-        );
+        assert!(matches!(
+            tool.validate_input(&missing, &context),
+            crate::tool::ValidationResult::Error { ref message, error_code: 1 }
+                if message.contains("File does not exist")
+        ));
 
         let dir_input = serde_json::json!({
             "operation": "hover",
@@ -604,10 +548,11 @@ mod tests {
             "line": 1,
             "character": 1,
         });
-        let dir_result = super::validate_lsp_input(&dir_input, &temp_dir).await;
-        assert!(!dir_result.result);
-        assert_eq!(dir_result.error_code, Some(2));
-        assert!(dir_result.message.unwrap().contains("Path is not a file"));
+        assert!(matches!(
+            tool.validate_input(&dir_input, &context),
+            crate::tool::ValidationResult::Error { ref message, error_code: 2 }
+                if message.contains("Path is not a file")
+        ));
 
         let invalid = serde_json::json!({
             "operation": "rename",
@@ -615,10 +560,11 @@ mod tests {
             "line": 1,
             "character": 1,
         });
-        let invalid_result = super::validate_lsp_input(&invalid, &temp_dir).await;
-        assert!(!invalid_result.result);
-        assert_eq!(invalid_result.error_code, Some(3));
-        assert!(invalid_result.message.unwrap().contains("Invalid input"));
+        assert!(matches!(
+            tool.validate_input(&invalid, &context),
+            crate::tool::ValidationResult::Error { ref message, error_code: 3 }
+                if message.contains("Invalid input")
+        ));
 
         let unc = serde_json::json!({
             "operation": "hover",
@@ -627,8 +573,8 @@ mod tests {
             "character": 1,
         });
         assert_eq!(
-            super::validate_lsp_input(&unc, &temp_dir).await,
-            super::LspValidationResult::ok()
+            tool.validate_input(&unc, &context),
+            crate::tool::ValidationResult::Ok
         );
         let _ = std::fs::remove_dir_all(
             valid["filePath"]
@@ -805,10 +751,6 @@ mod tests {
         assert_eq!(
             tool.validate_input(&args, &context),
             crate::tool::ValidationResult::Ok
-        );
-        assert_eq!(
-            super::validate_lsp_input(&args, &context.effective_cwd()).await,
-            super::LspValidationResult::ok()
         );
         assert_eq!(
             super::expand_lsp_file_path("src/main.rs", &context.effective_cwd()),
