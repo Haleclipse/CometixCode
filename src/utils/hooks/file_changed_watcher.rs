@@ -250,8 +250,11 @@ pub async fn on_cwd_changed_for_hooks_with_config(
         state.current_cwd = new_cwd.to_string();
     }
 
-    // CC calls `clearCwdEnvFiles()` here. `sessionEnvironment.ts` is not ported
-    // yet, so this remains a documented no-op until env-file support exists.
+    // SEAM: CC calls `clearCwdEnvFiles()` here (`fileChangedWatcher.ts:147`).
+    // `session_environment::clear_cwd_env_files` exists but is not called yet;
+    // it is wired together with the rest of this module, which has no
+    // production caller — `utils/shell/mod.rs` runs the cwd hooks directly
+    // instead of going through `on_cwd_changed_for_hooks`.
     let result = execute_cwd_changed_hooks_with_config(
         config,
         old_cwd,

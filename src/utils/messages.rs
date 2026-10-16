@@ -613,10 +613,7 @@ pub fn history_model_message_count(entries: &[crate::types::message::HistoryEntr
 /// - Envelope-isMeta rows never render (:4663-4674) — the Rust discriminant
 ///   carrier for the envelope's `isMeta` is the Meta* block family — except
 ///   channel-origin messages under CC's `feature('KAIROS') ||
-///   feature('KAIROS_CHANNELS')` gate (:4666-4672). Rust carries only the
-///   KAIROS build flag (`FeatureFlag::Kairos`); KAIROS_CHANNELS has no Rust
-///   flag yet, and both are off in this build, so the observable behavior
-///   matches.
+///   feature('KAIROS_CHANNELS')` gate (:4666-4672).
 /// - `isVisibleInTranscriptOnly` rows render only in transcript mode (:4675).
 pub fn should_show_user_message(
     message: &crate::types::message::RenderableMessage,
@@ -638,9 +635,11 @@ pub fn should_show_user_message(
     if is_meta {
         // CC :4666-4672: channel messages stay isMeta but render in the
         // default transcript.
-        if crate::utils::feature_flags::feature_enabled(
+        if (crate::utils::feature_flags::feature_enabled(
             crate::utils::feature_flags::FeatureFlag::Kairos,
-        ) && message
+        ) || crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::KairosChannels,
+        )) && message
             .origin
             .as_ref()
             .and_then(|origin| origin.get("kind"))

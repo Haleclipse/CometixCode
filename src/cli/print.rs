@@ -1413,27 +1413,23 @@ fn mcp_reconnect_error(
 ///   `dynamicMcpState.tools`. Neither extra source exists here yet.
 /// - `reload_plugins` is the second caller upstream; not ported, so this has
 ///   one caller.
-///
-/// SEAM (`KAIROS_CHANNELS`): CC's gate is
-/// `feature('KAIROS') || feature('KAIROS_CHANNELS')`. Rust carries only the
-/// `Kairos` flag — `KAIROS_CHANNELS` has no counterpart, the same gap already
-/// recorded at `utils/messages.rs:370-371`. The gate is therefore narrower
-/// than the source's: a build with only KAIROS_CHANNELS would echo
-/// capabilities upstream and does not here.
 fn build_mcp_server_statuses(
     state: &crate::state::app_state_store::McpState,
 ) -> Vec<serde_json::Value> {
     use crate::services::mcp::types::{McpServerConnection, Transport};
 
-    // Only the feature flag is hoisted: CC's `feature('KAIROS')` is a build
-    // constant. `isChannelsEnabled()` and the global config are NOT hoisted —
-    // CC reaches them only inside `if (exp['claude/channel'] && ...)`
-    // (`:1677-1680`), so a server that never declared the channel capability
-    // must not cause them to be read at all. Both have process-level side
-    // effects here (config file load + cache, growthbook gate), so hoisting
-    // them would run work the source never runs.
+    // Only the feature flags are hoisted: CC's `feature('KAIROS') ||
+    // feature('KAIROS_CHANNELS')` is a build constant. `isChannelsEnabled()`
+    // and the global config are NOT hoisted — CC reaches them only inside
+    // `if (exp['claude/channel'] && ...)` (`:1677-1680`), so a server that
+    // never declared the channel capability must not cause them to be read
+    // at all. Both have process-level side effects here (config file load +
+    // cache, growthbook gate), so hoisting them would run work the source
+    // never runs.
     let kairos = crate::utils::feature_flags::feature_enabled(
         crate::utils::feature_flags::FeatureFlag::Kairos,
+    ) || crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::KairosChannels,
     );
 
     state
