@@ -758,23 +758,35 @@ mod tests {
     /// starts execa before the returned Promise is consumed.
     #[test]
     fn input_process_launches_without_poll_and_survives_dropped_future() {
+        use std::os::unix::ffi::OsStrExt as _;
         let dir = workdir();
         let marker = dir.join("copied");
+        // The child signals completion through a FIFO. Opening it for read
+        // blocks until the child opens it for write, so the test waits on the
+        // child itself, not on a clock. A child that never starts leaves the
+        // read blocked and the harness timeout fails the test.
+        let done = dir.join("done");
+        let done_c = std::ffi::CString::new(done.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(done_c.as_ptr(), 0o600) }, 0);
         let future = exec_file_no_throw_with_input(
             "/bin/sh",
-            &["-c", "cat > \"$1\"", "sh", marker.to_str().unwrap()],
-            Duration::from_secs(2),
+            &[
+                "-c",
+                "cat > \"$1\"; printf done > \"$2\"",
+                "sh",
+                marker.to_str().unwrap(),
+                done.to_str().unwrap(),
+            ],
+            Duration::ZERO,
             "日本語\nclipboard",
         );
         drop(future);
-        let started = Instant::now();
-        while std::fs::read_to_string(&marker).ok().as_deref() != Some("日本語\nclipboard") {
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "unpolled/dropped future must still write clipboard input"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert_eq!(std::fs::read_to_string(&done).unwrap(), "done");
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "日本語\nclipboard",
+            "unpolled/dropped future must still write clipboard input"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -782,10 +794,12 @@ mod tests {
     /// delivery, so programs waiting for EOF must finish before the result.
     #[test]
     fn input_closes_stdin_and_captures_both_streams_before_resolving() {
+        // `Duration::ZERO` disables the timeout (Execa semantics), so the
+        // result waits on the child exiting and nothing else.
         let result = futures::executor::block_on(exec_file_no_throw_with_input(
             "/bin/sh",
             &["-c", "cat; printf done >&2"],
-            Duration::from_secs(2),
+            Duration::ZERO,
             "α\nβ\n",
         ));
         assert_eq!(result.code, 0);
@@ -794,7 +808,7 @@ mod tests {
         let empty = futures::executor::block_on(exec_file_no_throw_with_input(
             "/bin/cat",
             &[],
-            Duration::from_secs(2),
+            Duration::ZERO,
             "",
         ));
         assert_eq!(empty.code, 0);
@@ -913,7 +927,7 @@ mod tests {
             let result = futures::executor::block_on(exec_file_no_throw_with_input(
                 "/bin/cat",
                 &[],
-                Duration::from_secs(2),
+                Duration::ZERO,
                 input,
             ));
             assert_eq!(result.code, 0);

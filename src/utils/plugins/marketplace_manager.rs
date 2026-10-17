@@ -2653,7 +2653,9 @@ mod tests {
         .unwrap();
         let _global = EnvVarGuard::set("GIT_CONFIG_GLOBAL", &config);
         let _system = EnvVarGuard::set("GIT_CONFIG_NOSYSTEM", "1");
-        let _timeout = EnvVarGuard::set("CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS", "10000");
+        // The product's own git timeout applies; this test checks cache
+        // transitions, not timeouts, and waits on each git process to exit.
+        let _timeout = EnvVarGuard::unset("CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS");
         let _hooks = EnvVarGuard::unset("GIT_TEMPLATE_DIR");
         // Test-only fixture setup feeds the same existing runner, no new process loop.
         for args in [

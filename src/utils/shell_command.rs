@@ -781,19 +781,45 @@ mod tests {
 
     #[test]
     fn pipe_mode_does_not_wait_for_grandchild_inherited_descriptors() {
-        // Waiting on the grandchild would cost the full sleep (5s); not
-        // waiting costs spawn+wait overhead. The 2s budget separates the two
-        // by 3s — the old 1s-sleep/700ms-budget pair left only 300ms of
-        // headroom and failed on spawn latency alone under a saturated
-        // full-suite run.
-        let started = Instant::now();
-        let command = spawned(
-            "(sleep 5; printf late) & printf early",
-            Duration::from_secs(8),
+        // The grandchild keeps the inherited stdout open while it blocks
+        // reading a pipe whose write end only this test holds, and the test
+        // closes it only after the result is in hand. An implementation that
+        // waited on the grandchild would never resolve, and the harness
+        // timeout fails the test; `Duration::MAX` keeps the command's own
+        // timeout out of the verdict. If the test dies first, the write end
+        // closes with it and the grandchild reads EOF and exits.
+        //
+        // A non-interactive shell points a background job's stdin at
+        // /dev/null, so the pipe is handed over on fd 3 first.
+        let task_id = crate::task::generate_task_id(crate::task::TaskType::LocalBash);
+        let output = TaskOutput::new(&task_id, false);
+        let mut command = Command::new("bash");
+        command
+            .args([
+                "-lc",
+                "exec 3<&0; (read -r _ <&3; printf late) & printf early",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().unwrap();
+        let release = child.stdin.take().unwrap();
+        let command = wrap_spawn(
+            child,
+            crate::tool::AbortController::default(),
+            Duration::MAX,
+            output,
             false,
+            None,
         );
         let result = command.wait_result();
-        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(release);
+        assert_eq!(result.code, 0);
         assert_eq!(result.stdout, "early");
     }
 }

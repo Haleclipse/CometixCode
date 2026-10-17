@@ -816,7 +816,7 @@ pub(crate) mod test_support {
     /// as a product bug instead of a missing fixture.
     ///
     /// Under `just test` the answer today is TRUSTED, not untrusted: `just
-    /// _prep` rebuilds mutable `target/test-home`, serializes `.claude.json`
+    /// _prep` builds a fresh per-run home under `target/test-home`, serializes `.claude.json`
     /// with exactly the canonical tracked `tests/fixtures/isolated-project`
     /// trust key, and pins that project as the original cwd. So this guard is
     /// belt-and-braces against a test that relocates the config home — it is
@@ -855,7 +855,7 @@ pub(crate) mod test_support {
     /// - the latched `TRUST_DIALOG_ACCEPTED_CACHE` reset;
     /// - `set_original_cwd(<scratch>)`, because the tracked
     ///   `tests/fixtures/isolated-project` IS trusted by the canonical JSON in
-    ///   `target/test-home/.claude.json` — an untrusted test that skipped this
+    ///   the run's `.claude.json` under `target/test-home` — an untrusted test that skipped this
     ///   step would silently assert nothing.
     ///
     /// Requires `TEST_ENV_LOCK`.
@@ -1356,7 +1356,7 @@ mod tests {
     ///
     /// `should_skip_hook_execution`'s trust arm makes "is this workspace
     /// trusted?" an input to every hook test. Under `just test` the answer is
-    /// yes because `just _prep` rebuilds mutable `target/test-home` from tracked
+    /// yes because `just _prep` builds a fresh per-run home under `target/test-home` from tracked
     /// fixtures and serializes `.claude.json` with exactly the canonical
     /// `tests/fixtures/isolated-project` trust key that
     /// `COMETIX_TEST_PROJECT_DIR` pins as the original cwd.

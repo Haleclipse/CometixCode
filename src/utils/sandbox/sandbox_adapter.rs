@@ -2111,13 +2111,16 @@ mod tests {
             .current_dir(&root)
             .output()
             .unwrap();
-        origin_thread.join().unwrap();
+        // Check curl before joining: a curl that never reached the proxy
+        // leaves the origin thread blocked in `accept`, so joining first
+        // turns a fast failure into a hang and hides curl's stderr.
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout), "proxied");
+        origin_thread.join().unwrap();
         cleanup_after_command(&wrapped.cleanup_paths);
         let _ = std::fs::remove_dir_all(root);
     }
