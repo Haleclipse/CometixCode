@@ -10280,7 +10280,7 @@ mod tests {
         TEST_ENV_LOCK, TestEnvLock, in_child_process,
     };
     use crate::utils::{conversation, conversation_recovery, theme};
-    use futures::{Stream, StreamExt, stream};
+    use futures::{StreamExt, stream};
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -13782,56 +13782,68 @@ mod tests {
         let initial_renderable_messages = Arc::new(
             conversation_recovery::renderable_messages_from_entries(&entries),
         );
-        let text = futures::executor::block_on(async {
-            let mut app = element!(ReplInitialMessagesHarness(
-                initial_messages,
-                initial_renderable_messages
-            ));
-            let events = timed_stream(vec![
-                (key(KeyCode::Esc), 180),
-                (key(KeyCode::Esc), 60),
-                (key(KeyCode::Up), 120),
-                (key(KeyCode::Enter), 120),
-                (key(KeyCode::Enter), 120),
-                (key(KeyCode::Char('X')), 200),
-                (ctrl_key('o'), 150),
-                (ctrl_key('o'), 150),
-                (key(KeyCode::F(24)), 150),
-            ]);
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 30),
-            ));
-            let started = Instant::now();
-            let mut last = String::new();
-            let mut saw_confirmation = false;
-            while started.elapsed() < Duration::from_secs(5) {
-                let next = crate::utils::race(frames.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(400)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas_lines(&canvas).join("\n");
-                saw_confirmation |= last.contains("Confirm you want to restore");
-                if started.elapsed() > Duration::from_millis(1400)
-                    && last.contains("<code>second</code>X")
-                {
-                    break;
-                }
-            }
-            assert!(saw_confirmation, "confirmation never appeared:\n{last}");
-            last
-        });
+        let app = element!(ReplInitialMessagesHarness(
+            initial_messages,
+            initial_renderable_messages
+        ))
+        .into_any();
+        // Each key waits for the view it acts on: the double Esc for the idle
+        // prompt, Up for the mounted selector (the current prompt focused),
+        // Enter for the second message focused and then for the restore
+        // options, X for the composer the restore filled, and the two Ctrl+O
+        // for the edited composer and for the transcript view. The script
+        // ends on the composer remounted after the transcript round trip and
+        // then exits, so the IDE-context check covers every frame from the
+        // remount on.
+        let canvases = futures::executor::block_on(drive_repl_script(
+            app,
+            vec![
+                script_step(
+                    &["? for shortcuts"],
+                    vec![key(KeyCode::Esc), key(KeyCode::Esc)],
+                ),
+                script_step(&["Rewind", "❯ (current)"], vec![key(KeyCode::Up)]),
+                script_step(
+                    &["❯ <ide_selection>noise</ide_selection>…"],
+                    vec![key(KeyCode::Enter)],
+                ),
+                script_step(
+                    &["Confirm you want to restore", "❯ 1. Restore conversation"],
+                    vec![key(KeyCode::Enter)],
+                ),
+                script_step(&["❯ <code>second</code>"], vec![key(KeyCode::Char('X'))]),
+                script_step(&["❯ <code>second</code>X"], vec![ctrl_key('o')]),
+                script_step(&["Showing detailed transcript"], vec![ctrl_key('o')]),
+                script_step(&["❯ <code>second</code>X"], Vec::new()),
+            ],
+            true,
+            Some((100, 30)),
+        ));
+        let rendered = script_frame_texts(&canvases);
+        assert!(
+            rendered
+                .iter()
+                .any(|text| text.contains("Confirm you want to restore")),
+            "confirmation never appeared; frames=\n{}",
+            rendered.join("\n--- frame ---\n")
+        );
+        // The edited composer also shows the final needle before the round
+        // trip: the remounted one is the first after the transcript view.
+        let transcript_at = first_frame_index_with(&rendered, &["Showing detailed transcript"]);
+        let remounted = &rendered[transcript_at + 1..];
+        let remounted =
+            &remounted[first_frame_index_with(remounted, &["❯ <code>second</code>X"])..];
+        let text = &remounted[0];
         assert!(
             text.contains("<code>second</code>X"),
             "restored edit lost after remount:\n{text}"
         );
-        assert!(
-            !text.contains("noise"),
-            "IDE context leaked into composer:\n{text}"
-        );
+        for text in remounted {
+            assert!(
+                !text.contains("noise"),
+                "IDE context leaked into composer:\n{text}"
+            );
+        }
     }
 
     #[test]
@@ -13899,37 +13911,36 @@ mod tests {
             )
         }));
         let renderable = Arc::new(renderable);
-        let events = timed_stream(vec![
-            (ctrl_key('o'), 20),
-            (ctrl_key('e'), 120),
-            (ctrl_key('o'), 120),
-        ]);
-        let frames = futures::executor::block_on(async move {
-            let mut app = element!(ReplInitialMessagesHarness(
-                initial_messages: Arc::new(Vec::new()),
-                initial_renderable_messages: renderable,
-            ));
-            // Height 20 keeps the Edit row offscreen; width 200 must hold the
-            // gate workdir's verbose absolute path on one row, because until
-            // the text-flow port (#78) the flex header truncates the
-            // FilePathLink box instead of wrapping the whole line like CC.
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(200, 20),
-            ));
-            let mut frames = Vec::new();
-            for _ in 0..48 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(200)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                frames.push(canvas.to_string());
-            }
-            frames
-        });
+        let app = element!(ReplInitialMessagesHarness(
+            initial_messages: Arc::new(Vec::new()),
+            initial_renderable_messages: renderable,
+        ))
+        .into_any();
+        // Height 20 keeps the Edit row offscreen; width 200 must hold the
+        // gate workdir's verbose absolute path on one row, because until
+        // the text-flow port (#78) the flex header truncates the
+        // FilePathLink box instead of wrapping the whole line like CC.
+        //
+        // Each key waits for the view it toggles: Ctrl+O for the idle prompt,
+        // Ctrl+E for the collapsed transcript, Ctrl+O for the expanded one.
+        // The script ends on the prompt the second Ctrl+O returns to and
+        // then exits the REPL, so the prompt checks below cover every frame
+        // drawn from that return until exit.
+        let canvases = futures::executor::block_on(drive_repl_script(
+            app,
+            vec![
+                script_step(&["? for shortcuts"], vec![ctrl_key('o')]),
+                script_step(&["ctrl+e to show all"], vec![ctrl_key('e')]),
+                script_step(&["ctrl+e to collapse"], vec![ctrl_key('o')]),
+                script_step(&["? for shortcuts", prompt_path], Vec::new()),
+            ],
+            true,
+            Some((200, 20)),
+        ));
+        let frames = canvases
+            .iter()
+            .map(|canvas| canvas.to_string())
+            .collect::<Vec<_>>();
         let collapsed = frames
             .iter()
             .find(|frame| frame.contains("ctrl+e to show all"))
@@ -13959,20 +13970,33 @@ mod tests {
             expanded.contains(&absolute_path),
             "expanded transcript should use verbose absolute-path formatting; canvas=\n{expanded}"
         );
-        let last = frames.last().expect("prompt frame after transcript exit");
+        // The prompt the second Ctrl+O returned to: the first prompt frame
+        // after the one that Ctrl+O was sent on, then every frame to exit.
+        let expanded_at = frames
+            .iter()
+            .position(|frame| frame.contains("ctrl+e to collapse"))
+            .expect("expanded transcript frame");
+        let returned = &frames[expanded_at + 1..];
+        let returned = &returned[returned
+            .iter()
+            .position(|frame| frame.contains("? for shortcuts") && frame.contains(prompt_path))
+            .expect("prompt frame after transcript exit")..];
+        let prompt = &returned[0];
+        assert!(prompt.contains("? for shortcuts"), "canvas=\n{prompt}");
         assert!(
-            !last.contains("Showing detailed transcript"),
-            "canvas=\n{last}"
+            prompt.contains(prompt_path),
+            "prompt return should restore short-path formatting; canvas=\n{prompt}"
         );
-        assert!(last.contains("? for shortcuts"), "canvas=\n{last}");
-        assert!(
-            last.contains(prompt_path),
-            "prompt return should restore short-path formatting; canvas=\n{last}"
-        );
-        assert!(
-            !last.contains(&absolute_path),
-            "transcript OffscreenFreeze state leaked verbose formatting into prompt; canvas=\n{last}"
-        );
+        for frame in returned {
+            assert!(
+                !frame.contains("Showing detailed transcript"),
+                "canvas=\n{frame}"
+            );
+            assert!(
+                !frame.contains(&absolute_path),
+                "transcript OffscreenFreeze state leaked verbose formatting into prompt; canvas=\n{frame}"
+            );
+        }
     }
 
     #[component]
@@ -14396,321 +14420,187 @@ mod tests {
     }
 
     /// Drives `app` through `steps`, sending each step's input only once the
-    /// UI it targets is on screen, then collects the frames the last input
-    /// settles into. Unlike a `timed_stream` script, input can never race
-    /// ahead of an asynchronously mounted view (an Enter sent before a picker
-    /// finishes loading is consumed by whatever else is focused), so the
-    /// script holds under any load. End each script with a step whose
-    /// `wait_for` names the expected final state and whose `send` is empty.
-    fn run_repl_script(mut app: AnyElement<'static>, steps: Vec<ReplScriptStep>) -> Vec<Canvas> {
-        // Generous: only reached when the awaited state never renders.
-        const STEP_BUDGET: Duration = Duration::from_secs(15);
-        const SETTLE: Duration = Duration::from_millis(300);
-        const MAX_FRAMES: usize = 400;
-        let render_frames = |canvases: &[Canvas]| {
-            canvases
-                .iter()
-                .map(canvas_lines)
-                .map(|lines| lines.join("\n"))
-                .collect::<Vec<_>>()
-                .join("\n--- frame ---\n")
+    /// UI it targets is on screen, and returns every frame up to the one that
+    /// shows the last step's needles. Input can never race ahead of an
+    /// asynchronously mounted view (an Enter sent before a picker finishes
+    /// loading is consumed by whatever else is focused), so the script holds
+    /// under any load. End each script with a step whose `wait_for` names the
+    /// expected final state, everything the assertions read from the last
+    /// frame, and whose `send` is empty.
+    ///
+    /// Nothing here measures time; a verdict comes only from frame content.
+    /// A UI that keeps rendering without ever showing a step's needles fails
+    /// at [`REPL_SCRIPT_MAX_FRAMES`]; one that stops rendering blocks until
+    /// the harness timeout, with the step it was waiting on on stderr. A
+    /// check that something never renders needs every frame the REPL draws:
+    /// use [`run_repl_script_to_exit`].
+    fn run_repl_script(app: AnyElement<'static>, steps: Vec<ReplScriptStep>) -> Vec<Canvas> {
+        futures::executor::block_on(drive_repl_script(app, steps, false, None))
+    }
+
+    /// [`run_repl_script`], then ends the render loop with
+    /// [`SCRIPT_EXIT_KEY`] and reads it to its end, so a check that something
+    /// never renders sees every frame the app drew.
+    fn run_repl_script_to_exit(
+        app: AnyElement<'static>,
+        steps: Vec<ReplScriptStep>,
+    ) -> Vec<Canvas> {
+        futures::executor::block_on(drive_repl_script(app, steps, true, None))
+    }
+
+    const REPL_SCRIPT_MAX_FRAMES: usize = 400;
+
+    /// The key [`ScriptExit`] ends the render loop on. Nothing in the app
+    /// binds F24.
+    const SCRIPT_EXIT_KEY: KeyCode = KeyCode::F(24);
+
+    #[derive(Default, Props)]
+    struct ScriptExitProps<'a> {
+        children: Vec<AnyElement<'a>>,
+    }
+
+    /// Test-only exit for [`drive_repl_script`]: on [`SCRIPT_EXIT_KEY`] it
+    /// asks the framework to end the render loop, bypassing the product's
+    /// exit flow. The product's Ctrl-D exit is a double press inside an 800ms
+    /// wall-clock window, so a script ending on it would pass or hang
+    /// depending on how fast the machine is; it also exits only from an
+    /// empty prompt, and writes nothing here that a test might be checking.
+    /// A plain `use_terminal_events` listener observes the key even when a
+    /// focused dialog consumes it.
+    #[component]
+    fn ScriptExit<'a>(
+        props: &mut ScriptExitProps<'a>,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'a>> {
+        let mut exiting = hooks.use_state(|| false);
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(key) = event
+                && key.code == SCRIPT_EXIT_KEY
+                && key.kind == KeyEventKind::Press
+            {
+                exiting.set(true);
+            }
+        });
+        if exiting.get() {
+            hooks.use_context_mut::<SystemContext>().exit();
+        }
+        element! {
+            Fragment {
+                #(&mut props.children)
+            }
+        }
+    }
+
+    fn render_script_frames(canvases: &[Canvas]) -> String {
+        canvases
+            .iter()
+            .map(canvas_lines)
+            .map(|lines| lines.join("\n"))
+            .collect::<Vec<_>>()
+            .join("\n--- frame ---\n")
+    }
+
+    /// The async body of [`run_repl_script`] and [`run_repl_script_to_exit`],
+    /// for tests that already run inside an executor or need a terminal
+    /// `size` other than the mock default.
+    async fn drive_repl_script(
+        app: AnyElement<'static>,
+        mut steps: Vec<ReplScriptStep>,
+        exit: bool,
+        size: Option<(u16, u16)>,
+    ) -> Vec<Canvas> {
+        let mut app = if exit {
+            // The exit key rides on the last step: the final state may be
+            // idle, so waiting for one more frame before sending it could
+            // wait forever.
+            match steps.last_mut() {
+                Some(last) => last.send.push(key(SCRIPT_EXIT_KEY)),
+                None => steps.push(script_step(&[], vec![key(SCRIPT_EXIT_KEY)])),
+            }
+            element! {
+                ScriptExit {
+                    #(app)
+                }
+            }
+            .into_any()
+        } else {
+            app
         };
-        futures::executor::block_on(async {
-            let (event_tx, event_rx) = futures::channel::mpsc::unbounded::<TerminalEvent>();
-            let mut render_loop =
-                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(event_rx)));
-            let mut canvases: Vec<Canvas> = Vec::new();
-            let mut since = 0usize;
-            for (index, step) in steps.into_iter().enumerate() {
-                let deadline = std::time::Instant::now() + STEP_BUDGET;
-                while !canvases[since..].iter().any(|canvas| step.matches(canvas)) {
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    let next = if remaining.is_zero() || canvases.len() >= MAX_FRAMES {
-                        None
-                    } else {
-                        crate::utils::race(render_loop.next(), async move {
-                            futures_timer::Delay::new(remaining).await;
-                            None
-                        })
-                        .await
-                    };
-                    let Some(canvas) = next else {
-                        panic!(
-                            "script step {index} never rendered {:?}; frames=\n{}",
-                            step.wait_for,
-                            render_frames(&canvases)
-                        );
-                    };
-                    canvases.push(canvas);
-                }
-                since = canvases.len();
-                for event in step.send {
-                    let _ = event_tx.unbounded_send(event);
-                }
-            }
-            while canvases.len() < MAX_FRAMES {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(SETTLE).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
+        let (event_tx, event_rx) = futures::channel::mpsc::unbounded::<TerminalEvent>();
+        let mut config = MockTerminalConfig::with_events(event_rx);
+        if let Some((width, height)) = size {
+            config = config.with_size(width, height);
+        }
+        let mut render_loop = Box::pin(app.mock_terminal_render_loop(config));
+        let mut canvases: Vec<Canvas> = Vec::new();
+        let mut since = 0usize;
+        for (index, step) in steps.into_iter().enumerate() {
+            eprintln!("repl script: step {index} waits for {:?}", step.wait_for);
+            while !canvases[since..].iter().any(|canvas| step.matches(canvas)) {
+                assert!(
+                    canvases.len() < REPL_SCRIPT_MAX_FRAMES,
+                    "script step {index} never rendered {:?} in {REPL_SCRIPT_MAX_FRAMES} frames; frames=\n{}",
+                    step.wait_for,
+                    render_script_frames(&canvases)
+                );
+                let Some(canvas) = render_loop.next().await else {
+                    panic!(
+                        "render loop ended before script step {index} rendered {:?}; frames=\n{}",
+                        step.wait_for,
+                        render_script_frames(&canvases)
+                    );
                 };
                 canvases.push(canvas);
             }
-            canvases
-        })
-    }
-
-    fn collect_repl_canvases<S>(events: S, timeout_ms: u64, max_frames: usize) -> Vec<Canvas>
-    where
-        S: Stream<Item = TerminalEvent> + Send + 'static,
-    {
-        futures::executor::block_on(async {
-            let mut app = element!(ReplHarness);
-            let mut render_loop =
-                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(timeout_ms)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
+            since = canvases.len();
+            for event in step.send {
+                let _ = event_tx.unbounded_send(event);
+            }
+        }
+        if exit {
+            eprintln!("repl script: reading the render loop to its end");
+            while let Some(canvas) = render_loop.next().await {
+                assert!(
+                    canvases.len() < REPL_SCRIPT_MAX_FRAMES,
+                    "the REPL did not exit within {REPL_SCRIPT_MAX_FRAMES} frames; frames=\n{}",
+                    render_script_frames(&canvases)
+                );
                 canvases.push(canvas);
-                if canvases.len() >= max_frames {
-                    break;
-                }
             }
-            canvases
-        })
+        }
+        canvases
     }
 
-    fn collect_repl_spinner_owner_canvases<S>(
-        events: S,
-        timeout_ms: u64,
-        max_frames: usize,
-    ) -> Vec<Canvas>
-    where
-        S: Stream<Item = TerminalEvent> + Send + 'static,
-    {
-        futures::executor::block_on(async {
-            let mut app = element!(ReplSpinnerOwnerHarness);
-            let mut render_loop =
-                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(timeout_ms)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= max_frames {
-                    break;
-                }
-            }
-            canvases
-        })
+    /// Every frame of a script, as text.
+    fn script_frame_texts(canvases: &[Canvas]) -> Vec<String> {
+        canvases
+            .iter()
+            .map(|canvas| canvas_lines(canvas).join("\n"))
+            .collect()
     }
 
-    fn collect_repl_running_teammate_canvases<S>(
-        events: S,
-        timeout_ms: u64,
-        max_frames: usize,
-    ) -> Vec<Canvas>
-    where
-        S: Stream<Item = TerminalEvent> + Send + 'static,
-    {
-        futures::executor::block_on(async {
-            let mut app = element!(ReplRunningTeammateSpinnerHarness);
-            let mut render_loop =
-                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(timeout_ms)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= max_frames {
-                    break;
-                }
-            }
-            canvases
-        })
+    /// Index of the first of `rendered` that shows every needle. For final
+    /// needles that only the final state shows, it is the frame the script's
+    /// last step matched; in a script run to exit, the frames from there on
+    /// are that state and everything the REPL drew until it exited.
+    fn first_frame_index_with(rendered: &[String], needles: &[&str]) -> usize {
+        rendered
+            .iter()
+            .position(|text| needles.iter().all(|needle| text.contains(needle)))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no frame shows {needles:?}; frames=\n{}",
+                    rendered.join("\n--- frame ---\n")
+                )
+            })
     }
 
-    fn collect_repl_startup_dialog_canvases<S>(
-        snapshot: ReplStartupDialogSnapshot,
-        events: S,
-        timeout_ms: u64,
-        max_frames: usize,
-    ) -> Vec<Canvas>
-    where
-        S: Stream<Item = TerminalEvent> + Send + 'static,
-    {
-        futures::executor::block_on(async {
-            let mut app = element!(ReplStartupDialogHarness(snapshot: snapshot));
-            let mut render_loop =
-                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(timeout_ms)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= max_frames {
-                    break;
-                }
-            }
-            canvases
-        })
+    fn repl_startup_dialog_app(snapshot: ReplStartupDialogSnapshot) -> AnyElement<'static> {
+        element!(ReplStartupDialogHarness(snapshot: snapshot)).into_any()
     }
 
-    fn collect_repl_status_notice_canvases<S>(
-        context: StatusNoticeContext,
-        events: S,
-        timeout_ms: u64,
-        max_frames: usize,
-    ) -> Vec<Canvas>
-    where
-        S: Stream<Item = TerminalEvent> + Send + 'static,
-    {
-        futures::executor::block_on(async {
-            let mut app = element!(ReplStatusNoticeHarness(context: context));
-            let mut render_loop =
-                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(timeout_ms)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= max_frames {
-                    break;
-                }
-            }
-            canvases
-        })
-    }
-
-    fn timed_stream(
-        events: Vec<(TerminalEvent, u64)>,
-    ) -> impl Stream<Item = TerminalEvent> + Send + 'static {
-        stream::unfold(events.into_iter(), |mut events| async move {
-            let (event, delay_ms) = events.next()?;
-            if delay_ms > 0 {
-                futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
-            }
-            Some((event, events))
-        })
-    }
-
-    fn last_repl_text<S>(events: S, timeout_ms: u64, max_frames: usize) -> String
-    where
-        S: Stream<Item = TerminalEvent> + Send + 'static,
-    {
-        let canvases = collect_repl_canvases(events, timeout_ms, max_frames);
-        let last = canvases
-            .last()
-            .expect("mock render should produce a canvas");
-        canvas_lines(last).join("\n")
-    }
-
-    /// Frame collection with an EXPLICIT settle condition. The silence-based
-    /// `last_repl_text` treats "no frame for timeout_ms" as settled, which
-    /// under a saturated full-suite run fires between two frames of a still-
-    /// rendering turn and hands the assertion an intermediate canvas (the
-    /// resume_by_* family failed exactly this way: the "final" frame was the
-    /// startup logo). Here collection stops when the newest frame contains
-    /// `needle`, with `budget_ms` as the load-tolerant upper bound; on budget
-    /// exhaustion the last frame is returned and the caller's assertion
-    /// reports the mismatch.
-    fn last_repl_text_waiting_for<S>(events: S, needle: &str, budget_ms: u64) -> String
-    where
-        S: Stream<Item = TerminalEvent> + Send + 'static,
-    {
-        futures::executor::block_on(async {
-            let mut app = element!(ReplHarness);
-            let mut render_loop =
-                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
-            let deadline = std::time::Instant::now() + Duration::from_millis(budget_ms);
-            let mut last_text = String::new();
-            loop {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let next = crate::utils::race(render_loop.next(), async move {
-                    futures_timer::Delay::new(remaining).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last_text = canvas_lines(&canvas).join("\n");
-                if last_text.contains(needle) {
-                    break;
-                }
-            }
-            last_text
-        })
-    }
-
-    fn last_repl_startup_dialog_text<S>(
-        snapshot: ReplStartupDialogSnapshot,
-        events: S,
-        timeout_ms: u64,
-        max_frames: usize,
-    ) -> String
-    where
-        S: Stream<Item = TerminalEvent> + Send + 'static,
-    {
-        let canvases =
-            collect_repl_startup_dialog_canvases(snapshot, events, timeout_ms, max_frames);
-        let last = canvases
-            .last()
-            .expect("mock render should produce a canvas");
-        canvas_lines(last).join("\n")
-    }
-
-    fn last_repl_status_notice_text<S>(
-        context: StatusNoticeContext,
-        events: S,
-        timeout_ms: u64,
-        max_frames: usize,
-    ) -> String
-    where
-        S: Stream<Item = TerminalEvent> + Send + 'static,
-    {
-        let canvases = collect_repl_status_notice_canvases(context, events, timeout_ms, max_frames);
-        let last = canvases
-            .last()
-            .expect("mock render should produce a canvas");
-        canvas_lines(last).join("\n")
+    fn repl_status_notice_app(context: StatusNoticeContext) -> AnyElement<'static> {
+        element!(ReplStatusNoticeHarness(context: context)).into_any()
     }
 
     fn startup_dialog_snapshot(remote: bool, desktop: bool) -> ReplStartupDialogSnapshot {
@@ -14790,12 +14680,19 @@ mod tests {
             ..StatusNoticeContext::default()
         };
 
-        let text = last_repl_status_notice_text(
-            context,
-            stream::iter(Vec::<TerminalEvent>::new()),
-            250,
-            6,
+        // Waits for the logo header and both notice lines on one frame.
+        let canvases = run_repl_script(
+            repl_status_notice_app(context),
+            vec![script_step(
+                &[
+                    "Cometix Code",
+                    "Large CLAUDE.md will impact performance",
+                    "/memory to edit",
+                ],
+                Vec::new(),
+            )],
         );
+        let text = canvas_lines(canvases.last().expect("status notice frame")).join("\n");
 
         assert!(text.contains("Cometix Code"), "canvas=\n{text}");
         assert!(
@@ -14831,21 +14728,40 @@ mod tests {
     fn repl_exit_command_exits_without_rendering_goodbye_into_live_stream() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let text = last_repl_text(stream::iter(text_input_events("/exit")), 250, 20);
+        // `/exit` ends the render loop itself, so there is no final frame to
+        // wait for: type it once the first frame is up, then read the loop
+        // to its end. The checks below cover every frame the REPL drew.
+        let canvases = futures::executor::block_on(async {
+            let (event_tx, event_rx) = futures::channel::mpsc::unbounded::<TerminalEvent>();
+            let mut app = element!(ReplHarness);
+            let mut render_loop =
+                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(event_rx)));
+            let mut canvases = vec![render_loop.next().await.expect("first REPL frame")];
+            for event in text_input_events("/exit") {
+                let _ = event_tx.unbounded_send(event);
+            }
+            canvases.extend(render_loop.collect::<Vec<_>>().await);
+            canvases
+        });
 
         // Maps to: CC /exit observable behavior — the goodbye goes to the
         // session write (resume replay renders `> /exit` + `⎿ Goodbye!`);
         // the live stream shows nothing before gracefulShutdown.
-        assert!(
-            !crate::components::exit_flow::GOODBYE_MESSAGES
-                .iter()
-                .any(|message| text.contains(message)),
-            "goodbye must not render into the live stream:\n{text}"
-        );
-        assert!(
-            !text.contains("would_shutdown"),
-            "safe callback metadata should not leak into UI:\n{text}"
-        );
+        for text in canvases
+            .iter()
+            .map(|canvas| canvas_lines(canvas).join("\n"))
+        {
+            assert!(
+                !crate::components::exit_flow::GOODBYE_MESSAGES
+                    .iter()
+                    .any(|message| text.contains(message)),
+                "goodbye must not render into the live stream:\n{text}"
+            );
+            assert!(
+                !text.contains("would_shutdown"),
+                "safe callback metadata should not leak into UI:\n{text}"
+            );
+        }
     }
 
     #[test]
@@ -14854,16 +14770,23 @@ mod tests {
         crate::utils::process_runtime::initialize_test_process_runtime();
         // CC color.ts:66-72 → processSlashCommand.tsx:781-798. Invalid
         // colors complete through the real deferred REPL callback without
-        // storage or a model request, and leave the prompt usable.
-        let text = last_repl_text_waiting_for(
-            stream::iter(text_input_events("/color invalid-color")),
-            "Invalid color",
-            10_000,
-        );
+        // storage or a model request, and leave the prompt usable. Waits for
+        // the result row, then exits so the last check sees every frame.
+        let final_needles = ["/color invalid-color", "Invalid color", "Available colors"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/color invalid-color")),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
         assert!(text.contains("/color invalid-color"), "canvas=\n{text}");
         assert!(text.contains("Invalid color"), "canvas=\n{text}");
         assert!(text.contains("Available colors"), "canvas=\n{text}");
-        assert!(!text.contains("Unimplemented"), "canvas=\n{text}");
+        for text in &rendered {
+            assert!(!text.contains("Unimplemented"), "canvas=\n{text}");
+        }
     }
 
     #[test]
@@ -15285,11 +15208,23 @@ mod tests {
     fn repl_context_command_completes_async_worker_into_local_command_transcript() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let text = last_repl_text_waiting_for(
-            stream::iter(text_input_events("/context")),
-            "Estimated usage by category",
-            10_000,
+        // Waits for the worker's grid row with the restored prompt.
+        let canvases = run_repl_script(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/context")),
+                script_step(
+                    &[
+                        "/context",
+                        "Context Usage",
+                        "Estimated usage by category",
+                        "❯",
+                    ],
+                    Vec::new(),
+                ),
+            ],
         );
+        let text = canvas_lines(canvases.last().expect("context result frame")).join("\n");
 
         assert!(text.contains("/context"), "canvas=\n{text}");
         assert!(text.contains("Context Usage"), "canvas=\n{text}");
@@ -15307,7 +15242,22 @@ mod tests {
     fn repl_compact_command_has_production_owner_and_reports_empty_history() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let text = last_repl_text(stream::iter(text_input_events("/compact")), 1_000, 24);
+        // Waits for the error row with the restored prompt.
+        let canvases = run_repl_script(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/compact")),
+                script_step(
+                    &[
+                        "/compact",
+                        "Error during compaction: No messages to compact",
+                        "❯",
+                    ],
+                    Vec::new(),
+                ),
+            ],
+        );
+        let text = canvas_lines(canvases.last().expect("compact result frame")).join("\n");
 
         assert!(text.contains("/compact"), "canvas=\n{text}");
         assert!(
@@ -15390,7 +15340,16 @@ mod tests {
             std::env::temp_dir().join(format!("cometix-repl-keybindings-{}", uuid::Uuid::new_v4()));
         let _restore = install_keybindings_test_env(root.clone());
 
-        let text = last_repl_text(stream::iter(text_input_events("/keybindings")), 1_500, 40);
+        // Waits for the result row with the restored prompt; the row wraps
+        // its long path, so the needle is its first word.
+        let canvases = run_repl_script(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/keybindings")),
+                script_step(&["/keybindings", "Created", "❯"], Vec::new()),
+            ],
+        );
+        let text = canvas_lines(canvases.last().expect("keybindings result frame")).join("\n");
         let path = root.join("keybindings.json");
         let template = std::fs::read_to_string(&path).expect("created keybindings template");
 
@@ -15428,7 +15387,23 @@ mod tests {
         let _cache =
             crate::utils::stats_cache::set_test_stats_cache_path(root.join("stats-cache.json"));
 
-        let text = last_repl_text(stream::iter(text_input_events("/stats")), 1_500, 40);
+        // Waits for the panel with the loaded aggregates.
+        let canvases = run_repl_script(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/stats")),
+                script_step(
+                    &[
+                        "Overview",
+                        "Sessions: 1",
+                        "Total tokens: 1.5k",
+                        "Esc to cancel",
+                    ],
+                    Vec::new(),
+                ),
+            ],
+        );
+        let text = canvas_lines(canvases.last().expect("stats panel frame")).join("\n");
 
         assert!(text.contains("Overview"), "canvas=\n{text}");
         assert!(text.contains("Sessions: 1"), "canvas=\n{text}");
@@ -15456,7 +15431,7 @@ mod tests {
             vec![
                 script_step(&[], text_input_events("/stats")),
                 script_step(&["Overview", "Esc to cancel"], vec![key(KeyCode::Esc)]),
-                script_step(&["Stats dialog dismissed"], Vec::new()),
+                script_step(&["/stats", "Stats dialog dismissed", "❯"], Vec::new()),
             ],
         );
         let text = canvas_lines(
@@ -15481,20 +15456,24 @@ mod tests {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _plan_lock = crate::utils::plans::test_plan_state_lock();
         crate::utils::plans::clear_plan_slug(None);
-        let mut events = text_input_events("/plan")
-            .into_iter()
-            .map(|event| (event, 0))
-            .collect::<Vec<_>>();
-        let mut second = text_input_events("/plan")
-            .into_iter()
-            .map(|event| (event, 0))
-            .collect::<Vec<_>>();
-        if let Some((_, delay)) = second.first_mut() {
-            *delay = 250;
-        }
-        events.extend(second);
-
-        let text = last_repl_text(timed_stream(events), 1_500, 40);
+        // The second `/plan` goes out once the first one's row is on screen;
+        // the script ends on the frame with both rows.
+        let canvases = run_repl_script(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/plan")),
+                script_step(&["Enabled plan mode", "❯"], text_input_events("/plan")),
+                script_step(
+                    &[
+                        "Enabled plan mode",
+                        "Already in plan mode. No plan written yet.",
+                        "❯",
+                    ],
+                    Vec::new(),
+                ),
+            ],
+        );
+        let text = canvas_lines(canvases.last().expect("second plan result frame")).join("\n");
         crate::utils::plans::clear_plan_slug(None);
 
         assert!(text.contains("Enabled plan mode"), "canvas=\n{text}");
@@ -15511,19 +15490,23 @@ mod tests {
     #[test]
     #[ignore = "Remote Control/bridge startup is explicitly out of the current local-only scope"]
     fn repl_startup_dialogs_follow_official_remote_before_desktop_priority() {
-        let text = last_repl_startup_dialog_text(
-            startup_dialog_snapshot(true, true),
-            stream::iter(Vec::<TerminalEvent>::new()),
-            250,
-            6,
-        );
+        // Waits for the remote callout's first full frame, then exits: nothing
+        // dismisses the callout, so the priority check covers every frame.
+        let final_needles = ["Remote Control", "claude.ai/"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            repl_startup_dialog_app(startup_dialog_snapshot(true, true)),
+            vec![script_step(&final_needles, Vec::new())],
+        ));
+        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
 
         assert!(text.contains("Remote Control"), "canvas=\n{text}");
         assert!(text.contains("claude.ai/"), "canvas=\n{text}");
-        assert!(
-            !text.contains("Try Claude Code Desktop"),
-            "desktop upsell should wait behind remote callout:\n{text}"
-        );
+        for text in &rendered {
+            assert!(
+                !text.contains("Try Claude Code Desktop"),
+                "desktop upsell should wait behind remote callout:\n{text}"
+            );
+        }
     }
 
     #[test]
@@ -15533,19 +15516,24 @@ mod tests {
         // Remote Control/bridge is intentionally absent. Keep local Desktop
         // startup coverage independent instead of simulating a remote-dismiss
         // transition that the production snapshot cannot currently create.
-        let text = last_repl_startup_dialog_text(
-            startup_dialog_snapshot(false, true),
-            stream::iter(Vec::<TerminalEvent>::new()),
-            250,
-            6,
-        );
+        //
+        // Waits for the dialog's first full frame, then exits, so the leak
+        // check covers every frame.
+        let final_needles = ["Try Claude Code Desktop", "visual diffs"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            repl_startup_dialog_app(startup_dialog_snapshot(false, true)),
+            vec![script_step(&final_needles, Vec::new())],
+        ));
+        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
 
         assert!(text.contains("Try Claude Code Desktop"), "canvas=\n{text}");
         assert!(text.contains("visual diffs"), "canvas=\n{text}");
-        assert!(
-            !text.contains("would_mark_seen"),
-            "safe callback metadata should not leak into UI:\n{text}"
-        );
+        for text in &rendered {
+            assert!(
+                !text.contains("would_mark_seen"),
+                "safe callback metadata should not leak into UI:\n{text}"
+            );
+        }
     }
 
     fn write_resume_fixture(
@@ -16167,8 +16155,11 @@ mod tests {
         notification.is_meta = true;
         crate::utils::message_queue_manager::enqueue_pending_notification(notification);
 
-        let canvases =
-            collect_repl_spinner_owner_canvases(stream::empty::<TerminalEvent>(), 150, 8);
+        // Waits for the REPL-owned spinner the queued notification keeps up.
+        let canvases = run_repl_script(
+            element!(ReplSpinnerOwnerHarness).into_any(),
+            vec![script_step(&["Repl-owned-spinner…"], Vec::new())],
+        );
         crate::utils::message_queue_manager::clear_command_queue();
         let rendered = canvases
             .iter()
@@ -16189,8 +16180,11 @@ mod tests {
     fn repl_show_spinner_projects_running_teammate_idle_leader_state() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let canvases =
-            collect_repl_running_teammate_canvases(stream::empty::<TerminalEvent>(), 150, 8);
+        // Waits for the idle leader's spinner row.
+        let canvases = run_repl_script(
+            element!(ReplRunningTeammateSpinnerHarness).into_any(),
+            vec![script_step(&["Idle · teammates running"], Vec::new())],
+        );
         let rendered = canvases
             .iter()
             .map(canvas_lines)
@@ -16272,16 +16266,40 @@ mod tests {
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
         let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", &PathBuf::from("0"));
 
-        let empty_text = last_repl_text(stream::empty::<TerminalEvent>(), 100, 3);
         let logo_title = "Cometix Code";
+        let at_most_one_logo = |rendered: &[String]| {
+            for text in rendered {
+                assert!(
+                    text.matches(logo_title).count() <= 1,
+                    "LogoHeader-equivalent rendered twice; canvas=\n{text}"
+                );
+            }
+        };
+
+        // The idle main screen, run to exit: no frame may repeat the logo.
+        let idle_needles = [logo_title, "? for shortcuts"];
+        let empty = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![script_step(&idle_needles, Vec::new())],
+        ));
+        let empty_text = &empty[first_frame_index_with(&empty, &idle_needles)];
         assert_eq!(
             empty_text.matches(logo_title).count(),
             1,
             "empty main screen should render one LogoHeader-equivalent; canvas=\n{empty_text}"
         );
+        at_most_one_logo(&empty);
 
-        let local_command_text =
-            last_repl_text(stream::iter(text_input_events("/status")), 100, 20);
+        // The Settings panel, run to exit: no frame may repeat the logo.
+        let status_needles = ["Settings", "Status", "Config", "Usage"];
+        let status = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/status")),
+                script_step(&status_needles, Vec::new()),
+            ],
+        ));
+        let local_command_text = &status[first_frame_index_with(&status, &status_needles)];
         assert!(
             local_command_text.contains("Settings") && local_command_text.contains("Status"),
             "status local command UI should be active; canvas=\n{local_command_text}"
@@ -16291,9 +16309,22 @@ mod tests {
             1,
             "local command UI should preserve exactly one logo context; canvas=\n{local_command_text}"
         );
+        at_most_one_logo(&status);
 
-        let pending_query_text =
-            last_repl_text(stream::iter(text_input_events("hello logo")), 250, 20);
+        // The submitted prompt's transcript row with the emptied prompt line
+        // under it. The typed prompt alone also shows "❯ hello logo"; the
+        // empty prompt line marks the frame after the submit was handled, so
+        // the count reads the transcript state and the exit key is not sent
+        // before it renders. Run to exit, no frame may repeat the logo.
+        let pending_needles = ["❯ hello logo", "\n❯\n"];
+        let pending = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("hello logo")),
+                script_step(&pending_needles, Vec::new()),
+            ],
+        ));
+        let pending_query_text = &pending[first_frame_index_with(&pending, &pending_needles)];
         assert!(
             pending_query_text.contains("hello logo"),
             "pending/non-empty transcript should render user context; canvas=\n{pending_query_text}"
@@ -16303,6 +16334,7 @@ mod tests {
             1,
             "non-empty transcript should have one transcript-owned LogoHeader-equivalent; canvas=\n{pending_query_text}"
         );
+        at_most_one_logo(&pending);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -16741,54 +16773,28 @@ mod tests {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _lock = env_lock().lock().unwrap();
         let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", &PathBuf::from("0"));
-        let (event_tx, event_rx) = futures::channel::mpsc::unbounded::<TerminalEvent>();
-        let mut app = element!(ReplCompletedSpeculationHarness);
-        let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-            MockTerminalConfig::with_events(event_rx).with_size(100, 30),
-        ));
-        // Enter goes out once the seeded suggestion is on screen; collection
-        // then runs until the injected reply and the promoted pipelined
-        // suggestion have both rendered. The budget is reached only on failure.
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        let mut rendered = Vec::<String>::new();
-        let mut sent_enter = false;
-        while !rendered.iter().any(|text| {
-            text.contains("already speculated reply") && text.contains("run the final checks")
-        }) {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let next = crate::utils::race(render_loop.next(), async move {
-                tokio::time::sleep(remaining).await;
-                None
-            })
-            .await;
-            let Some(canvas) = next else {
-                break;
-            };
-            let text = canvas_lines(&canvas).join("\n");
-            if !sent_enter && text.contains("continue the work") {
-                let _ = event_tx.unbounded_send(key(KeyCode::Enter));
-                sent_enter = true;
-            }
-            rendered.push(text);
-        }
-        // Settle like `run_repl_script` so the no-duplicate-query check below
-        // also sees the frames that would follow a wrongly started query.
-        let mut settled = false;
-        for _ in 0..24 {
-            let next = crate::utils::race(render_loop.next(), async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                None
-            })
-            .await;
-            let Some(canvas) = next else {
-                settled = true;
-                break;
-            };
-            rendered.push(canvas_lines(&canvas).join("\n"));
-        }
+        let app = element!(ReplCompletedSpeculationHarness).into_any();
+        // Enter goes out once the seeded suggestion is on screen. After the
+        // injected reply and the promoted pipelined suggestion render, the
+        // REPL is exited and read to its end, so the no-duplicate-query check
+        // below sees every frame a wrongly started query would draw.
+        let canvases = drive_repl_script(
+            app,
+            vec![
+                script_step(&["continue the work"], vec![key(KeyCode::Enter)]),
+                script_step(
+                    &["already speculated reply", "run the final checks"],
+                    Vec::new(),
+                ),
+            ],
+            true,
+            Some((100, 30)),
+        )
+        .await;
+        let rendered = canvases
+            .iter()
+            .map(|canvas| canvas_lines(canvas).join("\n"))
+            .collect::<Vec<_>>();
         assert!(
             rendered
                 .iter()
@@ -16811,7 +16817,6 @@ mod tests {
             rendered.iter().all(|text| !text.contains("Working…")),
             "completed speculation must not start a duplicate ordinary query"
         );
-        assert!(settled, "mock render loop must settle within its bound");
     }
 
     #[test]
@@ -16833,8 +16838,10 @@ mod tests {
 
         // Esc goes out only once the Settings tab header is on screen: an Esc
         // that lands before the panel mounts is consumed by PromptInput and
-        // the dismissal output never appears.
-        let canvases = run_repl_script(
+        // the dismissal output never appears. The script then exits, so the
+        // panel-gone check covers every frame from the dismissal on.
+        let final_needles = ["/status", "Status dialog dismissed", "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
             element!(ReplHarness).into_any(),
             vec![
                 script_step(&[], text_input_events("/status")),
@@ -16842,14 +16849,9 @@ mod tests {
                     &["Settings", "Status", "Config", "Usage"],
                     vec![key(KeyCode::Esc)],
                 ),
-                script_step(&["Status dialog dismissed"], Vec::new()),
+                script_step(&final_needles, Vec::new()),
             ],
-        );
-        let rendered = canvases
-            .iter()
-            .map(canvas_lines)
-            .map(|lines| lines.join("\n"))
-            .collect::<Vec<_>>();
+        ));
         assert!(
             rendered.iter().any(|text| {
                 text.contains("Settings")
@@ -16860,11 +16862,8 @@ mod tests {
             rendered.join("\n--- frame ---\n")
         );
 
-        let last = canvases
-            .last()
-            .expect("mock render should produce a canvas");
-        let lines = canvas_lines(last);
-        let text = lines.join("\n");
+        let dismissed_at = first_frame_index_with(&rendered, &final_needles);
+        let text = &rendered[dismissed_at];
 
         assert!(
             text.contains("/status"),
@@ -16878,10 +16877,12 @@ mod tests {
             text.contains("❯"),
             "PromptInput should be restored after local command UI close; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Settings  Status"),
-            "local command UI panel should be gone after Esc; canvas=\n{text}"
-        );
+        for text in &rendered[dismissed_at..] {
+            assert!(
+                !text.contains("Settings  Status"),
+                "local command UI panel should be gone after Esc; canvas=\n{text}"
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -16893,22 +16894,27 @@ mod tests {
         // initial search mode, Space toggles the focused Auto-compact row,
         // Enter saves. Each key waits for the mode it targets; a key that
         // lands early is consumed by whatever is focused and every later key
-        // shifts by one.
-        let canvases = run_repl_script(
+        // shifts by one. The script ends on the post-save summary, the only
+        // place the readonly note appears, and then exits, so the
+        // panel-cleared check covers every frame from the summary on.
+        let final_needles = [
+            "/config",
+            "Disabled auto-compact",
+            "UI-only preview; settings were not written",
+            "❯",
+        ];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
             element!(ReplHarness).into_any(),
             vec![
                 script_step(&[], text_input_events("/config")),
                 script_step(&["Type to filter"], vec![key(KeyCode::Enter)]),
                 script_step(&["Space change"], vec![key(KeyCode::Char(' '))]),
                 script_step_on_line(&["❯ Auto-compact", "false"], vec![key(KeyCode::Enter)]),
-                // The readonly note only appears on the post-save summary.
-                script_step(&["UI-only preview; settings were not written"], Vec::new()),
+                script_step(&final_needles, Vec::new()),
             ],
-        );
-        let text = canvases
-            .last()
-            .map(|canvas| canvas_lines(canvas).join("\n"))
-            .expect("final REPL frame");
+        ));
+        let saved_at = first_frame_index_with(&rendered, &final_needles);
+        let text = &rendered[saved_at];
 
         assert!(
             text.contains("/config"),
@@ -16926,26 +16932,43 @@ mod tests {
             text.contains("❯"),
             "PromptInput should be restored after config save; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Settings  Status"),
-            "config panel should be cleared after save; canvas=\n{text}"
-        );
+        for text in &rendered[saved_at..] {
+            assert!(
+                !text.contains("Settings  Status"),
+                "config panel should be cleared after save; canvas=\n{text}"
+            );
+        }
     }
 
     #[test]
     fn prompt_bash_mode_executes_explicit_user_command_without_model_query() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let mut events = "!printf shell-mode-ok"
-            .chars()
-            .map(|ch| (key(KeyCode::Char(ch)), 10))
-            .collect::<Vec<_>>();
-        events.push((key(KeyCode::Enter), 20));
-        events.push((key(KeyCode::F(24)), 200));
-        let text = last_repl_text(timed_stream(events), 500, 80);
+        // `!` waits for the idle prompt, the command for bash mode, Enter for
+        // the typed command. The script ends on the command's output row and
+        // then exits, so the no-query check covers every frame.
+        let final_needles = ["! printf shell-mode-ok", "⎿ shell-mode-ok"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&["? for shortcuts"], vec![key(KeyCode::Char('!'))]),
+                script_step(
+                    &["! for bash mode"],
+                    "printf shell-mode-ok"
+                        .chars()
+                        .map(|ch| key(KeyCode::Char(ch)))
+                        .collect(),
+                ),
+                script_step(&["! printf shell-mode-ok"], vec![key(KeyCode::Enter)]),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
         assert!(text.contains("! printf shell-mode-ok"), "canvas=\n{text}");
         assert!(text.contains("shell-mode-ok"), "canvas=\n{text}");
-        assert!(!text.contains("Responding"), "canvas=\n{text}");
+        for text in &rendered {
+            assert!(!text.contains("Responding"), "canvas=\n{text}");
+        }
     }
 
     #[test]
@@ -16954,20 +16977,21 @@ mod tests {
         crate::utils::process_runtime::initialize_test_process_runtime();
         // Down waits for the picker and Enter for the moved focus: a Down
         // consumed by PromptInput would make Enter pick the first option,
-        // which a bare "Set model to" needle also matches.
-        let canvases = run_repl_script(
+        // which a bare "Set model to" needle also matches. The script then
+        // exits, so the picker-cleared check covers every frame from the
+        // output row on.
+        let final_needles = ["/model", "Set model to Sonnet 4.6", "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
             element!(ReplHarness).into_any(),
             vec![
                 script_step(&[], text_input_events("/model")),
                 script_step(&["Select model"], vec![key(KeyCode::Down)]),
                 script_step(&["❯ 2. Sonnet"], vec![key(KeyCode::Enter)]),
-                script_step(&["Set model to Sonnet 4.6"], Vec::new()),
+                script_step(&final_needles, Vec::new()),
             ],
-        );
-        let text = canvases
-            .last()
-            .map(|canvas| canvas_lines(canvas).join("\n"))
-            .expect("final REPL frame");
+        ));
+        let selected_at = first_frame_index_with(&rendered, &final_needles);
+        let text = &rendered[selected_at];
 
         assert!(
             text.contains("/model"),
@@ -16981,41 +17005,67 @@ mod tests {
             text.contains("❯"),
             "PromptInput should be restored after model selection; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Select model"),
-            "model picker should be cleared after selection; canvas=\n{text}"
-        );
+        for text in &rendered[selected_at..] {
+            assert!(
+                !text.contains("Select model"),
+                "model picker should be cleared after selection; canvas=\n{text}"
+            );
+        }
     }
 
     #[test]
     fn permissions_recent_empty_content_keeps_tab_navigation_live() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let mut timed_events = text_input_events("/permissions")
-            .into_iter()
-            .map(|event| (event, 0))
-            .collect::<Vec<_>>();
-        // Initial tab is Allow when the recent-denial snapshot is empty.
-        timed_events.push((key(KeyCode::Left), 50));
-        timed_events.push((key(KeyCode::Down), 50));
-        // CC Tabs `navFromContent` keeps tab navigation active after focus
-        // enters the static empty RecentDenialsTab branch.
-        timed_events.push((key(KeyCode::Right), 50));
-        let text = last_repl_text_waiting_for(
-            timed_stream(timed_events),
+        // Initial tab is Allow when the recent-denial snapshot is empty. Each
+        // key waits for the tab and focus it acts on, told apart by the
+        // footer (CC PermissionRuleList.tsx:778-793): "←/→ tab switch" while
+        // the header has focus, "↑↓ navigate" once Down moved it into the
+        // tab's content. CC Tabs `navFromContent` keeps tab navigation active
+        // after focus enters the static empty RecentDenialsTab branch, so
+        // Right from there returns to Allow.
+        //
+        // The script ends back on Allow and then exits, so the tab check
+        // covers every frame from there on.
+        let content_needles = ["No recent denials", "↑↓ navigate"];
+        let final_needles = [
             "Claude Code won't ask before using allowed tools.",
-            10_000,
-        );
+            "Permissions:",
+        ];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/permissions")),
+                script_step(
+                    &["Claude Code won't ask", "←/→ tab switch"],
+                    vec![key(KeyCode::Left)],
+                ),
+                script_step(
+                    &["No recent denials", "←/→ tab switch"],
+                    vec![key(KeyCode::Down)],
+                ),
+                script_step(&content_needles, vec![key(KeyCode::Right)]),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        // Allow is also the initial tab: the state Right returned to is the
+        // first Allow frame after the one Right was sent on.
+        let right_at = first_frame_index_with(&rendered, &content_needles);
+        let back = &rendered[right_at + 1..];
+        let back = &back[first_frame_index_with(back, &final_needles)..];
+        let text = &back[0];
 
         assert!(
             text.contains("Claude Code won't ask before using allowed tools."),
             "Right from Recently denied content should return to Allow; canvas=\n{text}"
         );
         assert!(text.contains("Permissions:"), "canvas=\n{text}");
-        assert!(
-            !text.contains("No recent denials"),
-            "the final selected tab should no longer be Recently denied; canvas=\n{text}"
-        );
+        for text in back {
+            assert!(
+                !text.contains("No recent denials"),
+                "the final selected tab should no longer be Recently denied; canvas=\n{text}"
+            );
+        }
     }
 
     #[test]
@@ -17026,24 +17076,47 @@ mod tests {
         // completion regression checks the source dismissal suppression branch.
         let _guard = env_lock().lock().unwrap();
         let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
-        let mut timed_events = text_input_events("/permissions")
-            .into_iter()
-            .map(|event| (event, 0))
-            .collect::<Vec<_>>();
-        timed_events.push((key(KeyCode::Left), 50));
-        timed_events.push((key(KeyCode::Down), 50));
-        timed_events.push((key(KeyCode::Esc), 50));
-        let text = last_repl_text(timed_stream(timed_events), 100, 40);
+        // Each key waits for the tab and focus it acts on (the footer tells
+        // header focus from content focus, as in the test above). Esc from
+        // the Recently denied content closes the panel; the script ends on
+        // the command row above the restored prompt and then exits, so the
+        // panel-cleared check covers every frame from there on.
+        let content_needles = ["No recent denials", "↑↓ navigate"];
+        let final_needles = ["/permissions", "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/permissions")),
+                script_step(
+                    &["Claude Code won't ask", "←/→ tab switch"],
+                    vec![key(KeyCode::Left)],
+                ),
+                script_step(
+                    &["No recent denials", "←/→ tab switch"],
+                    vec![key(KeyCode::Down)],
+                ),
+                script_step(&content_needles, vec![key(KeyCode::Esc)]),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        // The typed command shows the final needles too, so the closed state
+        // is the first frame showing them after the one Esc was sent on.
+        let esc_at = first_frame_index_with(&rendered, &content_needles);
+        let closed = &rendered[esc_at + 1..];
+        let closed = &closed[first_frame_index_with(closed, &final_needles)..];
+        let text = &closed[0];
 
         assert!(text.contains("/permissions"), "canvas=\n{text}");
         assert!(
             text.contains("❯"),
             "Esc from Recently denied content should restore PromptInput; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Permissions:"),
-            "permissions panel should be cleared after Esc; canvas=\n{text}"
-        );
+        for text in closed {
+            assert!(
+                !text.contains("Permissions:"),
+                "permissions panel should be cleared after Esc; canvas=\n{text}"
+            );
+        }
     }
 
     #[test]
@@ -17054,26 +17127,40 @@ mod tests {
         // completion regression checks the source dismissal suppression branch.
         let _guard = env_lock().lock().unwrap();
         let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
-        let mut timed_events = text_input_events("/permissions")
-            .into_iter()
-            .map(|event| (event, 0))
-            .collect::<Vec<_>>();
-        // 300ms gaps: under a saturated suite the render loop lags the event
-        // clock, and a navigation key landing before the panel is ready walks
-        // the state machine somewhere the dismissal output never appears.
-        timed_events.push((key(KeyCode::Right), 300));
-        timed_events.push((key(KeyCode::Right), 300));
-        timed_events.push((key(KeyCode::Right), 300));
-        timed_events.push((key(KeyCode::Down), 300));
-        timed_events.push((key(KeyCode::Esc), 300));
-        let event_stream = stream::unfold(timed_events.into_iter(), |mut events| async move {
-            let (event, delay_ms) = events.next()?;
-            if delay_ms > 0 {
-                futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
-            }
-            Some((event, events))
-        });
-        let text = last_repl_text_waiting_for(event_stream, "Permissions dialog dismissed", 10_000);
+        // A navigation key landing before the panel is ready walks the state
+        // machine somewhere the dismissal output never appears, so each key
+        // waits for the tab it acts on: Right for Allow, Ask and Deny, Down
+        // for the Workspace header, Esc for the Workspace list focused (the
+        // footer switches to "↑↓ navigate" once Down moved focus into it).
+        // The script ends on the dismissal row and then exits, so the
+        // panel-cleared check covers every frame from there on.
+        let final_needles = ["/permissions", "Permissions dialog dismissed", "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("/permissions")),
+                script_step(&["Claude Code won't ask"], vec![key(KeyCode::Right)]),
+                script_step(&["Claude Code will always ask"], vec![key(KeyCode::Right)]),
+                script_step(
+                    &["Claude Code will always reject"],
+                    vec![key(KeyCode::Right)],
+                ),
+                script_step(
+                    &[
+                        "Claude Code can read files in the workspace",
+                        "←/→ tab switch",
+                    ],
+                    vec![key(KeyCode::Down)],
+                ),
+                script_step(
+                    &["Claude Code can read files in the workspace", "↑↓ navigate"],
+                    vec![key(KeyCode::Esc)],
+                ),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        let dismissed_at = first_frame_index_with(&rendered, &final_needles);
+        let text = &rendered[dismissed_at];
 
         assert!(
             text.contains("/permissions"),
@@ -17087,10 +17174,12 @@ mod tests {
             text.contains("❯"),
             "PromptInput should be restored after workspace close; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Permissions:"),
-            "permissions panel should be cleared after workspace close; canvas=\n{text}"
-        );
+        for text in &rendered[dismissed_at..] {
+            assert!(
+                !text.contains("Permissions:"),
+                "permissions panel should be cleared after workspace close; canvas=\n{text}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -17617,20 +17706,18 @@ mod tests {
 
         // The picker loads on worker threads now (CC awaits it), so wait for
         // the onDone output instead of an idle window the load can outlast.
-        let canvases = run_repl_script(
+        // The script then exits, so the checks below see every frame.
+        let final_needles = ["/resume", "No conversations found to resume", "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
             element!(ReplHarness).into_any(),
             vec![
                 script_step(&[], text_input_events("/resume")),
-                script_step(&["No conversations found to resume"], Vec::new()),
+                script_step(&final_needles, Vec::new()),
             ],
-        );
-        let text = canvas_lines(
-            canvases
-                .last()
-                .expect("mock render should produce a final canvas"),
-        )
-        .join("\n");
+        ));
         let _ = std::fs::remove_dir_all(&config_home);
+        let done_at = first_frame_index_with(&rendered, &final_needles);
+        let text = &rendered[done_at];
 
         assert!(
             text.contains("/resume"),
@@ -17640,18 +17727,22 @@ mod tests {
             text.contains("No conversations found to resume"),
             "empty resume picker should append official onDone output; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Resume cancelled"),
-            "official empty-log onDone path must not fall through to cancel output; canvas=\n{text}"
-        );
+        for text in &rendered {
+            assert!(
+                !text.contains("Resume cancelled"),
+                "official empty-log onDone path must not fall through to cancel output; canvas=\n{text}"
+            );
+        }
         assert!(
             text.contains("❯"),
             "PromptInput should be restored after empty resume picker completion; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Resume Session"),
-            "empty resume picker should not leave the selector panel mounted; canvas=\n{text}"
-        );
+        for text in &rendered[done_at..] {
+            assert!(
+                !text.contains("Resume Session"),
+                "empty resume picker should not leave the selector panel mounted; canvas=\n{text}"
+            );
+        }
         assert!(
             !config_home.join("projects").exists(),
             "empty readonly resume picker should not create session project directories"
@@ -17681,7 +17772,10 @@ mod tests {
             .expect("session fixture should be readable before resume");
 
         let focused_fixture = format!("❯ {prompt_text}");
-        let canvases = run_repl_script(
+        // The script ends on the restored transcript and then exits, so the
+        // selector-cleared and no-write checks cover every frame from there on.
+        let final_needles = [prompt_text, assistant_text, "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
             element!(ReplHarness).into_any(),
             vec![
                 script_step(&[], text_input_events("/resume")),
@@ -17690,18 +17784,11 @@ mod tests {
                     &["Resume Session", &focused_fixture],
                     vec![key(KeyCode::Enter)],
                 ),
-                script_step(&[assistant_text], Vec::new()),
+                script_step(&final_needles, Vec::new()),
             ],
-        );
-        let rendered = canvases
-            .iter()
-            .map(canvas_lines)
-            .map(|lines| lines.join("\n"))
-            .collect::<Vec<_>>();
-        let text = rendered
-            .last()
-            .expect("mock render should produce a final canvas")
-            .clone();
+        ));
+        let restored_at = first_frame_index_with(&rendered, &final_needles);
+        let text = &rendered[restored_at];
         let after = std::fs::read_to_string(&session_file)
             .expect("session fixture should remain readable after resume");
         let _ = std::fs::remove_dir_all(&config_home);
@@ -17721,10 +17808,12 @@ mod tests {
             text.contains(assistant_text),
             "selected resume session should restore assistant transcript rows; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Resume Session"),
-            "selector should be cleared after selecting a session; canvas=\n{text}"
-        );
+        for text in &rendered[restored_at..] {
+            assert!(
+                !text.contains("Resume Session"),
+                "selector should be cleared after selecting a session; canvas=\n{text}"
+            );
+        }
         assert!(
             text.contains("❯"),
             "PromptInput should be restored after selecting a session; canvas=\n{text}"
@@ -17756,25 +17845,21 @@ mod tests {
         let before = std::fs::read_to_string(&session_file)
             .expect("empty session fixture should be readable before picker selection");
 
-        let canvases = run_repl_script(
+        // The script ends on the failure row and then exits, so the
+        // selector-cleared and no-write checks cover every frame from there on.
+        let final_needles = ["/resume", "Failed to resume", "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
             element!(ReplHarness).into_any(),
             vec![
                 script_step(&[], text_input_events("/resume")),
                 // The picker only mounts once loading finished, with the lone
                 // fixture focused.
                 script_step(&["Resume Session"], vec![key(KeyCode::Enter)]),
-                script_step(&["Failed to resume"], Vec::new()),
+                script_step(&final_needles, Vec::new()),
             ],
-        );
-        let rendered = canvases
-            .iter()
-            .map(canvas_lines)
-            .map(|lines| lines.join("\n"))
-            .collect::<Vec<_>>();
-        let text = rendered
-            .last()
-            .expect("mock render should produce a final canvas")
-            .clone();
+        ));
+        let failed_at = first_frame_index_with(&rendered, &final_needles);
+        let text = &rendered[failed_at];
         let after = std::fs::read_to_string(&session_file)
             .expect("empty session fixture should remain readable after picker selection");
         let _ = std::fs::remove_dir_all(&config_home);
@@ -17799,10 +17884,12 @@ mod tests {
             )),
             "picker selection failure should append the complete official local command output; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Resume Session"),
-            "selector should be cleared after picker selection failure; canvas=\n{text}"
-        );
+        for text in &rendered[failed_at..] {
+            assert!(
+                !text.contains("Resume Session"),
+                "selector should be cleared after picker selection failure; canvas=\n{text}"
+            );
+        }
         assert!(
             text.contains("❯"),
             "PromptInput should be restored after picker selection failure; canvas=\n{text}"
@@ -17844,11 +17931,17 @@ mod tests {
             .expect("session fixture should be readable before direct resume");
 
         let command = format!("/resume {session_id}");
-        let text = last_repl_text_waiting_for(
-            stream::iter(text_input_events(&command)),
-            assistant_text,
-            10_000,
-        );
+        // Settle on the restored transcript, then exit, so the no-selector
+        // and no-write checks cover every frame.
+        let final_needles = [prompt_text, assistant_text, "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events(&command)),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
         let after = std::fs::read_to_string(&session_file)
             .expect("session fixture should remain readable after direct resume");
         let _ = std::fs::remove_dir_all(&config_home);
@@ -17861,10 +17954,12 @@ mod tests {
             text.contains(assistant_text),
             "direct /resume <id> should restore assistant transcript rows; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Resume Session"),
-            "direct /resume <id> should not render the selector; canvas=\n{text}"
-        );
+        for text in &rendered {
+            assert!(
+                !text.contains("Resume Session"),
+                "direct /resume <id> should not render the selector; canvas=\n{text}"
+            );
+        }
         assert!(
             text.contains("❯"),
             "PromptInput should be restored after direct /resume <id>; canvas=\n{text}"
@@ -17910,12 +18005,17 @@ mod tests {
             .expect("session fixture should be readable before direct title resume");
 
         let command = format!("/resume {custom_title}");
-        // Settle on the restored transcript, not on render silence.
-        let text = last_repl_text_waiting_for(
-            stream::iter(text_input_events(&command)),
-            assistant_text,
-            10_000,
-        );
+        // Settle on the restored transcript, then exit, so the no-selector
+        // and no-write checks cover every frame.
+        let final_needles = [prompt_text, assistant_text, "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events(&command)),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
         let after = std::fs::read_to_string(&session_file)
             .expect("session fixture should remain readable after direct title resume");
         let _ = std::fs::remove_dir_all(&config_home);
@@ -17928,10 +18028,12 @@ mod tests {
             text.contains(assistant_text),
             "direct /resume <title> should restore assistant transcript rows; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Resume Session"),
-            "direct /resume <title> should not render the selector; canvas=\n{text}"
-        );
+        for text in &rendered {
+            assert!(
+                !text.contains("Resume Session"),
+                "direct /resume <title> should not render the selector; canvas=\n{text}"
+            );
+        }
         assert!(
             text.contains("❯"),
             "PromptInput should be restored after direct /resume <title>; canvas=\n{text}"
@@ -17988,12 +18090,23 @@ mod tests {
             .expect("second session fixture should be readable before ambiguous title resume");
 
         let command = format!("/resume {custom_title}");
-        // Settle on the official error copy, not on render silence.
-        let text = last_repl_text_waiting_for(
-            stream::iter(text_input_events(&command)),
+        // Settle on the official error copy, then exit, so the no-restore,
+        // no-selector and no-write checks cover every frame.
+        let final_needles = [
+            "/resume",
             "Found 2 sessions matching",
-            10_000,
-        );
+            "Please use /resume to pick a specific",
+            "session.",
+            "❯",
+        ];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events(&command)),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
         let first_after = std::fs::read_to_string(&first_file)
             .expect("first session fixture should remain readable after ambiguous title resume");
         let second_after = std::fs::read_to_string(&second_file)
@@ -18012,15 +18125,17 @@ mod tests {
             text.contains("Please use /resume to pick a specific") && text.contains("session."),
             "ambiguous title error should guide back to the picker across normal terminal wrapping; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("ambiguous title first assistant reply")
-                && !text.contains("ambiguous title second assistant reply"),
-            "ambiguous title error must not restore either transcript; canvas=\n{text}"
-        );
-        assert!(
-            !text.contains("Resume Session"),
-            "ambiguous direct /resume <title> should not leave the selector mounted; canvas=\n{text}"
-        );
+        for text in &rendered {
+            assert!(
+                !text.contains("ambiguous title first assistant reply")
+                    && !text.contains("ambiguous title second assistant reply"),
+                "ambiguous title error must not restore either transcript; canvas=\n{text}"
+            );
+            assert!(
+                !text.contains("Resume Session"),
+                "ambiguous direct /resume <title> should not leave the selector mounted; canvas=\n{text}"
+            );
+        }
         assert!(
             text.contains("❯"),
             "PromptInput should be restored after ambiguous title error; canvas=\n{text}"
@@ -18067,12 +18182,18 @@ mod tests {
         let missing_arg = format!("missing-{}", Uuid::new_v4());
         let command = format!("/resume {missing_arg}");
 
-        // Settle on the official error copy, not on render silence.
-        let text = last_repl_text_waiting_for(
-            stream::iter(text_input_events(&command)),
-            "was not found.",
-            10_000,
-        );
+        // Settle on the official error copy, then exit, so the no-selector,
+        // no-restore and no-write checks cover every frame.
+        let not_found = format!("Session {missing_arg} was not found.");
+        let final_needles = ["/resume", not_found.as_str(), "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events(&command)),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
         let after = std::fs::read_to_string(&session_file)
             .expect("session fixture should remain readable after missing-arg resume");
         let _ = std::fs::remove_dir_all(&config_home);
@@ -18082,17 +18203,19 @@ mod tests {
             "missing-arg error should append the command row; canvas=\n{text}"
         );
         assert!(
-            text.contains(&format!("Session {missing_arg} was not found.")),
+            text.contains(&not_found),
             "missing-arg error should use official session-not-found copy; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Resume Session"),
-            "direct missing /resume <arg> should not render the selector; canvas=\n{text}"
-        );
-        assert!(
-            !text.contains("existing resume fixture assistant reply"),
-            "missing-arg error must not restore the existing fixture transcript; canvas=\n{text}"
-        );
+        for text in &rendered {
+            assert!(
+                !text.contains("Resume Session"),
+                "direct missing /resume <arg> should not render the selector; canvas=\n{text}"
+            );
+            assert!(
+                !text.contains("existing resume fixture assistant reply"),
+                "missing-arg error must not restore the existing fixture transcript; canvas=\n{text}"
+            );
+        }
         assert!(
             text.contains("❯"),
             "PromptInput should be restored after missing-arg error; canvas=\n{text}"
@@ -18140,8 +18263,12 @@ mod tests {
             .expect("current session fixture should be readable before resume");
 
         // Newest first: the restored-to-be current session is the focused row.
+        // The script ends on the reopened picker and then exits, so the
+        // filter check covers every frame from the reopened picker on.
         let focused_current = format!("❯ {current_prompt}");
-        let canvases = run_repl_script(
+        let restored_needles = ["restored current session assistant reply"];
+        let final_needles = ["Resume Session", older_prompt];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
             element!(ReplHarness).into_any(),
             vec![
                 script_step(&[], text_input_events("/resume")),
@@ -18150,22 +18277,16 @@ mod tests {
                     vec![key(KeyCode::Enter)],
                 ),
                 // Reopen only after the selection restored the transcript.
-                script_step(
-                    &["restored current session assistant reply"],
-                    text_input_events("/resume"),
-                ),
-                script_step(&["Resume Session", older_prompt], Vec::new()),
+                script_step(&restored_needles, text_input_events("/resume")),
+                script_step(&final_needles, Vec::new()),
             ],
-        );
-        let rendered = canvases
-            .iter()
-            .map(canvas_lines)
-            .map(|lines| lines.join("\n"))
-            .collect::<Vec<_>>();
-        let text = rendered
-            .last()
-            .expect("mock render should produce a final canvas")
-            .clone();
+        ));
+        // The first picker lists the older session too: the reopened one is
+        // the first after the frame the second `/resume` was sent on.
+        let restored_at = first_frame_index_with(&rendered, &restored_needles);
+        let reopened = &rendered[restored_at + 1..];
+        let reopened = &reopened[first_frame_index_with(reopened, &final_needles)..];
+        let text = &reopened[0];
         let older_after = std::fs::read_to_string(&older_file)
             .expect("older session fixture should remain readable after resume");
         let current_after = std::fs::read_to_string(&current_file)
@@ -18189,14 +18310,18 @@ mod tests {
             text.contains(older_prompt),
             "selector should keep other sessions available after current-session filtering; canvas=\n{text}"
         );
-        let picker_text = text
-            .split_once("Resume Session")
-            .map(|(_, picker)| picker)
-            .expect("second selector should have a picker region");
-        assert!(
-            !picker_text.contains(current_prompt),
-            "official current-session filter should exclude the restored session from the next picker (the restored transcript remains above it); canvas=\n{text}"
-        );
+        for text in reopened {
+            let picker_text = text
+                .split_once("Resume Session")
+                .map(|(_, picker)| picker)
+                .unwrap_or_else(|| {
+                    panic!("second selector should have a picker region; canvas=\n{text}")
+                });
+            assert!(
+                !picker_text.contains(current_prompt),
+                "official current-session filter should exclude the restored session from the next picker (the restored transcript remains above it); canvas=\n{text}"
+            );
+        }
         assert_eq!(
             older_after, older_before,
             "current-session filter path must not mutate the older session fixture"
@@ -18262,7 +18387,15 @@ mod tests {
         };
         let search_query = format!("⌕ {other_prompt}");
         let focused_other = format!("❯ {other_prompt}");
-        let canvases = run_repl_script(
+        // The script ends on the guidance row with the copy receipt and then
+        // exits, so the no-restore and no-write checks cover every frame.
+        let final_needles = [
+            "/resume",
+            "This conversation is from a different directory.",
+            "Command copied to clipboard",
+            "❯",
+        ];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
             app.into_any(),
             vec![
                 script_step(&[], text_input_events("/resume")),
@@ -18284,21 +18417,10 @@ mod tests {
                     vec![key(KeyCode::Down), key(KeyCode::Down)],
                 ),
                 script_step(&[&focused_other], vec![key(KeyCode::Enter)]),
-                script_step(
-                    &["This conversation is from a different directory."],
-                    Vec::new(),
-                ),
+                script_step(&final_needles, Vec::new()),
             ],
-        );
-        let rendered = canvases
-            .iter()
-            .map(canvas_lines)
-            .map(|lines| lines.join("\n"))
-            .collect::<Vec<_>>();
-        let text = rendered
-            .last()
-            .expect("mock render should produce a final canvas")
-            .clone();
+        ));
+        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
         let current_after = std::fs::read_to_string(&current_file)
             .expect("current project fixture should remain readable after resume");
         let other_after = std::fs::read_to_string(&other_file)
@@ -18329,10 +18451,12 @@ mod tests {
             text.contains("Command copied to clipboard"),
             "cross-project guidance should confirm the copied command; canvas=\n{text}"
         );
-        assert!(
-            !text.contains(other_assistant),
-            "different-project selection should not restore the transcript in place; canvas=\n{text}"
-        );
+        for text in &rendered {
+            assert!(
+                !text.contains(other_assistant),
+                "different-project selection should not restore the transcript in place; canvas=\n{text}"
+            );
+        }
         assert!(
             text.contains("❯"),
             "PromptInput should be restored after cross-project onDone output; canvas=\n{text}"
@@ -18789,14 +18913,23 @@ mod tests {
         let _askpass = EnvVarGuard::unset("VSCODE_GIT_ASKPASS_MAIN");
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime = runtime.enter();
-        let text = last_repl_text_waiting_for(
-            stream::iter(
-                std::iter::once(TerminalEvent::Resize(120, 40))
-                    .chain(text_input_events("/terminal-setup")),
-            ),
-            "Shift+Enter",
-            10_000,
-        );
+        // The command's suggestion row also says "Shift+Enter", so the script
+        // waits for the opening of the Kitty receipt (CC terminalSetup.tsx:180)
+        // and then exits, so the no-panel check covers every frame.
+        let final_needles = ["/terminal-setup", "Shift+Enter is natively supported", "❯"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(
+                    &[],
+                    std::iter::once(TerminalEvent::Resize(120, 40))
+                        .chain(text_input_events("/terminal-setup"))
+                        .collect(),
+                ),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
 
         assert!(
             text.contains("/terminal-setup"),
@@ -18810,10 +18943,12 @@ mod tests {
             text.contains("❯"),
             "PromptInput should remain/restored after onDone-null local command output; canvas=\n{text}"
         );
-        assert!(
-            !text.contains("Esc to close"),
-            "terminal setup should not render the old persistent panel; canvas=\n{text}"
-        );
+        for text in &rendered {
+            assert!(
+                !text.contains("Esc to close"),
+                "terminal setup should not render the old persistent panel; canvas=\n{text}"
+            );
+        }
     }
 
     #[test]
@@ -18832,14 +18967,23 @@ mod tests {
         ];
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime = runtime.enter();
-        let text = last_repl_text_waiting_for(
-            stream::iter(
-                std::iter::once(TerminalEvent::Resize(120, 40))
-                    .chain(text_input_events("/terminal-setup")),
-            ),
-            "Installed Alacritty Shift+Enter key binding",
-            10_000,
+        // Waits for the installer receipt with the restored prompt.
+        let canvases = run_repl_script(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(
+                    &[],
+                    std::iter::once(TerminalEvent::Resize(120, 40))
+                        .chain(text_input_events("/terminal-setup"))
+                        .collect(),
+                ),
+                script_step(
+                    &["Installed Alacritty Shift+Enter key binding", "❯"],
+                    Vec::new(),
+                ),
+            ],
         );
+        let text = canvas_lines(canvases.last().expect("installer receipt frame")).join("\n");
         assert!(
             text.contains("Installed Alacritty Shift+Enter key binding"),
             "{text}"
@@ -18863,20 +19007,18 @@ mod tests {
     fn prompt_help_question_mark_stays_in_prompt_footer_without_transcript_rows() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let timed_events = vec![(key(KeyCode::Char('?')), 0), (key(KeyCode::Esc), 50)];
-        let event_stream = stream::unfold(timed_events.into_iter(), |mut events| async move {
-            let (event, delay_ms) = events.next()?;
-            if delay_ms > 0 {
-                futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
-            }
-            Some((event, events))
-        });
-        let canvases = collect_repl_canvases(event_stream, 100, 12);
-        let rendered = canvases
-            .iter()
-            .map(canvas_lines)
-            .map(|lines| lines.join("\n"))
-            .collect::<Vec<_>>();
+        // `?` waits for the idle prompt and Esc for the footer help. The
+        // script ends on the restored footer and then exits, so the checks
+        // below cover every frame from there on.
+        let help_needles = ["! for bash mode", "ctrl + o for verbose output"];
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&["? for shortcuts"], vec![key(KeyCode::Char('?'))]),
+                script_step(&help_needles, vec![key(KeyCode::Esc)]),
+                script_step(&["? for shortcuts"], Vec::new()),
+            ],
+        ));
 
         assert!(
             rendered.iter().any(|text| {
@@ -18888,21 +19030,26 @@ mod tests {
             rendered.join("\n--- frame ---\n")
         );
 
-        let last = rendered
-            .last()
-            .expect("mock render should produce a final canvas");
+        // The idle footer is on screen before `?` too: the restored one is
+        // the first after the frame Esc was sent on.
+        let help_at = first_frame_index_with(&rendered, &help_needles);
+        let closed = &rendered[help_at + 1..];
+        let closed = &closed[first_frame_index_with(closed, &["? for shortcuts"])..];
+        let restored = &closed[0];
         assert!(
-            last.contains("? for shortcuts"),
-            "Esc should restore the normal PromptInput footer; canvas=\n{last}"
+            restored.contains("? for shortcuts"),
+            "Esc should restore the normal PromptInput footer; canvas=\n{restored}"
         );
-        assert!(
-            !last.contains("Help dialog dismissed") && !last.contains("/help"),
-            "prompt '?' help is not a local command invocation and should not append transcript rows; canvas=\n{last}"
-        );
-        assert!(
-            !last.contains("! for bash mode"),
-            "Esc should close the PromptInput footer help; canvas=\n{last}"
-        );
+        for last in closed {
+            assert!(
+                !last.contains("Help dialog dismissed") && !last.contains("/help"),
+                "prompt '?' help is not a local command invocation and should not append transcript rows; canvas=\n{last}"
+            );
+            assert!(
+                !last.contains("! for bash mode"),
+                "Esc should close the PromptInput footer help; canvas=\n{last}"
+            );
+        }
     }
 
     #[test]
@@ -19007,34 +19154,38 @@ mod tests {
         // configures one; without the pin the render would try to spawn it.
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
-        let event_stream = stream::iter(text_input_events("hello during query"));
-        let canvases = collect_repl_spinner_owner_canvases(event_stream, 80, 12);
-        let rendered = canvases
+        // Waits for the loading spinner, then exits, so the footer checks
+        // below cover every frame drawn while the spinner is up.
+        let rendered = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplSpinnerOwnerHarness).into_any(),
+            vec![
+                script_step(&[], text_input_events("hello during query")),
+                script_step(&["Repl-owned-spinner…"], Vec::new()),
+            ],
+        ));
+
+        let loading_footers = rendered
             .iter()
-            .map(canvas_lines)
-            .map(|lines| lines.join("\n"))
+            .filter(|text| text.contains("Repl-owned-spinner…"))
             .collect::<Vec<_>>();
-
-        let loading_footer = rendered
-            .iter()
-            .find(|text| text.contains("Repl-owned-spinner…"))
-            .unwrap_or_else(|| {
-                panic!(
-                    "REPL should render its SpinnerWithVerb sibling while loading; canvases=\n{}",
-                    rendered.join("\n--- frame ---\n")
-                )
-            });
-
-        // Cometix-specific deviation (product requirement — skip in parity
-        // audits): CC shows "esc to interrupt" while loading; not cloned.
         assert!(
-            !loading_footer.contains("esc to interrupt"),
-            "the interrupt tip is deliberately not cloned; canvas=\n{loading_footer}"
+            !loading_footers.is_empty(),
+            "REPL should render its SpinnerWithVerb sibling while loading; canvases=\n{}",
+            rendered.join("\n--- frame ---\n")
         );
-        assert!(
-            !loading_footer.contains("? for shortcuts"),
-            "the idle shortcut hint must stay hidden while loading; canvas=\n{loading_footer}"
-        );
+
+        for loading_footer in loading_footers {
+            // Cometix-specific deviation (product requirement — skip in parity
+            // audits): CC shows "esc to interrupt" while loading; not cloned.
+            assert!(
+                !loading_footer.contains("esc to interrupt"),
+                "the interrupt tip is deliberately not cloned; canvas=\n{loading_footer}"
+            );
+            assert!(
+                !loading_footer.contains("? for shortcuts"),
+                "the idle shortcut hint must stay hidden while loading; canvas=\n{loading_footer}"
+            );
+        }
     }
 
     #[test]
@@ -19117,40 +19268,43 @@ mod tests {
         let mut state = crate::state::app_state_store::AppState::default();
         state.set_tool_permission_context(permission.clone());
         let store = crate::state::store::AppStore::new(state, None);
-        let mut events = "/clear"
-            .chars()
-            .map(|c| (key(KeyCode::Char(c)), 10))
-            .collect::<Vec<_>>();
-        events.push((key(KeyCode::Enter), 250));
         let theme = *theme::current();
-        // Use the CLI's Tokio executor shape; clearConversation contains a
-        // synchronous futures executor boundary and cannot nest in LocalPool.
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
-                    ContextProvider(value: Context::owned(theme)) {
-                        IsolatedRepl(app_store: Some(store.clone()))
-                    }
-                }
-            };
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(timed_stream(events)).with_size(100, 32),
-            ));
-            for _ in 0..80 {
-                if crate::bootstrap::state::get_session_id() != before_session {
-                    break;
-                }
-                if crate::utils::race(frames.next(), async {
-                    futures_timer::Delay::new(Duration::from_secs(3)).await;
-                    None
-                })
-                .await
-                .is_none()
-                {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                ContextProvider(value: Context::owned(theme)) {
+                    IsolatedRepl(app_store: Some(store.clone()))
                 }
             }
-        });
+        }
+        .into_any();
+        // Enter waits for the typed command with its suggestion row. The
+        // script ends on the "(no content)" row of /clear's empty output
+        // (CC UserLocalCommandOutputMessage.tsx:21): the REPL appends that
+        // row in the same pass that runs clearConversation, so the handler
+        // has run once it is on screen.
+        //
+        // Use the CLI's Tokio executor shape; clearConversation contains a
+        // synchronous futures executor boundary and cannot nest in LocalPool.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(drive_repl_script(
+                app,
+                vec![
+                    script_step(
+                        &[],
+                        "/clear".chars().map(|c| key(KeyCode::Char(c))).collect(),
+                    ),
+                    script_step(
+                        &["❯ /clear", "Clear conversation history and free up context"],
+                        vec![key(KeyCode::Enter)],
+                    ),
+                    script_step(&["❯ /clear", "(no content)"], Vec::new()),
+                ],
+                false,
+                Some((100, 32)),
+            ));
         assert_ne!(
             crate::bootstrap::state::get_session_id(),
             before_session,
