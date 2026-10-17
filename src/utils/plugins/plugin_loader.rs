@@ -1684,37 +1684,52 @@ type PluginLoadPromise = futures::future::Shared<
 static FULL_PLUGIN_CACHE: std::sync::Mutex<Option<PluginLoadPromise>> = std::sync::Mutex::new(None);
 static READ_PLUGIN_CACHE: std::sync::Mutex<Option<PluginLoadPromise>> = std::sync::Mutex::new(None);
 /// Maps to: CC pluginLoader.ts:3096-3108#loadAllPlugins.
+///
+/// The lodash `memoize` is the static cache; the Promise it holds keeps
+/// running on the one event loop, here the process runtime. The runtime
+/// handle is fetched with the cache lock released: a missing runtime panics,
+/// and a panic while the lock is held would poison it, so every later call in
+/// the process would fail on the poisoned lock instead of naming the missing
+/// runtime.
 pub fn load_all_plugins()
 -> impl std::future::Future<Output = anyhow::Result<crate::types::plugin::PluginLoadResult>> + Send
 {
     use futures::FutureExt;
-    let promise = {
-        let mut cache = FULL_PLUGIN_CACHE.lock().unwrap();
-        cache
-            .get_or_insert_with(|| {
-                let promise = async {
-                    let result = assemble_plugin_load_result(false).await;
-                    if result.is_ok() {
-                        *READ_PLUGIN_CACHE.lock().unwrap() =
-                            Some(futures::future::ready(result.clone()).boxed().shared());
+    let cached = FULL_PLUGIN_CACHE.lock().unwrap().clone();
+    let promise = match cached {
+        Some(promise) => promise,
+        None => {
+            let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work()
+                .expect("plugin loading requires process lifetime runtime");
+            FULL_PLUGIN_CACHE
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| {
+                    let promise = async {
+                        let result = assemble_plugin_load_result(false).await;
+                        if result.is_ok() {
+                            *READ_PLUGIN_CACHE.lock().unwrap() =
+                                Some(futures::future::ready(result.clone()).boxed().shared());
+                        }
+                        result
                     }
-                    result
-                }
-                .boxed()
-                .shared();
-                let worker = promise.clone();
-                crate::utils::process_runtime::runtime_handle_for_detached_work()
-                    .expect("plugin loading requires process lifetime runtime")
-                    .spawn(async move {
+                    .boxed()
+                    .shared();
+                    let worker = promise.clone();
+                    runtime.spawn(async move {
                         let _ = worker.await;
                     });
-                promise
-            })
-            .clone()
+                    promise
+                })
+                .clone()
+        }
     };
     async move { promise.await.map_err(|e| anyhow::anyhow!("{e}")) }
 }
 /// Maps to: CC pluginLoader.ts:3137-3148#loadAllPluginsCacheOnly.
+///
+/// Memoized like [`load_all_plugins`], with the runtime handle likewise
+/// fetched outside the cache lock.
 pub fn load_all_plugins_cache_only()
 -> impl std::future::Future<Output = anyhow::Result<crate::types::plugin::PluginLoadResult>> + Send
 {
@@ -1724,21 +1739,28 @@ pub fn load_all_plugins_cache_only()
     ) {
         return futures::future::Either::Left(load_all_plugins());
     } else {
-        let mut cache = READ_PLUGIN_CACHE.lock().unwrap();
-        cache
-            .get_or_insert_with(|| {
-                let promise = async { assemble_plugin_load_result(true).await }
-                    .boxed()
-                    .shared();
-                let worker = promise.clone();
-                crate::utils::process_runtime::runtime_handle_for_detached_work()
-                    .expect("plugin loading requires process lifetime runtime")
-                    .spawn(async move {
-                        let _ = worker.await;
-                    });
-                promise
-            })
-            .clone()
+        let cached = READ_PLUGIN_CACHE.lock().unwrap().clone();
+        match cached {
+            Some(promise) => promise,
+            None => {
+                let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work()
+                    .expect("plugin loading requires process lifetime runtime");
+                READ_PLUGIN_CACHE
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(|| {
+                        let promise = async { assemble_plugin_load_result(true).await }
+                            .boxed()
+                            .shared();
+                        let worker = promise.clone();
+                        runtime.spawn(async move {
+                            let _ = worker.await;
+                        });
+                        promise
+                    })
+                    .clone()
+            }
+        }
     };
     futures::future::Either::Right(async move { promise.await.map_err(|e| anyhow::anyhow!("{e}")) })
 }
