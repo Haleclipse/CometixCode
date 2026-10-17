@@ -384,22 +384,55 @@ pub fn exec(
     ))
 }
 
-/// Set/resolve a physical cwd. Maps to CC `setCwd(path, relativeTo)`; Rust
-/// returns the path so the query-owned ToolUseContext can commit it without a
-/// process-global `chdir`, preserving concurrent-agent cwd isolation.
-pub fn set_cwd(path: &Path, relative_to: Option<&Path>) -> Result<PathBuf, String> {
-    let resolved = if path.is_absolute() {
+/// Set the current working directory.
+///
+/// Maps to: CC `utils/Shell.ts:444-474` `setCwd`. A relative `path` resolves
+/// against `relative_to` (Node `path.resolve`, lexical `..`), or the process
+/// cwd when it is absent or empty (`relativeTo || getFsImplementation().cwd()`);
+/// the result is realpath'd through the active `FsOperations` and written to
+/// the global cwd state, which applies NFC. It does not chdir, run CwdChanged
+/// hooks or invalidate the session env: those belong to the Bash `cd` path
+/// (`Shell.ts:406-410`).
+///
+/// `Err` carries the thrown error's message: CC's own text for a missing path,
+/// otherwise the filesystem error unchanged (`throw e`).
+pub fn set_cwd(path: &Path, relative_to: Option<&Path>) -> Result<(), String> {
+    use crate::utils::fs_operations::native;
+
+    let fs = crate::utils::fs_operations::get_fs_implementation();
+    let resolved = if native::is_absolute(path) {
         path.to_path_buf()
     } else {
-        relative_to.unwrap_or_else(|| Path::new(".")).join(path)
+        let base = match relative_to.filter(|base| !base.as_os_str().is_empty()) {
+            Some(base) => base.to_path_buf(),
+            None => fs.cwd().map_err(|error| error.to_string())?,
+        };
+        native::resolve_path(&base, path).map_err(|error| error.to_string())?
     };
-    resolved.canonicalize().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
+    // Resolve symlinks to match the behavior of pwd -P. realpathSync throws
+    // ENOENT if the path doesn't exist - convert to a friendlier error message
+    // instead of a separate existsSync pre-check (TOCTOU).
+    let physical_path = fs.realpath_sync(&resolved).map_err(|error| {
+        if crate::utils::errors::io_errno_code(&error) == Some("ENOENT") {
             format!("Path \"{}\" does not exist", resolved.display())
         } else {
             error.to_string()
         }
-    })
+    })?;
+
+    crate::bootstrap::state::set_cwd_state(physical_path);
+    // CC `:465-473` logs outside `NODE_ENV === 'test'`; cargo tests are that
+    // arm here, as in `GrepTool`'s sort. The source's try/catch guards a
+    // throwing logger, and `log_event` has no failing path.
+    let is_test_env = cfg!(test)
+        || crate::utils::process_env::var("NODE_ENV").is_some_and(|value| value == "test");
+    if !is_test_env {
+        crate::services::analytics::log_event(
+            "tengu_shell_set_cwd",
+            serde_json::json!({ "success": true }),
+        );
+    }
+    Ok(())
 }
 
 /// Transitional adapter for the not-yet-refactored PowerShell owner. Bash uses
@@ -572,7 +605,103 @@ pub fn shell_timeout_ms(input: &serde_json::Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `Shell.ts:447-464`: a relative path resolves lexically against
+    /// `relativeTo` (`..` climbs the symlink's spelling, not its target), the
+    /// result is realpath'd like `pwd -P`, and the stored state is NFC.
+    #[cfg(unix)]
+    #[test]
+    fn set_cwd_matches_official_resolution_realpath_and_nfc() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = crate::utils::node_os::tmpdir()
+            .join(format!("cometix-set-cwd-{}", uuid::Uuid::new_v4().simple()));
+        for dir in ["b", "deep/x", "deep/b", "cafe\u{0301}"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("deep/x"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("b"), root.join("b-link")).unwrap();
+        let physical_root = std::fs::canonicalize(&root).unwrap();
+        let _project = PinnedProjectDir::at(&root);
+
+        let mut observed = Vec::new();
+        set_cwd(Path::new("../b"), Some(root.join("link").as_path())).unwrap();
+        observed.push(crate::bootstrap::state::get_cwd_state());
+        set_cwd(&root.join("b-link"), None).unwrap();
+        observed.push(crate::bootstrap::state::get_cwd_state());
+        set_cwd(&root.join("cafe\u{0301}"), None).unwrap();
+        observed.push(crate::bootstrap::state::get_cwd_state());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(
+            observed,
+            [
+                physical_root.join("b"),
+                physical_root.join("b"),
+                physical_root.join("caf\u{00e9}"),
+            ]
+        );
+    }
+
+    /// CC `Shell.ts:448-450`: without `relativeTo` the base is
+    /// `getFsImplementation().cwd()`, Node's `process.cwd()`, whose throw for
+    /// a deleted directory passes through unchanged. Runs in a child process,
+    /// whose cwd is deleted and dies with it.
+    #[cfg(unix)]
+    #[test]
+    fn set_cwd_default_base_matches_official_process_cwd_error() {
+        if !crate::utils::test_env::in_child_process(
+            module_path!(),
+            "set_cwd_default_base_matches_official_process_cwd_error",
+            &[],
+        ) {
+            return;
+        }
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _project = PinnedProjectDir::at("/projects/main");
+        let gone = crate::utils::node_os::tmpdir().join(format!(
+            "cometix-set-cwd-gone-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&gone).unwrap();
+        std::env::set_current_dir(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+
+        let result = set_cwd(Path::new("sub"), None);
+
+        assert_eq!(
+            (result, crate::bootstrap::state::get_cwd_state()),
+            (
+                Err("ENOENT: no such file or directory, uv_cwd".to_string()),
+                PathBuf::from("/projects/main"),
+            )
+        );
+    }
+
+    /// CC `Shell.ts:455-461`: ENOENT becomes `Path "<resolved>" does not
+    /// exist`, naming the resolved path, and the state is left as it was.
+    #[test]
+    fn set_cwd_missing_path_matches_official_error_and_keeps_state() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _project = PinnedProjectDir::at("/projects/main");
+        let base = crate::utils::node_os::tmpdir().join(format!(
+            "cometix-set-cwd-missing-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let result = set_cwd(Path::new("missing"), Some(base.as_path()));
+
+        assert_eq!(
+            (result, crate::bootstrap::state::get_cwd_state()),
+            (
+                Err(format!(
+                    "Path \"{}\" does not exist",
+                    base.join("missing").display()
+                )),
+                PathBuf::from("/projects/main"),
+            )
+        );
+    }
 
     #[cfg(unix)]
     #[test]

@@ -113,7 +113,10 @@ pub trait FsOperations: Send + Sync {
 pub struct NodeFsOperations;
 impl FsOperations for NodeFsOperations {
     fn cwd(&self) -> io::Result<PathBuf> {
+        // Node `process.cwd()` throws `ENOENT: no such file or directory,
+        // uv_cwd`: syscall `uv_cwd`, no path.
         super::native::cwd()
+            .map_err(|error| super::error::native(error, "uv_cwd", Path::new(""), None))
     }
     fn exists_sync(&self, path: &Path) -> bool {
         super::native::exists_sync(path)

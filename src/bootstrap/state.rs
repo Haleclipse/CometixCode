@@ -211,42 +211,66 @@ pub async fn wait_for_scroll_idle() {
     }
 }
 
-static ORIGINAL_CWD: LazyLock<RwLock<PathBuf>> = LazyLock::new(|| {
-    // Harness pin, test builds only: `projectSettings` roots at this value
-    // (`${cwd}/.claude/settings.json`), and it is process state no recipe-
-    // scoped env can otherwise reach. `just _prep` builds a fresh per-run
-    // config home under `target/test-home`, serializes its canonical trust
-    // JSON, and points this
-    // value at the tracked `tests/fixtures/isolated-project` instead of whatever
-    // repository the tests happen to run in. `IsolatedProjectSettings` remains
-    // the per-test override. This is environment injection, not a behavior
-    // fork: the value only changes where the cwd APPEARS to be, exactly like
-    // CLAUDE_CONFIG_DIR.
-
+/// Maps to: CC `bootstrap/state.ts:260-276` — `getInitialState()`'s
+/// `resolvedCwd`, the one value `originalCwd`, `projectRoot` and `cwd` all
+/// start from (`:278-279`, `:295`).
+///
+/// CC evaluates it once, when the module loads (`:429`). The three Rust slots
+/// are separate lazies, so each is seeded from this single evaluation rather
+/// than resolving the process cwd again. `entrypoints/cli.rs`
+/// (`evaluate_import_time_constants`) forces it at startup, in place of the
+/// module load; everything else reads the slots through their getters.
+///
+/// The realpath is Node's `fs.realpathSync` called directly, not through
+/// `getFsImplementation()`; `NodeFsOperations` carries it (Node spelling, no
+/// Windows `\\?\` prefix). `process.cwd()` sits outside CC's `try`, so a
+/// process whose cwd cannot be read fails while loading this module: the
+/// panic below is that throw.
+pub(crate) static RESOLVED_CWD: LazyLock<PathBuf> = LazyLock::new(|| {
+    use crate::utils::fs_operations::FsOperations as _;
     #[cfg(test)]
-    if let Some(pinned) = crate::utils::process_env::var("COMETIX_TEST_PROJECT_DIR") {
-        if !pinned.is_empty() {
-            let pinned = PathBuf::from(pinned);
-            return RwLock::new(PathBuf::from(
-                pinned
-                    .canonicalize()
-                    .unwrap_or(pinned)
-                    .to_string_lossy()
-                    .nfc()
-                    .collect::<String>(),
-            ));
-        }
-    }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    // CC bootstrap/state.ts:271-274 normalizes both realpath and fallback cwd.
-    RwLock::new(PathBuf::from(
-        cwd.canonicalize()
-            .unwrap_or(cwd)
-            .to_string_lossy()
-            .nfc()
-            .collect::<String>(),
-    ))
+    use crate::utils::process_env::JsTruthy as _;
+
+    let process_cwd = || {
+        std::env::current_dir().unwrap_or_else(|error| {
+            panic!("bootstrap state: process.cwd() failed while loading the module: {error}")
+        })
+    };
+    // Harness pin, test builds only: `projectSettings` roots at this value
+    // (`${cwd}/.claude/settings.json`), and it is process state no
+    // recipe-scoped env can otherwise reach. `just _prep` builds a fresh
+    // per-run config home under `target/test-home`, serializes its canonical
+    // trust JSON, and points this value at the tracked
+    // `tests/fixtures/isolated-project` instead of whatever repository the
+    // tests happen to run in. `IsolatedProjectSettings` remains the per-test
+    // override. This is environment injection, not a behavior fork: the value
+    // only changes where the cwd APPEARS to be, exactly like
+    // CLAUDE_CONFIG_DIR, and it seeds all three slots as the real cwd would.
+    #[cfg(test)]
+    let raw_cwd = crate::utils::process_env::var("COMETIX_TEST_PROJECT_DIR")
+        .truthy()
+        .map(PathBuf::from)
+        .unwrap_or_else(process_cwd);
+    #[cfg(not(test))]
+    let raw_cwd = process_cwd();
+    // CC `:270-275`: realpath then NFC; a failed realpath (File Provider EPERM
+    // on CloudStorage mounts) keeps the raw cwd, still NFC-normalized.
+    let resolved = crate::utils::fs_operations::NodeFsOperations
+        .realpath_sync(&raw_cwd)
+        .unwrap_or(raw_cwd);
+    PathBuf::from(resolved.to_string_lossy().nfc().collect::<String>())
 });
+
+/// Maps to: CC `bootstrap/state.ts:46,278` `STATE.originalCwd`.
+static ORIGINAL_CWD: LazyLock<RwLock<PathBuf>> =
+    LazyLock::new(|| RwLock::new(RESOLVED_CWD.clone()));
+
+/// Maps to: CC `bootstrap/state.ts:47-50,279` `STATE.projectRoot`.
+static PROJECT_ROOT: LazyLock<RwLock<PathBuf>> =
+    LazyLock::new(|| RwLock::new(RESOLVED_CWD.clone()));
+
+/// Maps to: CC `bootstrap/state.ts:66,295` `STATE.cwd`.
+static CWD_STATE: LazyLock<RwLock<PathBuf>> = LazyLock::new(|| RwLock::new(RESOLVED_CWD.clone()));
 /// Maps to: CC `bootstrap/state.ts:68,297,838-850` `mainLoopModelOverride`.
 ///
 /// The outer option is JavaScript `undefined`; the inner option is the
@@ -796,22 +820,72 @@ pub fn set_user_msg_opt_in(value: bool) {
 
 /// Return the startup working directory.
 ///
-/// Maps to: CC `bootstrap/state.ts:getOriginalCwd`.
+/// Maps to: CC `bootstrap/state.ts:500-502` `getOriginalCwd`.
 pub fn get_original_cwd() -> PathBuf {
     ORIGINAL_CWD
         .read()
-        .map(|cwd| cwd.clone())
-        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Get the stable project root directory.
+///
+/// Unlike [`get_original_cwd`], this is never updated by mid-session
+/// EnterWorktreeTool (so skills/history stay stable when entering a throwaway
+/// worktree). It IS set at startup by `--worktree`, since that worktree is the
+/// session's project. Use for project identity (history, skills, sessions),
+/// not file operations.
+///
+/// Maps to: CC `bootstrap/state.ts:504-513` `getProjectRoot`.
+pub fn get_project_root() -> PathBuf {
+    PROJECT_ROOT
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// Override the startup working directory.
 ///
-/// Maps to: CC `bootstrap/state.ts:setOriginalCwd`.
+/// Maps to: CC `bootstrap/state.ts:515-517` `setOriginalCwd`.
 pub fn set_original_cwd(cwd: impl Into<PathBuf>) {
-    if let Ok(mut slot) = ORIGINAL_CWD.write() {
-        // CC bootstrap/state.ts:516: preserve spelling except Unicode NFC.
-        *slot = PathBuf::from(cwd.into().to_string_lossy().nfc().collect::<String>());
-    }
+    // CC bootstrap/state.ts:516: preserve spelling except Unicode NFC.
+    *ORIGINAL_CWD
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        PathBuf::from(cwd.into().to_string_lossy().nfc().collect::<String>());
+}
+
+/// Only for the `--worktree` startup flag. Mid-session EnterWorktreeTool must
+/// NOT call this — skills/history should stay anchored to where the session
+/// started. (CC's ExitWorktreeTool also calls it, on the branch that restores a
+/// project root the `--worktree` startup had moved, `ExitWorktreeTool.ts:136`.)
+///
+/// Maps to: CC `bootstrap/state.ts:519-525` `setProjectRoot` — NFC only.
+pub fn set_project_root(cwd: impl Into<PathBuf>) {
+    *PROJECT_ROOT
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        PathBuf::from(cwd.into().to_string_lossy().nfc().collect::<String>());
+}
+
+/// The session's current working directory, global to the process; agents
+/// read their own through `utils::cwd::get_cwd`.
+///
+/// Maps to: CC `bootstrap/state.ts:527-529` `getCwdState`.
+pub fn get_cwd_state() -> PathBuf {
+    CWD_STATE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Maps to: CC `bootstrap/state.ts:531-533` `setCwdState` — NFC only; the
+/// realpath belongs to `utils::shell::set_cwd`.
+pub fn set_cwd_state(cwd: impl Into<PathBuf>) {
+    *CWD_STATE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        PathBuf::from(cwd.into().to_string_lossy().nfc().collect::<String>());
 }
 
 /// Maps to: CC `bootstrap/state.ts` `hasExitedPlanModeInSession()`.
@@ -1084,6 +1158,79 @@ pub fn is_session_persistence_disabled() -> bool {
 #[cfg(test)]
 mod tests {
     use crate::utils::test_env::TEST_ENV_LOCK;
+
+    /// CC `state.ts:260-298`: `originalCwd`, `projectRoot` and `cwd` start as
+    /// one value, the process cwd realpath'd and then NFC-normalized. The
+    /// slots are lazies, so this runs in a child process whose harness pin
+    /// names a symlink to an NFD-spelled directory; nothing has read the
+    /// state there before the body does.
+    #[cfg(unix)]
+    #[test]
+    fn initial_cwd_slots_match_official_realpath_then_nfc() {
+        let fixture_link = crate::utils::node_os::tmpdir()
+            .join(format!(
+                "cometix-initial-cwd-{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .join("link");
+        if !crate::utils::test_env::in_child_process(
+            module_path!(),
+            "initial_cwd_slots_match_official_realpath_then_nfc",
+            &[("COMETIX_TEST_PROJECT_DIR", fixture_link.to_str())],
+        ) {
+            return;
+        }
+
+        let link = std::path::PathBuf::from(
+            crate::utils::process_env::var("COMETIX_TEST_PROJECT_DIR").unwrap(),
+        );
+        let root = link.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(root.join("cafe\u{0301}")).unwrap();
+        std::os::unix::fs::symlink("cafe\u{0301}", &link).unwrap();
+        let expected = std::fs::canonicalize(&root).unwrap().join("caf\u{00e9}");
+
+        let observed = (
+            super::get_original_cwd(),
+            super::get_project_root(),
+            super::get_cwd_state(),
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(observed, (expected.clone(), expected.clone(), expected));
+    }
+
+    /// CC `state.ts:272-275`: when realpath fails, the raw cwd is kept and
+    /// only NFC-normalized. The child's harness pin names a path that does
+    /// not exist, spelled NFD.
+    #[test]
+    fn initial_cwd_slots_match_official_nfc_only_when_realpath_fails() {
+        let missing = crate::utils::node_os::tmpdir()
+            .join(format!(
+                "cometix-initial-cwd-missing-{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .join("cafe\u{0301}");
+        if !crate::utils::test_env::in_child_process(
+            module_path!(),
+            "initial_cwd_slots_match_official_nfc_only_when_realpath_fails",
+            &[("COMETIX_TEST_PROJECT_DIR", missing.to_str())],
+        ) {
+            return;
+        }
+
+        let pinned = std::path::PathBuf::from(
+            crate::utils::process_env::var("COMETIX_TEST_PROJECT_DIR").unwrap(),
+        );
+        let expected = pinned.parent().unwrap().join("caf\u{00e9}");
+
+        assert_eq!(
+            (
+                super::get_original_cwd(),
+                super::get_project_root(),
+                super::get_cwd_state(),
+            ),
+            (expected.clone(), expected.clone(), expected)
+        );
+    }
 
     #[test]
     fn channel_state_matches_official_getters_and_setters() {

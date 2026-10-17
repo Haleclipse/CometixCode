@@ -242,19 +242,20 @@ pub(crate) fn exit_worktree_output(input: &serde_json::Value) -> Result<Output, 
 /// Maps to: CC `restoreSessionToOriginalCwd` (:122-146) — the session-layer
 /// inverse of `EnterWorktreeTool.call`.
 ///
-/// TODO(parity): CC also restores `setProjectRoot` + `updateHooksConfigSnapshot`
-/// when `getProjectRoot() === getOriginalCwd()` (:135-141). That branch only
-/// fires for the `--worktree` startup flag, which owns the sole
-/// `setProjectRoot` write; neither the flag nor a project-root state slot exists
-/// here, so the predicate is structurally false and the branch has nothing to
-/// undo.
+/// TODO(parity, M1b): the projectRoot slot exists
+/// (`bootstrap::state::get_project_root` / `set_project_root`). CC `:250`
+/// computes `projectRootIsWorktree = getProjectRoot() === getOriginalCwd()`
+/// before cleanup and passes it here, where `:135-141` then calls
+/// `setProjectRoot(originalCwd)` + `updateHooksConfigSnapshot()`; both are
+/// wired as CC has them in batch M1b, not yet here.
 fn restore_session_to_original_cwd(original_cwd: &str) {
     // CC's comment on this helper: "keepWorktree()/cleanupWorktree() handle
     // process.chdir" — the utility layer owns the process chdir; this layer
     // only updates shell/session state (setCwd resolves, never chdirs).
-    let resolved = crate::utils::shell::set_cwd(std::path::Path::new(original_cwd), None)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(original_cwd));
+    let resolved = match crate::utils::shell::set_cwd(std::path::Path::new(original_cwd), None) {
+        Ok(()) => crate::bootstrap::state::get_cwd_state(),
+        Err(_) => std::path::PathBuf::from(original_cwd),
+    };
     // EnterWorktree points originalCwd at the worktree (intentional — see
     // state.ts getProjectRoot comment). Reset to the real original.
     crate::bootstrap::state::set_original_cwd(resolved);

@@ -1746,6 +1746,13 @@ impl ToolUseContext {
 
     /// Maps to CC `utils/cwd.ts#getCwd` for tool code that needs a concrete
     /// filesystem root while preserving process-global cwd isolation.
+    ///
+    /// Without a context override this still falls back to the original cwd.
+    /// CC's `getCwd()` falls back to the global cwd state
+    /// (`crate::utils::cwd::get_cwd`); switching to it has to land together
+    /// with the writers that keep that state current (session restore,
+    /// `/clear`, the Bash `cd` trailer — batch M1b), or a restored worktree
+    /// session would run tools in the startup directory.
     pub fn effective_cwd(&self) -> std::path::PathBuf {
         self.cwd_override
             .clone()

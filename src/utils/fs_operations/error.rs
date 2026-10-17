@@ -32,7 +32,8 @@ pub(super) fn native(
         return error;
     }
     let code = crate::utils::errors::io_errno_code(&error).unwrap_or("EIO");
-    let path = (!matches!(syscall, "read" | "write" | "fstat" | "close")).then_some(path);
+    let path =
+        (!matches!(syscall, "read" | "write" | "fstat" | "close" | "uv_cwd")).then_some(path);
     let mut message = crate::utils::errors::format_native_file_error(&error, syscall, path);
     if let Some(dest) = dest {
         message.push_str(&format!(" -> '{}'", dest.display()));

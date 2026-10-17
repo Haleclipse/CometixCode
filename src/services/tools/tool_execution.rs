@@ -10189,6 +10189,7 @@ mod executor_tests {
     struct CwdStateGuard {
         process_cwd: std::path::PathBuf,
         original_cwd: std::path::PathBuf,
+        cwd: std::path::PathBuf,
         worktree_session: Option<crate::utils::worktree::WorktreeSession>,
     }
 
@@ -10197,6 +10198,7 @@ mod executor_tests {
             Self {
                 process_cwd: std::env::current_dir().expect("current cwd"),
                 original_cwd: crate::bootstrap::state::get_original_cwd(),
+                cwd: crate::bootstrap::state::get_cwd_state(),
                 worktree_session: crate::utils::worktree::get_current_worktree_session(),
             }
         }
@@ -10206,6 +10208,8 @@ mod executor_tests {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.process_cwd);
             crate::bootstrap::state::set_original_cwd(self.original_cwd.clone());
+            // EnterWorktree/ExitWorktree write the cwd state through `setCwd`.
+            crate::bootstrap::state::set_cwd_state(self.cwd.clone());
             crate::utils::worktree::restore_worktree_session(self.worktree_session.clone());
         }
     }

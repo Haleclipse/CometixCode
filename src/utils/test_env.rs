@@ -186,22 +186,18 @@ impl TestStateLock {
 ///
 /// `tests/fixtures/isolated-project` is the tracked hook-free workdir used by
 /// the clean-checkout test harness.
-pub struct IsolatedProjectSettings(std::path::PathBuf);
+pub struct IsolatedProjectSettings {
+    _project: PinnedProjectDir,
+}
 
 impl IsolatedProjectSettings {
     pub fn pin() -> Self {
-        let previous = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/isolated-project"),
-        );
-        Self(previous)
-    }
-}
-
-impl Drop for IsolatedProjectSettings {
-    fn drop(&mut self) {
-        crate::bootstrap::state::set_original_cwd(&self.0);
+        Self {
+            _project: PinnedProjectDir::at(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/isolated-project"),
+            ),
+        }
     }
 }
 
@@ -209,13 +205,31 @@ impl Drop for IsolatedProjectSettings {
 /// workdir (justfile `COMETIX_TEST_PROJECT_DIR`), so a test whose fixtures
 /// live under THIS repository must now say so explicitly instead of
 /// inheriting the process cwd by accident.
-pub struct PinnedProjectDir(std::path::PathBuf);
+///
+/// It moves `bootstrap::state`'s original cwd, cwd and project root to one
+/// value and restores all three on drop. CC's test reset
+/// (`resetStateForTests`, `bootstrap/state.ts:919-931`) re-runs
+/// `getInitialState`, which gives the three one value, so a pinned project
+/// directory is all three at once. Each setter applies NFC only.
+pub struct PinnedProjectDir {
+    original_cwd: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    project_root: std::path::PathBuf,
+}
 
 impl PinnedProjectDir {
     pub fn at(dir: impl AsRef<std::path::Path>) -> Self {
-        let previous = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd(dir.as_ref());
-        Self(previous)
+        use crate::bootstrap::state;
+        let previous = Self {
+            original_cwd: state::get_original_cwd(),
+            cwd: state::get_cwd_state(),
+            project_root: state::get_project_root(),
+        };
+        let dir = dir.as_ref();
+        state::set_original_cwd(dir);
+        state::set_cwd_state(dir);
+        state::set_project_root(dir);
+        previous
     }
 
     /// Pin to the repository root — for tests that build fixtures from
@@ -227,7 +241,10 @@ impl PinnedProjectDir {
 
 impl Drop for PinnedProjectDir {
     fn drop(&mut self) {
-        crate::bootstrap::state::set_original_cwd(&self.0);
+        use crate::bootstrap::state;
+        state::set_original_cwd(&self.original_cwd);
+        state::set_cwd_state(&self.cwd);
+        state::set_project_root(&self.project_root);
     }
 }
 

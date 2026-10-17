@@ -50,9 +50,17 @@ fn apply_cli_bootstrap_env() {
 /// each one is a `LazyLock` its module owns, forced here; afterwards none of
 /// them reads the environment again.
 ///
+/// It also stands in for the import-time initial state of
+/// `bootstrap/state.ts` (`:429` `const STATE = getInitialState()`), so the
+/// cwd slots start from the process cwd as it is now, not whenever the first
+/// reader happens to run.
+///
 /// `PowerShellTool.tsx` is not in that graph (`tools.ts:150-155` requires it
 /// lazily), so its constant is forced after `init()` instead.
 fn evaluate_import_time_constants() {
+    // `bootstrap/state.ts:260-298,429`: `originalCwd`, `projectRoot` and `cwd`
+    // all take `getInitialState()`'s `resolvedCwd` at module load.
+    std::sync::LazyLock::force(&crate::bootstrap::state::RESOLVED_CWD);
     // `env.ts:316-333`: `isCI`, `platform`, `terminal`.
     crate::utils::env::get();
     // `BashTool.tsx:332`, `AgentTool.tsx:145`.
