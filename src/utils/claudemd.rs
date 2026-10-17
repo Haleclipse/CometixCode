@@ -195,15 +195,13 @@ pub fn discover_claude_md_files_with_external_policy(
 ) -> Vec<ClaudeMdFile> {
     let mut files = Vec::new();
     let mut processed = HashSet::new();
-    let cwd = std::env::current_dir().unwrap_or_default();
+    // CC walks from `getOriginalCwd()` (claudemd.ts:851), not the process
+    // cwd, and reads the approval from `getCurrentProjectConfig()` (:797-800).
+    let cwd = crate::bootstrap::state::get_original_cwd();
     let config_home = crate::utils::env_utils::get_claude_config_home_dir();
-    let global_config = config::load_global_config();
-    let project_key = config::normalize_project_path(&cwd.to_string_lossy());
     let include_project_external = force_include_external
-        || global_config
-            .projects
-            .get(&project_key)
-            .and_then(|project| project.has_claude_md_external_includes_approved)
+        || config::get_current_project_config()
+            .has_claude_md_external_includes_approved
             .unwrap_or(false);
 
     if include_default_discovery {
