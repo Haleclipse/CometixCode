@@ -220,12 +220,9 @@ fn normalized_compact_path(
     path: &str,
     context: &crate::tool::ToolUseContext,
 ) -> std::path::PathBuf {
-    let base = context
-        .cwd_override
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    // CC `compact.ts:1650` `expandPath(input.file_path)`: the base is
+    // `getCwd()`, as for the FileRead call it dedups against.
+    let base = context.effective_cwd();
     crate::utils::path::expand_path(path, Some(&base)).unwrap_or_else(|_| base.join(path.trim()))
 }
 
@@ -546,7 +543,6 @@ async fn create_post_compact_attachments(
 fn compact_hook_context(
     context: &crate::tool::ToolUseContext,
 ) -> crate::services::hooks::HookContext {
-    let original_cwd = crate::bootstrap::state::get_original_cwd();
     let permission_mode = context
         .get_app_state()
         .map(|state| state.tool_permission_context.mode)
@@ -558,12 +554,8 @@ fn compact_hook_context(
         )
         .display()
         .to_string(),
-        cwd: context
-            .cwd_override
-            .clone()
-            .unwrap_or(original_cwd)
-            .display()
-            .to_string(),
+        // CC `hooks.ts:323` `createBaseHookInput`: `cwd: getCwd()`.
+        cwd: context.effective_cwd().display().to_string(),
         permission_mode: Some(
             crate::utils::permissions::permission_mode::permission_mode_internal_name(
                 permission_mode,

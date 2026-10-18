@@ -1047,6 +1047,7 @@ pub(crate) fn tool_name_resolves(tool_name: &str) -> bool {
 mod tests {
     use super::utils::ToolRenderBackground;
     use super::*;
+    use crate::utils::test_env::PinnedProjectDir;
 
     #[test]
     fn malformed_read_success_keeps_raw_output_while_hiding_the_row() {
@@ -1675,14 +1676,7 @@ mod tests {
         // CC FileWriteTool/UI.tsx:59 uses relative(getCwd(), filePath).
         // These raw fixtures contain relative paths, so the session and process
         // cwd must agree for the source to display the bare filename.
-        struct RestoreCwd(std::path::PathBuf);
-        impl Drop for RestoreCwd {
-            fn drop(&mut self) {
-                crate::bootstrap::state::set_original_cwd(self.0.clone());
-            }
-        }
-        let _cwd = RestoreCwd(crate::bootstrap::state::get_original_cwd());
-        crate::bootstrap::state::set_original_cwd(std::env::current_dir().unwrap());
+        let _cwd = PinnedProjectDir::at(std::env::current_dir().unwrap());
         // Read renders from raw `toolUseResult`, dispatched by name.
         let read = |status: ToolResultStatus, content: &str, raw: Option<serde_json::Value>| {
             render_tool_result_lines_for_result(

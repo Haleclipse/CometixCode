@@ -206,8 +206,21 @@ pub fn clear_conversation(store: &AppStore) -> ClearConversationOutcome {
     crate::commands::clear::clear_session_caches(&preserved_agent_ids);
     crate::utils::plans::clear_all_plan_slugs();
 
-    let original = crate::bootstrap::state::get_original_cwd();
-    let _ = std::env::set_current_dir(&original);
+    // Maps to: CC `conversation.ts:129` `setCwd(getOriginalCwd())` — the cwd
+    // state only; the process cwd stays put.
+    //
+    // Deviation (docs/CWD_STATE_DESIGN.md §8b): CC lets a throw (the original
+    // directory no longer exists) escape `clearConversation`, skipping the
+    // rest of the clear. This owner runs after the command's result rows are
+    // built and has no error channel, so the failure is logged, the cwd state
+    // is left as it was, and the clear proceeds.
+    if let Err(error) =
+        crate::utils::shell::set_cwd(&crate::bootstrap::state::get_original_cwd(), None)
+    {
+        crate::utils::debug::log_for_debugging(&format!(
+            "/clear could not reset the cwd to the original cwd: {error}"
+        ));
+    }
 
     crate::utils::session_storage::clear_session_metadata();
 
@@ -274,7 +287,7 @@ mod tests {
     };
     use crate::state::app_state_store::TaskStateOther;
     use crate::utils::session_restore::RestoredStandaloneAgentContext;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn collect_preserved_agent_ids_keeps_teammates_and_local_agents() {
@@ -603,5 +616,32 @@ mod tests {
         assert!(meta.agent_name.is_none());
         assert_eq!(meta.mode.as_deref(), Some("normal"));
         assert!(crate::utils::session_storage::current_session_file_for_test().is_none());
+    }
+
+    /// CC `conversation.ts:129` `setCwd(getOriginalCwd())`: `/clear` drops a
+    /// main-thread `cd` by writing the cwd state back to the original cwd; it
+    /// does not chdir the process.
+    #[test]
+    fn clear_conversation_matches_official_set_cwd_to_original() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-clear-cwd-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let _project = PinnedProjectDir::at(&root);
+        crate::bootstrap::state::set_cwd_state(root.join("sub"));
+        let process_cwd = std::env::current_dir().unwrap();
+
+        let store = AppStore::new(AppState::default(), None);
+        let _ = clear_conversation(&store);
+
+        let observed = (
+            crate::bootstrap::state::get_cwd_state(),
+            std::env::current_dir().unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(observed, (root, process_cwd));
     }
 }

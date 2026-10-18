@@ -2058,12 +2058,10 @@ mod tests {
     #[test]
     fn read_rule_roots_cover_all_sources_and_duplicate_content_uses_later_metadata() {
         struct RootRestore {
-            original_cwd: PathBuf,
             flag_path: Option<PathBuf>,
         }
         impl Drop for RootRestore {
             fn drop(&mut self) {
-                crate::bootstrap::state::set_original_cwd(&self.original_cwd);
                 crate::utils::settings::set_flag_settings_path(self.flag_path.clone());
             }
         }
@@ -2081,10 +2079,9 @@ mod tests {
         std::fs::create_dir_all(&flag_dir).unwrap();
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
         let _restore = RootRestore {
-            original_cwd: crate::bootstrap::state::get_original_cwd(),
             flag_path: crate::utils::settings::get_flag_settings_path(),
         };
-        crate::bootstrap::state::set_original_cwd(&original_cwd);
+        let _project = PinnedProjectDir::at(&original_cwd);
         crate::utils::settings::set_flag_settings_path(Some(flag_dir.join("settings.json")));
 
         for (source, expected_root) in [
@@ -2167,12 +2164,10 @@ mod tests {
     fn read_permission_matches_official_async_cwd_without_implicit_grant() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         struct Restore {
-            original: PathBuf,
             root: PathBuf,
         }
         impl Drop for Restore {
             fn drop(&mut self) {
-                crate::bootstrap::state::set_original_cwd(&self.original);
                 let _ = std::fs::remove_dir_all(&self.root);
             }
         }
@@ -2182,11 +2177,8 @@ mod tests {
         std::fs::create_dir_all(&original).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("a.txt"), "outside").unwrap();
-        let _restore = Restore {
-            original: crate::bootstrap::state::get_original_cwd(),
-            root,
-        };
-        crate::bootstrap::state::set_original_cwd(&original);
+        let _restore = Restore { root };
+        let _project = PinnedProjectDir::at(&original);
         let mut context = ToolPermissionContext::default();
         let input = serde_json::json!({"file_path":"a.txt"});
         let result = check_read_permission_for_tool("a.txt", &input, &context, &outside);

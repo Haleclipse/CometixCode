@@ -5805,7 +5805,7 @@ pub fn scan_pre_boundary_metadata(path: &Path, end_offset: u64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::{Value, json};
     use std::fs;
     use uuid::Uuid;
@@ -6950,9 +6950,8 @@ mod tests {
         let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let root = std::env::temp_dir().join(format!("cometix-ai-title-{}", Uuid::new_v4()));
         let _guard = set_test_projects_dir_override(root.join("projects"));
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let project_path = "/tmp/ai-title-project";
-        crate::bootstrap::state::set_original_cwd(project_path);
+        let _project = PinnedProjectDir::at(project_path);
         let session_id = "ai-title-session";
         let session_dir = get_project_dir(project_path);
         fs::create_dir_all(&session_dir).unwrap();
@@ -6984,7 +6983,6 @@ mod tests {
             "a user rename must win over the AI title"
         );
 
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -7038,8 +7036,7 @@ mod tests {
         // worktreePaths[0]: a cwd nested inside a repo (worktree root differs)
         // must still list ITS project directory. Pin cwd to the project and
         // hand the loader only the unrelated root.
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd(project_path);
+        let _project = PinnedProjectDir::at(project_path);
         let session_dir = get_project_dir(project_path);
         fs::create_dir_all(&session_dir).unwrap();
         for index in 0..65 {
@@ -7077,7 +7074,6 @@ mod tests {
                 .iter()
                 .all(|log| !initial_ids.contains(log.session_id.as_str()))
         );
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -7302,10 +7298,9 @@ mod tests {
         fs::create_dir_all(&parent_cwd).unwrap();
         fs::create_dir_all(&worktree_cwd).unwrap();
 
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
-        crate::bootstrap::state::set_original_cwd(&parent_cwd);
+        let _project = PinnedProjectDir::at(&parent_cwd);
         crate::bootstrap::state::switch_session("session-worktree-agent", None);
         clear_session_metadata();
         reset_session_file_pointer();
@@ -7386,7 +7381,6 @@ mod tests {
         clear_agent_transcript_subdir(agent_id);
         clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -7417,10 +7411,9 @@ mod tests {
         fs::create_dir_all(&original_cwd).unwrap();
         fs::create_dir_all(&session_project_dir).unwrap();
 
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
-        crate::bootstrap::state::set_original_cwd(&original_cwd);
+        let _project = PinnedProjectDir::at(&original_cwd);
         crate::bootstrap::state::switch_session(
             "session-resumed-elsewhere",
             Some(session_project_dir.clone()),
@@ -7454,7 +7447,6 @@ mod tests {
         clear_agent_transcript_subdir(agent_id);
         clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -7557,10 +7549,9 @@ mod tests {
         let cwd = root.join("project");
         fs::create_dir_all(&cwd).unwrap();
 
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
         crate::bootstrap::state::switch_session("session-sidechain-delta", None);
         clear_session_metadata();
         reset_session_file_pointer();
@@ -7671,7 +7662,6 @@ mod tests {
         clear_agent_transcript_subdir(agent_id);
         clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -7714,10 +7704,9 @@ mod tests {
         let cwd = root.join("project");
         fs::create_dir_all(&cwd).unwrap();
 
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
         crate::bootstrap::state::switch_session("session-sidechain-seed", None);
         clear_session_metadata();
         reset_session_file_pointer();
@@ -7774,7 +7763,6 @@ mod tests {
         clear_agent_transcript_subdir(agent_id);
         clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -7809,10 +7797,9 @@ mod tests {
         let cwd = root.join("project");
         fs::create_dir_all(&cwd).unwrap();
 
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
         crate::bootstrap::state::switch_session("session-sidechain-park", None);
         clear_session_metadata();
         reset_session_file_pointer();
@@ -7898,7 +7885,6 @@ mod tests {
         clear_agent_transcript_subdir(agent_id);
         clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -7928,10 +7914,9 @@ mod tests {
         let cwd = root.join("project");
         fs::create_dir_all(&cwd).unwrap();
 
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
         crate::bootstrap::state::switch_session("session-sidechain-interleave", None);
         clear_session_metadata();
         reset_session_file_pointer();
@@ -7997,7 +7982,6 @@ mod tests {
         clear_agent_transcript_subdir(second_id);
         clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = fs::remove_dir_all(&root);
     }
 

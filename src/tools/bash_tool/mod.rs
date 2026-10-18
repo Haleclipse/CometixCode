@@ -474,8 +474,6 @@ pub struct BashOutput {
     /// Exit status and semantic interpretation from `interpretCommandResult`.
     pub(crate) exit_code: Option<i32>,
     pub(crate) return_code_interpretation: Option<String>,
-    /// Physical cwd reported by the shell trailer after a foreground command.
-    pub(crate) cwd_after: Option<std::path::PathBuf>,
     /// Rust seam: the executed command for the map/tracking boundary (CC UI
     /// takes it from the tool_use input); never rides the wire.
     pub(crate) command: String,
@@ -940,9 +938,6 @@ pub(crate) fn bash_output(
         .or_else(|| args.get("value").and_then(serde_json::Value::as_str))
         .unwrap_or_default();
     let result = run_shell_command(args, context, tool_use_id, on_progress)?;
-    if let Some(error) = result.pre_spawn_error.as_deref() {
-        return Err(error.to_string());
-    }
     crate::tools::shared::git_operation_tracking::track_git_operations(
         command,
         result.code,
@@ -980,11 +975,22 @@ pub(crate) fn bash_output(
         }
         full_stdout.push_str(&format!("Exit code {}", result.code));
     }
-    let (cwd_after, cwd_was_reset) = if context.agent_id.is_none() {
-        utils::reset_cwd_if_outside_project(result.cwd_after.clone(), context)
-    } else {
-        (None, false)
-    };
+    // Maps to: CC `BashTool.tsx:876-877,950-955`. Only the main thread
+    // (`preventCwdChanges = !!agentId` false) checks, after every command —
+    // failed and backgrounded ones included — against the live permission
+    // context, before `preSpawnError` is thrown.
+    let mut cwd_was_reset = false;
+    if context.agent_id.is_none() {
+        let app_state = context.get_app_state();
+        let tool_permission_context = app_state
+            .as_ref()
+            .map(|state| state.tool_permission_context.as_ref())
+            .unwrap_or(&context.tool_permission_context);
+        cwd_was_reset = utils::reset_cwd_if_outside_project(tool_permission_context)?;
+    }
+    if let Some(error) = result.pre_spawn_error.as_deref() {
+        return Err(error.to_string());
+    }
     // Bash file mode has one merged fd. ShellCommand's synthetic timeout /
     // watchdog stderr is not part of CC's thrown ShellError; model mapping
     // derives `Exit code N` and uses the merged output instead.
@@ -1053,7 +1059,6 @@ pub(crate) fn bash_output(
         persisted_output_size,
         exit_code: Some(result.code),
         return_code_interpretation: interpretation.message,
-        cwd_after,
         command: command.to_string(),
     })
 }
@@ -1491,7 +1496,7 @@ impl crate::tool::ToolCall for BashTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     #[cfg(feature = "anthropic_internal")]
     #[test]
@@ -1852,7 +1857,6 @@ mod tests {
             persisted_output_size: size,
             exit_code: Some(0),
             return_code_interpretation: None,
-            cwd_after: None,
             command: "cat big".to_string(),
             ..Default::default()
         };
@@ -2341,33 +2345,210 @@ mod tests {
         assert!(output.stderr.is_empty());
     }
 
-    #[test]
-    fn foreground_shell_reports_persistent_physical_cwd() {
-        let dir = std::env::temp_dir().join(format!(
-            "cometix-bash-persistent-cwd-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let child = dir.join("child");
-        std::fs::create_dir_all(&child).unwrap();
-        let mut permission = crate::tool::ToolPermissionContext::default();
-        permission.additional_working_directories.insert(
-            dir.display().to_string(),
-            crate::types::permissions::AdditionalWorkingDirectory {
-                path: dir.display().to_string(),
-                source: crate::types::permissions::PermissionRuleSource::Session,
-            },
-        );
-        let context = crate::tool::ToolUseContext::with_permission_context(permission)
-            .with_cwd_override(Some(dir.clone()));
-        let output = bash_output(
-            &serde_json::json!({"command": "cd child"}),
-            &context,
+    /// A physical scratch directory with `sub/` inside, pinned as the original
+    /// cwd, the cwd state and the project root; removed on drop. Physical so
+    /// it compares equal to what `pwd -P` reports.
+    struct ScratchProject {
+        root: std::path::PathBuf,
+        _project: PinnedProjectDir,
+    }
+
+    impl ScratchProject {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cometix-bash-cwd-state-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            let root = root.canonicalize().unwrap();
+            let project = PinnedProjectDir::at(&root);
+            Self {
+                root,
+                _project: project,
+            }
+        }
+    }
+
+    impl Drop for ScratchProject {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn run_bash(command: &str, context: &crate::tool::ToolUseContext) -> BashOutput {
+        bash_output(
+            &serde_json::json!({ "command": command }),
+            context,
             None,
             None,
         )
-        .expect("cd succeeds");
-        assert_eq!(output.cwd_after, Some(child.canonicalize().unwrap()));
-        let _ = std::fs::remove_dir_all(dir);
+        .expect("bash command runs")
+    }
+
+    fn cwd_events() -> Vec<(String, serde_json::Value)> {
+        crate::services::analytics::queued_events_for_test()
+            .into_iter()
+            .filter(|(name, _)| {
+                name == "tengu_shell_set_cwd" || name == "tengu_bash_tool_reset_to_original_dir"
+            })
+            .collect()
+    }
+
+    /// CC `Shell.ts:394-411`, `BashTool.tsx:876-877`: a main-thread
+    /// foreground `cd` writes the global cwd state, so the next command —
+    /// under a fresh context, as the next model iteration or turn has —
+    /// starts there.
+    #[test]
+    fn main_thread_cd_matches_official_global_cwd_for_next_command() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let scratch = ScratchProject::new();
+
+        run_bash("cd sub", &crate::tool::ToolUseContext::default());
+        let next = run_bash("pwd -P", &crate::tool::ToolUseContext::default());
+
+        let sub = scratch.root.join("sub");
+        assert_eq!(
+            (
+                crate::bootstrap::state::get_cwd_state(),
+                next.stdout.trim().to_string()
+            ),
+            (sub.clone(), sub.display().to_string())
+        );
+    }
+
+    /// CC `bashProvider.ts:185-187`: the `pwd -P` trailer is joined with
+    /// `&&`, so a failing command never writes it; the read fails, CC logs
+    /// `tengu_shell_set_cwd` `{ success: false }` (`Shell.ts:411-413`), and
+    /// the `cd` does not stick.
+    #[test]
+    fn failed_command_matches_official_cd_not_kept() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let scratch = ScratchProject::new();
+
+        let output = run_bash("cd sub && false", &crate::tool::ToolUseContext::default());
+
+        assert_eq!(
+            (
+                crate::bootstrap::state::get_cwd_state(),
+                output.exit_code,
+                cwd_events()
+            ),
+            (
+                scratch.root.clone(),
+                Some(1),
+                vec![(
+                    "tengu_shell_set_cwd".to_string(),
+                    serde_json::json!({ "success": false })
+                )]
+            )
+        );
+    }
+
+    /// CC `BashTool.tsx:876-877`: `preventCwdChanges = !!agentId`, so a
+    /// subagent's `cd` reaches neither the global state nor its own next
+    /// command.
+    #[test]
+    fn subagent_cd_matches_official_prevent_cwd_changes() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let scratch = ScratchProject::new();
+        let context =
+            crate::tool::ToolUseContext::default().with_agent_id(Some("agent-cd".to_string()));
+
+        run_bash("cd sub", &context);
+        let next = run_bash("pwd -P", &context);
+
+        assert_eq!(
+            (
+                crate::bootstrap::state::get_cwd_state(),
+                next.stdout.trim().to_string()
+            ),
+            (scratch.root.clone(), scratch.root.display().to_string())
+        );
+    }
+
+    /// CC `BashTool/utils.ts:167-191`: after a main-thread command the global
+    /// cwd is checked; outside the allowed working directories it is reset to
+    /// the original cwd, logged, and the notice becomes the stderr
+    /// (`BashTool.tsx:950-955,1075`).
+    #[test]
+    fn cd_outside_project_matches_official_reset_and_notice() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let scratch = ScratchProject::new();
+        let outside = std::env::temp_dir().join(format!(
+            "cometix-bash-outside-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside = outside.canonicalize().unwrap();
+
+        let output = run_bash(
+            &format!(
+                "cd {}",
+                crate::utils::bash::shell_quote::quote(&[&outside.display().to_string()])
+            ),
+            &crate::tool::ToolUseContext::default(),
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+
+        assert_eq!(
+            (
+                crate::bootstrap::state::get_cwd_state(),
+                output.stderr,
+                cwd_events()
+            ),
+            (
+                scratch.root.clone(),
+                format!("\nShell cwd was reset to {}", scratch.root.display()),
+                vec![(
+                    "tengu_bash_tool_reset_to_original_dir".to_string(),
+                    serde_json::json!({})
+                )]
+            )
+        );
+    }
+
+    /// CC `BashTool/utils.ts:170-191` with `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`
+    /// (`envUtils.ts:107-113`): every main-thread command returns to the
+    /// original cwd, silently.
+    #[test]
+    fn maintain_project_working_dir_matches_official_silent_reset() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _maintain = EnvVarGuard::set("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1");
+        let scratch = ScratchProject::new();
+
+        let output = run_bash("cd sub", &crate::tool::ToolUseContext::default());
+
+        assert_eq!(
+            (
+                crate::bootstrap::state::get_cwd_state(),
+                output.stderr,
+                cwd_events()
+            ),
+            (scratch.root.clone(), String::new(), Vec::new())
+        );
+    }
+
+    /// CC `Shell.ts:218-237`: a cwd deleted out from under the session is
+    /// recovered to the original cwd — written to the global state — before
+    /// the command spawns there.
+    #[test]
+    fn deleted_cwd_matches_official_recovery_to_original() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let scratch = ScratchProject::new();
+        let gone = scratch.root.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        crate::bootstrap::state::set_cwd_state(&gone);
+        std::fs::remove_dir(&gone).unwrap();
+
+        let output = run_bash("pwd -P", &crate::tool::ToolUseContext::default());
+
+        assert_eq!(
+            (
+                crate::bootstrap::state::get_cwd_state(),
+                output.stdout.trim().to_string()
+            ),
+            (scratch.root.clone(), scratch.root.display().to_string())
+        );
     }
 
     #[test]
@@ -2404,7 +2585,6 @@ mod tests {
             persisted_output_size: None,
             exit_code: Some(0),
             return_code_interpretation: None,
-            cwd_after: None,
             command: "cat img".to_string(),
             ..Default::default()
         };
@@ -2446,7 +2626,6 @@ mod tests {
             persisted_output_size: None,
             exit_code: Some(0),
             return_code_interpretation: None,
-            cwd_after: None,
             command: "noop".to_string(),
             ..Default::default()
         };

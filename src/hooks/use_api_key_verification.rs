@@ -126,7 +126,7 @@ pub fn use_api_key_verification(hooks: &mut Hooks<'_, '_>) -> ApiKeyVerification
 mod tests {
     use super::*;
     use crate::utils::config::GlobalConfig;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvGuard};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TestEnvGuard};
     use futures::StreamExt;
     use std::path::PathBuf;
 
@@ -159,7 +159,7 @@ mod tests {
         previous_config: Option<GlobalConfig>,
         previous_interactive: bool,
         previous_cwd: PathBuf,
-        previous_original_cwd: PathBuf,
+        project: Option<PinnedProjectDir>,
         previous_allowed_sources: Vec<String>,
         previous_flag_settings_path: Option<PathBuf>,
         previous_flag_settings_inline: Option<serde_json::Value>,
@@ -176,7 +176,6 @@ mod tests {
                 .map(|key| EnvVarGuard::unset(*key))
                 .collect::<Vec<_>>();
             let previous_cwd = std::env::current_dir().expect("current cwd");
-            let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
             let previous_allowed_sources = crate::bootstrap::state::get_allowed_setting_sources();
             let previous_flag_settings_path = crate::bootstrap::state::get_flag_settings_path();
             let previous_flag_settings_inline = crate::bootstrap::state::get_flag_settings_inline();
@@ -194,7 +193,7 @@ mod tests {
                 root.join("managed.json"),
             );
             std::env::set_current_dir(&root).expect("set auth test cwd");
-            crate::bootstrap::state::set_original_cwd(&root);
+            let project = Some(PinnedProjectDir::at(&root));
             crate::bootstrap::state::set_allowed_setting_sources(vec![
                 "userSettings".to_string(),
                 "projectSettings".to_string(),
@@ -212,7 +211,7 @@ mod tests {
                 previous_config,
                 previous_interactive,
                 previous_cwd,
-                previous_original_cwd,
+                project,
                 previous_allowed_sources,
                 previous_flag_settings_path,
                 previous_flag_settings_inline,
@@ -247,7 +246,7 @@ mod tests {
             );
             let _ = crate::utils::config::replace_test_global_config(self.previous_config.take());
             let _ = std::env::set_current_dir(&self.previous_cwd);
-            crate::bootstrap::state::set_original_cwd(&self.previous_original_cwd);
+            drop(self.project.take());
             drop(std::mem::take(&mut self.previous_env));
             crate::utils::auth::clear_api_key_helper_cache();
             crate::bootstrap::state::reset_auth_file_descriptor_caches_for_testing();

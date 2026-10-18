@@ -441,7 +441,8 @@ pub async fn create_worktree_for_session(
     tmux_session_name: Option<String>,
 ) -> anyhow::Result<WorktreeSession> {
     validate_worktree_slug(slug).map_err(anyhow::Error::msg)?;
-    let original_cwd = std::env::current_dir()?.to_string_lossy().to_string();
+    // CC `worktree.ts:712` `const originalCwd = getCwd()`.
+    let original_cwd = crate::utils::cwd::get_cwd().to_string_lossy().to_string();
     let original_branch = get_branch(Path::new(&original_cwd)).ok();
 
     let info = create_agent_worktree_from_cwd(slug, Path::new(&original_cwd)).await?;

@@ -582,7 +582,7 @@ mod tests {
     use crate::components::prompt_input::PromptInput;
     use crate::types::message::RenderableMessage;
     use crate::types::permissions::{PermissionMode, PermissionRuleValue};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use crate::utils::theme;
     use futures::StreamExt;
     use std::sync::Mutex;
@@ -1409,13 +1409,11 @@ mod tests {
     fn permission_request_projects_explicit_unsandboxed_bash_metadata() {
         struct ConfigGuard {
             config_dir: Option<EnvVarGuard>,
-            previous_original_cwd: std::path::PathBuf,
             root: std::path::PathBuf,
         }
         impl Drop for ConfigGuard {
             fn drop(&mut self) {
                 drop(self.config_dir.take());
-                crate::bootstrap::state::set_original_cwd(&self.previous_original_cwd);
                 crate::utils::settings::settings_cache::reset_settings_cache();
                 let _ = std::fs::remove_dir_all(&self.root);
             }
@@ -1434,10 +1432,9 @@ mod tests {
         .unwrap();
         let _config = ConfigGuard {
             config_dir: Some(EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root)),
-            previous_original_cwd: crate::bootstrap::state::get_original_cwd(),
             root: root.clone(),
         };
-        crate::bootstrap::state::set_original_cwd(&root);
+        let _project = PinnedProjectDir::at(&root);
         // The sandbox metadata reads merged settings, cached process-wide
         // (`settings_cache.rs:10-12`), so an earlier reader pins the snapshot
         // taken before the `settings.json` written above existed.

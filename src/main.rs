@@ -1899,7 +1899,7 @@ pub fn run(config: crate::cli::CliConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use futures::{StreamExt, stream};
     use std::fs;
     use std::time::Duration;
@@ -1920,7 +1920,7 @@ mod tests {
     /// it, so a single failing assertion here used to fail the rest of the run.
     struct MainProcessStateGuard {
         previous_cwd: std::path::PathBuf,
-        previous_original_cwd: std::path::PathBuf,
+        _project: PinnedProjectDir,
         previous_env: Vec<EnvVarGuard>,
         root: std::path::PathBuf,
     }
@@ -1929,7 +1929,7 @@ mod tests {
         fn enter(root: &std::path::Path, env_keys: &[&'static str]) -> Self {
             let guard = Self {
                 previous_cwd: std::env::current_dir().unwrap(),
-                previous_original_cwd: crate::bootstrap::state::get_original_cwd(),
+                _project: PinnedProjectDir::at(root),
                 previous_env: env_keys
                     .iter()
                     .map(|key| EnvVarGuard::preserve(key))
@@ -1937,7 +1937,6 @@ mod tests {
                 root: root.to_path_buf(),
             };
             std::env::set_current_dir(root).unwrap();
-            crate::bootstrap::state::set_original_cwd(root);
             guard
         }
     }
@@ -1945,7 +1944,6 @@ mod tests {
     impl Drop for MainProcessStateGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.previous_cwd);
-            crate::bootstrap::state::set_original_cwd(&self.previous_original_cwd);
             self.previous_env.clear();
             utils::config::set_test_global_config(None);
             crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();

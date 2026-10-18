@@ -268,53 +268,68 @@ fn append_resume_system_warning(
     });
 }
 
-/// Maps to: CC `utils/sessionRestore.ts` `restoreWorktreeForResume(...)`.
-pub fn restore_worktree_for_resume(worktree_session: Option<&Value>) {
+/// Maps to: CC `utils/sessionRestore.ts:317-366` `restoreWorktreeForResume(...)`.
+///
+/// `Err` is `setCwd`'s throw, which CC lets escape to the resume caller.
+pub fn restore_worktree_for_resume(worktree_session: Option<&Value>) -> Result<(), String> {
     if let Some(fresh) = crate::utils::worktree::get_current_worktree_session() {
         crate::utils::session_storage::save_worktree_state(
             crate::utils::worktree::worktree_session_to_persisted_json(&fresh),
         );
-        return;
+        return Ok(());
     }
 
     let Some(worktree_session) = worktree_session.filter(|value| !value.is_null()) else {
-        return;
+        return Ok(());
     };
     let Ok(worktree_session) =
         serde_json::from_value::<crate::utils::worktree::WorktreeSession>(worktree_session.clone())
     else {
-        return;
+        return Ok(());
     };
     if std::env::set_current_dir(&worktree_session.worktree_path).is_err() {
         // Preserve CC's tri-state: JSON null means the persisted worktree was
         // exited, while Rust None means this field was never touched.
         crate::utils::session_storage::save_worktree_state(Value::Null);
-        return;
+        return Ok(());
     }
 
-    let cwd = std::env::current_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from(&worktree_session.worktree_path));
-    crate::bootstrap::state::set_original_cwd(cwd);
+    // CC `:352-353`: `setCwd(worktreePath)`, then `setOriginalCwd(getCwd())`
+    // takes the realpath'd value. projectRoot is intentionally NOT set here
+    // (`:354-358`).
+    crate::utils::shell::set_cwd(Path::new(&worktree_session.worktree_path), None)?;
+    crate::bootstrap::state::set_original_cwd(crate::utils::cwd::get_cwd());
     crate::utils::worktree::restore_worktree_session(Some(worktree_session));
-    // Existing Rust cache owners covered by CC's memory/system-prompt clears.
-    crate::context::set_system_prompt_injection(None);
+    // The /resume slash command calls this mid-session after caches have been
+    // populated against the old cwd. Cheap no-ops for the CLI-flag path
+    // (caches aren't populated yet there). Maps to: CC `:359-365`.
+    crate::utils::claudemd::clear_memory_file_caches();
+    crate::constants::system_prompt_sections::clear_system_prompt_sections();
     crate::utils::plans::clear_plans_directory_cache();
+    Ok(())
 }
 
-/// Maps to: CC `utils/sessionRestore.ts` `exitRestoredWorktree()`.
-pub fn exit_restored_worktree() {
+/// Maps to: CC `utils/sessionRestore.ts:368-400` `exitRestoredWorktree()`.
+///
+/// `Err` is `setCwd`'s throw, which CC lets escape to the `/resume` caller.
+pub fn exit_restored_worktree() -> Result<(), String> {
     let Some(current) = crate::utils::worktree::get_current_worktree_session() else {
-        return;
+        return Ok(());
     };
     crate::utils::worktree::restore_worktree_session(None);
-    crate::context::set_system_prompt_injection(None);
+    // Worktree state changed, so cached prompt sections that reference it are
+    // stale whether or not chdir succeeds below. Maps to: CC `:383-388`.
+    crate::utils::claudemd::clear_memory_file_caches();
+    crate::constants::system_prompt_sections::clear_system_prompt_sections();
     crate::utils::plans::clear_plans_directory_cache();
     if std::env::set_current_dir(&current.original_cwd).is_err() {
-        return;
+        // Original dir is gone (rare). Stay put — restoreWorktreeForResume
+        // will cd into the target worktree next if there is one.
+        return Ok(());
     }
-    let cwd =
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(&current.original_cwd));
-    crate::bootstrap::state::set_original_cwd(cwd);
+    crate::utils::shell::set_cwd(Path::new(&current.original_cwd), None)?;
+    crate::bootstrap::state::set_original_cwd(crate::utils::cwd::get_cwd());
+    Ok(())
 }
 
 /// Maps to: CC `utils/sessionRestore.ts:409-545`
@@ -369,7 +384,7 @@ pub fn process_resumed_conversation(
                 pr_repository: result.pr_repository.clone(),
             },
         );
-        restore_worktree_for_resume(result.worktree_session.as_ref());
+        restore_worktree_for_resume(result.worktree_session.as_ref())?;
         crate::utils::session_storage::adopt_resumed_session_file()
             .map_err(|error| format!("Failed to adopt resumed session {session_id}: {error}"))?;
         let hook_messages = result
@@ -631,14 +646,16 @@ pub fn extract_todos_from_transcript(messages: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
 
+    /// CC `sessionRestore.ts:343-353`, `:392-399`: each side chdirs, writes
+    /// the cwd state through `setCwd`, then `setOriginalCwd(getCwd())`; the
+    /// project root is never touched.
     #[test]
     fn restore_worktree_for_resume_and_exit_restored_worktree_match_official_cwd_flow() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let previous_cwd = std::env::current_dir().unwrap();
-        let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_worktree = crate::utils::worktree::get_current_worktree_session();
         let root =
             std::env::temp_dir().join(format!("cometix-restore-worktree-{}", uuid::Uuid::new_v4()));
@@ -649,7 +666,7 @@ mod tests {
         std::fs::create_dir_all(&original).unwrap();
         std::fs::create_dir_all(&worktree).unwrap();
         std::env::set_current_dir(&original).unwrap();
-        crate::bootstrap::state::set_original_cwd(&original);
+        let _project = PinnedProjectDir::at(&original);
         crate::utils::worktree::restore_worktree_session(None);
         let session = crate::utils::worktree::WorktreeSession {
             original_cwd: original.to_string_lossy().to_string(),
@@ -658,32 +675,109 @@ mod tests {
             session_id: "session-worktree".to_string(),
             ..crate::utils::worktree::WorktreeSession::default()
         };
+        let cwd_slots = || {
+            (
+                std::env::current_dir().unwrap(),
+                crate::utils::cwd::get_cwd(),
+                crate::bootstrap::state::get_original_cwd(),
+                crate::bootstrap::state::get_project_root(),
+            )
+        };
 
         let persisted = serde_json::to_value(&session).unwrap();
-        restore_worktree_for_resume(Some(&persisted));
-        assert_eq!(std::env::current_dir().unwrap(), worktree);
-        assert_eq!(
+        restore_worktree_for_resume(Some(&persisted)).unwrap();
+        let restored = (
+            cwd_slots(),
             crate::utils::worktree::get_current_worktree_session(),
-            Some(session.clone())
         );
-        assert_eq!(crate::bootstrap::state::get_original_cwd(), worktree);
-
-        exit_restored_worktree();
-        assert_eq!(std::env::current_dir().unwrap(), original);
-        assert_eq!(crate::bootstrap::state::get_original_cwd(), original);
-        assert!(crate::utils::worktree::get_current_worktree_session().is_none());
+        exit_restored_worktree().unwrap();
+        let exited = (
+            cwd_slots(),
+            crate::utils::worktree::get_current_worktree_session(),
+        );
 
         std::env::set_current_dir(previous_cwd).unwrap();
-        crate::bootstrap::state::set_original_cwd(previous_original_cwd);
         crate::utils::worktree::restore_worktree_session(previous_worktree);
         let _ = std::fs::remove_dir_all(root);
+        assert_eq!(
+            (restored, exited),
+            (
+                (
+                    (
+                        worktree.clone(),
+                        worktree.clone(),
+                        worktree.clone(),
+                        original.clone()
+                    ),
+                    Some(session)
+                ),
+                (
+                    (
+                        original.clone(),
+                        original.clone(),
+                        original.clone(),
+                        original.clone()
+                    ),
+                    None
+                ),
+            )
+        );
+    }
+
+    /// CC `sessionRestore.ts:343-353`: after the chdir succeeds, `setCwd`
+    /// resolves a relative `worktreePath` against the new process cwd
+    /// (`Shell.ts:448-450`); when that misses, its throw escapes
+    /// `restoreWorktreeForResume` before the session is restored.
+    #[test]
+    fn restore_worktree_for_resume_matches_official_set_cwd_throw() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let previous_cwd = std::env::current_dir().unwrap();
+        let previous_worktree = crate::utils::worktree::get_current_worktree_session();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-restore-worktree-throw-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("rel-wt")).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        let _project = PinnedProjectDir::at(&root);
+        crate::utils::worktree::restore_worktree_session(None);
+        let persisted = json!({
+            "originalCwd": root,
+            "worktreePath": "rel-wt",
+            "worktreeName": "rel-wt",
+            "sessionId": "session-worktree"
+        });
+
+        let result = restore_worktree_for_resume(Some(&persisted));
+        let observed = (
+            result,
+            crate::utils::worktree::get_current_worktree_session(),
+            crate::bootstrap::state::get_cwd_state(),
+            crate::bootstrap::state::get_original_cwd(),
+        );
+        std::env::set_current_dir(previous_cwd).unwrap();
+        crate::utils::worktree::restore_worktree_session(previous_worktree);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            observed,
+            (
+                Err(format!(
+                    "Path \"{}\" does not exist",
+                    root.join("rel-wt").join("rel-wt").display()
+                )),
+                None,
+                root.clone(),
+                root,
+            )
+        );
     }
 
     #[test]
     fn restore_worktree_for_resume_keeps_fresh_startup_worktree_precedence() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let previous_cwd = std::env::current_dir().unwrap();
-        let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_worktree = crate::utils::worktree::get_current_worktree_session();
         let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         crate::utils::session_storage::clear_session_metadata();
@@ -702,7 +796,7 @@ mod tests {
             "sessionId": "stale-session"
         });
 
-        restore_worktree_for_resume(Some(&stale));
+        restore_worktree_for_resume(Some(&stale)).unwrap();
 
         assert_eq!(
             crate::utils::worktree::get_current_worktree_session(),
@@ -716,7 +810,6 @@ mod tests {
         );
         crate::utils::session_storage::clear_session_metadata();
         std::env::set_current_dir(previous_cwd).unwrap();
-        crate::bootstrap::state::set_original_cwd(previous_original_cwd);
         crate::utils::worktree::restore_worktree_session(previous_worktree);
     }
 
@@ -724,14 +817,13 @@ mod tests {
     fn restore_worktree_for_resume_marks_missing_directory_as_exited() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let previous_cwd = std::env::current_dir().unwrap();
-        let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_worktree = crate::utils::worktree::get_current_worktree_session();
         let root =
             std::env::temp_dir().join(format!("cometix-missing-worktree-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
         std::env::set_current_dir(&root).unwrap();
-        crate::bootstrap::state::set_original_cwd(&root);
+        let _project = PinnedProjectDir::at(&root);
         crate::utils::worktree::restore_worktree_session(None);
         crate::utils::session_storage::clear_session_metadata();
         let persisted = serde_json::json!({
@@ -748,7 +840,7 @@ mod tests {
             },
         );
 
-        restore_worktree_for_resume(Some(&persisted));
+        restore_worktree_for_resume(Some(&persisted)).unwrap();
 
         assert_eq!(std::env::current_dir().unwrap(), root);
         assert_eq!(
@@ -759,7 +851,6 @@ mod tests {
 
         crate::utils::session_storage::clear_session_metadata();
         std::env::set_current_dir(previous_cwd).unwrap();
-        crate::bootstrap::state::set_original_cwd(previous_original_cwd);
         crate::utils::worktree::restore_worktree_session(previous_worktree);
         let _ = std::fs::remove_dir_all(root);
     }

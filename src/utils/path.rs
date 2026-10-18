@@ -42,12 +42,14 @@ pub fn node_path_relative(from: &Path, to: &Path) -> String {
 
 /// Maps to CC `utils/path.ts:32-83` `expandPath(...)`.
 pub fn expand_path(path: &str, base_dir: Option<&Path>) -> Result<PathBuf, String> {
-    // CC getCwd's async override is carried explicitly by base_dir (tool
-    // callers pass cwd_override); its default is the canonical session cwd.
-    // A virtual FsOperations.cwd must not override this source priority.
+    // CC `:34` `baseDir ?? getCwd() ?? getFsImplementation().cwd()`. `getCwd()`
+    // always yields a string, so the FsOperations cwd is never reached: a
+    // virtual FsOperations.cwd must not override this source priority. Tool
+    // callers still pass an agent's `cwd_override` explicitly as `base_dir`
+    // until the override moves into `utils::cwd` (docs/CWD_STATE_DESIGN.md M1c).
     let base = base_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(crate::bootstrap::state::get_original_cwd);
+        .unwrap_or_else(crate::utils::cwd::get_cwd);
     if path.contains('\0') || base.as_os_str().to_string_lossy().contains('\0') {
         return Err("Path contains null bytes".to_string());
     }

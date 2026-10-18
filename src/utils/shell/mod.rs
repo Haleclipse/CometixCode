@@ -226,12 +226,24 @@ pub fn exec(
         )
         .map_err(|error| error.to_string())?;
 
-    let mut cwd = options
-        .cwd
-        .unwrap_or_else(crate::bootstrap::state::get_original_cwd);
+    // CC `Shell.ts:218` `let cwd = pwd()`. `options.cwd` is the Rust carrier
+    // for an agent's override while it still lives on the tool-use context
+    // (`docs/CWD_STATE_DESIGN.md` M1c moves it into `utils::cwd`).
+    let mut cwd = options.cwd.unwrap_or_else(crate::utils::cwd::pwd);
+    // Recover if the current working directory no longer exists on disk.
+    // This can happen when a command deletes its own CWD (e.g., temp dir
+    // cleanup). Maps to: CC `Shell.ts:220-237`. The recovery writes the
+    // global cwd state even when the missing directory was an agent's
+    // override, which itself stays in place.
     if cwd.canonicalize().is_err() {
         let fallback = crate::bootstrap::state::get_original_cwd();
+        crate::utils::debug::log_for_debugging(&format!(
+            "Shell CWD \"{}\" no longer exists, recovering to \"{}\"",
+            cwd.display(),
+            fallback.display()
+        ));
         if fallback.canonicalize().is_ok() {
+            crate::bootstrap::state::set_cwd_state(&fallback);
             cwd = fallback;
         } else {
             return Ok(crate::utils::shell_command::create_failed_command(format!(
@@ -352,25 +364,88 @@ pub fn exec(
     let cwd_file = built.cwd_file_path;
     let prevent_cwd_changes = options.prevent_cwd_changes;
     let use_sandbox = options.should_use_sandbox;
+    // Maps to: CC `Shell.ts:385-421` `void shellCommand.result.then(...)`.
+    // `wrap_spawn` runs this before it publishes the result, so a caller that
+    // waits on the result sees the updated cwd (CC `:371-376`: the read is
+    // synchronous inside the `.then()` microtask for that reason).
     let finalizer: crate::utils::shell_command::ResultFinalizer = Box::new(move |result| {
         if use_sandbox {
             crate::utils::sandbox::sandbox_adapter::cleanup_after_command(&sandbox_cleanup_paths);
         }
+        // Only foreground tasks update the cwd
         if !prevent_cwd_changes && result.background_task_id.is_none() {
-            if let Ok(value) = std::fs::read_to_string(&cwd_file) {
-                let value = value.trim();
-                if !value.is_empty() {
-                    let path = if cfg!(windows) {
-                        PathBuf::from(crate::utils::windows_paths::posix_path_to_windows_path(
-                            value,
-                        ))
+            // CC `:396-413`: the read and `setCwd` share one `try`; a missing
+            // trailer file (the command failed, so `&& pwd -P` never ran) or a
+            // failing `setCwd` logs `success: false` and leaves the cwd as is.
+            let updated = std::fs::read(&cwd_file)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    use unicode_normalization::UnicodeNormalization as _;
+
+                    let value = String::from_utf8_lossy(&bytes);
+                    let new_cwd = if cfg!(windows) {
+                        crate::utils::windows_paths::posix_path_to_windows_path(value.trim())
                     } else {
-                        PathBuf::from(value)
+                        value.trim().to_string()
                     };
-                    result.cwd_after = Some(path);
-                }
+                    // cwd is NFC-normalized (setCwdState); newCwd from `pwd -P`
+                    // may be NFD on macOS APFS. Normalize before comparing so
+                    // Unicode paths don't false-positive as "changed" on every
+                    // command.
+                    let new_cwd_nfc = new_cwd.nfc().collect::<String>();
+                    if cwd.as_os_str() != std::ffi::OsStr::new(&new_cwd_nfc) {
+                        set_cwd(Path::new(&new_cwd), Some(&cwd))?;
+                        crate::utils::session_environment::invalidate_session_env_cache();
+                        let old_cwd = cwd.display().to_string();
+                        let run_hooks = move || async move {
+                            let _ = crate::services::hooks::env::execute_cwd_changed_hooks(
+                                &old_cwd, &new_cwd,
+                            )
+                            .await;
+                        };
+                        // CC `:409` `void onCwdChangedForHooks(cwd, newCwd)`
+                        // detaches onto Node's one process event loop, so the
+                        // hook run lives as long as the process, not the tool
+                        // turn (PORTING.md § "Node-async → tokio" A3).
+                        //
+                        // SEAM: this calls `executeCwdChangedHooks` directly.
+                        // The rest of `onCwdChangedForHooks`
+                        // (`fileChangedWatcher.ts:133-175`) — the old == new
+                        // early return, the env-hook check, `clearCwdEnvFiles`,
+                        // the dynamic watch paths and the notifications — is
+                        // not here; it belongs to the file-changed watcher
+                        // (see the SEAM in `utils/hooks/file_changed_watcher.rs`).
+                        if let Some(runtime) =
+                            crate::utils::process_runtime::runtime_handle_for_detached_work()
+                        {
+                            runtime.spawn(run_hooks());
+                        } else {
+                            // Direct SDK adapters and tests can run a command
+                            // with no published process runtime. CC still fires
+                            // CwdChanged hooks fire-and-forget, so give them a
+                            // detached one-shot runtime rather than dropping
+                            // the effect.
+                            std::thread::spawn(move || {
+                                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                {
+                                    runtime.block_on(run_hooks());
+                                }
+                            });
+                        }
+                    }
+                    Ok(())
+                });
+            if updated.is_err() {
+                crate::services::analytics::log_event(
+                    "tengu_shell_set_cwd",
+                    serde_json::json!({ "success": false }),
+                );
             }
         }
+        // Clean up the temp file used for cwd tracking. It may not exist if
+        // the command failed before pwd -P ran.
         let _ = std::fs::remove_file(&cwd_file);
     });
 
@@ -516,56 +591,6 @@ fn exit_status_from_code(code: i32) -> std::process::ExitStatus {
 fn exit_status_from_code(code: i32) -> std::process::ExitStatus {
     use std::os::windows::process::ExitStatusExt;
     std::process::ExitStatus::from_raw(code as u32)
-}
-
-/// Commit Shell.ts's completed `pwd -P` trailer into the invocation context,
-/// invalidate session exports, and fire CwdChanged hooks without delaying the
-/// tool result. Maps to CC `utils/Shell.ts:404-410`.
-pub fn apply_cwd_after_command(context: &mut crate::tool::ToolUseContext, new_cwd: PathBuf) {
-    use unicode_normalization::UnicodeNormalization as _;
-
-    let old_cwd = context.effective_cwd();
-    // CC normalizes `pwd -P` to NFC before comparing because APFS can return
-    // an NFD spelling for the same physical directory.
-    let same_physical_spelling = match (old_cwd.to_str(), new_cwd.to_str()) {
-        (Some(old), Some(new)) => old.nfc().eq(new.nfc()),
-        _ => old_cwd == new_cwd,
-    };
-    if same_physical_spelling {
-        return;
-    }
-    context.cwd_override = Some(new_cwd.clone());
-    crate::utils::session_environment::invalidate_session_env_cache();
-    let run_hooks = move || async move {
-        let _ = crate::services::hooks::env::execute_cwd_changed_hooks(
-            &old_cwd.display().to_string(),
-            &new_cwd.display().to_string(),
-        )
-        .await;
-    };
-    // Maps to CC `utils/Shell.ts:409` `void onCwdChangedForHooks(cwd, newCwd)`
-    // — detached onto Node's ONE process event loop, so the hook run's lifetime
-    // is the process, not the tool turn (PORTING.md § "Node-async → tokio"
-    // A3). This owner is reached from inside tool execution, where the ambient
-    // runtime is the turn's private per-query `current_thread` runtime
-    // (`query.rs#spawn_query`); spawning there ties the hook run to the turn
-    // and a slow hook is silently killed when the turn resolves.
-    if let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() {
-        runtime.spawn(run_hooks());
-    } else {
-        // Bash prompt-shell and direct SDK adapters can call this synchronous
-        // owner with no published process runtime (and no multi-thread ambient
-        // one). CC still fires CwdChanged hooks fire-and-forget, so provide a
-        // detached one-shot runtime rather than silently dropping the effect.
-        std::thread::spawn(move || {
-            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                runtime.block_on(run_hooks());
-            }
-        });
-    }
 }
 
 /// Compatibility helper for shell-tool model text.
@@ -749,14 +774,136 @@ mod tests {
         assert_eq!(result.code, 0);
     }
 
+    /// CC `Shell.ts:393-394`: only foreground tasks update the cwd. A command
+    /// moved to the background before it finishes leaves the cwd state as it
+    /// was, though its own `cd` succeeded. The command waits on a FIFO so the
+    /// background move happens before it can finish.
+    #[cfg(unix)]
     #[test]
-    fn cwd_effect_compares_physical_spelling_in_unicode_nfc() {
-        let mut context = crate::tool::ToolUseContext::default();
-        let composed = PathBuf::from("/tmp/caf\u{00e9}");
-        let decomposed = PathBuf::from("/tmp/cafe\u{0301}");
-        context.cwd_override = Some(composed.clone());
-        apply_cwd_after_command(&mut context, decomposed);
-        assert_eq!(context.cwd_override.as_ref(), Some(&composed));
+    fn backgrounded_command_matches_official_cwd_left_unchanged() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-shell-bg-cwd-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let _project = PinnedProjectDir::at(&root);
+        let release = root.join("release");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&release)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let command = exec(
+            &format!(
+                "cd sub && cat {} > /dev/null",
+                crate::utils::bash::shell_quote::quote(&[&release.display().to_string()])
+            ),
+            &crate::tool::AbortController::default(),
+            ShellType::Bash,
+            ExecOptions::default(),
+        )
+        .unwrap();
+
+        let backgrounded = command.background("bg-cwd");
+        // Opening the FIFO for writing waits for `cat` to open it; closing it
+        // lets the command finish.
+        std::fs::write(&release, "go").unwrap();
+        let result = command.wait_result();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            (
+                backgrounded,
+                result.background_task_id.as_deref(),
+                crate::bootstrap::state::get_cwd_state()
+            ),
+            (true, Some("bg-cwd"), root)
+        );
+    }
+
+    /// CC `Shell.ts:403-410`: `pwd -P` can report the NFD spelling APFS
+    /// stored while the cwd state holds NFC; the trailer is NFC-normalized
+    /// before comparing, so the command does not count as a cwd change and
+    /// the session env cache is not invalidated. A real `cd` afterwards does
+    /// invalidate it — the sentinel: the env file is rewritten after the
+    /// cache loads, so only a reload shows the new text.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cwd_trailer_matches_official_nfc_comparison_for_an_nfd_directory() {
+        struct CacheReset;
+        impl Drop for CacheReset {
+            fn drop(&mut self) {
+                crate::utils::session_environment::invalidate_session_env_cache();
+            }
+        }
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-shell-nfc-cwd-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("cafe\u{0301}").join("sub")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let stored_names = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let env_file = root.join("session-env.sh");
+        std::fs::write(&env_file, "export COMETIX_NFC_SENTINEL=before").unwrap();
+        let _env_file = EnvVarGuard::set("CLAUDE_ENV_FILE", &env_file);
+        let _cache = CacheReset;
+        crate::utils::session_environment::invalidate_session_env_cache();
+        let composed = root.join("caf\u{00e9}");
+        let _project = PinnedProjectDir::at(&composed);
+        let loaded = crate::utils::session_environment::get_session_environment_script();
+        std::fs::write(&env_file, "export COMETIX_NFC_SENTINEL=after").unwrap();
+        let run = |command: &str| {
+            exec(
+                command,
+                &crate::tool::AbortController::default(),
+                ShellType::Bash,
+                ExecOptions::default(),
+            )
+            .unwrap()
+            .wait_result()
+        };
+
+        run("true");
+        let after_same_directory = (
+            crate::bootstrap::state::get_cwd_state(),
+            crate::utils::session_environment::get_session_environment_script(),
+        );
+        run("cd sub");
+        let after_cd = (
+            crate::bootstrap::state::get_cwd_state(),
+            crate::utils::session_environment::get_session_environment_script(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            (
+                // APFS kept the NFD spelling the directory was created with.
+                stored_names.contains(&"cafe\u{0301}".to_string()),
+                loaded,
+                after_same_directory,
+                after_cd,
+            ),
+            (
+                true,
+                Some("export COMETIX_NFC_SENTINEL=before".to_string()),
+                (
+                    composed.clone(),
+                    Some("export COMETIX_NFC_SENTINEL=before".to_string()),
+                ),
+                (
+                    composed.join("sub"),
+                    Some("export COMETIX_NFC_SENTINEL=after".to_string()),
+                ),
+            )
+        );
     }
 
     #[cfg(unix)]
@@ -783,6 +930,8 @@ mod tests {
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _prefix = EnvVarGuard::unset("CLAUDE_CODE_SHELL_PREFIX");
         let _restore = Restore(root.clone());
+        // Each command's `pwd -P` trailer writes the cwd state.
+        let _project = PinnedProjectDir::at(&root);
         reset_shell_config_for_test();
         for shell in ["/bin/bash", "/bin/zsh"] {
             if !Path::new(shell).is_file() {
@@ -825,7 +974,10 @@ mod tests {
                         "{shell}, writes={write_enabled}, {input}"
                     );
                     assert!(result.background_task_id.is_none());
-                    assert_eq!(result.cwd_after, Some(root.canonicalize().unwrap()));
+                    assert_eq!(
+                        crate::bootstrap::state::get_cwd_state(),
+                        root.canonicalize().unwrap()
+                    );
                 }
             }
         }

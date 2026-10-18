@@ -561,7 +561,7 @@ pub fn update_installation_path_on_disk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
 
     fn oracle() -> Value {
@@ -758,8 +758,7 @@ mod tests {
         let root = root("predicate");
         let _env = EnvVarGuard::set("CLAUDE_CODE_PLUGIN_CACHE_DIR", &root);
         clear_installed_plugins_cache();
-        let previous = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd("/current");
+        let _project = PinnedProjectDir::at("/current");
         let mut plugins = serde_json::Map::new();
         for (name, scope, path) in [
             ("user", "user", None),
@@ -786,7 +785,6 @@ mod tests {
             assert_eq!(is_plugin_installed(id), row["installed"]);
             assert_eq!(is_plugin_globally_installed(id), row["global"]);
         }
-        crate::bootstrap::state::set_original_cwd(previous);
         crate::utils::settings::settings_cache::reset_settings_cache();
         clear_installed_plugins_cache();
         std::fs::remove_dir_all(root).unwrap();

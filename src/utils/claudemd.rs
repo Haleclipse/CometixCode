@@ -1324,7 +1324,7 @@ fn process_memory_file_with_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     struct CurrentDirGuard(PathBuf);
 
@@ -1339,22 +1339,6 @@ mod tests {
     impl Drop for CurrentDirGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.0);
-        }
-    }
-
-    struct OriginalCwdGuard(PathBuf);
-
-    impl OriginalCwdGuard {
-        fn set(path: &Path) -> Self {
-            let previous = crate::bootstrap::state::get_original_cwd();
-            crate::bootstrap::state::set_original_cwd(path);
-            Self(previous)
-        }
-    }
-
-    impl Drop for OriginalCwdGuard {
-        fn drop(&mut self) {
-            crate::bootstrap::state::set_original_cwd(&self.0);
         }
     }
 
@@ -1576,7 +1560,7 @@ mod tests {
 
         {
             let _current_dir = CurrentDirGuard::set(&cwd);
-            let _original_cwd = OriginalCwdGuard::set(&cwd);
+            let _project = PinnedProjectDir::at(&cwd);
             let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
             let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
             let _global_config =
@@ -1650,7 +1634,7 @@ mod tests {
 
         {
             let _current_dir = CurrentDirGuard::set(&nested);
-            let _original_cwd = OriginalCwdGuard::set(&nested);
+            let _project = PinnedProjectDir::at(&nested);
             let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
             let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
             let _global_config =
@@ -1743,15 +1727,8 @@ mod tests {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        struct OriginalCwdRestore(PathBuf);
-        impl Drop for OriginalCwdRestore {
-            fn drop(&mut self) {
-                crate::bootstrap::state::set_original_cwd(&self.0);
-            }
-        }
-        let _restore = OriginalCwdRestore(crate::bootstrap::state::get_original_cwd());
         let root = temp_dir("external-filter");
-        crate::bootstrap::state::set_original_cwd(&root);
+        let _project = PinnedProjectDir::at(&root);
 
         let inside = root.join("inside.md");
         let outside = root.parent().unwrap_or(Path::new("/tmp")).join(format!(

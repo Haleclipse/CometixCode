@@ -258,11 +258,11 @@ mod tests {
         PermissionBehavior, PermissionMode, PermissionRequest, PermissionRuleSource,
         PermissionRuleValue, PermissionUpdateDestination,
     };
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     struct TestEnvironmentGuard {
         previous_cwd: std::path::PathBuf,
-        previous_original_cwd: std::path::PathBuf,
+        project: Option<PinnedProjectDir>,
         previous_write: Option<EnvVarGuard>,
         temporary: std::path::PathBuf,
     }
@@ -270,7 +270,6 @@ mod tests {
     impl TestEnvironmentGuard {
         fn isolated_no_write() -> Self {
             let previous_cwd = std::env::current_dir().unwrap();
-            let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
             let previous_write = Some(EnvVarGuard::set("COMETIX_WRITE_ENABLED", "0"));
             let temporary = std::env::temp_dir().join(format!(
                 "cometix-permission-context-{}",
@@ -281,11 +280,11 @@ mod tests {
             // use the real path so the production symlink-parent guard remains
             // exercised rather than weakened for this isolated test.
             let temporary = std::fs::canonicalize(temporary).unwrap();
-            crate::bootstrap::state::set_original_cwd(&temporary);
+            let project = Some(PinnedProjectDir::at(&temporary));
             std::env::set_current_dir(&temporary).unwrap();
             Self {
                 previous_cwd,
-                previous_original_cwd,
+                project,
                 previous_write,
                 temporary,
             }
@@ -295,7 +294,7 @@ mod tests {
     impl Drop for TestEnvironmentGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.previous_cwd);
-            crate::bootstrap::state::set_original_cwd(&self.previous_original_cwd);
+            drop(self.project.take());
             drop(self.previous_write.take());
             let _ = std::fs::remove_dir_all(&self.temporary);
         }

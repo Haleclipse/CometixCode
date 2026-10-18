@@ -251,7 +251,7 @@ pub fn AddDirCommand<'a>(
 mod tests {
     use super::*;
     use crate::state::app_state_store::AppState;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     #[tokio::test]
     async fn call_matches_official_empty_input_and_help_branch() {
@@ -331,13 +331,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("cc-add-dir-save-{}", uuid::Uuid::new_v4()));
         let workdir = root.join("workspace");
         std::fs::create_dir_all(&workdir).unwrap();
-        let old_cwd = crate::bootstrap::state::get_original_cwd();
         let old_dirs = get_additional_directories_for_claude_md();
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
         let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &root);
         let _skip = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
-        crate::bootstrap::state::set_original_cwd(&workdir);
+        let _project = PinnedProjectDir::at(&workdir);
         crate::utils::settings::settings_cache::reset_settings_cache();
         let store = AppStore::new(AppState::default(), None);
         assert_eq!(
@@ -354,7 +353,6 @@ mod tests {
         );
         assert!(!workdir.join(".claude/settings.json").exists());
         assert!(!root.join("config/settings.json").exists());
-        crate::bootstrap::state::set_original_cwd(old_cwd);
         set_additional_directories_for_claude_md(old_dirs);
         crate::utils::settings::settings_cache::reset_settings_cache();
         std::fs::remove_dir_all(root).unwrap();

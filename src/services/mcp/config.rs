@@ -1299,7 +1299,7 @@ pub fn set_mcp_server_enabled(name: &str, enabled: bool) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::utils::config::McpServerConfig;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     /// Moves the project root to a scratch directory for one test.
     ///
@@ -1310,17 +1310,17 @@ mod tests {
     /// else had already touched `original_cwd`.
     struct ProjectRootGuard {
         previous_cwd: std::path::PathBuf,
-        previous_original_cwd: std::path::PathBuf,
+        _project: PinnedProjectDir,
     }
 
     impl ProjectRootGuard {
         fn pin(project_dir: &std::path::Path) -> Self {
-            let guard = Self {
-                previous_cwd: std::env::current_dir().unwrap(),
-                previous_original_cwd: crate::bootstrap::state::get_original_cwd(),
-            };
+            let previous_cwd = std::env::current_dir().unwrap();
             std::env::set_current_dir(project_dir).unwrap();
-            crate::bootstrap::state::set_original_cwd(project_dir);
+            let guard = Self {
+                previous_cwd,
+                _project: PinnedProjectDir::at(project_dir),
+            };
             crate::utils::settings::settings_cache::reset_settings_cache();
             guard
         }
@@ -1329,7 +1329,6 @@ mod tests {
     impl Drop for ProjectRootGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.previous_cwd);
-            crate::bootstrap::state::set_original_cwd(&self.previous_original_cwd);
             crate::utils::settings::settings_cache::reset_settings_cache();
         }
     }

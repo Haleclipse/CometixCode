@@ -32,12 +32,8 @@ pub fn collect_context_data(request: &ContextCommandRequest) -> ContextData {
         .main_loop_model
         .clone()
         .unwrap_or_else(crate::utils::model::model::get_main_loop_model);
-    let cwd = request
-        .context
-        .cwd_override
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    // CC `analyzeContext.ts:529` `getSlashCommandInfo(getCwd())`.
+    let cwd = request.context.effective_cwd();
 
     analyze_context_usage(AnalyzeContextUsageInput {
         messages: &compacted,

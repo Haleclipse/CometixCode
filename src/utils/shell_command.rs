@@ -60,8 +60,6 @@ pub struct ExecResult {
     pub output_file_path: Option<String>,
     pub output_file_size: Option<u64>,
     pub output_task_id: Option<String>,
-    /// Physical cwd captured by Shell.ts's `pwd -P` trailer.
-    pub cwd_after: Option<std::path::PathBuf>,
     pub pre_spawn_error: Option<String>,
 }
 
@@ -79,7 +77,6 @@ impl Default for ExecResult {
             output_file_path: None,
             output_file_size: None,
             output_task_id: None,
-            cwd_after: None,
             pre_spawn_error: None,
         }
     }
@@ -444,6 +441,20 @@ fn finish_result(
     timeout: Duration,
     result_finalizer: Option<ResultFinalizer>,
 ) {
+    // Maps to: CC `ShellCommand.ts:291-295` — `#handleExit` marks the command
+    // completed first, so a `background()` racing the exit fails rather than
+    // recording a background id the result below would not carry (the cwd
+    // finalizer would then still update the cwd for a command the caller
+    // treats as backgrounded). `background()` sets the id under the same
+    // status lock, so the id read after this is final.
+    if let Ok(mut status) = inner.status.lock() {
+        if matches!(
+            *status,
+            ShellCommandStatus::Running | ShellCommandStatus::Backgrounded
+        ) {
+            *status = ShellCommandStatus::Completed;
+        }
+    }
     let forced = inner.forced_exit_code.load(Ordering::Acquire);
     let code = if forced != 0 {
         forced
@@ -498,14 +509,6 @@ fn finish_result(
         finalize(&mut result);
     }
 
-    if let Ok(mut status) = inner.status.lock() {
-        if matches!(
-            *status,
-            ShellCommandStatus::Running | ShellCommandStatus::Backgrounded
-        ) {
-            *status = ShellCommandStatus::Completed;
-        }
-    }
     if let Ok(mut state) = inner.result.lock() {
         state.value = Some(result);
         inner.result_ready.notify_all();

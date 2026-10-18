@@ -4307,7 +4307,7 @@ pub(crate) mod counting_fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use image::GenericImageView;
     use std::collections::BTreeMap;
     use std::io::{Read as _, Write as _};
@@ -5118,12 +5118,11 @@ rl.on('line', line => {
     #[tokio::test]
     async fn process_mcp_result_persists_large_non_image_output_like_official() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let root =
             std::env::temp_dir().join(format!("cometix-mcp-large-output-{}", uuid::Uuid::new_v4()));
         let _projects_guard = crate::utils::session_storage::set_test_projects_dir_override(&root);
-        crate::bootstrap::state::set_original_cwd("/tmp/cometix-project");
+        let _project = PinnedProjectDir::at("/tmp/cometix-project");
         crate::bootstrap::state::set_session_id("session-mcp-large-output-test");
         let (endpoint, server) = spawn_count_tokens_server(r#"{"inputTokens":999}"#);
         let _config_home = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
@@ -5176,7 +5175,6 @@ rl.on('line', line => {
                 .contains("abcdef")
         );
 
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         crate::bootstrap::state::set_session_id(previous_session_id);
         let _ = std::fs::remove_dir_all(root);
     }

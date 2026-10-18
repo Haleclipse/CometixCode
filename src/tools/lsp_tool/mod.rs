@@ -115,9 +115,9 @@ pub(crate) fn lsp_output(input: &serde_json::Value) -> Output {
 ///
 /// `cwd` is CC's `getCwd()` (`:226`), which is also what `expandPath(...)`
 /// resolves relative paths against (`:225`, `utils/path.ts:33`). This port's
-/// `getCwd()` is `ToolUseContext::effective_cwd()` (`tool.rs:1607` — the
-/// `cwd_override` async-local stand-in, falling back to the startup cwd), and
-/// it is the same value `check_permissions` already uses. Passing the PROCESS
+/// `getCwd()` is `ToolUseContext::effective_cwd()` — the agent's
+/// `cwd_override`, otherwise the global cwd state (`utils::cwd::get_cwd`) —
+/// and it is the same value `check_permissions` already uses. Passing the PROCESS
 /// cwd here instead meant a relative `filePath` was permission-checked against
 /// one directory and opened, queried and `git check-ignore`d against another
 /// under a worktree, `--add-dir`, or a subagent `cwd_override`.

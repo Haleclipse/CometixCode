@@ -581,7 +581,7 @@ mod tests {
     use super::*;
     use crate::context::notifications::{Notification, NotificationPriority, NotificationsState};
     use crate::utils::auto_updater::{AutoUpdaterResult, InstallStatus};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvGuard};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TestEnvGuard};
     use std::path::PathBuf;
 
     const NOTIFICATIONS_RUNTIME_ENV_KEYS: &[&str] = &[
@@ -606,7 +606,7 @@ mod tests {
         previous_env: Vec<EnvVarGuard>,
         previous_config: Option<crate::utils::config::GlobalConfig>,
         previous_cwd: PathBuf,
-        previous_original_cwd: PathBuf,
+        project: Option<PinnedProjectDir>,
         previous_allowed_sources: Vec<String>,
         previous_flag_settings_path: Option<PathBuf>,
         previous_flag_settings_inline: Option<serde_json::Value>,
@@ -623,7 +623,6 @@ mod tests {
                 .map(|key| EnvVarGuard::unset(*key))
                 .collect::<Vec<_>>();
             let previous_cwd = std::env::current_dir().expect("current cwd");
-            let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
             let previous_allowed_sources = crate::bootstrap::state::get_allowed_setting_sources();
             let previous_flag_settings_path = crate::bootstrap::state::get_flag_settings_path();
             let previous_flag_settings_inline = crate::bootstrap::state::get_flag_settings_inline();
@@ -647,7 +646,7 @@ mod tests {
                 crate::utils::process_env::set("CLAUDE_CODE_REMOTE", "1");
             }
             std::env::set_current_dir(&workspace).expect("set notifications fixture cwd");
-            crate::bootstrap::state::set_original_cwd(&workspace);
+            let project = Some(PinnedProjectDir::at(&workspace));
             crate::bootstrap::state::set_allowed_setting_sources(vec![
                 "userSettings".to_string(),
                 "projectSettings".to_string(),
@@ -683,7 +682,7 @@ mod tests {
                 previous_env,
                 previous_config,
                 previous_cwd,
-                previous_original_cwd,
+                project,
                 previous_allowed_sources,
                 previous_flag_settings_path,
                 previous_flag_settings_inline,
@@ -705,7 +704,7 @@ mod tests {
             );
             let _ = crate::utils::config::replace_test_global_config(self.previous_config.take());
             let _ = std::env::set_current_dir(&self.previous_cwd);
-            crate::bootstrap::state::set_original_cwd(&self.previous_original_cwd);
+            drop(self.project.take());
             drop(std::mem::take(&mut self.previous_env));
             crate::services::mock_rate_limits::reset_for_test();
             crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();

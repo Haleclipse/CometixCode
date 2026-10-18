@@ -3504,10 +3504,10 @@ fn resume(
         // CC REPL.tsx:2507-2510: hot resume restores the worktree after the
         // session switch and metadata restore; startup's owner has a different
         // lifecycle and must not be called here as a second resume algorithm.
-        crate::utils::session_restore::exit_restored_worktree();
+        crate::utils::session_restore::exit_restored_worktree()?;
         crate::utils::session_restore::restore_worktree_for_resume(
             target.metadata.worktree_session.as_ref(),
-        );
+        )?;
         crate::utils::session_storage::adopt_resumed_session_file()
             .map_err(|error| format!("Failed to adopt resumed session: {error}"))?;
     } else if let Some(worktree) = crate::utils::worktree::get_current_worktree_session() {
@@ -4426,11 +4426,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     crate::utils::session_storage::typed_messages_as_transcript_values(
                         &clean_messages,
                     );
-                let cwd = outcome
-                    .active
-                    .cache_safe_params
-                    .tool_use_context
-                    .effective_cwd();
+                // CC `REPL.tsx:4575` passes `cwd: getOriginalCwd()` into
+                // `handleSpeculationAccept` (`speculation.ts:910-913`).
+                let cwd = crate::bootstrap::state::get_original_cwd();
                 let extracted = crate::utils::query_helpers::extract_read_files_from_messages(
                     &transcript_values,
                     &cwd.to_string_lossy(),
@@ -10358,7 +10356,7 @@ mod tests {
         let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
         let _simple = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "1");
         let _remote = EnvVarGuard::set("ENABLE_CLAUDEAI_MCP_SERVERS", "0");
-        let _cwd = OriginalCwdGuard::set(directory.path());
+        let _cwd = ProjectCwdGuard::set(directory.path());
         crate::utils::settings::settings_cache::reset_settings_cache();
         crate::utils::plugins::plugin_loader::clear_plugin_cache(None);
         let name = format!("entry-fixture-{}", uuid::Uuid::new_v4());
@@ -10570,7 +10568,7 @@ mod tests {
 
     struct RacingPermissionFixture {
         root: PathBuf,
-        _cwd: OriginalCwdGuard,
+        _cwd: ProjectCwdGuard,
         _config: EnvVarGuard,
         _write: EnvVarGuard,
         store: crate::state::store::AppStore,
@@ -10590,7 +10588,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         // macOS exposes the temp root through `/var` -> `/private/var`.
         let root = std::fs::canonicalize(&root).unwrap();
-        let _cwd = OriginalCwdGuard::set(&root);
+        let _cwd = ProjectCwdGuard::set(&root);
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root.join("config"));
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", &PathBuf::from("1"));
 
@@ -14300,28 +14298,28 @@ mod tests {
         &TEST_ENV_LOCK
     }
 
-    struct OriginalCwdGuard {
-        previous_original: PathBuf,
+    /// Pins the project directory (original cwd, cwd state and project root)
+    /// and moves the process cwd there; both are restored on drop.
+    struct ProjectCwdGuard {
         previous_process: PathBuf,
+        _project: PinnedProjectDir,
     }
 
-    impl OriginalCwdGuard {
+    impl ProjectCwdGuard {
         fn set(path: &std::path::Path) -> Self {
-            let previous_original = crate::bootstrap::state::get_original_cwd();
             let previous_process = std::env::current_dir().unwrap();
-            crate::bootstrap::state::set_original_cwd(path);
+            let project = PinnedProjectDir::at(path);
             std::env::set_current_dir(path).unwrap();
             Self {
-                previous_original,
                 previous_process,
+                _project: project,
             }
         }
     }
 
-    impl Drop for OriginalCwdGuard {
+    impl Drop for ProjectCwdGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.previous_process);
-            crate::bootstrap::state::set_original_cwd(&self.previous_original);
         }
     }
 
@@ -16262,7 +16260,7 @@ mod tests {
         ));
         let config_home = root.join("config");
         std::fs::create_dir_all(&config_home).unwrap();
-        let _cwd_guard = OriginalCwdGuard::set(&root);
+        let _cwd_guard = ProjectCwdGuard::set(&root);
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
         let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", &PathBuf::from("0"));
 
@@ -16832,7 +16830,7 @@ mod tests {
         ));
         let config_home = root.join("config");
         std::fs::create_dir_all(&config_home).unwrap();
-        let _cwd_guard = OriginalCwdGuard::set(&root);
+        let _cwd_guard = ProjectCwdGuard::set(&root);
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
         let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", &PathBuf::from("0"));
 
@@ -16969,6 +16967,45 @@ mod tests {
         for text in &rendered {
             assert!(!text.contains("Responding"), "canvas=\n{text}");
         }
+    }
+
+    /// CC `Shell.ts:394-411` reached from bash mode (`processBashCommand` →
+    /// `BashTool.call` on the main thread): `!cd` moves the session's cwd, so
+    /// the next `!` command runs in the new directory.
+    #[test]
+    fn prompt_bash_mode_cd_matches_official_cwd_for_next_command() {
+        // Mirror the process runtime published by the production entrypoint.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _env = env_lock().lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-repl-bash-cd-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("cdmarker42")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let _project = PinnedProjectDir::at(&root);
+        let typed = |text: &str| -> Vec<TerminalEvent> {
+            text.chars().map(|ch| key(KeyCode::Char(ch))).collect()
+        };
+        // Each command waits for the previous one's output row, so the second
+        // never starts before the first `cd` has landed.
+        let final_needles = ["! basename \"$PWD\"", "⎿ cdmarker42"];
+        let rendered = script_frame_texts(&run_repl_script(
+            element!(ReplHarness).into_any(),
+            vec![
+                script_step(&["? for shortcuts"], vec![key(KeyCode::Char('!'))]),
+                script_step(&["! for bash mode"], typed("cd cdmarker42")),
+                script_step(&["! cd cdmarker42"], vec![key(KeyCode::Enter)]),
+                script_step(&["⎿ (No output)"], vec![key(KeyCode::Char('!'))]),
+                script_step(&["! for bash mode"], typed("basename \"$PWD\"")),
+                script_step(&["! basename \"$PWD\""], vec![key(KeyCode::Enter)]),
+                script_step(&final_needles, Vec::new()),
+            ],
+        ));
+        let observed = crate::bootstrap::state::get_cwd_state();
+        let _ = std::fs::remove_dir_all(&root);
+        first_frame_index_with(&rendered, &final_needles);
+        assert_eq!(observed, root.join("cdmarker42"));
     }
 
     #[test]

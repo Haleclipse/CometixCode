@@ -441,7 +441,7 @@ mod tests {
         CANCEL_MESSAGE, NO_RESPONSE_REQUESTED, PLAN_REJECTION_PREFIX, REJECT_MESSAGE,
         REJECT_MESSAGE_WITH_REASON_PREFIX,
     };
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
 
     /// A2.3 extractor: rows carry the real message; the old assertions on the
@@ -3009,14 +3009,7 @@ mod tests {
         // CC FileWriteTool/UI.tsx:59 resolves the relative wire filePath using
         // process cwd, then displays it relative to session cwd. Pin both for
         // this fixture's intentionally bare filename expectation.
-        struct RestoreCwd(std::path::PathBuf);
-        impl Drop for RestoreCwd {
-            fn drop(&mut self) {
-                crate::bootstrap::state::set_original_cwd(self.0.clone());
-            }
-        }
-        let _cwd = RestoreCwd(crate::bootstrap::state::get_original_cwd());
-        crate::bootstrap::state::set_original_cwd(std::env::current_dir().unwrap());
+        let _cwd = PinnedProjectDir::at(std::env::current_dir().unwrap());
         let entries = vec![
             json!({
                 "type": "assistant",

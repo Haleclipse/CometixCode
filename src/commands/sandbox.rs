@@ -139,27 +139,25 @@ pub fn local_output_is_error(output: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     struct CwdGuard {
         old: PathBuf,
-        old_original: PathBuf,
+        _project: PinnedProjectDir,
     }
 
     impl CwdGuard {
         fn set(path: &Path) -> Self {
             let old = std::env::current_dir().unwrap();
-            let old_original = crate::bootstrap::state::get_original_cwd();
             std::env::set_current_dir(path).unwrap();
-            crate::bootstrap::state::set_original_cwd(path);
-            Self { old, old_original }
+            let _project = PinnedProjectDir::at(path);
+            Self { old, _project }
         }
     }
 
     impl Drop for CwdGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.old);
-            crate::bootstrap::state::set_original_cwd(&self.old_original);
         }
     }
 

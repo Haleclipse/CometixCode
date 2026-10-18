@@ -298,11 +298,11 @@ mod tests {
     use crate::utils::session_storage::{
         TestProjectsDirOverrideGuard, set_test_projects_dir_override,
     };
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     struct BranchFixture {
         root: PathBuf,
-        original_cwd: PathBuf,
+        project: Option<PinnedProjectDir>,
         original_session_id: String,
         original_session_project: Option<PathBuf>,
         _projects: TestProjectsDirOverrideGuard,
@@ -315,13 +315,12 @@ mod tests {
             fs::create_dir_all(root.join("working")).unwrap();
             fs::create_dir_all(root.join("active-project")).unwrap();
             let fixture = Self {
-                original_cwd: get_original_cwd(),
                 original_session_id: get_session_id(),
                 original_session_project: crate::bootstrap::state::get_session_project_dir(),
                 _projects: set_test_projects_dir_override(root.join("projects")),
+                project: Some(PinnedProjectDir::at(root.join("working"))),
                 root,
             };
-            crate::bootstrap::state::set_original_cwd(fixture.root.join("working"));
             crate::bootstrap::state::switch_session(
                 "11111111-1111-4111-8111-111111111111",
                 Some(fixture.root.join("active-project")),
@@ -366,7 +365,7 @@ mod tests {
 
     impl Drop for BranchFixture {
         fn drop(&mut self) {
-            crate::bootstrap::state::set_original_cwd(&self.original_cwd);
+            drop(self.project.take());
             crate::bootstrap::state::switch_session(
                 &self.original_session_id,
                 self.original_session_project.clone(),

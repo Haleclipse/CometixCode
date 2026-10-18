@@ -264,7 +264,7 @@ pub fn AddPermissionRules<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn add_permission_rules_options_match_official_destinations() {
@@ -325,13 +325,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("cc-rule-save-{}", uuid::Uuid::new_v4()));
         let workdir = root.join("workspace");
         std::fs::create_dir_all(&workdir).unwrap();
-        let prior_cwd = crate::bootstrap::state::get_original_cwd();
         let prior_disabled = crate::bootstrap::state::is_session_persistence_disabled();
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
         let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &root);
         let _skip = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
-        crate::bootstrap::state::set_original_cwd(&workdir);
+        let _project = PinnedProjectDir::at(&workdir);
         crate::bootstrap::state::set_session_persistence_disabled(false);
         crate::utils::settings::settings_cache::reset_settings_cache();
         let mut context = ToolPermissionContext::default();
@@ -457,7 +456,6 @@ mod tests {
         assert!(!workdir.join(".claude/settings.json").exists());
         assert!(!root.join("config/settings.json").exists());
         drop(frames);
-        crate::bootstrap::state::set_original_cwd(prior_cwd);
         crate::bootstrap::state::set_session_persistence_disabled(prior_disabled);
         crate::utils::settings::settings_cache::reset_settings_cache();
         std::fs::remove_dir_all(root).unwrap();

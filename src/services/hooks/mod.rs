@@ -671,7 +671,7 @@ pub fn classify_exit_code(result: &CommandExecResult) -> HookOutcome {
 /// Shared test scaffolding for the hook subsystem.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use crate::utils::test_env::EnvVarGuard;
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir};
 
     /// Fold a settings-shaped `HooksConfig` fixture into the execution-facing
     /// `RegisteredHooks` table, the same `from_config_entry` merge the loading
@@ -853,7 +853,7 @@ pub(crate) mod test_support {
     ///   "do not skip" outright in non-interactive (SDK) mode (`:288-291`);
     /// - `set_session_trust_accepted(false)`, the memory-only home-dir accept;
     /// - the latched `TRUST_DIALOG_ACCEPTED_CACHE` reset;
-    /// - `set_original_cwd(<scratch>)`, because the tracked
+    /// - `PinnedProjectDir::at(<scratch>)`, because the tracked
     ///   `tests/fixtures/isolated-project` IS trusted by the canonical JSON in
     ///   the run's `.claude.json` under `target/test-home` — an untrusted test that skipped this
     ///   step would silently assert nothing.
@@ -861,7 +861,7 @@ pub(crate) mod test_support {
     /// Requires `TEST_ENV_LOCK`.
     pub(crate) struct WorkspaceTrustDeniedGuard {
         previous_session_trust: bool,
-        previous_cwd: std::path::PathBuf,
+        _project: PinnedProjectDir,
         previous_interactive: bool,
         scratch: std::path::PathBuf,
         _non_interactive_env: Vec<EnvVarGuard>,
@@ -876,7 +876,7 @@ pub(crate) mod test_support {
             std::fs::create_dir_all(&scratch).expect("create untrusted scratch cwd");
             let guard = Self {
                 previous_session_trust: crate::bootstrap::state::get_session_trust_accepted(),
-                previous_cwd: crate::bootstrap::state::get_original_cwd(),
+                _project: PinnedProjectDir::at(&scratch),
                 previous_interactive: crate::bootstrap::state::get_is_interactive(),
                 scratch: scratch.clone(),
                 _non_interactive_env: [
@@ -890,7 +890,6 @@ pub(crate) mod test_support {
             };
             crate::bootstrap::state::set_is_interactive(true);
             crate::bootstrap::state::set_session_trust_accepted(false);
-            crate::bootstrap::state::set_original_cwd(scratch);
             crate::utils::config::reset_trust_dialog_accepted_cache_for_testing();
             assert!(
                 !crate::utils::config::check_has_trust_dialog_accepted(),
@@ -903,7 +902,6 @@ pub(crate) mod test_support {
 
     impl Drop for WorkspaceTrustDeniedGuard {
         fn drop(&mut self) {
-            crate::bootstrap::state::set_original_cwd(self.previous_cwd.clone());
             crate::bootstrap::state::set_session_trust_accepted(self.previous_session_trust);
             crate::bootstrap::state::set_is_interactive(self.previous_interactive);
             self._non_interactive_env.clear();

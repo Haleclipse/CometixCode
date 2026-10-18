@@ -141,7 +141,7 @@ fn value_type_name(value: &Value) -> &'static str {
 mod tests {
     use super::*;
     use crate::services::mcp::types::{ConfigScope, Transport};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     fn config(scope: ConfigScope, helper: Option<String>) -> ScopedMcpServerConfig {
         ScopedMcpServerConfig {
@@ -213,9 +213,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", temp_dir.join("config"));
-        let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
         let _non_interactive = EnvVarGuard::unset("COMETIX_NON_INTERACTIVE_SESSION");
-        crate::bootstrap::state::set_original_cwd(temp_dir.join("workspace"));
+        let project = PinnedProjectDir::at(temp_dir.join("workspace"));
         crate::utils::config::reset_trust_dialog_accepted_cache_for_testing();
 
         let blocked = get_mcp_headers_from_helper(
@@ -228,7 +227,7 @@ mod tests {
         .await;
         assert!(blocked.is_none());
 
-        crate::bootstrap::state::set_original_cwd(previous_original_cwd);
+        drop(project);
         drop((_config, _non_interactive));
         crate::utils::config::reset_trust_dialog_accepted_cache_for_testing();
         let _ = std::fs::remove_dir_all(temp_dir);

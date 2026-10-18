@@ -516,13 +516,13 @@ mod persistence_tests {
     use crate::utils::settings::{
         SettingSource, get_settings_for_source, settings_cache::reset_settings_cache,
     };
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
     use std::path::PathBuf;
 
     struct Fixture {
         root: PathBuf,
-        original_cwd: PathBuf,
+        _project: PinnedProjectDir,
         _config: EnvVarGuard,
         _managed: EnvVarGuard,
         _writes: EnvVarGuard,
@@ -534,11 +534,10 @@ mod persistence_tests {
                 std::env::temp_dir().join(format!("cc-permission-update-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
             let root = root.canonicalize().unwrap();
-            let original_cwd = crate::bootstrap::state::get_original_cwd();
             std::fs::create_dir_all(root.join("workspace")).unwrap();
-            crate::bootstrap::state::set_original_cwd(root.join("workspace"));
+            let project = PinnedProjectDir::at(root.join("workspace"));
             let fixture = Self {
-                original_cwd,
+                _project: project,
                 _config: EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root),
                 _managed: EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &root),
                 _writes: EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
@@ -556,7 +555,6 @@ mod persistence_tests {
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            crate::bootstrap::state::set_original_cwd(&self.original_cwd);
             reset_settings_cache();
             let _ = std::fs::remove_dir_all(&self.root);
         }

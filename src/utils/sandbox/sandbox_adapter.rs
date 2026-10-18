@@ -1936,24 +1936,23 @@ fn normalize_path_string(path: PathBuf) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use std::path::Path;
 
     struct CwdGuard {
         old: PathBuf,
-        old_original_cwd: PathBuf,
+        _project: PinnedProjectDir,
     }
 
     impl CwdGuard {
         fn set(path: &Path) -> Self {
             let old = std::env::current_dir().unwrap();
-            let old_original_cwd = crate::bootstrap::state::get_original_cwd();
             let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            crate::bootstrap::state::set_original_cwd(&path);
+            let project = PinnedProjectDir::at(&path);
             std::env::set_current_dir(path).unwrap();
             Self {
                 old,
-                old_original_cwd,
+                _project: project,
             }
         }
     }
@@ -1961,7 +1960,6 @@ mod tests {
     impl Drop for CwdGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.old);
-            crate::bootstrap::state::set_original_cwd(&self.old_original_cwd);
         }
     }
 

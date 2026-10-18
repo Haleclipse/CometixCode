@@ -1168,7 +1168,7 @@ pub fn is_pro_subscriber() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     struct CurrentDirGuard {
         previous: std::path::PathBuf,
@@ -1185,22 +1185,6 @@ mod tests {
     impl Drop for CurrentDirGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.previous);
-        }
-    }
-
-    struct OriginalCwdGuard(std::path::PathBuf);
-
-    impl OriginalCwdGuard {
-        fn set(path: &std::path::Path) -> Self {
-            let previous = crate::bootstrap::state::get_original_cwd();
-            crate::bootstrap::state::set_original_cwd(path.to_path_buf());
-            Self(previous)
-        }
-    }
-
-    impl Drop for OriginalCwdGuard {
-        fn drop(&mut self) {
-            crate::bootstrap::state::set_original_cwd(self.0.clone());
         }
     }
 
@@ -1316,7 +1300,7 @@ mod tests {
         .unwrap();
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
         let _cwd_guard = CurrentDirGuard::set(&project);
-        let _original_cwd_guard = OriginalCwdGuard::set(&project);
+        let _project = PinnedProjectDir::at(&project);
 
         let mut config = GlobalConfig::default();
         config.api_key_helper = Some(command.to_string());

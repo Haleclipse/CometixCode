@@ -486,7 +486,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, HOME_VAR, PinnedProjectDir, TEST_ENV_LOCK};
 
     #[cfg(unix)]
     #[test]
@@ -695,17 +695,10 @@ mod tests {
 
     #[test]
     fn get_display_path_prefers_cwd_relative_like_official() {
-        struct OriginalCwdRestore(std::path::PathBuf);
-        impl Drop for OriginalCwdRestore {
-            fn drop(&mut self) {
-                crate::bootstrap::state::set_original_cwd(&self.0);
-            }
-        }
         let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _restore = OriginalCwdRestore(crate::bootstrap::state::get_original_cwd());
         let cwd = std::env::temp_dir().join("cometix-display-path-cwd");
         let _ = std::fs::create_dir_all(cwd.join("src"));
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
 
         assert_eq!(get_display_path("src"), "src");
         assert_eq!(get_display_path(&cwd.join("src").to_string_lossy()), "src");

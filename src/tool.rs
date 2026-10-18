@@ -1744,19 +1744,14 @@ impl ToolUseContext {
         self
     }
 
-    /// Maps to CC `utils/cwd.ts#getCwd` for tool code that needs a concrete
-    /// filesystem root while preserving process-global cwd isolation.
-    ///
-    /// Without a context override this still falls back to the original cwd.
-    /// CC's `getCwd()` falls back to the global cwd state
-    /// (`crate::utils::cwd::get_cwd`); switching to it has to land together
-    /// with the writers that keep that state current (session restore,
-    /// `/clear`, the Bash `cd` trailer — batch M1b), or a restored worktree
-    /// session would run tools in the startup directory.
+    /// Maps to CC `utils/cwd.ts:26-32` `getCwd` for tool code that holds a
+    /// context: an agent's override, otherwise the global cwd state
+    /// (`crate::utils::cwd::get_cwd`). The override still rides the context
+    /// until it moves into `utils::cwd` (`docs/CWD_STATE_DESIGN.md` M1c).
     pub fn effective_cwd(&self) -> std::path::PathBuf {
         self.cwd_override
             .clone()
-            .unwrap_or_else(crate::bootstrap::state::get_original_cwd)
+            .unwrap_or_else(crate::utils::cwd::get_cwd)
     }
 
     pub fn with_query_tracking(mut self, query_tracking: Option<QueryChainTracking>) -> Self {
@@ -2493,6 +2488,30 @@ mod tests {
         TerminalNotificationChannel, TerminalNotificationMethod, TerminalNotificationOptions,
         TerminalNotificationRequest,
     };
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `utils/cwd.ts:19-32`: without an agent override `getCwd()` is the
+    /// global cwd state, which a main-thread `cd` moves away from the
+    /// original cwd; an agent's override still wins.
+    #[test]
+    fn effective_cwd_matches_official_cwd_state_fallback_and_override() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _project = PinnedProjectDir::at("/projects/original");
+        crate::bootstrap::state::set_cwd_state("/projects/original/sub");
+
+        assert_eq!(
+            (
+                ToolUseContext::default().effective_cwd(),
+                ToolUseContext::default()
+                    .with_cwd_override(Some(std::path::PathBuf::from("/worktrees/agent")))
+                    .effective_cwd(),
+            ),
+            (
+                std::path::PathBuf::from("/projects/original/sub"),
+                std::path::PathBuf::from("/worktrees/agent"),
+            )
+        );
+    }
 
     #[test]
     fn source_keyed_permission_context_serde_round_trips_all_eight_sources() {

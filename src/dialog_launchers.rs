@@ -66,7 +66,7 @@ pub fn launch_resume_chooser(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
     use futures::{StreamExt, stream};
     use std::fs;
     use std::time::Duration;
@@ -75,7 +75,6 @@ mod tests {
     fn launch_resume_chooser_survives_loading_to_non_empty_selector_and_cancel() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let previous_cwd = std::env::current_dir().unwrap();
-        let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
         let root = std::env::temp_dir().join(format!(
             "cometix-dialog-launcher-nonempty-{}",
             uuid::Uuid::new_v4()
@@ -89,7 +88,7 @@ mod tests {
         // macOS canonicalizes /var to /private/var; session-directory keys must
         // use the same cwd spelling that production `current_dir()` returns.
         let cwd = std::env::current_dir().unwrap();
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
         crate::utils::process_env::set("CLAUBBIT", "1");
         crate::utils::config::set_test_global_config(Some(
             crate::utils::config::GlobalConfig::default(),
@@ -183,7 +182,6 @@ mod tests {
         );
 
         std::env::set_current_dir(previous_cwd).unwrap();
-        crate::bootstrap::state::set_original_cwd(previous_original_cwd);
         let _ = fs::remove_dir_all(root);
         crate::utils::config::set_test_global_config(None);
         crate::utils::process_env::remove("CLAUBBIT");
@@ -193,7 +191,6 @@ mod tests {
     fn launch_resume_chooser_loads_more_than_the_initial_fifty_near_list_end() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let previous_cwd = std::env::current_dir().unwrap();
-        let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
         let root = std::env::temp_dir().join(format!(
             "cometix-dialog-launcher-progressive-{}",
             uuid::Uuid::new_v4()
@@ -204,7 +201,7 @@ mod tests {
             crate::utils::session_storage::set_test_projects_dir_override(root.join("projects"));
         std::env::set_current_dir(&requested_cwd).unwrap();
         let cwd = std::env::current_dir().unwrap();
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
         crate::utils::process_env::set("CLAUBBIT", "1");
         crate::utils::config::set_test_global_config(Some(
             crate::utils::config::GlobalConfig::default(),
@@ -298,7 +295,6 @@ mod tests {
         );
 
         std::env::set_current_dir(previous_cwd).unwrap();
-        crate::bootstrap::state::set_original_cwd(previous_original_cwd);
         crate::utils::config::set_test_global_config(None);
         crate::utils::process_env::remove("CLAUBBIT");
         let _ = fs::remove_dir_all(root);
@@ -308,13 +304,12 @@ mod tests {
     fn launch_resume_chooser_mounts_resume_conversation_before_repl_like_official() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let previous_cwd = std::env::current_dir().unwrap();
-        let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
         let cwd =
             std::env::temp_dir().join(format!("cometix-dialog-launcher-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&cwd).unwrap();
         std::env::set_current_dir(&cwd).unwrap();
         let cwd = std::env::current_dir().unwrap();
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
         let _projects_guard =
             crate::utils::session_storage::set_test_projects_dir_override(cwd.join("projects"));
         crate::utils::process_env::set("CLAUBBIT", "1");
@@ -389,7 +384,6 @@ mod tests {
         );
 
         std::env::set_current_dir(previous_cwd).unwrap();
-        crate::bootstrap::state::set_original_cwd(previous_original_cwd);
         let _ = fs::remove_dir_all(cwd);
         crate::utils::config::set_test_global_config(None);
         crate::utils::process_env::remove("CLAUBBIT");

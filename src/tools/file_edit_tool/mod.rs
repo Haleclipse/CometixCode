@@ -977,7 +977,7 @@ mod tests {
     use super::*;
     use crate::tool::{ToolCall as _, ToolOutput, ToolUseContext};
     use crate::utils::query_helpers::{ReadFileStateEntry, ReadFileStateSource};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     fn update_read_state(context: &ToolUseContext, update: impl FnOnce(&mut ReadFileStateEntry)) {
         let mut entries = context.read_file_state.snapshot();
@@ -1003,7 +1003,6 @@ mod tests {
 
     struct BootstrapRestore {
         session_id: String,
-        original_cwd: PathBuf,
         interactive: bool,
         persistence_disabled: bool,
     }
@@ -1012,7 +1011,6 @@ mod tests {
         fn capture() -> Self {
             Self {
                 session_id: crate::bootstrap::state::get_session_id(),
-                original_cwd: crate::bootstrap::state::get_original_cwd(),
                 interactive: crate::bootstrap::state::get_is_interactive(),
                 persistence_disabled: crate::bootstrap::state::is_session_persistence_disabled(),
             }
@@ -1022,7 +1020,6 @@ mod tests {
     impl Drop for BootstrapRestore {
         fn drop(&mut self) {
             crate::bootstrap::state::set_session_id(&self.session_id);
-            crate::bootstrap::state::set_original_cwd(&self.original_cwd);
             crate::bootstrap::state::set_is_interactive(self.interactive);
             crate::bootstrap::state::set_session_persistence_disabled(self.persistence_disabled);
             crate::utils::session_storage::reset_session_file_pointer();
@@ -1588,7 +1585,7 @@ mod tests {
         std::fs::write(&path, "old history\n").unwrap();
         let session_id = format!("edit-history-{}", uuid::Uuid::new_v4().simple());
         crate::bootstrap::state::set_session_id(&session_id);
-        crate::bootstrap::state::set_original_cwd(&root);
+        let _project = PinnedProjectDir::at(&root);
         crate::bootstrap::state::set_is_interactive(true);
         crate::bootstrap::state::set_session_persistence_disabled(false);
         crate::utils::session_storage::reset_session_file_pointer();

@@ -84,12 +84,12 @@ fn path_is_or_under(path: &str, base: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_env::PinnedProjectDir;
     use std::path::PathBuf;
 
     #[test]
     fn check_cross_project_resume_matches_official_worktree_gate_and_command() {
-        let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd("/repo");
+        let _project = PinnedProjectDir::at("/repo");
         let worktree_selection = SessionSelection {
             session_id: "abc".to_string(),
             project_path: Some("/repo-wt/subdir".to_string()),
@@ -133,7 +133,5 @@ mod tests {
                 command: "cd '/other project' && claude --resume abc".to_string(),
             }
         );
-
-        crate::bootstrap::state::set_original_cwd(previous_original_cwd);
     }
 }

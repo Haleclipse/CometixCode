@@ -416,9 +416,11 @@ where
                         .to_string();
                     if command.is_empty()
                         || crate::tools::bash_tool::bash_permissions::command_has_any_cd(&command)
+                        // CC `speculation.ts:581-584`: `checkReadOnlyConstraints`
+                        // reads `getCwd()` itself, at this decision.
                         || !crate::tools::bash_tool::read_only_validation::check_read_only_constraints(
                             &command,
-                            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                            &crate::utils::cwd::get_cwd(),
                         )
                     {
                         update_active(&context, &id, |active| {

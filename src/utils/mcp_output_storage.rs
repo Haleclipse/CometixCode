@@ -198,7 +198,7 @@ pub fn get_binary_blob_saved_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn mcp_output_storage_format_description_matches_official_copy() {
@@ -260,14 +260,13 @@ mod tests {
     #[test]
     fn persist_binary_content_writes_raw_bytes_to_tool_results_dir() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let root = std::env::temp_dir().join(format!(
             "cometix-mcp-output-storage-{}",
             uuid::Uuid::new_v4()
         ));
         let _projects_guard = crate::utils::session_storage::set_test_projects_dir_override(&root);
-        crate::bootstrap::state::set_original_cwd("/tmp/cometix-project");
+        let _project = PinnedProjectDir::at("/tmp/cometix-project");
         crate::bootstrap::state::set_session_id("session-binary-test");
 
         let result = persist_binary_content(b"%PDF-raw", Some("application/pdf"), "webfetch-test");
@@ -280,7 +279,6 @@ mod tests {
         assert!(saved.filepath.ends_with("webfetch-test.pdf"));
         assert_eq!(std::fs::read(&saved.filepath).unwrap(), b"%PDF-raw");
 
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         crate::bootstrap::state::set_session_id(previous_session_id);
         let _ = std::fs::remove_dir_all(root);
     }

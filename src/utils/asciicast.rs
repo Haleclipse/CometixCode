@@ -291,13 +291,13 @@ impl<W: Write> Write for RecordingStdout<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::Value;
 
     struct Fixture {
         root: PathBuf,
         _config: EnvVarGuard,
-        cwd: PathBuf,
+        _project: PinnedProjectDir,
         session: String,
         project: Option<PathBuf>,
     }
@@ -309,15 +309,14 @@ mod tests {
                 std::env::temp_dir().join(format!("cometix-asciicast-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&root).unwrap();
             let config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.to_str().unwrap());
-            let cwd = get_original_cwd();
             let session = get_session_id();
             let project = crate::bootstrap::state::get_session_project_dir();
-            crate::bootstrap::state::set_original_cwd("/oracle");
+            let pinned = PinnedProjectDir::at("/oracle");
             crate::bootstrap::state::switch_session("source".to_string(), None);
             Self {
                 root,
                 _config: config,
-                cwd,
+                _project: pinned,
                 session,
                 project,
             }
@@ -336,7 +335,6 @@ mod tests {
             dispose_asciicast_recorder();
             _reset_recording_state_for_testing();
             let _ = fs::remove_dir_all(&self.root);
-            crate::bootstrap::state::set_original_cwd(self.cwd.clone());
             crate::bootstrap::state::switch_session(self.session.clone(), self.project.clone());
         }
     }

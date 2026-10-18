@@ -152,6 +152,16 @@ pub(crate) fn exit_worktree_output(input: &serde_json::Value) -> Result<Output, 
     let tmux_session_name = session.tmux_session_name.clone();
     let original_head_commit = session.original_head_commit.clone();
 
+    // --worktree startup calls setOriginalCwd(getCwd()) and
+    // setProjectRoot(getCwd()) back-to-back right after setCwd(worktreePath)
+    // (setup.ts:235/239), so both hold the same realpath'd value and BashTool
+    // cd never touches either. Mid-session EnterWorktreeTool sets originalCwd
+    // but NOT projectRoot. (Can't use getCwd() — BashTool mutates it on every
+    // cd. Can't use session.worktreePath — it's join()'d, not realpath'd.)
+    // Maps to: CC `:240-250`.
+    let project_root_is_worktree =
+        crate::bootstrap::state::get_project_root() == crate::bootstrap::state::get_original_cwd();
+
     let summary = count_worktree_changes(&worktree_path, original_head_commit.as_deref())
         .unwrap_or(crate::utils::worktree::WorktreeChangeSummary {
             changed_files: 0,
@@ -160,7 +170,16 @@ pub(crate) fn exit_worktree_output(input: &serde_json::Value) -> Result<Output, 
 
     if action == "keep" {
         keep_worktree();
-        restore_session_to_original_cwd(&original_cwd);
+        restore_session_to_original_cwd(&original_cwd, project_root_is_worktree)?;
+
+        crate::services::analytics::log_event(
+            "tengu_worktree_kept",
+            serde_json::json!({
+                "mid_session": true,
+                "commits": summary.commits,
+                "changed_files": summary.changed_files,
+            }),
+        );
 
         let tmux_note = tmux_session_name
             .as_ref()
@@ -194,7 +213,16 @@ pub(crate) fn exit_worktree_output(input: &serde_json::Value) -> Result<Output, 
         let _ = kill_tmux_session(name);
     }
     cleanup_worktree();
-    restore_session_to_original_cwd(&original_cwd);
+    restore_session_to_original_cwd(&original_cwd, project_root_is_worktree)?;
+
+    crate::services::analytics::log_event(
+        "tengu_worktree_removed",
+        serde_json::json!({
+            "mid_session": true,
+            "commits": summary.commits,
+            "changed_files": summary.changed_files,
+        }),
+    );
 
     let mut discard_parts = Vec::new();
     if summary.commits > 0 {
@@ -239,30 +267,51 @@ pub(crate) fn exit_worktree_output(input: &serde_json::Value) -> Result<Output, 
     })
 }
 
-/// Maps to: CC `restoreSessionToOriginalCwd` (:122-146) — the session-layer
+/// Maps to: CC `restoreSessionToOriginalCwd` (:115-146) — the session-layer
 /// inverse of `EnterWorktreeTool.call`.
 ///
-/// TODO(parity, M1b): the projectRoot slot exists
-/// (`bootstrap::state::get_project_root` / `set_project_root`). CC `:250`
-/// computes `projectRootIsWorktree = getProjectRoot() === getOriginalCwd()`
-/// before cleanup and passes it here, where `:135-141` then calls
-/// `setProjectRoot(originalCwd)` + `updateHooksConfigSnapshot()`; both are
-/// wired as CC has them in batch M1b, not yet here.
-fn restore_session_to_original_cwd(original_cwd: &str) {
+/// `Err` is `setCwd`'s throw, which escapes CC's `call`.
+fn restore_session_to_original_cwd(
+    original_cwd: &str,
+    project_root_is_worktree: bool,
+) -> Result<(), String> {
     // CC's comment on this helper: "keepWorktree()/cleanupWorktree() handle
     // process.chdir" — the utility layer owns the process chdir; this layer
     // only updates shell/session state (setCwd resolves, never chdirs).
-    let resolved = match crate::utils::shell::set_cwd(std::path::Path::new(original_cwd), None) {
-        Ok(()) => crate::bootstrap::state::get_cwd_state(),
-        Err(_) => std::path::PathBuf::from(original_cwd),
-    };
-    // EnterWorktree points originalCwd at the worktree (intentional — see
-    // state.ts getProjectRoot comment). Reset to the real original.
-    crate::bootstrap::state::set_original_cwd(resolved);
+    crate::utils::shell::set_cwd(std::path::Path::new(original_cwd), None)?;
+    // EnterWorktree sets originalCwd to the *worktree* path (intentional — see
+    // state.ts getProjectRoot comment). Reset to the real original: the
+    // session's own string, not the realpath `setCwd` stored.
+    crate::bootstrap::state::set_original_cwd(original_cwd);
+    // --worktree startup sets projectRoot to the worktree; mid-session
+    // EnterWorktreeTool does not. Only restore when it was actually changed —
+    // otherwise we'd move projectRoot to wherever the user had cd'd before
+    // entering the worktree (session.originalCwd), breaking the "stable
+    // project identity" contract.
+    if project_root_is_worktree {
+        crate::bootstrap::state::set_project_root(original_cwd);
+        // setup.ts's --worktree block called updateHooksConfigSnapshot() to
+        // re-read hooks from the worktree. Restore symmetrically. CC
+        // `updateHooksConfigSnapshot` (`hooksConfigSnapshot.ts:104-112`)
+        // resets the settings cache before recapturing.
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let loaded = crate::utils::settings::get_settings_with_errors();
+        let policy_settings = loaded.policy_settings.as_ref();
+        crate::utils::hooks::hooks_config_snapshot::update_hooks_config_snapshot(
+            &loaded.settings,
+            policy_settings,
+            crate::utils::settings::plugin_only_policy::is_restricted_to_plugin_only_with_policy(
+                "hooks",
+                policy_settings
+                    .and_then(|settings| settings.strict_plugin_only_customization.as_ref()),
+            ),
+        );
+    }
     crate::utils::session_storage::save_worktree_state(serde_json::Value::Null);
     crate::constants::system_prompt_sections::clear_system_prompt_sections();
     crate::utils::claudemd::clear_memory_file_caches();
     crate::utils::plans::clear_plans_directory_cache();
+    Ok(())
 }
 
 /// Behavioral half of CC `ExitWorktreeTool` — dispatched via `crate::tool::ToolCall`.
@@ -391,6 +440,9 @@ impl crate::tool::ToolCall for ExitWorktreeTool {
 
 #[cfg(test)]
 mod tests {
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::worktree::WorktreeSession;
+
     #[test]
     fn exit_worktree_schema_matches_official_input_shape() {
         let schema = super::exit_worktree_tool_schema();
@@ -423,5 +475,108 @@ mod tests {
                 panic!("unexpected fatal validation: {message}")
             }
         }
+    }
+
+    fn session(original_cwd: &std::path::Path, worktree: &std::path::Path) -> WorktreeSession {
+        WorktreeSession {
+            original_cwd: original_cwd.display().to_string(),
+            worktree_path: worktree.display().to_string(),
+            worktree_name: "wt".to_string(),
+            session_id: "session-exit-worktree".to_string(),
+            ..WorktreeSession::default()
+        }
+    }
+
+    /// CC `ExitWorktreeTool.ts:122-146,240-250` when the project root is the
+    /// worktree (the `--worktree` startup shape, `getProjectRoot() ===
+    /// getOriginalCwd()`): `setCwd` stores the realpath, `setOriginalCwd` and
+    /// `setProjectRoot` take the session's own `originalCwd` string — a
+    /// symlink here — and `updateHooksConfigSnapshot()` re-reads the hooks
+    /// from the settings now rooted there.
+    #[cfg(unix)]
+    #[test]
+    fn keep_matches_official_restore_when_project_root_is_the_worktree() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-exit-worktree-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("original/.claude")).unwrap();
+        std::fs::create_dir_all(root.join("worktree")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let link = root.join("original-link");
+        std::os::unix::fs::symlink(root.join("original"), &link).unwrap();
+        std::fs::write(
+            root.join("original/.claude/settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]}}"#,
+        )
+        .unwrap();
+        let worktree = root.join("worktree");
+        let process_cwd = std::env::current_dir().unwrap();
+        let _project = PinnedProjectDir::at(&worktree);
+        // The snapshot setup.ts took from the worktree, here without hooks.
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson::default(),
+            None,
+            false,
+        );
+        crate::utils::worktree::restore_worktree_session(Some(session(&link, &worktree)));
+
+        let result = super::exit_worktree_output(&serde_json::json!({ "action": "keep" }));
+        let observed = (
+            result.map(|output| output.action),
+            crate::bootstrap::state::get_cwd_state(),
+            crate::bootstrap::state::get_original_cwd(),
+            crate::bootstrap::state::get_project_root(),
+            crate::utils::hooks::hooks_config_snapshot::get_hooks_config_from_snapshot()
+                .map(|config| config.into_keys().collect::<Vec<_>>()),
+        );
+        let _ = std::env::set_current_dir(process_cwd);
+        crate::utils::worktree::restore_worktree_session(None);
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            observed,
+            (
+                Ok("keep".to_string()),
+                root.join("original"),
+                link.clone(),
+                link,
+                Some(vec!["Stop".to_string()]),
+            )
+        );
+    }
+
+    /// CC `ExitWorktreeTool.ts:126`: `setCwd(originalCwd)` throws out of
+    /// `call` when the original directory is gone; `keepWorktree` swallows its
+    /// own failed chdir (`worktree.ts:785-811`), so the throw is `setCwd`'s.
+    #[test]
+    fn keep_matches_official_set_cwd_throw_for_a_missing_original_cwd() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-exit-worktree-gone-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("worktree")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let worktree = root.join("worktree");
+        let missing = root.join("gone");
+        let _project = PinnedProjectDir::at(&worktree);
+        crate::utils::worktree::restore_worktree_session(Some(session(&missing, &worktree)));
+
+        let result = super::exit_worktree_output(&serde_json::json!({ "action": "keep" }));
+        let observed = (result.err(), crate::bootstrap::state::get_cwd_state());
+        crate::utils::worktree::restore_worktree_session(None);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            observed,
+            (
+                Some(format!("Path \"{}\" does not exist", missing.display())),
+                worktree
+            )
+        );
     }
 }

@@ -496,7 +496,11 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
             ));
         }
     }
+    // CC `print.ts:2155` passes `cwd: cwd()` (the process cwd) into each
+    // `ask()`, and `QueryEngine.ts:239` `setCwd(cwd)` starts every submit from
+    // it: a Bash `cd` lasts for one ask's tool loop, not across asks.
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    crate::utils::shell::set_cwd(&cwd, None)?;
     // A4: source command loading is awaited; the process executor must stay
     // available for the canonical plugin promises while this sync facade waits.
     let command_cwd = cwd.clone();
@@ -2071,6 +2075,50 @@ mod tests {
         );
     }
 
+    /// CC `QueryEngine.ts:239` `setCwd(cwd)` with `print.ts:2155`'s
+    /// `cwd: cwd()`: every ask starts from the process cwd, so a Bash `cd`
+    /// left by the previous ask's tool loop is gone.
+    #[tokio::test]
+    async fn submit_message_matches_official_set_cwd_from_process_cwd() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let left_by_previous_ask = std::env::temp_dir().join("cometix-headless-previous-cd");
+        crate::bootstrap::state::set_cwd_state(&left_by_previous_ask);
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let mut engine = QueryEngine::new(QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: None,
+            permission_resolver: None,
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+        });
+        engine.carry = Some(HeadlessCarry {
+            history: Vec::new(),
+            context: crate::tool::ToolUseContext::default().with_app_store(store.clone()),
+        });
+        engine.app_store = Some(store);
+        engine.session_start_completed = true;
+
+        let result = engine.submit_message("/help".into(), None).await;
+
+        assert_eq!(
+            (
+                result.err().as_deref(),
+                crate::bootstrap::state::get_cwd_state()
+            ),
+            (
+                Some("prompt produced no model query"),
+                std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
+            )
+        );
+    }
+
     /// CC main.tsx:2596-2634 initializes once; QueryEngine.ts:273 uses getAppState.
     /// A now-invalid CLI path must not re-enter validation on the next submit.
     #[tokio::test]
@@ -2181,6 +2229,7 @@ mod tests {
 #[cfg(test)]
 mod sdk_mapper_tests {
     use super::*;
+    use crate::utils::test_env::PinnedProjectDir;
 
     #[test]
     fn system_stream_output_matches_official_compact_and_local_command_mappers() {
@@ -2230,7 +2279,7 @@ mod sdk_mapper_tests {
             crate::utils::process_env::set("CLAUDE_CONFIG_DIR", root.join("config"));
             // Exercise the full tool registry, including Agent's eager schema.
             crate::utils::process_env::set("CLAUDE_CODE_SIMPLE", "0");
-            crate::bootstrap::state::set_original_cwd(&root);
+            let _project = PinnedProjectDir::at(&root);
             crate::bootstrap::state::set_inline_plugins(vec![root.join("plugin")]);
             crate::commands::clear_commands_cache();
             crate::utils::plugins::plugin_loader::clear_plugin_cache(None);

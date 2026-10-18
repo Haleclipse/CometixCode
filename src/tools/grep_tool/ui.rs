@@ -359,7 +359,7 @@ pub(crate) fn output_to_value(output: &Output) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn use_message_and_summary_match_official_copy_and_limits() {
@@ -531,16 +531,9 @@ mod tests {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        struct OriginalCwdGuard(std::path::PathBuf);
-        impl Drop for OriginalCwdGuard {
-            fn drop(&mut self) {
-                crate::bootstrap::state::set_original_cwd(self.0.clone());
-            }
-        }
-        let _guard = OriginalCwdGuard(crate::bootstrap::state::get_original_cwd());
         let cwd = std::env::temp_dir().join("cometix-grep-tool-use-display");
         let _ = std::fs::create_dir_all(&cwd);
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
         let input = serde_json::json!({
             "pattern": "needle",
             "path": cwd.join("src").to_string_lossy(),

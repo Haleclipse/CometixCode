@@ -187,7 +187,7 @@ fn error_key(error: &PluginError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
 
     fn error(source: &str, text: &str) -> PluginError {
@@ -258,19 +258,16 @@ mod tests {
         let _env = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
         let _simple = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "0");
         let previous_inline = crate::bootstrap::state::get_inline_plugins();
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_hooks = crate::bootstrap::state::get_registered_hooks();
         struct Restore(
             Vec<std::path::PathBuf>,
-            std::path::PathBuf,
             Option<crate::schemas::hooks::RegisteredHooks>,
         );
         impl Drop for Restore {
             fn drop(&mut self) {
                 crate::bootstrap::state::set_inline_plugins(self.0.clone());
-                crate::bootstrap::state::set_original_cwd(self.1.clone());
                 crate::bootstrap::state::clear_registered_hooks();
-                if let Some(hooks) = self.2.take() {
+                if let Some(hooks) = self.1.take() {
                     crate::bootstrap::state::register_hook_callbacks(hooks);
                 }
                 super::super::plugin_loader::clear_plugin_cache(None);
@@ -278,8 +275,8 @@ mod tests {
                 crate::utils::settings::settings_cache::reset_settings_cache();
             }
         }
-        let _restore = Restore(previous_inline, previous_cwd, previous_hooks);
-        crate::bootstrap::state::set_original_cwd(root.path());
+        let _restore = Restore(previous_inline, previous_hooks);
+        let _project = PinnedProjectDir::at(root.path());
         crate::bootstrap::state::clear_registered_hooks();
         crate::utils::settings::settings_cache::reset_settings_cache();
         let plugin = root.path().join("plugin");

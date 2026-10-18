@@ -1378,15 +1378,12 @@ fn preload_agent_skill_messages(
     // moving that merge to its CC owner made an agent whose `skills:`
     // frontmatter names a discovered skill silently stop preloading it.
     //
-    // cwd: CC passes `getProjectRoot()` — session-start-anchored process state
-    // that `EnterWorktreeTool` deliberately leaves alone so "skills/history
-    // stay anchored to where the session started" (`bootstrap/state.ts:519-522`).
-    // This port has no `projectRoot` field in `bootstrap/state.rs` at all, so
-    // there is nothing to call here; `effective_cwd()` (`cwd_override`, else
-    // `get_original_cwd()`) stays the carrier rather than one of the two CC
-    // roots being silently substituted for the other.
-    let cwd = context.effective_cwd();
-    let all_skills = crate::commands::get_skill_tool_commands(&cwd);
+    // CC `runAgent.ts:580` `getSkillToolCommands(getProjectRoot())` — the
+    // session-start-anchored root that `EnterWorktreeTool` deliberately leaves
+    // alone so "skills/history stay anchored to where the session started"
+    // (`bootstrap/state.ts:519-522`); an agent's cwd override does not apply.
+    let all_skills =
+        crate::commands::get_skill_tool_commands(&crate::bootstrap::state::get_project_root());
     preload_agent_skill_messages_from_commands(agent_definition, context, &all_skills)
 }
 
@@ -2035,7 +2032,7 @@ mod tests {
         AssistantContent, AssistantMessage, StopReason, ToolResult, ToolUseBlock, UserMessage,
     };
     use crate::types::permissions::PermissionBehavior;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use std::io::Write;
 
     fn tool(name: &str) -> Tool {
@@ -4579,10 +4576,9 @@ mod tests {
         let cwd = root.join("project");
         std::fs::create_dir_all(&cwd).unwrap();
 
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
         crate::bootstrap::state::switch_session("session-agent-delta", None);
         crate::utils::session_storage::clear_session_metadata();
         reset_session_file_pointer();
@@ -4697,7 +4693,6 @@ mod tests {
         clear_agent_transcript_subdir(agent_id);
         crate::utils::session_storage::clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4755,10 +4750,9 @@ mod tests {
         let cwd = root.join("project");
         std::fs::create_dir_all(&cwd).unwrap();
 
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
-        crate::bootstrap::state::set_original_cwd(&cwd);
+        let _project = PinnedProjectDir::at(&cwd);
         crate::bootstrap::state::switch_session("session-agent-recordable", None);
         crate::utils::session_storage::clear_session_metadata();
         reset_session_file_pointer();
@@ -4912,7 +4906,6 @@ mod tests {
         clear_agent_transcript_subdir(agent_id);
         crate::utils::session_storage::clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -4923,7 +4916,7 @@ mod input_contract_tests {
 
     use super::super::load_agents_dir::AgentDefinitionSource;
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use std::collections::BTreeMap;
 
     /// CC `runAgent.ts:913-932` preserves successful strings (including empty);
@@ -5011,7 +5004,6 @@ mod input_contract_tests {
         std::fs::create_dir_all(&root).unwrap();
         struct Fixture {
             root: std::path::PathBuf,
-            previous_cwd: std::path::PathBuf,
             env: Vec<EnvVarGuard>,
             server: Option<tokio::task::JoinHandle<()>>,
         }
@@ -5020,7 +5012,6 @@ mod input_contract_tests {
                 if let Some(server) = &self.server {
                     server.abort();
                 }
-                crate::bootstrap::state::set_original_cwd(self.previous_cwd.clone());
                 // Restore the environment here, in the order the variables
                 // were set, before the temporary root is removed.
                 self.env.clear();
@@ -5029,11 +5020,10 @@ mod input_contract_tests {
         }
         let mut fixture = Fixture {
             root: root.clone(),
-            previous_cwd: crate::bootstrap::state::get_original_cwd(),
             env: Vec::new(),
             server: None,
         };
-        crate::bootstrap::state::set_original_cwd(root.clone());
+        let _project = PinnedProjectDir::at(&root);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let env = [
@@ -5337,7 +5327,7 @@ mod input_contract_tests {
             crate::utils::process_env::set("CLAUDE_CONFIG_DIR", root.join("config"));
             crate::utils::process_env::set("CLAUDE_CODE_SIMPLE", "0");
             crate::utils::process_env::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
-            crate::bootstrap::state::set_original_cwd(&root);
+            let _project = PinnedProjectDir::at(&root);
             crate::bootstrap::state::set_inline_plugins(vec![root.join("plugin")]);
             crate::commands::clear_commands_cache();
             crate::utils::plugins::plugin_loader::clear_plugin_cache(None);

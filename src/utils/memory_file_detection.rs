@@ -229,7 +229,7 @@ pub fn is_auto_managed_memory_pattern(pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvGuard};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TestEnvGuard};
 
     const ENV_KEYS: [&str; 4] = [
         "CLAUDE_CONFIG_DIR",
@@ -239,9 +239,11 @@ mod tests {
     ];
 
     struct DetectionTestEnv {
+        // Declared before `_lock`: fields drop in order, so the pin is
+        // restored while the lock is still held.
+        _project: PinnedProjectDir,
         _lock: TestEnvGuard<'static>,
         previous_env: Vec<EnvVarGuard>,
-        previous_cwd: PathBuf,
     }
 
     impl DetectionTestEnv {
@@ -262,19 +264,17 @@ mod tests {
                 root.join("auto-memory"),
             );
             crate::utils::process_env::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "false");
-            let previous_cwd = crate::bootstrap::state::get_original_cwd();
-            crate::bootstrap::state::set_original_cwd(root.join("project"));
+            let project = PinnedProjectDir::at(root.join("project"));
             Self {
+                _project: project,
                 _lock: lock,
                 previous_env,
-                previous_cwd,
             }
         }
     }
 
     impl Drop for DetectionTestEnv {
         fn drop(&mut self) {
-            crate::bootstrap::state::set_original_cwd(self.previous_cwd.clone());
             self.previous_env.clear();
         }
     }

@@ -1630,12 +1630,12 @@ mod directory_tests {
 
     use super::*;
     use crate::utils::settings::types::PermissionsSettings;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use std::path::{Path, PathBuf};
 
     struct DirectoryFixture {
         root: PathBuf,
-        previous_original_cwd: PathBuf,
+        _project: PinnedProjectDir,
     }
 
     impl DirectoryFixture {
@@ -1644,11 +1644,10 @@ mod directory_tests {
                 std::env::temp_dir().join(format!("permission-setup-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(root.join("workspace")).unwrap();
             let root = root.canonicalize().unwrap();
-            let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
-            crate::bootstrap::state::set_original_cwd(root.join("workspace"));
+            let project = PinnedProjectDir::at(root.join("workspace"));
             Self {
                 root,
-                previous_original_cwd,
+                _project: project,
             }
         }
 
@@ -1667,7 +1666,6 @@ mod directory_tests {
 
     impl Drop for DirectoryFixture {
         fn drop(&mut self) {
-            crate::bootstrap::state::set_original_cwd(&self.previous_original_cwd);
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
@@ -1838,7 +1836,7 @@ mod directory_tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let fixture = DirectoryFixture::new();
         let decomposed = fixture.directory("cafe\u{301}");
-        crate::bootstrap::state::set_original_cwd(&decomposed);
+        let _project = PinnedProjectDir::at(&decomposed);
         let expected = fixture.root.join("caf\u{e9}");
         assert_eq!(
             crate::bootstrap::state::get_original_cwd().as_os_str(),

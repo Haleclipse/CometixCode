@@ -765,7 +765,7 @@ impl crate::tool::ToolCall for SkillTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     fn context_with_general_purpose_agent() -> crate::tool::ToolUseContext {
         let agent = crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
@@ -918,9 +918,8 @@ mod tests {
         )
         .unwrap();
 
-        let old_cwd = crate::bootstrap::state::get_original_cwd();
         let old_session = crate::bootstrap::state::get_session_id();
-        crate::bootstrap::state::set_original_cwd(&root);
+        let project = PinnedProjectDir::at(&root);
         crate::bootstrap::state::set_session_id("session-skill-test");
 
         let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
@@ -941,7 +940,7 @@ mod tests {
             None,
         ));
 
-        crate::bootstrap::state::set_original_cwd(old_cwd);
+        drop(project);
         crate::bootstrap::state::set_session_id(old_session);
 
         let crate::tool::ToolOutput::Skill(Output::Inline {
@@ -1002,8 +1001,7 @@ mod tests {
         )
         .unwrap();
 
-        let old_cwd = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd(&root);
+        let project = PinnedProjectDir::at(&root);
 
         let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
             "perm-skill".to_string(),
@@ -1021,7 +1019,7 @@ mod tests {
             None,
             None,
         ));
-        crate::bootstrap::state::set_original_cwd(old_cwd);
+        drop(project);
 
         let crate::tool::ToolOutput::Skill(_) = result.data else {
             panic!("expected Skill output");
@@ -1320,8 +1318,7 @@ mod tests {
         )
         .unwrap();
 
-        let old_cwd = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd(&root);
+        let project = PinnedProjectDir::at(&root);
         let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
             "perm-skill".to_string(),
             "toolu_skill".to_string(),
@@ -1338,7 +1335,7 @@ mod tests {
             None,
             None,
         ));
-        crate::bootstrap::state::set_original_cwd(old_cwd);
+        drop(project);
         let _ = std::fs::remove_dir_all(&root);
 
         let crate::tool::ToolOutput::Skill(Output::Inline {
@@ -1445,8 +1442,7 @@ mod tests {
             b"---\ndescription: Deep dive\ncontext: fork\nallowed-tools: Read, Grep\neffort: high\n---\nDeep body",
         )
         .unwrap();
-        let old_cwd = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd(&root);
+        let project = PinnedProjectDir::at(&root);
 
         let commands = crate::skills::load_skills_dir::get_skill_dir_commands(&root);
         let command = crate::skills::load_skills_dir::find_skill_command("deep", &commands)
@@ -1457,7 +1453,7 @@ mod tests {
             &context_with_general_purpose_agent(),
         )
         .expect("prepare forked context");
-        crate::bootstrap::state::set_original_cwd(old_cwd);
+        drop(project);
         let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(prepared.base_agent.agent_type, "general-purpose");
@@ -1501,8 +1497,7 @@ mod tests {
         let mut file = std::fs::File::create(&skill_file).unwrap();
         file.write_all(b"---\ndescription: Deep dive\ncontext: fork\n---\nDeep body")
             .unwrap();
-        let old_cwd = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd(&root);
+        let project = PinnedProjectDir::at(&root);
 
         let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
             "perm-skill".to_string(),
@@ -1517,7 +1512,7 @@ mod tests {
         context.abort_controller.abort();
         let result =
             runtime.block_on(SkillTool.call(&request.input, &request, &context, None, None, None));
-        crate::bootstrap::state::set_original_cwd(old_cwd);
+        drop(project);
         let _ = std::fs::remove_dir_all(&root);
 
         match result.data {

@@ -652,7 +652,7 @@ pub(crate) fn output_to_value(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn plan_write_uses_updated_plan_name_and_hides_redundant_path() {
@@ -686,19 +686,12 @@ mod tests {
 
     #[test]
     fn create_result_collapses_absolute_path_relative_to_project_cwd() {
-        struct CwdRestore(std::path::PathBuf);
-        impl Drop for CwdRestore {
-            fn drop(&mut self) {
-                crate::bootstrap::state::set_original_cwd(&self.0);
-            }
-        }
         let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _restore = CwdRestore(crate::bootstrap::state::get_original_cwd());
         let root = std::env::temp_dir().join(format!(
             "cometix-write-ui-cwd-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        crate::bootstrap::state::set_original_cwd(&root);
+        let _project = PinnedProjectDir::at(&root);
         let path = root.join("src/new.rs");
         let lines = render_tool_result_lines(
             Some(&path.display().to_string()),
@@ -728,19 +721,12 @@ mod tests {
     /// `../..`, not the `~/...` shape getDisplayPath would give.
     #[test]
     fn create_result_outside_cwd_uses_bare_relative_not_display_path() {
-        struct CwdRestore(std::path::PathBuf);
-        impl Drop for CwdRestore {
-            fn drop(&mut self) {
-                crate::bootstrap::state::set_original_cwd(&self.0);
-            }
-        }
         let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _restore = CwdRestore(crate::bootstrap::state::get_original_cwd());
         let base = std::env::temp_dir().join(format!(
             "cometix-write-ui-rel-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        crate::bootstrap::state::set_original_cwd(&base.join("project"));
+        let _project = PinnedProjectDir::at(base.join("project"));
         let path = base.join("elsewhere/out.txt");
         let lines = render_tool_result_lines(
             Some(&path.display().to_string()),

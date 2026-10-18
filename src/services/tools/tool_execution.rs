@@ -3082,9 +3082,6 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     let context_modifier = execution_result.context_modifier.map(|operation| {
         ToolContextModifier::from_operation(effective_request.tool_use_id.clone(), operation)
     });
-    if let Some(cwd) = execution_result.cwd_after_update {
-        crate::utils::shell::apply_cwd_after_command(&mut new_context, cwd);
-    }
     if let Some(output) = execution_result.structured_output_update {
         push_structured_output_attachment(&mut new_messages, &output);
         new_context.structured_output = Some(output);
@@ -3353,9 +3350,6 @@ async fn check_permissions_and_call_tool_with_config_inner(
     let context_modifier = execution_result.context_modifier.map(|operation| {
         ToolContextModifier::from_operation(effective_request.tool_use_id.clone(), operation)
     });
-    if let Some(cwd) = execution_result.cwd_after_update {
-        crate::utils::shell::apply_cwd_after_command(&mut new_context, cwd);
-    }
     if let Some(output) = execution_result.structured_output_update {
         push_structured_output_attachment(&mut new_messages, &output);
         new_context.structured_output = Some(output);
@@ -4046,7 +4040,9 @@ mod tests {
     use crate::types::message::{RenderableMessage, RenderableMessageKind, SystemMessage};
     use crate::types::permissions::PermissionRuleValue;
     use crate::utils::permissions::permissions::mock_permission_request;
-    use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        EnvVarGuard, IsolatedProjectSettings, PinnedProjectDir, TEST_ENV_LOCK,
+    };
     use std::collections::HashMap;
 
     /// Parse a settings-shaped hooks fixture and fold it into the
@@ -6910,8 +6906,7 @@ mod tests {
         )
         .unwrap();
 
-        let old_cwd = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd(&root);
+        let project = PinnedProjectDir::at(&root);
 
         let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         context.main_loop_model = Some("claude-sonnet-4-5".to_string());
@@ -6950,7 +6945,7 @@ mod tests {
         )
         .await;
 
-        crate::bootstrap::state::set_original_cwd(old_cwd);
+        drop(project);
         let _ = std::fs::remove_dir_all(&root);
 
         let modifier = result
@@ -9570,8 +9565,6 @@ pub struct LocalToolExecutionMessageResult {
     /// Maps to CC `ToolResult.newMessages` yielded by `runToolUse(...)` after
     /// the primary tool_result.
     pub new_messages: Vec<Message>,
-    /// Physical cwd reported by foreground shell providers.
-    pub cwd_after_update: Option<std::path::PathBuf>,
     /// Validated headless/SDK StructuredOutput payload.
     pub structured_output_update: Option<serde_json::Value>,
     /// Canonical `ToolResult.data` JSON passed to PostToolUse hooks before UI
@@ -9926,10 +9919,6 @@ impl LocalToolExecutor {
                         // Read is projected exactly once here. Its call-owned state,
                         // trigger, listener, and message effects are already committed.
                         let mut new_messages = result.new_messages.clone();
-                        let cwd_after_update = match &result.data {
-                            crate::tool::ToolOutput::Bash(output) => output.cwd_after.clone(),
-                            _ => None,
-                        };
                         let structured_output_update = match &result.data {
                             crate::tool::ToolOutput::SyntheticOutput(output) => {
                                 Some(output.structured_output.clone())
@@ -10049,7 +10038,6 @@ impl LocalToolExecutor {
                                 .with_tool_use_result(tool_use_result),
                             ),
                             new_messages,
-                            cwd_after_update,
                             structured_output_update,
                             hook_tool_response,
                             model_content_blocks,
@@ -10184,22 +10172,24 @@ mod executor_tests {
     };
     use crate::utils::swarm::team_helpers::TEAM_TOOL_STATE;
     use crate::utils::tasks::TASK_TOOL_STORE;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     struct CwdStateGuard {
         process_cwd: std::path::PathBuf,
-        original_cwd: std::path::PathBuf,
-        cwd: std::path::PathBuf,
         worktree_session: Option<crate::utils::worktree::WorktreeSession>,
+        // EnterWorktree/ExitWorktree write all three cwd slots.
+        _project: PinnedProjectDir,
     }
 
     impl CwdStateGuard {
-        fn capture() -> Self {
+        /// Pins the project directory at `project` (original cwd, cwd state
+        /// and project root) and captures the process cwd and worktree
+        /// session; all are restored on drop.
+        fn capture(project: &std::path::Path) -> Self {
             Self {
                 process_cwd: std::env::current_dir().expect("current cwd"),
-                original_cwd: crate::bootstrap::state::get_original_cwd(),
-                cwd: crate::bootstrap::state::get_cwd_state(),
                 worktree_session: crate::utils::worktree::get_current_worktree_session(),
+                _project: PinnedProjectDir::at(project),
             }
         }
     }
@@ -10207,9 +10197,6 @@ mod executor_tests {
     impl Drop for CwdStateGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.process_cwd);
-            crate::bootstrap::state::set_original_cwd(self.original_cwd.clone());
-            // EnterWorktree/ExitWorktree write the cwd state through `setCwd`.
-            crate::bootstrap::state::set_cwd_state(self.cwd.clone());
             crate::utils::worktree::restore_worktree_session(self.worktree_session.clone());
         }
     }
@@ -12806,8 +12793,6 @@ rl.on('line', line => {
     async fn local_tool_executor_worktree_tools_create_and_exit_session() {
         // Maps to real EnterWorktree/ExitWorktree call path (no longer safe no-op).
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let cwd_state_guard = CwdStateGuard::capture();
-        crate::utils::worktree::restore_worktree_session(None);
 
         let repo =
             std::env::temp_dir().join(format!("cometix-worktree-test-{}", std::process::id()));
@@ -12837,8 +12822,22 @@ rl.on('line', line => {
             .current_dir(&repo)
             .status();
 
-        let original_cwd = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(&repo).expect("chdir repo");
+        // CC `EnterWorktreeTool.ts:84` and `worktree.ts:712` start from
+        // `getCwd()`, the session's cwd state — not the process cwd. The
+        // session launched in a non-git directory (process cwd, original cwd
+        // and project root) and a Bash `cd` moved only the cwd state into the
+        // repository.
+        let repo = repo.canonicalize().expect("physical repo");
+        let launch = std::env::temp_dir().join(format!(
+            "cometix-worktree-test-launch-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&launch).expect("mkdir launch dir");
+        let launch = launch.canonicalize().expect("physical launch dir");
+        let cwd_state_guard = CwdStateGuard::capture(&launch);
+        crate::utils::worktree::restore_worktree_session(None);
+        std::env::set_current_dir(&launch).expect("chdir launch dir");
+        crate::bootstrap::state::set_cwd_state(&repo);
 
         let enter_request = mock_permission_request_with_input(
             "perm-enter-worktree".to_string(),
@@ -12882,7 +12881,27 @@ rl.on('line', line => {
             }
             other => panic!("unexpected EnterWorktree result: {other:?}"),
         }
-        assert!(crate::utils::worktree::get_current_worktree_session().is_some());
+        let session = crate::utils::worktree::get_current_worktree_session()
+            .expect("EnterWorktree records the session");
+        // CC `EnterWorktreeTool.ts:94-96`: chdir, `setCwd(worktreePath)`, then
+        // `setOriginalCwd(getCwd())`; projectRoot stays (`state.ts:504-510`).
+        let physical_worktree = std::path::Path::new(&session.worktree_path)
+            .canonicalize()
+            .expect("physical worktree");
+        assert_eq!(
+            (
+                session.original_cwd.clone(),
+                crate::bootstrap::state::get_cwd_state(),
+                crate::bootstrap::state::get_original_cwd(),
+                crate::bootstrap::state::get_project_root(),
+            ),
+            (
+                repo.display().to_string(),
+                physical_worktree.clone(),
+                physical_worktree,
+                launch.clone(),
+            )
+        );
 
         let exit_request = mock_permission_request_with_input(
             "perm-exit-worktree".to_string(),
@@ -12925,11 +12944,22 @@ rl.on('line', line => {
             }
             other => panic!("unexpected ExitWorktree result: {other:?}"),
         }
-        assert!(crate::utils::worktree::get_current_worktree_session().is_none());
+        // CC `ExitWorktreeTool.ts:122-146`: `setCwd(originalCwd)` and
+        // `setOriginalCwd(originalCwd)`; projectRoot was not the worktree, so
+        // it is left alone.
+        assert_eq!(
+            (
+                crate::utils::worktree::get_current_worktree_session(),
+                crate::bootstrap::state::get_cwd_state(),
+                crate::bootstrap::state::get_original_cwd(),
+                crate::bootstrap::state::get_project_root(),
+            ),
+            (None, repo.clone(), repo.clone(), launch.clone())
+        );
 
-        let _ = std::env::set_current_dir(original_cwd);
         drop(cwd_state_guard);
         let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&launch);
     }
 
     #[tokio::test]

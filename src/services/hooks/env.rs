@@ -383,13 +383,13 @@ pub async fn execute_config_change_hooks_with_config(
     results
 }
 
+/// The base-input context of CC's `createBaseHookInput(undefined)`
+/// (`hooks.ts:301-323`), which the CwdChanged, FileChanged and ConfigChange
+/// hooks spread (`:4269`, `:4288`, `:4220`): `cwd: getCwd()`. For CwdChanged
+/// the Bash `cd` has already called `setCwd`, so this is the new directory.
 fn default_env_hook_context() -> HookContext {
-    let cwd = std::env::current_dir()
-        .unwrap_or_default()
-        .display()
-        .to_string();
     HookContext {
-        cwd,
+        cwd: crate::utils::cwd::get_cwd().display().to_string(),
         ..Default::default()
     }
 }

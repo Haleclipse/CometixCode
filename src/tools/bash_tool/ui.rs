@@ -547,7 +547,6 @@ pub(crate) fn parse_output(value: &serde_json::Value) -> Option<super::BashOutpu
         },
         exit_code: None,
         return_code_interpretation: optional_string("returnCodeInterpretation")?,
-        cwd_after: None,
         command: String::new(),
     })
 }
@@ -557,7 +556,7 @@ pub(crate) fn parse_output(value: &serde_json::Value) -> Option<super::BashOutpu
 /// optionals omitted. `noOutputExpected` is always written (CC computes it
 /// unconditionally via `isSilentBashCommand`); the carrier's plain-bool
 /// fields omit when false, matching the common undefined path. The Rust
-/// seam fields (command/duration/exit_code/cwd_after) never ride the wire.
+/// seam fields (command/duration/exit_code) never ride the wire.
 pub(crate) fn output_to_value(output: &super::BashOutput) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     map.insert("stdout".to_string(), serde_json::json!(output.stdout));
@@ -663,7 +662,6 @@ mod tests {
             persisted_output_size: None,
             exit_code: None,
             return_code_interpretation: None,
-            cwd_after: None,
             command: String::new(),
         }
     }

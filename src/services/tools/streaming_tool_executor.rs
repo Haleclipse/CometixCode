@@ -1250,7 +1250,7 @@ mod tests {
     use super::*;
     use crate::tool::ToolPermissionContext;
     use crate::types::message::{AssistantContent, StopReason};
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     fn assistant_with_block(block: ToolUseBlock) -> AssistantMessage {
         AssistantMessage {
@@ -1714,8 +1714,7 @@ mod tests {
             b"---\ndescription: Ship\nallowed-tools: Bash(printf *)\nmodel: opus\n---\nShip body",
         )
         .unwrap();
-        let old_cwd = crate::bootstrap::state::get_original_cwd();
-        crate::bootstrap::state::set_original_cwd(&root);
+        let project = PinnedProjectDir::at(&root);
 
         let block = ToolUseBlock {
             id: crate::types::ids::ToolUseId("toolu_stream_skill".to_string()),
@@ -1754,7 +1753,7 @@ mod tests {
         let updates = executor.get_remaining_results();
         let updated = executor.get_updated_context();
 
-        crate::bootstrap::state::set_original_cwd(old_cwd);
+        drop(project);
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(updates.iter().all(|update| !update.blocked_on_permission));
@@ -1863,7 +1862,7 @@ pub(crate) mod streaming_hook_decision_tests {
     };
     use crate::types::message::{AssistantContent, UserContent};
     use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -1880,7 +1879,7 @@ pub(crate) mod streaming_hook_decision_tests {
     pub(crate) struct PermissionRequestFixture {
         pub(crate) root: std::path::PathBuf,
         pub(crate) target: std::path::PathBuf,
-        original_cwd: std::path::PathBuf,
+        _project: PinnedProjectDir,
         _config: EnvVarGuard,
         _writes: EnvVarGuard,
         _simple: EnvVarGuard,
@@ -1895,8 +1894,7 @@ pub(crate) mod streaming_hook_decision_tests {
             std::fs::create_dir_all(root.join("config")).unwrap();
             let root = root.canonicalize().unwrap();
             std::fs::create_dir_all(root.join("workspace")).unwrap();
-            let original_cwd = crate::bootstrap::state::get_original_cwd();
-            crate::bootstrap::state::set_original_cwd(root.join("workspace"));
+            let project = PinnedProjectDir::at(root.join("workspace"));
             let target = root.join("workspace/authorized.txt");
             std::fs::write(&target, "PermissionRequest authorized exact content\n").unwrap();
             std::fs::write(
@@ -1914,7 +1912,7 @@ pub(crate) mod streaming_hook_decision_tests {
                 _registered: RegisteredHooksGuard(crate::bootstrap::state::get_registered_hooks()),
                 root,
                 target,
-                original_cwd,
+                _project: project,
             }
         }
 
@@ -2015,7 +2013,6 @@ pub(crate) mod streaming_hook_decision_tests {
 
     impl Drop for PermissionRequestFixture {
         fn drop(&mut self) {
-            crate::bootstrap::state::set_original_cwd(&self.original_cwd);
             crate::utils::settings::settings_cache::reset_settings_cache();
             crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
             let _ = std::fs::remove_dir_all(&self.root);

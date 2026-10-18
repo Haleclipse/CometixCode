@@ -374,13 +374,13 @@ pub fn user_text_message(text: impl Into<String>) -> MessageParam {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     /// A real side_query -> canonical client -> SDK HTTP fixture. Only the
     /// endpoint/auth environment is substituted; retries and aborts use the SDK.
     struct HttpFixture {
         root: std::path::PathBuf,
-        original_cwd: std::path::PathBuf,
+        _project: PinnedProjectDir,
         _env: Vec<EnvVarGuard>,
         requests: tokio::sync::mpsc::UnboundedReceiver<(u32, serde_json::Value)>,
         server: tokio::task::JoinHandle<()>,
@@ -395,8 +395,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let root = std::env::temp_dir().join(format!("cc-side-query-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
-            let original_cwd = crate::bootstrap::state::get_original_cwd();
-            crate::bootstrap::state::set_original_cwd(&root);
+            let project = PinnedProjectDir::at(&root);
             let mut env = vec![
                 EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root),
                 EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "1"),
@@ -470,7 +469,7 @@ mod tests {
             });
             Self {
                 root,
-                original_cwd,
+                _project: project,
                 _env: env,
                 requests,
                 server,
@@ -481,7 +480,6 @@ mod tests {
     impl Drop for HttpFixture {
         fn drop(&mut self) {
             self.server.abort();
-            crate::bootstrap::state::set_original_cwd(&self.original_cwd);
             crate::utils::settings::settings_cache::reset_settings_cache();
             let _ = std::fs::remove_dir_all(&self.root);
         }

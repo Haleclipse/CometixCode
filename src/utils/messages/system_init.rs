@@ -33,11 +33,8 @@ fn sdk_api_key_source() -> &'static str {
 pub(crate) fn build_system_init_message(
     context: &crate::tool::ToolUseContext,
 ) -> serde_json::Value {
-    let cwd = context
-        .cwd_override
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_default();
+    // CC `systemInit.ts:60` `cwd: getCwd()`.
+    let cwd = context.effective_cwd();
     let tools = context
         .tools
         .iter()

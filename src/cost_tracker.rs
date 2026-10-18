@@ -236,17 +236,16 @@ pub fn reset_cost_state_for_tests() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn restore_cost_state_for_session_matches_saved_project_session_only() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let previous_cwd = crate::bootstrap::state::get_original_cwd();
         let root =
             std::env::temp_dir().join(format!("cometix-cost-restore-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
-        crate::bootstrap::state::set_original_cwd(&root);
+        let _project = PinnedProjectDir::at(&root);
 
         let mut project = crate::utils::config::ProjectConfig::default();
         project.last_session_id = Some("target-session".to_string());
@@ -296,7 +295,6 @@ mod tests {
 
         reset_cost_state();
         crate::utils::config::set_test_global_config(None);
-        crate::bootstrap::state::set_original_cwd(previous_cwd);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -309,6 +309,7 @@ mod tests {
     use super::*;
     use crate::query::{QueryHandle, transitions::Terminal};
     use crate::types::message::{AssistantContent, AssistantMessage, StopReason, ToolUseBlock};
+    use crate::utils::test_env::PinnedProjectDir;
     use serde_json::json;
     use std::sync::{
         Mutex,
@@ -739,7 +740,7 @@ mod tests {
             root.join(".test/kitty-config").display().to_string()
         );
         std::env::set_current_dir(&workdir).unwrap();
-        crate::bootstrap::state::set_original_cwd(&workdir);
+        let _project = PinnedProjectDir::at(&workdir);
         let settings = crate::utils::node_os::homedir().join(".claude/settings.grok.json");
         crate::main::apply_live_startup_flags(&[
             "cometix-code".into(),

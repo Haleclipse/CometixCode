@@ -1681,7 +1681,7 @@ mod tests {
     use crate::services::mcp::types::{
         ConfigScope, ScopedMcpServerConfig, ServerResource, Transport,
     };
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn mounted_mcp_discovery_effects_follow_identity_auth_and_clear_session_dependencies() {
@@ -2363,19 +2363,18 @@ mod tests {
 
     struct ProjectCwdGuard {
         previous_cwd: std::path::PathBuf,
-        previous_original_cwd: std::path::PathBuf,
+        _project: PinnedProjectDir,
     }
 
     impl ProjectCwdGuard {
         fn enter(project_dir: &std::path::Path) -> Self {
             let previous_cwd = std::env::current_dir().unwrap();
-            let previous_original_cwd = crate::bootstrap::state::get_original_cwd();
             std::env::set_current_dir(project_dir).unwrap();
             let current_project_dir = std::env::current_dir().unwrap();
-            crate::bootstrap::state::set_original_cwd(current_project_dir);
+            let project = PinnedProjectDir::at(current_project_dir);
             Self {
                 previous_cwd,
-                previous_original_cwd,
+                _project: project,
             }
         }
     }
@@ -2383,7 +2382,6 @@ mod tests {
     impl Drop for ProjectCwdGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.previous_cwd);
-            crate::bootstrap::state::set_original_cwd(self.previous_original_cwd.clone());
         }
     }
 

@@ -213,7 +213,7 @@ pub fn apply_mcpjson_reject_all_to_local_settings(
 mod tests {
     use super::*;
     use crate::services::mcp::types::{ConfigScope, Transport};
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     fn project_config(command: &str) -> ScopedMcpServerConfig {
         ScopedMcpServerConfig {
@@ -328,22 +328,19 @@ mod tests {
         // been initialised by an earlier test.
         struct ProjectRootGuard {
             previous_cwd: std::path::PathBuf,
-            previous_original_cwd: std::path::PathBuf,
         }
         impl Drop for ProjectRootGuard {
             fn drop(&mut self) {
                 let _ = std::env::set_current_dir(&self.previous_cwd);
-                crate::bootstrap::state::set_original_cwd(&self.previous_original_cwd);
                 crate::utils::settings::settings_cache::reset_settings_cache();
             }
         }
 
         let _root = ProjectRootGuard {
             previous_cwd: std::env::current_dir().unwrap(),
-            previous_original_cwd: crate::bootstrap::state::get_original_cwd(),
         };
         std::env::set_current_dir(&temp_dir).unwrap();
-        crate::bootstrap::state::set_original_cwd(&temp_dir);
+        let _project = PinnedProjectDir::at(&temp_dir);
         crate::utils::settings::settings_cache::reset_settings_cache();
 
         let updated = apply_single_mcpjson_server_approval_choice_to_local_settings(

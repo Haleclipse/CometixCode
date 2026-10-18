@@ -161,7 +161,6 @@ pub(crate) fn render_tool_result_message(
                 persisted_output_size: None,
                 exit_code: None,
                 return_code_interpretation: task.error.clone(),
-                cwd_after: None,
                 command: String::new(),
             },
             None,

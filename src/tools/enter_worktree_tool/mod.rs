@@ -62,12 +62,14 @@ pub(crate) async fn enter_worktree_output(input: &serde_json::Value) -> Result<O
     }
 
     // Resolve to main repo root so worktree creation works from within a worktree.
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(main_repo) = crate::utils::git::find_canonical_git_root(&cwd) {
-            if main_repo != cwd {
-                let _ = std::env::set_current_dir(&main_repo);
-                let _ = crate::utils::shell::set_cwd(&main_repo, None);
-            }
+    // CC `:84-88` starts from `getCwd()`, so a Bash `cd` before this call
+    // counts; `process.chdir` and `setCwd` both throw out of `call`.
+    if let Some(main_repo) =
+        crate::utils::git::find_canonical_git_root(&crate::utils::cwd::get_cwd())
+    {
+        if main_repo != crate::utils::cwd::get_cwd() {
+            std::env::set_current_dir(&main_repo).map_err(|err| err.to_string())?;
+            crate::utils::shell::set_cwd(&main_repo, None)?;
         }
     }
 
@@ -92,14 +94,11 @@ pub(crate) async fn enter_worktree_output(input: &serde_json::Value) -> Result<O
     if let Err(err) = std::env::set_current_dir(&session.worktree_path) {
         return Err(err.to_string());
     }
-    // CC feeds `setOriginalCwd(getCwd())`, i.e. the realpath'd value `setCwd`
-    // resolved — not the join()'d `session.worktreePath` (ExitWorktreeTool.ts:246-249).
-    let resolved_cwd =
-        match crate::utils::shell::set_cwd(std::path::Path::new(&session.worktree_path), None) {
-            Ok(()) => crate::bootstrap::state::get_cwd_state(),
-            Err(_) => std::path::PathBuf::from(&session.worktree_path),
-        };
-    crate::bootstrap::state::set_original_cwd(resolved_cwd);
+    // CC `:95-96`: `setCwd` throws out of `call`; `setOriginalCwd(getCwd())`
+    // takes the realpath'd value `setCwd` stored — not the join()'d
+    // `session.worktreePath` (ExitWorktreeTool.ts:246-249).
+    crate::utils::shell::set_cwd(std::path::Path::new(&session.worktree_path), None)?;
+    crate::bootstrap::state::set_original_cwd(crate::utils::cwd::get_cwd());
     crate::utils::session_storage::save_worktree_state(
         crate::utils::worktree::worktree_session_to_persisted_json(&session),
     );
@@ -108,6 +107,11 @@ pub(crate) async fn enter_worktree_output(input: &serde_json::Value) -> Result<O
     crate::constants::system_prompt_sections::clear_system_prompt_sections();
     crate::utils::claudemd::clear_memory_file_caches();
     crate::utils::plans::clear_plans_directory_cache();
+
+    crate::services::analytics::log_event(
+        "tengu_worktree_created",
+        serde_json::json!({ "mid_session": true }),
+    );
 
     let branch_info = session
         .worktree_branch
@@ -255,5 +259,69 @@ mod tests {
                 .contains("explicitly asks to work in a worktree")
         );
         assert_eq!(super::ui::render_tool_use_message(), "Creating worktree…");
+    }
+
+    /// CC `EnterWorktreeTool.ts:94-95`: after `process.chdir(worktreePath)`
+    /// succeeds, `setCwd(worktreePath)` resolves a relative path against the
+    /// new process cwd (`Shell.ts:448-450`); when that misses, its throw
+    /// escapes `call` before `setOriginalCwd`. A WorktreeCreate hook supplies
+    /// the relative path (`hooks.ts:4956`, trimmed output, no absolute check).
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_matches_official_set_cwd_throw_after_chdir() {
+        use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let root = std::env::temp_dir().join(format!(
+            "cometix-enter-worktree-throw-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("launch/rel-wt")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let launch = root.join("launch");
+        let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
+        // The scratch config root leaves the workspace untrusted, where CC runs
+        // no hooks (`utils/hooks.ts:1994-1999`); this test needs the
+        // WorktreeCreate hook to supply the path.
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let previous_flag_settings = crate::bootstrap::state::get_flag_settings_inline();
+        crate::bootstrap::state::set_flag_settings_inline(Some(serde_json::json!({
+            "hooks": {
+                "WorktreeCreate": [
+                    { "hooks": [{ "type": "command", "command": "printf 'rel-wt\\n'", "timeout": 5 }] }
+                ]
+            }
+        })));
+        let previous_process_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&launch).unwrap();
+        let _project = PinnedProjectDir::at(&launch);
+        crate::utils::worktree::restore_worktree_session(None);
+
+        let result = super::enter_worktree_output(&serde_json::json!({ "name": "relhook" })).await;
+        let observed = (
+            result.err(),
+            crate::bootstrap::state::get_cwd_state(),
+            crate::bootstrap::state::get_original_cwd(),
+        );
+        let _ = std::env::set_current_dir(previous_process_cwd);
+        crate::utils::worktree::restore_worktree_session(None);
+        let _ = crate::utils::config::save_current_project_config(|config| {
+            config.active_worktree_session = None;
+        });
+        crate::bootstrap::state::set_flag_settings_inline(previous_flag_settings);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            observed,
+            (
+                Some(format!(
+                    "Path \"{}\" does not exist",
+                    launch.join("rel-wt").join("rel-wt").display()
+                )),
+                launch.clone(),
+                launch,
+            )
+        );
     }
 }

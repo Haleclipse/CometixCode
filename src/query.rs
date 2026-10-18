@@ -9156,6 +9156,164 @@ mod tests {
         assert!(saw_max_turns_message);
     }
 
+    /// CC `Shell.ts:394-411`: a main-thread Bash `cd` writes the global cwd
+    /// state, and CC's `ToolUseContext` has no cwd (`Tool.ts:158-300`). So the
+    /// Bash of the next model iteration — whose context is rebuilt from the
+    /// query's seed — and of the next turn, on a fresh seed, both run in the
+    /// directory the `cd` left.
+    #[test]
+    fn query_actor_bash_cd_matches_official_persistence_across_iterations_and_turns() {
+        #[derive(Clone, Debug)]
+        struct BashScriptDeps {
+            commands: Vec<&'static str>,
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            seen_messages:
+                std::sync::Arc<std::sync::Mutex<Vec<Vec<crate::types::message::Message>>>>,
+        }
+
+        impl crate::query::deps::QueryDeps for BashScriptDeps {
+            fn call_model(
+                &self,
+                request: crate::query::deps::CallModelRequest,
+            ) -> crate::query::deps::CallModelStreamFuture {
+                self.seen_messages.lock().unwrap().push(request.messages);
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (content, stop_reason) = match self.commands.get(call) {
+                    Some(command) => (
+                        AssistantContent::ToolUse(crate::types::message::ToolUseBlock {
+                            id: crate::types::ids::ToolUseId(format!("toolu_cd_{call}")),
+                            name: "Bash".to_string(),
+                            input: serde_json::json!({ "command": command }),
+                        }),
+                        crate::types::message::StopReason::ToolUse,
+                    ),
+                    None => (
+                        AssistantContent::Text("done".to_string()),
+                        crate::types::message::StopReason::EndTurn,
+                    ),
+                };
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(4);
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            crate::types::message::AssistantMessage {
+                                uuid: uuid::Uuid::new_v4().to_string(),
+                                timestamp: chrono::Utc::now(),
+                                content: vec![content],
+                                model: None,
+                                stop_reason: Some(stop_reason),
+                                usage: None,
+                            },
+                        ),
+                    )
+                    .await
+                    .ok();
+                    Ok(rx)
+                })
+            }
+        }
+
+        /// One user turn on a fresh seed context; returns the Bash results the
+        /// model received, by tool_use id.
+        async fn run_turn(
+            turn_id: &str,
+            commands: Vec<&'static str>,
+        ) -> std::collections::BTreeMap<String, String> {
+            let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let params = QueryParams {
+                turn_id: turn_id.to_string(),
+                input: "run".to_string(),
+                messages: vec![RenderableMessage::user("u1", "run")],
+                model_messages: Vec::new(),
+                system_prompt: Vec::new(),
+                user_context: std::collections::BTreeMap::new(),
+                system_context: std::collections::BTreeMap::new(),
+                query_source: QuerySource::Prompt,
+                token_budget: None,
+                task_budget: None,
+                max_turns: None,
+                tool_use_context: crate::tool::ToolUseContext::default(),
+            };
+            let (event_tx, event_rx) = async_channel::unbounded();
+            let (command_tx, command_rx) = async_channel::unbounded();
+            let mut actor = tokio::spawn(run_query_actor(
+                params,
+                BashScriptDeps {
+                    commands,
+                    calls: Default::default(),
+                    seen_messages: seen_messages.clone(),
+                },
+                event_tx,
+                command_rx,
+            ));
+            let terminal = loop {
+                tokio::select! {
+                    terminal = &mut actor => break terminal.unwrap(),
+                    Ok(event) = event_rx.recv() => {
+                        if let QueryEvent::PermissionRequest(request) = event {
+                            command_tx
+                                .send(QueryCommand::PermissionDecision {
+                                    tool_use_id: request.tool_use_id,
+                                    choice: PermissionPromptChoice::AllowOnce,
+                                })
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+            };
+            assert_eq!(terminal.reason, "completed");
+            let seen = seen_messages.lock().unwrap();
+            seen.last()
+                .into_iter()
+                .flatten()
+                .filter_map(|message| match message {
+                    Message::User(user) => Some(user.content.iter()),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|content| match content {
+                    crate::types::message::UserContent::ToolResult(result) => {
+                        Some((result.tool_use_id.0.clone(), result.content.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-query-cd-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&root);
+
+        let (first_turn, second_turn) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                (
+                    run_turn("turn-cd", vec!["cd sub", "pwd -P"]).await,
+                    run_turn("turn-after-cd", vec!["pwd -P"]).await,
+                )
+            });
+        let _ = std::fs::remove_dir_all(&root);
+
+        // `toolu_cd_1` is the first turn's second iteration, `toolu_cd_0` the
+        // second turn's only call; both are `pwd -P`.
+        let sub = root.join("sub").display().to_string();
+        assert_eq!(
+            (
+                first_turn.get("toolu_cd_1").cloned(),
+                second_turn.get("toolu_cd_0").cloned()
+            ),
+            (Some(sub.clone()), Some(sub))
+        );
+    }
+
     #[test]
     fn query_actor_forwards_final_assistant_before_system_error_terminal() {
         #[derive(Clone, Debug)]

@@ -783,7 +783,7 @@ mod tests {
     use super::*;
     use crate::types::permissions::{PermissionMode, PermissionRequest, PermissionRuleValue};
     use crate::utils::query_helpers::{ReadFileStateEntry, ReadFileStateSource};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     struct TestGlobalConfigRestore;
 
@@ -795,7 +795,6 @@ mod tests {
 
     struct BootstrapRestore {
         session_id: String,
-        original_cwd: PathBuf,
         interactive: bool,
         session_persistence_disabled: bool,
     }
@@ -804,7 +803,6 @@ mod tests {
         fn capture() -> Self {
             Self {
                 session_id: crate::bootstrap::state::get_session_id(),
-                original_cwd: crate::bootstrap::state::get_original_cwd(),
                 interactive: crate::bootstrap::state::get_is_interactive(),
                 session_persistence_disabled:
                     crate::bootstrap::state::is_session_persistence_disabled(),
@@ -815,7 +813,6 @@ mod tests {
     impl Drop for BootstrapRestore {
         fn drop(&mut self) {
             crate::bootstrap::state::set_session_id(&self.session_id);
-            crate::bootstrap::state::set_original_cwd(&self.original_cwd);
             crate::bootstrap::state::set_is_interactive(self.interactive);
             crate::bootstrap::state::set_session_persistence_disabled(
                 self.session_persistence_disabled,
@@ -1205,7 +1202,7 @@ mod tests {
         std::fs::write(&path, "old history\n").unwrap();
         let session_id = format!("write-history-{}", uuid::Uuid::new_v4().simple());
         crate::bootstrap::state::set_session_id(&session_id);
-        crate::bootstrap::state::set_original_cwd(&root);
+        let _project = PinnedProjectDir::at(&root);
         crate::bootstrap::state::set_is_interactive(true);
         crate::utils::session_storage::reset_session_file_pointer();
         let session_file = root.join("session.jsonl");

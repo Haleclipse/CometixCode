@@ -159,29 +159,41 @@ pub fn format_output(content: &str) -> FormattedOutput {
     }
 }
 
-/// Maps to CC `resetCwdIfOutsideProject(toolPermissionContext)`.
-/// Rust receives the shell trailer's physical cwd explicitly and returns the
-/// query-owned cwd effect instead of mutating process-global cwd in this helper.
+/// Maps to: CC `tools/BashTool/utils.ts:170-191`
+/// `resetCwdIfOutsideProject(toolPermissionContext)`.
+///
+/// Returns whether the cwd was reset for leaving the allowed working
+/// directories (the caller appends the reset notice). `Err` is `setCwd`'s
+/// throw, which escapes CC's `call` as the tool's error.
 pub(crate) fn reset_cwd_if_outside_project(
-    cwd_after: Option<std::path::PathBuf>,
-    context: &crate::tool::ToolUseContext,
-) -> (Option<std::path::PathBuf>, bool) {
-    let Some(cwd_after) = cwd_after else {
-        return (None, false);
-    };
-    let original = crate::bootstrap::state::get_original_cwd();
-    let maintain = crate::utils::env_utils::should_maintain_project_working_dir();
-    let outside = cwd_after != original
-        && !crate::utils::permissions::filesystem::path_in_allowed_working_path(
-            &cwd_after.display().to_string(),
-            &context.tool_permission_context,
-            None,
-        );
-    if maintain || outside {
-        (Some(original), outside && !maintain)
-    } else {
-        (Some(cwd_after), false)
+    tool_permission_context: &crate::tool::ToolPermissionContext,
+) -> Result<bool, String> {
+    let cwd = crate::utils::cwd::get_cwd();
+    let original_cwd = crate::bootstrap::state::get_original_cwd();
+    let should_maintain = crate::utils::env_utils::should_maintain_project_working_dir();
+    if should_maintain
+        // Fast path: originalCwd is unconditionally in allWorkingDirectories
+        // (filesystem.ts), so when cwd hasn't moved, pathInAllowedWorkingPath
+        // is trivially true — skip its syscalls for the no-cd common case.
+        || (cwd != original_cwd
+            && !crate::utils::permissions::filesystem::path_in_allowed_working_path(
+                &cwd.display().to_string(),
+                tool_permission_context,
+                None,
+            ))
+    {
+        // Reset to original directory if maintaining project dir OR outside
+        // allowed working directory
+        crate::utils::shell::set_cwd(&original_cwd, None)?;
+        if !should_maintain {
+            crate::services::analytics::log_event(
+                "tengu_bash_tool_reset_to_original_dir",
+                serde_json::json!({}),
+            );
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 /// Maps to CC `stdErrAppendShellResetMessage(stderr)`.

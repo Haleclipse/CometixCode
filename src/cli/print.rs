@@ -3204,7 +3204,7 @@ mod tests {
 #[cfg(test)]
 mod sdk_mapper_tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn stream_compact_history_matches_official_sdk_mapper_injection() {
@@ -3288,7 +3288,7 @@ mod sdk_mapper_tests {
             let root = std::path::PathBuf::from(root);
             crate::utils::process_env::set("CLAUDE_CONFIG_DIR", root.join("config"));
             crate::utils::process_env::set("CLAUDE_CODE_SIMPLE", "0");
-            crate::bootstrap::state::set_original_cwd(&root);
+            let _project = PinnedProjectDir::at(&root);
             crate::bootstrap::state::set_inline_plugins(vec![root.join("plugin")]);
             crate::commands::clear_commands_cache();
             crate::utils::plugins::plugin_loader::clear_plugin_cache(None);

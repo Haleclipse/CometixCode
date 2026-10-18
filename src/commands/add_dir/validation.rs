@@ -124,21 +124,20 @@ mod tests {
 
     use super::*;
     use crate::types::permissions::{AdditionalWorkingDirectory, PermissionRuleSource};
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
     use std::path::PathBuf;
 
     struct Workspace {
         root: PathBuf,
-        original_cwd: PathBuf,
+        project: Option<PinnedProjectDir>,
     }
 
     impl Workspace {
         fn new() -> Self {
             let root = std::env::temp_dir().join(format!("cc-add-dir-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(root.join("original")).unwrap();
-            let original_cwd = crate::bootstrap::state::get_original_cwd();
-            crate::bootstrap::state::set_original_cwd(root.join("original"));
-            Self { root, original_cwd }
+            let project = Some(PinnedProjectDir::at(root.join("original")));
+            Self { root, project }
         }
 
         fn path(&self, suffix: &str) -> String {
@@ -148,7 +147,7 @@ mod tests {
 
     impl Drop for Workspace {
         fn drop(&mut self) {
-            crate::bootstrap::state::set_original_cwd(self.original_cwd.clone());
+            drop(self.project.take());
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }

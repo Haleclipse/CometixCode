@@ -1,5 +1,6 @@
 //! Pure virtual backend tests; no host Metadata/DirEntry fabrication.
 use super::*;
+use crate::utils::test_env::PinnedProjectDir;
 use futures::future::BoxFuture;
 use std::{
     io,
@@ -360,17 +361,20 @@ fn injected_backend_matches_official_resolution_and_file_read_consumers() {
 #[test]
 fn expand_path_matches_official_session_cwd_before_injected_fs() {
     // CC utils/path.ts:34 and utils/cwd.ts:19-30; explicit tool cwd override
-    // precedes bootstrap session cwd, which precedes the FsOperations fallback.
-    struct Reset(PathBuf);
+    // precedes the session cwd state, which precedes the FsOperations
+    // fallback. The cwd state is moved off the original cwd (as a main-thread
+    // `cd` does) to show the default reads the former.
+    struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             set_original_fs_implementation();
-            crate::bootstrap::state::set_original_cwd(self.0.clone());
         }
     }
-    let _reset = Reset(crate::bootstrap::state::get_original_cwd());
+    let _reset = Reset;
+    let original = std::env::current_dir().unwrap().join("session-original");
+    let _project = PinnedProjectDir::at(&original);
     let cwd = std::env::current_dir().unwrap().join("session-base");
-    crate::bootstrap::state::set_original_cwd(&cwd);
+    crate::bootstrap::state::set_cwd_state(&cwd);
     let fs = Arc::new(VirtualFs {
         calls: Mutex::new(Vec::new()),
     });
