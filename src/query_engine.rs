@@ -950,13 +950,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         };
         // A4: the native query constructor synchronously hydrates empty tool
         // pools before starting its actor. Let the published process executor
-        // keep driving plugin readers during that fallback. Preserve the scope
-        // that spawn_query captures for the actor before crossing the boundary.
-        let query_teammate_scope = crate::utils::teammate_context::capture_teammate_context();
+        // keep driving plugin readers during that fallback. Preserve the
+        // async-context stores spawn_query captures for the actor before
+        // crossing the boundary (PORTING A5).
+        let query_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
         let handle = tokio::task::spawn_blocking(move || {
-            crate::utils::teammate_context::with_teammate_context_sync(query_teammate_scope, || {
-                crate::query::spawn_query(params, deps)
-            })
+            query_async_context.sync_scope(|| crate::query::spawn_query(params, deps))
         })
         .await
         .map_err(|error| error.to_string())?;

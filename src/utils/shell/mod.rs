@@ -227,8 +227,8 @@ pub fn exec(
         .map_err(|error| error.to_string())?;
 
     // CC `Shell.ts:218` `let cwd = pwd()`. `options.cwd` is the Rust carrier
-    // for an agent's override while it still lives on the tool-use context
-    // (`docs/CWD_STATE_DESIGN.md` M1c moves it into `utils::cwd`).
+    // for an agent's override while it still also lives on the tool-use
+    // context (`docs/CWD_STATE_DESIGN.md` M1c-2 leaves only `utils::cwd`).
     let mut cwd = options.cwd.unwrap_or_else(crate::utils::cwd::pwd);
     // Recover if the current working directory no longer exists on disk.
     // This can happen when a command deletes its own CWD (e.g., temp dir

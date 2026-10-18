@@ -4,10 +4,12 @@
 //!
 //! Claude Code uses `AsyncLocalStorage`; Cometix uses `tokio::task_local!` so
 //! backgrounded/concurrent agents keep isolated identity without mutating a
-//! shared AppState slot.
+//! shared AppState slot. The task-local does not cross a thread, runtime or
+//! `Handle::spawn` boundary by itself; the boundaries CC's store reaches are
+//! carried by `utils::process_runtime::AsyncContextSnapshot`.
 
 use crate::utils::agent_swarms_enabled::is_agent_swarms_enabled;
-use std::cell::RefCell;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Maps to: CC `agentContext.ts#SubagentContext`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,22 +98,71 @@ impl AgentContext {
     }
 }
 
+/// One CC agent-context object, as the store of [`AGENT_CONTEXT`] holds it.
+///
+/// Rust-only handle for JS object identity. CC mutates the stored object in
+/// place (`consumeInvokingRequestId` sets `invocationEmitted`,
+/// `agentContext.ts:173`) and hands the SAME object to every
+/// `runWithAgentContext` that must share that flag: the sync AgentTool run
+/// and its backgrounded continuation (`AgentTool.tsx:1065`/`:1214`), every
+/// iteration of an in-process teammate (`inProcessRunner.ts:909`/`:1161`).
+/// Cloning the handle shares the object; converting an [`AgentContext`] into
+/// it makes a new one, which is what a fresh object literal is in CC.
+#[derive(Clone, Debug)]
+pub struct SharedAgentContext(Arc<Mutex<AgentContext>>);
+
+impl From<AgentContext> for SharedAgentContext {
+    fn from(context: AgentContext) -> Self {
+        Self(Arc::new(Mutex::new(context)))
+    }
+}
+
+impl SharedAgentContext {
+    fn lock(&self) -> MutexGuard<'_, AgentContext> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether two handles are the same CC object (`===`).
+    #[cfg(test)]
+    pub(crate) fn is_same_object(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 tokio::task_local! {
-    static AGENT_CONTEXT: RefCell<AgentContext>;
+    /// Maps to: CC `agentContext.ts:93` `agentContextStorage`
+    /// (`new AsyncLocalStorage<AgentContext>()`).
+    ///
+    /// The store is one shared object, not a copy per scope (see
+    /// [`SharedAgentContext`]); a scope re-entered on the far side of a thread
+    /// boundary (`AsyncContextSnapshot`) carries the same handle, so a flag
+    /// flipped in a query actor or tool worker is seen by the rest of the
+    /// agent.
+    pub(crate) static AGENT_CONTEXT: SharedAgentContext;
 }
 
 /// Maps to: CC `agentContext.ts#getAgentContext`.
 pub fn get_agent_context() -> Option<AgentContext> {
-    AGENT_CONTEXT.try_with(|slot| slot.borrow().clone()).ok()
+    AGENT_CONTEXT.try_with(|store| store.lock().clone()).ok()
 }
 
 /// Maps to: CC `agentContext.ts#runWithAgentContext` for async work.
-pub async fn run_with_agent_context<F, Fut, T>(context: AgentContext, f: F) -> T
+///
+/// `context` is either a new object (an [`AgentContext`]) or an existing one
+/// (an [`SharedAgentContext`] clone). Like CC's `agentContextStorage.run(context,
+/// fn)`, `f` is called right away and its future runs inside the scope; the
+/// scoped future is returned as is, so wrapping an agent's lifecycle does not
+/// hold a second copy of it.
+pub fn run_with_agent_context<C, F, Fut, T>(
+    context: C,
+    f: F,
+) -> impl std::future::Future<Output = T>
 where
+    C: Into<SharedAgentContext>,
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    AGENT_CONTEXT.scope(RefCell::new(context), f()).await
+    AGENT_CONTEXT.scope(context.into(), f())
 }
 
 /// Maps to: CC `agentContext.ts#isSubagentContext`.
@@ -145,8 +196,8 @@ pub fn get_subagent_log_name() -> Option<String> {
 /// Maps to: CC `agentContext.ts#consumeInvokingRequestId`.
 pub fn consume_invoking_request_id() -> Option<(String, Option<InvocationKind>)> {
     AGENT_CONTEXT
-        .try_with(|slot| {
-            let mut context = slot.borrow_mut();
+        .try_with(|store| {
+            let mut context = store.lock();
             let Some(request_id) = context.invoking_request_id().map(ToOwned::to_owned) else {
                 return None;
             };
@@ -229,6 +280,39 @@ mod tests {
         .await;
 
         assert!(get_agent_context().is_none());
+    }
+
+    /// CC passes one object to several `runWithAgentContext` calls — the sync
+    /// AgentTool run and its continuation (`AgentTool.tsx:1065`/`:1214`), a
+    /// teammate's iterations (`inProcessRunner.ts:909`/`:1161`) — and the
+    /// `invocationEmitted` flip in one is seen by the next. A new object from
+    /// the same fields starts unconsumed.
+    #[tokio::test]
+    async fn one_context_object_entered_twice_consumes_its_invocation_once() {
+        let fields = subagent_spawn_context(
+            "agent-shared",
+            "Explore",
+            true,
+            Some("req_shared".to_string()),
+        );
+        let store = SharedAgentContext::from(fields.clone());
+
+        let first =
+            run_with_agent_context(store.clone(), || async { consume_invoking_request_id() }).await;
+        let second =
+            run_with_agent_context(store.clone(), || async { consume_invoking_request_id() }).await;
+        let fresh =
+            run_with_agent_context(fields, || async { consume_invoking_request_id() }).await;
+
+        assert_eq!(
+            first,
+            Some(("req_shared".to_string(), Some(InvocationKind::Spawn)))
+        );
+        assert_eq!(second, None);
+        assert_eq!(
+            fresh,
+            Some(("req_shared".to_string(), Some(InvocationKind::Spawn)))
+        );
     }
 
     #[tokio::test]

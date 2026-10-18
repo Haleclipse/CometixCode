@@ -97,9 +97,12 @@ pub fn dispatch_instructions_loaded_hooks(input: InstructionsLoadedInput) {
         ..HookContext::default()
     };
     let config = loaded.config;
-    let future = async move {
+    // CC's `void` runs inside the caller's async context, so an agent's
+    // nested-memory attachment fires the hook with that agent's ALS stores.
+    // The detached task starts with none, so carry them (PORTING A5).
+    let future = crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
         execute_instructions_loaded_hooks_with_config(&config, input, context).await;
-    };
+    });
     // CC's caller-side `void` (see the fn doc) detaches onto Node's ONE
     // process loop, so a user-defined hook command always runs to completion.
     // A3 audit (PORTING.md § "Node-async → tokio"): attachments are built

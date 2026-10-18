@@ -65,6 +65,16 @@ enum ToolWorkerEvent {
         id: String,
         progress: crate::types::tools::ToolProgress,
     },
+    /// The worker thread panicked before producing its completion. Rust-only:
+    /// a CC tool that throws is caught inside `runToolUse`
+    /// (`toolExecution.ts:469-489`) and still yields a result, so the
+    /// executor turns this into that same error result instead of waiting
+    /// on a completion that will never arrive (it holds a sender itself, so
+    /// the channel never closes).
+    Panicked {
+        id: String,
+        message: String,
+    },
 }
 
 /// Maps to: CC `services/tools/StreamingToolExecutor.ts`
@@ -457,28 +467,33 @@ impl StreamingToolExecutor {
                 let _ = progress_wakeup_tx.try_send(());
             },
         )));
-        // See tool_orchestration.rs: CC's AsyncLocalStorage teammate scope
-        // reaches every tool continuation; Rust's task-local must be carried
-        // across the worker thread by hand.
-        let teammate_context = crate::utils::teammate_context::capture_teammate_context();
+        // See tool_orchestration.rs: CC's AsyncLocalStorage stores (teammate,
+        // agent, cwd override) reach every tool continuation; Rust's
+        // task-locals must be carried across the worker thread (PORTING A5).
+        let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
         std::thread::spawn(move || {
-            let completion = match tokio::runtime::Builder::new_current_thread()
+            let event = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
-                Ok(runtime) => runtime.block_on(async move {
-                    match teammate_context {
-                        Some(teammate_context) => {
-                            crate::utils::teammate_context::run_with_teammate_context(
-                                teammate_context,
-                                execute_tool_worker(block, assistant_message, context),
-                            )
-                            .await
-                        }
-                        None => execute_tool_worker(block, assistant_message, context).await,
+                Ok(runtime) => {
+                    let id = block.id.0.clone();
+                    // A panic still produces an event (see
+                    // `ToolWorkerEvent::Panicked`); the panic hook has already
+                    // reported it on stderr by the time it is caught here.
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        async_context.sync_scope(|| {
+                            runtime.block_on(execute_tool_worker(block, assistant_message, context))
+                        })
+                    })) {
+                        Ok(completion) => ToolWorkerEvent::Completed(completion),
+                        Err(payload) => ToolWorkerEvent::Panicked {
+                            id,
+                            message: panic_payload_message(payload.as_ref()),
+                        },
                     }
-                }),
-                Err(error) => ToolCompletion {
+                }
+                Err(error) => ToolWorkerEvent::Completed(ToolCompletion {
                     id: block.id.0.clone(),
                     results: vec![synthetic_error_update(
                         &block,
@@ -490,9 +505,9 @@ impl StreamingToolExecutor {
                     bash_error_description: None,
                     pre_tool_prevent_continuation: false,
                     pre_tool_stop_reason: None,
-                },
+                }),
             };
-            let _ = worker_tx.send(ToolWorkerEvent::Completed(completion));
+            let _ = worker_tx.send(event);
             let _ = worker_wakeup_tx.try_send(());
         });
     }
@@ -521,6 +536,38 @@ impl StreamingToolExecutor {
                 if let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == id) {
                     tool.pending_progress.push(update);
                 }
+            }
+            ToolWorkerEvent::Panicked { id, message } => {
+                let Some(tool) = self.tools.iter().find(|tool| tool.id == id) else {
+                    return;
+                };
+                // Maps to CC `toolExecution.ts:469-489`, `runToolUse`'s catch:
+                // `logError(error)`, then one `<tool_use_error>Error calling
+                // tool (<name>): <message></tool_use_error>` result whose
+                // `toolUseResult` is the bare detail and whose source is the
+                // assistant message. Like any error result, a Bash one aborts
+                // its siblings (`StreamingToolExecutor.ts:353-363`).
+                let detailed_error = format!("Error calling tool ({}): {message}", tool.block.name);
+                crate::utils::log::log_error(crate::utils::log::LogError::new(
+                    detailed_error.clone(),
+                ));
+                let update = synthetic_error_update(
+                    &tool.block,
+                    &tool.assistant_message,
+                    &self.tool_use_context,
+                    format!("<tool_use_error>{detailed_error}</tool_use_error>"),
+                );
+                let bash_error_description = (tool.block.name
+                    == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME)
+                    .then(|| StreamingToolExecutor::get_tool_description(&tool.block));
+                self.apply_completion(ToolCompletion {
+                    id: id.clone(),
+                    results: vec![update],
+                    context_modifiers: vec![ToolContextModifier::mark_complete(id)],
+                    bash_error_description,
+                    pre_tool_prevent_continuation: false,
+                    pre_tool_stop_reason: None,
+                });
             }
         }
     }
@@ -1236,6 +1283,17 @@ fn synthetic_error_update(
     }
 }
 
+/// The text of a caught panic payload: `panic!` with a literal carries a
+/// `&str`, with formatting a `String`. Rust-only, standing in for CC's
+/// `error.message` on a thrown `Error`.
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_else(|| "tool worker panicked".to_string())
+}
+
 fn is_error_tool_result(user_message: Option<&UserMessage>) -> bool {
     user_message.is_some_and(|message| {
         message.content.iter().any(|content| match content {
@@ -1570,10 +1628,20 @@ mod tests {
             );
         context.tools = crate::tools::get_tools(&context.tool_permission_context);
         let mut executor = StreamingToolExecutor::new(context.tools.clone(), context);
-        for block in blocks {
-            executor.add_tool(block.clone(), assistant_with_block(block));
-        }
-        let updates = executor.get_remaining_results();
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`);
+        // the workers capture the task-local when `add_tool` spawns them.
+        let updates = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::utils::cwd::run_with_cwd_override(
+                root.clone(),
+                async {
+                    for block in blocks {
+                        executor.add_tool(block.clone(), assistant_with_block(block));
+                    }
+                    executor.get_remaining_results()
+                },
+            ));
         assert_eq!(
             updates
                 .iter()
@@ -1603,6 +1671,58 @@ mod tests {
                 .any(|update| update.new_context.read_file_state.len() == 2)
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `StreamingToolExecutor` starts each tool as a continuation of the
+    /// agent's query, so the gate and `tool.call` read the agent's `getCwd()`
+    /// (ALS). Each worker here is a fresh thread with its own runtime; it sees
+    /// the override only because it re-enters the stores captured when
+    /// `add_tool` spawned it. The context field carries the same value, so the
+    /// tool-execution consistency check passes on this normal path.
+    #[test]
+    fn streaming_tool_worker_sees_the_agents_cwd_override_in_gate_and_call() {
+        use crate::services::tools::tool_execution::{
+            CWD_PROBE_TOOL_NAME, cwd_probe_seen, cwd_probe_tool,
+        };
+        let probe = format!("streaming-{}", uuid::Uuid::new_v4().simple());
+        let block = ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu_stream_cwd_probe".to_string()),
+            name: CWD_PROBE_TOOL_NAME.to_string(),
+            input: serde_json::json!({ "probe": probe }),
+        };
+        let worktree = std::path::PathBuf::from("/worktrees/streaming-agent");
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
+            .with_tools(vec![cwd_probe_tool()])
+            .with_cwd_override(Some(worktree.clone()));
+        let mut executor = StreamingToolExecutor::new(context.tools.clone(), context);
+
+        let updates = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::utils::cwd::run_with_cwd_override(
+                worktree.clone(),
+                async {
+                    executor.add_tool(block.clone(), assistant_with_block(block));
+                    executor.get_remaining_results()
+                },
+            ));
+
+        let content = updates
+            .iter()
+            .filter_map(|update| update.tool_result.as_ref())
+            .flat_map(|message| &message.content)
+            .find_map(|content| match content {
+                crate::types::message::UserContent::ToolResult(result) => {
+                    Some(result.content.clone())
+                }
+                _ => None,
+            })
+            .expect("probe tool_result");
+        assert_eq!(content, worktree.display().to_string());
+        assert_eq!(
+            cwd_probe_seen(&probe),
+            vec![("validate", worktree.clone()), ("call", worktree)]
+        );
     }
 
     #[test]
@@ -1922,8 +2042,10 @@ pub(crate) mod streaming_hook_decision_tests {
                 PermissionRuleSource::Session,
                 vec![PermissionRuleValue::new("Read", None)],
             );
+            // The main thread's cwd is the pinned project dir (`_project`):
+            // no agent override, so `ToolUseContext.cwd_override` stays unset
+            // and `get_cwd()` reads the global cwd state.
             let mut context = ToolUseContext::with_permission_context(permissions);
-            context.cwd_override = Some(self.root.join("workspace"));
             context.tools = vec![crate::tools::file_read_tool::file_read_tool_schema()];
             context
         }

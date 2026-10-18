@@ -1330,6 +1330,13 @@ mod tests {
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let root = std::env::temp_dir().join(format!("cometix-cow-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
+        // Speculation runs on the main thread, whose cwd is the global state
+        // (CC `speculation.ts:426` reads `getCwdState()`), not an agent
+        // override: move the cwd state to `root`, keep the original cwd.
+        let _pinned = crate::utils::test_env::PinnedProjectDir::at(
+            crate::bootstrap::state::get_original_cwd(),
+        );
+        crate::bootstrap::state::set_cwd_state(&root);
         let destination = root.join("new.txt");
         let mut state = crate::state::app_state_store::AppState::default();
         let mut permission = (*state.tool_permission_context).clone();
@@ -1339,8 +1346,7 @@ mod tests {
         let context = ToolUseContext::with_permission_context(permission)
             .with_app_store(store.clone())
             .with_tools(crate::tools::get_all_base_tools())
-            .with_main_loop_model("claude-test")
-            .with_cwd_override(Some(root.clone()));
+            .with_main_loop_model("claude-test");
         let cache = CacheSafeParams {
             system_prompt: vec!["system".to_string()],
             user_context: Default::default(),

@@ -96,14 +96,19 @@ impl InProcessTransport {
             // runtime does not order concurrent spawns. JSONRPC correlation is
             // by id, so reordering is tolerable; do not rely on cross-message
             // order here.
+            //
+            // A microtask also runs in the sender's async context, so the
+            // receiving side's handler sees the sender's ALS stores; each
+            // delivery carries them (PORTING A5).
+            let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
             if let Some(handle) = crate::utils::process_runtime::runtime_handle_for_detached_work()
             {
-                handle.spawn(async move {
+                handle.spawn(async_context.scope(async move {
                     (handler)(message);
-                });
+                }));
             } else {
                 std::thread::spawn(move || {
-                    (handler)(message);
+                    async_context.sync_scope(|| (handler)(message));
                 });
             }
         }

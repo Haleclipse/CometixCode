@@ -309,28 +309,20 @@ pub fn run_tools_concurrently(
                 continue;
             };
             let context = in_progress_context.clone();
-            // CC's teammate context is AsyncLocalStorage: a teammate's
-            // concurrent tool batch still observes `getTeammateContext()`
-            // because every continuation inherits the store. Rust's
-            // task-local does not cross `thread::spawn`, so carry it over
-            // explicitly (`utils/teammateContext.ts` semantics).
-            //
-            // Test gap (known): the carry helpers are pinned in
-            // `utils/teammate_context.rs`, but no test pins THIS call site —
-            // deleting the capture below keeps the suite green. Closing it
-            // needs a probe inside a real `Tool::call` on the concurrent
-            // path, which has no injection point today.
-            let teammate_context = crate::utils::teammate_context::capture_teammate_context();
+            // CC's teammate / agent / cwd-override contexts are
+            // AsyncLocalStorage: a concurrent tool batch still observes
+            // `getTeammateContext()` and an agent's `getCwd()` because every
+            // continuation inherits the store. Rust's task-locals do not
+            // cross `thread::spawn`, so carry them over explicitly
+            // (PORTING A5).
+            let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
             handles.push(thread::spawn(move || {
-                crate::utils::teammate_context::with_teammate_context_sync(
-                    teammate_context,
-                    move || {
-                        let mut local_queue = Vec::new();
-                        let update =
-                            run_tool_use(&tool_use, &assistant_message, &context, &mut local_queue);
-                        (index, tool_use.id.0, update, local_queue)
-                    },
-                )
+                async_context.sync_scope(move || {
+                    let mut local_queue = Vec::new();
+                    let update =
+                        run_tool_use(&tool_use, &assistant_message, &context, &mut local_queue);
+                    (index, tool_use.id.0, update, local_queue)
+                })
             }));
         }
 
@@ -707,6 +699,43 @@ mod tests {
         );
         assert!(updates[0].context_modifier.is_none());
         assert!(queue.is_empty());
+    }
+
+    /// CC `runToolsConcurrently` runs each tool as a continuation of the
+    /// agent's query, so `getCwd()` inside the gate is the agent's override
+    /// (ALS). Here each tool's gate runs on its own `thread::spawn`, which only
+    /// sees the override because the worker re-enters the captured stores.
+    #[tokio::test]
+    async fn concurrent_tool_workers_see_the_agents_cwd_override() {
+        use crate::services::tools::tool_execution::{
+            CWD_PROBE_TOOL_NAME, cwd_probe_seen, cwd_probe_tool,
+        };
+        let probe = format!("orchestration-{}", uuid::Uuid::new_v4().simple());
+        let blocks = ["a", "b"].map(|index| ToolUseBlock {
+            id: crate::types::ids::ToolUseId(format!("toolu_cwd_probe_{index}")),
+            name: CWD_PROBE_TOOL_NAME.to_string(),
+            input: serde_json::json!({ "probe": probe }),
+        });
+        let assistants = blocks
+            .iter()
+            .cloned()
+            .map(assistant_with_block)
+            .collect::<Vec<_>>();
+        let worktree = std::path::PathBuf::from("/worktrees/orchestration-agent");
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
+            .with_tools(vec![cwd_probe_tool()])
+            .with_cwd_override(Some(worktree.clone()));
+
+        let updates = crate::utils::cwd::run_with_cwd_override(worktree.clone(), async {
+            run_tools_concurrently(&blocks, &assistants, &context, &mut Vec::new())
+        })
+        .await;
+
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            cwd_probe_seen(&probe),
+            vec![("validate", worktree.clone()), ("validate", worktree)]
+        );
     }
 
     #[test]

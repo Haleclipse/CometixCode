@@ -5910,11 +5910,15 @@ mod tests {
 
         std::fs::remove_file(&link).unwrap();
         symlink(&swapped_target, &link).unwrap();
-        let result = check_permissions_and_call_tool_async(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            Some(&assistant_message),
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            check_permissions_and_call_tool_async(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant_message),
+            ),
         )
         .await;
         assert_eq!(std::fs::read_to_string(&approved_target).unwrap(), "old\n");
@@ -6042,11 +6046,15 @@ mod tests {
                 .display()
                 .to_string()
         );
-        let result = check_permissions_and_call_tool_async(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            Some(&assistant_message),
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            check_permissions_and_call_tool_async(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant_message),
+            ),
         )
         .await;
         assert_eq!(std::fs::read_to_string(&approved_target).unwrap(), notebook);
@@ -6325,11 +6333,15 @@ mod tests {
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
             });
 
-        let result = check_permissions_and_call_tool_async(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            None,
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            check_permissions_and_call_tool_async(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                None,
+            ),
         )
         .await;
         assert!(
@@ -6395,11 +6407,15 @@ mod tests {
         });
         context.cwd_override = Some(root.clone());
 
-        let result = check_permissions_and_call_tool_async(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            None,
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            check_permissions_and_call_tool_async(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                None,
+            ),
         )
         .await;
         assert!(
@@ -6477,11 +6493,15 @@ mod tests {
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
             });
 
-        let result = check_permissions_and_call_tool_async(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            None,
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            check_permissions_and_call_tool_async(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                None,
+            ),
         )
         .await;
         assert!(
@@ -7247,13 +7267,17 @@ mod tests {
             }),
         );
 
-        let result = check_permissions_and_call_tool_with_config(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            Some(&assistant),
-            &config,
-            Vec::new(),
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            check_permissions_and_call_tool_with_config(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant),
+                &config,
+                Vec::new(),
+            ),
         )
         .await;
         unsubscribe();
@@ -7411,13 +7435,17 @@ mod tests {
         }))
         .unwrap();
 
-        let result = check_permissions_and_call_tool_with_config(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            Some(&assistant),
-            &config,
-            Vec::new(),
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            check_permissions_and_call_tool_with_config(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant),
+                &config,
+                Vec::new(),
+            ),
         )
         .await;
 
@@ -7610,7 +7638,9 @@ mod tests {
             Some(PermissionPromptChoice::AllowOnce)
         );
         assert!(!rerouted.force_ask);
-        let execution =
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        let execution = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
             streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
                 &rerouted.request,
                 &PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
@@ -7618,8 +7648,9 @@ mod tests {
                 rerouted.stop_reason.as_deref(),
                 &context,
                 Some(&assistant),
-            )
-            .await;
+            ),
+        )
+        .await;
         assert!(matches!(
             execution.message.as_ref().and_then(user_tool_result_block),
             Some(block) if block.derived_status() == ToolResultStatus::Success
@@ -8007,13 +8038,17 @@ mod tests {
             }]
         }))
         .unwrap();
-        let result = streamed_check_permissions_and_call_tool_with_config(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            Some(&assistant_message),
-            Some(&config),
-            vec![],
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            streamed_check_permissions_and_call_tool_with_config(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant_message),
+                Some(&config),
+                vec![],
+            ),
         )
         .await;
         let tool_result = result.tool_result.expect("hook-updated Grep result");
@@ -8103,13 +8138,18 @@ mod tests {
             }]
         }))
         .unwrap();
-        let passthrough = streamed_check_permissions_and_call_tool_with_config(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            Some(&assistant_message),
-            Some(&invalid_config),
-            vec![],
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`);
+        // every execution below enters the task-local the field names.
+        let passthrough = crate::utils::cwd::run_with_cwd_override(
+            workspace.clone(),
+            streamed_check_permissions_and_call_tool_with_config(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant_message),
+                Some(&invalid_config),
+                vec![],
+            ),
         )
         .await;
         let Some(UserContent::ToolResult(passthrough_result)) = passthrough
@@ -8144,13 +8184,16 @@ mod tests {
             }]
         }))
         .unwrap();
-        let semantic = streamed_check_permissions_and_call_tool_with_config(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            Some(&assistant_message),
-            Some(&semantic_config),
-            vec![],
+        let semantic = crate::utils::cwd::run_with_cwd_override(
+            workspace.clone(),
+            streamed_check_permissions_and_call_tool_with_config(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant_message),
+                Some(&semantic_config),
+                vec![],
+            ),
         )
         .await;
         let Some(UserContent::ToolResult(semantic_result)) = semantic
@@ -8280,13 +8323,16 @@ mod tests {
             }]
         }))
         .unwrap();
-        let rerouted = streamed_check_permissions_and_call_tool_with_config(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            Some(&assistant_message),
-            Some(&reroute_config),
-            vec![],
+        let rerouted = crate::utils::cwd::run_with_cwd_override(
+            workspace.clone(),
+            streamed_check_permissions_and_call_tool_with_config(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant_message),
+                Some(&reroute_config),
+                vec![],
+            ),
         )
         .await;
         let Some(UserContent::ToolResult(rerouted_result)) = rerouted
@@ -8321,13 +8367,16 @@ mod tests {
             }]
         }))
         .unwrap();
-        let binary = streamed_check_permissions_and_call_tool_with_config(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            Some(&assistant_message),
-            Some(&binary_config),
-            vec![],
+        let binary = crate::utils::cwd::run_with_cwd_override(
+            workspace.clone(),
+            streamed_check_permissions_and_call_tool_with_config(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant_message),
+                Some(&binary_config),
+                vec![],
+            ),
         )
         .await;
         let Some(UserContent::ToolResult(binary_result)) = binary
@@ -8359,13 +8408,16 @@ mod tests {
             }]
         }))
         .unwrap();
-        let allowed = streamed_check_permissions_and_call_tool_with_config(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            Some(&assistant_message),
-            Some(&allowed_config),
-            vec![],
+        let allowed = crate::utils::cwd::run_with_cwd_override(
+            workspace.clone(),
+            streamed_check_permissions_and_call_tool_with_config(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                Some(&assistant_message),
+                Some(&allowed_config),
+                vec![],
+            ),
         )
         .await;
         assert_eq!(
@@ -9622,12 +9674,192 @@ impl crate::tool::ToolCall for ParentMessageProbeTool {
     }
 }
 
+/// Test-only probe for the A5 carry of the async-context stores (PORTING A5,
+/// `docs/CWD_STATE_DESIGN.md` M1c): records what `utils::cwd::get_cwd()` and
+/// the agent context return at the two places tool execution reads them —
+/// `validate_input`, run by the `run_tool_use` gate (on an orchestration or
+/// streaming worker thread), and `call`. Rows are keyed by the input's
+/// `probe` string so tests sharing a process do not read each other's.
+///
+/// With `"background_self": true` in the input, `call` also backgrounds the
+/// foreground agent task it runs under (the agent context's id), which is how
+/// a test drives AgentTool's sync branch into its backgrounded continuation
+/// without a timer.
+#[cfg(test)]
+pub(crate) struct CwdProbeTool;
+
+#[cfg(test)]
+pub(crate) const CWD_PROBE_TOOL_NAME: &str = "CwdProbe";
+
+/// The name the probe carries in an agent's tool pool. Agent pools are
+/// assembled from built-ins plus MCP tools (`tools::assemble_tool_pool`), and
+/// async agents keep only allowlisted names and `mcp__` ones
+/// (`filterToolsForAgent`), so the probe enters through the MCP list under
+/// an `mcp__` alias; dispatch still resolves it by alias to this tool.
+#[cfg(test)]
+pub(crate) const CWD_PROBE_AGENT_TOOL_NAME: &str = "mcp__cwd_probe__report";
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct CwdProbeRow {
+    pub(crate) phase: &'static str,
+    pub(crate) cwd: std::path::PathBuf,
+    pub(crate) agent_id: Option<String>,
+    pub(crate) agent_store: Option<crate::utils::agent_context::SharedAgentContext>,
+}
+
+#[cfg(test)]
+static CWD_PROBE_SEEN: std::sync::Mutex<Vec<(String, CwdProbeRow)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_cwd_probe(args: &serde_json::Value, phase: &'static str) {
+    let probe = args
+        .get("probe")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let row = CwdProbeRow {
+        phase,
+        cwd: crate::utils::cwd::get_cwd(),
+        agent_id: crate::utils::agent_context::get_agent_context()
+            .map(|context| context.agent_id().to_string()),
+        agent_store: crate::utils::agent_context::AGENT_CONTEXT
+            .try_with(Clone::clone)
+            .ok(),
+    };
+    CWD_PROBE_SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((probe, row));
+}
+
+/// Every row the probe recorded for `probe`, in order.
+#[cfg(test)]
+pub(crate) fn cwd_probe_rows(probe: &str) -> Vec<CwdProbeRow> {
+    CWD_PROBE_SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(id, _)| id == probe)
+        .map(|(_, row)| row.clone())
+        .collect()
+}
+
+/// The `(phase, get_cwd())` pairs the probe recorded for `probe`, in order.
+#[cfg(test)]
+pub(crate) fn cwd_probe_seen(probe: &str) -> Vec<(&'static str, std::path::PathBuf)> {
+    cwd_probe_rows(probe)
+        .into_iter()
+        .map(|row| (row.phase, row.cwd))
+        .collect()
+}
+
+#[cfg(test)]
+fn cwd_probe_definition(name: &str) -> crate::types::tools::Tool {
+    crate::types::tools::Tool {
+        name: name.to_string(),
+        description: "Reports the working directory tool execution sees.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "probe": {"type": "string"},
+                "background_self": {"type": "boolean"}
+            },
+            "required": ["probe"]
+        }),
+        ..Default::default()
+    }
+}
+
+/// The probe's model-facing definition, for `ToolUseContext.tools`.
+#[cfg(test)]
+pub(crate) fn cwd_probe_tool() -> crate::types::tools::Tool {
+    cwd_probe_definition(CWD_PROBE_TOOL_NAME)
+}
+
+/// The probe as an agent pool sees it, for `ToolUseContext.mcp_state.tools`
+/// (see [`CWD_PROBE_AGENT_TOOL_NAME`]).
+#[cfg(test)]
+pub(crate) fn cwd_probe_agent_tool() -> crate::types::tools::Tool {
+    cwd_probe_definition(CWD_PROBE_AGENT_TOOL_NAME)
+}
+
+#[cfg(test)]
+impl crate::tool::ToolCall for CwdProbeTool {
+    fn name(&self) -> &'static str {
+        CWD_PROBE_TOOL_NAME
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &[CWD_PROBE_AGENT_TOOL_NAME]
+    }
+
+    // Test-only probe; the trait member is required (CC Tool.ts:518).
+    fn prompt(
+        &self,
+        tool: &crate::types::tools::Tool,
+        _options: &crate::tool::ToolPromptOptions<'_>,
+    ) -> String {
+        tool.description.clone()
+    }
+
+    fn is_concurrency_safe(&self, _args: &serde_json::Value) -> bool {
+        true
+    }
+
+    fn is_read_only(&self, _args: &serde_json::Value) -> bool {
+        true
+    }
+
+    fn validate_input(
+        &self,
+        args: &serde_json::Value,
+        _context: &crate::tool::ToolUseContext,
+    ) -> crate::tool::ValidationResult {
+        record_cwd_probe(args, "validate");
+        crate::tool::ValidationResult::Ok
+    }
+
+    fn call<'a>(
+        &'a self,
+        args: &'a serde_json::Value,
+        _request: &'a PermissionRequest,
+        _context: &'a crate::tool::ToolUseContext,
+        _can_use_tool: Option<crate::tool::CanUseToolFn<'a>>,
+        _parent_message: Option<&'a AssistantMessage>,
+        _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
+    ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
+        Box::pin(async move {
+            record_cwd_probe(args, "call");
+            if args
+                .get("background_self")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                if let Some(context) = crate::utils::agent_context::get_agent_context() {
+                    crate::tasks::local_agent_task::background_agent_task(context.agent_id());
+                }
+            }
+            crate::tool::ToolResult {
+                data: crate::tool::ToolOutput::Composed {
+                    content: crate::utils::cwd::get_cwd().display().to_string(),
+                    status: ToolResultStatus::Success,
+                },
+                new_messages: Vec::new(),
+            }
+        })
+    }
+}
+
 /// Registered tool behaviors, looked up by name/alias at dispatch time.
 /// Maps to: CC `tools.ts` tool list + `types/tools.ts` `findToolByName` —
 /// adding a tool means registering it here, mirroring CC's TOOLS array.
 static TOOL_CALL_REGISTRY: &[&dyn crate::tool::ToolCall] = &[
     #[cfg(test)]
     &ParentMessageProbeTool,
+    #[cfg(test)]
+    &CwdProbeTool,
     &crate::tools::bash_tool::BashTool,
     &crate::tools::powershell_tool::PowerShellTool,
     &crate::tools::file_read_tool::FileReadTool,
@@ -9730,6 +9962,14 @@ impl LocalToolExecutor {
     /// Maps to: CC `services/tools/toolExecution.ts#checkPermissionsAndCallTool`.
     /// Rust receives the already-resolved retained permission response as an
     /// explicit parameter rather than closing over the React continuation.
+    ///
+    /// Every model-issued tool use — registered and dynamic MCP, allowed or
+    /// denied — passes here, so this is where
+    /// [`cwd_override_missing_from_task_local`] checks the A5 carry before the
+    /// tool runs. Direct calls that bypass tool execution, such as the
+    /// `@`-mention reads in `utils/attachments.rs` (CC `attachments.ts:2104`,
+    /// `:3155`, `:3178` call `FileReadTool.call` the same way), are not
+    /// checked.
     pub async fn check_permissions_and_call_tool(
         &self,
         request: &PermissionRequest,
@@ -9738,41 +9978,88 @@ impl LocalToolExecutor {
         assistant_message: Option<&AssistantMessage>,
         on_progress: Option<crate::tool::ToolCallProgressFn<'_>>,
     ) -> LocalToolExecutionMessageResult {
-        let choice = response.choice;
-        match choice {
-            PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow => {
-                match find_tool_call(&request.tool_name) {
-                    Some(tool) => {
-                        // Maps to: CC `checkPermissionsAndCallTool` —
-                        // processedInput/callInput convergence (:759-790,
-                        // :1176-1208) → `tool.call(...)` (:1209) → result map.
-                        let args = 'call_input: {
-                            let restore_original_path =
-                                |input: &mut serde_json::Value,
-                                 original: &serde_json::Value,
-                                 path_key: &str| {
-                                    let Some(object) = input.as_object_mut() else {
-                                        return;
+        // Boxed so that handing the call to `run_with_cwd_override` moves a
+        // pointer, not the whole tool-call state machine: unboxed, the two
+        // arms below doubled this future and overflowed the 2 MiB test-thread
+        // stacks that drive query actors directly.
+        let call = Box::pin(async {
+            let choice = response.choice;
+            match choice {
+                PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow => {
+                    match find_tool_call(&request.tool_name) {
+                        Some(tool) => {
+                            // Maps to: CC `checkPermissionsAndCallTool` —
+                            // processedInput/callInput convergence (:759-790,
+                            // :1176-1208) → `tool.call(...)` (:1209) → result map.
+                            let args = 'call_input: {
+                                let restore_original_path =
+                                    |input: &mut serde_json::Value,
+                                     original: &serde_json::Value,
+                                     path_key: &str| {
+                                        let Some(object) = input.as_object_mut() else {
+                                            return;
+                                        };
+                                        if let Some(original_path) = original.get(path_key) {
+                                            object.insert(
+                                                path_key.to_string(),
+                                                original_path.clone(),
+                                            );
+                                        } else {
+                                            object.remove(path_key);
+                                        }
                                     };
-                                    if let Some(original_path) = original.get(path_key) {
-                                        object.insert(path_key.to_string(), original_path.clone());
-                                    } else {
-                                        object.remove(path_key);
-                                    }
+                                let parsed_request_input = parse_request_input(request);
+                                let mut input = if tool.name() == "Read" {
+                                    parsed_request_input
+                                } else {
+                                    tool.normalize_input(&parsed_request_input)
                                 };
-                            let parsed_request_input = parse_request_input(request);
-                            let mut input = if tool.name() == "Read" {
-                                parsed_request_input
-                            } else {
-                                tool.normalize_input(&parsed_request_input)
-                            };
-                            if let Some(initial_input) = request.call_input.as_ref() {
-                                let observable_input =
-                                    tool.backfill_observable_input(initial_input, context);
-                                if tool.name() == "Read" {
-                                    // CC compares only the path field at final
-                                    // convergence. Preserve every other raw
-                                    // hook/permission replacement unchanged.
+                                if let Some(initial_input) = request.call_input.as_ref() {
+                                    let observable_input =
+                                        tool.backfill_observable_input(initial_input, context);
+                                    if tool.name() == "Read" {
+                                        // CC compares only the path field at final
+                                        // convergence. Preserve every other raw
+                                        // hook/permission replacement unchanged.
+                                        if input.get("file_path").is_some()
+                                            && input.get("file_path")
+                                                == observable_input.get("file_path")
+                                        {
+                                            restore_original_path(
+                                                &mut input,
+                                                initial_input,
+                                                "file_path",
+                                            );
+                                        }
+                                        break 'call_input input;
+                                    }
+                                    if input != observable_input {
+                                        let path_key = match tool.name() {
+                                            "Glob" | "Grep" => Some("path"),
+                                            _ => None,
+                                        };
+                                        if let Some(path_key) = path_key {
+                                            let path_rerouted = input.get(path_key)
+                                                != observable_input.get(path_key);
+                                            let mut observable_updated =
+                                                tool.backfill_observable_input(&input, context);
+                                            if !matches!(
+                                                tool.validate_input(&observable_updated, context),
+                                                crate::tool::ValidationResult::Ok
+                                            ) {
+                                                break 'call_input tool
+                                                    .normalize_input(initial_input);
+                                            }
+                                            if !path_rerouted {
+                                                restore_original_path(
+                                                    &mut observable_updated,
+                                                    initial_input,
+                                                    path_key,
+                                                );
+                                            }
+                                            break 'call_input observable_updated;
+                                        }
+                                    }
                                     if input.get("file_path").is_some()
                                         && input.get("file_path")
                                             == observable_input.get("file_path")
@@ -9783,57 +10070,25 @@ impl LocalToolExecutor {
                                             "file_path",
                                         );
                                     }
-                                    break 'call_input input;
                                 }
-                                if input != observable_input {
-                                    let path_key = match tool.name() {
-                                        "Glob" | "Grep" => Some("path"),
-                                        _ => None,
-                                    };
-                                    if let Some(path_key) = path_key {
-                                        let path_rerouted =
-                                            input.get(path_key) != observable_input.get(path_key);
-                                        let mut observable_updated =
-                                            tool.backfill_observable_input(&input, context);
-                                        if !matches!(
-                                            tool.validate_input(&observable_updated, context),
-                                            crate::tool::ValidationResult::Ok
-                                        ) {
-                                            break 'call_input tool.normalize_input(initial_input);
-                                        }
-                                        if !path_rerouted {
-                                            restore_original_path(
-                                                &mut observable_updated,
-                                                initial_input,
-                                                path_key,
-                                            );
-                                        }
-                                        break 'call_input observable_updated;
-                                    }
-                                }
-                                if input.get("file_path").is_some()
-                                    && input.get("file_path") == observable_input.get("file_path")
-                                {
-                                    restore_original_path(&mut input, initial_input, "file_path");
-                                }
-                            }
-                            input
-                        };
-                        let has_compat_search_reroute = if tool.name() == "Read" {
-                            false
-                        } else if let Some(path_key) = match tool.name() {
-                            "Glob" | "Grep" => Some("path"),
-                            _ => None,
-                        } {
-                            request.call_input.as_ref().is_some_and(|original| {
-                                let input = tool.normalize_input(&parse_request_input(request));
-                                let observable = tool.backfill_observable_input(original, context);
-                                input.get(path_key) != observable.get(path_key)
-                            })
-                        } else {
-                            false
-                        };
-                        if has_compat_search_reroute
+                                input
+                            };
+                            let has_compat_search_reroute = if tool.name() == "Read" {
+                                false
+                            } else if let Some(path_key) = match tool.name() {
+                                "Glob" | "Grep" => Some("path"),
+                                _ => None,
+                            } {
+                                request.call_input.as_ref().is_some_and(|original| {
+                                    let input = tool.normalize_input(&parse_request_input(request));
+                                    let observable =
+                                        tool.backfill_observable_input(original, context);
+                                    input.get(path_key) != observable.get(path_key)
+                                })
+                            } else {
+                                false
+                            };
+                            if has_compat_search_reroute
                             && !matches!(
                                 tool.check_permissions(&args, context),
                                 crate::utils::permissions::permission_result::PermissionResult::Allow { .. }
@@ -9849,111 +10104,112 @@ impl LocalToolExecutor {
                                 ..Default::default()
                             };
                         }
-                        // Maps to CC `checkPermissionsAndCallTool(...)`
-                        // passing the official `canUseTool` callback into
-                        // `tool.call(...)`. This synchronous Rust adapter
-                        // reuses the same permission engine; if a nested tool
-                        // would need interactive approval, it returns an
-                        // ask-shaped safe denial until nested permission
-                        // continuations are fully ported.
-                        let can_use_tool = |tool: &crate::types::tools::Tool,
-                                            input: &serde_json::Value,
-                                            tool_context: &crate::tool::ToolUseContext,
-                                            parent_assistant_message: &AssistantMessage,
-                                            tool_use_id: &str,
-                                            force_decision: Option<
-                            crate::types::permissions::PermissionDecision,
-                        >| {
-                            if let Some(decision) = tool_context.can_use_tool.decide(
-                                tool,
-                                input,
-                                tool_context,
-                                parent_assistant_message,
-                                tool_use_id,
-                                force_decision.clone(),
-                            )? {
-                                return Ok(decision);
-                            }
-                            if let Some(decision) = force_decision {
-                                return Ok(decision);
-                            }
-                            let input_summary = permission_input_summary(&tool.name, input);
-                            let nested_tool_use = ToolUsePermissionRequest {
-                                tool_use_id: tool_use_id.to_string(),
-                                tool_name: tool.name.clone(),
-                                input_summary,
-                                input: input.clone(),
-                            };
-                            crate::hooks::use_can_use_tool::can_use_tool(
-                                CanUseToolParams::from_tool_use_context(
+                            // Maps to CC `checkPermissionsAndCallTool(...)`
+                            // passing the official `canUseTool` callback into
+                            // `tool.call(...)`. This synchronous Rust adapter
+                            // reuses the same permission engine; if a nested tool
+                            // would need interactive approval, it returns an
+                            // ask-shaped safe denial until nested permission
+                            // continuations are fully ported.
+                            let can_use_tool = |tool: &crate::types::tools::Tool,
+                                                input: &serde_json::Value,
+                                                tool_context: &crate::tool::ToolUseContext,
+                                                parent_assistant_message: &AssistantMessage,
+                                                tool_use_id: &str,
+                                                force_decision: Option<
+                                crate::types::permissions::PermissionDecision,
+                            >| {
+                                if let Some(decision) = tool_context.can_use_tool.decide(
+                                    tool,
+                                    input,
                                     tool_context,
-                                    Some(tool),
-                                    &nested_tool_use,
+                                    parent_assistant_message,
                                     tool_use_id,
-                                    Some(parent_assistant_message),
-                                    None,
-                                ),
-                            )
-                            .into_decision()
-                        };
-                        // Explicit callback wins; otherwise fall back to the
-                        // context-level sink threaded from the query actor.
-                        let progress: Option<crate::tool::ToolCallProgressFn<'_>> = on_progress
-                            .or_else(|| {
-                                context
-                                    .tool_progress_sink
-                                    .0
-                                    .as_ref()
-                                    .map(|sink| sink.as_ref() as _)
-                            });
-                        let result = tool
-                            .call(
-                                &args,
-                                request,
-                                context,
-                                Some(&can_use_tool),
-                                assistant_message,
-                                progress,
-                            )
-                            .await;
-                        // Read is projected exactly once here. Its call-owned state,
-                        // trigger, listener, and message effects are already committed.
-                        let mut new_messages = result.new_messages.clone();
-                        let structured_output_update = match &result.data {
-                            crate::tool::ToolOutput::SyntheticOutput(output) => {
-                                Some(output.structured_output.clone())
-                            }
-                            _ => None,
-                        };
-                        // Maps to CC `toolExecution.ts:1400`
-                        // `const toolContextModifier = result.contextModifier`.
-                        // CC reads a sibling field of `data`; this port reads it
-                        // off the one tool that produces one (see
-                        // `tools/skill_tool/mod.rs#Output::Inline`).
-                        let context_modifier = match &result.data {
-                            crate::tool::ToolOutput::Skill(
-                                crate::tools::skill_tool::Output::Inline {
-                                    context_modifier, ..
-                                },
-                            ) => context_modifier
-                                .clone()
-                                .map(ToolContextModifierOperation::Skill),
-                            _ => None,
-                        };
+                                    force_decision.clone(),
+                                )? {
+                                    return Ok(decision);
+                                }
+                                if let Some(decision) = force_decision {
+                                    return Ok(decision);
+                                }
+                                let input_summary = permission_input_summary(&tool.name, input);
+                                let nested_tool_use = ToolUsePermissionRequest {
+                                    tool_use_id: tool_use_id.to_string(),
+                                    tool_name: tool.name.clone(),
+                                    input_summary,
+                                    input: input.clone(),
+                                };
+                                crate::hooks::use_can_use_tool::can_use_tool(
+                                    CanUseToolParams::from_tool_use_context(
+                                        tool_context,
+                                        Some(tool),
+                                        &nested_tool_use,
+                                        tool_use_id,
+                                        Some(parent_assistant_message),
+                                        None,
+                                    ),
+                                )
+                                .into_decision()
+                            };
+                            // Explicit callback wins; otherwise fall back to the
+                            // context-level sink threaded from the query actor.
+                            let progress: Option<crate::tool::ToolCallProgressFn<'_>> = on_progress
+                                .or_else(|| {
+                                    context
+                                        .tool_progress_sink
+                                        .0
+                                        .as_ref()
+                                        .map(|sink| sink.as_ref() as _)
+                                });
+                            let result = tool
+                                .call(
+                                    &args,
+                                    request,
+                                    context,
+                                    Some(&can_use_tool),
+                                    assistant_message,
+                                    progress,
+                                )
+                                .await;
+                            // Read is projected exactly once here. Its call-owned state,
+                            // trigger, listener, and message effects are already committed.
+                            let mut new_messages = result.new_messages.clone();
+                            let structured_output_update = match &result.data {
+                                crate::tool::ToolOutput::SyntheticOutput(output) => {
+                                    Some(output.structured_output.clone())
+                                }
+                                _ => None,
+                            };
+                            // Maps to CC `toolExecution.ts:1400`
+                            // `const toolContextModifier = result.contextModifier`.
+                            // CC reads a sibling field of `data`; this port reads it
+                            // off the one tool that produces one (see
+                            // `tools/skill_tool/mod.rs#Output::Inline`).
+                            let context_modifier = match &result.data {
+                                crate::tool::ToolOutput::Skill(
+                                    crate::tools::skill_tool::Output::Inline {
+                                        context_modifier,
+                                        ..
+                                    },
+                                ) => context_modifier
+                                    .clone()
+                                    .map(ToolContextModifierOperation::Skill),
+                                _ => None,
+                            };
 
-                        let (
-                            content,
-                            status,
-                            hook_tool_response,
-                            model_content_blocks,
-                            raw_override,
-                        ) = match &result.data {
-                            crate::tool::ToolOutput::FileReadCall(
-                                crate::tools::file_read_tool::FileReadRegistryOutcome::Success(
-                                    read,
-                                ),
-                            ) => {
-                                match crate::tools::file_read_tool::FileReadTool::map_tool_result_to_tool_result_block_param(
+                            let (
+                                content,
+                                status,
+                                hook_tool_response,
+                                model_content_blocks,
+                                raw_override,
+                            ) = match &result.data {
+                                crate::tool::ToolOutput::FileReadCall(
+                                    crate::tools::file_read_tool::FileReadRegistryOutcome::Success(
+                                        read,
+                                    ),
+                                ) => {
+                                    match crate::tools::file_read_tool::FileReadTool::map_tool_result_to_tool_result_block_param(
                                         &read.data,
                                         read.memory_file_mtime_ms(),
                                         None,
@@ -9991,121 +10247,177 @@ impl LocalToolExecutor {
                                             ))),
                                         ),
                                     }
-                            }
-                            crate::tool::ToolOutput::FileReadCall(
-                                crate::tools::file_read_tool::FileReadRegistryOutcome::Failure(
-                                    error,
-                                ),
-                            ) => (
-                                error.message(),
-                                ToolResultStatus::Error,
-                                None,
-                                Vec::new(),
-                                None,
-                            ),
-                            _ => {
-                                let (content, status) = tool
-                                    .map_tool_result_to_tool_result_block_param(
-                                        &result.data,
-                                        &request.tool_use_id,
-                                    );
-                                (
-                                    content,
-                                    status,
-                                    None,
-                                    model_content_blocks_from_tool_output(&result.data),
-                                    None,
-                                )
-                            }
-                        };
-                        // Maps to CC `toolExecution.ts:1457-1464,1726-1741`:
-                        // only an ordinary-subagent success omits raw output;
-                        // every failure retains its `Error: ...` `toolUseResult`.
-                        let preserve_raw = status != ToolResultStatus::Success
-                            || context.agent_id.is_none()
-                            || context.preserve_tool_use_results;
-                        let tool_use_result = preserve_raw
-                            .then(|| raw_override.or_else(|| tool.tool_use_result(&result.data)))
-                            .flatten();
-                        LocalToolExecutionMessageResult {
-                            message: Some(
-                                RenderableMessage::user_tool_result(
-                                    uuid::Uuid::new_v4().to_string(),
-                                    request.tool_use_id.clone(),
-                                    content,
-                                    status != ToolResultStatus::Success,
-                                )
-                                .with_tool_use_result(tool_use_result),
-                            ),
-                            new_messages,
-                            structured_output_update,
-                            hook_tool_response,
-                            model_content_blocks,
-                            context_modifier,
-                        }
-                    }
-                    // Maps to: CC dynamic MCP tools returned from
-                    // `fetchToolsForClient(...)`: they are not part of the
-                    // static built-in registry, but still execute in the normal
-                    // tool-execution flow, found in the turn's tool pool and
-                    // called through the connection they carry.
-                    None => {
-                        if let Some(message) = dynamic_mcp_tool_result(request, context).await {
-                            LocalToolExecutionMessageResult {
-                                message: Some(message),
-                                ..Default::default()
-                            }
-                        } else {
-                            // Maps to: CC `runToolUse` unknown-tool handling —
-                            // a name in neither the registry nor the turn's
-                            // tool pool is not a tool.
-                            LocalToolExecutionMessageResult {
-                                message: Some(tool_error_result(
-                                    request,
-                                    format!(
-                                        "<tool_use_error>Error: No such tool available: {}</tool_use_error>",
-                                        request.tool_name
+                                }
+                                crate::tool::ToolOutput::FileReadCall(
+                                    crate::tools::file_read_tool::FileReadRegistryOutcome::Failure(
+                                        error,
                                     ),
-                                )),
-                                ..Default::default()
+                                ) => (
+                                    error.message(),
+                                    ToolResultStatus::Error,
+                                    None,
+                                    Vec::new(),
+                                    None,
+                                ),
+                                _ => {
+                                    let (content, status) = tool
+                                        .map_tool_result_to_tool_result_block_param(
+                                            &result.data,
+                                            &request.tool_use_id,
+                                        );
+                                    (
+                                        content,
+                                        status,
+                                        None,
+                                        model_content_blocks_from_tool_output(&result.data),
+                                        None,
+                                    )
+                                }
+                            };
+                            // Maps to CC `toolExecution.ts:1457-1464,1726-1741`:
+                            // only an ordinary-subagent success omits raw output;
+                            // every failure retains its `Error: ...` `toolUseResult`.
+                            let preserve_raw = status != ToolResultStatus::Success
+                                || context.agent_id.is_none()
+                                || context.preserve_tool_use_results;
+                            let tool_use_result = preserve_raw
+                                .then(|| {
+                                    raw_override.or_else(|| tool.tool_use_result(&result.data))
+                                })
+                                .flatten();
+                            LocalToolExecutionMessageResult {
+                                message: Some(
+                                    RenderableMessage::user_tool_result(
+                                        uuid::Uuid::new_v4().to_string(),
+                                        request.tool_use_id.clone(),
+                                        content,
+                                        status != ToolResultStatus::Success,
+                                    )
+                                    .with_tool_use_result(tool_use_result),
+                                ),
+                                new_messages,
+                                structured_output_update,
+                                hook_tool_response,
+                                model_content_blocks,
+                                context_modifier,
+                            }
+                        }
+                        // Maps to: CC dynamic MCP tools returned from
+                        // `fetchToolsForClient(...)`: they are not part of the
+                        // static built-in registry, but still execute in the normal
+                        // tool-execution flow, found in the turn's tool pool and
+                        // called through the connection they carry.
+                        None => {
+                            if let Some(message) = dynamic_mcp_tool_result(request, context).await {
+                                LocalToolExecutionMessageResult {
+                                    message: Some(message),
+                                    ..Default::default()
+                                }
+                            } else {
+                                // Maps to: CC `runToolUse` unknown-tool handling —
+                                // a name in neither the registry nor the turn's
+                                // tool pool is not a tool.
+                                LocalToolExecutionMessageResult {
+                                    message: Some(tool_error_result(
+                                        request,
+                                        format!(
+                                            "<tool_use_error>Error: No such tool available: {}</tool_use_error>",
+                                            request.tool_name
+                                        ),
+                                    )),
+                                    ..Default::default()
+                                }
                             }
                         }
                     }
                 }
-            }
-            PermissionPromptChoice::Deny => {
-                // Maps to: CC `interactiveHandler.ts:183-203` `onReject(feedback,
-                // contentBlocks)` → `resolveOnce(ctx.cancelAndAbort(feedback,
-                // undefined, contentBlocks))`. A dialog answer carries no
-                // `decision_message` (`types/permissions.rs#decision_message`),
-                // and that is the one path where CC replaces the decision — and
-                // aborts the controller unless this is a subagent.
-                //
-                // With a `decision_message` the permission SYSTEM decided and no
-                // dialog ran, so CC returns that deny untouched
-                // (`toolExecution.ts:1023`) and nothing aborts.
-                if response.decision_message.is_none() {
-                    crate::hooks::tool_permission::permission_context::cancel_and_abort(
-                        &request.tool_name,
-                        context,
-                        response.feedback.as_deref(),
-                        false,
-                        &response.content_blocks,
-                    );
+                PermissionPromptChoice::Deny => {
+                    // Maps to: CC `interactiveHandler.ts:183-203` `onReject(feedback,
+                    // contentBlocks)` → `resolveOnce(ctx.cancelAndAbort(feedback,
+                    // undefined, contentBlocks))`. A dialog answer carries no
+                    // `decision_message` (`types/permissions.rs#decision_message`),
+                    // and that is the one path where CC replaces the decision — and
+                    // aborts the controller unless this is a subagent.
+                    //
+                    // With a `decision_message` the permission SYSTEM decided and no
+                    // dialog ran, so CC returns that deny untouched
+                    // (`toolExecution.ts:1023`) and nothing aborts.
+                    if response.decision_message.is_none() {
+                        crate::hooks::tool_permission::permission_context::cancel_and_abort(
+                            &request.tool_name,
+                            context,
+                            response.feedback.as_deref(),
+                            false,
+                            &response.content_blocks,
+                        );
+                    }
+                    LocalToolExecutionMessageResult {
+                        message: Some(permission_terminal_result_for_decision(
+                            request,
+                            ToolResultStatus::Rejected,
+                            response.feedback.as_deref(),
+                            response.decision_message.as_deref(),
+                            context.agent_id.is_some(),
+                        )),
+                        ..Default::default()
+                    }
                 }
-                LocalToolExecutionMessageResult {
-                    message: Some(permission_terminal_result_for_decision(
-                        request,
-                        ToolResultStatus::Rejected,
-                        response.feedback.as_deref(),
-                        response.decision_message.as_deref(),
-                        context.agent_id.is_some(),
-                    )),
-                    ..Default::default()
-                }
             }
+        });
+        match cwd_override_missing_from_task_local(context, &request.tool_name) {
+            Some(cwd_override) => {
+                crate::utils::cwd::run_with_cwd_override(cwd_override, call).await
+            }
+            None => call.await,
         }
     }
+}
+
+/// A5 consistency check between the two carriers of an agent's working
+/// directory while both exist: `ToolUseContext.cwd_override` (value-passed,
+/// cannot be lost) and the `utils::cwd` task-local that `get_cwd()` reads
+/// (lost at any thread/runtime/task boundary that does not go through
+/// `process_runtime::AsyncContextSnapshot`). Rust-only; CC has one carrier,
+/// ALS, so it has nothing to compare. `docs/CWD_STATE_DESIGN.md` §8 settles
+/// the behaviour: assert in debug builds, log and correct in release builds.
+///
+/// The context field set while the task-local is missing or different means a
+/// capture was missed on the way to this tool use. The check runs for every
+/// permission outcome, the denied ones included, since it tests the context
+/// rather than the call. Debug builds (tests included) fail the
+/// `debug_assert!` naming the tool. Release builds log it and return the
+/// field's value, which the caller enters around the call so an allowed tool
+/// still runs in the agent's directory rather than the main checkout; reads
+/// before this point (permission checks, hooks) are only as good as the
+/// capture facility.
+///
+/// When batch M1c-2 removes the field, the expected value becomes the worktree
+/// path recorded on the agent's task (looked up by `agent_id`).
+fn cwd_override_missing_from_task_local(
+    context: &crate::tool::ToolUseContext,
+    tool_name: &str,
+) -> Option<std::path::PathBuf> {
+    let expected = context.cwd_override.as_ref()?;
+    let entered = crate::utils::cwd::CWD_OVERRIDE
+        .try_with(std::path::PathBuf::clone)
+        .ok();
+    let consistent = entered.as_ref() == Some(expected);
+    debug_assert!(
+        consistent,
+        "cwd override capture gap: the tool use of {tool_name} reached tool execution with \
+         ToolUseContext.cwd_override = {expected:?} but the utils::cwd task-local is \
+         {entered:?}; a thread/runtime/task boundary on this agent's path did not carry \
+         AsyncContextSnapshot"
+    );
+    if consistent {
+        return None;
+    }
+    crate::utils::debug::log_for_debugging(&format!(
+        "cwd override capture gap: the tool use of {tool_name} reached tool execution with \
+         ToolUseContext.cwd_override = {expected:?} but the utils::cwd task-local is \
+         {entered:?}; entering the override for this tool use"
+    ));
+    Some(expected.clone())
 }
 
 /// Maps to: CC `FileReadTool` / `BashTool.mapToolResultToToolResultBlockParam`
@@ -11386,11 +11698,15 @@ rl.on('line', line => {
             ..ToolUseContext::default()
         };
 
-        let result = check_permissions_and_call_tool_async(
-            &request,
-            PermissionPromptChoice::AllowOnce,
-            &context,
-            None,
+        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            check_permissions_and_call_tool_async(
+                &request,
+                PermissionPromptChoice::AllowOnce,
+                &context,
+                None,
+            ),
         )
         .await;
 

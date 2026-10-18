@@ -446,7 +446,10 @@ pub fn normalize_tool_input(
     }
     let plan = crate::utils::plans::get_plan(agent_id);
     let path = crate::utils::plans::get_plan_file_path(agent_id);
-    let snapshot = crate::utils::plans::persist_file_snapshot_if_remote();
+    // CC `api.ts:578` `void persistFileSnapshotIfRemote()` keeps the caller's
+    // async context; the detached task carries it (PORTING A5).
+    let snapshot = crate::utils::process_runtime::AsyncContextSnapshot::capture()
+        .scope(crate::utils::plans::persist_file_snapshot_if_remote());
     if let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() {
         runtime.spawn(snapshot);
     } else {

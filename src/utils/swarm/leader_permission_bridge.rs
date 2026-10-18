@@ -406,18 +406,22 @@ pub fn recheck_queued_permissions(app_store: &crate::state::store::AppStore) {
         return;
     };
     let app_store = app_store.clone();
+    // `setImmediate` callbacks and the `void` promises they start run in the
+    // async context of the write that scheduled them; the detached rechecks
+    // carry that writer's ALS stores (PORTING A5).
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
     setter.call(Box::new(move |queue| {
         for item in &queue {
             let entry = item.clone();
             let app_store = app_store.clone();
             let setter = get_leader_tool_use_confirm_queue();
             // CC `void item.recheckPermission()`.
-            runtime.spawn(async move {
+            runtime.spawn(async_context.clone().scope(async move {
                 crate::hooks::tool_permission::handlers::interactive_handler::recheck_permission(
                     &entry, &app_store, setter,
                 )
                 .await;
-            });
+            }));
         }
         queue
     }));

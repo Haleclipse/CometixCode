@@ -838,12 +838,13 @@ pub async fn run_agent(input: RunAgentInput<'_>) -> anyhow::Result<RunAgentOutco
             // A4: our eager Agent schema additionally reads plugin promises;
             // source tool metadata is lazy. Keep that existing native catalog
             // off the published process loop used by background-agent runs.
+            // A5: the blocking pool thread carries the agent's async-context
+            // stores (CC ALS reaches this awaited call).
             let context = input.context.clone();
-            let teammate = crate::utils::teammate_context::capture_teammate_context();
+            let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
             tokio::task::spawn_blocking(move || {
-                crate::utils::teammate_context::with_teammate_context_sync(teammate, || {
-                    available_tools_for_agent(&context, &worker_pool_context)
-                })
+                async_context
+                    .sync_scope(|| available_tools_for_agent(&context, &worker_pool_context))
             })
             .await?
         }
@@ -920,26 +921,19 @@ pub async fn run_agent(input: RunAgentInput<'_>) -> anyhow::Result<RunAgentOutco
     // Maps to: CC runAgent.ts:580/623-632 awaited catalog and callbacks.
     // A4: retain the sync callback carrier off the process executor; plugin
     // promises can themselves be scheduled on that published executor.
+    // A5: the blocking pool thread re-enters the agent's async-context
+    // stores; `block_on_from_sync` carries them on to its scratch thread.
     let preload_definition = input.agent_definition.clone();
     let preload_context = input.context.clone();
-    let preload_agent_scope = crate::utils::agent_context::get_agent_context();
-    let preload_teammate_scope = crate::utils::teammate_context::capture_teammate_context();
+    let preload_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
     let preloaded = tokio::task::spawn_blocking(move || {
-        crate::utils::process_runtime::block_on_from_sync(async move {
-            let preload = async move {
-                crate::utils::teammate_context::with_teammate_context_sync(
-                    preload_teammate_scope,
-                    || preload_agent_skill_messages(&preload_definition, &preload_context),
-                )
-            };
-            match preload_agent_scope {
-                Some(scope) => {
-                    crate::utils::agent_context::run_with_agent_context(scope, || preload).await
-                }
-                None => preload.await,
-            }
-        })
-        .ok_or_else(|| anyhow::anyhow!("Unable to initialize agent skill preload runtime"))?
+        preload_async_context
+            .sync_scope(|| {
+                crate::utils::process_runtime::block_on_from_sync(async move {
+                    preload_agent_skill_messages(&preload_definition, &preload_context)
+                })
+            })
+            .ok_or_else(|| anyhow::anyhow!("Unable to initialize agent skill preload runtime"))?
     })
     .await??;
     prompt_messages.extend(preloaded);
@@ -1097,11 +1091,12 @@ pub async fn run_agent(input: RunAgentInput<'_>) -> anyhow::Result<RunAgentOutco
     // A4: spawn_query synchronously hydrates an empty native tool pool before
     // starting its actor. CC runAgent.ts:753 awaits query with prepared options;
     // keep this existing Rust fallback off the published background executor.
-    // Capture teammate identity before handoff so spawn_query forwards it to
-    // the actor exactly as it did when constructed on this task.
-    let query_teammate_scope = crate::utils::teammate_context::capture_teammate_context();
+    // Capture the async-context stores (teammate, agent, cwd override) before
+    // the handoff so spawn_query forwards them to the actor exactly as it
+    // would have when constructed on this task (PORTING A5).
+    let query_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
     let handle = tokio::task::spawn_blocking(move || {
-        crate::utils::teammate_context::with_teammate_context_sync(query_teammate_scope, || {
+        query_async_context.sync_scope(|| {
             crate::query::spawn_query(query_params, crate::query::deps::production_deps())
         })
     })

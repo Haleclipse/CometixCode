@@ -176,8 +176,12 @@ impl CanUseToolCallback {
             // as that bridge's current_thread arm — no `block_in_place`, so no
             // panic on a current_thread caller — just expressed for borrowed
             // futures. If the callback signatures ever become owned/'static,
-            // collapse this onto `block_on_from_sync`.
+            // collapse this onto `block_on_from_sync`. Like that bridge's
+            // scratch thread, the worker carries the caller's async-context
+            // stores (PORTING A5): in CC the awaited callback is a plain
+            // continuation of the tool call and sees them.
             CanUseToolCallbackKind::Async(callback) => std::thread::scope(|scope| {
+                let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
                 let worker = std::thread::Builder::new()
                     .name("fork-can-use-tool".to_string())
                     .spawn_scoped(scope, || {
@@ -185,14 +189,16 @@ impl CanUseToolCallback {
                             .enable_all()
                             .build()
                             .map_err(|error| error.to_string())?;
-                        Ok::<_, String>(runtime.block_on(callback(
-                            tool,
-                            input,
-                            context,
-                            assistant_message,
-                            tool_use_id,
-                            force_decision,
-                        )))
+                        Ok::<_, String>(async_context.sync_scope(|| {
+                            runtime.block_on(callback(
+                                tool,
+                                input,
+                                context,
+                                assistant_message,
+                                tool_use_id,
+                                force_decision,
+                            ))
+                        }))
                     });
                 match worker.and_then(|worker| {
                     worker

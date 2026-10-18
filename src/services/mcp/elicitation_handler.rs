@@ -579,16 +579,20 @@ fn spawn_elicitation_notification_hooks(message: String, notification_type: &'st
     };
     let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work()
         .expect("elicitation notification hooks require the process runtime");
-    runtime.spawn(async move {
-        crate::services::hooks::lifecycle::execute_notification_hooks(
-            &config,
-            &message,
-            notification_type,
-            None,
-            base_env,
-        )
-        .await;
-    });
+    // The `void` keeps the caller's ALS stores (an agent's tool call on the
+    // -32042 retry path); carry them to the detached task (PORTING A5).
+    runtime.spawn(
+        crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
+            crate::services::hooks::lifecycle::execute_notification_hooks(
+                &config,
+                &message,
+                notification_type,
+                None,
+                base_env,
+            )
+            .await;
+        }),
+    );
 }
 
 /// Maps to: CC `runElicitationResultHooks(serverName, result, signal, mode?,

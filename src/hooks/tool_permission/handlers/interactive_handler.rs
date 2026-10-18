@@ -484,15 +484,18 @@ pub fn start_channel_permission_relay(
     // synchronous stretch, so no reply can arrive in between; the sends
     // here run on another thread.
     let registration = register_channel_permission_response(callbacks, &params.request_id);
-    // CC `:343-353`: `void client.client.notification(...).catch(...)`.
+    // CC `:343-353`: `void client.client.notification(...).catch(...)`, which
+    // keeps the permission check's async context; the detached tasks carry
+    // it (PORTING A5).
     if let (Ok(params), Some(handle)) = (
         serde_json::to_value(&params),
         crate::utils::process_runtime::runtime_handle_for_detached_work(),
     ) {
+        let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
         for client in channel_clients {
             let (name, client) = (client.name.clone(), client.client.clone());
             let params = params.clone();
-            handle.spawn(async move {
+            handle.spawn(async_context.clone().scope(async move {
                 if let Err(error) = client
                     .notification(
                         crate::services::mcp::channel_notification::CHANNEL_PERMISSION_REQUEST_METHOD,
@@ -505,7 +508,7 @@ pub fn start_channel_permission_relay(
                         crate::utils::debug::DebugLogLevel::Error,
                     );
                 }
-            });
+            }));
         }
     }
     Some(registration)

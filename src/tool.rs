@@ -1306,7 +1306,11 @@ pub struct ToolUseContext {
     pub structured_output: Option<serde_json::Value>,
     /// Maps to CC `utils/cwd.ts#runWithCwdOverride` / `getCwd`: nested agent
     /// execution can carry an async-context working directory override without
-    /// mutating the process-global cwd.
+    /// mutating the process-global cwd. CC has no such field; the override
+    /// lives in the `utils::cwd` task-local, which AgentTool/resume enter
+    /// alongside this field. The two must hold the same value (checked where
+    /// tool execution starts) until `docs/CWD_STATE_DESIGN.md` M1c-2 removes
+    /// the field.
     pub cwd_override: Option<std::path::PathBuf>,
     /// Maps to official `ToolUseContext.queryTracking`, attached by
     /// `query.ts` once per query-loop iteration and carried into tool
@@ -1746,8 +1750,9 @@ impl ToolUseContext {
 
     /// Maps to CC `utils/cwd.ts:26-32` `getCwd` for tool code that holds a
     /// context: an agent's override, otherwise the global cwd state
-    /// (`crate::utils::cwd::get_cwd`). The override still rides the context
-    /// until it moves into `utils::cwd` (`docs/CWD_STATE_DESIGN.md` M1c).
+    /// (`crate::utils::cwd::get_cwd`). Inside an agent the field and the
+    /// `utils::cwd` task-local carry the same override; readers move to
+    /// `get_cwd()` when the field goes (`docs/CWD_STATE_DESIGN.md` M1c-2).
     pub fn effective_cwd(&self) -> std::path::PathBuf {
         self.cwd_override
             .clone()

@@ -725,11 +725,19 @@ pub fn start_in_process_teammate(config: InProcessRunnerConfig) -> Result<(), St
         "In-process teammate execution requires an active async runtime; no teammate runner was started."
             .to_string()
     })?;
-    handle.spawn(async move {
-        if let Err(error) = run_in_process_teammate(config).await {
-            tracing::warn!(error = %error, "in-process teammate runner failed");
-        }
-    });
+    // The `void` keeps the spawning call's ALS stores — a cwd override when an
+    // agent spawns the teammate, matching the context the teammate clones from
+    // it. Around each iteration the runner then enters the teammate's own
+    // `runWithTeammateContext` / `runWithAgentContext` scopes (`:1160-1161`),
+    // which shadow the spawner's. The process-runtime task starts with no
+    // store, so carry them (PORTING A5).
+    handle.spawn(
+        crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
+            if let Err(error) = run_in_process_teammate(config).await {
+                tracing::warn!(error = %error, "in-process teammate runner failed");
+            }
+        }),
+    );
     Ok(())
 }
 
@@ -1220,8 +1228,28 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         teammate_context,
         mut tool_use_context,
         abort_controller,
-        invoking_request_id: _,
+        invoking_request_id,
     } = config;
+
+    // Maps to CC `inProcessRunner.ts:908-921`: ONE AgentContext object for the
+    // teammate's whole life. Every iteration enters this same object
+    // (`:1161`), so its `invocationEmitted` flag spans the teammate's turns.
+    let agent_context = crate::utils::agent_context::SharedAgentContext::from(
+        crate::utils::agent_context::AgentContext::Teammate(
+            crate::utils::agent_context::TeammateAgentContext {
+                agent_id: identity.agent_id.clone(),
+                agent_name: identity.agent_name.clone(),
+                team_name: identity.team_name.clone(),
+                agent_color: identity.color.clone(),
+                plan_mode_required: identity.plan_mode_required,
+                parent_session_id: identity.parent_session_id.clone(),
+                is_team_lead: false,
+                invoking_request_id,
+                invocation_kind: Some(crate::utils::agent_context::InvocationKind::Spawn),
+                invocation_emitted: false,
+            },
+        ),
+    );
 
     let mut current_prompt = format_as_teammate_message(
         crate::utils::swarm::constants::TEAM_LEAD_NAME,
@@ -1280,9 +1308,9 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         // The teammate's LIFETIME identity, on the context the RUNNER owns —
         // not the run id. CC keeps that identity in
         // `AgentContext { agentId: identity.agentId, ... }`
-        // (`inProcessRunner.ts:909-921`), an AsyncLocalStorage scope this port
-        // has no equivalent of, so the runner's own context is where it rides.
-        // `create_subagent_context` overwrites the field for the CHILD with
+        // (`inProcessRunner.ts:909-921`, entered around each iteration below
+        // as `agent_context`); this field is the runner context's copy of
+        // that id. `create_subagent_context` overwrites the field for the CHILD with
         // this turn's `createAgentId()` (`run_agent.rs:878`, CC
         // `runAgent.ts:700-702`), which is what the turn's hooks, todos, shell
         // tasks and sidechain transcript key on — see the `override` below for
@@ -1334,26 +1362,25 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         let prompt_context = tool_use_context.clone();
         let prompt_model = model.clone();
         let prompt_agent = agent_definition.clone();
-        let prompt_teammate_scope = crate::utils::teammate_context::capture_teammate_context();
+        let prompt_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
         let iteration_agent_definition = tokio::task::spawn_blocking(move || {
-            crate::utils::teammate_context::with_teammate_context_sync(
-                prompt_teammate_scope,
-                || {
-                    teammate_iteration_agent_definition(
-                        &prompt_identity,
-                        &prompt_task_id,
-                        &prompt_context,
-                        prompt_model.as_deref(),
-                        prompt_agent.as_ref(),
-                    )
-                },
-            )
+            prompt_async_context.sync_scope(|| {
+                teammate_iteration_agent_definition(
+                    &prompt_identity,
+                    &prompt_task_id,
+                    &prompt_context,
+                    prompt_model.as_deref(),
+                    prompt_agent.as_ref(),
+                )
+            })
         })
         .await?;
         // Maps to CC `inProcessRunner.ts:1160-1203`: the iteration runs inside
-        // `runWithTeammateContext(teammateContext, ...)` (ALS → Rust
-        // task-local scope) so `isInProcessTeammate()` / `getParentSessionId()`
-        // observe this teammate. In-process teammates are async but run in the
+        // `runWithTeammateContext(teammateContext, () =>
+        // runWithAgentContext(agentContext, ...))` (ALS → Rust task-local
+        // scopes) so `isInProcessTeammate()` / `getParentSessionId()` observe
+        // this teammate and `getAgentContext()` its lifetime context object.
+        // In-process teammates are async but run in the
         // same process as the leader, so they CAN show permission prompts
         // (`allowPermissionPrompts ?? true` — the option is not threaded
         // through the Rust spawn path yet, so the `?? true` default applies),
@@ -1363,60 +1390,62 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         // worker pool.
         let result = crate::utils::teammate_context::run_with_teammate_context(
             teammate_context.clone(),
-            crate::tools::agent_tool::run_agent::run_agent(
-                crate::tools::agent_tool::run_agent::RunAgentInput {
-                    agent_definition: &iteration_agent_definition,
-                    prompt: &current_prompt,
-                    description: description.as_deref(),
-                    model_override: model.as_deref(),
-                    context: &tool_use_context,
-                    query_source: crate::constants::query_source::QuerySource::AgentCustom,
-                    is_async: true,
-                    can_show_permission_prompts: Some(true),
-                    available_tools: Some(tool_use_context.tools.clone()),
-                    // Maps to: CC `inProcessRunner.ts:1195`
-                    // `forkContextMessages,` — "Pass forkContextMessages to
-                    // preserve conversation history across prompts" (`:1171`).
-                    // Turn 1 sends `None` (empty accumulator), so
-                    // `runAgent.ts:375-378` gives it a FRESH read-file cache;
-                    // turn 2+ sends `Some`, which is the same predicate that
-                    // flips that call to `cloneFileStateCache(
-                    // toolUseContext.readFileState)`. See
-                    // [`teammate_fork_context_messages`].
-                    fork_context_messages,
-                    preserve_tool_use_results: true,
-                    transcript_subdir: None,
-                    r#override: teammate_turn_override(&tool_use_context.abort_controller),
-                    use_exact_tools: false,
-                    allowed_tools: allowed_tools.as_deref(),
-                    worktree_path: None,
-                    // #156: no canUseTool param — CC `inProcessRunner.ts:1179`
-                    // hands `createInProcessCanUseTool(...)` into runAgent so
-                    // `query()` threads it to the child's tool execution; this
-                    // port's teammate permission behaviors live on the ask
-                    // path the child actually reaches
-                    // (`run_agent.rs#ask_parent_for_agent_permission`: the
-                    // `teammate_leader_dialog_sink` wrapper installed above,
-                    // which `create_subagent_context`'s clone carries to the
-                    // child, or `resolve_teammate_ask_via_mailbox` when no
-                    // leader sink exists).
-                    parent_tool_use_id: None,
-                    on_progress: None,
-                    background_task_id: None,
-                    content_replacement_state: teammate_replacement_state.clone(),
-                    background_signal: None,
-                    on_message: Some(&on_agent_message),
-                    // Maps to: CC `inProcessRunner.ts:1177` `promptMessages,`
-                    // — CC's `promptMessages` is `[userMessage]` (`:1069`),
-                    // never the accumulator. Handing the whole history here
-                    // instead (the old shape) reached the model as
-                    // `initialMessages` all the same, but bypassed BOTH
-                    // `runAgent.ts:370-373`'s `filterIncompleteToolCalls` and
-                    // the `:375-378` read-file-cache arm, which key off
-                    // `forkContextMessages` alone.
-                    prompt_messages: Some(prompt_messages),
-                },
-            ),
+            crate::utils::agent_context::run_with_agent_context(agent_context.clone(), || {
+                crate::tools::agent_tool::run_agent::run_agent(
+                    crate::tools::agent_tool::run_agent::RunAgentInput {
+                        agent_definition: &iteration_agent_definition,
+                        prompt: &current_prompt,
+                        description: description.as_deref(),
+                        model_override: model.as_deref(),
+                        context: &tool_use_context,
+                        query_source: crate::constants::query_source::QuerySource::AgentCustom,
+                        is_async: true,
+                        can_show_permission_prompts: Some(true),
+                        available_tools: Some(tool_use_context.tools.clone()),
+                        // Maps to: CC `inProcessRunner.ts:1195`
+                        // `forkContextMessages,` — "Pass forkContextMessages to
+                        // preserve conversation history across prompts" (`:1171`).
+                        // Turn 1 sends `None` (empty accumulator), so
+                        // `runAgent.ts:375-378` gives it a FRESH read-file cache;
+                        // turn 2+ sends `Some`, which is the same predicate that
+                        // flips that call to `cloneFileStateCache(
+                        // toolUseContext.readFileState)`. See
+                        // [`teammate_fork_context_messages`].
+                        fork_context_messages,
+                        preserve_tool_use_results: true,
+                        transcript_subdir: None,
+                        r#override: teammate_turn_override(&tool_use_context.abort_controller),
+                        use_exact_tools: false,
+                        allowed_tools: allowed_tools.as_deref(),
+                        worktree_path: None,
+                        // #156: no canUseTool param — CC `inProcessRunner.ts:1179`
+                        // hands `createInProcessCanUseTool(...)` into runAgent so
+                        // `query()` threads it to the child's tool execution; this
+                        // port's teammate permission behaviors live on the ask
+                        // path the child actually reaches
+                        // (`run_agent.rs#ask_parent_for_agent_permission`: the
+                        // `teammate_leader_dialog_sink` wrapper installed above,
+                        // which `create_subagent_context`'s clone carries to the
+                        // child, or `resolve_teammate_ask_via_mailbox` when no
+                        // leader sink exists).
+                        parent_tool_use_id: None,
+                        on_progress: None,
+                        background_task_id: None,
+                        content_replacement_state: teammate_replacement_state.clone(),
+                        background_signal: None,
+                        on_message: Some(&on_agent_message),
+                        // Maps to: CC `inProcessRunner.ts:1177` `promptMessages,`
+                        // — CC's `promptMessages` is `[userMessage]` (`:1069`),
+                        // never the accumulator. Handing the whole history here
+                        // instead (the old shape) reached the model as
+                        // `initialMessages` all the same, but bypassed BOTH
+                        // `runAgent.ts:370-373`'s `filterIncompleteToolCalls` and
+                        // the `:375-378` read-file-cache arm, which key off
+                        // `forkContextMessages` alone.
+                        prompt_messages: Some(prompt_messages),
+                    },
+                )
+            }),
         )
         .await;
 

@@ -8,20 +8,20 @@
 //! CC inProcessRunner.ts:1160). Known carrier difference vs `AsyncLocalStorage`:
 //! a `tokio::spawn` or `std::thread::spawn` inside the scope does NOT inherit
 //! the value — spawn points that need teammate identity must re-enter the scope
-//! explicitly. The ones on a teammate's turn do:
-//! `query.rs#spawn_query` (query actor thread),
-//! `services/tools/tool_orchestration.rs#run_tools_concurrently` and
-//! `services/tools/streaming_tool_executor.rs#execute_tool` (tool workers, so
-//! `teammate.rs` helpers and `filterToolsForAgent`'s teammate exception read
-//! the live identity inside `Tool.call`). Any NEW handoff to a fresh
-//! thread/task on that path must capture and re-enter as well.
+//! explicitly. They do so through the shared A5 facility,
+//! `utils::process_runtime::AsyncContextSnapshot`, which carries this store
+//! together with the agent context and the cwd override; its doc lists the
+//! boundaries (query actor thread, tool workers, so `teammate.rs` helpers and
+//! `filterToolsForAgent`'s teammate exception read the live identity inside
+//! `Tool.call`). Any NEW handoff to a fresh thread/task on that path must go
+//! through it as well.
 
 use crate::tool::AbortController;
 
 tokio::task_local! {
     /// Maps to: CC `teammateContext.ts` `teammateContextStorage`
     /// (`new AsyncLocalStorage<TeammateContext>()`).
-    static TEAMMATE_CONTEXT: TeammateContext;
+    pub(crate) static TEAMMATE_CONTEXT: TeammateContext;
 }
 
 /// Maps to: CC `utils/teammateContext.ts#TeammateContext`.
@@ -69,31 +69,6 @@ where
 /// `teammateContextStorage.getStore() !== undefined`.
 pub fn is_in_process_teammate() -> bool {
     TEAMMATE_CONTEXT.try_with(|_| ()).is_ok()
-}
-
-/// Carries the current teammate scope across a thread boundary.
-///
-/// `AsyncLocalStorage` propagates into every continuation of the entering
-/// async context, so in CC a teammate's tool calls — including the concurrent
-/// batch — still observe `getTeammateContext()`. `tokio::task_local!` is
-/// thread-local-backed and does NOT survive `std::thread::spawn`, so every
-/// place that hands work to a fresh thread must capture the scope on the
-/// spawning side and re-enter it inside. Returns `None` outside a scope, in
-/// which case the closure runs unchanged.
-pub fn capture_teammate_context() -> Option<TeammateContext> {
-    get_teammate_context()
-}
-
-/// Re-enters a captured scope around a synchronous body (the thread-side half
-/// of [`capture_teammate_context`]). `None` runs the body unchanged.
-pub fn with_teammate_context_sync<T>(
-    context: Option<TeammateContext>,
-    body: impl FnOnce() -> T,
-) -> T {
-    match context {
-        Some(context) => TEAMMATE_CONTEXT.sync_scope(context, body),
-        None => body(),
-    }
 }
 
 /// Maps to: CC `utils/teammateContext.ts#createTeammateContext`.
@@ -171,19 +146,20 @@ mod tests {
     /// thread-local-backed, so a bare `std::thread::spawn` sees nothing. Tool
     /// execution forks real threads (`tool_orchestration.rs`,
     /// `streaming_tool_executor.rs`), which is why those sites capture and
-    /// re-enter the scope.
+    /// re-enter the scope through `AsyncContextSnapshot`.
     #[tokio::test]
     async fn teammate_scope_needs_explicit_carry_across_a_thread_boundary() {
+        use crate::utils::process_runtime::AsyncContextSnapshot;
+
         let seen = run_with_teammate_context(sample_context("worker@team"), async {
             // Bare spawn: the scope does NOT cross.
             let bare = std::thread::spawn(is_in_process_teammate).join().unwrap();
 
             // Captured + re-entered: it does.
-            let carried_context = capture_teammate_context();
+            let carried_context = AsyncContextSnapshot::capture();
             let carried = std::thread::spawn(move || {
-                with_teammate_context_sync(carried_context, || {
-                    get_teammate_context().map(|context| context.agent_id)
-                })
+                carried_context
+                    .sync_scope(|| get_teammate_context().map(|context| context.agent_id))
             })
             .join()
             .unwrap();
@@ -197,7 +173,7 @@ mod tests {
 
         // Outside any scope the carry is a no-op, not a panic.
         assert_eq!(
-            with_teammate_context_sync(capture_teammate_context(), is_in_process_teammate),
+            AsyncContextSnapshot::capture().sync_scope(is_in_process_teammate),
             false
         );
     }

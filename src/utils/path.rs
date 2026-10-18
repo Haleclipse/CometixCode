@@ -46,7 +46,8 @@ pub fn expand_path(path: &str, base_dir: Option<&Path>) -> Result<PathBuf, Strin
     // always yields a string, so the FsOperations cwd is never reached: a
     // virtual FsOperations.cwd must not override this source priority. Tool
     // callers still pass an agent's `cwd_override` explicitly as `base_dir`
-    // until the override moves into `utils::cwd` (docs/CWD_STATE_DESIGN.md M1c).
+    // until the context field goes and only `utils::cwd` carries it
+    // (docs/CWD_STATE_DESIGN.md M1c-2).
     let base = base_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(crate::utils::cwd::get_cwd);

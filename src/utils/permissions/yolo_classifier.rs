@@ -237,27 +237,30 @@ fn maybe_dump_auto_mode(
         .map(|s| format!("{timestamp}.{s}"))
         .unwrap_or_else(|| timestamp.to_string());
     // A3: source `void maybeDumpAutoMode` outlives the query's private runtime.
+    // A5: it also keeps the classifying call's async context.
     let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() else {
         tracing::warn!("Cannot dump classifier request: process runtime unavailable");
         return;
     };
-    runtime.spawn(async move {
-        let _ = async {
-            tokio::fs::create_dir_all(get_auto_mode_dump_dir()).await?;
-            tokio::fs::write(
-                get_auto_mode_dump_dir().join(format!("{base}.req.json")),
-                serde_json::to_string_pretty(&request)?,
-            )
-            .await?;
-            tokio::fs::write(
-                get_auto_mode_dump_dir().join(format!("{base}.res.json")),
-                serde_json::to_string_pretty(&response)?,
-            )
-            .await?;
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
-    });
+    runtime.spawn(
+        crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
+            let _ = async {
+                tokio::fs::create_dir_all(get_auto_mode_dump_dir()).await?;
+                tokio::fs::write(
+                    get_auto_mode_dump_dir().join(format!("{base}.req.json")),
+                    serde_json::to_string_pretty(&request)?,
+                )
+                .await?;
+                tokio::fs::write(
+                    get_auto_mode_dump_dir().join(format!("{base}.res.json")),
+                    serde_json::to_string_pretty(&response)?,
+                )
+                .await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+        }),
+    );
 }
 /// Maps to: CC `yoloClassifier.ts:186-192` `getAutoModeClassifierErrorDumpPath`.
 pub fn get_auto_mode_classifier_error_dump_path() -> String {

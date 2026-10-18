@@ -478,14 +478,13 @@ where
     // seed propagates into the actor, while aborting this child remains local.
     let abort_controller = create_query_abort_controller(&params.tool_use_context);
     let actor_abort = abort_controller.clone();
-    // Maps to CC `utils/teammateContext.ts` AsyncLocalStorage semantics: an
-    // ALS store entered by `runWithTeammateContext` propagates automatically
-    // into every async continuation, including the query the teammate's
-    // `runAgent` starts. Rust's task-local does not cross this thread/runtime
-    // boundary, so capture the caller's teammate context here and re-enter the
-    // scope around the actor future. `None` (non-teammate callers) adds
-    // nothing.
-    let teammate_context = crate::utils::teammate_context::get_teammate_context();
+    // AsyncLocalStorage semantics (PORTING A5): the stores entered by
+    // `runWithTeammateContext` / `runWithAgentContext` / `runWithCwdOverride`
+    // propagate automatically into every async continuation, including the
+    // query the agent's `runAgent` starts. Rust's task-locals do not cross
+    // this thread/runtime boundary, so capture them here and re-enter them on
+    // the actor thread. Absent stores (the main thread) add nothing.
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
 
     // This runtime is PRIVATE to one query and dies with it. CC has no
     // counterpart — `query()` there is an async generator on the single process
@@ -523,12 +522,7 @@ where
                         actor.await
                     }
                 };
-                let terminal = match teammate_context {
-                    Some(context) => runtime.block_on(
-                        crate::utils::teammate_context::run_with_teammate_context(context, actor),
-                    ),
-                    None => runtime.block_on(actor),
-                };
+                let terminal = async_context.sync_scope(|| runtime.block_on(actor));
                 // Bounded teardown, derived from the A2 per-query-runtime
                 // choice (PORTING.md § "Node-async → tokio" tiers): CC's
                 // generator return is instantaneous, so ANY wait here is
@@ -676,6 +670,8 @@ fn run_query_once_blocking<D>(
 where
     D: crate::query::deps::QueryDeps,
 {
+    // Same A5 boundary as `spawn_query`.
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
     std::thread::Builder::new()
         .name("cometix-query".to_string())
         .stack_size(QUERY_THREAD_STACK_SIZE)
@@ -683,7 +679,7 @@ where
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(run_query_once(params, deps))
+            async_context.sync_scope(|| runtime.block_on(run_query_once(params, deps)))
         })
         .map_err(|error| anyhow::anyhow!("failed to spawn the query thread: {error}"))?
         .join()
@@ -12861,7 +12857,12 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let actor = run_query_actor(params, deps, event_tx, command_rx);
+                // An agent's override rides both carriers (AgentTool's
+                // `wrapWithCwd`); the tool workers capture the task-local.
+                let actor = crate::utils::cwd::run_with_cwd_override(
+                    root.clone(),
+                    run_query_actor(params, deps, event_tx, command_rx),
+                );
                 tokio::pin!(actor);
                 let mut saw_user_modified = false;
                 let mut observed = Vec::new();
@@ -14326,6 +14327,160 @@ mod tests {
         while let Ok(event) = event_rx.try_recv() {
             assert!(!matches!(event, QueryEvent::PermissionRequest(_)));
         }
+    }
+
+    /// CC `runAgent` awaits `query()` inside `runWithCwdOverride`, so the
+    /// whole query — the model call and every tool it runs — reads the agent's
+    /// `getCwd()` through ALS. `spawn_query` puts the actor on its own thread
+    /// and runtime; the override reaches the model call and the tool only
+    /// because the stores are captured at `spawn_query` and re-entered there.
+    #[test]
+    fn spawn_query_actor_and_its_tools_see_the_callers_cwd_override() {
+        use crate::services::tools::tool_execution::{
+            CWD_PROBE_TOOL_NAME, cwd_probe_seen, cwd_probe_tool,
+        };
+
+        #[derive(Clone, Debug)]
+        struct CwdDeps {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            model_cwds: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
+            seen_messages: std::sync::Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+            probe: String,
+        }
+
+        impl crate::query::deps::QueryDeps for CwdDeps {
+            fn call_model(
+                &self,
+                request: crate::query::deps::CallModelRequest,
+            ) -> crate::query::deps::CallModelStreamFuture {
+                self.model_cwds
+                    .lock()
+                    .unwrap()
+                    .push(crate::utils::cwd::get_cwd());
+                self.seen_messages.lock().unwrap().push(request.messages);
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let probe = self.probe.clone();
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(8);
+                    let content = if call == 0 {
+                        vec![crate::types::message::AssistantContent::ToolUse(
+                            crate::types::message::ToolUseBlock {
+                                id: crate::types::ids::ToolUseId("toolu_cwd_probe".to_string()),
+                                name: CWD_PROBE_TOOL_NAME.to_string(),
+                                input: serde_json::json!({ "probe": probe }),
+                            },
+                        )]
+                    } else {
+                        vec![crate::types::message::AssistantContent::Text(
+                            "done".to_string(),
+                        )]
+                    };
+                    let stop_reason = if call == 0 {
+                        crate::types::message::StopReason::ToolUse
+                    } else {
+                        crate::types::message::StopReason::EndTurn
+                    };
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            crate::types::message::AssistantMessage {
+                                uuid: uuid::Uuid::new_v4().to_string(),
+                                timestamp: chrono::Utc::now(),
+                                content,
+                                model: None,
+                                stop_reason: Some(stop_reason),
+                                usage: None,
+                            },
+                        ),
+                    )
+                    .await
+                    .ok();
+                    Ok(rx)
+                })
+            }
+        }
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _project = crate::utils::test_env::PinnedProjectDir::at("/projects/original");
+        let worktree = std::path::PathBuf::from("/worktrees/query-agent");
+        let probe = format!("spawn-query-{}", uuid::Uuid::new_v4().simple());
+        let model_cwds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let params = QueryParams {
+            turn_id: "turn-cwd-override".to_string(),
+            input: "probe the cwd".to_string(),
+            messages: vec![RenderableMessage::user("u1", "probe the cwd")],
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: std::collections::BTreeMap::new(),
+            system_context: std::collections::BTreeMap::new(),
+            query_source: QuerySource::AgentCustom,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            tool_use_context: crate::tool::ToolUseContext::default()
+                .with_tools(vec![cwd_probe_tool()])
+                .with_cwd_override(Some(worktree.clone())),
+        };
+        let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = CwdDeps {
+            calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            model_cwds: model_cwds.clone(),
+            seen_messages: seen_messages.clone(),
+            probe: probe.clone(),
+        };
+
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::utils::cwd::run_with_cwd_override(
+                worktree.clone(),
+                async {
+                    let handle = spawn_query(params, deps);
+                    loop {
+                        match handle.events.recv().await {
+                            Ok(QueryEvent::Terminal(terminal)) => break terminal,
+                            Ok(QueryEvent::PermissionRequest(request)) => {
+                                panic!("unexpected permission request: {request:?}")
+                            }
+                            Ok(_) => {}
+                            Err(_) => panic!("query event channel closed before terminal"),
+                        }
+                    }
+                },
+            ));
+
+        assert_eq!(terminal.reason, "completed");
+        assert_eq!(
+            *model_cwds.lock().unwrap(),
+            vec![worktree.clone(), worktree.clone()]
+        );
+        // The probe's `call` returns `get_cwd()`; the continuation request
+        // carries it back as the tool_result.
+        let seen_messages = seen_messages.lock().unwrap();
+        let tool_result = seen_messages[1].iter().find_map(|message| match message {
+            Message::User(user) => user.content.iter().find_map(|content| match content {
+                crate::types::message::UserContent::ToolResult(result)
+                    if result.tool_use_id.0 == "toolu_cwd_probe" =>
+                {
+                    Some(result.content.clone())
+                }
+                _ => None,
+            }),
+            _ => None,
+        });
+        assert_eq!(tool_result, Some(worktree.display().to_string()));
+        assert!(
+            cwd_probe_seen(&probe)
+                .iter()
+                .all(|(_, cwd)| cwd == &worktree),
+            "{:?}",
+            cwd_probe_seen(&probe)
+        );
+        assert!(
+            cwd_probe_seen(&probe)
+                .iter()
+                .any(|(phase, _)| *phase == "call")
+        );
     }
 
     #[test]

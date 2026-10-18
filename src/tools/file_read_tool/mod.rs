@@ -1088,10 +1088,18 @@ impl FileReadTool {
             sink.add_dynamic_skill_dirs(&directories);
             if !directories.is_empty() {
                 let directories_to_load = directories.clone();
+                // CC `:586` `addSkillDirectories(newSkillDirs).catch(() => {})`
+                // runs detached in the tool call's async context; the loader
+                // thread carries its stores (PORTING A5).
+                let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
                 let _ = std::thread::Builder::new()
                     .name("read-skill-loader".to_string())
                     .spawn(move || {
-                        crate::skills::load_skills_dir::add_skill_directories(&directories_to_load);
+                        async_context.sync_scope(|| {
+                            crate::skills::load_skills_dir::add_skill_directories(
+                                &directories_to_load,
+                            )
+                        });
                     });
             }
             let _ =

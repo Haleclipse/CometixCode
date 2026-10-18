@@ -189,7 +189,10 @@ pub(crate) fn exit_plan_mode_call(
         if let Err(error) = std::fs::write(&file_path, edited) {
             tracing::error!("Failed to write plan file {file_path_str}: {error}");
         }
-        let snapshot = crate::utils::plans::persist_file_snapshot_if_remote();
+        // CC `:260` `void persistFileSnapshotIfRemote()` keeps the tool
+        // call's async context; the detached task carries it (PORTING A5).
+        let snapshot = crate::utils::process_runtime::AsyncContextSnapshot::capture()
+            .scope(crate::utils::plans::persist_file_snapshot_if_remote());
         if let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() {
             runtime.spawn(snapshot);
         } else {

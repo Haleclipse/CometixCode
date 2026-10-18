@@ -288,6 +288,33 @@ fn cwd_override_path_for_agent_tool(
         .or_else(|| worktree_info.map(|info| std::path::PathBuf::from(&info.worktree_path)))
 }
 
+/// Maps to CC `AgentTool.tsx:916-917` (and its twin `resumeAgent.ts:227-228`)
+/// `wrapWithCwd = fn => cwdOverridePath ? runWithCwdOverride(cwdOverridePath,
+/// fn) : fn()`. The test is JS truthiness, so an empty path runs `fn`
+/// unwrapped. The override is entered as given — no realpath, no NFC
+/// (`utils/cwd.ts:13`).
+///
+/// CC entering it inside a `void` lifecycle relies on ALS for the stores the
+/// caller already had; the Rust callers that hand the lifecycle to another
+/// task re-enter those through `AsyncContextSnapshot` first.
+///
+/// `Either` rather than an `async fn` with two `.await` arms, so the agent's
+/// lifecycle future is held once, not once per arm.
+fn wrap_with_cwd<F>(
+    cwd_override_path: Option<std::path::PathBuf>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future,
+{
+    match cwd_override_path.filter(|path| !path.as_os_str().is_empty()) {
+        Some(path) => {
+            futures::future::Either::Left(crate::utils::cwd::run_with_cwd_override(path, future))
+        }
+        None => futures::future::Either::Right(future),
+    }
+}
+
 fn can_read_agent_output_file(context: &crate::tool::ToolUseContext) -> bool {
     context.tools.iter().any(|tool| {
         crate::types::tools::tool_matches_name(
@@ -1043,86 +1070,85 @@ fn continue_backgrounded_agent(
     let worktree_path_for_run = worktree_info
         .as_ref()
         .map(|info| info.worktree_path.clone());
-    let agent_context = crate::utils::agent_context::subagent_spawn_context(
-        agent_id_for_run.clone(),
-        background_agent.agent_type.clone(),
-        load_agents_dir::is_built_in_agent(&background_agent),
-        None,
-    );
+    // CC `:1214` `void runWithAgentContext(syncAgentContext, …)` fires inside
+    // the sync branch's `runWithAgentContext(syncAgentContext, () =>
+    // wrapWithCwd(async () => …))` (`:1064-1065`): the continuation runs as
+    // the SAME context object (one `invocationEmitted` flag for both phases),
+    // and ALS hands it the same cwd override (and the caller's teammate
+    // context) without a second `wrapWithCwd`. That object is the one in
+    // scope here — `call` entered it — so the snapshot carries it to the
+    // process-runtime task, which starts with no store (PORTING A5).
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
 
-    handle.spawn(async move {
-        crate::utils::agent_context::run_with_agent_context(agent_context, || async move {
-            let result = run_agent::run_agent(run_agent::RunAgentInput {
-                agent_definition: &background_agent,
-                prompt: &prompt_owned,
-                description: Some(&description_owned),
-                model_override: model_override_owned.as_deref(),
-                context: &background_context,
-                // Maps to: CC `AgentTool.tsx:881-886`.
-                query_source: background_context
-                    .query_source_override
-                    .clone()
-                    .unwrap_or_else(|| {
-                        crate::utils::prompt_category::get_query_source_for_agent(
-                            Some(background_agent.agent_type.as_str()),
-                            load_agents_dir::is_built_in_agent(&background_agent),
-                        )
-                    }),
-                // Maps to CC `AgentTool.tsx:1239-1241`: the backgrounded
-                // continuation re-invokes runAgent with an explicit
-                // `isAsync: true` override ("Agent is now running in
-                // background").
-                is_async: true,
-                can_show_permission_prompts: None,
-                // CC `:1240` spreads the original `runAgentParams`, so its
-                // fork members (`availableTools`, `forkContextMessages`,
-                // `useExactTools`, `override.systemPrompt`) would ride along.
-                // They are all the non-fork values here because this path is
-                // fork-UNREACHABLE by construction: it continues the SYNC
-                // branch's auto-background race, and a fork only exists when
-                // the gate is on, which makes `forceAsync` (`:812`) return
-                // through `launch_background_agent` before the sync branch runs.
-                available_tools: None,
-                fork_context_messages: None,
-                preserve_tool_use_results: false,
-                transcript_subdir: None,
-                // Maps to CC `AgentTool.tsx:1242-1246` — the backgrounded
-                // continuation's override carries `agentId` plus
-                // `abortController: task.abortController`, so Esc/kill reaches
-                // the query and its tools.
-                r#override: run_agent::RunAgentOverride {
-                    abort_controller: Some(background_context.abort_controller.clone()),
-                    agent_id: Some(&agent_id_for_run),
-                    ..Default::default()
-                },
-                use_exact_tools: false,
-                allowed_tools: None,
-                worktree_path: worktree_path_for_run.as_deref(),
-                parent_tool_use_id: None,
-                on_progress: None,
-                background_task_id: Some(&agent_id_for_run),
-                content_replacement_state,
-                background_signal: None,
-                on_message: None,
-                // CC `:1240` spreads the original runAgentParams — the re-run
-                // starts from the original prompt, not from the foreground
-                // transcript.
-                prompt_messages: None,
-            })
-            .await;
-            let result =
-                reattach_foreground_phase(result, foreground_messages, foreground_elapsed_ms);
-            finish_async_agent_run(
-                &agent_id_for_run,
-                result,
-                &background_context,
-                "Backgrounded agent continuation was backgrounded again before completion",
-                move || cleanup_worktree_if_needed(worktree_info, cleanup_metadata),
-            )
-            .await;
+    handle.spawn(async_context.scope(async move {
+        let result = run_agent::run_agent(run_agent::RunAgentInput {
+            agent_definition: &background_agent,
+            prompt: &prompt_owned,
+            description: Some(&description_owned),
+            model_override: model_override_owned.as_deref(),
+            context: &background_context,
+            // Maps to: CC `AgentTool.tsx:881-886`.
+            query_source: background_context
+                .query_source_override
+                .clone()
+                .unwrap_or_else(|| {
+                    crate::utils::prompt_category::get_query_source_for_agent(
+                        Some(background_agent.agent_type.as_str()),
+                        load_agents_dir::is_built_in_agent(&background_agent),
+                    )
+                }),
+            // Maps to CC `AgentTool.tsx:1239-1241`: the backgrounded
+            // continuation re-invokes runAgent with an explicit
+            // `isAsync: true` override ("Agent is now running in
+            // background").
+            is_async: true,
+            can_show_permission_prompts: None,
+            // CC `:1240` spreads the original `runAgentParams`, so its
+            // fork members (`availableTools`, `forkContextMessages`,
+            // `useExactTools`, `override.systemPrompt`) would ride along.
+            // They are all the non-fork values here because this path is
+            // fork-UNREACHABLE by construction: it continues the SYNC
+            // branch's auto-background race, and a fork only exists when
+            // the gate is on, which makes `forceAsync` (`:812`) return
+            // through `launch_background_agent` before the sync branch runs.
+            available_tools: None,
+            fork_context_messages: None,
+            preserve_tool_use_results: false,
+            transcript_subdir: None,
+            // Maps to CC `AgentTool.tsx:1242-1246` — the backgrounded
+            // continuation's override carries `agentId` plus
+            // `abortController: task.abortController`, so Esc/kill reaches
+            // the query and its tools.
+            r#override: run_agent::RunAgentOverride {
+                abort_controller: Some(background_context.abort_controller.clone()),
+                agent_id: Some(&agent_id_for_run),
+                ..Default::default()
+            },
+            use_exact_tools: false,
+            allowed_tools: None,
+            worktree_path: worktree_path_for_run.as_deref(),
+            parent_tool_use_id: None,
+            on_progress: None,
+            background_task_id: Some(&agent_id_for_run),
+            content_replacement_state,
+            background_signal: None,
+            on_message: None,
+            // CC `:1240` spreads the original runAgentParams — the re-run
+            // starts from the original prompt, not from the foreground
+            // transcript.
+            prompt_messages: None,
         })
         .await;
-    });
+        let result = reattach_foreground_phase(result, foreground_messages, foreground_elapsed_ms);
+        finish_async_agent_run(
+            &agent_id_for_run,
+            result,
+            &background_context,
+            "Backgrounded agent continuation was backgrounded again before completion",
+            move || cleanup_worktree_if_needed(worktree_info, cleanup_metadata),
+        )
+        .await;
+    }));
 
     async_launched_tool_result(
         backgrounded.agent_id,
@@ -1647,6 +1673,7 @@ fn launch_background_agent(
     parent_tool_use_id: Option<&str>,
     worktree_info: Option<crate::utils::worktree::AgentWorktreeInfo>,
     plan: AgentSpawnPlan,
+    cwd_override_path: Option<std::path::PathBuf>,
 ) -> crate::tool::ToolResult {
     let cleanup_metadata =
         WorktreeCleanupMetadata::new(&agent_id, &agent_definition.agent_type, description);
@@ -1706,77 +1733,85 @@ fn launch_background_agent(
         load_agents_dir::is_built_in_agent(&background_agent),
         None,
     );
+    // CC `:999-1001` `void runWithAgentContext(asyncAgentContext, () =>
+    // wrapWithCwd(() => runAsyncAgentLifecycle(...)))`: the `void` keeps the
+    // caller's ALS stores, and the lifecycle — run, notification, worktree
+    // cleanup — runs under the agent's own cwd override. The process-runtime
+    // task starts with no store, so carry the caller's first (PORTING A5).
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
 
-    handle.spawn(async move {
-        crate::utils::agent_context::run_with_agent_context(agent_context, || async move {
-            let result = run_agent::run_agent(run_agent::RunAgentInput {
-                agent_definition: &background_agent,
-                prompt: &prompt_owned,
-                description: Some(&description_owned),
-                model_override: model_override_owned.as_deref(),
-                context: &background_context,
-                // Maps to: CC `AgentTool.tsx:881-886`.
-                query_source: background_context
-                    .query_source_override
-                    .clone()
-                    .unwrap_or_else(|| {
-                        crate::utils::prompt_category::get_query_source_for_agent(
-                            Some(background_agent.agent_type.as_str()),
-                            load_agents_dir::is_built_in_agent(&background_agent),
-                        )
-                    }),
-                // Maps to CC `AgentTool.tsx:875-880` `runAgentParams` on the
-                // async spawn branch: `isAsync: shouldRunAsync` is true here.
-                is_async: true,
-                can_show_permission_prompts: None,
-                // Maps to CC `AgentTool.tsx:904` — the fork arm hands over the
-                // PARENT's exact tool array; the non-fork arm's `None` keeps
-                // run_agent's own workerTools computation.
-                available_tools,
-                // Maps to CC `AgentTool.tsx:907` — the parent conversation the
-                // fork child inherits.
-                fork_context_messages,
-                preserve_tool_use_results: false,
-                transcript_subdir: None,
-                // Maps to CC `AgentTool.tsx:1003`/`:1010` — the async spawn's
-                // override carries `agentId` plus `abortController:
-                // agentBackgroundTask.abortController!`; the spawned async
-                // agent runs under its own task's controller. CC spreads
-                // `...runAgentParams.override` first (`:1007-1008`), so the
-                // fork arm's `systemPrompt` (`:900`) survives alongside them.
-                r#override: run_agent::RunAgentOverride {
-                    system_prompt: system_prompt_override,
-                    abort_controller: Some(background_context.abort_controller.clone()),
-                    agent_id: Some(&agent_id_for_run),
-                    ..Default::default()
-                },
-                // Maps to CC `AgentTool.tsx:908`.
-                use_exact_tools,
-                allowed_tools: None,
-                worktree_path: worktree_path_for_run.as_deref(),
-                parent_tool_use_id: None,
-                on_progress: None,
-                background_task_id: Some(&agent_id_for_run),
-                content_replacement_state: None,
-                background_signal: None,
-                on_message: None,
-                // Maps to CC `AgentTool.tsx:877` `promptMessages` — the fork
-                // arm's `buildForkedMessages` output (plus the worktree notice)
-                // instead of a bare user message.
-                prompt_messages: Some(prompt_messages),
+    handle.spawn(async_context.scope(async move {
+        crate::utils::agent_context::run_with_agent_context(agent_context, || {
+            wrap_with_cwd(cwd_override_path, async move {
+                let result = run_agent::run_agent(run_agent::RunAgentInput {
+                    agent_definition: &background_agent,
+                    prompt: &prompt_owned,
+                    description: Some(&description_owned),
+                    model_override: model_override_owned.as_deref(),
+                    context: &background_context,
+                    // Maps to: CC `AgentTool.tsx:881-886`.
+                    query_source: background_context
+                        .query_source_override
+                        .clone()
+                        .unwrap_or_else(|| {
+                            crate::utils::prompt_category::get_query_source_for_agent(
+                                Some(background_agent.agent_type.as_str()),
+                                load_agents_dir::is_built_in_agent(&background_agent),
+                            )
+                        }),
+                    // Maps to CC `AgentTool.tsx:875-880` `runAgentParams` on the
+                    // async spawn branch: `isAsync: shouldRunAsync` is true here.
+                    is_async: true,
+                    can_show_permission_prompts: None,
+                    // Maps to CC `AgentTool.tsx:904` — the fork arm hands over the
+                    // PARENT's exact tool array; the non-fork arm's `None` keeps
+                    // run_agent's own workerTools computation.
+                    available_tools,
+                    // Maps to CC `AgentTool.tsx:907` — the parent conversation the
+                    // fork child inherits.
+                    fork_context_messages,
+                    preserve_tool_use_results: false,
+                    transcript_subdir: None,
+                    // Maps to CC `AgentTool.tsx:1003`/`:1010` — the async spawn's
+                    // override carries `agentId` plus `abortController:
+                    // agentBackgroundTask.abortController!`; the spawned async
+                    // agent runs under its own task's controller. CC spreads
+                    // `...runAgentParams.override` first (`:1007-1008`), so the
+                    // fork arm's `systemPrompt` (`:900`) survives alongside them.
+                    r#override: run_agent::RunAgentOverride {
+                        system_prompt: system_prompt_override,
+                        abort_controller: Some(background_context.abort_controller.clone()),
+                        agent_id: Some(&agent_id_for_run),
+                        ..Default::default()
+                    },
+                    // Maps to CC `AgentTool.tsx:908`.
+                    use_exact_tools,
+                    allowed_tools: None,
+                    worktree_path: worktree_path_for_run.as_deref(),
+                    parent_tool_use_id: None,
+                    on_progress: None,
+                    background_task_id: Some(&agent_id_for_run),
+                    content_replacement_state: None,
+                    background_signal: None,
+                    on_message: None,
+                    // Maps to CC `AgentTool.tsx:877` `promptMessages` — the fork
+                    // arm's `buildForkedMessages` output (plus the worktree notice)
+                    // instead of a bare user message.
+                    prompt_messages: Some(prompt_messages),
+                })
+                .await;
+                finish_async_agent_run(
+                    &agent_id_for_run,
+                    result,
+                    &background_context,
+                    "Background-only agent unexpectedly requested foreground background transfer",
+                    move || cleanup_worktree_if_needed(worktree_info, cleanup_metadata),
+                )
+                .await;
             })
-            .await;
-            finish_async_agent_run(
-                &agent_id_for_run,
-                result,
-                &background_context,
-                "Background-only agent unexpectedly requested foreground background transfer",
-                move || cleanup_worktree_if_needed(worktree_info, cleanup_metadata),
-            )
-            .await;
         })
         .await;
-    });
+    }));
 
     async_launched_tool_result(
         agent_id,
@@ -2195,7 +2230,11 @@ impl crate::tool::ToolCall for AgentTool {
                     return agent_tool_error("Agent cwd must be an absolute path.");
                 }
             }
-            let run_context = if let Some(cwd_override) = cwd_override {
+            // The context field still carries the override alongside the
+            // `utils::cwd` task-local entered by `wrap_with_cwd` below; the
+            // two hold the same value until the field is removed
+            // (`docs/CWD_STATE_DESIGN.md` M1c-2).
+            let run_context = if let Some(cwd_override) = cwd_override.clone() {
                 context.clone().with_cwd_override(Some(cwd_override))
             } else {
                 context.clone()
@@ -2249,6 +2288,7 @@ impl crate::tool::ToolCall for AgentTool {
                     Some(&request.tool_use_id),
                     worktree_info,
                     spawn_plan,
+                    cwd_override,
                 );
             }
             // Everything below is CC's SYNCHRONOUS branch (`:1045-1150`). It is
@@ -2282,206 +2322,230 @@ impl crate::tool::ToolCall for AgentTool {
             // computed the same value by a route CC does not have, which is the
             // whole reason it read as a possible divergence.
             let sync_agent_id = early_agent_id.clone();
-            // CC `:1074` reads `runAgentParams.promptMessages` for the progress
-            // row and `:1133` spreads the same object into `runAgent`, so both
-            // come from the one plan. The fork ARM of that plan is unreachable
-            // from here for the same reason — a fork only exists where
-            // `forceAsync` returned above — but the plan is the same value
-            // either way, so nothing here re-derives it.
-            let AgentSpawnPlan {
-                prompt_messages,
-                system_prompt_override,
-                available_tools,
-                fork_context_messages,
-                use_exact_tools,
-                model_override: sync_model_override,
-            } = spawn_plan;
-            // CC `:1073-1094`, emitted before `registerAgentForeground(...)`.
-            emit_initial_agent_progress(
-                &prompt_messages,
-                prompt,
-                &sync_agent_id,
-                &request.tool_use_id,
-                on_progress,
+            // Maps to CC `:1050-1060` `syncAgentContext`. `invokingRequestId:
+            // assistantMessage?.requestId` stays `None`: this port's
+            // `AssistantMessage` does not carry the API request id yet.
+            let sync_agent_context = crate::utils::agent_context::subagent_spawn_context(
+                sync_agent_id.clone(),
+                agent_definition.agent_type.clone(),
+                load_agents_dir::is_built_in_agent(&agent_definition),
+                None,
             );
-            // CC `:1104` `if (!isBackgroundTasksDisabled)`, the module-level
-            // constant.
-            let foreground_registration = (!is_background_tasks_disabled()).then(|| {
-                crate::tasks::local_agent_task::register_agent_foreground_with_store(
-                    crate::tasks::local_agent_task::RegisterAgentForegroundParams {
-                        // CC `:1106` `agentId: syncAgentId` — the registration
-                        // is keyed by the run's id, which is why its `taskId`
-                        // comes back as that same id.
-                        agent_id: sync_agent_id.clone(),
-                        description: input_string(args, "description")
-                            .unwrap_or("agent task")
-                            .to_string(),
-                        prompt: prompt.to_string(),
-                        selected_agent: agent_definition.clone(),
-                        auto_background_ms: get_auto_background_ms_for_agent_tool(),
-                        tool_use_id: Some(request.tool_use_id.clone()),
-                    },
-                    run_context
-                        .app_store
-                        .tasks_store
-                        .clone()
-                        .or_else(|| run_context.app_store.store.clone()),
-                )
-            });
-            // Maps to CC `:1114` `foregroundTaskId = registration.taskId`, which
-            // is `undefined` when background tasks are disabled (`:1098`,
-            // `:1104`). Only the auto-background race and the progress mirror
-            // read it; the RUN's id is `syncAgentId` either way (`:1136`), so
-            // disabling background tasks does not rename the agent.
-            let foreground_background_task_id = foreground_registration
-                .as_ref()
-                .map(|registration| registration.task_id.clone());
-            let foreground_background_signal = foreground_registration
-                .as_ref()
-                .map(|registration| registration.background_signal.clone());
-            let worktree_path_for_run = worktree_info
-                .as_ref()
-                .map(|info| info.worktree_path.clone());
-            // Maps to: CC `AgentTool.tsx` foreground path registering
-            // `registerAgentForeground(...)` before `runAgent(...)`, then
-            // racing `backgroundSignal` against `runAgent(...)` iteration. If
-            // background wins, `continue_backgrounded_agent(...)` takes over the
-            // same LocalAgentTask and this call returns `async_launched`.
-            let run_result = run_agent::run_agent(run_agent::RunAgentInput {
-                agent_definition: &agent_definition,
-                prompt,
-                description: input_string(args, "description"),
-                model_override: sync_model_override.as_deref(),
-                context: &run_context,
-                // Maps to: CC `AgentTool.tsx:881-886`.
-                query_source: run_context
-                    .query_source_override
-                    .clone()
-                    .unwrap_or_else(|| {
-                        crate::utils::prompt_category::get_query_source_for_agent(
-                            Some(agent_definition.agent_type.as_str()),
-                            load_agents_dir::is_built_in_agent(&agent_definition),
-                        )
-                    }),
-                // Maps to CC `AgentTool.tsx:875-880` `runAgentParams` on the
-                // sync branch: `isAsync: shouldRunAsync` is false here (the
-                // async branch returned earlier). The foreground
-                // background_task_id/background_signal pair only feeds the
-                // auto-background race, never the isAsync semantics.
-                is_async: false,
-                can_show_permission_prompts: None,
-                available_tools,
-                fork_context_messages,
-                preserve_tool_use_results: false,
-                transcript_subdir: None,
-                // CC `AgentTool.tsx:1133-1140`: the sync branch's override
-                // carries only `agentId` on top of the spread
-                // `...runAgentParams.override` (`:1135`), so the sync arm of
-                // runAgent.ts:524-528 shares the parent's controller.
-                //
-                // `:1136` `agentId: syncAgentId` verbatim — NOT the foreground
-                // registration's `taskId`, even though CC proves the two equal.
-                // Everything the run keys on this id
-                // (`run_agent.rs:640`/`:646`/`:717`/`:748`/`:1009`) has to land
-                // on the task the user can address afterwards.
-                r#override: run_agent::RunAgentOverride {
-                    system_prompt: system_prompt_override,
-                    agent_id: Some(sync_agent_id.as_str()),
-                    ..Default::default()
-                },
-                use_exact_tools,
-                allowed_tools: None,
-                worktree_path: worktree_path_for_run.as_deref(),
-                parent_tool_use_id: Some(&request.tool_use_id),
-                on_progress,
-                background_task_id: foreground_background_task_id.as_deref(),
-                content_replacement_state: None,
-                background_signal: foreground_background_signal,
-                on_message: None,
-                // Maps to CC `AgentTool.tsx:874` `runAgentParams.promptMessages`
-                // — AgentTool owns the construction and hands the SAME array to
-                // both the progress message above and the run, so the prompt the
-                // transcript shows is the prompt the agent receives.
-                prompt_messages: Some(prompt_messages),
-            })
-            .await;
-            if let Some(registration) = &foreground_registration {
-                if let Some(cancel) = &registration.cancel_auto_background {
-                    cancel.cancel();
-                }
-                crate::tasks::local_agent_task::unregister_agent_foreground(&registration.task_id);
-            }
-            // Maps to CC `AgentTool.tsx:1576-1583` — the sync branch's own
-            // release, which sits INSIDE the `finally` (`:1567-1593`) and so
-            // runs BEFORE `finalizeAgentTool` (`:1636`) and the handoff
-            // classifier (`:1642`), i.e. exactly here. `wasBackgrounded` is
-            // CC's `raceResult.type === 'background'` (`:1199`), which is this
-            // port's `RunAgentOutcome::Backgrounded`: dump state stays for the
-            // continuation that is still writing into it and clears it from
-            // `finish_async_agent_run`. See [`release_agent_scoped_state`].
-            let was_backgrounded =
-                matches!(run_result, Ok(run_agent::RunAgentOutcome::Backgrounded(_)));
-            release_agent_scoped_state(&sync_agent_id, !was_backgrounded);
-            match run_result {
-                Ok(run_agent::RunAgentOutcome::Completed(mut completed)) => {
-                    let worktree_result =
-                        cleanup_worktree_if_needed(worktree_info, cleanup_metadata);
-                    // CC `AgentTool.tsx:1642-1658`, sitting after the finally
-                    // block's cleanup (`:1576-1593`, mirrored by the worktree
-                    // cleanup above) and `finalizeAgentTool` (`:1636`, already
-                    // folded into `run_agent`'s Completed outcome): the
-                    // ordinary foreground completion runs the handoff
-                    // classifier and prepends its warning to the content the
-                    // model receives.
-                    apply_foreground_handoff_classifier(&mut completed, &run_context).await;
-                    crate::tool::ToolResult {
-                        data: crate::tool::ToolOutput::Agent(AgentOutput {
-                            status: "completed".to_string(),
-                            agent_id: Some(completed.agent_id),
-                            agent_type: Some(completed.agent_type),
-                            description: input_string(args, "description").map(ToOwned::to_owned),
-                            prompt: Some(prompt.to_string()),
-                            output_file: None,
-                            can_read_output_file: None,
-                            content: completed.content,
-                            total_tool_use_count: Some(completed.total_tool_use_count),
-                            total_duration_ms: Some(completed.total_duration_ms),
-                            total_tokens: Some(completed.total_tokens),
-                            teammate_id: None,
-                            model: None,
-                            name: None,
-                            color: None,
-                            tmux_session_name: None,
-                            tmux_window_name: None,
-                            tmux_pane_id: None,
-                            team_name: None,
-                            is_splitpane: None,
-                            plan_mode_required: None,
-                            worktree_path: worktree_result.worktree_path,
-                            worktree_branch: worktree_result.worktree_branch,
-                            usage: completed.usage,
-                            task_id: None,
-                            session_url: None,
-                        }),
-                        new_messages: Vec::new(),
-                    }
-                }
-                Ok(run_agent::RunAgentOutcome::Backgrounded(backgrounded)) => {
-                    continue_backgrounded_agent(
-                        backgrounded,
-                        &agent_definition,
+            // Maps to CC `:1064-1065` `return runWithAgentContext(
+            // syncAgentContext, () => wrapWithCwd(async () => { … }))`: the
+            // whole sync branch — progress, foreground registration, the run,
+            // the backgrounded continuation it may hand off to, worktree
+            // cleanup and the handoff classifier — runs as this agent and
+            // under its cwd override. The continuation re-enters the SAME
+            // context object (`:1214`); it receives it through the
+            // `AsyncContextSnapshot` it captures in here.
+            crate::utils::agent_context::run_with_agent_context(sync_agent_context, || {
+                wrap_with_cwd(cwd_override, async move {
+                    // CC `:1074` reads `runAgentParams.promptMessages` for the progress
+                    // row and `:1133` spreads the same object into `runAgent`, so both
+                    // come from the one plan. The fork ARM of that plan is unreachable
+                    // from here for the same reason — a fork only exists where
+                    // `forceAsync` returned above — but the plan is the same value
+                    // either way, so nothing here re-derives it.
+                    let AgentSpawnPlan {
+                        prompt_messages,
+                        system_prompt_override,
+                        available_tools,
+                        fork_context_messages,
+                        use_exact_tools,
+                        model_override: sync_model_override,
+                    } = spawn_plan;
+                    // CC `:1073-1094`, emitted before `registerAgentForeground(...)`.
+                    emit_initial_agent_progress(
+                        &prompt_messages,
                         prompt,
-                        input_string(args, "description").unwrap_or("agent task"),
-                        model_override,
-                        &run_context,
-                        worktree_info,
-                    )
-                }
-                Err(error) => {
-                    let _ = cleanup_worktree_if_needed(worktree_info, cleanup_metadata);
-                    agent_tool_error(format!("Agent execution failed: {error}"))
-                }
-            }
+                        &sync_agent_id,
+                        &request.tool_use_id,
+                        on_progress,
+                    );
+                    // CC `:1104` `if (!isBackgroundTasksDisabled)`, the module-level
+                    // constant.
+                    let foreground_registration = (!is_background_tasks_disabled()).then(|| {
+                        crate::tasks::local_agent_task::register_agent_foreground_with_store(
+                            crate::tasks::local_agent_task::RegisterAgentForegroundParams {
+                                // CC `:1106` `agentId: syncAgentId` — the registration
+                                // is keyed by the run's id, which is why its `taskId`
+                                // comes back as that same id.
+                                agent_id: sync_agent_id.clone(),
+                                description: input_string(args, "description")
+                                    .unwrap_or("agent task")
+                                    .to_string(),
+                                prompt: prompt.to_string(),
+                                selected_agent: agent_definition.clone(),
+                                auto_background_ms: get_auto_background_ms_for_agent_tool(),
+                                tool_use_id: Some(request.tool_use_id.clone()),
+                            },
+                            run_context
+                                .app_store
+                                .tasks_store
+                                .clone()
+                                .or_else(|| run_context.app_store.store.clone()),
+                        )
+                    });
+                    // Maps to CC `:1114` `foregroundTaskId = registration.taskId`, which
+                    // is `undefined` when background tasks are disabled (`:1098`,
+                    // `:1104`). Only the auto-background race and the progress mirror
+                    // read it; the RUN's id is `syncAgentId` either way (`:1136`), so
+                    // disabling background tasks does not rename the agent.
+                    let foreground_background_task_id = foreground_registration
+                        .as_ref()
+                        .map(|registration| registration.task_id.clone());
+                    let foreground_background_signal = foreground_registration
+                        .as_ref()
+                        .map(|registration| registration.background_signal.clone());
+                    let worktree_path_for_run = worktree_info
+                        .as_ref()
+                        .map(|info| info.worktree_path.clone());
+                    // Maps to: CC `AgentTool.tsx` foreground path registering
+                    // `registerAgentForeground(...)` before `runAgent(...)`, then
+                    // racing `backgroundSignal` against `runAgent(...)` iteration. If
+                    // background wins, `continue_backgrounded_agent(...)` takes over the
+                    // same LocalAgentTask and this call returns `async_launched`.
+                    let run_result = run_agent::run_agent(run_agent::RunAgentInput {
+                        agent_definition: &agent_definition,
+                        prompt,
+                        description: input_string(args, "description"),
+                        model_override: sync_model_override.as_deref(),
+                        context: &run_context,
+                        // Maps to: CC `AgentTool.tsx:881-886`.
+                        query_source: run_context.query_source_override.clone().unwrap_or_else(
+                            || {
+                                crate::utils::prompt_category::get_query_source_for_agent(
+                                    Some(agent_definition.agent_type.as_str()),
+                                    load_agents_dir::is_built_in_agent(&agent_definition),
+                                )
+                            },
+                        ),
+                        // Maps to CC `AgentTool.tsx:875-880` `runAgentParams` on the
+                        // sync branch: `isAsync: shouldRunAsync` is false here (the
+                        // async branch returned earlier). The foreground
+                        // background_task_id/background_signal pair only feeds the
+                        // auto-background race, never the isAsync semantics.
+                        is_async: false,
+                        can_show_permission_prompts: None,
+                        available_tools,
+                        fork_context_messages,
+                        preserve_tool_use_results: false,
+                        transcript_subdir: None,
+                        // CC `AgentTool.tsx:1133-1140`: the sync branch's override
+                        // carries only `agentId` on top of the spread
+                        // `...runAgentParams.override` (`:1135`), so the sync arm of
+                        // runAgent.ts:524-528 shares the parent's controller.
+                        //
+                        // `:1136` `agentId: syncAgentId` verbatim — NOT the foreground
+                        // registration's `taskId`, even though CC proves the two equal.
+                        // Everything the run keys on this id
+                        // (`run_agent.rs:640`/`:646`/`:717`/`:748`/`:1009`) has to land
+                        // on the task the user can address afterwards.
+                        r#override: run_agent::RunAgentOverride {
+                            system_prompt: system_prompt_override,
+                            agent_id: Some(sync_agent_id.as_str()),
+                            ..Default::default()
+                        },
+                        use_exact_tools,
+                        allowed_tools: None,
+                        worktree_path: worktree_path_for_run.as_deref(),
+                        parent_tool_use_id: Some(&request.tool_use_id),
+                        on_progress,
+                        background_task_id: foreground_background_task_id.as_deref(),
+                        content_replacement_state: None,
+                        background_signal: foreground_background_signal,
+                        on_message: None,
+                        // Maps to CC `AgentTool.tsx:874` `runAgentParams.promptMessages`
+                        // — AgentTool owns the construction and hands the SAME array to
+                        // both the progress message above and the run, so the prompt the
+                        // transcript shows is the prompt the agent receives.
+                        prompt_messages: Some(prompt_messages),
+                    })
+                    .await;
+                    if let Some(registration) = &foreground_registration {
+                        if let Some(cancel) = &registration.cancel_auto_background {
+                            cancel.cancel();
+                        }
+                        crate::tasks::local_agent_task::unregister_agent_foreground(
+                            &registration.task_id,
+                        );
+                    }
+                    // Maps to CC `AgentTool.tsx:1576-1583` — the sync branch's own
+                    // release, which sits INSIDE the `finally` (`:1567-1593`) and so
+                    // runs BEFORE `finalizeAgentTool` (`:1636`) and the handoff
+                    // classifier (`:1642`), i.e. exactly here. `wasBackgrounded` is
+                    // CC's `raceResult.type === 'background'` (`:1199`), which is this
+                    // port's `RunAgentOutcome::Backgrounded`: dump state stays for the
+                    // continuation that is still writing into it and clears it from
+                    // `finish_async_agent_run`. See [`release_agent_scoped_state`].
+                    let was_backgrounded =
+                        matches!(run_result, Ok(run_agent::RunAgentOutcome::Backgrounded(_)));
+                    release_agent_scoped_state(&sync_agent_id, !was_backgrounded);
+                    match run_result {
+                        Ok(run_agent::RunAgentOutcome::Completed(mut completed)) => {
+                            let worktree_result =
+                                cleanup_worktree_if_needed(worktree_info, cleanup_metadata);
+                            // CC `AgentTool.tsx:1642-1658`, sitting after the finally
+                            // block's cleanup (`:1576-1593`, mirrored by the worktree
+                            // cleanup above) and `finalizeAgentTool` (`:1636`, already
+                            // folded into `run_agent`'s Completed outcome): the
+                            // ordinary foreground completion runs the handoff
+                            // classifier and prepends its warning to the content the
+                            // model receives.
+                            apply_foreground_handoff_classifier(&mut completed, &run_context).await;
+                            crate::tool::ToolResult {
+                                data: crate::tool::ToolOutput::Agent(AgentOutput {
+                                    status: "completed".to_string(),
+                                    agent_id: Some(completed.agent_id),
+                                    agent_type: Some(completed.agent_type),
+                                    description: input_string(args, "description")
+                                        .map(ToOwned::to_owned),
+                                    prompt: Some(prompt.to_string()),
+                                    output_file: None,
+                                    can_read_output_file: None,
+                                    content: completed.content,
+                                    total_tool_use_count: Some(completed.total_tool_use_count),
+                                    total_duration_ms: Some(completed.total_duration_ms),
+                                    total_tokens: Some(completed.total_tokens),
+                                    teammate_id: None,
+                                    model: None,
+                                    name: None,
+                                    color: None,
+                                    tmux_session_name: None,
+                                    tmux_window_name: None,
+                                    tmux_pane_id: None,
+                                    team_name: None,
+                                    is_splitpane: None,
+                                    plan_mode_required: None,
+                                    worktree_path: worktree_result.worktree_path,
+                                    worktree_branch: worktree_result.worktree_branch,
+                                    usage: completed.usage,
+                                    task_id: None,
+                                    session_url: None,
+                                }),
+                                new_messages: Vec::new(),
+                            }
+                        }
+                        Ok(run_agent::RunAgentOutcome::Backgrounded(backgrounded)) => {
+                            continue_backgrounded_agent(
+                                backgrounded,
+                                &agent_definition,
+                                prompt,
+                                input_string(args, "description").unwrap_or("agent task"),
+                                model_override,
+                                &run_context,
+                                worktree_info,
+                            )
+                        }
+                        Err(error) => {
+                            let _ = cleanup_worktree_if_needed(worktree_info, cleanup_metadata);
+                            agent_tool_error(format!("Agent execution failed: {error}"))
+                        }
+                    }
+                })
+            })
+            .await
         })
     }
 
@@ -3931,6 +3995,736 @@ mod tests {
         );
 
         crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
+    }
+
+    // ─── Agent cwd end-to-end fixtures ───────────────────────────────────────
+    //
+    // The tests below drive real agent runs — AgentTool's sync and async
+    // branches, the backgrounded continuation, resume — against a local
+    // stand-in for the Messages endpoint, and read what the agent's tools saw
+    // through two channels: Bash `pwd` (the spawn directory, which comes from
+    // `ToolUseContext.cwd_override`) and the `CwdProbe` test tool (the
+    // `utils::cwd` task-local and agent context, read inside the tool). A
+    // capture missed on the way to a tool also trips the tool-execution
+    // consistency check, which turns into a tool error, never a hang.
+
+    const AGENT_CWD_PROMPT: &str = "AGENT_CWD_E2E_PROMPT";
+    const AGENT_CWD_BASH_ID: &str = "toolu_agent_cwd_pwd";
+    const AGENT_CWD_PROBE_ID: &str = "toolu_agent_cwd_probe";
+
+    struct AgentCwdFixture {
+        root: std::path::PathBuf,
+        project: std::path::PathBuf,
+        probe: String,
+        bodies: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+        server: tokio::task::JoinHandle<()>,
+        _env: Vec<EnvVarGuard>,
+        _project_dir: crate::utils::test_env::PinnedProjectDir,
+    }
+
+    impl Drop for AgentCwdFixture {
+        fn drop(&mut self) {
+            self.server.abort();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl AgentCwdFixture {
+        /// A fresh project directory pinned as the main thread's cwd, and a
+        /// model that answers the first request carrying
+        /// [`AGENT_CWD_PROMPT`] (and no `tool_result`) with a Bash `pwd` and
+        /// a probe tool_use, and every other request — continuations and side
+        /// queries alike — with text. The caller holds `TEST_ENV_LOCK`.
+        async fn start(background_self: bool) -> Self {
+            crate::utils::tls_provider::install_crypto_provider();
+            // As in production: detached work (background agents, plugin
+            // loading, `void` hooks) has a published process runtime.
+            crate::utils::process_runtime::initialize_test_process_runtime();
+            let root = std::env::temp_dir().join(format!(
+                "cometix-agent-cwd-e2e-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            // Canonical, so the shell's `pwd` and the paths given agree on
+            // macOS (`/var` → `/private/var`).
+            let root = root.canonicalize().unwrap();
+            let project = root.join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            let project_dir = crate::utils::test_env::PinnedProjectDir::at(&project);
+            let probe = format!("agent-cwd-{}", uuid::Uuid::new_v4().simple());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let env = [
+                ("ANTHROPIC_BASE_URL", format!("http://{address}")),
+                ("ANTHROPIC_API_KEY", "sk-ant-test-agent-cwd".to_string()),
+                ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1".to_string()),
+                ("DISABLE_AUTO_COMPACT", "1".to_string()),
+                ("NODE_ENV", String::new()),
+            ]
+            .iter()
+            .map(|(key, value)| EnvVarGuard::set(*key, value))
+            .collect();
+            let tool_uses = vec![
+                (
+                    AGENT_CWD_BASH_ID,
+                    "Bash",
+                    serde_json::json!({"command": "pwd", "description": "Print working directory"}),
+                ),
+                (
+                    AGENT_CWD_PROBE_ID,
+                    crate::services::tools::tool_execution::CWD_PROBE_AGENT_TOOL_NAME,
+                    serde_json::json!({"probe": probe, "background_self": background_self}),
+                ),
+            ];
+            let (body_tx, bodies) = tokio::sync::mpsc::unbounded_channel();
+            let server = tokio::spawn(serve_agent_cwd_model(listener, tool_uses, body_tx));
+            Self {
+                root,
+                project,
+                probe,
+                bodies,
+                server,
+                _env: env,
+                _project_dir: project_dir,
+            }
+        }
+
+        fn dir(&self, name: &str) -> std::path::PathBuf {
+            let dir = self.root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        /// A main-thread parent context that can run `general-purpose`
+        /// agents whose pool holds the probe, with Bash `pwd` and the probe
+        /// allowed so no prompt is needed.
+        fn context(&self) -> crate::tool::ToolUseContext {
+            let mut context = context_with_agent_definitions(vec![
+                crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent(),
+            ])
+            .with_main_loop_model("claude-sonnet-4-6")
+            .with_mcp_state(crate::state::app_state_store::McpState {
+                tools: vec![crate::services::tools::tool_execution::cwd_probe_agent_tool()],
+                ..Default::default()
+            });
+            context.tool_permission_context.always_allow_rules.insert(
+                crate::types::permissions::PermissionRuleSource::Session,
+                vec![
+                    crate::types::permissions::PermissionRuleValue::new(
+                        "Bash",
+                        Some("pwd".to_string()),
+                    ),
+                    crate::types::permissions::PermissionRuleValue::new(
+                        crate::services::tools::tool_execution::CWD_PROBE_AGENT_TOOL_NAME,
+                        None,
+                    ),
+                ],
+            );
+            context
+        }
+
+        fn agent_request(
+            &self,
+            extra: serde_json::Value,
+        ) -> crate::types::permissions::PermissionRequest {
+            let mut input = serde_json::json!({
+                "description": "agent cwd",
+                "prompt": AGENT_CWD_PROMPT,
+                "subagent_type": "general-purpose",
+            });
+            for (key, value) in extra.as_object().into_iter().flatten() {
+                input[key] = value.clone();
+            }
+            crate::utils::permissions::permissions::mock_permission_request_with_input(
+                "perm-agent-cwd".to_string(),
+                "toolu_agent_cwd".to_string(),
+                "Agent".to_string(),
+                "agent cwd".to_string(),
+                input,
+                crate::types::permissions::PermissionMode::Default,
+            )
+        }
+
+        /// The probe's `call` rows, in order.
+        fn probe_calls(&self) -> Vec<crate::services::tools::tool_execution::CwdProbeRow> {
+            crate::services::tools::tool_execution::cwd_probe_rows(&self.probe)
+                .into_iter()
+                .filter(|row| row.phase == "call")
+                .collect()
+        }
+
+        /// The Bash results the model has been sent so far.
+        fn bash_results(&mut self) -> Vec<String> {
+            let mut results = Vec::new();
+            while let Ok(body) = self.bodies.try_recv() {
+                for message in body["messages"].as_array().into_iter().flatten() {
+                    for block in message["content"].as_array().into_iter().flatten() {
+                        if block["type"] == "tool_result"
+                            && block["tool_use_id"] == AGENT_CWD_BASH_ID
+                        {
+                            results.push(block["content"].to_string());
+                        }
+                    }
+                }
+            }
+            results
+        }
+    }
+
+    /// The stand-in model server behind [`AgentCwdFixture`]. A connection
+    /// that closes before a full request arrives is skipped.
+    async fn serve_agent_cwd_model(
+        listener: tokio::net::TcpListener,
+        tool_uses: Vec<(&'static str, &'static str, serde_json::Value)>,
+        bodies: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<serde_json::Value> {
+            let mut request = Vec::new();
+            let header_end = loop {
+                let mut buffer = [0; 4096];
+                let count = stream.read(&mut buffer).await.ok()?;
+                if count == 0 {
+                    return None;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_string();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while request.len() - header_end < length {
+                let mut buffer = [0; 4096];
+                let count = stream.read(&mut buffer).await.ok()?;
+                if count == 0 {
+                    return None;
+                }
+                request.extend_from_slice(&buffer[..count]);
+            }
+            Some(
+                serde_json::from_slice(&request[header_end..header_end + length])
+                    .unwrap_or(serde_json::Value::Null),
+            )
+        }
+
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Some(body) = read_request(&mut stream).await else {
+                continue;
+            };
+            let wire = body.to_string();
+            let wants_tool_use =
+                wire.contains(AGENT_CWD_PROMPT) && !wire.contains("\"tool_result\"");
+            let streamed = body["stream"].as_bool() == Some(true);
+            let _ = bodies.send(body);
+            let response = if !streamed {
+                let message = serde_json::json!({
+                    "id": "msg_agent_cwd_side", "type": "message", "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "Done."}],
+                    "stop_reason": "end_turn", "stop_sequence": null,
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                })
+                .to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
+                    message.len()
+                )
+            } else {
+                let mut events = vec![
+                    serde_json::json!({"type":"message_start","message":{"id":"msg_agent_cwd","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                ];
+                let stop_reason = if wants_tool_use {
+                    for (index, (id, name, input)) in tool_uses.iter().enumerate() {
+                        events.push(serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}}));
+                        events.push(serde_json::json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":input.to_string()}}));
+                        events.push(serde_json::json!({"type":"content_block_stop","index":index}));
+                    }
+                    "tool_use"
+                } else {
+                    events.push(serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}));
+                    events.push(serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}));
+                    events.push(serde_json::json!({"type":"content_block_stop","index":0}));
+                    "end_turn"
+                };
+                events.push(serde_json::json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":null},"usage":{"output_tokens":2}}));
+                events.push(serde_json::json!({"type":"message_stop"}));
+                let sse = events
+                    .iter()
+                    .map(|event| {
+                        format!(
+                            "event: {}\ndata: {}\n\n",
+                            event["type"].as_str().unwrap(),
+                            event
+                        )
+                    })
+                    .collect::<String>();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                )
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    }
+
+    /// The `<task-notification>` a background agent run ends with — CC's
+    /// terminal event for every outcome (completed, failed, killed) — read
+    /// from the command queue on each queue change.
+    async fn wait_for_task_notification(
+        queue_changes: &async_channel::Receiver<()>,
+        task_id: &str,
+    ) -> String {
+        let id_tag = format!("<task-id>{task_id}</task-id>");
+        loop {
+            if let Some(command) = crate::utils::message_queue_manager::get_command_queue_snapshot()
+                .into_iter()
+                .find(|command| {
+                    command.mode == "task-notification" && command.value.contains(&id_tag)
+                })
+            {
+                return command.value;
+            }
+            queue_changes
+                .recv()
+                .await
+                .expect("the command queue subscription stays open");
+        }
+    }
+
+    fn async_launched_agent_id(result: &crate::tool::ToolResult) -> String {
+        match &result.data {
+            crate::tool::ToolOutput::Agent(output) if output.status == "async_launched" => output
+                .agent_id
+                .clone()
+                .expect("an async launch reports its agent id"),
+            crate::tool::ToolOutput::Agent(output) => {
+                panic!("expected async_launched, got {}", output.status)
+            }
+            crate::tool::ToolOutput::Composed { content, .. } => panic!("agent failed: {content}"),
+            _ => panic!("unexpected AgentTool output"),
+        }
+    }
+
+    /// The sync branch: CC wraps it in `runWithAgentContext(syncAgentContext,
+    /// () => wrapWithCwd(async () => …))` (`AgentTool.tsx:1064-1065`) for
+    /// `cwdOverridePath = cwd ?? worktreeInfo?.worktreePath` (`:915`). The
+    /// subagent's tools run on its query thread or a tool worker, two thread
+    /// boundaries below `call`.
+    ///
+    /// What each channel proves: Bash `pwd` shows the context field reached
+    /// the tool (Bash's spawn directory comes from it); the probe shows the
+    /// `utils::cwd` task-local and the sync agent context reached it; and the
+    /// tool-execution consistency check guards the task-local for Bash too.
+    /// It does not reach the orchestration gate's worker threads, which only
+    /// the non-streaming path uses (`tool_orchestration` tests cover those).
+    ///
+    /// The explicit-`cwd` arm is used because it needs no git repository; the
+    /// worktree arm feeds the same `cwdOverridePath` (pinned by
+    /// `cwd_override_matches_official_explicit_cwd_over_worktree_precedence`).
+    /// CC's external build strips `cwd` from the schema (`AgentTool.tsx:241-243`,
+    /// KAIROS only); this calls `call` directly, past the schema.
+    ///
+    /// The subagent's Bash runs with `preventCwdChanges` (`BashTool.tsx:876-877`),
+    /// so its `pwd` in another directory must leave the main thread's cwd
+    /// state where it was.
+    #[tokio::test]
+    async fn sync_agent_with_explicit_cwd_runs_its_tools_in_that_directory() {
+        use crate::tool::ToolCall;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // The sync branch, with no foreground registration racing it.
+        let _no_background = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+        let mut fixture = AgentCwdFixture::start(false).await;
+        let agent_cwd = fixture.dir("agent-cwd");
+        let request =
+            fixture.agent_request(serde_json::json!({"cwd": agent_cwd.display().to_string()}));
+
+        let result = AgentTool
+            .call(
+                &request.input,
+                &request,
+                &fixture.context(),
+                None,
+                None,
+                None,
+            )
+            .await;
+
+        let agent_id = match &result.data {
+            crate::tool::ToolOutput::Agent(output) if output.status == "completed" => output
+                .agent_id
+                .clone()
+                .expect("a completed run reports its id"),
+            crate::tool::ToolOutput::Agent(output) => panic!("unexpected status {}", output.status),
+            crate::tool::ToolOutput::Composed { content, .. } => panic!("agent failed: {content}"),
+            _ => panic!("unexpected AgentTool output"),
+        };
+        let bash = fixture.bash_results();
+        assert!(
+            bash.iter()
+                .any(|result| result.contains(&agent_cwd.display().to_string())),
+            "{bash:?}"
+        );
+        let calls = fixture.probe_calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].cwd, agent_cwd);
+        assert_eq!(calls[0].agent_id.as_deref(), Some(agent_id.as_str()));
+        assert_eq!(crate::bootstrap::state::get_cwd_state(), fixture.project);
+    }
+
+    /// The async branch: CC `:999-1001` `void runWithAgentContext(
+    /// asyncAgentContext, () => wrapWithCwd(() => runAsyncAgentLifecycle(…)))`.
+    /// Two launches from inside a parent agent's scope (its cwd override and
+    /// agent context entered, as the parent's own lifecycle would have):
+    /// - with an explicit `cwd`, the lifecycle runs under that override
+    ///   (`wrapWithCwd`), shadowing the parent's;
+    /// - without one, ALS hands the `void` the parent's override, and the
+    ///   lifecycle runs there (the snapshot captured before `Handle::spawn`).
+    /// Both run as their own agent context. Completion is awaited on each
+    /// run's `<task-notification>`.
+    #[tokio::test]
+    async fn background_agents_run_their_tools_in_their_own_or_the_inherited_directory() {
+        use crate::tool::ToolCall;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let mut fixture = AgentCwdFixture::start(false).await;
+        let parent_cwd = fixture.dir("parent-cwd");
+        let explicit_cwd = fixture.dir("explicit-cwd");
+        let queue_changes = crate::utils::message_queue_manager::subscribe_to_command_queue();
+        let parent_context = fixture
+            .context()
+            .with_cwd_override(Some(parent_cwd.clone()));
+        let explicit_request = fixture.agent_request(serde_json::json!({
+            "run_in_background": true,
+            "cwd": explicit_cwd.display().to_string(),
+        }));
+        let inherited_request =
+            fixture.agent_request(serde_json::json!({"run_in_background": true}));
+        let parent = crate::utils::agent_context::subagent_spawn_context(
+            "aparent0000000001",
+            "general-purpose",
+            true,
+            None,
+        );
+
+        let (explicit_id, inherited_id) =
+            crate::utils::agent_context::run_with_agent_context(parent, || {
+                crate::utils::cwd::run_with_cwd_override(parent_cwd.clone(), async {
+                    let explicit = AgentTool
+                        .call(
+                            &explicit_request.input,
+                            &explicit_request,
+                            &parent_context,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                    let inherited = AgentTool
+                        .call(
+                            &inherited_request.input,
+                            &inherited_request,
+                            &parent_context,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                    (
+                        async_launched_agent_id(&explicit),
+                        async_launched_agent_id(&inherited),
+                    )
+                })
+            })
+            .await;
+        for id in [&explicit_id, &inherited_id] {
+            let notification = wait_for_task_notification(&queue_changes, id).await;
+            assert!(
+                notification.contains("<status>completed</status>"),
+                "{notification}"
+            );
+        }
+
+        let calls = fixture.probe_calls();
+        let seen_by = |id: &str| {
+            calls
+                .iter()
+                .filter(|row| row.agent_id.as_deref() == Some(id))
+                .map(|row| row.cwd.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            seen_by(&explicit_id),
+            vec![explicit_cwd.clone()],
+            "{calls:?}"
+        );
+        assert_eq!(
+            seen_by(&inherited_id),
+            vec![parent_cwd.clone()],
+            "{calls:?}"
+        );
+        let bash = fixture.bash_results();
+        for dir in [&explicit_cwd, &parent_cwd] {
+            assert!(
+                bash.iter()
+                    .any(|result| result.contains(&dir.display().to_string())),
+                "{bash:?}"
+            );
+        }
+    }
+
+    /// The sync branch backgrounded mid-run: CC `:1214` continues it with
+    /// `void runWithAgentContext(syncAgentContext, …)` from inside the sync
+    /// branch's `wrapWithCwd`, so the continuation keeps the agent's cwd
+    /// override and runs as the SAME context object (one `invocationEmitted`
+    /// for both phases). The probe backgrounds the task from inside the
+    /// foreground run; the continuation re-runs `runAgent` from the original
+    /// prompt (`:1239-1246`) and calls the probe again.
+    ///
+    /// `consumeInvokingRequestId` itself cannot be observed here — this
+    /// port's `AssistantMessage` carries no request id, so the sync context's
+    /// `invokingRequestId` is empty — so object identity is what is checked;
+    /// `agent_context` tests pin that one object consumes once.
+    #[tokio::test]
+    async fn backgrounded_sync_agent_continues_in_its_directory_as_the_same_agent_context() {
+        use crate::tool::ToolCall;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        // Keep `forceAsync` (`:812`, the fork gate) off so the sync branch runs.
+        let _fork_veto = fork_subagent::fork_veto_environment();
+        let mut fixture = AgentCwdFixture::start(true).await;
+        let agent_cwd = fixture.dir("agent-cwd");
+        let queue_changes = crate::utils::message_queue_manager::subscribe_to_command_queue();
+        let request =
+            fixture.agent_request(serde_json::json!({"cwd": agent_cwd.display().to_string()}));
+
+        let result = AgentTool
+            .call(
+                &request.input,
+                &request,
+                &fixture.context(),
+                None,
+                None,
+                None,
+            )
+            .await;
+        let agent_id = async_launched_agent_id(&result);
+        let notification = wait_for_task_notification(&queue_changes, &agent_id).await;
+        assert!(
+            notification.contains("<status>completed</status>"),
+            "{notification}"
+        );
+
+        let calls = fixture.probe_calls();
+        assert_eq!(
+            calls.len(),
+            2,
+            "foreground call, then the continuation's: {calls:?}"
+        );
+        for call in &calls {
+            assert_eq!(call.cwd, agent_cwd);
+            assert_eq!(call.agent_id.as_deref(), Some(agent_id.as_str()));
+        }
+        let (foreground, continuation) = (
+            calls[0]
+                .agent_store
+                .as_ref()
+                .expect("foreground agent context"),
+            calls[1]
+                .agent_store
+                .as_ref()
+                .expect("continuation agent context"),
+        );
+        assert!(foreground.is_same_object(continuation));
+        let bash = fixture.bash_results();
+        assert!(
+            bash.iter()
+                .any(|result| result.contains(&agent_cwd.display().to_string())),
+            "{bash:?}"
+        );
+    }
+
+    /// Resume: CC `resumeAgent.ts:227-231` `void runWithAgentContext(
+    /// asyncAgentContext, () => wrapWithCwd(() => runAsyncAgentLifecycle(…)))`
+    /// with `resumedWorktreePath` read from the agent's metadata (`:80-97`).
+    /// The transcript and metadata are written the way a finished worktree
+    /// run leaves them; the resumed run's tools must run in the worktree.
+    #[tokio::test]
+    async fn resumed_agent_runs_its_tools_in_the_restored_worktree() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        struct PersistenceRestore(bool);
+        impl Drop for PersistenceRestore {
+            fn drop(&mut self) {
+                crate::bootstrap::state::set_session_persistence_disabled(self.0);
+            }
+        }
+        let _persistence =
+            PersistenceRestore(crate::bootstrap::state::is_session_persistence_disabled());
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        let mut fixture = AgentCwdFixture::start(false).await;
+        let _projects =
+            crate::utils::session_storage::set_test_projects_dir_override(fixture.dir("projects"));
+        let worktree = fixture.dir("worktree");
+        let agent_id = run_agent::create_agent_id(None);
+        let earlier_run = vec![
+            crate::types::message::Message::User(crate::types::message::UserMessage {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![crate::types::message::UserContent::Text(
+                    "inspect the worktree".to_string(),
+                )],
+                is_compact_summary: false,
+                plan_content: None,
+                image_paste_ids: None,
+                is_visible_in_transcript_only: false,
+                mcp_meta: None,
+                source_tool_assistant_uuid: None,
+                permission_mode: None,
+                origin: None,
+                summarize_metadata: None,
+            }),
+            crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![crate::types::message::AssistantContent::Text(
+                    "inspected".to_string(),
+                )],
+                model: Some("claude-sonnet-4-6".to_string()),
+                stop_reason: Some(crate::types::message::StopReason::EndTurn),
+                usage: None,
+            }),
+        ];
+        crate::utils::session_storage::record_typed_sidechain_transcript(
+            &earlier_run,
+            &agent_id,
+            None,
+            &worktree,
+        )
+        .expect("sidechain transcript write");
+        crate::utils::session_storage::write_agent_metadata(
+            &agent_id,
+            &crate::utils::session_storage::AgentMetadata {
+                agent_type: "general-purpose".to_string(),
+                worktree_path: Some(worktree.display().to_string()),
+                description: Some("agent cwd".to_string()),
+            },
+        )
+        .expect("agent metadata write");
+        crate::utils::session_storage::flush_session_storage()
+            .await
+            .expect("session storage flush");
+        let queue_changes = crate::utils::message_queue_manager::subscribe_to_command_queue();
+
+        let resumed =
+            resume_agent::resume_agent_background(resume_agent::ResumeAgentBackgroundParams {
+                agent_id: &agent_id,
+                prompt: AGENT_CWD_PROMPT,
+                tool_use_context: &fixture.context(),
+                invoking_request_id: None,
+            })
+            .await
+            .expect("resume starts");
+        assert_eq!(resumed.agent_id, agent_id);
+        let notification = wait_for_task_notification(&queue_changes, &agent_id).await;
+        assert!(
+            notification.contains("<status>completed</status>"),
+            "{notification}"
+        );
+
+        let calls = fixture.probe_calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].cwd, worktree);
+        assert_eq!(calls[0].agent_id.as_deref(), Some(agent_id.as_str()));
+        let bash = fixture.bash_results();
+        assert!(
+            bash.iter()
+                .any(|result| result.contains(&worktree.display().to_string())),
+            "{bash:?}"
+        );
+    }
+
+    /// A foreground child started from inside a parent agent (here the
+    /// parent's scopes are entered directly, as a background parent's
+    /// lifecycle enters them): CC's child enters its own
+    /// `runWithAgentContext(syncAgentContext)` (`:1064`), so `getAgentContext()`
+    /// in the child's tools is the CHILD's, while it inherits the parent's cwd
+    /// override through ALS because it has none of its own. The parent's
+    /// scope is unchanged afterwards.
+    ///
+    /// AgentTool is called directly: in CC's external build subagents cannot
+    /// reach it (`ALL_AGENT_DISALLOWED_TOOLS`), the internal build lets sync
+    /// subagents nest.
+    #[tokio::test]
+    async fn nested_foreground_agent_runs_as_its_own_agent_in_the_inherited_directory() {
+        use crate::tool::ToolCall;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _no_background = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+        let fixture = AgentCwdFixture::start(false).await;
+        let parent_cwd = fixture.dir("parent-cwd");
+        let parent_context = fixture
+            .context()
+            .with_cwd_override(Some(parent_cwd.clone()));
+        let request = fixture.agent_request(serde_json::json!({}));
+        let parent = crate::utils::agent_context::subagent_spawn_context(
+            "aparent0000000002",
+            "general-purpose",
+            true,
+            None,
+        );
+
+        let (result, parent_store, parent_after) =
+            crate::utils::agent_context::run_with_agent_context(parent, || {
+                crate::utils::cwd::run_with_cwd_override(parent_cwd.clone(), async {
+                    let parent_store = crate::utils::agent_context::AGENT_CONTEXT
+                        .try_with(Clone::clone)
+                        .expect("parent scope");
+                    let result = AgentTool
+                        .call(&request.input, &request, &parent_context, None, None, None)
+                        .await;
+                    let parent_after = crate::utils::agent_context::get_agent_context()
+                        .map(|context| context.agent_id().to_string());
+                    (result, parent_store, parent_after)
+                })
+            })
+            .await;
+
+        let child_id = match &result.data {
+            crate::tool::ToolOutput::Agent(output) if output.status == "completed" => output
+                .agent_id
+                .clone()
+                .expect("a completed run reports its id"),
+            crate::tool::ToolOutput::Agent(output) => panic!("unexpected status {}", output.status),
+            crate::tool::ToolOutput::Composed { content, .. } => panic!("agent failed: {content}"),
+            _ => panic!("unexpected AgentTool output"),
+        };
+        assert_ne!(child_id, "aparent0000000002");
+        let calls = fixture.probe_calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].agent_id.as_deref(), Some(child_id.as_str()));
+        assert_eq!(calls[0].cwd, parent_cwd);
+        assert!(
+            !calls[0]
+                .agent_store
+                .as_ref()
+                .expect("child agent context")
+                .is_same_object(&parent_store)
+        );
+        assert_eq!(parent_after.as_deref(), Some("aparent0000000002"));
     }
 
     #[test]

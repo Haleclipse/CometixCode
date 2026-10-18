@@ -24,7 +24,12 @@
 //! before `main.rs::run()` ever executes, so it must publish its own). Detached
 //! work that must outlive the spawning turn asks for
 //! [`runtime_handle_for_detached_work`].
+//!
+//! [`AsyncContextSnapshot`] lives here too: it is the A5 transport for the
+//! `AsyncLocalStorage` stores across the same thread/runtime/task boundaries
+//! this module's A2/A3/A4 choices create.
 
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
@@ -66,6 +71,157 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
     })
 }
 
+/// The `AsyncLocalStorage` stores of the current async context, captured on
+/// the spawning side of a boundary and re-entered on the far side.
+///
+/// Rust-only transport with no CC counterpart. Classification per PORTING.md
+/// § "Node-async → tokio": **forced (A5)**. Node's `AsyncLocalStorage`
+/// follows every async continuation of the `run` that entered it — awaits,
+/// timers, and `void`-detached promises alike (AgentTool.tsx:994-998: "ALS
+/// context is captured at invocation time — when this `void` fires — and
+/// survives every await inside. No capture/restore needed"). A
+/// `tokio::task_local!` is thread-local backed: it is visible only while the
+/// future that entered it is polled, or a `sync_scope` closure runs, on the
+/// current thread. `std::thread::spawn`, a fresh runtime, `spawn_blocking`
+/// and `Handle::spawn` all start with no store, so each such boundary that a
+/// CC store crosses must capture here and re-enter there. A2 (per-query
+/// thread + runtime) and A4 (`block_on_from_sync`'s scratch thread) add
+/// boundaries; A3 detach adds `Handle::spawn` ones.
+///
+/// One snapshot carries every store, so a boundary is written once and a new
+/// store is registered once (here) instead of at every boundary — the
+/// per-store hand carries had already left `AGENT_CONTEXT` un-re-entered
+/// across `spawn_query` and the tool workers:
+/// - `TEAMMATE_CONTEXT` — CC `utils/teammateContext.ts` `teammateContextStorage`
+/// - `AGENT_CONTEXT` — CC `utils/agentContext.ts` `agentContextStorage`
+///   (the shared object, see its doc)
+/// - `CWD_OVERRIDE` — CC `utils/cwd.ts` `cwdOverrideStorage`
+///
+/// The rule is that a capture goes wherever CC's store propagates, whether or
+/// not anything on the far side reads it today. The boundaries that do so:
+/// the query actor (`query.rs#spawn_query`, `run_query_once_blocking`), the
+/// tool workers (`streaming_tool_executor.rs`, `tool_orchestration.rs`), case
+/// 2 of [`block_on_from_sync`] and its borrowed-future twin for async
+/// `canUseTool` callbacks (`hooks/use_can_use_tool.rs`), the
+/// `spawn_blocking` handoffs on an agent's path (`run_agent.rs`, the
+/// `spawn_query` handoff in `query_engine.rs`, the teammate system prompt in
+/// `in_process_runner.rs`), the AgentTool background launch / backgrounded
+/// continuation / resume `Handle::spawn`s, the in-process teammate start, and
+/// the `void` / microtask / `setImmediate` work scheduled from inside an
+/// agent's chain (InstructionsLoaded and elicitation Notification hooks, the
+/// remote plan snapshot from ExitPlanMode and `normalizeToolInput`, the
+/// auto-mode dump, the channel permission relay, Read's skill-directory
+/// loader, in-process MCP transport deliveries, the queued-permission
+/// recheck).
+///
+/// Not used where CC runs outside any agent chain and reads the global state:
+/// UI rendering, event callbacks, file watchers. The CwdChanged hook is a
+/// Promise continuation inside the caller's chain in CC (`Shell.ts:385-409`),
+/// but only the main thread reaches it — `preventCwdChanges = !isMainThread`
+/// (`BashTool.tsx:876-877`) — and the main thread has no store, so not
+/// capturing there is equivalent.
+///
+/// Limitation, and a review rejection item: inside a dedicated runtime
+/// entered with [`Self::sync_scope`], a task `tokio::spawn`ed locally reads
+/// the thread's base value — the one `sync_scope` set — not the value of a
+/// nested `scope` active at the moment of the spawn (tokio swaps a scoped
+/// value in only while its own future is polled). A local spawn made under a
+/// nested scope (a nested agent's override, say) must therefore be written as
+/// `tokio::spawn(AsyncContextSnapshot::capture().scope(future))`.
+///
+/// A store absent at capture stays absent: [`Self::scope`] and
+/// [`Self::sync_scope`] enter only what was present, which on a fresh thread
+/// or task is exactly "nothing".
+#[derive(Clone, Debug, Default)]
+pub struct AsyncContextSnapshot {
+    teammate_context: Option<crate::utils::teammate_context::TeammateContext>,
+    agent_context: Option<crate::utils::agent_context::SharedAgentContext>,
+    cwd_override: Option<PathBuf>,
+}
+
+impl AsyncContextSnapshot {
+    /// The stores visible on the current thread right now (CC
+    /// `AsyncLocalStorage.getStore()` for each).
+    pub fn capture() -> Self {
+        Self {
+            teammate_context: crate::utils::teammate_context::TEAMMATE_CONTEXT
+                .try_with(Clone::clone)
+                .ok(),
+            agent_context: crate::utils::agent_context::AGENT_CONTEXT
+                .try_with(Clone::clone)
+                .ok(),
+            cwd_override: crate::utils::cwd::CWD_OVERRIDE
+                .try_with(PathBuf::clone)
+                .ok(),
+        }
+    }
+
+    /// Re-enter the captured stores for the duration of `future`
+    /// (`AsyncLocalStorage.run(store, fn)` for each). For a future handed to
+    /// another task, e.g. `Handle::spawn`.
+    ///
+    /// Built from `Either` layers rather than `async` blocks: each optional
+    /// layer then costs a discriminant, not another copy of `future` (an
+    /// `async` block holding `future` and awaiting a scope around it can
+    /// store it twice), which matters for an agent's whole lifecycle.
+    pub fn scope<F>(self, future: F) -> impl std::future::Future<Output = F::Output>
+    where
+        F: std::future::Future,
+    {
+        use futures::future::Either;
+        let Self {
+            teammate_context,
+            agent_context,
+            cwd_override,
+        } = self;
+        let future = match cwd_override {
+            Some(cwd) => Either::Left(crate::utils::cwd::CWD_OVERRIDE.scope(cwd, future)),
+            None => Either::Right(future),
+        };
+        let future = match agent_context {
+            Some(store) => {
+                Either::Left(crate::utils::agent_context::AGENT_CONTEXT.scope(store, future))
+            }
+            None => Either::Right(future),
+        };
+        match teammate_context {
+            Some(context) => Either::Left(
+                crate::utils::teammate_context::TEAMMATE_CONTEXT.scope(context, future),
+            ),
+            None => Either::Right(future),
+        }
+    }
+
+    /// Re-enter the captured stores around a synchronous body on the current
+    /// thread. Wrapping a dedicated `current_thread` runtime's `block_on` in
+    /// it reaches every task that runtime polls — the root future and
+    /// anything it `tokio::spawn`s locally — which is as close as tokio gets
+    /// to ALS reaching every continuation. Those local tasks see these
+    /// values, never a nested scope's; see the limitation on
+    /// [`AsyncContextSnapshot`].
+    pub fn sync_scope<T>(self, body: impl FnOnce() -> T) -> T {
+        let Self {
+            teammate_context,
+            agent_context,
+            cwd_override,
+        } = self;
+        let body = move || match cwd_override {
+            Some(cwd) => crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd, body),
+            None => body(),
+        };
+        let body = move || match agent_context {
+            Some(store) => crate::utils::agent_context::AGENT_CONTEXT.sync_scope(store, body),
+            None => body(),
+        };
+        match teammate_context {
+            Some(context) => {
+                crate::utils::teammate_context::TEAMMATE_CONTEXT.sync_scope(context, body)
+            }
+            None => body(),
+        }
+    }
+}
+
 /// Run an async future to completion from SYNC code that may already be inside
 /// a runtime. The one safe shape for this port's sync bridges.
 ///
@@ -89,8 +245,14 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 ///    progressing while this thread blocks.
 /// 2. Ambient CURRENT-thread runtime — blocking the only thread would deadlock
 ///    and `block_in_place` would panic, so the future is handed to a scratch
-///    thread with its own runtime and this thread waits on the join.
+///    thread with its own runtime and this thread waits on the join. The
+///    scratch thread is a new thread, so the caller's `AsyncLocalStorage`
+///    stores travel with the future ([`AsyncContextSnapshot`]); in CC the
+///    awaited work is a plain continuation and sees them.
 /// 3. No runtime at all — plain `Runtime::new().block_on`.
+///
+/// Cases 1 and 3 poll the future on the calling thread, where the caller's
+/// task-locals are already visible.
 ///
 /// `None` means no runtime could be created; callers own the fallback, because
 /// the right answer differs (deny for a permission gate, fail-closed for a
@@ -106,12 +268,13 @@ where
                 // Case 2: a scratch runtime on its own thread. The ambient
                 // current_thread runtime keeps its single thread free to be
                 // driven by whoever owns it.
+                let async_context = AsyncContextSnapshot::capture();
                 std::thread::spawn(move || {
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .ok()
-                        .map(|runtime| runtime.block_on(future))
+                        .map(|runtime| async_context.sync_scope(|| runtime.block_on(future)))
                 })
                 .join()
                 .ok()
@@ -323,6 +486,158 @@ mod tests {
                  refused, not handed out as a detach target"
             );
         });
+    }
+
+    /// CC's three `AsyncLocalStorage` stores reach every continuation of the
+    /// `run` that entered them, `void`-detached work included. A snapshot
+    /// carries all three — teammate, agent, cwd override — over the boundaries
+    /// that drop task-locals: a fresh thread (`sync_scope`), the blocking pool
+    /// (`sync_scope`), and a task detached onto the process runtime (`scope`),
+    /// the shape the A3 detach points use. A bare thread sees none of them, and
+    /// the caller's own reads are untouched afterwards.
+    ///
+    /// The agent store is CC's one mutable object (`consumeInvokingRequestId`
+    /// flips `invocationEmitted` in place, `agentContext.ts:173`): consuming it
+    /// across the boundary consumes it for the caller too.
+    #[test]
+    fn async_context_snapshot_carries_every_store_across_thread_and_task_boundaries() {
+        use crate::utils::agent_context::{
+            consume_invoking_request_id, get_agent_context, run_with_agent_context,
+            subagent_spawn_context,
+        };
+        use crate::utils::cwd::{get_cwd, run_with_cwd_override};
+        use crate::utils::teammate_context::{
+            CreateTeammateContextConfig, create_teammate_context, get_teammate_context,
+            run_with_teammate_context,
+        };
+        use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+        use std::path::PathBuf;
+
+        type Seen = (Option<String>, Option<String>, PathBuf);
+        fn observe() -> Seen {
+            (
+                get_teammate_context().map(|context| context.agent_id),
+                get_agent_context().map(|context| context.agent_id().to_string()),
+                get_cwd(),
+            )
+        }
+
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _project = PinnedProjectDir::at("/projects/original");
+        let process_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("process runtime");
+        let caller_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("caller runtime");
+        let teammate = create_teammate_context(CreateTeammateContextConfig {
+            agent_id: "worker@team".to_string(),
+            agent_name: "worker".to_string(),
+            team_name: "team".to_string(),
+            color: None,
+            plan_mode_required: false,
+            parent_session_id: "parent-session".to_string(),
+            abort_controller: crate::tool::AbortController::default(),
+        });
+        let agent = subagent_spawn_context(
+            "agent-snapshot",
+            "Explore",
+            true,
+            Some("req_snapshot".to_string()),
+        );
+        let carried = || {
+            (
+                Some("worker@team".to_string()),
+                Some("agent-snapshot".to_string()),
+                PathBuf::from("/worktrees/agent"),
+            )
+        };
+
+        let (bare, thread, blocking, detached, consumed_across, consumed_here) = caller_runtime
+            .block_on(run_with_teammate_context(
+                teammate,
+                run_with_agent_context(agent, || {
+                    run_with_cwd_override(PathBuf::from("/worktrees/agent"), async {
+                        let bare = std::thread::spawn(observe).join().unwrap();
+                        let snapshot = AsyncContextSnapshot::capture();
+                        let thread = {
+                            let snapshot = snapshot.clone();
+                            std::thread::spawn(move || snapshot.sync_scope(observe))
+                                .join()
+                                .unwrap()
+                        };
+                        let blocking = {
+                            let snapshot = snapshot.clone();
+                            process_runtime
+                                .spawn_blocking(move || snapshot.sync_scope(observe))
+                                .await
+                                .unwrap()
+                        };
+                        let detached = process_runtime
+                            .spawn(snapshot.scope(async {
+                                tokio::task::yield_now().await;
+                                (observe(), consume_invoking_request_id())
+                            }))
+                            .await
+                            .unwrap();
+                        (
+                            bare,
+                            thread,
+                            blocking,
+                            detached.0,
+                            detached.1,
+                            consume_invoking_request_id(),
+                        )
+                    })
+                }),
+            ));
+
+        assert_eq!(bare, (None, None, PathBuf::from("/projects/original")));
+        assert_eq!(thread, carried());
+        assert_eq!(blocking, carried());
+        assert_eq!(detached, carried());
+        assert_eq!(
+            consumed_across.map(|(request_id, _)| request_id).as_deref(),
+            Some("req_snapshot")
+        );
+        assert_eq!(consumed_here, None, "the agent store is one shared object");
+        assert_eq!(observe(), (None, None, PathBuf::from("/projects/original")));
+    }
+
+    /// `block_on_from_sync` case 2 runs the future on a scratch thread. In CC
+    /// that future is a plain awaited continuation of the caller, so the
+    /// caller's stores must reach it — here the innermost of two nested cwd
+    /// overrides, as `runWithCwdOverride` nesting returns.
+    #[test]
+    fn block_on_from_sync_scratch_thread_keeps_the_callers_async_context() {
+        use crate::utils::cwd::{get_cwd, run_with_cwd_override};
+        use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+        use std::path::PathBuf;
+
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _project = PinnedProjectDir::at("/projects/original");
+        let actor_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("actor runtime");
+
+        let seen = actor_runtime.block_on(run_with_cwd_override(
+            PathBuf::from("/worktrees/outer"),
+            run_with_cwd_override(PathBuf::from("/worktrees/inner"), async {
+                assert_eq!(
+                    Handle::current().runtime_flavor(),
+                    RuntimeFlavor::CurrentThread,
+                    "case 2 is the current_thread branch"
+                );
+                block_on_from_sync(async { get_cwd() })
+            }),
+        ));
+
+        assert_eq!(seen, Some(PathBuf::from("/worktrees/inner")));
+        assert_eq!(get_cwd(), PathBuf::from("/projects/original"));
     }
 
     /// `tokio::task::block_in_place` PANICS on a `current_thread` runtime, and

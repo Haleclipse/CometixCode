@@ -6,6 +6,10 @@
 //! every async continuation of the function it wraps; the Rust equivalent is a
 //! `tokio::task_local!` key scoped over the agent's future. Outside a scope the
 //! global `bootstrap::state` cwd is the answer.
+//!
+//! The two CC callers enter it: `AgentTool.call` (`AgentTool.tsx:913-917`
+//! `wrapWithCwd`, ported as `tools/agent_tool/mod.rs#wrap_with_cwd`) and
+//! `resumeAgentBackground` (`resumeAgent.ts:227-228`).
 
 use std::path::PathBuf;
 
@@ -13,7 +17,7 @@ tokio::task_local! {
     /// Maps to: CC `utils/cwd.ts:4` `cwdOverrideStorage`
     /// (`new AsyncLocalStorage<string>()`). The value is stored as given: no
     /// realpath, no NFC.
-    static CWD_OVERRIDE: PathBuf;
+    pub(crate) static CWD_OVERRIDE: PathBuf;
 }
 
 /// Run a future with an overridden working directory for its async context.
@@ -25,16 +29,24 @@ tokio::task_local! {
 /// Carrier difference (PORTING.md § "Node-async → tokio" A5):
 /// `AsyncLocalStorage` reaches every continuation, but a task-local does not
 /// cross a thread or runtime boundary (`std::thread::spawn`, a fresh runtime,
-/// `spawn_blocking`). Capturing the override on the spawning side and
-/// re-entering it inside belongs to the shared capture facility of batch M1c
-/// (`docs/CWD_STATE_DESIGN.md` §8); until it lands nothing enters this scope.
+/// `spawn_blocking`, `Handle::spawn`). Those boundaries capture the override
+/// on the spawning side and re-enter it inside through
+/// `utils::process_runtime::AsyncContextSnapshot`, which carries it together
+/// with the teammate and agent contexts.
+///
+/// Returns the scoped future itself rather than an `async fn` wrapper around
+/// it, so wrapping an agent's whole lifecycle does not add a second copy of
+/// that state machine.
 ///
 /// Maps to: CC `utils/cwd.ts:6-14` `runWithCwdOverride`.
-pub async fn run_with_cwd_override<F>(cwd: PathBuf, future: F) -> F::Output
+pub fn run_with_cwd_override<F>(
+    cwd: PathBuf,
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
 where
     F: std::future::Future,
 {
-    CWD_OVERRIDE.scope(cwd, future).await
+    CWD_OVERRIDE.scope(cwd, future)
 }
 
 /// Get the current working directory.

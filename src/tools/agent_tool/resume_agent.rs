@@ -172,8 +172,9 @@ pub async fn resume_agent_background(
     // Maps to CC `resumeAgent.ts:227-231` `wrapWithCwd` — the whole resumed run
     // executes inside `runWithCwdOverride(resumedWorktreePath, …)` so `getCwd()`
     // (and the system prompt `runAgent` recomputes under it) sees the restored
-    // worktree. This port carries that override on the context, the same way
-    // `AgentTool.call` does at `mod.rs#with_cwd_override`.
+    // worktree. The task-local is entered by `wrap_with_cwd` inside the
+    // spawned lifecycle below; the context field carries the same value until
+    // it is removed (`docs/CWD_STATE_DESIGN.md` M1c-2), as in `AgentTool.call`.
     if let Some(worktree_path) = resumed_worktree_path.as_deref() {
         background_context.cwd_override = Some(std::path::PathBuf::from(worktree_path));
     }
@@ -206,108 +207,117 @@ pub async fn resume_agent_background(
         super::load_agents_dir::is_built_in_agent(&selected_agent_for_run),
         params.invoking_request_id.map(ToOwned::to_owned),
     );
+    // CC `:230-231` `void runWithAgentContext(asyncAgentContext, () =>
+    // wrapWithCwd(() => runAsyncAgentLifecycle(...)))`: the `void` keeps the
+    // resuming call's ALS stores (so without a restored worktree the parent's
+    // override, if any, still applies — "falling back to parent cwd"), and the
+    // lifecycle runs under the restored worktree. The process-runtime task
+    // starts with no store, so carry the caller's first (PORTING A5).
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    let cwd_override_path = resumed_worktree_path.clone().map(std::path::PathBuf::from);
 
-    handle.spawn(async move {
-        crate::utils::agent_context::run_with_agent_context(agent_context, || async move {
-            let result = run_agent::run_agent(RunAgentInput {
-                agent_definition: &selected_agent_for_run,
-                prompt: &prompt_owned,
-                description: Some(&description_for_run),
-                model_override: None,
-                context: &background_context,
-                // Maps to: CC `resumeAgent.ts:175-178`.
-                query_source: crate::utils::prompt_category::get_query_source_for_agent(
-                    Some(selected_agent_for_run.agent_type.as_str()),
-                    super::load_agents_dir::is_built_in_agent(&selected_agent_for_run),
-                ),
-                // Maps to CC `resumeAgent.ts:174` (and :213 on the fork-resume
-                // params): resumed agents always run `isAsync: true` under
-                // `runAsyncAgentLifecycle`.
-                is_async: true,
-                can_show_permission_prompts: None,
-                // Maps to CC `resumeAgent.ts:162-164`/`:186`: the non-fork resume
-                // passes `assembleToolPool(workerPermissionContext,
-                // appState.mcp.tools)` where `workerPermissionContext` is the app
-                // state's context with `mode: selectedAgent.permissionMode ??
-                // 'acceptEdits'`. `None` selects exactly that computation inside
-                // `run_agent` — CC only hoists it into its callers to break a
-                // `runAgent`↔`tools.ts` import cycle Rust does not have. The
-                // fork arm carries the PARENT's own pool (`worker_tools`).
-                available_tools: worker_tools,
-                // Maps to CC `resumeAgent.ts:187-189` `forkContextMessages:
-                // undefined` — an EXPLICIT pin, not an omission: "Transcript
-                // already contains the parent context slice from the original
-                // fork. Re-supplying it would cause duplicate tool_use IDs."
-                fork_context_messages: None,
-                preserve_tool_use_results: false,
-                transcript_subdir: None,
-                // Maps to CC `resumeAgent.ts:183-185` + `:238-242`: the
-                // fork-resume override carries the recovered parent prompt
-                // ("cache-identical prefix"; non-fork stays `None` so runAgent
-                // recomputes under the restored cwd), and every resume adds
-                // `agentId` + `abortController:
-                // agentBackgroundTask.abortController!` on top.
+    handle.spawn(async_context.scope(async move {
+        crate::utils::agent_context::run_with_agent_context(agent_context, || {
+            super::wrap_with_cwd(cwd_override_path, async move {
+                let result = run_agent::run_agent(RunAgentInput {
+                    agent_definition: &selected_agent_for_run,
+                    prompt: &prompt_owned,
+                    description: Some(&description_for_run),
+                    model_override: None,
+                    context: &background_context,
+                    // Maps to: CC `resumeAgent.ts:175-178`.
+                    query_source: crate::utils::prompt_category::get_query_source_for_agent(
+                        Some(selected_agent_for_run.agent_type.as_str()),
+                        super::load_agents_dir::is_built_in_agent(&selected_agent_for_run),
+                    ),
+                    // Maps to CC `resumeAgent.ts:174` (and :213 on the fork-resume
+                    // params): resumed agents always run `isAsync: true` under
+                    // `runAsyncAgentLifecycle`.
+                    is_async: true,
+                    can_show_permission_prompts: None,
+                    // Maps to CC `resumeAgent.ts:162-164`/`:186`: the non-fork resume
+                    // passes `assembleToolPool(workerPermissionContext,
+                    // appState.mcp.tools)` where `workerPermissionContext` is the app
+                    // state's context with `mode: selectedAgent.permissionMode ??
+                    // 'acceptEdits'`. `None` selects exactly that computation inside
+                    // `run_agent` — CC only hoists it into its callers to break a
+                    // `runAgent`↔`tools.ts` import cycle Rust does not have. The
+                    // fork arm carries the PARENT's own pool (`worker_tools`).
+                    available_tools: worker_tools,
+                    // Maps to CC `resumeAgent.ts:187-189` `forkContextMessages:
+                    // undefined` — an EXPLICIT pin, not an omission: "Transcript
+                    // already contains the parent context slice from the original
+                    // fork. Re-supplying it would cause duplicate tool_use IDs."
+                    fork_context_messages: None,
+                    preserve_tool_use_results: false,
+                    transcript_subdir: None,
+                    // Maps to CC `resumeAgent.ts:183-185` + `:238-242`: the
+                    // fork-resume override carries the recovered parent prompt
+                    // ("cache-identical prefix"; non-fork stays `None` so runAgent
+                    // recomputes under the restored cwd), and every resume adds
+                    // `agentId` + `abortController:
+                    // agentBackgroundTask.abortController!` on top.
+                    //
+                    // CC `:187-189` also pins `forkContextMessages: undefined`
+                    // ("Transcript already contains the parent context slice…
+                    // duplicate tool_use IDs"); `RunAgentInput` has no
+                    // forkContextMessages carrier yet, and this caller would pass
+                    // nothing anyway.
+                    r#override: run_agent::RunAgentOverride {
+                        system_prompt: fork_parent_system_prompt,
+                        abort_controller: Some(background_context.abort_controller.clone()),
+                        agent_id: Some(&agent_id_for_run),
+                        ..Default::default()
+                    },
+                    // Maps to CC `resumeAgent.ts:190` `...(isResumedFork &&
+                    // { useExactTools: true })`.
+                    use_exact_tools: is_resumed_fork,
+                    allowed_tools: None,
+                    // Maps to CC `resumeAgent.ts:190-192` — re-persisted so the
+                    // restored worktree survives `runAgent`'s `writeAgentMetadata`
+                    // overwrite.
+                    worktree_path: worktree_path_for_run.as_deref(),
+                    parent_tool_use_id: None,
+                    on_progress: None,
+                    background_task_id: Some(&agent_id_for_run),
+                    // Maps to CC `resumeAgent.ts:194` `contentReplacementState:
+                    // resumedReplacementState`.
+                    content_replacement_state: resumed_replacement_state,
+                    background_signal: None,
+                    on_message: None,
+                    prompt_messages: Some(prompt_messages),
+                })
+                .await;
+                // Maps to CC `resumeAgent.ts:232-256`: resume drives the SAME
+                // `runAsyncAgentLifecycle` as the async-from-start path, so it gets
+                // the same status-before-worktree ordering and the same
+                // `getWorktreeResult` seam — here CC's `:254-255` `resumedWorktreePath
+                // ? { worktreePath: resumedWorktreePath } : {}`, which is a plain
+                // read with no git exec.
                 //
-                // CC `:187-189` also pins `forkContextMessages: undefined`
-                // ("Transcript already contains the parent context slice…
-                // duplicate tool_use IDs"); `RunAgentInput` has no
-                // forkContextMessages carrier yet, and this caller would pass
-                // nothing anyway.
-                r#override: run_agent::RunAgentOverride {
-                    system_prompt: fork_parent_system_prompt,
-                    abort_controller: Some(background_context.abort_controller.clone()),
-                    agent_id: Some(&agent_id_for_run),
-                    ..Default::default()
-                },
-                // Maps to CC `resumeAgent.ts:190` `...(isResumedFork &&
-                // { useExactTools: true })`.
-                use_exact_tools: is_resumed_fork,
-                allowed_tools: None,
-                // Maps to CC `resumeAgent.ts:190-192` — re-persisted so the
-                // restored worktree survives `runAgent`'s `writeAgentMetadata`
-                // overwrite.
-                worktree_path: worktree_path_for_run.as_deref(),
-                parent_tool_use_id: None,
-                on_progress: None,
-                background_task_id: Some(&agent_id_for_run),
-                // Maps to CC `resumeAgent.ts:194` `contentReplacementState:
-                // resumedReplacementState`.
-                content_replacement_state: resumed_replacement_state,
-                background_signal: None,
-                on_message: None,
-                prompt_messages: Some(prompt_messages),
-            })
-            .await;
-            // Maps to CC `resumeAgent.ts:232-256`: resume drives the SAME
-            // `runAsyncAgentLifecycle` as the async-from-start path, so it gets
-            // the same status-before-worktree ordering and the same
-            // `getWorktreeResult` seam — here CC's `:254-255` `resumedWorktreePath
-            // ? { worktreePath: resumedWorktreePath } : {}`, which is a plain
-            // read with no git exec.
-            //
-            // SEAM (unported, whole feature): CC `:250-253` also passes
-            // `enableSummarization: isCoordinatorMode() ||
-            // isForkSubagentEnabled() || getSdkAgentProgressSummariesEnabled()`
-            // (the async-from-start twin is `AgentTool.tsx:1019-1022`). That
-            // flag has exactly ONE consumer — `agentToolUtils.ts:543-553` turns
-            // it into the `onCacheSafeParams` callback handed to
-            // `makeStream`, i.e. `runAgent`'s `onCacheSafeParams`
-            // (`runAgent.ts:304`, fired at `:721-729` with the agent's system
-            // prompt / user+system context / subagent ToolUseContext /
-            // initialMessages), and the callback starts
-            // `startAgentSummarization(taskId, agentId, params,
-            // rootSetAppState)` (`services/AgentSummary/agentSummary.ts:46`,
-            // 179 lines) whose `stop` is called at `agentToolUtils.ts:595`.
-            // None of that chain exists in this port: `RunAgentInput` has no
-            // `on_cache_safe_params`, there is no `services/agent_summary`
-            // module, and `tasks/local_agent_task.rs` has no
-            // `updateAgentSummary` writer (`LocalAgentTask.tsx:454`) — the
-            // only trace is the `QuerySource::AgentSummary` enum variant. A
-            // parameter added here would feed nothing, so the flag is recorded
-            // rather than faked; porting it is an
-            // `agentSummary.ts` + `updateAgentSummary` + `onCacheSafeParams`
-            // batch, not a resume-site change.
-            super::finish_async_agent_run(
+                // SEAM (unported, whole feature): CC `:250-253` also passes
+                // `enableSummarization: isCoordinatorMode() ||
+                // isForkSubagentEnabled() || getSdkAgentProgressSummariesEnabled()`
+                // (the async-from-start twin is `AgentTool.tsx:1019-1022`). That
+                // flag has exactly ONE consumer — `agentToolUtils.ts:543-553` turns
+                // it into the `onCacheSafeParams` callback handed to
+                // `makeStream`, i.e. `runAgent`'s `onCacheSafeParams`
+                // (`runAgent.ts:304`, fired at `:721-729` with the agent's system
+                // prompt / user+system context / subagent ToolUseContext /
+                // initialMessages), and the callback starts
+                // `startAgentSummarization(taskId, agentId, params,
+                // rootSetAppState)` (`services/AgentSummary/agentSummary.ts:46`,
+                // 179 lines) whose `stop` is called at `agentToolUtils.ts:595`.
+                // None of that chain exists in this port: `RunAgentInput` has no
+                // `on_cache_safe_params`, there is no `services/agent_summary`
+                // module, and `tasks/local_agent_task.rs` has no
+                // `updateAgentSummary` writer (`LocalAgentTask.tsx:454`) — the
+                // only trace is the `QuerySource::AgentSummary` enum variant. A
+                // parameter added here would feed nothing, so the flag is recorded
+                // rather than faked; porting it is an
+                // `agentSummary.ts` + `updateAgentSummary` + `onCacheSafeParams`
+                // batch, not a resume-site change.
+                super::finish_async_agent_run(
                 &agent_id_for_run,
                 result,
                 &background_context,
@@ -318,9 +328,10 @@ pub async fn resume_agent_background(
                 },
             )
             .await;
+            })
         })
         .await;
-    });
+    }));
 
     Ok(ResumeAgentResult {
         agent_id: params.agent_id.to_string(),
