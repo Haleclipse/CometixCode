@@ -432,6 +432,15 @@ fn create_query_abort_controller(
     crate::tool::AbortController::child_of(seed.abort_controller.clone())
 }
 
+/// Stack for the dedicated thread each query runs on (PORTING A2; CC has no
+/// such thread). The query actor's future is deep enough that, in a debug
+/// build, the forked query that promotes a pipelined suggestion overflowed
+/// std's 2 MiB default about once in fifteen runs
+/// (`repl_accepts_completed_speculation_without_starting_duplicate_query`,
+/// the same rate before and after the cwd-state batches); at 8 MiB, matching
+/// the REPL's other heavy worker threads, it did not overflow in 60 runs.
+const QUERY_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 pub fn spawn_query<D: crate::query::deps::QueryDeps>(params: QueryParams, deps: D) -> QueryHandle {
     spawn_query_with_transport(params, deps, None)
 }
@@ -485,7 +494,10 @@ where
     // teardown is logged because "which runtime did this task land on" is the
     // failure mode that silently strands background agents.
     let runtime_trace_id = id.clone();
-    std::thread::spawn(move || {
+    std::thread::Builder::new()
+        .name("cometix-query".to_string())
+        .stack_size(QUERY_THREAD_STACK_SIZE)
+        .spawn(move || {
         let terminal = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -541,7 +553,8 @@ where
             }
         };
         let _ = event_tx.try_send(QueryEvent::Terminal(terminal));
-    });
+    })
+        .expect("failed to spawn the query thread");
 
     QueryHandle {
         id,
@@ -663,14 +676,18 @@ fn run_query_once_blocking<D>(
 where
     D: crate::query::deps::QueryDeps,
 {
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(run_query_once(params, deps))
-    })
-    .join()
-    .map_err(|_| anyhow::anyhow!("query worker thread panicked"))?
+    std::thread::Builder::new()
+        .name("cometix-query".to_string())
+        .stack_size(QUERY_THREAD_STACK_SIZE)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(run_query_once(params, deps))
+        })
+        .map_err(|error| anyhow::anyhow!("failed to spawn the query thread: {error}"))?
+        .join()
+        .map_err(|_| anyhow::anyhow!("query worker thread panicked"))?
 }
 
 async fn maybe_make_file_history_snapshot(params: &QueryParams) {
