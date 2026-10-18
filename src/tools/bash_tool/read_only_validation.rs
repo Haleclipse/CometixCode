@@ -1562,6 +1562,12 @@ fn is_bare_git_repo(cwd: &std::path::Path) -> bool {
 
 /// Maps to CC `checkReadOnlyConstraints(...)` reduced to the
 /// `behavior === 'allow'` boolean consumed by `BashTool.isReadOnly(input)`.
+///
+/// CC reads `getCwd()` inside, for the bare-repo check (`git.ts:878`) and for
+/// `getCwd() !== getOriginalCwd()` (`readOnlyValidation.ts:1959`); `cwd` is
+/// that value. Callers pass `utils::cwd::get_cwd()` or the permission check's
+/// context cwd (inside an agent, the override the `utils::cwd` task-local
+/// also carries), never the process cwd.
 pub(crate) fn check_read_only_constraints(command: &str, cwd: &std::path::Path) -> bool {
     let command = command.trim();
     if command.is_empty()
@@ -1585,10 +1591,11 @@ pub(crate) fn check_read_only_constraints(command: &str, cwd: &std::path::Path) 
     if has_git && command_writes_to_git_internal_paths(command) {
         return false;
     }
+    // CC `readOnlyValidation.ts:1958`: `SandboxManager.isSandboxingEnabled()`
+    // (platform, dependencies, enabled platforms and the setting), not the
+    // setting alone.
     if has_git
-        && crate::utils::sandbox::sandbox_adapter::get_sandbox_enabled_setting(
-            &crate::utils::settings::get_initial_settings(),
-        )
+        && crate::utils::sandbox::sandbox_adapter::is_sandboxing_enabled()
         && cwd != crate::bootstrap::state::get_original_cwd()
     {
         return false;

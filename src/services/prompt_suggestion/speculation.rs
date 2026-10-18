@@ -1214,8 +1214,7 @@ mod tests {
         let context = ToolUseContext::with_permission_context(permission)
             .with_app_store(store.clone())
             .with_tools(crate::tools::get_all_base_tools())
-            .with_main_loop_model("claude-test")
-            .with_cwd_override(Some(PathBuf::from("/repo")));
+            .with_main_loop_model("claude-test");
         let cache = CacheSafeParams {
             system_prompt: vec!["system".to_string()],
             user_context: Default::default(),
@@ -1241,16 +1240,23 @@ mod tests {
     #[cfg(feature = "anthropic_internal")]
     #[tokio::test]
     async fn speculation_stops_at_edit_boundary_before_default_permission_prompt() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        // Speculation runs on the main thread, whose cwd is the global state
+        // (CC `speculation.ts:426` reads `getCwdState()`), not an agent
+        // override: move the cwd state to `/repo`, keep the original cwd.
+        let _pinned = crate::utils::test_env::PinnedProjectDir::at(
+            crate::bootstrap::state::get_original_cwd(),
+        );
+        crate::bootstrap::state::set_cwd_state(std::path::Path::new("/repo"));
         let mut state = crate::state::app_state_store::AppState::default();
         let mut permission = (*state.tool_permission_context).clone();
         permission.mode = PermissionMode::Default;
         state.tool_permission_context = Arc::new(permission.clone());
         let store = crate::state::store::AppStore::new(state, None);
-        let mut context = ToolUseContext::with_permission_context(permission)
+        let context = ToolUseContext::with_permission_context(permission)
             .with_app_store(store.clone())
             .with_tools(crate::tools::get_all_base_tools())
             .with_main_loop_model("claude-test");
-        context = context.with_cwd_override(Some(PathBuf::from("/repo")));
         let cache = CacheSafeParams {
             system_prompt: vec!["system".to_string()],
             user_context: Default::default(),
@@ -1290,8 +1296,15 @@ mod tests {
     #[cfg(feature = "anthropic_internal")]
     #[tokio::test]
     async fn speculation_stops_at_bash_and_unknown_tool_boundaries() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         // Match main/print's process runtime before the forked query loads plugins.
         crate::utils::process_runtime::initialize_test_process_runtime();
+        // Main-thread speculation: the cwd is the global state, not an agent
+        // override (see the edit-boundary test above).
+        let _pinned = crate::utils::test_env::PinnedProjectDir::at(
+            crate::bootstrap::state::get_original_cwd(),
+        );
+        crate::bootstrap::state::set_cwd_state(std::path::Path::new("/repo"));
         let (bash, bash_context, _) = run_single_tool_boundary(
             "Bash",
             serde_json::json!({"command": "echo changed > file.txt"}),

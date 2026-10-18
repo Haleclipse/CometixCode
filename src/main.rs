@@ -1505,6 +1505,10 @@ pub fn run(config: crate::cli::CliConfig) {
     utils::process_env::publish_startup_environment();
     utils::mtls::configure_global_mtls();
     utils::proxy::configure_global_agents();
+    // Maps to CC `entrypoints/init.ts:186`: set up git-bash if relevant. The
+    // `SHELL` write lands in the carrier after the startup publication above,
+    // which every spawn applies.
+    utils::windows_paths::set_shell_if_windows();
     // CC `tools.ts:150-155` requires PowerShellTool lazily, at the first
     // `getTools()` (`main.tsx:2755`): after `init()` applied the safe settings
     // env and before the full apply. Its module-level

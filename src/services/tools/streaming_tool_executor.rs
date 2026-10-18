@@ -483,7 +483,21 @@ impl StreamingToolExecutor {
                     // reported it on stderr by the time it is caught here.
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         async_context.sync_scope(|| {
-                            runtime.block_on(execute_tool_worker(block, assistant_message, context))
+                            // The worker is the tool use's whole chain, gate
+                            // through call; see
+                            // `cwd_override_missing_from_task_local`.
+                            let missing = crate::services::tools::tool_execution::cwd_override_missing_from_task_local(
+                                &context,
+                                &block.name,
+                            );
+                            let worker =
+                                Box::pin(execute_tool_worker(block, assistant_message, context));
+                            match missing {
+                                Some(cwd_override) => runtime.block_on(
+                                    crate::utils::cwd::run_with_cwd_override(cwd_override, worker),
+                                ),
+                                None => runtime.block_on(worker),
+                            }
                         })
                     })) {
                         Ok(completion) => ToolWorkerEvent::Completed(completion),

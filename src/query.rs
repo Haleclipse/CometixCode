@@ -3101,9 +3101,15 @@ where
                         update.blocked_on_permission && update.forced_choice.is_none(),
                     )
                 } else {
-                    let pre_tool_prepare = crate::services::tools::tool_execution::prepare_permission_request_before_prompt(
-                        &permission_request,
+                    // Each non-streaming step re-runs the A5 carry check;
+                    // see `tool_execution::cwd_override_missing_from_task_local`.
+                    let pre_tool_prepare = crate::services::tools::tool_execution::enter_missing_cwd_override(
                         &current_tool_use_context,
+                        &permission_request.tool_name,
+                        Box::pin(crate::services::tools::tool_execution::prepare_permission_request_before_prompt(
+                            &permission_request,
+                            &current_tool_use_context,
+                        )),
                     )
                     .await;
                     pre_tool_prevent_continuation = pre_tool_prepare.prevent_continuation;
@@ -3156,12 +3162,16 @@ where
                         permission_request.tool_use_id.clone(),
                         permission_request.tool_name.clone(),
                     );
-                    let required = crate::services::tools::tool_execution::apply_required_can_use_tool_after_hooks(
-                        permission_request,
+                    let required = crate::services::tools::tool_execution::enter_missing_cwd_override(
                         &current_tool_use_context,
-                        assistant_for_tool,
-                        hook_choice,
-                        pre_tool_prepare.hook_supplied_updated_input,
+                        &permission_error_identity.1,
+                        Box::pin(crate::services::tools::tool_execution::apply_required_can_use_tool_after_hooks(
+                            permission_request,
+                            &current_tool_use_context,
+                            assistant_for_tool,
+                            hook_choice,
+                            pre_tool_prepare.hook_supplied_updated_input,
+                        )),
                     )
                     .await;
                     let required = match required {
@@ -3222,9 +3232,13 @@ where
                                 &current_tool_use_context,
                             ));
                     if should_ask {
-                        let prompt_prepare = crate::services::tools::tool_execution::prepare_permission_prompt_hooks(
-                            &permission_request,
+                        let prompt_prepare = crate::services::tools::tool_execution::enter_missing_cwd_override(
                             &current_tool_use_context,
+                            &permission_request.tool_name,
+                            Box::pin(crate::services::tools::tool_execution::prepare_permission_prompt_hooks(
+                                &permission_request,
+                                &current_tool_use_context,
+                            )),
                         )
                         .await;
                         for hook_message in prompt_prepare.hook_messages {
@@ -3495,13 +3509,17 @@ where
                     &assistant_messages,
                     &permission_request.tool_use_id,
                 );
-                let result = crate::services::tools::tool_execution::streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
-                    &permission_request,
-                    &response,
-                    pre_tool_prevent_continuation,
-                    pre_tool_stop_reason.as_deref(),
+                let result = crate::services::tools::tool_execution::enter_missing_cwd_override(
                     &current_tool_use_context,
-                    parent_assistant_message,
+                    &permission_request.tool_name,
+                    Box::pin(crate::services::tools::tool_execution::streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
+                        &permission_request,
+                        &response,
+                        pre_tool_prevent_continuation,
+                        pre_tool_stop_reason.as_deref(),
+                        &current_tool_use_context,
+                        parent_assistant_message,
+                    )),
                 )
                 .await;
                 tool_use_context = result.new_context;

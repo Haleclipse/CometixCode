@@ -233,16 +233,23 @@ pub fn generate_file_permission_suggestions(
 }
 
 /// Maps to: CC `FilePermissionDialog/permissionOptions.tsx` `isInClaudeFolder`.
+///
+/// `:19` `expandPath(filePath)` (`utils/path.ts`, no `baseDir`). CC throws on
+/// a null byte; the path is compared as given here.
 pub fn is_in_claude_folder(file_path: &str) -> bool {
-    let path = normalize_absolute_path(file_path);
+    let path = crate::utils::path::expand_path(file_path, None)
+        .unwrap_or_else(|_| PathBuf::from(file_path));
     let claude_dir = normalize_path(&crate::bootstrap::state::get_original_cwd().join(".claude"));
     is_descendant_of(&path, &claude_dir)
 }
 
 /// Maps to: CC `FilePermissionDialog/permissionOptions.tsx`
 /// `isInGlobalClaudeFolder`.
+///
+/// `:43` `expandPath(filePath)`, as in [`is_in_claude_folder`].
 pub fn is_in_global_claude_folder(file_path: &str) -> bool {
-    let path = normalize_absolute_path(file_path);
+    let path = crate::utils::path::expand_path(file_path, None)
+        .unwrap_or_else(|_| PathBuf::from(file_path));
     let claude_dir = normalize_path(&crate::utils::node_os::homedir().join(".claude"));
     is_descendant_of(&path, &claude_dir)
 }
@@ -265,27 +272,12 @@ pub fn path_in_allowed_working_path_with_context(
     )
 }
 
+/// Maps to: CC `relative(getCwd(), file_path)`, the subtitle of the file
+/// permission requests (`FileEditPermissionRequest.tsx:58`,
+/// `FileWritePermissionRequest.tsx:81`, `SedEditPermissionRequest.tsx:119`)
+/// and the non-verbose notebook path (`NotebookEditToolDiff.tsx:126`).
 pub fn file_permission_relative_to_cwd(file_path: &str) -> String {
-    let path = PathBuf::from(file_path);
-    let cwd = crate::bootstrap::state::get_original_cwd();
-    let from = cwd.components().collect::<Vec<_>>();
-    let to = path.components().collect::<Vec<_>>();
-    if from.first() != to.first() {
-        return file_path.to_string();
-    }
-    let common = from
-        .iter()
-        .zip(&to)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let mut relative = PathBuf::new();
-    for _ in common..from.len() {
-        relative.push("..");
-    }
-    for component in &to[common..] {
-        relative.push(component.as_os_str());
-    }
-    relative.display().to_string()
+    crate::utils::path::node_path_relative(&crate::utils::cwd::get_cwd(), Path::new(file_path))
 }
 
 pub fn file_permission_basename(file_path: &str) -> String {
@@ -359,29 +351,41 @@ pub fn file_permission_tool_use_message(
     .unwrap_or_default()
 }
 
+/// Maps to: CC `FilePermissionDialog.tsx:93-104` `symlinkTarget`:
+/// `safeResolvePath(getFsImplementation(), expandPath(path))`, returning the
+/// resolved path when `isSymlink`. `expandPath` takes no `baseDir` (`~` is
+/// the home directory and a relative path resolves against `getCwd()`); CC
+/// throws on a null byte inside the memo, here the dialog shows no symlink
+/// line instead. `safeResolvePath` (`fsOperations.ts:138-178`) leaves UNC
+/// paths and special files untouched and counts any symlinked component,
+/// since `isSymlink` is the realpath differing from the given spelling.
+///
+/// `:94` `!path`: CC's `path` is `string | null`, carried here as the empty
+/// string, and an empty `expandPath` would otherwise be `getCwd()` itself.
 pub fn symlink_target_for_dialog(
     file_path: &str,
     operation_type: FileOperationType,
 ) -> Option<String> {
-    if operation_type == FileOperationType::Read {
+    if file_path.is_empty() || operation_type == FileOperationType::Read {
         return None;
     }
-    let path = expand_path(file_path);
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if !metadata.file_type().is_symlink() {
-        return None;
-    }
-    path.canonicalize()
-        .ok()
-        .map(|path| path.display().to_string())
+    let expanded_path = crate::utils::path::expand_path(file_path, None).ok()?;
+    let resolved = crate::utils::fs_operations::safe_resolve_path(
+        crate::utils::fs_operations::get_fs_implementation().as_ref(),
+        &expanded_path,
+    );
+    resolved
+        .is_symlink
+        .then(|| resolved.resolved_path.display().to_string())
 }
 
+/// Maps to: CC `FilePermissionDialog.tsx:210-221` — `isSymlinkOutsideCwd` is
+/// `relative(getCwd(), symlinkTarget).startsWith('..')`, read at render.
 fn symlink_warning(file_path: &str, operation_type: FileOperationType) -> Option<String> {
     let target = symlink_target_for_dialog(file_path, operation_type)?;
-    let outside_cwd = std::env::current_dir()
-        .ok()
-        .map(|cwd| !normalize_path(Path::new(&target)).starts_with(normalize_path(&cwd)))
-        .unwrap_or(false);
+    let outside_cwd =
+        crate::utils::path::node_path_relative(&crate::utils::cwd::get_cwd(), Path::new(&target))
+            .starts_with("..");
     Some(if outside_cwd {
         format!("This will modify {target} (outside working directory) via a symlink")
     } else {
@@ -529,39 +533,16 @@ pub fn FilePermissionDialog(
     }
 }
 
+/// Maps to: CC `permissionOptions.tsx:153-154` —
+/// `basename(getDirectoryForPath(filePath)) || 'this directory'`, with
+/// `getDirectoryForPath` from `utils/path.ts`.
 fn directory_name_for_path(file_path: &str) -> String {
-    Path::new(&get_directory_for_path(file_path))
+    Path::new(&crate::utils::path::get_directory_for_path(file_path))
         .file_name()
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
         .unwrap_or("this directory")
         .to_string()
-}
-
-fn get_directory_for_path(file_path: &str) -> String {
-    let path = expand_path(file_path);
-    if path.is_dir() {
-        return path.display().to_string();
-    }
-    path.parent()
-        .map(|parent| parent.display().to_string())
-        .filter(|parent| !parent.is_empty())
-        .unwrap_or_else(|| ".".to_string())
-}
-
-fn expand_path(file_path: &str) -> PathBuf {
-    let path = PathBuf::from(file_path);
-    if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
-    }
-}
-
-fn normalize_absolute_path(file_path: &str) -> PathBuf {
-    normalize_path(&expand_path(file_path))
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -755,6 +736,145 @@ mod tests {
                 ..
             }) if rules.first().is_some_and(|rule| rule.tool_name == "Read" && rule.rule_content.as_deref().is_some_and(|content| content.ends_with("/**")))
         ));
+    }
+
+    /// CC `FilePermissionDialog.tsx:97` resolves `expandPath(path)` (`~` is the
+    /// home directory, `utils/path.ts:63-65`), and `:210-211` calls the target
+    /// outside the working directory when `relative(getCwd(), target)` starts
+    /// with `..`. After a main-thread `cd sub` (`Shell.ts:447-464` `setCwd`),
+    /// `getCwd()` is the cwd state; the process cwd is neither directory here.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_warning_matches_official_get_cwd_base_and_tilde_expansion() {
+        use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
+        use std::os::unix::fs::symlink;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-dialog-symlink-cwd-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("project/sub")).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let project = root.join("project");
+        let sub = project.join("sub");
+        let inside = sub.join("inside.txt");
+        let sibling = project.join("sibling.txt");
+        std::fs::write(&inside, "").unwrap();
+        std::fs::write(&sibling, "").unwrap();
+        symlink(&inside, sub.join("link-in")).unwrap();
+        symlink(&sibling, sub.join("link-out")).unwrap();
+        symlink(&inside, root.join("home/link-home")).unwrap();
+        let _project = PinnedProjectDir::at(&project);
+        crate::bootstrap::state::set_cwd_state(&sub);
+        let _home = EnvVarGuard::set(HOME_VAR, root.join("home"));
+
+        assert_eq!(
+            symlink_warning(
+                &sub.join("link-in").display().to_string(),
+                FileOperationType::Write
+            ),
+            Some(format!("Symlink target: {}", inside.display()))
+        );
+        assert_eq!(
+            symlink_warning(
+                &sub.join("link-out").display().to_string(),
+                FileOperationType::Write
+            ),
+            Some(format!(
+                "This will modify {} (outside working directory) via a symlink",
+                sibling.display()
+            ))
+        );
+        assert_eq!(
+            symlink_warning("~/link-home", FileOperationType::Create),
+            Some(format!("Symlink target: {}", inside.display()))
+        );
+        assert_eq!(
+            symlink_warning("~/link-home", FileOperationType::Read),
+            None
+        );
+
+        // `safeResolvePath` (`fsOperations.ts:163-166`) compares the whole
+        // realpath with the given spelling, so a linked parent directory
+        // counts even though the file itself is not a link.
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        let elsewhere = root.join("elsewhere/notes.txt");
+        std::fs::write(&elsewhere, "").unwrap();
+        symlink(root.join("elsewhere"), sub.join("link-dir")).unwrap();
+        assert_eq!(
+            symlink_warning(
+                &sub.join("link-dir/notes.txt").display().to_string(),
+                FileOperationType::Write
+            ),
+            Some(format!(
+                "This will modify {} (outside working directory) via a symlink",
+                elsewhere.display()
+            ))
+        );
+
+        // `:94` `!path`: an empty path has no symlink line, even when
+        // `getCwd()`, which `expandPath('')` would give, is itself a link.
+        symlink(&sub, root.join("sub-link")).unwrap();
+        crate::bootstrap::state::set_cwd_state(root.join("sub-link"));
+        assert_eq!(symlink_warning("", FileOperationType::Write), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `safeResolvePath` returns a UNC path untouched before any
+    /// filesystem access (`fsOperations.ts:142-146`), so the dialog has no
+    /// symlink line for it.
+    #[cfg(windows)]
+    #[test]
+    fn symlink_warning_matches_official_unc_paths_unresolved() {
+        assert_eq!(
+            symlink_warning(r"\\server\share\notes.txt", FileOperationType::Write),
+            None
+        );
+    }
+
+    /// CC `isInClaudeFolder` (`permissionOptions.tsx:18-35`) expands the file
+    /// path against `getCwd()` (`:19` `expandPath(filePath)`) and compares it
+    /// with the `.claude` folder under the original cwd (`:20`). After a
+    /// main-thread `cd .claude` (`Shell.ts:447-464` `setCwd`) a relative
+    /// `commands/x.md` is that folder's file; the process cwd is neither
+    /// directory here.
+    #[cfg(unix)]
+    #[test]
+    fn is_in_claude_folder_matches_official_get_cwd_expansion() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _project = PinnedProjectDir::at("/projects/original");
+        crate::bootstrap::state::set_cwd_state("/projects/original/.claude");
+
+        assert_eq!(
+            (
+                is_in_claude_folder("commands/x.md"),
+                is_in_claude_folder("../src/main.rs"),
+            ),
+            (true, false)
+        );
+    }
+
+    /// CC titles the file permission requests with `relative(getCwd(),
+    /// file_path)` (`FileEditPermissionRequest.tsx:58`,
+    /// `FileWritePermissionRequest.tsx:81`); after a main-thread `cd sub`
+    /// (`Shell.ts:447-464` `setCwd`) that is relative to the cwd state, not
+    /// the original cwd.
+    #[cfg(unix)]
+    #[test]
+    fn file_permission_subtitle_matches_official_relative_to_get_cwd() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _project = PinnedProjectDir::at("/projects/original");
+        crate::bootstrap::state::set_cwd_state("/projects/original/sub");
+
+        assert_eq!(
+            (
+                file_permission_relative_to_cwd("/projects/original/sub/a.txt"),
+                file_permission_relative_to_cwd("/projects/original/b.txt"),
+            ),
+            ("a.txt".to_string(), "../b.txt".to_string())
+        );
     }
 
     #[test]

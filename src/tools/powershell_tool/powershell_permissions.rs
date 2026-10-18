@@ -863,10 +863,24 @@ mod tests {
                 ..
             } if reason.starts_with("Command writes to a git-internal path")
         ));
-        assert!(!matches!(
-            powershell_tool_has_permission("Set-Content ./src/main.rs 'x'", &context),
-            PermissionResult::Ask { .. }
-        ));
+        // An ordinary write is not a git-internal write, but it is still an
+        // ask in default mode: CC `isPathAllowed` auto-allows a write inside
+        // the working directory only in acceptEdits mode
+        // (`utils/permissions/pathValidation.ts:199-210`), so the path check
+        // asks (`tools/PowerShellTool/pathValidation.ts:1752-1763`), naming
+        // the cmdlet by `resolveToCanonical`, which lowercases it
+        // (`readOnlyValidation.ts:984-996`).
+        let ordinary_write =
+            powershell_tool_has_permission("Set-Content ./src/main.rs 'x'", &context);
+        assert!(
+            matches!(
+                ordinary_write,
+                PermissionResult::Ask { ref message, .. }
+                    if message.starts_with("set-content targeting '")
+                        && message.contains("' was blocked. For security, Claude Code may only access files in the allowed working directories for this session: ")
+            ),
+            "{ordinary_write:?}"
+        );
     }
 
     #[test]

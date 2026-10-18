@@ -145,14 +145,25 @@ pub fn is_path_in_sandbox_write_allowlist(resolved_path: &str) -> bool {
     })
 }
 
-/// Maps to: CC `isPathAllowed(...)`.
+/// Maps to: CC `isPathAllowed(...)` (`pathValidation.ts:141-263`).
+///
+/// CC takes no cwd: its three cwd-relative steps each read `getCwd()`
+/// themselves — the root of rootless rules (`matchingRuleForInput`,
+/// `filesystem.ts:993` `root ?? getCwd()`), project-scope agent memory
+/// (`checkEditableInternalPath` → `agentMemory.ts:80`
+/// `join(getCwd(), '.claude', 'agent-memory')`) and the session-memory and
+/// project-directory read carve-outs (`checkReadableInternalPath` →
+/// `filesystem.ts:262`/`:285` `getProjectDir(getCwd())`). CC runs them in one
+/// synchronous call, so they see one value. Here `cwd` is read once for those
+/// three; the path expansions inside the matchers and the working-directory
+/// check read `get_cwd()` themselves, as CC's `expandPath` does.
 pub fn is_path_allowed(
     resolved_path: &str,
     context: &ToolPermissionContext,
     operation_type: FileOperationType,
     precomputed_paths_to_check: Option<&[String]>,
 ) -> PathCheckResult {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = crate::utils::cwd::get_cwd();
     let permission_type = if operation_type == FileOperationType::Read {
         FilePermissionType::Read
     } else {
@@ -567,7 +578,10 @@ mod tests {
 
     #[test]
     fn path_allowed_honors_deny_rules_before_working_directory() {
-        let cwd = std::env::current_dir().unwrap();
+        // CC callers hand `validatePath` the `getCwd()` that the rootless rule
+        // is then matched from (`filesystem.ts:993`); the fixture is in-repo.
+        let _project_dir = PinnedProjectDir::at_manifest_root();
+        let cwd = crate::utils::cwd::get_cwd();
         let mut context = ToolPermissionContext::default();
         context.always_deny_rules.insert(
             PermissionRuleSource::Session,
@@ -662,5 +676,99 @@ mod tests {
             None,
         );
         assert!(result.allowed);
+    }
+
+    /// CC `isPathAllowed` (`pathValidation.ts:141-260`) takes no cwd; after a
+    /// main-thread `cd sub` (`Shell.ts:447-464` `setCwd`) each cwd-relative
+    /// step reads `getCwd()`, the cwd state: the rootless deny rule matches
+    /// from `root ?? getCwd()` (`filesystem.ts:993`), project-scope agent
+    /// memory is `join(getCwd(), '.claude', 'agent-memory')`
+    /// (`agentMemory.ts:80`), and the project-directory read carve-out is
+    /// `getProjectDir(getCwd())` (`filesystem.ts:285`). The process cwd is
+    /// neither the cwd state nor the original cwd here.
+    #[test]
+    fn is_path_allowed_reads_the_cwd_state_like_official_get_cwd() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-path-allowed-cwd-state-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root = crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(&root)
+            .unwrap();
+        let sub = root.join("sub");
+        let _project = PinnedProjectDir::at(&root);
+        crate::bootstrap::state::set_cwd_state(&sub);
+
+        let mut context = ToolPermissionContext::default();
+        context.always_deny_rules.insert(
+            PermissionRuleSource::Session,
+            vec![PermissionRuleValue::new(
+                "Read",
+                Some("config/secrets/**".to_string()),
+            )],
+        );
+        let denied = is_path_allowed(
+            &sub.join("config/secrets/key.pem").display().to_string(),
+            &context,
+            FileOperationType::Read,
+            None,
+        );
+        assert!(!denied.allowed);
+        assert!(matches!(
+            denied.decision_reason,
+            Some(PermissionDecisionReason::Rule { ref rule })
+                if rule.rule_value.rule_content.as_deref() == Some("config/secrets/**")
+        ));
+        // `../config/secrets/key.pem` from the rule root is skipped
+        // (`filesystem.ts:997-1000`); the file is still in the original cwd.
+        assert_eq!(
+            is_path_allowed(
+                &root.join("config/secrets/key.pem").display().to_string(),
+                &context,
+                FileOperationType::Read,
+                None,
+            ),
+            PathCheckResult {
+                allowed: true,
+                decision_reason: None,
+            }
+        );
+
+        assert_eq!(
+            is_path_allowed(
+                &sub.join(".claude/agent-memory/reviewer/MEMORY.md")
+                    .display()
+                    .to_string(),
+                &ctx(),
+                FileOperationType::Write,
+                None,
+            ),
+            PathCheckResult {
+                allowed: true,
+                decision_reason: Some(PermissionDecisionReason::Other {
+                    reason: "Agent memory files are allowed for writing".to_string(),
+                }),
+            }
+        );
+
+        let transcript = crate::utils::session_storage::get_project_dir(&sub.display().to_string())
+            .join("other-session.jsonl");
+        assert_eq!(
+            is_path_allowed(
+                &transcript.display().to_string(),
+                &ctx(),
+                FileOperationType::Read,
+                None,
+            ),
+            PathCheckResult {
+                allowed: true,
+                decision_reason: Some(PermissionDecisionReason::Other {
+                    reason: "Project directory files are allowed for reading".to_string(),
+                }),
+            }
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

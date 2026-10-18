@@ -4036,6 +4036,11 @@ mod tests {
         /// a probe tool_use, and every other request — continuations and side
         /// queries alike — with text. The caller holds `TEST_ENV_LOCK`.
         async fn start(background_self: bool) -> Self {
+            Self::start_with_bash(background_self, "pwd").await
+        }
+
+        /// [`Self::start`] with another command in the Bash tool use.
+        async fn start_with_bash(background_self: bool, bash_command: &str) -> Self {
             crate::utils::tls_provider::install_crypto_provider();
             // As in production: detached work (background agents, plugin
             // loading, `void` hooks) has a published process runtime.
@@ -4068,7 +4073,7 @@ mod tests {
                 (
                     AGENT_CWD_BASH_ID,
                     "Bash",
-                    serde_json::json!({"command": "pwd", "description": "Print working directory"}),
+                    serde_json::json!({"command": bash_command, "description": "Print working directory"}),
                 ),
                 (
                     AGENT_CWD_PROBE_ID,
@@ -4382,6 +4387,54 @@ mod tests {
         assert_eq!(calls[0].cwd, agent_cwd);
         assert_eq!(calls[0].agent_id.as_deref(), Some(agent_id.as_str()));
         assert_eq!(crate::bootstrap::state::get_cwd_state(), fixture.project);
+    }
+
+    /// A rootless deny rule through the real agent pipeline. CC checks a
+    /// subagent's Bash inside `runWithCwdOverride` (`AgentTool.tsx:913-917`),
+    /// so `cat config/secrets/key.pem` resolves against the agent's directory
+    /// (`bashPermissions.ts:2278` `getCwd()`) and `Read(config/secrets/**)` is
+    /// matched from there (`filesystem.ts:993` `root ?? getCwd()`). The
+    /// agent's directory is a worktree inside the main checkout, from which
+    /// the same rule would not match.
+    #[tokio::test]
+    async fn sync_agent_bash_is_denied_by_a_rootless_rule_from_its_own_directory() {
+        use crate::tool::ToolCall;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _no_background = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+        let mut fixture =
+            AgentCwdFixture::start_with_bash(false, "cat config/secrets/key.pem").await;
+        let agent_cwd = fixture.project.join(".claude/worktrees/agent");
+        std::fs::create_dir_all(&agent_cwd).unwrap();
+        let request =
+            fixture.agent_request(serde_json::json!({"cwd": agent_cwd.display().to_string()}));
+        let mut context = fixture.context();
+        context.tool_permission_context.always_deny_rules.insert(
+            crate::types::permissions::PermissionRuleSource::Session,
+            vec![crate::types::permissions::PermissionRuleValue::new(
+                "Read",
+                Some("config/secrets/**".to_string()),
+            )],
+        );
+
+        let result = AgentTool
+            .call(&request.input, &request, &context, None, None, None)
+            .await;
+
+        match &result.data {
+            crate::tool::ToolOutput::Agent(output) if output.status == "completed" => {}
+            crate::tool::ToolOutput::Agent(output) => panic!("unexpected status {}", output.status),
+            crate::tool::ToolOutput::Composed { content, .. } => panic!("agent failed: {content}"),
+            _ => panic!("unexpected AgentTool output"),
+        }
+        let denial = format!(
+            "cat in '{}' was blocked",
+            agent_cwd.join("config/secrets/key.pem").display()
+        );
+        let bash = fixture.bash_results();
+        assert!(
+            bash.iter().any(|result| result.contains(&denial)),
+            "{bash:?}"
+        );
     }
 
     /// The async branch: CC `:999-1001` `void runWithAgentContext(

@@ -213,13 +213,20 @@ pub fn run_tool_use(
     permission_queue: &mut Vec<ToolUseConfirm>,
 ) -> ToolExecutionUpdate {
     let tool_use = ToolUsePermissionRequest::from_tool_use_block(tool_use);
-    run_tool_use_permission_gate_for_request_with_assistant(
-        &tool_use,
-        Some(assistant_message),
-        context,
-        permission_queue,
-        false,
-    )
+    let mut gate = || {
+        run_tool_use_permission_gate_for_request_with_assistant(
+            &tool_use,
+            Some(assistant_message),
+            context,
+            permission_queue,
+            false,
+        )
+    };
+    // A tool use's first step; see `cwd_override_missing_from_task_local`.
+    match cwd_override_missing_from_task_local(context, &tool_use.tool_name) {
+        Some(cwd_override) => crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd_override, gate),
+        None => gate(),
+    }
 }
 
 pub fn run_tool_use_permission_gate(
@@ -265,13 +272,20 @@ fn run_tool_use_permission_gate_for_request(
     context: &ToolUseContext,
     permission_queue: &mut Vec<ToolUseConfirm>,
 ) -> ToolExecutionUpdate {
-    run_tool_use_permission_gate_for_request_with_assistant(
-        tool_use,
-        None,
-        context,
-        permission_queue,
-        true,
-    )
+    let mut gate = || {
+        run_tool_use_permission_gate_for_request_with_assistant(
+            tool_use,
+            None,
+            context,
+            permission_queue,
+            true,
+        )
+    };
+    // A tool use's first step; see `cwd_override_missing_from_task_local`.
+    match cwd_override_missing_from_task_local(context, &tool_use.tool_name) {
+        Some(cwd_override) => crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd_override, gate),
+        None => gate(),
+    }
 }
 
 pub(crate) fn merge_forced_permission_choices(
@@ -4347,6 +4361,15 @@ mod tests {
         );
     }
 
+    /// Runs a gate step inside `context`'s cwd override, as an agent's tool
+    /// use runs once `AsyncContextSnapshot` has carried the override there.
+    fn in_cwd_override<R>(context: &ToolUseContext, step: impl FnOnce() -> R) -> R {
+        match context.cwd_override.clone() {
+            Some(cwd_override) => crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd_override, step),
+            None => step(),
+        }
+    }
+
     fn queued_bash() -> RenderableMessage {
         RenderableMessage::assistant_block(
             "toolu_mock",
@@ -4751,7 +4774,9 @@ mod tests {
             usage: None,
         };
         let mut permission_queue = Vec::new();
-        let update = run_tool_use(&tool_use, &assistant, &context, &mut permission_queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&tool_use, &assistant, &context, &mut permission_queue)
+        });
         assert!(!update.blocked_on_permission);
         assert!(permission_queue.is_empty());
         let block = update
@@ -4786,12 +4811,14 @@ mod tests {
             name: "Glob".to_string(),
             input: serde_json::json!({"path": ".", "unexpected": true}),
         };
-        let invalid_schema = run_tool_use(
-            &invalid_schema_use,
-            &assistant,
-            &context,
-            &mut permission_queue,
-        );
+        let invalid_schema = in_cwd_override(&context, || {
+            run_tool_use(
+                &invalid_schema_use,
+                &assistant,
+                &context,
+                &mut permission_queue,
+            )
+        });
         let expected_raw = r#"[
   {
     "expected": "string",
@@ -4830,7 +4857,9 @@ mod tests {
             name: "Glob".to_string(),
             input: serde_json::json!({"pattern": "*", "path": "bad\u{0}path"}),
         };
-        let fatal = run_tool_use(&fatal_use, &assistant, &context, &mut permission_queue);
+        let fatal = in_cwd_override(&context, || {
+            run_tool_use(&fatal_use, &assistant, &context, &mut permission_queue)
+        });
         let block = fatal
             .message
             .as_ref()
@@ -4878,7 +4907,9 @@ mod tests {
                 "-i": "true"
             }),
         };
-        let tolerant_update = run_tool_use(&tolerant, &assistant, &context, &mut queue);
+        let tolerant_update = in_cwd_override(&context, || {
+            run_tool_use(&tolerant, &assistant, &context, &mut queue)
+        });
         assert!(tolerant_update.message.is_none());
         assert_eq!(
             tolerant_update
@@ -4898,7 +4929,9 @@ mod tests {
             name: "Grep".to_string(),
             input: serde_json::json!({"pattern": "x", "path": "missing"}),
         };
-        let update = run_tool_use(&semantic, &assistant, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&semantic, &assistant, &context, &mut queue)
+        });
         assert!(!update.blocked_on_permission);
         assert!(queue.is_empty());
         let block = update
@@ -4930,7 +4963,9 @@ mod tests {
             name: "Grep".to_string(),
             input: serde_json::json!({"path": ".", "unexpected": true}),
         };
-        let invalid = run_tool_use(&schema, &assistant, &context, &mut queue);
+        let invalid = in_cwd_override(&context, || {
+            run_tool_use(&schema, &assistant, &context, &mut queue)
+        });
         let Some((tool_use_result, content)) = invalid
             .message
             .as_ref()
@@ -4960,7 +4995,9 @@ mod tests {
             name: "Grep".to_string(),
             input: serde_json::json!({"pattern": "x", "path": "bad\0path"}),
         };
-        let fatal = run_tool_use(&fatal, &assistant, &context, &mut queue);
+        let fatal = in_cwd_override(&context, || {
+            run_tool_use(&fatal, &assistant, &context, &mut queue)
+        });
         let block = fatal
             .message
             .as_ref()
@@ -5566,7 +5603,9 @@ mod tests {
         let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         context.cwd_override = Some(root.clone());
         let mut queue = Vec::new();
-        let update = run_tool_use_permission_gate(&message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use_permission_gate(&message, &context, &mut queue)
+        });
 
         assert!(update.blocked_on_permission);
         assert_eq!(queue.len(), 1);
@@ -5579,7 +5618,9 @@ mod tests {
 
         queue.clear();
         context.tool_permission_context.mode = PermissionMode::BypassPermissions;
-        let bypass = run_tool_use_permission_gate(&message, &context, &mut queue);
+        let bypass = in_cwd_override(&context, || {
+            run_tool_use_permission_gate(&message, &context, &mut queue)
+        });
         assert!(!bypass.blocked_on_permission);
         assert!(queue.is_empty());
         assert_eq!(bypass.forced_choice, None);
@@ -5613,14 +5654,18 @@ mod tests {
         let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         context.cwd_override = Some(root.clone());
         let mut queue = Vec::new();
-        let normal = run_tool_use_permission_gate(&message, &context, &mut queue);
+        let normal = in_cwd_override(&context, || {
+            run_tool_use_permission_gate(&message, &context, &mut queue)
+        });
         assert!(normal.blocked_on_permission);
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].request.tool_name, "Grep");
 
         queue.clear();
         context.tool_permission_context.mode = PermissionMode::BypassPermissions;
-        let bypass = run_tool_use_permission_gate(&message, &context, &mut queue);
+        let bypass = in_cwd_override(&context, || {
+            run_tool_use_permission_gate(&message, &context, &mut queue)
+        });
         assert!(
             !bypass.blocked_on_permission,
             "unexpected Grep bypass queue: {queue:?}"
@@ -5667,7 +5712,9 @@ mod tests {
         let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
         // Not started yet: the gate runs and asks.
-        let fresh = run_tool_use_permission_gate(&message, &context, &mut queue);
+        let fresh = in_cwd_override(&context, || {
+            run_tool_use_permission_gate(&message, &context, &mut queue)
+        });
         assert!(fresh.blocked_on_permission || !queue.is_empty());
 
         // Maps to CC `Tool.ts:227` — execution added it to the REPL-owned set.
@@ -5675,7 +5722,9 @@ mod tests {
             .in_progress_tool_use_ids
             .insert("toolu_running".to_string());
         let mut queue = Vec::new();
-        let running = run_tool_use_permission_gate(&message, &context, &mut queue);
+        let running = in_cwd_override(&context, || {
+            run_tool_use_permission_gate(&message, &context, &mut queue)
+        });
 
         assert!(!running.blocked_on_permission);
         assert!(queue.is_empty());
@@ -5705,7 +5754,9 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
 
         let request = update.request.expect("permission request should exist");
         assert_eq!(
@@ -5749,7 +5800,9 @@ mod tests {
         context.cwd_override = Some(root.clone());
         let mut queue = Vec::new();
 
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
         let request = update.request.expect("permission request should exist");
         assert_eq!(
             request.input["file_path"],
@@ -5813,7 +5866,9 @@ mod tests {
         };
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
         let request = update.request.expect("permission request");
         assert_eq!(
             request.call_input.as_ref().unwrap()
@@ -5896,7 +5951,9 @@ mod tests {
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
             });
         let mut queue = Vec::new();
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
         let request = update.request.expect("Edit permission request");
         assert_eq!(
             request.call_input.as_ref().unwrap()
@@ -6011,7 +6068,9 @@ mod tests {
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
             });
         let mut queue = Vec::new();
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
         let mut request = update
             .request
             .unwrap_or_else(|| panic!("NotebookEdit permission request: {:?}", update.message));
@@ -6545,7 +6604,9 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
 
         assert!(update.tool_result.is_none());
         let request = update.request.expect("permission request should exist");
@@ -6573,7 +6634,9 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
 
         assert!(!update.blocked_on_permission);
         assert!(update.request.is_none());
@@ -6622,7 +6685,9 @@ mod tests {
             ]);
         let mut queue = Vec::new();
 
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
 
         assert!(!update.blocked_on_permission);
         let tool_result = update
@@ -6694,7 +6759,9 @@ mod tests {
             .with_messages(vec![discovered_message]);
         let mut queue = Vec::new();
 
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
 
         let tool_result = update
             .tool_result
@@ -6825,7 +6892,9 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
 
         assert!(!update.blocked_on_permission);
         assert!(update.request.is_none());
@@ -6869,7 +6938,9 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
 
         assert!(!update.blocked_on_permission);
         assert!(update.request.is_none());
@@ -7245,9 +7316,11 @@ mod tests {
                 },
             );
         let mut queue = Vec::new();
-        let request = run_tool_use(&block, &assistant, &context, &mut queue)
-            .request
-            .expect("read request");
+        let request = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant, &context, &mut queue)
+        })
+        .request
+        .expect("read request");
         let config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PreToolUse": [{
                 "matcher": "Read",
@@ -7420,9 +7493,11 @@ mod tests {
                 },
             );
         let mut queue = Vec::new();
-        let request = run_tool_use(&block, &assistant, &context, &mut queue)
-            .request
-            .expect("read request");
+        let request = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant, &context, &mut queue)
+        })
+        .request
+        .expect("read request");
         let command = format!(
             "input=$(cat); printf '%s' \"$input\" > '{}'; printf '%s' '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"remember this read\"}}}}'",
             capture.display()
@@ -7573,9 +7648,11 @@ mod tests {
         };
         context.tools = vec![crate::tools::file_read_tool::file_read_tool_schema()];
         let mut queue = Vec::new();
-        let request = run_tool_use(&block, &assistant, &context, &mut queue)
-            .request
-            .expect("parsed Read request");
+        let request = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant, &context, &mut queue)
+        })
+        .request
+        .expect("parsed Read request");
 
         let invalid_config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PreToolUse": [{
@@ -7716,7 +7793,9 @@ mod tests {
             },
         );
         let mut queue = Vec::new();
-        let gate = run_tool_use(&block, &assistant, &context, &mut queue);
+        let gate = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant, &context, &mut queue)
+        });
         assert!(!saw_final.load(std::sync::atomic::Ordering::SeqCst));
         let hook_output = serde_json::json!({
             "hookSpecificOutput": {
@@ -7849,9 +7928,11 @@ mod tests {
         };
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
-        let request = run_tool_use(&block, &assistant_message, &context, &mut queue)
-            .request
-            .expect("permission request");
+        let request = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        })
+        .request
+        .expect("permission request");
         let config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PreToolUse": [{
                 "matcher": "Bash",
@@ -7947,7 +8028,9 @@ mod tests {
         };
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
         let request = update.request.expect("permission request should exist");
         let config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PreToolUse": [{
@@ -8026,7 +8109,9 @@ mod tests {
                 },
             );
         let mut queue = Vec::new();
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
         let request = update.request.expect("Grep permission request");
         let config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PreToolUse": [{
@@ -8113,7 +8198,9 @@ mod tests {
             input: serde_json::json!({"file_path": "bad\0path"}),
         };
         let mut nul_queue = Vec::new();
-        let nul_update = run_tool_use(&nul_block, &assistant_message, &context, &mut nul_queue);
+        let nul_update = in_cwd_override(&context, || {
+            run_tool_use(&nul_block, &assistant_message, &context, &mut nul_queue)
+        });
         assert!(nul_update.request.is_none());
         assert!(nul_queue.is_empty());
         assert!(matches!(
@@ -8124,9 +8211,11 @@ mod tests {
         assert!(context.read_file_state.is_empty());
 
         let mut queue = Vec::new();
-        let request = run_tool_use(&block, &assistant_message, &context, &mut queue)
-            .request
-            .expect("Read permission request");
+        let request = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        })
+        .request
+        .expect("Read permission request");
 
         let invalid_config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PreToolUse": [{
@@ -8514,7 +8603,9 @@ mod tests {
         };
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
-        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant_message, &context, &mut queue)
+        });
         let request = update.request.expect("permission request should exist");
         let config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PostToolUseFailure": [{
@@ -8974,7 +9065,9 @@ mod tests {
         );
         let mut queue = Vec::new();
 
-        let update = run_tool_use(&block, &assistant, &context, &mut queue);
+        let update = in_cwd_override(&context, || {
+            run_tool_use(&block, &assistant, &context, &mut queue)
+        });
 
         assert_eq!(
             update
@@ -9066,7 +9159,9 @@ mod tests {
             );
             let mut queue = Vec::new();
 
-            let update = run_tool_use(&block, &assistant, &context, &mut queue);
+            let update = in_cwd_override(&context, || {
+                run_tool_use(&block, &assistant, &context, &mut queue)
+            });
 
             assert!(update.blocked_on_permission, "mode={mode:?}");
             assert_eq!(update.forced_choice, None, "mode={mode:?}");
@@ -9964,12 +10059,12 @@ impl LocalToolExecutor {
     /// explicit parameter rather than closing over the React continuation.
     ///
     /// Every model-issued tool use — registered and dynamic MCP, allowed or
-    /// denied — passes here, so this is where
+    /// denied — passes here, so this is the last place
     /// [`cwd_override_missing_from_task_local`] checks the A5 carry before the
-    /// tool runs. Direct calls that bypass tool execution, such as the
-    /// `@`-mention reads in `utils/attachments.rs` (CC `attachments.ts:2104`,
-    /// `:3155`, `:3178` call `FileReadTool.call` the same way), are not
-    /// checked.
+    /// tool runs; the earlier steps check it too (see there). Direct calls
+    /// that bypass tool execution, such as the `@`-mention reads in
+    /// `utils/attachments.rs` (CC `attachments.ts:2104`, `:3155`, `:3178` call
+    /// `FileReadTool.call` the same way), are not checked.
     pub async fn check_permissions_and_call_tool(
         &self,
         request: &PermissionRequest,
@@ -9980,8 +10075,9 @@ impl LocalToolExecutor {
     ) -> LocalToolExecutionMessageResult {
         // Boxed so that handing the call to `run_with_cwd_override` moves a
         // pointer, not the whole tool-call state machine: unboxed, the two
-        // arms below doubled this future and overflowed the 2 MiB test-thread
-        // stacks that drive query actors directly.
+        // arms of `enter_missing_cwd_override` doubled this future and
+        // overflowed the 2 MiB test-thread stacks that drive query actors
+        // directly.
         let call = Box::pin(async {
             let choice = response.choice;
             match choice {
@@ -10364,12 +10460,7 @@ impl LocalToolExecutor {
                 }
             }
         });
-        match cwd_override_missing_from_task_local(context, &request.tool_name) {
-            Some(cwd_override) => {
-                crate::utils::cwd::run_with_cwd_override(cwd_override, call).await
-            }
-            None => call.await,
-        }
+        enter_missing_cwd_override(context, &request.tool_name, call).await
     }
 }
 
@@ -10386,14 +10477,24 @@ impl LocalToolExecutor {
 /// permission outcome, the denied ones included, since it tests the context
 /// rather than the call. Debug builds (tests included) fail the
 /// `debug_assert!` naming the tool. Release builds log it and return the
-/// field's value, which the caller enters around the call so an allowed tool
-/// still runs in the agent's directory rather than the main checkout; reads
-/// before this point (permission checks, hooks) are only as good as the
-/// capture facility.
+/// field's value, which the caller enters around what follows, so the gate,
+/// the hooks, the permission check and the call all read the agent's
+/// directory rather than the main checkout.
 ///
-/// When batch M1c-2 removes the field, the expected value becomes the worktree
-/// path recorded on the agent's task (looked up by `agent_id`).
-fn cwd_override_missing_from_task_local(
+/// CC runs a tool use as one async chain from `runToolUse`; here it is split,
+/// so every first step runs the check: the gate (`run_tool_use`,
+/// `run_tool_use_permission_gate`), the streaming executor's worker (gate
+/// through call, `streaming_tool_executor.rs`), the query actor's
+/// non-streaming steps (PreToolUse hooks, `canUseTool`, PermissionRequest
+/// hooks, the call with PostToolUse hooks; `query.rs`), and the call itself
+/// ([`LocalToolExecutor::check_permissions_and_call_tool`]). Inside a
+/// corrected scope the later checks find the task-local and stay quiet.
+///
+/// Once batch M1c-2 removes the field there is nothing left to compare
+/// against: agent task records keep no worktree path and an explicit `cwd` is
+/// recorded nowhere. Where the expected value comes from then is open
+/// (`docs/CWD_STATE_DESIGN.md` §8d).
+pub(crate) fn cwd_override_missing_from_task_local(
     context: &crate::tool::ToolUseContext,
     tool_name: &str,
 ) -> Option<std::path::PathBuf> {
@@ -10418,6 +10519,21 @@ fn cwd_override_missing_from_task_local(
          {entered:?}; entering the override for this tool use"
     ));
     Some(expected.clone())
+}
+
+/// Runs `future`, inside the agent's cwd override when
+/// [`cwd_override_missing_from_task_local`] finds it missing from the
+/// task-local. Callers hand over a boxed future, so the two arms move a
+/// pointer rather than doubling a large state machine.
+pub(crate) async fn enter_missing_cwd_override<F: std::future::Future>(
+    context: &crate::tool::ToolUseContext,
+    tool_name: &str,
+    future: F,
+) -> F::Output {
+    match cwd_override_missing_from_task_local(context, tool_name) {
+        Some(cwd_override) => crate::utils::cwd::run_with_cwd_override(cwd_override, future).await,
+        None => future.await,
+    }
 }
 
 /// Maps to: CC `FileReadTool` / `BashTool.mapToolResultToToolResultBlockParam`

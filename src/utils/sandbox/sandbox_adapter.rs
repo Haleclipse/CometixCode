@@ -407,7 +407,7 @@ pub fn wrap_shell_command(
     settings: &SettingsJson,
 ) -> Result<SandboxedShellCommand, String> {
     let mut config = convert_to_sandbox_runtime_config(settings);
-    let cleanup_paths = protect_against_bare_git_repo_planting(cwd, &mut config);
+    let cleanup_paths = protect_against_bare_git_repo_planting(&mut config);
     let network = super::network_proxy::ensure_network_proxy(&config.network)
         .map_err(|error| format!("Sandbox network proxy initialization failed: {error:#}"))?;
     let mut wrapped = if cfg!(target_os = "macos") {
@@ -424,15 +424,17 @@ pub fn wrap_shell_command(
     Ok(wrapped)
 }
 
-fn protect_against_bare_git_repo_planting(
-    cwd: &Path,
-    config: &mut SandboxRuntimeConfig,
-) -> Vec<PathBuf> {
+/// Maps to: CC `convertToSandboxRuntimeConfig`'s bare-repo protection and
+/// worktree main-repo allowance (`sandbox-adapter.ts:257-288`). Both use
+/// `cwd = getCwdState()` (`:240`), the global cwd state an agent's override
+/// does not change, not the directory the sandboxed command runs in.
+fn protect_against_bare_git_repo_planting(config: &mut SandboxRuntimeConfig) -> Vec<PathBuf> {
     const BARE_GIT_REPO_FILES: &[&str] = &["HEAD", "objects", "refs", "hooks", "config"];
+    let cwd = crate::bootstrap::state::get_cwd_state();
     let original = crate::bootstrap::state::get_original_cwd();
     let mut directories = vec![original];
-    if !directories.iter().any(|directory| directory == cwd) {
-        directories.push(cwd.to_path_buf());
+    if !directories.iter().any(|directory| *directory == cwd) {
+        directories.push(cwd.clone());
     }
     let mut cleanup_paths = Vec::new();
     for directory in directories {
@@ -453,7 +455,7 @@ fn protect_against_bare_git_repo_planting(
             }
         }
     }
-    if let Some(main_repo) = detect_worktree_main_repo(cwd) {
+    if let Some(main_repo) = detect_worktree_main_repo(&cwd) {
         if main_repo != cwd {
             config
                 .filesystem
@@ -1336,7 +1338,13 @@ pub fn convert_to_sandbox_runtime_config(settings: &SettingsJson) -> SandboxRunt
     }
     deny_write.push(get_managed_settings_drop_in_dir().display().to_string());
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // CC `sandbox-adapter.ts:240-255` compares `getCwdState()` — the global
+    // cwd state, which an agent's cwd override does not change — with the
+    // original cwd. CC builds this config in `initialize()`, on a settings
+    // change and in `refreshConfig()` (`:769-781`, `:798-803`), not on a
+    // `cd`; Cometix compiles it at each use (see `refresh_config`), so the
+    // entries for a new directory apply from the next sandboxed command.
+    let cwd = crate::bootstrap::state::get_cwd_state();
     let original_cwd = get_original_cwd();
     if cwd != original_cwd {
         deny_write.push(cwd.join(".claude/settings.json").display().to_string());
@@ -2547,14 +2555,16 @@ mod tests {
 
     #[test]
     fn bare_git_repo_markers_are_denied_or_scrubbed_without_host_stubs() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
             "cometix-sandbox-bare-git-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("HEAD"), "legitimate-existing").unwrap();
+        let _project = PinnedProjectDir::at(&root);
         let mut config = SandboxRuntimeConfig::default();
-        let cleanup = protect_against_bare_git_repo_planting(&root, &mut config);
+        let cleanup = protect_against_bare_git_repo_planting(&mut config);
         assert!(
             config
                 .filesystem
@@ -2581,6 +2591,122 @@ mod tests {
             "legitimate-existing"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `convertToSandboxRuntimeConfig` (`sandbox-adapter.ts:240-255`)
+    /// compares `getCwdState()` with `getOriginalCwd()`. While they are equal
+    /// only the original directory's `.claude/skills` is denied; after a
+    /// main-thread `cd sub` (`Shell.ts:447-464` `setCwd`) the new directory's
+    /// `resolve(cwd, '.claude', 'settings.json')`, `settings.local.json` and
+    /// `skills` are denied as well, in that order. The process cwd is neither
+    /// directory here.
+    #[test]
+    #[cfg(unix)]
+    fn sandbox_config_denies_settings_and_skills_writes_under_the_cwd_state_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let original = Path::new("/projects/original");
+        let sub = original.join("sub");
+        let _project = PinnedProjectDir::at(original);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let deny_write = |keep: &dyn Fn(&str) -> bool| {
+            convert_to_sandbox_runtime_config(&get_initial_settings())
+                .filesystem
+                .deny_write
+                .into_iter()
+                .filter(|path| keep(path))
+                .collect::<Vec<_>>()
+        };
+        let skills = |path: &str| path.ends_with("/.claude/skills");
+        let under_sub = |path: &str| Path::new(path).starts_with("/projects/original/sub");
+
+        assert_eq!(
+            deny_write(&skills),
+            vec!["/projects/original/.claude/skills".to_string()]
+        );
+        assert_eq!(deny_write(&under_sub), Vec::<String>::new());
+
+        crate::bootstrap::state::set_cwd_state(&sub);
+        assert_eq!(
+            deny_write(&skills),
+            vec![
+                "/projects/original/.claude/skills".to_string(),
+                "/projects/original/sub/.claude/skills".to_string(),
+            ]
+        );
+        assert_eq!(
+            deny_write(&under_sub),
+            vec![
+                "/projects/original/sub/.claude/settings.json".to_string(),
+                "/projects/original/sub/.claude/settings.local.json".to_string(),
+                "/projects/original/sub/.claude/skills".to_string(),
+            ]
+        );
+
+        // An agent's override (`runWithCwdOverride`) is not the cwd state:
+        // inside one, nothing is denied under the agent's own directory.
+        let worktree = Path::new("/projects/original/.claude/worktrees/agent");
+        let under_worktree = |path: &str| Path::new(path).starts_with(worktree);
+        assert_eq!(
+            futures::executor::block_on(crate::utils::cwd::run_with_cwd_override(
+                worktree.to_path_buf(),
+                async { deny_write(&under_worktree) },
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    /// CC's bare-repo protection and worktree main-repo allowance
+    /// (`sandbox-adapter.ts:257-288`) cover `getOriginalCwd()` and
+    /// `cwd = getCwdState()` (`:240`): after a main-thread `cd sub`, both of
+    /// those, and not the directory an agent's sandboxed command runs in.
+    /// Every marker here is missing, so each one is scrubbed after the
+    /// command (`:272-278`) and none is denied; the agent's worktree, whose
+    /// `HEAD` exists and whose `.git` names a main repository, gets neither.
+    #[test]
+    fn bare_git_repo_protection_matches_official_cwd_state_not_the_agent_cwd() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-sandbox-bare-git-cwd-state-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let original = root.join("original");
+        let sub = original.join("sub");
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join("HEAD"), "ref: refs/heads/agent").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                root.join("main/.git/worktrees/agent").display()
+            ),
+        )
+        .unwrap();
+        let _project = PinnedProjectDir::at(&original);
+        crate::bootstrap::state::set_cwd_state(&sub);
+
+        let mut config = SandboxRuntimeConfig::default();
+        let cleanup = futures::executor::block_on(crate::utils::cwd::run_with_cwd_override(
+            worktree.clone(),
+            async { protect_against_bare_git_repo_planting(&mut config) },
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let markers = |directory: &Path| {
+            ["HEAD", "config", "hooks", "objects", "refs"].map(|name| directory.join(name))
+        };
+        let mut expected_cleanup = markers(&original).to_vec();
+        expected_cleanup.extend(markers(&sub));
+        expected_cleanup.sort();
+        assert_eq!(
+            (
+                cleanup,
+                config.filesystem.deny_write,
+                config.filesystem.allow_write
+            ),
+            (expected_cleanup, Vec::<String>::new(), Vec::<String>::new())
+        );
     }
 
     #[test]

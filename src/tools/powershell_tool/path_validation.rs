@@ -10,7 +10,7 @@
 //! heuristic to swallow the next argument — potentially the positional path.
 
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::tool::ToolPermissionContext;
@@ -833,28 +833,21 @@ pub fn dangerous_removal_deny(path: &str) -> PermissionResult {
     }
 }
 
-fn normalize_path_string(path: &str) -> String {
-    let mut normalized = PathBuf::new();
-    for component in Path::new(path).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized.display().to_string()
-}
-
-/// Maps to: CC `path.resolve(cwd, filePath)` as used throughout this module.
+/// Maps to: CC `isAbsolute(p) ? p : resolve(cwd, p)` as used throughout this
+/// module (`pathValidation.ts:996-998`, `:1179-1181`, `:1212-1214`,
+/// `:1245-1247`): an absolute path is kept as written, anything else is
+/// resolved with Node's `path.resolve`, which on Windows keeps a
+/// drive-relative `C:foo` on its drive's cwd instead of handing it to the
+/// operating system.
 fn absolute_path(path: &str, cwd: &str) -> String {
     let candidate = Path::new(path);
-    if candidate.is_absolute() {
-        normalize_path_string(path)
-    } else {
-        normalize_path_string(&Path::new(cwd).join(candidate).display().to_string())
+    if crate::utils::fs_operations::native::is_absolute(candidate) {
+        return path.to_string();
     }
+    crate::utils::fs_operations::native::resolve_path(Path::new(cwd), candidate)
+        .unwrap_or_else(|_| Path::new(cwd).join(candidate))
+        .display()
+        .to_string()
 }
 
 /// Maps to: CC `safeResolvePath(getFsImplementation(), absolutePath)`.
@@ -1347,10 +1340,11 @@ fn ask(
     }
 }
 
+/// CC `getCwd()` (`pathValidation.ts:1574`): the directory the PowerShell
+/// command runs in (`utils/Shell.ts:218` spawns at `pwd()`) and the root
+/// `isPathAllowed` matches rootless rules from, not the process cwd.
 fn cwd() -> String {
-    std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default()
+    crate::utils::cwd::get_cwd().display().to_string()
 }
 
 /// Maps to: CC `pathValidation.ts:1528-1567#checkPathConstraints`.
@@ -1358,8 +1352,10 @@ fn cwd() -> String {
 /// `compound_command_has_cd` reports whether the full compound command contains
 /// a cwd-changing cmdlet. When true, relative paths in ANY statement cannot be
 /// trusted: PowerShell executes statements sequentially and a `cd` in statement
-/// N changes the cwd for statement N+1, while this validator resolves every
-/// path against the stale process cwd.
+/// N changes the cwd for statement N+1, while this validator resolves each
+/// statement's paths against a [`cwd`] read taken before the command runs,
+/// one per statement as CC's `checkPathConstraintsForStatement` does (`:1574`
+/// `const cwd = getCwd()`; `:1583` "the STALE getCwd() snapshot").
 ///
 /// Returns `ask` when a path command reaches outside the allowed directories,
 /// `deny` when a deny rule blocks a path, and `passthrough` when no path
@@ -1902,6 +1898,10 @@ mod tests {
 
     #[test]
     fn deny_rules_win_over_asks_from_earlier_statements() {
+        // CC resolves `Cargo.toml` (`pathValidation.ts:1574`) and matches the
+        // rootless rule (`filesystem.ts:993`) against one `getCwd()`; the
+        // fixture pins it to the repository root.
+        let _project_dir = PinnedProjectDir::at_manifest_root();
         let mut context = ToolPermissionContext::default();
         context.always_deny_rules.insert(
             PermissionRuleSource::Session,
@@ -1927,6 +1927,137 @@ mod tests {
             check_path_constraints(&parsed, &context, false),
             PermissionResult::Deny { .. }
         ));
+    }
+
+    /// CC `checkPathConstraintsForStatement` resolves against `getCwd()`
+    /// (`pathValidation.ts:1574`) and `isPathAllowed` matches the rootless
+    /// rule from `root ?? getCwd()` (`filesystem.ts:993`); after a main-thread
+    /// `cd sub` (`Shell.ts:447-464` `setCwd`) both are the cwd state, where the
+    /// command also runs (`Shell.ts:218` `pwd()`). The deny names the file in
+    /// that directory (`pathValidation.ts:1763`). The process cwd is neither
+    /// directory here.
+    #[test]
+    fn deny_rules_resolve_relative_paths_against_the_cwd_state_like_official() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-powershell-deny-cwd-state-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root = crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(&root)
+            .unwrap();
+        let sub = root.join("sub");
+        let _project_dir = PinnedProjectDir::at(&root);
+        crate::bootstrap::state::set_cwd_state(&sub);
+
+        let mut context = ToolPermissionContext::default();
+        context.always_deny_rules.insert(
+            PermissionRuleSource::Session,
+            vec![PermissionRuleValue::new("Edit", Some(".env".to_string()))],
+        );
+        let parsed = pipeline(vec![command("Set-Content", &[".env"], &literals(1))]);
+        let target = format!("'{}'", sub.join(".env").display());
+        assert!(
+            matches!(
+                check_path_constraints(&parsed, &context, false),
+                PermissionResult::Deny {
+                    ref message,
+                    decision_reason: PermissionDecisionReason::Rule { ref rule },
+                    ..
+                } if rule.rule_value.rule_content.as_deref() == Some(".env")
+                    && message.contains(&target)
+            ),
+            "result={:?}",
+            check_path_constraints(&parsed, &context, false)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC runs an agent's tools inside `runWithCwdOverride`
+    /// (`AgentTool.tsx:913-917`): the `getCwd()` that
+    /// `checkPathConstraintsForStatement` resolves against
+    /// (`pathValidation.ts:1574`) and the `root ?? getCwd()` a rootless rule
+    /// is matched from (`filesystem.ts:993`) are the agent's worktree, not
+    /// the original cwd that is also the main thread's cwd state. The parse is
+    /// built by hand, so neither PowerShell nor its parser runs.
+    #[test]
+    fn agent_path_checks_match_official_run_with_cwd_override() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-powershell-agent-cwd-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join(".claude/worktrees/agent")).unwrap();
+        let root = crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(&root)
+            .unwrap();
+        let worktree = root.join(".claude/worktrees/agent");
+        let _project_dir = PinnedProjectDir::at(&root);
+
+        let mut context = ToolPermissionContext::default();
+        let rule = PermissionRuleValue::new("Read", Some("config/secrets/**".to_string()));
+        context
+            .always_deny_rules
+            .insert(PermissionRuleSource::Session, vec![rule.clone()]);
+        // A plain path goes through `isPathAllowed`; a glob's base directory
+        // is matched by the validator itself (`pathValidation.ts:1211-1225`).
+        let get_content = |path: &str| {
+            check_path_constraints(
+                &pipeline(vec![command("Get-Content", &[path], &literals(1))]),
+                &context,
+                false,
+            )
+        };
+        let result = futures::executor::block_on(crate::utils::cwd::run_with_cwd_override(
+            worktree.clone(),
+            async {
+                (
+                    get_content("config/secrets/key.pem"),
+                    get_content("config/secrets/*.pem"),
+                )
+            },
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let denied = |target: std::path::PathBuf| PermissionResult::Deny {
+            message: format!(
+                "get-content targeting '{}' was blocked. For security, Claude Code may only access files in the allowed working directories for this session: '{}'.",
+                target.display(),
+                root.display()
+            ),
+            decision_reason: PermissionDecisionReason::Rule {
+                rule: PermissionRule {
+                    source: PermissionRuleSource::Session,
+                    rule_behavior: PermissionBehavior::Deny,
+                    rule_value: rule.clone(),
+                },
+            },
+            tool_use_id: None,
+        };
+        assert_eq!(
+            result,
+            (
+                denied(worktree.join("config/secrets/key.pem")),
+                denied(worktree.join("config/secrets")),
+            )
+        );
+    }
+
+    /// CC resolves a non-absolute path with Node's `path.resolve(cwd, p)`
+    /// (`pathValidation.ts:1245-1247`): on Windows a drive-relative `C:foo`
+    /// stays on the cwd when the cwd is on that drive, rather than being left
+    /// for the operating system to resolve against the process's own cwd.
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_paths_resolve_like_official_path_resolve() {
+        assert_eq!(
+            (
+                absolute_path("C:foo", r"C:\proj"),
+                absolute_path(r"\foo", r"C:\proj"),
+            ),
+            (r"C:\proj\foo".to_string(), r"\foo".to_string())
+        );
     }
 
     #[test]

@@ -207,11 +207,13 @@ pub fn powershell_tool_use_option_to_prompt_response(
     powershell_tool_use_selection_to_prompt_response(&selection, request, suggestions)
 }
 
+/// The directory the "don't ask again … commands in <dir>" label names: CC
+/// `shellPermissionHelpers.tsx:170` reads `getOriginalCwd()`.
 fn current_cwd(props: &PowerShellPermissionRequestProps<'_>) -> String {
     props.current_cwd.clone().unwrap_or_else(|| {
-        std::env::current_dir()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| ".".to_string())
+        crate::bootstrap::state::get_original_cwd()
+            .display()
+            .to_string()
     })
 }
 

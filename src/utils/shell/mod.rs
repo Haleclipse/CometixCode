@@ -90,50 +90,98 @@ fn which(executable: &str) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
-/// Maps to CC `findSuitableShell()`.
+/// Determines the best available shell to use.
+///
+/// Maps to CC `findSuitableShell()` (`Shell.ts:73-133`). Every platform takes
+/// this path: on Windows `SHELL` is git-bash, written at startup by
+/// `windows_paths::set_shell_if_windows` (`init.ts:186`).
 pub fn find_suitable_shell() -> Result<PathBuf, String> {
-    if cfg!(windows) {
-        return crate::utils::windows_paths::find_git_bash_path();
-    }
-    if let Some(override_path) = crate::utils::process_env::var_os("CLAUDE_CODE_SHELL")
+    // Check for explicit shell override first
+    if let Some(shell_override) = crate::utils::process_env::var_os("CLAUDE_CODE_SHELL")
         .as_deref()
         .truthy()
         .map(PathBuf::from)
     {
-        let text = override_path.display().to_string();
-        if (text.contains("bash") || text.contains("zsh")) && is_executable(&override_path) {
-            return Ok(override_path);
+        // Validate it's a supported shell type
+        let text = shell_override.to_string_lossy();
+        let is_supported = text.contains("bash") || text.contains("zsh");
+        if is_supported && is_executable(&shell_override) {
+            crate::utils::debug::log_for_debugging(&format!("Using shell override: {text}"));
+            return Ok(shell_override);
         }
+        crate::utils::debug::log_for_debugging(&format!(
+            "CLAUDE_CODE_SHELL=\"{text}\" is not a valid bash/zsh path, falling back to detection"
+        ));
     }
 
+    // Check user's preferred shell from environment. Only consider SHELL if
+    // it's bash or zsh.
     let env_shell = crate::utils::process_env::var_os("SHELL").map(PathBuf::from);
-    let prefer_bash = env_shell
+    let env_shell_text = env_shell
         .as_ref()
-        .is_some_and(|path| path.display().to_string().contains("bash"));
-    if let Some(shell) = env_shell.as_ref().filter(|path| {
-        let text = path.display().to_string();
-        (text.contains("bash") || text.contains("zsh")) && is_executable(path)
-    }) {
-        return Ok(shell.clone());
-    }
+        .map(|shell| shell.to_string_lossy().into_owned());
+    let is_env_shell_supported = env_shell_text
+        .as_deref()
+        .is_some_and(|shell| shell.contains("bash") || shell.contains("zsh"));
+    let prefer_bash = env_shell_text
+        .as_deref()
+        .is_some_and(|shell| shell.contains("bash"));
 
-    let order = if prefer_bash {
+    // Try to locate shells using which
+    let zsh_path = which("zsh");
+    let bash_path = which("bash");
+
+    // Populate shell paths from which results and fallback locations
+    let shell_paths = ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+
+    // Order shells based on user preference
+    let shell_order = if prefer_bash {
         ["bash", "zsh"]
     } else {
         ["zsh", "bash"]
     };
-    for name in order {
-        if let Some(path) = which(name) {
-            return Ok(path);
-        }
-        for root in ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
-            let path = Path::new(root).join(name);
-            if is_executable(&path) {
-                return Ok(path);
-            }
+    let mut supported_shells = shell_order
+        .iter()
+        .flat_map(|shell| {
+            shell_paths
+                .iter()
+                .map(move |path| PathBuf::from(format!("{path}/{shell}")))
+        })
+        .collect::<Vec<_>>();
+
+    // Add discovered paths to the beginning of our search list. Put the
+    // user's preferred shell type first.
+    let (preferred, other) = if prefer_bash {
+        (bash_path, zsh_path)
+    } else {
+        (zsh_path, bash_path)
+    };
+    if let Some(preferred) = preferred {
+        supported_shells.insert(0, preferred);
+    }
+    if let Some(other) = other {
+        supported_shells.push(other);
+    }
+
+    // Always prioritize SHELL env variable if it's a supported shell type
+    if let Some(env_shell) =
+        env_shell.filter(|shell| is_env_shell_supported && is_executable(shell))
+    {
+        supported_shells.insert(0, env_shell);
+    }
+
+    match supported_shells
+        .into_iter()
+        .find(|shell| is_executable(shell))
+    {
+        Some(shell_path) => Ok(shell_path),
+        // If no valid shell found, throw a helpful error
+        None => {
+            let error_msg = "No suitable shell found. Claude CLI requires a Posix shell environment. Please ensure you have a valid shell installed and the SHELL environment variable set.";
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error_msg.to_string()));
+            Err(error_msg.to_string())
         }
     }
-    Err("No suitable shell found. Claude CLI requires a Posix shell environment. Please ensure you have a valid shell installed and the SHELL environment variable set.".to_string())
 }
 
 /// Maps to CC memoized `getShellConfig()`.
@@ -631,6 +679,75 @@ pub fn shell_timeout_ms(input: &serde_json::Value) -> u64 {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// Executable stand-ins named `my-bash` and `my-zsh` in a fresh directory.
+    #[cfg(unix)]
+    fn fake_shells() -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "cometix-find-shell-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let [bash, zsh] = ["my-bash", "my-zsh"].map(|name| {
+            let path = root.join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        });
+        (root, bash, zsh)
+    }
+
+    /// CC `findSuitableShell` (`Shell.ts:73-133`), on every platform: a
+    /// supported, executable `CLAUDE_CODE_SHELL` wins; an unsupported one
+    /// falls back to detection, where an executable bash/zsh `SHELL` is put
+    /// first (`:118-121`).
+    #[cfg(unix)]
+    #[test]
+    fn find_suitable_shell_matches_official_override_and_shell_priority() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let (root, bash, zsh) = fake_shells();
+        let found = |shell_override: &Path| {
+            let _override = EnvVarGuard::set("CLAUDE_CODE_SHELL", shell_override);
+            let _shell = EnvVarGuard::set("SHELL", &zsh);
+            find_suitable_shell()
+        };
+        let observed = (found(&bash), found(Path::new("/bin/sh")));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(observed, (Ok(bash), Ok(zsh)));
+    }
+
+    /// CC `findSuitableShell` orders the candidates by `SHELL`
+    /// (`Shell.ts:94-116`): a `SHELL` naming bash puts bash first even when
+    /// that path itself is not executable, otherwise zsh comes first. macOS
+    /// ships both in `/bin`, so either order has a hit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn find_suitable_shell_matches_official_preferred_shell_order() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _override = EnvVarGuard::unset("CLAUDE_CODE_SHELL");
+        let found_name = |shell: &str| {
+            let _shell = EnvVarGuard::set("SHELL", shell);
+            find_suitable_shell().ok().and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+        };
+
+        assert_eq!(
+            (
+                found_name("/nonexistent/bash"),
+                found_name("/nonexistent/zsh"),
+                found_name("/nonexistent/fish"),
+            ),
+            (
+                Some("bash".to_string()),
+                Some("zsh".to_string()),
+                Some("zsh".to_string())
+            )
+        );
+    }
 
     /// CC `Shell.ts:447-464`: a relative path resolves lexically against
     /// `relativeTo` (`..` climbs the symlink's spelling, not its target), the

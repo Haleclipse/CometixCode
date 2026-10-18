@@ -89,25 +89,19 @@ fn normalize_permission_path(path: &str) -> String {
         .to_string()
 }
 
+/// CC `expandPath(path)` with no `baseDir` (`utils/path.ts:32-83`): a
+/// relative path resolves against `getCwd()` (`:34`). The permission matchers
+/// in this file call it that way — `filesystem.ts:961`
+/// (`matchingRuleForInput`), `:710-711` (`pathInWorkingPath`) and `:436`
+/// (`isDangerousFilePathToAutoEdit`).
+///
+/// CC throws on a null byte, failing the whole permission check. These
+/// matchers return a plain answer, so the path is kept as given instead —
+/// untrimmed, with `~` unexpanded and a relative path unresolved; any file
+/// operation on it fails on the same null byte.
 fn expand_permission_path(path: &str) -> String {
-    let expanded = if path == "~" {
-        crate::utils::node_os::homedir().display().to_string()
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        crate::utils::node_os::homedir()
-            .join(rest)
-            .display()
-            .to_string()
-    } else {
-        path.to_string()
-    };
-    let path_buf = PathBuf::from(&expanded);
-    if path_buf.is_absolute() {
-        normalize_permission_path(&expanded)
-    } else {
-        std::env::current_dir()
-            .map(|cwd| normalize_permission_path(&cwd.join(path_buf).display().to_string()))
-            .unwrap_or_else(|_| normalize_permission_path(&expanded))
-    }
+    crate::utils::path::expand_path(path, None)
+        .map_or_else(|_| path.to_string(), |path| path.display().to_string())
 }
 
 fn collapse_to_forward_slashes(path: &str) -> String {
@@ -373,7 +367,15 @@ pub fn normalize_patterns_to_path(
     result.into_iter().collect()
 }
 
-/// Maps to CC `matchingRuleForInput(...)`, including npm `ignore` semantics.
+/// Maps to CC `matchingRuleForInput(...)` (`filesystem.ts:955-1025`),
+/// including npm `ignore` semantics.
+///
+/// CC has no `cwd` parameter: `path` is expanded against `getCwd()` (`:961`)
+/// and a rootless rule is matched relative to `root ?? getCwd()` (`:993`).
+/// The first read happens here, through [`expand_permission_path`]; `cwd`
+/// stands for the second. Callers pass `utils::cwd::get_cwd()` or a tool
+/// context's `effective_cwd()`, which inside an agent is the override the
+/// `utils::cwd` task-local also carries, so both reads see one directory.
 pub(crate) fn matching_rule_for_input(
     path: &str,
     context: &ToolPermissionContext,
@@ -429,16 +431,23 @@ pub fn path_in_allowed_working_path(
     context: &ToolPermissionContext,
     precomputed_paths_to_check: Option<&[String]>,
 ) -> bool {
+    // CC resolves a relative path against `getCwd()` later, in
+    // `pathInWorkingPath` (`:710-711` `expandPath`); `paths_to_check` does it
+    // up front, against one read for the whole synchronous call. Before
+    // that, CC's `getPathsForPermissionCheck` (`fsOperations.ts:288-382`)
+    // follows the symlinks of a relative path from the process cwd, as any
+    // relative `fs` call does; here they are followed from this `cwd`.
+    let cwd = crate::utils::cwd::get_cwd();
     let owned_paths;
     let paths = if let Some(paths) = precomputed_paths_to_check {
         paths
     } else {
-        owned_paths = paths_to_check(path, &host_cwd());
+        owned_paths = paths_to_check(path, &cwd);
         &owned_paths
     };
     let working_paths = all_working_directories(context)
         .into_iter()
-        .flat_map(|working_directory| paths_to_check(&working_directory, &host_cwd()))
+        .flat_map(|working_directory| paths_to_check(&working_directory, &cwd))
         .collect::<Vec<_>>();
     paths.iter().all(|candidate| {
         working_paths
@@ -486,15 +495,23 @@ pub fn is_claude_settings_path(file_path: &str, cwd: &Path) -> bool {
         .any(|path| path == normalized)
 }
 
+/// Maps to: CC `isClaudeConfigFilePath(filePath)` (`filesystem.ts:225-242`).
+/// `isClaudeSettingsPath` expands `filePath` against `getCwd()` (`:203`
+/// `expandPath(filePath)`); the command, agent and skill directories are
+/// under the original cwd (`:233-235`).
 fn is_claude_config_file_path(file_path: &str) -> bool {
-    let cwd = crate::bootstrap::state::get_original_cwd();
-    if is_claude_settings_path(file_path, &cwd) {
+    if is_claude_settings_path(file_path, &crate::utils::cwd::get_cwd()) {
         return true;
     }
+    let original_cwd = crate::bootstrap::state::get_original_cwd();
     ["commands", "agents", "skills"].iter().any(|directory| {
         path_in_working_path(
             file_path,
-            &cwd.join(".claude").join(directory).display().to_string(),
+            &original_cwd
+                .join(".claude")
+                .join(directory)
+                .display()
+                .to_string(),
         )
     })
 }
@@ -529,7 +546,10 @@ pub fn check_path_safety_for_auto_edit(
     let paths = if let Some(paths) = precomputed_paths_to_check {
         paths
     } else {
-        owned_paths = paths_to_check(path, &host_cwd());
+        // CC's checks below resolve a relative path against `getCwd()`
+        // (`isClaudeSettingsPath`, `pathInWorkingPath`,
+        // `isDangerousFilePathToAutoEdit`, each through `expandPath`).
+        owned_paths = paths_to_check(path, &crate::utils::cwd::get_cwd());
         &owned_paths
     };
     if paths
@@ -932,12 +952,14 @@ pub fn all_working_directories(context: &ToolPermissionContext) -> Vec<String> {
     directories
 }
 
-/// Maps to CC `getSessionMemoryDir()`.
+/// Maps to CC `getSessionMemoryDir()` (`filesystem.ts:261-263`):
+/// `getProjectDir(getCwd())`.
 pub fn get_session_memory_dir() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    crate::utils::session_storage::get_project_dir(&cwd.display().to_string())
-        .join(crate::bootstrap::state::get_session_id())
-        .join("session-memory")
+    crate::utils::session_storage::get_project_dir(
+        &crate::utils::cwd::get_cwd().display().to_string(),
+    )
+    .join(crate::bootstrap::state::get_session_id())
+    .join("session-memory")
 }
 
 /// Maps to CC `getSessionMemoryPath()`.
@@ -952,11 +974,11 @@ pub fn is_session_memory_path(path: impl AsRef<Path>) -> bool {
     path == directory || path.starts_with(directory)
 }
 
-/// Maps to CC `isProjectDirPath(...)`.
+/// Maps to CC `isProjectDirPath(...)` (`filesystem.ts:284-291`):
+/// `getProjectDir(getCwd())`.
 pub fn is_project_dir_path(path: impl AsRef<Path>) -> bool {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let directory = normalize_internal_path(crate::utils::session_storage::get_project_dir(
-        &cwd.display().to_string(),
+        &crate::utils::cwd::get_cwd().display().to_string(),
     ));
     let path = normalize_internal_path(path.as_ref());
     path == directory || path.starts_with(directory)
@@ -991,10 +1013,6 @@ pub(crate) fn current_uid() -> u32 {
 #[cfg(not(unix))]
 pub(crate) fn current_uid() -> u32 {
     0
-}
-
-fn host_cwd() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 pub(crate) fn paths_to_check(path: &str, cwd: &Path) -> Vec<String> {
@@ -1089,8 +1107,10 @@ pub fn generate_suggestions(
         !path_in_allowed_working_path(file_path, context, precomputed_paths_to_check);
 
     if operation_type == FilesystemOperationType::Read && is_outside_working_dir {
+        // `getDirectoryForPath` is absolute (`utils/path.ts`, `expandPath`
+        // against `getCwd()`), so no further cwd read resolves it.
         let directory = crate::utils::path::get_directory_for_path(file_path);
-        return paths_to_check(&directory, &host_cwd())
+        return paths_to_check(&directory, &crate::utils::cwd::get_cwd())
             .into_iter()
             .filter_map(|directory| {
                 crate::utils::permissions::permission_update::create_read_rule_suggestion(
@@ -1119,7 +1139,7 @@ pub fn generate_suggestions(
             let directory = crate::utils::path::get_directory_for_path(file_path);
             updates.push(PermissionUpdate::AddDirectories {
                 destination: PermissionUpdateDestination::Session,
-                directories: paths_to_check(&directory, &host_cwd()),
+                directories: paths_to_check(&directory, &crate::utils::cwd::get_cwd()),
             });
         }
         return updates;
@@ -1539,6 +1559,81 @@ mod tests {
         assert!(path_in_working_path("/nested/child", "/"));
         assert!(path_in_working_path("/", "/"));
         assert!(!path_in_working_path("/nested-other", "/nested"));
+    }
+
+    /// CC `matchingRuleForInput` (`filesystem.ts:961`) and `pathInWorkingPath`
+    /// (`:710-711`) call `expandPath(path)` with no `baseDir`, so a relative
+    /// path resolves against `getCwd()` (`path.ts:34`) — after a main-thread
+    /// `cd sub`, the cwd state (`Shell.ts:447-464` `setCwd`). A rootless rule
+    /// is then matched from `root ?? getCwd()` (`:993`), and
+    /// `pathInAllowedWorkingPath` hands the relative path to
+    /// `pathInWorkingPath` against the original cwd, the only working
+    /// directory here (`:683-707`). The process cwd is neither directory.
+    #[test]
+    #[cfg(unix)]
+    fn permission_matchers_expand_relative_paths_against_the_cwd_state_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let original = Path::new("/projects/original");
+        let sub = original.join("sub");
+        let _project = PinnedProjectDir::at(original);
+        crate::bootstrap::state::set_cwd_state(&sub);
+
+        // `secrets/key.pem` is `/projects/original/sub/secrets/key.pem`, which
+        // the rule root `/projects/original/sub` sees as `secrets/key.pem`.
+        let context = context_with_rule(
+            PermissionBehavior::Deny,
+            PermissionRuleSource::Session,
+            "secrets/**".to_string(),
+        );
+        assert_eq!(
+            matching_rule_for_input(
+                "secrets/key.pem",
+                &context,
+                FilePermissionType::Edit,
+                PermissionBehavior::Deny,
+                &crate::utils::cwd::get_cwd(),
+            )
+            .and_then(|rule| rule.rule_value.rule_content),
+            Some("secrets/**".to_string())
+        );
+
+        assert!(path_in_working_path("notes.txt", "/projects/original/sub"));
+        assert!(!path_in_working_path(
+            "../notes.txt",
+            "/projects/original/sub"
+        ));
+        assert!(path_in_working_path("../notes.txt", "/projects/original"));
+
+        let working = ToolPermissionContext::default();
+        assert_eq!(
+            (
+                path_in_allowed_working_path("notes.txt", &working, None),
+                path_in_allowed_working_path("../../notes.txt", &working, None),
+            ),
+            (true, false)
+        );
+    }
+
+    /// CC `checkPathSafetyForAutoEdit` (`filesystem.ts:620-665`) checks a
+    /// relative path as given; `isClaudeSettingsPath` expands it against
+    /// `getCwd()` (`:203`). After a main-thread `cd .claude`
+    /// (`Shell.ts:447-464` `setCwd`) a bare `settings.json` is the project's
+    /// Claude settings file (`:646`); the process cwd is neither directory.
+    #[test]
+    #[cfg(unix)]
+    fn path_safety_matches_official_relative_settings_path_against_get_cwd() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _project = PinnedProjectDir::at("/projects/original");
+        crate::bootstrap::state::set_cwd_state("/projects/original/.claude");
+
+        assert_eq!(
+            check_path_safety_for_auto_edit("settings.json", None),
+            PathSafetyForAutoEdit::Unsafe {
+                message: "Claude requested permissions to write to settings.json, but you haven't granted it yet."
+                    .to_string(),
+                classifier_approvable: true,
+            }
+        );
     }
 
     #[test]

@@ -288,11 +288,13 @@ pub fn bash_tool_use_option_to_prompt_response(
     bash_tool_use_selection_to_prompt_response(&selection, request, suggestions)
 }
 
+/// The directory the "don't ask again … commands in <dir>" label names: CC
+/// `shellPermissionHelpers.tsx:170` reads `getOriginalCwd()`.
 fn current_cwd(props: &BashPermissionRequestProps<'_>) -> String {
     props.current_cwd.clone().unwrap_or_else(|| {
-        std::env::current_dir()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| ".".to_string())
+        crate::bootstrap::state::get_original_cwd()
+            .display()
+            .to_string()
     })
 }
 
@@ -870,6 +872,36 @@ mod tests {
         assert_eq!(
             bash_tool_use_option_to_prompt_choice(BashToolUseOptionValue::No),
             PermissionPromptChoice::Deny
+        );
+    }
+
+    /// CC's "don't ask again" label names `getOriginalCwd()`
+    /// (`shellPermissionHelpers.tsx:170`), not the cwd after a main-thread
+    /// `cd` and not the process cwd.
+    #[cfg(unix)]
+    #[test]
+    fn bash_permission_request_matches_official_original_cwd_in_suggestion_label() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _project = crate::utils::test_env::PinnedProjectDir::at("/projects/original");
+        crate::bootstrap::state::set_cwd_state("/projects/original/sub");
+        let text = render_bash(BashPermissionRequestProps {
+            request: Some(bash_request("cargo test --all", "Run the test suite")),
+            show_always_allow_options: true,
+            suggestions: vec![PermissionUpdate::AddRules {
+                destination: PermissionUpdateDestination::LocalSettings,
+                behavior: PermissionBehavior::Allow,
+                rules: vec![PermissionRuleValue::new(
+                    "Bash",
+                    Some("cargo:*".to_string()),
+                )],
+            }],
+            ..BashPermissionRequestProps::default()
+        });
+
+        assert!(
+            text.contains("Yes, and don't ask again for cargo commands in /projects/original")
+                && !text.contains("commands in /projects/original/sub"),
+            "canvas=\n{text}"
         );
     }
 

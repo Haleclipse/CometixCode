@@ -1098,14 +1098,20 @@ impl crate::tool::ToolCall for BashTool {
         self.is_read_only(args)
     }
 
-    /// Maps to: CC `BashTool.isReadOnly(input)` → read-only constraints allow.
+    /// Maps to: CC `BashTool.isReadOnly(input)` (`BashTool.tsx:655-659`) →
+    /// read-only constraints allow.
+    ///
+    /// `checkReadOnlyConstraints` reads `getCwd()` itself, for the bare-repo
+    /// check (`isCurrentDirectoryBareGitRepo`, `git.ts:878`) and the sandboxed
+    /// "outside the original directory" check (`readOnlyValidation.ts:1956-1959`
+    /// `getCwd() !== getOriginalCwd()`); the `cwd` argument carries that read.
     fn is_read_only(&self, args: &serde_json::Value) -> bool {
         args.get("command")
             .and_then(|value| value.as_str())
             .is_some_and(|command| {
                 read_only_validation::check_read_only_constraints(
                     command,
-                    &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                    &crate::utils::cwd::get_cwd(),
                 )
             })
     }
@@ -1497,6 +1503,88 @@ impl crate::tool::ToolCall for BashTool {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `BashTool.isReadOnly` (`BashTool.tsx:655-659`) →
+    /// `checkReadOnlyConstraints`, which reads `getCwd()` for the bare-repo
+    /// check (`isCurrentDirectoryBareGitRepo`, `git.ts:876-925`) and for the
+    /// `SandboxManager.isSandboxingEnabled() && getCwd() !== getOriginalCwd()`
+    /// check (`readOnlyValidation.ts:1955-1965`). After a main-thread `cd`
+    /// (`Shell.ts:447-464` `setCwd`) that is the cwd state; the process cwd is
+    /// neither directory here. The sandbox gate is the runtime one: the
+    /// setting with no enabled platform leaves sandboxing off
+    /// (`sandbox-adapter.ts:505-546`), and with this platform enabled it is on
+    /// exactly when the platform and its dependencies are.
+    #[test]
+    fn is_read_only_reads_the_cwd_state_like_official_get_cwd() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-bash-read-only-cwd-state-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("project/sub")).unwrap();
+        std::fs::create_dir_all(root.join("project/bare/objects")).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let root = crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(&root)
+            .unwrap();
+        let project = root.join("project");
+        let _project = PinnedProjectDir::at(&project);
+        let tool = BashTool;
+        let git_status = serde_json::json!({"command": "git status"});
+        let is_read_only =
+            |args: &serde_json::Value| crate::tool::ToolCall::is_read_only(&tool, args);
+
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        assert!(is_read_only(&git_status));
+        // `git.ts:914-918`: an `objects/` directory with no valid `.git`.
+        crate::bootstrap::state::set_cwd_state(project.join("bare"));
+        assert!(!is_read_only(&git_status));
+        // Sandbox off: the original-directory check does not apply.
+        crate::bootstrap::state::set_cwd_state(project.join("sub"));
+        assert!(is_read_only(&git_status));
+
+        let config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
+        let _managed = EnvVarGuard::set(
+            "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+            root.join("missing-managed-settings.json"),
+        );
+        let in_sub_and_project = |settings: &str| {
+            std::fs::write(root.join("config/settings.json"), settings).unwrap();
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            crate::bootstrap::state::set_cwd_state(project.join("sub"));
+            let in_sub = is_read_only(&git_status);
+            crate::bootstrap::state::set_cwd_state(&project);
+            (in_sub, is_read_only(&git_status))
+        };
+        assert_eq!(
+            in_sub_and_project(r#"{"sandbox":{"enabled":true,"enabledPlatforms":[]}}"#),
+            (true, true)
+        );
+        let sandboxed = crate::utils::sandbox::sandbox_adapter::is_supported_platform()
+            && crate::utils::sandbox::sandbox_adapter::check_dependencies_readonly()
+                .errors
+                .is_empty();
+        assert_eq!(
+            in_sub_and_project(
+                &serde_json::json!({
+                    "sandbox": {
+                        "enabled": true,
+                        "enabledPlatforms": [crate::utils::platform::get_platform().as_str()]
+                    }
+                })
+                .to_string()
+            ),
+            (!sandboxed, true)
+        );
+        crate::bootstrap::state::set_cwd_state(project.join("sub"));
+        assert!(is_read_only(
+            &serde_json::json!({"command": "cat notes.txt"})
+        ));
+
+        drop(config);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[cfg(feature = "anthropic_internal")]
     #[test]
@@ -2463,6 +2551,68 @@ mod tests {
                 next.stdout.trim().to_string()
             ),
             (scratch.root.clone(), scratch.root.display().to_string())
+        );
+    }
+
+    /// CC runs an agent's tools inside `runWithCwdOverride`
+    /// (`AgentTool.tsx:913-917`), so each `getCwd()` on Bash's path is the
+    /// agent's worktree: the base `checkPathConstraints` resolves `cat`'s
+    /// argument against (`bashPermissions.ts:2278`), the `root ??
+    /// getCwd()` a rootless deny rule is matched from (`filesystem.ts:993`),
+    /// and `exec`'s `pwd()` (`Shell.ts:218`). The original cwd, which is also
+    /// the main thread's cwd state, is another directory.
+    #[test]
+    fn agent_bash_checks_and_spawn_match_official_run_with_cwd_override() {
+        use crate::types::permissions::{
+            PermissionBehavior, PermissionDecisionReason, PermissionResult, PermissionRule,
+            PermissionRuleSource, PermissionRuleValue,
+        };
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let scratch = ScratchProject::new();
+        let worktree = scratch.root.join(".claude/worktrees/agent");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let rule = PermissionRuleValue::new("Read", Some("config/secrets/**".to_string()));
+        let mut context = crate::tool::ToolUseContext::default()
+            .with_cwd_override(Some(worktree.clone()))
+            .with_agent_id(Some("agent-bash".to_string()));
+        context
+            .tool_permission_context
+            .always_deny_rules
+            .insert(PermissionRuleSource::Session, vec![rule.clone()]);
+
+        let (permission, spawned_at) = futures::executor::block_on(
+            crate::utils::cwd::run_with_cwd_override(worktree.clone(), async {
+                (
+                    crate::tool::ToolCall::check_permissions(
+                        &BashTool,
+                        &serde_json::json!({"command": "cat config/secrets/key.pem"}),
+                        &context,
+                    ),
+                    run_bash("pwd -P", &context).stdout.trim().to_string(),
+                )
+            }),
+        );
+
+        assert_eq!(
+            (permission, spawned_at),
+            (
+                PermissionResult::Deny {
+                    message: format!(
+                        "cat in '{}' was blocked. For security, Claude Code may only concatenate files from the allowed working directories for this session: '{}'.",
+                        worktree.join("config/secrets/key.pem").display(),
+                        scratch.root.display()
+                    ),
+                    decision_reason: PermissionDecisionReason::Rule {
+                        rule: PermissionRule {
+                            source: PermissionRuleSource::Session,
+                            rule_behavior: PermissionBehavior::Deny,
+                            rule_value: rule,
+                        },
+                    },
+                    tool_use_id: None,
+                },
+                worktree.display().to_string(),
+            )
         );
     }
 

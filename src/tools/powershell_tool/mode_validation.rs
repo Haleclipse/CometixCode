@@ -169,8 +169,8 @@ pub fn check_permission_mode(
     // SECURITY: compound cwd desync guard — BashTool parity. When any statement
     // contains Set-Location/Push-Location/Pop-Location, the cwd changes between
     // statements while path validation resolves relative paths against the
-    // stale process cwd, so a later write cmdlet targets a different directory
-    // than the validator checked.
+    // stale `get_cwd()` read taken before the command runs, so a later write
+    // cmdlet targets a different directory than the validator checked.
     let total_commands: usize = segments.iter().map(|segment| segment.commands.len()).sum();
     if total_commands > 1 {
         let mut has_cd_command = false;

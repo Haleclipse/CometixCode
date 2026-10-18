@@ -111,6 +111,8 @@ pub fn run(config: &CliConfig) -> i32 {
     crate::utils::ca_certs_config::apply_extra_ca_certs_from_config();
     crate::utils::mtls::configure_global_mtls();
     crate::utils::proxy::configure_global_agents();
+    // Maps to CC `entrypoints/init.ts:186`, as in `main::run`.
+    crate::utils::windows_paths::set_shell_if_windows();
     // PowerShellTool's module-level constant, evaluated where CC first
     // requires the module, as in `main::run`.
     std::sync::LazyLock::force(&crate::tools::powershell_tool::IS_BACKGROUND_TASKS_DISABLED);

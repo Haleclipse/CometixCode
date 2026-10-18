@@ -271,13 +271,21 @@ pub struct PowerShellOutput {
 pub(crate) struct PowerShellExecutionError {
     content: String,
     status: crate::types::message::ToolResultStatus,
+    /// Set when CC `call` throws a `ShellError` (`PowerShellTool.tsx:764-771`)
+    /// rather than a plain `Error`; `formatBashError` tells the two apart.
+    shell_error: Option<crate::utils::errors::ShellError>,
 }
 
 impl PowerShellExecutionError {
     /// Maps to CC `utils/promptShellExecution.ts` reading a shell-tool failure
-    /// message for `formatBashError(...)`.
+    /// message for `formatBashError(...)`: `errorMessage(e)` of a plain error.
     pub(crate) fn content(&self) -> &str {
         &self.content
+    }
+
+    /// The `e instanceof ShellError` side of `formatBashError(...)`.
+    pub(crate) fn shell_error(&self) -> Option<&crate::utils::errors::ShellError> {
+        self.shell_error.as_ref()
     }
 }
 
@@ -300,6 +308,7 @@ pub(crate) fn powershell_output(
         return Err(PowerShellExecutionError {
             content: WINDOWS_SANDBOX_POLICY_REFUSAL.to_string(),
             status: ToolResultStatus::Error,
+            shell_error: None,
         });
     }
 
@@ -312,6 +321,7 @@ pub(crate) fn powershell_output(
         return Err(PowerShellExecutionError {
             content: "Error running PowerShell command: missing command".to_string(),
             status: ToolResultStatus::Error,
+            shell_error: None,
         });
     }
 
@@ -338,6 +348,45 @@ pub(crate) fn powershell_output(
         });
     };
 
+    // CC `PowerShellTool.tsx:943` runs the command through the same
+    // `exec` as Bash, which spawns at `pwd()` (`utils/Shell.ts:218`). `cwd`
+    // is the Rust carrier for an agent's override while it still also lives
+    // on the tool-use context (`docs/CWD_STATE_DESIGN.md` M1c-2 leaves only
+    // `utils::cwd`).
+    let mut cwd = cwd
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(crate::utils::cwd::pwd);
+    // Recover if the current working directory no longer exists on disk.
+    // This can happen when a command deletes its own CWD (e.g., temp dir
+    // cleanup). Maps to: CC `Shell.ts:220-237`, the block `shell::exec`
+    // carries for Bash; PowerShell meets it there once it runs through
+    // `exec` (`docs/CWD_STATE_DESIGN.md` M1b-2). The recovery writes the
+    // global cwd state even when the missing directory was an agent's
+    // override, which itself stays in place.
+    if cwd.canonicalize().is_err() {
+        let fallback = crate::bootstrap::state::get_original_cwd();
+        crate::utils::debug::log_for_debugging(&format!(
+            "Shell CWD \"{}\" no longer exists, recovering to \"{}\"",
+            cwd.display(),
+            fallback.display()
+        ));
+        if fallback.canonicalize().is_ok() {
+            crate::bootstrap::state::set_cwd_state(&fallback);
+            cwd = fallback;
+        } else {
+            // `createFailedCommand` carries the message as `preSpawnError`,
+            // which `call` throws as is (`PowerShellTool.tsx:757-763`).
+            return Err(PowerShellExecutionError {
+                content: format!(
+                    "Working directory \"{}\" no longer exists. Please restart Claude from an existing directory.",
+                    cwd.display()
+                ),
+                status: ToolResultStatus::Error,
+                shell_error: None,
+            });
+        }
+    }
+
     let timeout_ms = shell_timeout_ms(args);
     let run = run_command_streaming(
         &powershell_path,
@@ -348,7 +397,7 @@ pub(crate) fn powershell_output(
         // until the timeout fires instead of erroring immediately.
         &["-NoProfile", "-NonInteractive", "-Command", command],
         std::time::Duration::from_millis(timeout_ms),
-        cwd,
+        Some(&cwd),
         abort,
         None,
     );
@@ -402,6 +451,12 @@ pub(crate) fn powershell_output(
                 return Err(PowerShellExecutionError {
                     content: shell_model_content(&stdout, &stderr),
                     status: ToolResultStatus::Error,
+                    shell_error: Some(crate::utils::errors::ShellError::new(
+                        stdout,
+                        stderr,
+                        code,
+                        interrupted,
+                    )),
                 });
             }
             Ok(PowerShellOutput {
@@ -421,6 +476,7 @@ pub(crate) fn powershell_output(
         Err(error) => Err(PowerShellExecutionError {
             content: format!("Error running PowerShell command: {error}"),
             status: ToolResultStatus::Error,
+            shell_error: None,
         }),
     }
 }
@@ -759,6 +815,192 @@ mod tests {
             backgrounded_by_user: None,
             assistant_auto_backgrounded: None,
         }
+    }
+
+    /// A host without PowerShell never spawns the command
+    /// (`PowerShellTool.tsx:928-939`), so the spawn tests below have nothing
+    /// to observe there and return early, as the parser tests branch on the
+    /// same probe.
+    fn powershell_is_available() -> bool {
+        crate::utils::shell::powershell_detection::reset_powershell_cache();
+        crate::utils::shell::powershell_detection::get_cached_powershell_path().is_some()
+    }
+
+    /// A physical scratch directory with `sub/` inside, removed on drop. The
+    /// Node-semantics realpath (`FsOperations.realpathSync`) is what
+    /// PowerShell reports as `(Get-Location).Path`; std `canonicalize` would
+    /// add `\\?\` on Windows.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cometix-powershell-{label}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            Self(
+                crate::utils::fs_operations::get_fs_implementation()
+                    .realpath_sync(&root)
+                    .unwrap(),
+            )
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `PowerShellTool.call` with `command`; the result's content and status
+    /// as the model would receive them. Async, so a caller can run it inside
+    /// a scoped future rather than nesting executors.
+    async fn call_powershell(
+        command: &str,
+        context: &crate::tool::ToolUseContext,
+    ) -> (String, crate::types::message::ToolResultStatus) {
+        let args = serde_json::json!({ "command": command });
+        let request = crate::types::permissions::PermissionRequest {
+            permission_result: None,
+            id: "perm-powershell".to_string(),
+            tool_use_id: "toolu_powershell".to_string(),
+            tool_name: tool_name::POWERSHELL_TOOL_NAME.to_string(),
+            mcp_info: None,
+            decision_reason: None,
+            description: String::new(),
+            message: String::new(),
+            input_summary: String::new(),
+            input: args.clone(),
+            call_input: None,
+            rule: crate::types::permissions::PermissionRuleValue::new(
+                tool_name::POWERSHELL_TOOL_NAME,
+                None,
+            ),
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_compound_command: false,
+            mode: crate::types::permissions::PermissionMode::Default,
+        };
+        let result = crate::tool::ToolCall::call(
+            &PowerShellTool,
+            &args,
+            &request,
+            context,
+            None,
+            None,
+            None,
+        )
+        .await;
+        crate::tool::ToolCall::map_tool_result_to_tool_result_block_param(
+            &PowerShellTool,
+            &result.data,
+            "toolu_powershell",
+        )
+    }
+
+    /// CC `PowerShellTool.call` runs the command through `exec`, which spawns
+    /// at `pwd()` (`utils/Shell.ts:218`) — after a main-thread `cd sub`
+    /// (`Shell.ts:447-464` `setCwd`), the cwd state. The process cwd is not
+    /// that directory here.
+    #[test]
+    fn call_spawns_powershell_at_the_cwd_state_like_official_pwd() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("spawn-cwd-state");
+        let sub = scratch.0.join("sub");
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&scratch.0);
+        crate::bootstrap::state::set_cwd_state(&sub);
+
+        assert_eq!(
+            futures::executor::block_on(call_powershell(
+                "(Get-Location).Path",
+                &crate::tool::ToolUseContext::default()
+            )),
+            (
+                sub.display().to_string(),
+                crate::types::message::ToolResultStatus::Success
+            )
+        );
+    }
+
+    /// CC runs an agent's tools inside `runWithCwdOverride`
+    /// (`AgentTool.tsx:913-917`), so `exec`'s `pwd()` (`Shell.ts:218`) is the
+    /// agent's directory, not the main thread's cwd state or the original cwd.
+    #[test]
+    fn agent_call_spawns_powershell_at_the_agent_cwd_like_official_run_with_cwd_override() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("spawn-agent-cwd");
+        let worktree = scratch.0.join("sub");
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&scratch.0);
+        let context = crate::tool::ToolUseContext::default()
+            .with_cwd_override(Some(worktree.clone()))
+            .with_agent_id(Some("agent-powershell".to_string()));
+
+        let result = futures::executor::block_on(crate::utils::cwd::run_with_cwd_override(
+            worktree.clone(),
+            call_powershell("(Get-Location).Path", &context),
+        ));
+        assert_eq!(
+            result,
+            (
+                worktree.display().to_string(),
+                crate::types::message::ToolResultStatus::Success
+            )
+        );
+    }
+
+    /// CC `Shell.ts:220-237`: a cwd that no longer exists falls back to the
+    /// original cwd, which is written to the cwd state; when that is gone too,
+    /// the command fails with the pre-spawn error, which `call` throws as is
+    /// (`PowerShellTool.tsx:757-763`).
+    #[test]
+    fn call_recovers_a_deleted_cwd_like_official_exec() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("deleted-cwd");
+        let gone = scratch.0.join("sub");
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&scratch.0);
+        crate::bootstrap::state::set_cwd_state(&gone);
+        std::fs::remove_dir(&gone).unwrap();
+
+        let recovered = futures::executor::block_on(call_powershell(
+            "(Get-Location).Path",
+            &crate::tool::ToolUseContext::default(),
+        ));
+        assert_eq!(
+            (recovered, crate::bootstrap::state::get_cwd_state()),
+            (
+                (
+                    scratch.0.display().to_string(),
+                    crate::types::message::ToolResultStatus::Success
+                ),
+                scratch.0.clone()
+            )
+        );
+
+        let _missing = crate::utils::test_env::PinnedProjectDir::at(&gone);
+        assert_eq!(
+            futures::executor::block_on(call_powershell(
+                "(Get-Location).Path",
+                &crate::tool::ToolUseContext::default()
+            )),
+            (
+                format!(
+                    "Working directory \"{}\" no longer exists. Please restart Claude from an existing directory.",
+                    gone.display()
+                ),
+                crate::types::message::ToolResultStatus::Error
+            )
+        );
     }
 
     #[test]

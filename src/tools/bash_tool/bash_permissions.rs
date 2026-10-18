@@ -1423,9 +1423,8 @@ pub fn start_speculative_classifier_check(
     if descriptions.is_empty() {
         return false;
     }
-    let cwd = std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| ".".to_string());
+    // CC `bashPermissions.ts:1513` `const cwd = getCwd()`.
+    let cwd = crate::utils::cwd::get_cwd().display().to_string();
     let result = futures::executor::block_on(
         crate::utils::permissions::bash_classifier::classify_bash_command(
             command,
@@ -1527,9 +1526,8 @@ pub fn build_pending_classifier_check(
     Some(
         crate::utils::permissions::permission_result::PendingClassifierCheck {
             command: command.to_string(),
-            cwd: std::env::current_dir()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| ".".to_string()),
+            // CC `bashPermissions.ts:1478` `cwd: getCwd()`.
+            cwd: crate::utils::cwd::get_cwd().display().to_string(),
             descriptions,
         },
     )

@@ -174,7 +174,7 @@ fn execute_bash_prompt_command(
                 .map_tool_result_to_tool_result_block_param(&data, "");
             Ok(content)
         }
-        Err(message) => Err(format_bash_error(message, pattern, false)),
+        Err(message) => Err(format_bash_error(&message, None, pattern, false)),
     }
 }
 
@@ -195,22 +195,55 @@ fn execute_powershell_prompt_command(
             Ok(content)
         }
         Err(error) => Err(format_bash_error(
-            error.content().to_string(),
+            error.content(),
+            error.shell_error(),
             pattern,
             false,
         )),
     }
 }
 
-fn format_bash_error(message: String, pattern: &str, inline: bool) -> MalformedCommandError {
-    let formatted = if inline {
+/// Maps to: CC `promptShellExecution.ts:145-165` `formatBashOutput`.
+fn format_bash_output(stdout: &str, stderr: &str, inline: bool) -> String {
+    let mut parts = Vec::new();
+    if !stdout.trim().is_empty() {
+        parts.push(stdout.trim().to_string());
+    }
+    if !stderr.trim().is_empty() {
+        if inline {
+            parts.push(format!("[stderr: {}]", stderr.trim()));
+        } else {
+            parts.push(format!("[stderr]\n{}", stderr.trim()));
+        }
+    }
+    parts.join(if inline { " " } else { "\n" })
+}
+
+/// Maps to: CC `promptShellExecution.ts:167-183` `formatBashError(e,
+/// pattern, inline)`. `shell_error` is the `e instanceof ShellError` branch;
+/// any other error contributes `errorMessage(e)`, which is `message`.
+fn format_bash_error(
+    message: &str,
+    shell_error: Option<&crate::utils::errors::ShellError>,
+    pattern: &str,
+    inline: bool,
+) -> MalformedCommandError {
+    if let Some(error) = shell_error {
+        if error.interrupted {
+            return MalformedCommandError::new(format!(
+                "Shell command interrupted for pattern \"{pattern}\": [Command interrupted]"
+            ));
+        }
+        let output = format_bash_output(&error.stdout, &error.stderr, inline);
+        return MalformedCommandError::new(format!(
+            "Shell command failed for pattern \"{pattern}\": {output}"
+        ));
+    }
+    MalformedCommandError::new(if inline {
         format!("[Error: {message}]")
     } else {
         format!("[Error]\n{message}")
-    };
-    MalformedCommandError::new(format!(
-        "Shell command failed for pattern \"{pattern}\": {formatted}"
-    ))
+    })
 }
 
 fn collect_prompt_shell_matches(text: &str) -> Vec<PromptShellMatch> {
@@ -338,6 +371,67 @@ mod tests {
         assert!(expanded.contains("block-output"));
         assert!(!expanded.contains("!`"));
         assert!(!expanded.contains("```!"));
+    }
+
+    /// CC's prompt shell expansion runs PowerShell through
+    /// `PowerShellTool.call` → `exec`, which spawns at `pwd()`
+    /// (`utils/Shell.ts:218`) — after a main-thread `cd sub`
+    /// (`Shell.ts:447-464` `setCwd`), the cwd state. The process cwd is not
+    /// that directory here. A host without PowerShell never spawns the command,
+    /// so the test returns early, as the parser tests branch on the same probe.
+    #[test]
+    fn powershell_prompt_commands_spawn_at_the_cwd_state_like_official_pwd() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::shell::powershell_detection::reset_powershell_cache();
+        if crate::utils::shell::powershell_detection::get_cached_powershell_path().is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "cometix-prompt-powershell-cwd-state-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        // Node-semantics realpath, as PowerShell reports the location; std
+        // `canonicalize` would add `\\?\` on Windows.
+        let root = crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(&root)
+            .unwrap();
+        let sub = root.join("sub");
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&root);
+        crate::bootstrap::state::set_cwd_state(&sub);
+
+        let content = execute_powershell_prompt_command(
+            &serde_json::json!({"command": "(Get-Location).Path"}),
+            &crate::tool::ToolUseContext::default(),
+            "!`(Get-Location).Path`",
+        )
+        .expect("the command runs");
+        assert_eq!(content.trim(), sub.display().to_string());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `formatBashError` (`promptShellExecution.ts:167-183`): a
+    /// `ShellError` names the pattern and carries `formatBashOutput`'s trimmed
+    /// stdout and `[stderr]` part, an interrupted one says so, and any other
+    /// error is `[Error]\n<message>` with no pattern.
+    #[test]
+    fn format_bash_error_matches_official_shell_and_plain_errors() {
+        let failed = crate::utils::errors::ShellError::new("  out\n", "boom\n", 1, false);
+        let interrupted = crate::utils::errors::ShellError::new("", "", 130, true);
+        assert_eq!(
+            [
+                format_bash_error("unused", Some(&failed), "!`x`", false).message,
+                format_bash_error("unused", Some(&interrupted), "!`x`", false).message,
+                format_bash_error("Working directory gone", None, "!`x`", false).message,
+                format_bash_error("Working directory gone", None, "!`x`", true).message,
+            ],
+            [
+                "Shell command failed for pattern \"!`x`\": out\n[stderr]\nboom".to_string(),
+                "Shell command interrupted for pattern \"!`x`\": [Command interrupted]".to_string(),
+                "[Error]\nWorking directory gone".to_string(),
+                "[Error: Working directory gone]".to_string(),
+            ]
+        );
     }
 
     #[test]
