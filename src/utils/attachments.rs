@@ -743,7 +743,9 @@ pub(crate) async fn generate_file_attachment(
 ) -> Option<AttachmentMessage> {
     const MAX_LINES_TO_READ: usize = 2_000;
 
-    let cwd = tool_use_context.effective_cwd();
+    // CC `getCwd()` for the deny check (`filesystem.ts:993`) and the
+    // `relative(getCwd(), filename)` display paths (`attachments.ts:3011` et al).
+    let cwd = crate::utils::cwd::get_cwd();
     if is_file_read_denied(filename, &tool_use_context.tool_permission_context, &cwd) {
         return None;
     }
@@ -1039,7 +1041,9 @@ async fn process_at_mentioned_files(
 ) -> Vec<AttachmentContinuation> {
     const MAX_DIR_ENTRIES: usize = 1_000;
 
-    let cwd = context.effective_cwd();
+    // CC `attachments.ts:1906` `expandPath(filename)` and `:1937`
+    // `relative(getCwd(), ...)`.
+    let cwd = crate::utils::cwd::get_cwd();
     let mut attachments = Vec::new();
     for mention in extract_at_mentioned_files(input) {
         let parsed = parse_at_mentioned_file_lines(&mention);
@@ -1526,7 +1530,9 @@ fn attachment_continuation(attachment: AttachmentMessage) -> AttachmentContinuat
 /// Maps to: CC `utils/attachments.ts:2063-2166` `getChangedFiles`.
 pub(crate) async fn get_changed_files(context: &mut ToolUseContext) -> Vec<AttachmentContinuation> {
     let file_paths = context.read_file_state.keys();
-    let cwd = context.effective_cwd();
+    // CC `:2080` `expandPath(filePath)` in each worker; the workers start in
+    // one synchronous pass, so one read stands for all of them.
+    let cwd = crate::utils::cwd::get_cwd();
     let context: &ToolUseContext = context;
     let pending = file_paths.into_iter().map(|file_path| {
         let cwd = &cwd;
@@ -2114,7 +2120,8 @@ fn memory_files_to_attachments(
     tool_use_context: &mut ToolUseContext,
     trigger_file_path: Option<&std::path::Path>,
 ) -> Vec<AttachmentContinuation> {
-    let cwd = tool_use_context.effective_cwd();
+    // CC `:1730` `relative(getCwd(), memoryFile.path)`.
+    let cwd = crate::utils::cwd::get_cwd();
     let mut attachments = Vec::new();
     for memory_file in memory_files {
         let cache_path = memory_file.path.clone();
@@ -2218,16 +2225,11 @@ async fn get_nested_memory_attachments(
         return Vec::new();
     }
     let original_cwd = crate::bootstrap::state::get_original_cwd();
-    let effective_cwd = tool_use_context.effective_cwd();
-    let mut permission_context = tool_use_context.tool_permission_context.clone();
-    let effective_cwd_text = effective_cwd.display().to_string();
-    permission_context
-        .additional_working_directories
-        .entry(effective_cwd_text.clone())
-        .or_insert_with(|| crate::types::permissions::AdditionalWorkingDirectory {
-            path: effective_cwd_text,
-            source: crate::types::permissions::PermissionRuleSource::Session,
-        });
+    // CC `:1801` `pathInAllowedWorkingPath(filePath,
+    // appState.toolPermissionContext)` checks the working directories as they
+    // are — the original cwd and the additional ones (`filesystem.ts:667-674`
+    // `allWorkingDirectories`); the current cwd is not added.
+    let permission_context = tool_use_context.tool_permission_context.clone();
     let mut attachments = Vec::new();
     let mut trigger_index = 0;
     // Each iterator step is its own source turn. Filesystem/memory processing
@@ -2242,9 +2244,8 @@ async fn get_nested_memory_attachments(
         ) {
             continue;
         }
-        let target =
-            crate::utils::path::expand_path(&trigger, Some(&tool_use_context.effective_cwd()))
-                .unwrap_or_else(|_| std::path::PathBuf::from(&trigger));
+        let target = crate::utils::path::expand_path(&trigger, None)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&trigger));
         let mut processed_paths = std::collections::HashSet::new();
         // Rust's memory discovery helpers are synchronous, so yield explicitly
         // at CC's first awaited discovery boundary. This lets a changed-file
@@ -2325,8 +2326,9 @@ async fn get_dynamic_skill_attachments(
             if skill_names.is_empty() {
                 return None;
             }
+            // CC `:2592` `relative(getCwd(), skillDir)`.
             let display_path = relative_display_path(
-                &tool_use_context.effective_cwd(),
+                &crate::utils::cwd::get_cwd(),
                 std::path::Path::new(&skill_dir),
             );
             let id = format!("dynamic-skill-{}", uuid::Uuid::new_v4());
@@ -2572,6 +2574,16 @@ mod tests {
         reset_all_lsp_diagnostic_state,
     };
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// The main thread after a `cd dir`: user input (and its `@`-mentions) is
+    /// processed there (CC `processUserInput`), where `getCwd()` is the cwd
+    /// state. The original cwd is kept; all three are restored on drop. The
+    /// caller holds `TEST_ENV_LOCK`.
+    fn main_thread_cd(dir: &std::path::Path) -> PinnedProjectDir {
+        let pinned = PinnedProjectDir::at(crate::bootstrap::state::get_original_cwd());
+        crate::bootstrap::state::set_cwd_state(dir);
+        pinned
+    }
 
     #[test]
     fn memory_header_matches_official_fresh_and_stale_text() {
@@ -2845,11 +2857,13 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn user_input_attachment_phase_keeps_file_then_agent_producer_order() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
             "cometix-user-attachment-order-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&root).unwrap();
+        let _cwd = main_thread_cd(&root);
         std::fs::write(root.join("note.txt"), "note\n").unwrap();
         let agent = crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
             "reviewer",
@@ -2862,9 +2876,8 @@ mod tests {
             failed_files: Vec::new(),
             allowed_agent_types: None,
         };
-        let mut context = ToolUseContext::default()
-            .with_cwd_override(Some(root.clone()))
-            .with_agent_definitions(std::sync::Arc::new(definitions));
+        let mut context =
+            ToolUseContext::default().with_agent_definitions(std::sync::Arc::new(definitions));
         let attachments =
             process_user_input_attachments("inspect @note.txt with @agent-reviewer", &mut context)
                 .await;
@@ -2887,6 +2900,9 @@ mod tests {
     async fn slow_at_mention_sibling_keeps_completed_file_attachment_and_state() {
         use std::os::unix::ffi::OsStrExt as _;
 
+        // Taken before the writer thread starts its clock, so waiting for the
+        // lock cannot use up the window the read is meant to time out in.
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
             "cometix-at-mention-timeout-{}",
             uuid::Uuid::new_v4().simple()
@@ -2913,7 +2929,8 @@ mod tests {
             }
         });
 
-        let mut context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let _cwd = main_thread_cd(&root);
+        let mut context = ToolUseContext::default();
         let attachments =
             process_user_input_attachments("inspect @a.txt and @z.pipe", &mut context).await;
 
@@ -2946,29 +2963,33 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("same.txt");
         std::fs::write(&path, "same content\n").unwrap();
-        let mut context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let mut context = ToolUseContext::default();
         let limits = crate::tools::file_read_tool::limits::get_default_file_reading_limits();
 
-        let first = generate_file_attachment(
-            path.to_string_lossy().as_ref(),
-            &mut context,
-            FileAttachmentMode::Compact,
-            GenerateFileAttachmentOptions::default(),
-            limits,
-        )
-        .await
-        .expect("initial compact attachment");
+        // Restored by an agent's compaction, inside its cwd override `root`.
+        let (first, unchanged) = crate::utils::cwd::run_with_cwd_override(root.clone(), async {
+            let first = generate_file_attachment(
+                path.to_string_lossy().as_ref(),
+                &mut context,
+                FileAttachmentMode::Compact,
+                GenerateFileAttachmentOptions::default(),
+                limits,
+            )
+            .await
+            .expect("initial compact attachment");
+            let unchanged = generate_file_attachment(
+                path.to_string_lossy().as_ref(),
+                &mut context,
+                FileAttachmentMode::Compact,
+                GenerateFileAttachmentOptions::default(),
+                limits,
+            )
+            .await
+            .expect("unchanged compact attachment");
+            (first, unchanged)
+        })
+        .await;
         assert_eq!(first.attachment_type(), "file");
-
-        let unchanged = generate_file_attachment(
-            path.to_string_lossy().as_ref(),
-            &mut context,
-            FileAttachmentMode::Compact,
-            GenerateFileAttachmentOptions::default(),
-            limits,
-        )
-        .await
-        .expect("unchanged compact attachment");
         assert_eq!(unchanged.attachment_type(), "file");
         assert_eq!(
             unchanged.attachment.to_wire()["content"]["type"],
@@ -2991,10 +3012,9 @@ mod tests {
         let source = root.join("src");
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("main.rs"), "one\ntwo\nthree\nfour\n").unwrap();
-        let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..ToolUseContext::default()
-        };
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _cwd = main_thread_cd(&root);
+        let mut context = ToolUseContext::default();
         let attachments =
             process_at_mentioned_files("inspect @src/main.rs#L2-3 and @src", &mut context).await;
         assert_eq!(attachments.len(), 2);
@@ -3043,12 +3063,12 @@ mod tests {
             &mut processed,
         );
         assert_eq!(files.len(), 1);
-        let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..ToolUseContext::default()
-        };
+        let mut context = ToolUseContext::default();
 
-        let attachments = memory_files_to_attachments(files, &mut context, Some(&target));
+        // Attached inside an agent whose cwd override is `root`.
+        let attachments = crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
+            memory_files_to_attachments(files, &mut context, Some(&target))
+        });
         assert_eq!(attachments.len(), 1);
         let canonical_rule = std::fs::canonicalize(&rule).unwrap();
         let state = context
@@ -3093,10 +3113,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(&path, content).unwrap();
-        let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..ToolUseContext::default()
-        };
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _cwd = main_thread_cd(&root);
+        let mut context = ToolUseContext::default();
 
         let attachments = process_at_mentioned_files("inspect @dense.json", &mut context).await;
         assert_eq!(attachments.len(), 1);
@@ -3145,10 +3164,8 @@ mod tests {
         std::fs::create_dir_all(&source_dir).unwrap();
         std::fs::write(skill_dir.join("alpha/SKILL.md"), "# Alpha").unwrap();
         std::fs::write(source_dir.join("value.txt"), "value\n").unwrap();
-        let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..ToolUseContext::default()
-        };
+        let _cwd = main_thread_cd(&root);
+        let mut context = ToolUseContext::default();
 
         let attachments =
             process_at_mentioned_files("inspect @nested/src/value.txt", &mut context).await;
@@ -3190,10 +3207,8 @@ mod tests {
         std::fs::create_dir_all(skill_dir.join("alpha")).unwrap();
         std::fs::create_dir_all(root.join("nested/src")).unwrap();
         std::fs::write(skill_dir.join("alpha/SKILL.md"), "# Alpha").unwrap();
-        let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..ToolUseContext::default()
-        };
+        let _cwd = main_thread_cd(&root);
+        let mut context = ToolUseContext::default();
 
         let attachments =
             process_at_mentioned_files("inspect @nested/src/missing.txt", &mut context).await;
@@ -3226,10 +3241,8 @@ mod tests {
             "---\npaths: src/**/*.rs\n---\njoined instruction",
         )
         .unwrap();
-        let mut context = ToolUseContext {
-            cwd_override: Some(cwd.clone()),
-            ..ToolUseContext::default()
-        };
+        // The main thread's cwd is the pinned project directory.
+        let mut context = ToolUseContext::default();
         let triggers = context
             .nested_memory_attachment_triggers
             .as_ref()
@@ -3269,14 +3282,15 @@ mod tests {
         std::fs::create_dir_all(late.join("beta")).unwrap();
         std::fs::write(first.join("alpha/SKILL.md"), "# Alpha").unwrap();
         std::fs::write(late.join("beta/SKILL.md"), "# Beta").unwrap();
-        let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..ToolUseContext::default()
-        };
+        let mut context = ToolUseContext::default();
         let triggers = context.dynamic_skill_dir_triggers.as_ref().unwrap().clone();
         triggers.add(first.display().to_string());
 
-        let mut traversal = Box::pin(get_dynamic_skill_attachments(&mut context));
+        // Inside an agent whose cwd override is `root`.
+        let mut traversal = Box::pin(crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            get_dynamic_skill_attachments(&mut context),
+        ));
         assert!(matches!(
             futures::poll!(&mut traversal),
             std::task::Poll::Pending
@@ -3313,7 +3327,6 @@ mod tests {
         let path = root.join("watched.png");
         std::fs::write(&path, TINY_PNG).unwrap();
         let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
             read_file_state: crate::tool::SharedFileStateCache::from_entries(vec![
                 crate::utils::query_helpers::ReadFileStateEntry {
                     path: path.display().to_string(),
@@ -3328,7 +3341,10 @@ mod tests {
             ..ToolUseContext::default()
         };
 
-        let attachments = get_changed_files(&mut context).await;
+        // Inside an agent whose cwd override is `root`.
+        let attachments =
+            crate::utils::cwd::run_with_cwd_override(root.clone(), get_changed_files(&mut context))
+                .await;
         assert_eq!(attachments.len(), 1);
         let Message::Attachment(attachment) = &attachments[0].model_message else {
             panic!("expected edited image attachment")
@@ -3360,7 +3376,6 @@ mod tests {
         let path = root.join("watched.txt");
         std::fs::write(&path, "new content\n").unwrap();
         let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
             read_file_state: crate::tool::SharedFileStateCache::from_entries(vec![
                 crate::utils::query_helpers::ReadFileStateEntry {
                     path: path.display().to_string(),
@@ -3375,7 +3390,10 @@ mod tests {
             ..ToolUseContext::default()
         };
 
-        let attachments = get_changed_files(&mut context).await;
+        // Inside an agent whose cwd override is `root`.
+        let attachments =
+            crate::utils::cwd::run_with_cwd_override(root.clone(), get_changed_files(&mut context))
+                .await;
         assert_eq!(attachments.len(), 1);
         let Message::Attachment(attachment) = &attachments[0].model_message else {
             panic!("expected edited text attachment")
@@ -3663,8 +3681,10 @@ mod tests {
         let skills_dir = root.join("nested/.claude/skills");
         std::fs::create_dir_all(skills_dir.join("alpha")).unwrap();
         std::fs::write(skills_dir.join("alpha/SKILL.md"), "# Alpha").unwrap();
+        // A main-thread (`QuerySource::Prompt`) query after `cd root`.
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _cwd = main_thread_cd(&root);
         let mut context = ToolUseContext::default();
-        context.cwd_override = Some(root.clone());
         context
             .dynamic_skill_dir_triggers
             .as_ref()
@@ -3802,8 +3822,10 @@ mod tests {
         let skills_dir = root.join("nested/.claude/skills");
         std::fs::create_dir_all(skills_dir.join("alpha")).unwrap();
         std::fs::write(skills_dir.join("alpha/SKILL.md"), "# Alpha").unwrap();
+        // A main-thread (`QuerySource::Prompt`) query after `cd root`.
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _cwd = main_thread_cd(&root);
         let mut context = ToolUseContext::default();
-        context.cwd_override = Some(root.clone());
         context
             .dynamic_skill_dir_triggers
             .as_ref()

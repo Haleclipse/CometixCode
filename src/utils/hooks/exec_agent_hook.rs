@@ -96,6 +96,11 @@ where
     let abort = AbortController::default();
     let mut parent_signal = signal.signal();
     let hook_agent_id = format!("hook-agent-{}", uuid::Uuid::new_v4());
+    // Rust-only: the hook agent's entry in the agent cwd registry, inherited
+    // from the context it is derived from and held until this function
+    // returns. See `utils::cwd::register_agent_cwd`.
+    let _cwd_registration =
+        crate::utils::cwd::register_agent_cwd(&hook_agent_id, None, parent.agent_id.as_deref());
     let mut context = parent.clone();
     context.agent_id = Some(hook_agent_id.clone());
     context.abort_controller = abort.clone();
@@ -485,6 +490,48 @@ mod tests {
                 .is_empty()
         );
         assert!(!parent.abort_controller.is_aborted());
+    }
+
+    /// The hook agent's query runs in the continuation of the agent whose
+    /// hook fired, so ALS hands it that agent's cwd override. Its tool
+    /// context is registered with that agent's expectation while the query
+    /// runs, and released when the hook returns.
+    #[tokio::test]
+    async fn hook_agent_registers_its_tool_context_with_the_deriving_agents_cwd() {
+        let parent_id = format!("aparent-hook-{}", uuid::Uuid::new_v4().simple());
+        let parent_cwd = std::path::PathBuf::from("/worktrees/hook-parent");
+        let _parent = crate::utils::cwd::register_agent_cwd(&parent_id, Some(&parent_cwd), None);
+        let parent = ToolUseContext::default().with_agent_id(Some(parent_id));
+        let seen = Arc::new(Mutex::new(None));
+        let seen_in_query = seen.clone();
+
+        exec_agent_hook_with_query(
+            &hook(),
+            "Stop",
+            HookEvent::Stop,
+            "{}",
+            &AbortController::default(),
+            &parent,
+            Some("tool-1"),
+            &[],
+            None,
+            |params| {
+                let hook_agent_id = params.tool_use_context.agent_id.clone().unwrap();
+                let registered = crate::utils::cwd::registered_agent_cwd(&hook_agent_id);
+                *seen_in_query.lock().unwrap() = Some((hook_agent_id, registered));
+                scripted(params, vec![output(json!({"ok": true}))])
+            },
+        )
+        .await;
+
+        let (hook_agent_id, registered) = seen.lock().unwrap().take().unwrap();
+        assert_eq!(
+            (
+                registered,
+                crate::utils::cwd::registered_agent_cwd(&hook_agent_id)
+            ),
+            (Some(parent_cwd), None)
+        );
     }
 
     #[tokio::test]

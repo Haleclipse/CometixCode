@@ -493,8 +493,8 @@ impl StreamingToolExecutor {
                             let worker =
                                 Box::pin(execute_tool_worker(block, assistant_message, context));
                             match missing {
-                                Some(cwd_override) => runtime.block_on(
-                                    crate::utils::cwd::run_with_cwd_override(cwd_override, worker),
+                                Some(expected) => runtime.block_on(
+                                    crate::utils::cwd::run_with_cwd_override(expected, worker),
                                 ),
                                 None => runtime.block_on(worker),
                             }
@@ -1626,10 +1626,12 @@ mod tests {
                 input: serde_json::json!({"file_path": source.display().to_string()}),
             });
         }
-        let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..ToolUseContext::default()
-        };
+        // The reads are an agent's, registered with its override `root` as
+        // its run would be, so the consistency check in each worker compares
+        // the task-local it re-entered with that.
+        let agent_id = format!("agent-concurrent-reads-{}", uuid::Uuid::new_v4().simple());
+        let _registration = crate::utils::cwd::register_agent_cwd(&agent_id, Some(&root), None);
+        let mut context = ToolUseContext::default().with_agent_id(Some(agent_id));
         // CC filesystem.ts allWorkingDirectories: cwd override alone grants no access.
         // This concurrency fixture explicitly authorizes the temporary workspace.
         context.tool_permission_context =
@@ -1642,8 +1644,8 @@ mod tests {
             );
         context.tools = crate::tools::get_tools(&context.tool_permission_context);
         let mut executor = StreamingToolExecutor::new(context.tools.clone(), context);
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`);
-        // the workers capture the task-local when `add_tool` spawns them.
+        // An agent's override (AgentTool's `wrapWithCwd`); the workers capture
+        // the task-local when `add_tool` spawns them.
         let updates = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
@@ -1691,8 +1693,10 @@ mod tests {
     /// agent's query, so the gate and `tool.call` read the agent's `getCwd()`
     /// (ALS). Each worker here is a fresh thread with its own runtime; it sees
     /// the override only because it re-enters the stores captured when
-    /// `add_tool` spawned it. The context field carries the same value, so the
-    /// tool-execution consistency check passes on this normal path.
+    /// `add_tool` spawned it. The agent is registered in the agent cwd
+    /// registry with that override, so the tool-execution consistency check
+    /// runs in the worker and passes on this normal path; a worker that lost
+    /// the capture fails the check, which surfaces as a tool error result.
     #[test]
     fn streaming_tool_worker_sees_the_agents_cwd_override_in_gate_and_call() {
         use crate::services::tools::tool_execution::{
@@ -1705,9 +1709,11 @@ mod tests {
             input: serde_json::json!({ "probe": probe }),
         };
         let worktree = std::path::PathBuf::from("/worktrees/streaming-agent");
+        let agent_id = format!("agent-streaming-{}", uuid::Uuid::new_v4().simple());
+        let _registration = crate::utils::cwd::register_agent_cwd(&agent_id, Some(&worktree), None);
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
             .with_tools(vec![cwd_probe_tool()])
-            .with_cwd_override(Some(worktree.clone()));
+            .with_agent_id(Some(agent_id));
         let mut executor = StreamingToolExecutor::new(context.tools.clone(), context);
 
         let updates = tokio::runtime::Builder::new_current_thread()
@@ -2057,8 +2063,7 @@ pub(crate) mod streaming_hook_decision_tests {
                 vec![PermissionRuleValue::new("Read", None)],
             );
             // The main thread's cwd is the pinned project dir (`_project`):
-            // no agent override, so `ToolUseContext.cwd_override` stays unset
-            // and `get_cwd()` reads the global cwd state.
+            // no agent override, so `get_cwd()` reads the global cwd state.
             let mut context = ToolUseContext::with_permission_context(permissions);
             context.tools = vec![crate::tools::file_read_tool::file_read_tool_schema()];
             context

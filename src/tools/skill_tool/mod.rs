@@ -374,6 +374,10 @@ async fn execute_forked_skill(
         use_exact_tools: false,
         allowed_tools: None,
         worktree_path: None,
+        // CC `executeForkedSkill` enters no cwd override: the fork inherits
+        // the invoking agent's through ALS, so the run registers itself as
+        // derived from `forked_context`.
+        cwd_registration: None,
         parent_tool_use_id,
         on_progress,
         background_task_id: None,
@@ -1032,6 +1036,65 @@ mod tests {
         };
         assert!(text.contains("Result: skill-shell-output"));
         assert!(!text.contains("!`"));
+    }
+
+    /// An agent with its own `cwd` invoking an inline skill whose prompt runs
+    /// `` !`pwd` ``: CC expands it on the Skill call's chain
+    /// (`loadSkillsDir.ts:371-397`) through BashTool, whose `exec` spawns at
+    /// `pwd()` (`Shell.ts:218`) — the agent's override
+    /// (`AgentTool.tsx:913-917`). The skill itself is still found under the
+    /// project, which the override does not move.
+    #[test]
+    fn inline_skill_called_by_an_agent_runs_its_shell_commands_in_the_agents_directory() {
+        use crate::tool::ToolCall;
+
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-skill-agent-shell-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let skill_file = root.join(".claude/skills/where/SKILL.md");
+        std::fs::create_dir_all(skill_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &skill_file,
+            "---\ndescription: Where skill\nallowed-tools: Bash(pwd)\n---\nDir: !`pwd`",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("agent-dir")).unwrap();
+        // Canonical, so the shell's `pwd` and the given path agree on macOS.
+        let root = root.canonicalize().unwrap();
+        let agent_dir = root.join("agent-dir");
+        let project = PinnedProjectDir::at(&root);
+        let agent_id = format!("agent-skill-shell-{}", uuid::Uuid::new_v4().simple());
+        let _registration =
+            crate::utils::cwd::register_agent_cwd(&agent_id, Some(&agent_dir), None);
+        let context = crate::tool::ToolUseContext::default().with_agent_id(Some(agent_id));
+        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-skill".to_string(),
+            "toolu_skill".to_string(),
+            "Skill".to_string(),
+            "where".to_string(),
+            serde_json::json!({"skill": "where"}),
+            crate::types::permissions::PermissionMode::Default,
+        );
+
+        let result = futures::executor::block_on(crate::utils::cwd::run_with_cwd_override(
+            agent_dir.clone(),
+            SkillTool.call(&request.input, &request, &context, None, None, None),
+        ));
+        drop(project);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let crate::types::message::Message::User(message) = &result.new_messages[0] else {
+            panic!("expected user message");
+        };
+        let crate::types::message::UserContent::MetaText(text) = &message.content[0] else {
+            panic!("expected text content");
+        };
+        assert!(
+            text.contains(&format!("Dir: {}", agent_dir.display())),
+            "{text}"
+        );
     }
 
     #[test]

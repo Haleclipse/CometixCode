@@ -3233,7 +3233,6 @@ mod tests {
             ..ToolPermissionContext::default()
         };
         let context = crate::tool::ToolUseContext {
-            cwd_override: Some(root),
             tool_permission_context: permissions.clone(),
             ..crate::tool::ToolUseContext::default()
         };
@@ -3249,8 +3248,11 @@ mod tests {
             local_denial_tracking: None,
             abort_signal: None,
         };
+        // Both gates run inside an agent whose cwd override is `root`.
         assert_eq!(
-            has_permissions_to_use_tool_with_context(params, Some(&context)),
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
+                has_permissions_to_use_tool_with_context(params, Some(&context))
+            }),
             expected_allow(
                 &input,
                 PermissionDecisionReason::Mode {
@@ -3272,21 +3274,23 @@ mod tests {
             ..context
         };
         assert!(matches!(
-            has_permissions_to_use_tool_with_context(
-                HasPermissionsToUseToolParams {
-                    tool_use_id: "toolu_read_explicit_ask",
-                    tool_name: "Read",
-                    mcp_info: None,
-                    input_summary: &outside_text,
-                    input: &input,
-                    context: &permissions,
-                    messages: &[],
-                    app_store: None,
-                    local_denial_tracking: None,
-                    abort_signal: None,
-                },
-                Some(&explicit_context),
-            ),
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(root, || {
+                has_permissions_to_use_tool_with_context(
+                    HasPermissionsToUseToolParams {
+                        tool_use_id: "toolu_read_explicit_ask",
+                        tool_name: "Read",
+                        mcp_info: None,
+                        input_summary: &outside_text,
+                        input: &input,
+                        context: &permissions,
+                        messages: &[],
+                        app_store: None,
+                        local_denial_tracking: None,
+                        abort_signal: None,
+                    },
+                    Some(&explicit_context),
+                )
+            }),
             HasPermissionsToUseToolResult::Ask(_)
         ));
     }
@@ -5362,9 +5366,7 @@ mod tests {
             PermissionRuleSource::Session,
             vec![PermissionRuleValue::new("Edit", Some("src/**".to_string()))],
         );
-        let mut tool_context =
-            crate::tool::ToolUseContext::with_permission_context(permission_context);
-        tool_context.cwd_override = Some(invocation_cwd.clone());
+        let tool_context = crate::tool::ToolUseContext::with_permission_context(permission_context);
         let input = serde_json::json!({
             "file_path": invocation_cwd.join("src/new.rs"),
             "content": "hello"
@@ -5382,12 +5384,13 @@ mod tests {
             abort_signal: None,
         };
 
+        // The same call twice, differing only in whether it runs inside the
+        // agent's cwd override: outside, the rootless rule is matched from
+        // the main thread's cwd and asks; inside, it matches.
+        let check = || has_permissions_to_use_tool_with_context(params(), Some(&tool_context));
+        assert!(matches!(check(), HasPermissionsToUseToolResult::Ask(_)));
         assert!(matches!(
-            has_permissions_to_use_tool(params()),
-            HasPermissionsToUseToolResult::Ask(_)
-        ));
-        assert!(matches!(
-            has_permissions_to_use_tool_with_context(params(), Some(&tool_context)),
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(invocation_cwd.clone(), check),
             HasPermissionsToUseToolResult::Allow { .. }
         ));
     }

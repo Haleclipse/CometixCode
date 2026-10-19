@@ -1024,9 +1024,9 @@ impl FileReadTool {
             include_max_size_in_prompt: default_limits.include_max_size_in_prompt,
             targeted_range_nudge: default_limits.targeted_range_nudge,
         };
-        let full_file_path =
-            crate::utils::path::expand_path(&input.file_path, context.cwd_override.as_deref())
-                .map_err(|error| FileReadCallFailure::new(anyhow::Error::msg(error)))?;
+        // CC `FileReadTool.ts:521` `expandPath(file_path)`, against `getCwd()`.
+        let full_file_path = crate::utils::path::expand_path(&input.file_path, None)
+            .map_err(|error| FileReadCallFailure::new(anyhow::Error::msg(error)))?;
         let sink = FileReadSourcePositionSink { context };
 
         let dedup_killswitch = crate::utils::feature_flags::feature_enabled(
@@ -1069,7 +1069,8 @@ impl FileReadTool {
         if !crate::utils::env_utils::is_env_truthy(
             crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
         ) {
-            let cwd = context.effective_cwd();
+            // CC `:577` `const cwd = getCwd()`.
+            let cwd = crate::utils::cwd::get_cwd();
             let paths = vec![full_file_path.clone()];
             let worker_cwd = cwd.clone();
             let worker_paths = paths.clone();
@@ -1127,7 +1128,8 @@ impl FileReadTool {
                 // CC performs the sibling scan before awaiting the cwd-path
                 // suggestion even though the latter wins the displayed copy.
                 let similar = crate::utils::file::find_similar_file(&full_file_path);
-                let cwd = context.effective_cwd();
+                // CC `:641` `getCwd()`; `suggestPathUnderCwd` reads it too.
+                let cwd = crate::utils::cwd::get_cwd();
                 let suggestion = crate::utils::file::suggest_path_under_cwd(&full_file_path, &cwd);
                 let mut message = format!(
                     "File does not exist. {} {}.",
@@ -1159,7 +1161,7 @@ impl FileReadTool {
         let worker_full_path = full_file_path.to_path_buf();
         let worker_resolved_path = resolved_file_path.to_path_buf();
         let worker_context = context.clone();
-        let mut prepared = tokio::task::spawn_blocking(move || {
+        let read_worker = move || {
             let input = &worker_input;
             let full_file_path = worker_full_path.as_path();
             let resolved_file_path = worker_resolved_path.as_path();
@@ -1241,8 +1243,9 @@ impl FileReadTool {
                         .and_then(serde_json::Value::as_str)
                         .ok_or_else(|| anyhow::anyhow!("pages.trim is not a function"))?;
                     let range = parse_pdf_page_range(pages);
-                    let extract = futures::executor::block_on(extract_pdf_pages(resolved_file_path, range))
-                        .map_err(|error| anyhow::anyhow!(error.message))?;
+                    let extract =
+                        futures::executor::block_on(extract_pdf_pages(resolved_file_path, range))
+                            .map_err(|error| anyhow::anyhow!(error.message))?;
                     let entries = std::fs::read_dir(&extract.output_dir)?
                         .collect::<std::io::Result<Vec<_>>>()?;
                     let mut names = entries
@@ -1278,15 +1281,16 @@ impl FileReadTool {
                     crate::utils::fs_operations::get_fs_implementation().stat(resolved_file_path),
                 )?;
                 if !is_pdf_supported() || opened_metadata.len() > PDF_EXTRACT_SIZE_THRESHOLD {
-                    let _ = futures::executor::block_on(extract_pdf_pages(resolved_file_path, None));
+                    let _ =
+                        futures::executor::block_on(extract_pdf_pages(resolved_file_path, None));
                 }
                 if !is_pdf_supported() {
                     return Err(anyhow::anyhow!(
                         "Reading full PDFs is not supported with this model. Use a newer model (Sonnet 3.5 v2 or later), or use the pages parameter to read specific page ranges (e.g., pages: \"1-5\", maximum {PDF_MAX_PAGES_PER_READ} pages per request). Page extraction requires poppler-utils: install with `brew install poppler` on macOS or `apt-get install poppler-utils` on Debian/Ubuntu."
                     ));
                 }
-                let pdf =
-                    futures::executor::block_on(read_pdf(resolved_file_path)).map_err(|error| anyhow::anyhow!(error.message))?;
+                let pdf = futures::executor::block_on(read_pdf(resolved_file_path))
+                    .map_err(|error| anyhow::anyhow!(error.message))?;
                 return Ok(PreparedReadOutput::Pdf {
                     output: ReadPdfOutput {
                         file_path: resolved_file_path.display().to_string(),
@@ -1341,10 +1345,17 @@ impl FileReadTool {
                 nested_path: full_file_path.display().to_string(),
                 memory_mtime_ms,
             })
-        })
-        .await
-        .map_err(|error| FileReadCallFailure::new(anyhow::anyhow!("Read worker failed: {error}")))?
-        .map_err(FileReadCallFailure::new)?;
+        };
+        // CC reads the file in the tool call's own async chain, where its ALS
+        // stores are visible; the blocking worker re-enters them (PORTING A5).
+        let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+        let mut prepared =
+            tokio::task::spawn_blocking(move || async_context.sync_scope(read_worker))
+                .await
+                .map_err(|error| {
+                    FileReadCallFailure::new(anyhow::anyhow!("Read worker failed: {error}"))
+                })?
+                .map_err(FileReadCallFailure::new)?;
 
         let token_content = match &prepared {
             PreparedReadOutput::Text { output, .. } => Some(output.content.as_str()),
@@ -1689,15 +1700,14 @@ impl crate::tool::ToolCall for FileReadTool {
     fn backfill_observable_input(
         &self,
         args: &serde_json::Value,
-        context: &crate::tool::ToolUseContext,
+        _context: &crate::tool::ToolUseContext,
     ) -> serde_json::Value {
         let mut observable = args.clone();
         let Some(file_path) = args.get("file_path").and_then(serde_json::Value::as_str) else {
             return observable;
         };
-        let Ok(expanded) =
-            crate::utils::path::expand_path(file_path, Some(&context.effective_cwd()))
-        else {
+        // CC `:392` `expandPath(input.file_path)`, against `getCwd()`.
+        let Ok(expanded) = crate::utils::path::expand_path(file_path, None) else {
             // Execution validates the parsed input before this observable
             // clone is exposed. Do not fabricate a cwd-relative fallback.
             return observable;
@@ -1737,19 +1747,16 @@ impl crate::tool::ToolCall for FileReadTool {
         crate::tool::UNBOUNDED_MAX_RESULT_SIZE_CHARS
     }
 
-    /// Maps to CC `FileReadTool.getPath(...)` (:371-374), including the
-    /// falsey-path cwd fallback used by permission summaries.
+    /// Maps to CC `FileReadTool.getPath(...)` (:385-387) `file_path ||
+    /// getCwd()`, including the falsey-path cwd fallback used by permission
+    /// summaries.
     fn get_path(&self, args: &serde_json::Value) -> Option<String> {
         Some(
             args.get("file_path")
                 .and_then(serde_json::Value::as_str)
                 .filter(|path| !path.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| {
-                    crate::bootstrap::state::get_original_cwd()
-                        .display()
-                        .to_string()
-                }),
+                .unwrap_or_else(|| crate::utils::cwd::get_cwd().display().to_string()),
         )
     }
 
@@ -1812,10 +1819,8 @@ impl crate::tool::ToolCall for FileReadTool {
             }
         }
 
-        let full_file_path = match crate::utils::path::expand_path(
-            &input.file_path,
-            context.cwd_override.as_deref(),
-        ) {
+        // CC `:443` `expandPath(file_path)`, against `getCwd()`.
+        let full_file_path = match crate::utils::path::expand_path(&input.file_path, None) {
             Ok(path) => path,
             Err(message) => return crate::tool::ValidationResult::fatal(message),
         };
@@ -1825,7 +1830,7 @@ impl crate::tool::ToolCall for FileReadTool {
             &context.tool_permission_context,
             FilePermissionType::Read,
             PermissionBehavior::Deny,
-            &context.effective_cwd(),
+            &crate::utils::cwd::get_cwd(),
         )
         .is_some()
         {
@@ -1875,7 +1880,8 @@ impl crate::tool::ToolCall for FileReadTool {
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
         let parsed = self.normalize_input(args);
-        let cwd = context.effective_cwd();
+        // CC `:386` `getPath`: `file_path || getCwd()`.
+        let cwd = crate::utils::cwd::get_cwd();
         let file_path = parsed
             .get("file_path")
             .and_then(serde_json::Value::as_str)
@@ -1975,6 +1981,27 @@ mod tests {
             )
             .await
             .map(|_| ())
+    }
+
+    /// CC `FileReadTool.ts:385-387` `file_path || getCwd()`: the fallback a
+    /// permission summary shows for an empty path is the directory the agent
+    /// sees.
+    #[test]
+    fn get_path_falls_back_to_get_cwd_like_official() {
+        use crate::tool::ToolCall as _;
+
+        assert_eq!(
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope("/worktrees/read-agent".into(), || {
+                [
+                    FileReadTool.get_path(&serde_json::json!({"file_path": ""})),
+                    FileReadTool.get_path(&serde_json::json!({"file_path": "notes.txt"})),
+                ]
+            }),
+            [
+                Some("/worktrees/read-agent".to_string()),
+                Some("notes.txt".to_string()),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2470,17 +2497,18 @@ mod tests {
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         std::fs::write(skill_dir.join("sample/SKILL.md"), "# Sample").unwrap();
         std::fs::write(&source, "content\n").unwrap();
-        let context = crate::tool::ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let context = crate::tool::ToolUseContext::default();
         context.abort_controller.abort();
 
-        let error = FileReadTool
-            .call(
-                &serde_json::json!({"file_path": source.display().to_string()}),
-                &context,
-                None,
-            )
-            .await
-            .unwrap_err();
+        // Read inside an agent whose cwd override is `root`, the directory
+        // skill discovery stops at.
+        let args = serde_json::json!({"file_path": source.display().to_string()});
+        let error = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            FileReadTool.call(&args, &context, None),
+        )
+        .await
+        .unwrap_err();
         assert!(
             crate::utils::errors::is_abort_error(&error.source)
                 || error.message().contains("aborted")

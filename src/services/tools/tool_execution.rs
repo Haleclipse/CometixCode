@@ -224,7 +224,7 @@ pub fn run_tool_use(
     };
     // A tool use's first step; see `cwd_override_missing_from_task_local`.
     match cwd_override_missing_from_task_local(context, &tool_use.tool_name) {
-        Some(cwd_override) => crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd_override, gate),
+        Some(expected) => crate::utils::cwd::CWD_OVERRIDE.sync_scope(expected, gate),
         None => gate(),
     }
 }
@@ -283,7 +283,7 @@ fn run_tool_use_permission_gate_for_request(
     };
     // A tool use's first step; see `cwd_override_missing_from_task_local`.
     match cwd_override_missing_from_task_local(context, &tool_use.tool_name) {
-        Some(cwd_override) => crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd_override, gate),
+        Some(expected) => crate::utils::cwd::CWD_OVERRIDE.sync_scope(expected, gate),
         None => gate(),
     }
 }
@@ -442,7 +442,7 @@ pub async fn apply_required_can_use_tool_after_hooks(
         .await;
         match decision {
             None => {
-                pin_user_approved_edit_destination(&mut request, context);
+                pin_user_approved_edit_destination(&mut request);
                 return Ok(RequiredCanUseToolResult {
                     request,
                     forced_choice: hook_choice,
@@ -565,7 +565,7 @@ pub async fn apply_required_can_use_tool_after_hooks(
             ),
         };
         request.permission_result = Some(decision);
-        pin_user_approved_edit_destination(&mut request, context);
+        pin_user_approved_edit_destination(&mut request);
         return Ok(RequiredCanUseToolResult {
             request,
             forced_choice,
@@ -620,7 +620,7 @@ pub async fn apply_required_can_use_tool_after_hooks(
             (request, Some(PermissionPromptChoice::AllowOnce), false)
         }
     };
-    pin_user_approved_edit_destination(&mut request, context);
+    pin_user_approved_edit_destination(&mut request);
     Ok(RequiredCanUseToolResult {
         request,
         forced_choice,
@@ -845,9 +845,8 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
                     .get("notebook_path")
                     .and_then(serde_json::Value::as_str)
                     .map(|path| {
-                        let expanded =
-                            crate::utils::path::expand_path(path, Some(&context.effective_cwd()))
-                                .unwrap_or_else(|_| std::path::PathBuf::from(path));
+                        let expanded = crate::utils::path::expand_path(path, None)
+                            .unwrap_or_else(|_| std::path::PathBuf::from(path));
                         (
                             crate::tools::notebook_edit_tool::CHECKED_NOTEBOOK_DESTINATION_KEY,
                             crate::tools::notebook_edit_tool::resolved_notebook_destination(
@@ -885,9 +884,8 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
                         .get("notebook_path")
                         .and_then(serde_json::Value::as_str)
                     {
-                        let expanded =
-                            crate::utils::path::expand_path(path, Some(&context.effective_cwd()))
-                                .unwrap_or_else(|_| std::path::PathBuf::from(path));
+                        let expanded = crate::utils::path::expand_path(path, None)
+                            .unwrap_or_else(|_| std::path::PathBuf::from(path));
                         object.insert(
                             crate::tools::notebook_edit_tool::CHECKED_NOTEBOOK_APPROVED_PATH_KEY
                                 .to_string(),
@@ -993,9 +991,8 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
             .get("notebook_path")
             .and_then(serde_json::Value::as_str)
             .map(|path| {
-                let expanded =
-                    crate::utils::path::expand_path(path, Some(&context.effective_cwd()))
-                        .unwrap_or_else(|_| std::path::PathBuf::from(path));
+                let expanded = crate::utils::path::expand_path(path, None)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(path));
                 (
                     crate::tools::notebook_edit_tool::CHECKED_NOTEBOOK_DESTINATION_KEY,
                     crate::tools::notebook_edit_tool::resolved_notebook_destination(&expanded),
@@ -1092,9 +1089,8 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
                         .get("notebook_path")
                         .and_then(serde_json::Value::as_str)
                     {
-                        let expanded =
-                            crate::utils::path::expand_path(path, Some(&context.effective_cwd()))
-                                .unwrap_or_else(|_| std::path::PathBuf::from(path));
+                        let expanded = crate::utils::path::expand_path(path, None)
+                            .unwrap_or_else(|_| std::path::PathBuf::from(path));
                         object.insert(
                             crate::tools::notebook_edit_tool::CHECKED_NOTEBOOK_APPROVED_PATH_KEY
                                 .to_string(),
@@ -2329,7 +2325,7 @@ async fn prepare_permission_prompt_hooks_with_config(
         // Update the existing Rust mutation-destination transport after that
         // final input is installed; its same-logical-path guard preserves a
         // prior physical pin rather than approving a symlink retarget.
-        pin_user_approved_edit_destination(&mut prepared_request, context);
+        pin_user_approved_edit_destination(&mut prepared_request);
     }
     PreToolUsePrepareResult {
         request: prepared_request,
@@ -2627,7 +2623,7 @@ fn append_permission_content_blocks(
 /// Pins Edit and NotebookEdit destinations in private call transport. The
 /// historical name is retained because all permission continuations already
 /// converge on this helper.
-fn pin_user_approved_edit_destination(request: &mut PermissionRequest, context: &ToolUseContext) {
+fn pin_user_approved_edit_destination(request: &mut PermissionRequest) {
     let (approved_key, destination_key, expanded, destination) =
         if request.tool_name == crate::tools::file_edit_tool::FILE_EDIT_TOOL_NAME {
             let Some(path) = request
@@ -2637,7 +2633,8 @@ fn pin_user_approved_edit_destination(request: &mut PermissionRequest, context: 
             else {
                 return;
             };
-            let expanded = crate::utils::path::expand_path(path, Some(&context.effective_cwd()))
+            // `expandPath` against `getCwd()`, as the tools resolve it.
+            let expanded = crate::utils::path::expand_path(path, None)
                 .unwrap_or_else(|_| std::path::PathBuf::from(path));
             let destination = crate::tools::file_edit_tool::resolved_edit_destination(&expanded);
             (
@@ -2656,7 +2653,7 @@ fn pin_user_approved_edit_destination(request: &mut PermissionRequest, context: 
             else {
                 return;
             };
-            let expanded = crate::utils::path::expand_path(path, Some(&context.effective_cwd()))
+            let expanded = crate::utils::path::expand_path(path, None)
                 .unwrap_or_else(|_| std::path::PathBuf::from(path));
             let destination =
                 crate::tools::notebook_edit_tool::resolved_notebook_destination(&expanded);
@@ -2776,7 +2773,7 @@ fn mutation_disabled_result(
     let error = crate::tools::shared::write_gate::NOTEBOOK_EDIT_DISABLED_ERROR;
     let output = crate::tools::notebook_edit_tool::notebook_edit_error_from_args(
         &request.input,
-        &context.effective_cwd(),
+        &crate::utils::cwd::get_cwd(),
         error,
     );
     // The error-as-data object rides the row as the raw `toolUseResult`;
@@ -2992,7 +2989,7 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     let mut effective_response = response.clone();
     let mut effective_request = effective_response.apply_to_request(request.clone());
     if response.updated_input.is_some() || request_missing_checked_mutation_destination(request) {
-        pin_user_approved_edit_destination(&mut effective_request, context);
+        pin_user_approved_edit_destination(&mut effective_request);
     }
     let mut hook_messages = Vec::new();
     // This compatibility path has no HooksConfig; configured actor execution
@@ -3228,7 +3225,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
     };
     let mut user_approved_request = response.apply_to_request(request.clone());
     if response.updated_input.is_some() || request_missing_checked_mutation_destination(request) {
-        pin_user_approved_edit_destination(&mut user_approved_request, context);
+        pin_user_approved_edit_destination(&mut user_approved_request);
     }
     let mut hook_messages = Vec::new();
     let pre_hook_result = if run_pre_hooks {
@@ -3708,7 +3705,7 @@ pub(crate) fn tool_hook_context(context: &ToolUseContext) -> crate::services::ho
         transcript_path: crate::utils::session_storage::get_transcript_path(None)
             .display()
             .to_string(),
-        cwd: context.effective_cwd().display().to_string(),
+        cwd: crate::utils::cwd::get_cwd().display().to_string(),
         permission_mode: Some(
             crate::utils::permissions::permission_mode::to_external_permission_mode(
                 context.tool_permission_context.mode,
@@ -4285,7 +4282,7 @@ mod tests {
         );
 
         // `getCwd()` (`:323`).
-        let cwd = context.effective_cwd().display().to_string();
+        let cwd = crate::utils::cwd::get_cwd().display().to_string();
         assert_eq!(payload["cwd"], serde_json::json!(cwd));
 
         // The A2 triple CC reads off `toolUseContext` + `permissionMode`.
@@ -4361,13 +4358,83 @@ mod tests {
         );
     }
 
-    /// Runs a gate step inside `context`'s cwd override, as an agent's tool
-    /// use runs once `AsyncContextSnapshot` has carried the override there.
-    fn in_cwd_override<R>(context: &ToolUseContext, step: impl FnOnce() -> R) -> R {
-        match context.cwd_override.clone() {
-            Some(cwd_override) => crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd_override, step),
-            None => step(),
-        }
+    /// Runs a gate step inside an agent's cwd override `cwd`, as an agent's
+    /// tool use runs once `AsyncContextSnapshot` has carried the override
+    /// there.
+    fn in_cwd_override<R>(cwd: &std::path::Path, step: impl FnOnce() -> R) -> R {
+        crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd.to_path_buf(), step)
+    }
+
+    /// The consistency check only examines an agent the agent cwd registry
+    /// expects somewhere: the main thread (no `agent_id`) and an agent id
+    /// that was never registered are left alone whatever the task-local
+    /// holds, and a registered agent inside its own override passes.
+    #[test]
+    fn cwd_consistency_check_skips_unregistered_agents_and_passes_a_registered_match() {
+        let worktree = std::path::PathBuf::from("/worktrees/checked");
+        let registered = format!("agent-checked-{}", uuid::Uuid::new_v4().simple());
+        let _registration =
+            crate::utils::cwd::register_agent_cwd(&registered, Some(&worktree), None);
+        let main_thread = ToolUseContext::default();
+        let unregistered = ToolUseContext::default().with_agent_id(Some(format!(
+            "agent-unregistered-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        let agent = ToolUseContext::default().with_agent_id(Some(registered));
+        let unchecked = || {
+            (
+                cwd_override_missing_from_task_local(&main_thread, "Read"),
+                cwd_override_missing_from_task_local(&unregistered, "Read"),
+            )
+        };
+
+        let outside_any_scope = unchecked();
+        let inside_another_scope =
+            in_cwd_override(std::path::Path::new("/worktrees/elsewhere"), unchecked);
+        let inside_its_own = in_cwd_override(&worktree, || {
+            cwd_override_missing_from_task_local(&agent, "Read")
+        });
+
+        assert_eq!(
+            (outside_any_scope, inside_another_scope, inside_its_own),
+            ((None, None), (None, None), None)
+        );
+    }
+
+    /// A registered agent whose tool use arrives without its override is a
+    /// missed capture; debug builds stop on the assertion naming the tool and
+    /// the agent.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "cwd override capture gap: the tool use of Read by agent")]
+    fn cwd_consistency_check_asserts_when_a_registered_agent_lost_its_override() {
+        let worktree = std::path::PathBuf::from("/worktrees/lost");
+        let agent_id = format!("agent-lost-{}", uuid::Uuid::new_v4().simple());
+        let _registration = crate::utils::cwd::register_agent_cwd(&agent_id, Some(&worktree), None);
+        let agent = ToolUseContext::default().with_agent_id(Some(agent_id));
+
+        cwd_override_missing_from_task_local(&agent, "Read");
+    }
+
+    /// What a release build enters for the rest of a tool use, which debug
+    /// builds never reach past the assertion: the registered override when
+    /// the task-local lost it or holds another directory, nothing when the
+    /// two agree or the registry expects nothing.
+    #[test]
+    fn missing_cwd_override_is_the_expected_override_only_when_the_task_local_differs() {
+        let expected = std::path::PathBuf::from("/worktrees/expected");
+        let other = std::path::Path::new("/worktrees/other");
+
+        assert_eq!(
+            [
+                missing_cwd_override(Some(expected.clone()), Some(&expected)),
+                missing_cwd_override(Some(expected.clone()), None),
+                missing_cwd_override(Some(expected.clone()), Some(other)),
+                missing_cwd_override(None, None),
+                missing_cwd_override(None, Some(other)),
+            ],
+            [None, Some(expected.clone()), Some(expected), None, None]
+        );
     }
 
     fn queued_bash() -> RenderableMessage {
@@ -4754,10 +4821,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let context = crate::tool::ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..crate::tool::ToolUseContext::default()
-        };
+        let context = crate::tool::ToolUseContext::default();
         let tool_use = ToolUseBlock {
             id: crate::types::ids::ToolUseId("toolu-glob-validation".to_string()),
             name: "Glob".to_string(),
@@ -4774,7 +4838,7 @@ mod tests {
             usage: None,
         };
         let mut permission_queue = Vec::new();
-        let update = in_cwd_override(&context, || {
+        let update = in_cwd_override(&root, || {
             run_tool_use(&tool_use, &assistant, &context, &mut permission_queue)
         });
         assert!(!update.blocked_on_permission);
@@ -4811,7 +4875,7 @@ mod tests {
             name: "Glob".to_string(),
             input: serde_json::json!({"path": ".", "unexpected": true}),
         };
-        let invalid_schema = in_cwd_override(&context, || {
+        let invalid_schema = in_cwd_override(&root, || {
             run_tool_use(
                 &invalid_schema_use,
                 &assistant,
@@ -4857,7 +4921,7 @@ mod tests {
             name: "Glob".to_string(),
             input: serde_json::json!({"pattern": "*", "path": "bad\u{0}path"}),
         };
-        let fatal = in_cwd_override(&context, || {
+        let fatal = in_cwd_override(&root, || {
             run_tool_use(&fatal_use, &assistant, &context, &mut permission_queue)
         });
         let block = fatal
@@ -4884,10 +4948,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let context = crate::tool::ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..crate::tool::ToolUseContext::default()
-        };
+        let context = crate::tool::ToolUseContext::default();
         let assistant = AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
@@ -4907,7 +4968,7 @@ mod tests {
                 "-i": "true"
             }),
         };
-        let tolerant_update = in_cwd_override(&context, || {
+        let tolerant_update = in_cwd_override(&root, || {
             run_tool_use(&tolerant, &assistant, &context, &mut queue)
         });
         assert!(tolerant_update.message.is_none());
@@ -4929,7 +4990,7 @@ mod tests {
             name: "Grep".to_string(),
             input: serde_json::json!({"pattern": "x", "path": "missing"}),
         };
-        let update = in_cwd_override(&context, || {
+        let update = in_cwd_override(&root, || {
             run_tool_use(&semantic, &assistant, &context, &mut queue)
         });
         assert!(!update.blocked_on_permission);
@@ -4963,7 +5024,7 @@ mod tests {
             name: "Grep".to_string(),
             input: serde_json::json!({"path": ".", "unexpected": true}),
         };
-        let invalid = in_cwd_override(&context, || {
+        let invalid = in_cwd_override(&root, || {
             run_tool_use(&schema, &assistant, &context, &mut queue)
         });
         let Some((tool_use_result, content)) = invalid
@@ -4995,7 +5056,7 @@ mod tests {
             name: "Grep".to_string(),
             input: serde_json::json!({"pattern": "x", "path": "bad\0path"}),
         };
-        let fatal = in_cwd_override(&context, || {
+        let fatal = in_cwd_override(&root, || {
             run_tool_use(&fatal, &assistant, &context, &mut queue)
         });
         let block = fatal
@@ -5601,9 +5662,8 @@ mod tests {
             }),
         );
         let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
-        context.cwd_override = Some(root.clone());
         let mut queue = Vec::new();
-        let update = in_cwd_override(&context, || {
+        let update = in_cwd_override(&root, || {
             run_tool_use_permission_gate(&message, &context, &mut queue)
         });
 
@@ -5618,7 +5678,7 @@ mod tests {
 
         queue.clear();
         context.tool_permission_context.mode = PermissionMode::BypassPermissions;
-        let bypass = in_cwd_override(&context, || {
+        let bypass = in_cwd_override(&root, || {
             run_tool_use_permission_gate(&message, &context, &mut queue)
         });
         assert!(!bypass.blocked_on_permission);
@@ -5652,9 +5712,8 @@ mod tests {
             }),
         );
         let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
-        context.cwd_override = Some(root.clone());
         let mut queue = Vec::new();
-        let normal = in_cwd_override(&context, || {
+        let normal = in_cwd_override(&root, || {
             run_tool_use_permission_gate(&message, &context, &mut queue)
         });
         assert!(normal.blocked_on_permission);
@@ -5663,7 +5722,7 @@ mod tests {
 
         queue.clear();
         context.tool_permission_context.mode = PermissionMode::BypassPermissions;
-        let bypass = in_cwd_override(&context, || {
+        let bypass = in_cwd_override(&root, || {
             run_tool_use_permission_gate(&message, &context, &mut queue)
         });
         assert!(
@@ -5712,9 +5771,7 @@ mod tests {
         let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
         // Not started yet: the gate runs and asks.
-        let fresh = in_cwd_override(&context, || {
-            run_tool_use_permission_gate(&message, &context, &mut queue)
-        });
+        let fresh = run_tool_use_permission_gate(&message, &context, &mut queue);
         assert!(fresh.blocked_on_permission || !queue.is_empty());
 
         // Maps to CC `Tool.ts:227` — execution added it to the REPL-owned set.
@@ -5722,9 +5779,7 @@ mod tests {
             .in_progress_tool_use_ids
             .insert("toolu_running".to_string());
         let mut queue = Vec::new();
-        let running = in_cwd_override(&context, || {
-            run_tool_use_permission_gate(&message, &context, &mut queue)
-        });
+        let running = run_tool_use_permission_gate(&message, &context, &mut queue);
 
         assert!(!running.blocked_on_permission);
         assert!(queue.is_empty());
@@ -5754,15 +5809,13 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        });
+        // The main thread: the path expands against the global cwd state.
+        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
 
         let request = update.request.expect("permission request should exist");
         assert_eq!(
             request.input["file_path"],
-            context
-                .effective_cwd()
+            crate::utils::cwd::get_cwd()
                 .join("src/main.rs")
                 .display()
                 .to_string()
@@ -5796,11 +5849,10 @@ mod tests {
             usage: None,
         };
         let root = std::env::temp_dir().join("cometix-write-observable-root");
-        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
-        context.cwd_override = Some(root.clone());
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = in_cwd_override(&context, || {
+        let update = in_cwd_override(&root, || {
             run_tool_use(&block, &assistant_message, &context, &mut queue)
         });
         let request = update.request.expect("permission request should exist");
@@ -5866,9 +5918,7 @@ mod tests {
         };
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        });
+        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
         let request = update.request.expect("permission request");
         assert_eq!(
             request.call_input.as_ref().unwrap()
@@ -5937,8 +5987,7 @@ mod tests {
             stop_reason: Some(crate::types::message::StopReason::ToolUse),
             usage: None,
         };
-        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
-        context.cwd_override = Some(root.clone());
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         context
             .read_file_state
             .set_entry(crate::utils::query_helpers::ReadFileStateEntry {
@@ -5951,7 +6000,7 @@ mod tests {
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
             });
         let mut queue = Vec::new();
-        let update = in_cwd_override(&context, || {
+        let update = in_cwd_override(&root, || {
             run_tool_use(&block, &assistant_message, &context, &mut queue)
         });
         let request = update.request.expect("Edit permission request");
@@ -5967,7 +6016,7 @@ mod tests {
 
         std::fs::remove_file(&link).unwrap();
         symlink(&swapped_target, &link).unwrap();
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        // The call runs inside the agent's override (AgentTool's `wrapWithCwd`).
         let result = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             check_permissions_and_call_tool_async(
@@ -6054,8 +6103,7 @@ mod tests {
             stop_reason: Some(crate::types::message::StopReason::ToolUse),
             usage: None,
         };
-        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
-        context.cwd_override = Some(root.clone());
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         context
             .read_file_state
             .set_entry(crate::utils::query_helpers::ReadFileStateEntry {
@@ -6068,7 +6116,7 @@ mod tests {
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
             });
         let mut queue = Vec::new();
-        let update = in_cwd_override(&context, || {
+        let update = in_cwd_override(&root, || {
             run_tool_use(&block, &assistant_message, &context, &mut queue)
         });
         let mut request = update
@@ -6095,7 +6143,7 @@ mod tests {
         symlink(&swapped_target, &link).unwrap();
         // A same-path continuation must preserve the pre-prompt destination;
         // only an authoritative logical path rewrite may replace it.
-        pin_user_approved_edit_destination(&mut request, &context);
+        in_cwd_override(&root, || pin_user_approved_edit_destination(&mut request));
         assert_eq!(
             request.call_input.as_ref().unwrap()
                 [crate::tools::notebook_edit_tool::CHECKED_NOTEBOOK_DESTINATION_KEY],
@@ -6105,7 +6153,7 @@ mod tests {
                 .display()
                 .to_string()
         );
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        // The call runs inside the agent's override (AgentTool's `wrapWithCwd`).
         let result = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             check_permissions_and_call_tool_async(
@@ -6375,11 +6423,10 @@ mod tests {
             }),
             PermissionMode::AcceptEdits,
         );
-        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext {
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext {
             mode: PermissionMode::AcceptEdits,
             ..ToolPermissionContext::default()
         });
-        context.cwd_override = Some(root.clone());
         context
             .read_file_state
             .set_entry(crate::utils::query_helpers::ReadFileStateEntry {
@@ -6392,7 +6439,7 @@ mod tests {
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
             });
 
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        // The call runs inside the agent's override (AgentTool's `wrapWithCwd`).
         let result = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             check_permissions_and_call_tool_async(
@@ -6460,13 +6507,12 @@ mod tests {
             "file_path": "packages/pkg/src/new.txt",
             "content": "hello"
         }));
-        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext {
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext {
             mode: PermissionMode::AcceptEdits,
             ..ToolPermissionContext::default()
         });
-        context.cwd_override = Some(root.clone());
 
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        // The call runs inside the agent's override (AgentTool's `wrapWithCwd`).
         let result = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             check_permissions_and_call_tool_async(
@@ -6535,11 +6581,10 @@ mod tests {
             }),
             PermissionMode::AcceptEdits,
         );
-        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext {
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext {
             mode: PermissionMode::AcceptEdits,
             ..ToolPermissionContext::default()
         });
-        context.cwd_override = Some(root.clone());
         context
             .read_file_state
             .set_entry(crate::utils::query_helpers::ReadFileStateEntry {
@@ -6552,7 +6597,7 @@ mod tests {
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
             });
 
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        // The call runs inside the agent's override (AgentTool's `wrapWithCwd`).
         let result = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             check_permissions_and_call_tool_async(
@@ -6604,9 +6649,7 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        });
+        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
 
         assert!(update.tool_result.is_none());
         let request = update.request.expect("permission request should exist");
@@ -6634,9 +6677,7 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        });
+        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
 
         assert!(!update.blocked_on_permission);
         assert!(update.request.is_none());
@@ -6685,9 +6726,7 @@ mod tests {
             ]);
         let mut queue = Vec::new();
 
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        });
+        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
 
         assert!(!update.blocked_on_permission);
         let tool_result = update
@@ -6759,9 +6798,7 @@ mod tests {
             .with_messages(vec![discovered_message]);
         let mut queue = Vec::new();
 
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        });
+        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
 
         let tool_result = update
             .tool_result
@@ -6892,9 +6929,7 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        });
+        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
 
         assert!(!update.blocked_on_permission);
         assert!(update.request.is_none());
@@ -6938,9 +6973,7 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
 
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        });
+        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
 
         assert!(!update.blocked_on_permission);
         assert!(update.request.is_none());
@@ -7301,7 +7334,6 @@ mod tests {
             usage: None,
         };
         let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
             tools: vec![crate::tools::file_read_tool::file_read_tool_schema()],
             ..ToolUseContext::default()
         };
@@ -7316,7 +7348,7 @@ mod tests {
                 },
             );
         let mut queue = Vec::new();
-        let request = in_cwd_override(&context, || {
+        let request = in_cwd_override(&root, || {
             run_tool_use(&block, &assistant, &context, &mut queue)
         })
         .request
@@ -7340,7 +7372,7 @@ mod tests {
             }),
         );
 
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        // The call runs inside the agent's override (AgentTool's `wrapWithCwd`).
         let result = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             check_permissions_and_call_tool_with_config(
@@ -7418,8 +7450,12 @@ mod tests {
             is_compound_command: false,
             mode: crate::types::permissions::PermissionMode::Default,
         };
-        let mut context =
-            crate::tool::ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        // A main-thread Skill call after `cd root`: the `@`-mention resolves
+        // against the cwd state, the original cwd is kept.
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _pinned = PinnedProjectDir::at(crate::bootstrap::state::get_original_cwd());
+        crate::bootstrap::state::set_cwd_state(&root);
+        let mut context = crate::tool::ToolUseContext::default();
         let mut messages = vec![Message::User(crate::types::message::UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
@@ -7451,6 +7487,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The same expansion for a Skill an agent with its own `cwd` invoked:
+    /// the `@`-mention resolves with `expandPath` against `getCwd()`, the
+    /// agent's override (`AgentTool.tsx:913-917`), while the main thread's
+    /// cwd state stays elsewhere. The expansion runs where an agent's tool
+    /// call does, on a runtime whose base is the agent's override (the query
+    /// actor's and tool workers' `AsyncContextSnapshot::sync_scope`), so the
+    /// mention workers it spawns locally see it too (PORTING A5).
+    #[test]
+    fn inline_skill_expansion_in_an_agent_resolves_mentions_in_its_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "cometix-inline-skill-agent-attachment-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("reference.txt"), "agent skill reference\n").unwrap();
+        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "permission-skill-agent-attachment".to_string(),
+            "toolu-skill-agent-attachment".to_string(),
+            "Skill".to_string(),
+            "Skill".to_string(),
+            serde_json::json!({"skill": "demo"}),
+            crate::types::permissions::PermissionMode::Default,
+        );
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _pinned = PinnedProjectDir::at(crate::bootstrap::state::get_original_cwd());
+        let agent_id = format!("agent-inline-skill-{}", uuid::Uuid::new_v4().simple());
+        let _registration = crate::utils::cwd::register_agent_cwd(&agent_id, Some(&root), None);
+        let mut context = crate::tool::ToolUseContext::default().with_agent_id(Some(agent_id));
+        let mut messages = vec![Message::User(crate::types::message::UserMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![UserContent::MetaText(
+                "Follow the guidance in @reference.txt".to_string(),
+            )],
+            is_compact_summary: false,
+            plan_content: None,
+            image_paste_ids: None,
+            is_visible_in_transcript_only: false,
+            mcp_meta: None,
+            source_tool_assistant_uuid: None,
+            permission_mode: None,
+            origin: None,
+            summarize_metadata: None,
+        })];
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
+            runtime.block_on(append_inline_skill_attachments(
+                &request,
+                &mut context,
+                &mut messages,
+            ))
+        });
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::Attachment(attachment)
+                    if attachment.attachment_type() == "file"
+                        && attachment.attachment.to_wire()["content"]["file"]["content"]
+                            == "agent skill reference\n"
+            )),
+            "{messages:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn post_read_hook_receives_raw_output_and_emits_additional_context() {
@@ -7478,7 +7584,6 @@ mod tests {
             usage: None,
         };
         let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
             tools: vec![crate::tools::file_read_tool::file_read_tool_schema()],
             ..ToolUseContext::default()
         };
@@ -7493,7 +7598,7 @@ mod tests {
                 },
             );
         let mut queue = Vec::new();
-        let request = in_cwd_override(&context, || {
+        let request = in_cwd_override(&root, || {
             run_tool_use(&block, &assistant, &context, &mut queue)
         })
         .request
@@ -7510,7 +7615,7 @@ mod tests {
         }))
         .unwrap();
 
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        // The call runs inside the agent's override (AgentTool's `wrapWithCwd`).
         let result = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             check_permissions_and_call_tool_with_config(
@@ -7642,13 +7747,11 @@ mod tests {
             stop_reason: Some(crate::types::message::StopReason::ToolUse),
             usage: None,
         };
-        let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..ToolUseContext::default()
-        };
+        let mut context = ToolUseContext::default();
         context.tools = vec![crate::tools::file_read_tool::file_read_tool_schema()];
         let mut queue = Vec::new();
-        let request = in_cwd_override(&context, || {
+        // Every step of the tool use runs inside the agent's override `root`.
+        let request = in_cwd_override(&root, || {
             run_tool_use(&block, &assistant, &context, &mut queue)
         })
         .request
@@ -7664,12 +7767,15 @@ mod tests {
             }]
         }))
         .unwrap();
-        let invalid = prepare_permission_request_before_prompt_with_config(
-            &request,
-            &context,
-            Some(&invalid_config),
-            Vec::new(),
-            None,
+        let invalid = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            prepare_permission_request_before_prompt_with_config(
+                &request,
+                &context,
+                Some(&invalid_config),
+                Vec::new(),
+                None,
+            ),
         )
         .await;
         assert_eq!(invalid.request.input, serde_json::json!({"file_path": 5}));
@@ -7697,12 +7803,15 @@ mod tests {
             }]
         }))
         .unwrap();
-        let rerouted = prepare_permission_request_before_prompt_with_config(
-            &request,
-            &context,
-            Some(&reroute_config),
-            Vec::new(),
-            None,
+        let rerouted = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            prepare_permission_request_before_prompt_with_config(
+                &request,
+                &context,
+                Some(&reroute_config),
+                Vec::new(),
+                None,
+            ),
         )
         .await;
         assert_eq!(
@@ -7715,7 +7824,6 @@ mod tests {
             Some(PermissionPromptChoice::AllowOnce)
         );
         assert!(!rerouted.force_ask);
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
         let execution = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
@@ -7793,9 +7901,7 @@ mod tests {
             },
         );
         let mut queue = Vec::new();
-        let gate = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant, &context, &mut queue)
-        });
+        let gate = run_tool_use(&block, &assistant, &context, &mut queue);
         assert!(!saw_final.load(std::sync::atomic::Ordering::SeqCst));
         let hook_output = serde_json::json!({
             "hookSpecificOutput": {
@@ -7928,11 +8034,9 @@ mod tests {
         };
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
-        let request = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        })
-        .request
-        .expect("permission request");
+        let request = run_tool_use(&block, &assistant_message, &context, &mut queue)
+            .request
+            .expect("permission request");
         let config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PreToolUse": [{
                 "matcher": "Bash",
@@ -8028,9 +8132,7 @@ mod tests {
         };
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        });
+        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
         let request = update.request.expect("permission request should exist");
         let config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PreToolUse": [{
@@ -8092,10 +8194,7 @@ mod tests {
             stop_reason: Some(crate::types::message::StopReason::ToolUse),
             usage: None,
         };
-        let mut context = ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..ToolUseContext::with_permission_context(ToolPermissionContext::default())
-        };
+        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         // CC filesystem.ts:667-674: changing the invocation cwd is not a grant.
         // This fixture explicitly authorizes the directory before testing hook input parsing.
         context
@@ -8109,7 +8208,7 @@ mod tests {
                 },
             );
         let mut queue = Vec::new();
-        let update = in_cwd_override(&context, || {
+        let update = in_cwd_override(&root, || {
             run_tool_use(&block, &assistant_message, &context, &mut queue)
         });
         let request = update.request.expect("Grep permission request");
@@ -8123,7 +8222,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        // The call runs inside the agent's override (AgentTool's `wrapWithCwd`).
         let result = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             streamed_check_permissions_and_call_tool_with_config(
@@ -8185,10 +8284,7 @@ mod tests {
             stop_reason: Some(crate::types::message::StopReason::ToolUse),
             usage: None,
         };
-        let context = ToolUseContext {
-            cwd_override: Some(workspace.clone()),
-            ..ToolUseContext::with_permission_context(ToolPermissionContext::default())
-        };
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
 
         // `validateInput` calls canonical expandPath before the observable
         // clone and before any PreToolUse/permission continuation exists.
@@ -8198,7 +8294,7 @@ mod tests {
             input: serde_json::json!({"file_path": "bad\0path"}),
         };
         let mut nul_queue = Vec::new();
-        let nul_update = in_cwd_override(&context, || {
+        let nul_update = in_cwd_override(&workspace, || {
             run_tool_use(&nul_block, &assistant_message, &context, &mut nul_queue)
         });
         assert!(nul_update.request.is_none());
@@ -8211,7 +8307,7 @@ mod tests {
         assert!(context.read_file_state.is_empty());
 
         let mut queue = Vec::new();
-        let request = in_cwd_override(&context, || {
+        let request = in_cwd_override(&workspace, || {
             run_tool_use(&block, &assistant_message, &context, &mut queue)
         })
         .request
@@ -8227,8 +8323,8 @@ mod tests {
             }]
         }))
         .unwrap();
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`);
-        // every execution below enters the task-local the field names.
+        // Every execution below runs inside the agent's override `workspace`
+        // (AgentTool's `wrapWithCwd`).
         let passthrough = crate::utils::cwd::run_with_cwd_override(
             workspace.clone(),
             streamed_check_permissions_and_call_tool_with_config(
@@ -8556,23 +8652,27 @@ mod tests {
                 }]
             }))
             .unwrap();
-            let prepared = prepare_permission_request_before_prompt_with_config(
-                &request,
-                &denied_context,
-                Some(&symlink_config),
-                Vec::new(),
-                None,
-            )
-            .await;
-            let symlink_blocked = apply_required_can_use_tool_after_hooks(
-                prepared.request,
-                &denied_context,
-                Some(&assistant_message),
-                prepared.forced_choice,
-                prepared.hook_supplied_updated_input,
-            )
-            .await
-            .expect("permission check should not abort");
+            let symlink_blocked =
+                crate::utils::cwd::run_with_cwd_override(workspace.clone(), async {
+                    let prepared = prepare_permission_request_before_prompt_with_config(
+                        &request,
+                        &denied_context,
+                        Some(&symlink_config),
+                        Vec::new(),
+                        None,
+                    )
+                    .await;
+                    apply_required_can_use_tool_after_hooks(
+                        prepared.request,
+                        &denied_context,
+                        Some(&assistant_message),
+                        prepared.forced_choice,
+                        prepared.hook_supplied_updated_input,
+                    )
+                    .await
+                })
+                .await
+                .expect("permission check should not abort");
             assert_eq!(
                 symlink_blocked.forced_choice,
                 Some(PermissionPromptChoice::Deny)
@@ -8603,9 +8703,7 @@ mod tests {
         };
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
         let mut queue = Vec::new();
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant_message, &context, &mut queue)
-        });
+        let update = run_tool_use(&block, &assistant_message, &context, &mut queue);
         let request = update.request.expect("permission request should exist");
         let config: RegisteredHooks = registered_from_value(serde_json::json!({
             "PostToolUseFailure": [{
@@ -9065,9 +9163,7 @@ mod tests {
         );
         let mut queue = Vec::new();
 
-        let update = in_cwd_override(&context, || {
-            run_tool_use(&block, &assistant, &context, &mut queue)
-        });
+        let update = run_tool_use(&block, &assistant, &context, &mut queue);
 
         assert_eq!(
             update
@@ -9159,9 +9255,7 @@ mod tests {
             );
             let mut queue = Vec::new();
 
-            let update = in_cwd_override(&context, || {
-                run_tool_use(&block, &assistant, &context, &mut queue)
-            });
+            let update = run_tool_use(&block, &assistant, &context, &mut queue);
 
             assert!(update.blocked_on_permission, "mode={mode:?}");
             assert_eq!(update.forced_choice, None, "mode={mode:?}");
@@ -9801,6 +9895,9 @@ pub(crate) struct CwdProbeRow {
     pub(crate) cwd: std::path::PathBuf,
     pub(crate) agent_id: Option<String>,
     pub(crate) agent_store: Option<crate::utils::agent_context::SharedAgentContext>,
+    /// The agent cwd registry's entry for the tool context's `agent_id` at
+    /// that moment (`utils::cwd::registered_agent_cwd`).
+    pub(crate) registered: Option<std::path::PathBuf>,
 }
 
 #[cfg(test)]
@@ -9808,7 +9905,11 @@ static CWD_PROBE_SEEN: std::sync::Mutex<Vec<(String, CwdProbeRow)>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn record_cwd_probe(args: &serde_json::Value, phase: &'static str) {
+fn record_cwd_probe(
+    args: &serde_json::Value,
+    phase: &'static str,
+    context: &crate::tool::ToolUseContext,
+) {
     let probe = args
         .get("probe")
         .and_then(serde_json::Value::as_str)
@@ -9822,6 +9923,10 @@ fn record_cwd_probe(args: &serde_json::Value, phase: &'static str) {
         agent_store: crate::utils::agent_context::AGENT_CONTEXT
             .try_with(Clone::clone)
             .ok(),
+        registered: context
+            .agent_id
+            .as_deref()
+            .and_then(crate::utils::cwd::registered_agent_cwd),
     };
     CWD_PROBE_SEEN
         .lock()
@@ -9910,9 +10015,9 @@ impl crate::tool::ToolCall for CwdProbeTool {
     fn validate_input(
         &self,
         args: &serde_json::Value,
-        _context: &crate::tool::ToolUseContext,
+        context: &crate::tool::ToolUseContext,
     ) -> crate::tool::ValidationResult {
-        record_cwd_probe(args, "validate");
+        record_cwd_probe(args, "validate", context);
         crate::tool::ValidationResult::Ok
     }
 
@@ -9920,13 +10025,13 @@ impl crate::tool::ToolCall for CwdProbeTool {
         &'a self,
         args: &'a serde_json::Value,
         _request: &'a PermissionRequest,
-        _context: &'a crate::tool::ToolUseContext,
+        context: &'a crate::tool::ToolUseContext,
         _can_use_tool: Option<crate::tool::CanUseToolFn<'a>>,
         _parent_message: Option<&'a AssistantMessage>,
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
-            record_cwd_probe(args, "call");
+            record_cwd_probe(args, "call", context);
             if args
                 .get("background_self")
                 .and_then(serde_json::Value::as_bool)
@@ -10464,22 +10569,32 @@ impl LocalToolExecutor {
     }
 }
 
-/// A5 consistency check between the two carriers of an agent's working
-/// directory while both exist: `ToolUseContext.cwd_override` (value-passed,
-/// cannot be lost) and the `utils::cwd` task-local that `get_cwd()` reads
-/// (lost at any thread/runtime/task boundary that does not go through
-/// `process_runtime::AsyncContextSnapshot`). Rust-only; CC has one carrier,
-/// ALS, so it has nothing to compare. `docs/CWD_STATE_DESIGN.md` §8 settles
-/// the behaviour: assert in debug builds, log and correct in release builds.
+/// A5 consistency check of the `utils::cwd` task-local that `get_cwd()`
+/// reads, which is lost at any thread/runtime/task boundary that does not go
+/// through `process_runtime::AsyncContextSnapshot`. Rust-only; CC has one
+/// carrier, ALS, so it has nothing to check. `docs/CWD_STATE_DESIGN.md` §8
+/// settles the behaviour: assert in debug builds, log and correct in release
+/// builds.
 ///
-/// The context field set while the task-local is missing or different means a
+/// The expected value comes from the agent cwd registry
+/// (`utils::cwd::registered_agent_cwd`), looked up by the context's
+/// `agent_id`: the agent's own override, or the one inherited from the agent
+/// that derived it. A run is registered where it is derived and stays so
+/// until it has ended, and removed by a drop guard, so a return, a panic and
+/// an abort all release it. Nothing else writes the registry, so the check
+/// cannot fire where no expectation exists: the main thread (no `agent_id`),
+/// an agent id that was never registered, an agent with no override of its
+/// own derived from the main thread, and an id whose overlapping runs do not
+/// agree on one directory are all skipped.
+///
+/// A registered agent whose task-local is missing or different means a
 /// capture was missed on the way to this tool use. The check runs for every
 /// permission outcome, the denied ones included, since it tests the context
 /// rather than the call. Debug builds (tests included) fail the
 /// `debug_assert!` naming the tool. Release builds log it and return the
-/// field's value, which the caller enters around what follows, so the gate,
-/// the hooks, the permission check and the call all read the agent's
-/// directory rather than the main checkout.
+/// registered value ([`missing_cwd_override`]), which the caller enters
+/// around what follows, so the gate, the hooks, the permission check and the
+/// call all read the agent's directory rather than the main checkout.
 ///
 /// CC runs a tool use as one async chain from `runToolUse`; here it is split,
 /// so every first step runs the check: the gate (`run_tool_use`,
@@ -10489,41 +10604,48 @@ impl LocalToolExecutor {
 /// hooks, the call with PostToolUse hooks; `query.rs`), and the call itself
 /// ([`LocalToolExecutor::check_permissions_and_call_tool`]). Inside a
 /// corrected scope the later checks find the task-local and stay quiet.
-///
-/// Once batch M1c-2 removes the field there is nothing left to compare
-/// against: agent task records keep no worktree path and an explicit `cwd` is
-/// recorded nowhere. Where the expected value comes from then is open
-/// (`docs/CWD_STATE_DESIGN.md` §8d).
 pub(crate) fn cwd_override_missing_from_task_local(
     context: &crate::tool::ToolUseContext,
     tool_name: &str,
 ) -> Option<std::path::PathBuf> {
-    let expected = context.cwd_override.as_ref()?;
+    let agent_id = context.agent_id.as_deref()?;
     let entered = crate::utils::cwd::CWD_OVERRIDE
         .try_with(std::path::PathBuf::clone)
         .ok();
-    let consistent = entered.as_ref() == Some(expected);
+    let missing = missing_cwd_override(
+        crate::utils::cwd::registered_agent_cwd(agent_id),
+        entered.as_deref(),
+    );
     debug_assert!(
-        consistent,
-        "cwd override capture gap: the tool use of {tool_name} reached tool execution with \
-         ToolUseContext.cwd_override = {expected:?} but the utils::cwd task-local is \
-         {entered:?}; a thread/runtime/task boundary on this agent's path did not carry \
+        missing.is_none(),
+        "cwd override capture gap: the tool use of {tool_name} by agent {agent_id} reached \
+         tool execution expecting the cwd override {missing:?} but the utils::cwd task-local \
+         is {entered:?}; a thread/runtime/task boundary on this agent's path did not carry \
          AsyncContextSnapshot"
     );
-    if consistent {
-        return None;
-    }
+    let expected = missing?;
     crate::utils::debug::log_for_debugging(&format!(
-        "cwd override capture gap: the tool use of {tool_name} reached tool execution with \
-         ToolUseContext.cwd_override = {expected:?} but the utils::cwd task-local is \
-         {entered:?}; entering the override for this tool use"
+        "cwd override capture gap: the tool use of {tool_name} by agent {agent_id} reached \
+         tool execution expecting the cwd override {expected:?} but the utils::cwd task-local \
+         is {entered:?}; entering the override for this tool use"
     ));
-    Some(expected.clone())
+    Some(expected)
 }
 
-/// Runs `future`, inside the agent's cwd override when
-/// [`cwd_override_missing_from_task_local`] finds it missing from the
-/// task-local. Callers hand over a boxed future, so the two arms move a
+/// The comparison inside [`cwd_override_missing_from_task_local`]: the
+/// override to enter for the rest of the tool use — `expected`, when the
+/// registry expects one and the task-local `entered` is missing or differs —
+/// and `None` when they agree or nothing is expected.
+fn missing_cwd_override(
+    expected: Option<std::path::PathBuf>,
+    entered: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    expected.filter(|expected| entered != Some(expected.as_path()))
+}
+
+/// Runs `future`, inside the agent's registered cwd override when
+/// [`cwd_override_missing_from_task_local`] finds the task-local missing or
+/// different. Callers hand over a boxed future, so the two arms move a
 /// pointer rather than doubling a large state machine.
 pub(crate) async fn enter_missing_cwd_override<F: std::future::Future>(
     context: &crate::tool::ToolUseContext,
@@ -10531,7 +10653,7 @@ pub(crate) async fn enter_missing_cwd_override<F: std::future::Future>(
     future: F,
 ) -> F::Output {
     match cwd_override_missing_from_task_local(context, tool_name) {
-        Some(cwd_override) => crate::utils::cwd::run_with_cwd_override(cwd_override, future).await,
+        Some(expected) => crate::utils::cwd::run_with_cwd_override(expected, future).await,
         None => future.await,
     }
 }
@@ -11809,12 +11931,9 @@ rl.on('line', line => {
             serde_json::json!({ "file_path": path_str }),
             PermissionMode::Default,
         );
-        let context = ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..ToolUseContext::default()
-        };
+        let context = ToolUseContext::default();
 
-        // An agent's override rides both carriers (AgentTool's `wrapWithCwd`).
+        // The call runs inside the agent's override (AgentTool's `wrapWithCwd`).
         let result = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             check_permissions_and_call_tool_async(

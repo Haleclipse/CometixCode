@@ -114,13 +114,12 @@ pub(crate) fn lsp_output(input: &serde_json::Value) -> Output {
 /// Maps to: CC `tools/LSPTool/LSPTool.ts` `call(...)`.
 ///
 /// `cwd` is CC's `getCwd()` (`:226`), which is also what `expandPath(...)`
-/// resolves relative paths against (`:225`, `utils/path.ts:33`). This port's
-/// `getCwd()` is `ToolUseContext::effective_cwd()` — the agent's
-/// `cwd_override`, otherwise the global cwd state (`utils::cwd::get_cwd`) —
-/// and it is the same value `check_permissions` already uses. Passing the PROCESS
-/// cwd here instead meant a relative `filePath` was permission-checked against
-/// one directory and opened, queried and `git check-ignore`d against another
-/// under a worktree, `--add-dir`, or a subagent `cwd_override`.
+/// resolves relative paths against (`:225`, `utils/path.ts:33`):
+/// `utils::cwd::get_cwd()`, an agent's override or else the global cwd state,
+/// the same value `check_permissions` reads. Passing the PROCESS cwd here
+/// instead meant a relative `filePath` was permission-checked against one
+/// directory and opened, queried and `git check-ignore`d against another under
+/// a worktree, `--add-dir`, or a subagent's cwd override.
 async fn lsp_output_via_manager(input: &serde_json::Value, cwd: &std::path::Path) -> Output {
     let parsed = match schemas::parse_lsp_tool_input(input) {
         Ok(parsed) => parsed,
@@ -249,13 +248,6 @@ fn expand_lsp_file_path(file_path: &str, cwd: &std::path::Path) -> String {
         .unwrap_or_else(|_| file_path.to_string())
 }
 
-/// The context-free stand-in for `getCwd()`, for the one trait method the port
-/// does not thread a `ToolUseContext` through (`get_path`). Same choice as
-/// `file_read_tool/mod.rs:1721`.
-fn lsp_tool_default_cwd() -> std::path::PathBuf {
-    crate::bootstrap::state::get_original_cwd()
-}
-
 async fn resolve_call_hierarchy_calls(
     absolute_path: &str,
     operation: schemas::LspOperation,
@@ -347,17 +339,18 @@ impl crate::tool::ToolCall for LspTool {
         prompt::DESCRIPTION.to_string()
     }
 
+    /// Maps to: CC `LSPTool.ts:152-154` `getPath({ filePath }) { return
+    /// expandPath(filePath) }`, against `getCwd()`.
     fn get_path(&self, args: &serde_json::Value) -> Option<String> {
-        let cwd = lsp_tool_default_cwd();
         args.get("filePath")
             .and_then(serde_json::Value::as_str)
-            .map(|file_path| expand_lsp_file_path(file_path, &cwd))
+            .map(|file_path| expand_lsp_file_path(file_path, &crate::utils::cwd::get_cwd()))
     }
 
     fn validate_input(
         &self,
         args: &serde_json::Value,
-        context: &crate::tool::ToolUseContext,
+        _context: &crate::tool::ToolUseContext,
     ) -> crate::tool::ValidationResult {
         let parsed = match schemas::parse_lsp_tool_input(args) {
             Ok(parsed) => parsed,
@@ -368,7 +361,8 @@ impl crate::tool::ToolCall for LspTool {
         if is_unc_path_for_lsp(&parsed.file_path) {
             return crate::tool::ValidationResult::ok();
         }
-        let absolute_path = expand_lsp_file_path(&parsed.file_path, &context.effective_cwd());
+        // CC `LSPTool.ts:168` `expandPath(input.filePath)`, against `getCwd()`.
+        let absolute_path = expand_lsp_file_path(&parsed.file_path, &crate::utils::cwd::get_cwd());
         if is_unc_path_for_lsp(&absolute_path) {
             return crate::tool::ValidationResult::ok();
         }
@@ -400,7 +394,7 @@ impl crate::tool::ToolCall for LspTool {
         args: &serde_json::Value,
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
-        let cwd = context.effective_cwd();
+        let cwd = crate::utils::cwd::get_cwd();
         let file_path = args
             .get("filePath")
             .and_then(serde_json::Value::as_str)
@@ -419,14 +413,15 @@ impl crate::tool::ToolCall for LspTool {
         &'a self,
         args: &'a serde_json::Value,
         request: &'a crate::types::permissions::PermissionRequest,
-        context: &'a crate::tool::ToolUseContext,
+        _context: &'a crate::tool::ToolUseContext,
         _can_use_tool: Option<crate::tool::CanUseToolFn<'a>>,
         _parent_message: Option<&'a crate::types::message::AssistantMessage>,
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
-        let cwd = context.effective_cwd();
         Box::pin(async move {
             let _ = request;
+            // CC `LSPTool.ts:226` `const cwd = getCwd()`.
+            let cwd = crate::utils::cwd::get_cwd();
             crate::tool::ToolResult {
                 data: crate::tool::ToolOutput::Lsp(lsp_output_via_manager(args, &cwd).await),
                 new_messages: Vec::new(),
@@ -516,8 +511,8 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
         let file_path = temp_dir.join("main.rs");
         std::fs::write(&file_path, "fn main() {}\n").unwrap();
-        let context =
-            crate::tool::ToolUseContext::default().with_cwd_override(Some(temp_dir.clone()));
+        // Absolute paths throughout, so the working directory plays no part.
+        let context = crate::tool::ToolUseContext::default();
         let tool = super::LspTool;
         let valid = serde_json::json!({
             "operation": "hover",
@@ -723,9 +718,9 @@ mod tests {
     /// H5: CC resolves `expandPath(filePath)` at `getPath` (`:153`),
     /// `validateInput` (`:168`) and `call` (`:225`) plus `getCwd()` at `:226`
     /// against ONE base directory. In this port that base is
-    /// `ToolUseContext::effective_cwd()` — the same value `check_permissions`
-    /// already uses — so a relative `filePath` can no longer be permission-
-    /// checked against one directory and opened against another.
+    /// `utils::cwd::get_cwd()` — the same value `check_permissions` reads —
+    /// so a relative `filePath` can no longer be permission-checked or
+    /// summarized against one directory and opened against another.
     #[tokio::test(flavor = "current_thread")]
     async fn relative_paths_resolve_against_the_context_cwd_everywhere() {
         use crate::tool::ToolCall;
@@ -742,35 +737,32 @@ mod tests {
             "line": 1,
             "character": 1
         });
-        let context =
-            crate::tool::ToolUseContext::default().with_cwd_override(Some(worktree.clone()));
+        let context = crate::tool::ToolUseContext::default();
         let tool = super::LspTool;
 
-        // validateInput resolves against the context cwd (the file only exists
-        // there), and the permission check agrees with it.
-        assert_eq!(
-            tool.validate_input(&args, &context),
-            crate::tool::ValidationResult::Ok
-        );
-        assert_eq!(
-            super::expand_lsp_file_path("src/main.rs", &context.effective_cwd()),
-            expected
-        );
-        assert_eq!(context.effective_cwd(), worktree);
+        // Inside an agent whose cwd override is the worktree, validateInput
+        // resolves against it (the file only exists there), and getPath and
+        // the permission check agree with it.
+        let (validation, expanded, path, cwd) =
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(worktree.clone(), || {
+                (
+                    tool.validate_input(&args, &context),
+                    super::expand_lsp_file_path("src/main.rs", &crate::utils::cwd::get_cwd()),
+                    tool.get_path(&args),
+                    crate::utils::cwd::get_cwd(),
+                )
+            });
+        let _ = std::fs::remove_dir_all(&worktree);
 
-        // getPath has no context on the trait; it uses the port's context-free
-        // `getCwd()` stand-in, which is the startup cwd, not the process cwd.
         assert_eq!(
-            tool.get_path(&args),
-            Some(
-                crate::bootstrap::state::get_original_cwd()
-                    .join("src/main.rs")
-                    .display()
-                    .to_string()
+            (validation, expanded, path, cwd),
+            (
+                crate::tool::ValidationResult::Ok,
+                expected.clone(),
+                Some(expected),
+                worktree
             )
         );
-
-        let _ = std::fs::remove_dir_all(&worktree);
     }
 
     /// H2 consumer #1, end to end: CC `LSPTool.call` checks the status and

@@ -95,7 +95,8 @@ pub async fn call(context: &ToolUseContext, args: &str) -> std::io::Result<Expor
             format!("{stem}.txt")
         };
         // node:path.join concatenates even an absolute second argument.
-        let cwd = context.effective_cwd();
+        // CC `export.tsx:80` `join(getCwd(), finalFilename)`.
+        let cwd = crate::utils::cwd::get_cwd();
         let joined = format!("{}/{}", cwd.display(), final_filename);
         let mut path = std::path::PathBuf::new();
         for component in Path::new(&joined).components() {
@@ -136,6 +137,7 @@ pub async fn call(context: &ToolUseContext, args: &str) -> std::io::Result<Expor
 mod tests {
     use super::*;
     use crate::utils::messages::create_user_message;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn export_prompt_and_filename_match_official_utf16_and_ecmascript_rules() {
@@ -171,8 +173,12 @@ mod tests {
     async fn export_call_matches_official_file_dialog_and_failure_receipts() {
         let dir = std::env::temp_dir().join(format!("cometix-export-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let context =
-            ToolUseContext::default().with_cwd_override(Some(dir.as_path().to_path_buf()));
+        // `/export` runs on the main thread after `cd dir`: the cwd state
+        // moves, the original cwd is kept.
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _pinned = PinnedProjectDir::at(crate::bootstrap::state::get_original_cwd());
+        crate::bootstrap::state::set_cwd_state(&dir);
+        let context = ToolUseContext::default();
         let result = call(&context, " transcript.md ").await.unwrap();
         let ExportResult::Done(output) = result else {
             panic!("direct export must not mount dialog")

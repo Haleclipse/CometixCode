@@ -453,11 +453,7 @@ fn byte_index_at_utf16_units(value: &str, max_units: usize) -> usize {
 }
 
 /// Maps to: CC `utils.ts#normalizeFileEditInput`.
-pub fn normalize_file_edit_input(
-    file_path: &str,
-    edits: &[EditInput],
-    cwd: &std::path::Path,
-) -> (String, Vec<EditInput>) {
+pub fn normalize_file_edit_input(file_path: &str, edits: &[EditInput]) -> (String, Vec<EditInput>) {
     if edits.is_empty() {
         return (file_path.to_string(), edits.to_vec());
     }
@@ -465,7 +461,8 @@ pub fn normalize_file_edit_input(
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("mdx"));
-    let full_path = crate::utils::path::expand_path(file_path, Some(cwd))
+    // CC `utils.ts:600` `expandPath(file_path)`, against `getCwd()`.
+    let full_path = crate::utils::path::expand_path(file_path, None)
         .unwrap_or_else(|_| std::path::PathBuf::from(file_path));
     let file_content = match crate::utils::file_read::read_file_sync(&full_path) {
         Ok(content) => content,
@@ -542,7 +539,6 @@ pub fn are_file_edits_inputs_equivalent(
     edits1: &[FileEdit],
     path2: &str,
     edits2: &[FileEdit],
-    cwd: &std::path::Path,
 ) -> std::io::Result<bool> {
     if path1 != path2 {
         return Ok(false);
@@ -550,9 +546,9 @@ pub fn are_file_edits_inputs_equivalent(
     if edits1.len() == edits2.len() && edits1.iter().zip(edits2.iter()).all(|(a, b)| a == b) {
         return Ok(true);
     }
-    let full_path = crate::utils::path::expand_path(path1, Some(cwd))
-        .unwrap_or_else(|_| std::path::PathBuf::from(path1));
-    let file_content = match crate::utils::file_read::read_file_sync(&full_path) {
+    // CC `utils.ts:767` `readFileSyncCached(input1.file_path)`: the path as
+    // given, not expanded against `getCwd()`.
+    let file_content = match crate::utils::file_read::read_file_sync(std::path::Path::new(path1)) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
@@ -611,28 +607,34 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("code.txt"), "<function_results>old").unwrap();
-        let (_, normalized) = normalize_file_edit_input(
-            "code.txt",
-            &[EditInput {
-                old_string: "<fnr>old".to_string(),
-                new_string: "<fnr>new   ".to_string(),
-                replace_all: false,
-            }],
-            &root,
-        );
+        std::fs::write(root.join("README.md"), "old").unwrap();
+        // The relative paths resolve against `getCwd()`, here an agent's
+        // override.
+        let (normalized, markdown) =
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
+                (
+                    normalize_file_edit_input(
+                        "code.txt",
+                        &[EditInput {
+                            old_string: "<fnr>old".to_string(),
+                            new_string: "<fnr>new   ".to_string(),
+                            replace_all: false,
+                        }],
+                    )
+                    .1,
+                    normalize_file_edit_input(
+                        "README.md",
+                        &[EditInput {
+                            old_string: "old".to_string(),
+                            new_string: "new  \n".to_string(),
+                            replace_all: false,
+                        }],
+                    )
+                    .1,
+                )
+            });
         assert_eq!(normalized[0].old_string, "<function_results>old");
         assert_eq!(normalized[0].new_string, "<function_results>new");
-
-        std::fs::write(root.join("README.md"), "old").unwrap();
-        let (_, markdown) = normalize_file_edit_input(
-            "README.md",
-            &[EditInput {
-                old_string: "old".to_string(),
-                new_string: "new  \n".to_string(),
-                replace_all: false,
-            }],
-            &root,
-        );
         assert_eq!(markdown[0].new_string, "new  \n");
         let _ = std::fs::remove_dir_all(root);
     }

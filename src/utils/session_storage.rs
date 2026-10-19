@@ -3700,14 +3700,14 @@ pub fn record_sidechain_transcript(
 /// Conversion remains owned by session storage so forked-agent callers do not
 /// duplicate the JSONL message envelope or parent-chain rules.
 ///
-/// `stamp_cwd` is Rust's explicit stand-in for the AsyncLocalStorage read CC
-/// performs inside `insertMessageChain` — `cwd: getCwd()`
-/// (`sessionStorage.ts:1059`), where `getCwd()` is `ALS store ?? global cwd`
-/// (`utils/cwd.ts:20-21, 26-32`) and the AgentTool run is wrapped in
+/// `stamp_cwd` is the `getCwd()` CC reads inside `insertMessageChain` on every
+/// call (`sessionStorage.ts:1059`): `ALS store ?? global cwd`
+/// (`utils/cwd.ts:20-21, 26-32`), where the AgentTool run is wrapped in
 /// `runWithCwdOverride(cwdOverridePath, fn)` (`AgentTool.tsx:917`;
-/// `resumeAgent.ts:228` for the resumed worktree). So a worktree-isolated
-/// agent's entries carry the WORKTREE in their `cwd` field, and Rust threads
-/// that value in because it has no ALS.
+/// `resumeAgent.ts:228` for the resumed worktree). The caller reads it where
+/// CC calls `recordSidechainTranscript`, inside the run's scope —
+/// [`SidechainTranscriptRecorder`] does so for every record — so a
+/// worktree-isolated agent's entries carry the WORKTREE in their `cwd` field.
 ///
 /// It stops at the stamp. CC's ALS override does not reach `getOriginalCwd` or
 /// `getSessionProjectDir`, so routing stays with
@@ -3929,25 +3929,25 @@ pub fn apply_assistant_delta_to_queued_record(
 /// values, exactly as CC's 100 ms drain does when it wins that race.
 pub struct SidechainTranscriptRecorder {
     agent_id: String,
-    /// CC `getCwd()` as read by `insertMessageChain` (`:1059`) — stamp only.
-    /// See [`record_typed_sidechain_transcript`] for why it must not route.
-    stamp_cwd: PathBuf,
     last_recorded_uuid: Option<String>,
     parked_assistant: Option<ParkedSidechainRecord>,
 }
 
-/// A parked assistant record and the cursor value as it stood when the record
-/// was made.
+/// A parked assistant record and the cursor value and cwd as they stood when
+/// the record was made.
 ///
 /// The parent CANNOT be re-read from `last_recorded_uuid` at write time: CC
 /// advances the cursor the moment the message is handed to
 /// `recordSidechainTranscript` (`runAgent.ts:794-803` — the `await` is on the
 /// write, the assignment that follows is unconditional for non-progress), so by
 /// the time this port materializes the parked record the cursor is already the
-/// parked message's OWN uuid and the row would name itself as its parent.
+/// parked message's OWN uuid and the row would name itself as its parent. The
+/// cwd is likewise the `getCwd()` of that call (`sessionStorage.ts:1059`), not
+/// of the later write.
 struct ParkedSidechainRecord {
     message: crate::types::message::Message,
     parent_uuid: Option<String>,
+    stamp_cwd: PathBuf,
 }
 
 impl SidechainTranscriptRecorder {
@@ -3970,18 +3970,17 @@ impl SidechainTranscriptRecorder {
     /// Both writes are fire-and-forget in CC (`.catch(err =>
     /// logForDebugging(...))`), and the cursor is assigned outside that promise
     /// — a failed write never holds it back.
-    pub fn start(
-        agent_id: &str,
-        initial_messages: &[crate::types::message::Message],
-        stamp_cwd: &Path,
-    ) -> Self {
+    ///
+    /// This and [`Self::record`] read `getCwd()` for the stamp on every call,
+    /// as `insertMessageChain` does (`sessionStorage.ts:1059`), so they must
+    /// run inside the run's scope.
+    pub fn start(agent_id: &str, initial_messages: &[crate::types::message::Message]) -> Self {
         let mut recorder = Self {
             agent_id: agent_id.to_string(),
-            stamp_cwd: stamp_cwd.to_path_buf(),
             last_recorded_uuid: None,
             parked_assistant: None,
         };
-        recorder.write(initial_messages, None);
+        recorder.write(initial_messages, None, &crate::utils::cwd::get_cwd());
         recorder.last_recorded_uuid = initial_messages
             .last()
             .map(|message| message.uuid().to_string());
@@ -4010,6 +4009,7 @@ impl SidechainTranscriptRecorder {
     pub fn record(&mut self, message: &crate::types::message::Message) {
         self.flush();
         let parent_uuid = self.last_recorded_uuid.clone();
+        let stamp_cwd = crate::utils::cwd::get_cwd();
         if !matches!(message, crate::types::message::Message::Progress(_)) {
             self.last_recorded_uuid = Some(message.uuid().to_string());
         }
@@ -4017,9 +4017,14 @@ impl SidechainTranscriptRecorder {
             self.parked_assistant = Some(ParkedSidechainRecord {
                 message: message.clone(),
                 parent_uuid,
+                stamp_cwd,
             });
         } else {
-            self.write(std::slice::from_ref(message), parent_uuid.as_deref());
+            self.write(
+                std::slice::from_ref(message),
+                parent_uuid.as_deref(),
+                &stamp_cwd,
+            );
         }
     }
 
@@ -4060,6 +4065,7 @@ impl SidechainTranscriptRecorder {
         self.write(
             std::slice::from_ref(&parked.message),
             parked.parent_uuid.as_deref(),
+            &parked.stamp_cwd,
         );
     }
 
@@ -4073,18 +4079,20 @@ impl SidechainTranscriptRecorder {
     /// `void` (`sessionStorage.ts:1451-1462`) and the assignment that follows
     /// each call site reads the message, not the write
     /// (`runAgent.ts:801-803`).
-    fn write(&self, messages: &[crate::types::message::Message], parent_uuid: Option<&str>) {
+    fn write(
+        &self,
+        messages: &[crate::types::message::Message],
+        parent_uuid: Option<&str>,
+        stamp_cwd: &Path,
+    ) {
         if messages.is_empty() {
             return;
         }
         // CC `runAgent.ts:735-737` / `:798-800`: fire-and-forget, the failure
         // path is `logForDebugging` and the run continues.
-        if let Err(error) = record_typed_sidechain_transcript(
-            messages,
-            &self.agent_id,
-            parent_uuid,
-            &self.stamp_cwd,
-        ) {
+        if let Err(error) =
+            record_typed_sidechain_transcript(messages, &self.agent_id, parent_uuid, stamp_cwd)
+        {
             tracing::debug!(
                 agent_id = %self.agent_id,
                 error = %error,
@@ -7273,8 +7281,8 @@ mod tests {
     /// `getOriginalCwd`/`getSessionProjectDir`.
     ///
     /// The port had collapsed root and stamp into one `cwd` parameter, so an
-    /// `isolation: "worktree"` agent (ungated schema; `mod.rs` sets
-    /// `cwd_override` for it) wrote its transcript under
+    /// `isolation: "worktree"` agent (ungated schema; `mod.rs` enters its
+    /// cwd override) wrote its transcript under
     /// `projects/<sanitized worktree>` while `write_agent_metadata` (zero-arg)
     /// and the `resume_agent.rs` reader stayed on the original project dir —
     /// `SendMessageTool` resume then failed with "No transcript found for
@@ -7562,7 +7570,7 @@ mod tests {
         // CC `runAgent.ts:735` + `:745`.
         let prompt = sidechain_user_message("prompt-uuid", "inspect");
         let mut recorder =
-            SidechainTranscriptRecorder::start(agent_id, std::slice::from_ref(&prompt), &cwd);
+            SidechainTranscriptRecorder::start(agent_id, std::slice::from_ref(&prompt));
         assert_eq!(recorder.last_recorded_uuid(), Some("prompt-uuid"));
 
         // Turn one: two per-block assistants, then one `message_delta`.
@@ -7665,6 +7673,75 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// CC `insertMessageChain` stamps `cwd: getCwd()` on every call
+    /// (`sessionStorage.ts:1059`), i.e. as each `recordSidechainTranscript`
+    /// is made (`runAgent.ts:735`, `:794-800`). A parked assistant row keeps
+    /// the cwd of its own record call, not of the later write that
+    /// materializes it.
+    #[test]
+    fn sidechain_rows_stamp_the_cwd_of_each_record_like_official() {
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        assert!(is_session_write_enabled());
+
+        let root = std::env::temp_dir().join(format!("cometix-sidechain-cwd-{}", Uuid::new_v4()));
+        let _projects = set_test_projects_dir_override(root.join("projects"));
+        let cwd = root.join("project");
+        fs::create_dir_all(&cwd).unwrap();
+
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        let _project = PinnedProjectDir::at(&cwd);
+        crate::bootstrap::state::switch_session("session-sidechain-cwd", None);
+        clear_session_metadata();
+        reset_session_file_pointer();
+
+        let agent_id = "asidechain-cwd";
+        clear_agent_transcript_subdir(agent_id);
+        let first = PathBuf::from("/worktrees/sidechain-first");
+        let second = PathBuf::from("/worktrees/sidechain-second");
+
+        let prompt = sidechain_user_message("prompt-uuid", "inspect");
+        let mut recorder = crate::utils::cwd::CWD_OVERRIDE.sync_scope(first.clone(), || {
+            let mut recorder =
+                SidechainTranscriptRecorder::start(agent_id, std::slice::from_ref(&prompt));
+            recorder.record(&streamed_sidechain_assistant("assistant-1", "calling"));
+            recorder
+        });
+        crate::utils::cwd::CWD_OVERRIDE.sync_scope(second.clone(), || {
+            recorder.record(&sidechain_user_message("result-uuid", "tool output"));
+            recorder.record(&streamed_sidechain_assistant("assistant-2", "done"));
+            recorder.flush();
+        });
+        futures::executor::block_on(flush_session_storage()).unwrap();
+
+        let rows = read_jsonl(&get_agent_transcript_path(agent_id));
+        clear_agent_transcript_subdir(agent_id);
+        clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = fs::remove_dir_all(&root);
+
+        let (first, second) = (first.display().to_string(), second.display().to_string());
+        assert_eq!(
+            rows.iter()
+                .map(|row| (
+                    row["uuid"].as_str().unwrap().to_string(),
+                    row["cwd"].as_str().unwrap().to_string()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("prompt-uuid".to_string(), first.clone()),
+                ("assistant-1".to_string(), first),
+                ("result-uuid".to_string(), second.clone()),
+                ("assistant-2".to_string(), second),
+            ]
+        );
+    }
+
     /// CC's sidechain cursor is a caller-side local, assigned from the messages
     /// handed IN — never from what the write did with them:
     ///
@@ -7729,7 +7806,7 @@ mod tests {
         ];
         let attachment_uuid = initial[1].uuid().to_string();
 
-        let mut recorder = SidechainTranscriptRecorder::start(agent_id, &initial, &cwd);
+        let mut recorder = SidechainTranscriptRecorder::start(agent_id, &initial);
         assert_eq!(
             recorder.last_recorded_uuid(),
             Some(attachment_uuid.as_str()),
@@ -7809,7 +7886,7 @@ mod tests {
 
         let prompt = sidechain_user_message("prompt-uuid", "investigate");
         let mut recorder =
-            SidechainTranscriptRecorder::start(agent_id, std::slice::from_ref(&prompt), &cwd);
+            SidechainTranscriptRecorder::start(agent_id, std::slice::from_ref(&prompt));
 
         // Parked, and the cursor moves past it immediately — CC's assignment
         // does not wait for the write.
@@ -7928,12 +8005,9 @@ mod tests {
         let first_prompt = sidechain_user_message("first-prompt", "first");
         let second_prompt = sidechain_user_message("second-prompt", "second");
         let mut first =
-            SidechainTranscriptRecorder::start(first_id, std::slice::from_ref(&first_prompt), &cwd);
-        let mut second = SidechainTranscriptRecorder::start(
-            second_id,
-            std::slice::from_ref(&second_prompt),
-            &cwd,
-        );
+            SidechainTranscriptRecorder::start(first_id, std::slice::from_ref(&first_prompt));
+        let mut second =
+            SidechainTranscriptRecorder::start(second_id, std::slice::from_ref(&second_prompt));
 
         // Both park, then both finalise — in the worst order, second-in
         // first-out.
@@ -8095,7 +8169,6 @@ mod tests {
         let mut recorder = SidechainTranscriptRecorder::start(
             "agent-1",
             std::slice::from_ref(&sidechain_user_message("prompt-uuid", "go")),
-            Path::new("/tmp/project"),
         );
         assert_eq!(recorder.last_recorded_uuid(), Some("prompt-uuid"));
         recorder.record(&streamed_sidechain_assistant("assistant-uuid", "hi"));

@@ -487,9 +487,10 @@ fn usage_from_stream_event(
 /// `:588` — neither passes a project path, `getProject()` owns it — plus the
 /// `lastRecordedUuid` cursor between them (`:529`, `:536-539`, `:596`).
 ///
-/// `stamp_cwd` reaches only the entry's `cwd` field (CC `getCwd()` inside
-/// `insertMessageChain`, `sessionStorage.ts:1059`); the transcript's directory
-/// is resolved by `getAgentTranscriptPath` (`:250`) from
+/// The recorder stamps each write with the `getCwd()` of that write (CC
+/// `insertMessageChain`, `sessionStorage.ts:1059`), which reaches only the
+/// entry's `cwd` field; the transcript's directory is resolved by
+/// `getAgentTranscriptPath` (`:250`) from
 /// `getSessionProjectDir() ?? getProjectDir(getOriginalCwd())`.
 ///
 /// `None` is CC's `skipTranscript` branch (`forkedAgent.ts:528`): no agent id,
@@ -499,13 +500,11 @@ fn usage_from_stream_event(
 fn start_fork_sidechain_recorder(
     agent_id: Option<&str>,
     initial_messages: &[crate::types::message::Message],
-    stamp_cwd: &std::path::Path,
 ) -> Option<crate::utils::session_storage::SidechainTranscriptRecorder> {
     agent_id.map(|agent_id| {
         crate::utils::session_storage::SidechainTranscriptRecorder::start(
             agent_id,
             initial_messages,
-            stamp_cwd,
         )
     })
 }
@@ -544,12 +543,18 @@ where
         skip_cache_write,
         skip_transcript,
     } = params;
-    // Stand-in for CC's `getCwd()` (ALS store ?? global, `utils/cwd.ts:26-32`)
-    // as read by `insertMessageChain` (`sessionStorage.ts:1059`). Stamp only —
-    // it never chooses the transcript's directory.
-    let stamp_cwd = cache.tool_use_context.effective_cwd();
     let mut isolated =
         create_subagent_context(&cache.tool_use_context, overrides.unwrap_or_default());
+    // Rust-only: the fork's entry in the agent cwd registry, inherited from
+    // the context it is derived from and held until this function returns.
+    // See `utils::cwd::register_agent_cwd`.
+    let _cwd_registration = isolated.agent_id.as_deref().map(|agent_id| {
+        crate::utils::cwd::register_agent_cwd(
+            agent_id,
+            None,
+            cache.tool_use_context.agent_id.as_deref(),
+        )
+    });
     isolated.can_use_tool = can_use_tool;
     isolated.skip_cache_write = skip_cache_write;
     isolated.max_output_tokens_override = max_output_tokens;
@@ -559,8 +564,11 @@ where
 
     let agent_id = (!skip_transcript)
         .then(|| crate::tools::agent_tool::run_agent::create_agent_id(Some(&fork_label)));
-    let mut sidechain =
-        start_fork_sidechain_recorder(agent_id.as_deref(), &initial_messages, &stamp_cwd);
+    // Each sidechain write stamps CC's `getCwd()` (ALS store ?? global,
+    // `utils/cwd.ts:26-32`) as `insertMessageChain` reads it
+    // (`sessionStorage.ts:1059`), in this function's scope. Stamp only — it
+    // never chooses the transcript's directory.
+    let mut sidechain = start_fork_sidechain_recorder(agent_id.as_deref(), &initial_messages);
 
     let query_params = QueryParams {
         turn_id: format!("fork:{fork_label}"),
@@ -1354,5 +1362,103 @@ mod tests {
                     crate::types::message::AssistantContent::Text(text) if text == "side answer"
                 ))
         )));
+    }
+
+    /// A model that answers with text and records, at each call, what the
+    /// agent cwd registry expects of the fork's tool context.
+    #[derive(Clone)]
+    struct ForkRegistryDeps {
+        fork_id: String,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Option<std::path::PathBuf>>>>,
+    }
+
+    impl crate::query::deps::QueryDeps for ForkRegistryDeps {
+        fn call_model(
+            &self,
+            _request: crate::query::deps::CallModelRequest,
+        ) -> crate::query::deps::CallModelStreamFuture {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(crate::utils::cwd::registered_agent_cwd(&self.fork_id));
+            Box::pin(async move {
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                tx.send(
+                    crate::services::api::claude::QueryModelStreamItem::Assistant(
+                        crate::types::message::AssistantMessage {
+                            uuid: uuid::Uuid::new_v4().to_string(),
+                            timestamp: chrono::Utc::now(),
+                            content: vec![crate::types::message::AssistantContent::Text(
+                                "summary".to_string(),
+                            )],
+                            model: None,
+                            stop_reason: Some(crate::types::message::StopReason::EndTurn),
+                            usage: None,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+                Ok(rx)
+            })
+        }
+    }
+
+    /// A fork — compaction inside an agent among them — runs in the deriving
+    /// agent's continuation in CC, so ALS hands it that agent's cwd override.
+    /// The fork's tool context is registered with the deriving agent's
+    /// expectation while the fork runs, and released when it returns.
+    #[test]
+    fn forked_agent_registers_its_tool_context_with_the_deriving_agents_cwd() {
+        let parent_id = format!("aparent-fork-{}", uuid::Uuid::new_v4().simple());
+        let fork_id = format!("afork-{}", uuid::Uuid::new_v4().simple());
+        let parent_cwd = std::path::PathBuf::from("/worktrees/fork-parent");
+        let _parent = crate::utils::cwd::register_agent_cwd(&parent_id, Some(&parent_cwd), None);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut context = ToolUseContext::default()
+            .with_main_loop_model("current-model")
+            .with_agent_id(Some(parent_id));
+        context.thinking_config = Some(crate::utils::thinking::ThinkingConfig::Disabled);
+
+        futures::executor::block_on(run_forked_agent_with_deps(
+            ForkedAgentParams {
+                prompt_messages: vec![crate::types::message::Message::User(
+                    crate::utils::messages::create_user_message("summarize".to_string()),
+                )],
+                cache_safe_params: CacheSafeParams {
+                    system_prompt: vec!["system".to_string()],
+                    user_context: Default::default(),
+                    system_context: Default::default(),
+                    tool_use_context: context,
+                    fork_context_messages: std::sync::Arc::new(Vec::new()),
+                },
+                can_use_tool: deny_callback(),
+                query_source: crate::constants::query_source::QuerySource::Compact,
+                fork_label: "compact".to_string(),
+                overrides: Some(SubagentContextOverrides {
+                    agent_id: Some(fork_id.clone()),
+                    ..Default::default()
+                }),
+                max_output_tokens: None,
+                max_turns: Some(1),
+                on_message: None,
+                on_progress: None,
+                skip_cache_write: false,
+                skip_transcript: true,
+            },
+            ForkRegistryDeps {
+                fork_id: fork_id.clone(),
+                seen: std::sync::Arc::clone(&seen),
+            },
+        ))
+        .unwrap();
+
+        assert_eq!(
+            (
+                seen.lock().unwrap().clone(),
+                crate::utils::cwd::registered_agent_cwd(&fork_id)
+            ),
+            (vec![Some(parent_cwd)], None)
+        );
     }
 }

@@ -183,11 +183,7 @@ fn execute_powershell_prompt_command(
     context: &crate::tool::ToolUseContext,
     pattern: &str,
 ) -> Result<String, MalformedCommandError> {
-    match crate::tools::powershell_tool::powershell_output(
-        input,
-        &context.abort_controller,
-        context.cwd_override.as_deref(),
-    ) {
+    match crate::tools::powershell_tool::powershell_output(input, &context.abort_controller) {
         Ok(output) => {
             let data = crate::tool::ToolOutput::PowerShell(output);
             let (content, _status) = crate::tools::powershell_tool::PowerShellTool

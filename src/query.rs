@@ -5764,7 +5764,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     /// Wall-clock ceiling for "the actor must terminate", not a latency
     /// assertion.
@@ -7593,6 +7593,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("note.txt"), "alpha\nbeta\n").unwrap();
+        // A main-thread prompt after `cd root`: the `@`-mention resolves
+        // against the cwd state, the original cwd is kept.
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _pinned = PinnedProjectDir::at(crate::bootstrap::state::get_original_cwd());
+        crate::bootstrap::state::set_cwd_state(&root);
         for with_image_prompt in [false, true] {
             let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             // CC processSlashCommand.tsx:1212-1226: the complete prompt's text
@@ -7648,8 +7653,7 @@ mod tests {
                 token_budget: None,
                 task_budget: None,
                 max_turns: None,
-                tool_use_context: crate::tool::ToolUseContext::default()
-                    .with_cwd_override(Some(root.clone())),
+                tool_use_context: crate::tool::ToolUseContext::default(),
             };
             let (event_tx, event_rx) = async_channel::unbounded();
             let (_command_tx, command_rx) = async_channel::unbounded();
@@ -8238,7 +8242,6 @@ mod tests {
             .with_tools(vec![nested_tool])
             .with_thinking_config(Some(crate::utils::thinking::ThinkingConfig::Disabled))
             .with_non_interactive_session(true)
-            .with_cwd_override(Some(std::path::PathBuf::from("/tmp/agent-cwd")))
             .with_critical_system_reminder_experimental(Some("Stay focused".to_string()))
             .with_effort_value(Some(crate::utils::effort::EffortValue::Named(
                 "medium".to_string(),
@@ -12835,8 +12838,16 @@ mod tests {
         }
 
         let _streaming_gate = crate::query::config::set_streaming_tool_execution_for_test(true);
-        let mut tool_context = crate::tool::ToolUseContext::default();
-        tool_context.cwd_override = Some(root.clone());
+        // The edit is an agent's, registered with its override `root` as its
+        // run would be, so every step of the tool use checks the task-local
+        // it runs under against that. Its raw `toolUseResult`, which this
+        // test reads off the row, is kept the way an in-process teammate's
+        // is (`preserveToolUseResults`, `toolExecution.ts:1457-1464`); an
+        // ordinary subagent's success drops it.
+        let agent_id = format!("agent-edit-user-modified-{}", uuid::Uuid::new_v4().simple());
+        let _registration = crate::utils::cwd::register_agent_cwd(&agent_id, Some(&root), None);
+        let mut tool_context = crate::tool::ToolUseContext::default().with_agent_id(Some(agent_id));
+        tool_context.preserve_tool_use_results = true;
         tool_context
             .read_file_state
             .set_entry(crate::utils::query_helpers::ReadFileStateEntry {
@@ -12875,8 +12886,8 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                // An agent's override rides both carriers (AgentTool's
-                // `wrapWithCwd`); the tool workers capture the task-local.
+                // An agent's override (AgentTool's `wrapWithCwd`); the tool
+                // workers capture the task-local.
                 let actor = crate::utils::cwd::run_with_cwd_override(
                     root.clone(),
                     run_query_actor(params, deps, event_tx, command_rx),
@@ -14422,6 +14433,10 @@ mod tests {
         let worktree = std::path::PathBuf::from("/worktrees/query-agent");
         let probe = format!("spawn-query-{}", uuid::Uuid::new_v4().simple());
         let model_cwds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // An agent query's tools carry the turn id as `agent_id`; registered
+        // as `run_agent` would, so the consistency check runs on the tool.
+        let _registration =
+            crate::utils::cwd::register_agent_cwd("turn-cwd-override", Some(&worktree), None);
         let params = QueryParams {
             turn_id: "turn-cwd-override".to_string(),
             input: "probe the cwd".to_string(),
@@ -14435,8 +14450,7 @@ mod tests {
             task_budget: None,
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext::default()
-                .with_tools(vec![cwd_probe_tool()])
-                .with_cwd_override(Some(worktree.clone())),
+                .with_tools(vec![cwd_probe_tool()]),
         };
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let deps = CwdDeps {

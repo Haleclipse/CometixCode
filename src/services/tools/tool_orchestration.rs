@@ -705,6 +705,8 @@ mod tests {
     /// agent's query, so `getCwd()` inside the gate is the agent's override
     /// (ALS). Here each tool's gate runs on its own `thread::spawn`, which only
     /// sees the override because the worker re-enters the captured stores.
+    /// The agent is registered in the agent cwd registry, so the gate's
+    /// consistency check compares the worker's task-local with it.
     #[tokio::test]
     async fn concurrent_tool_workers_see_the_agents_cwd_override() {
         use crate::services::tools::tool_execution::{
@@ -722,9 +724,11 @@ mod tests {
             .map(assistant_with_block)
             .collect::<Vec<_>>();
         let worktree = std::path::PathBuf::from("/worktrees/orchestration-agent");
+        let agent_id = format!("agent-orchestration-{}", uuid::Uuid::new_v4().simple());
+        let _registration = crate::utils::cwd::register_agent_cwd(&agent_id, Some(&worktree), None);
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
             .with_tools(vec![cwd_probe_tool()])
-            .with_cwd_override(Some(worktree.clone()));
+            .with_agent_id(Some(agent_id));
 
         let updates = crate::utils::cwd::run_with_cwd_override(worktree.clone(), async {
             run_tools_concurrently(&blocks, &assistants, &context, &mut Vec::new())

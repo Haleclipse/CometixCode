@@ -157,16 +157,18 @@ impl AgentDefinition {
     /// getSystemPrompt result; the custom loader alone appends memory, inside
     /// the same string. `None` denotes an unavailable prompt provider in this
     /// port's existing Option carrier, not an empty successful prompt.
-    pub fn get_system_prompt(&self, context: &crate::tool::ToolUseContext) -> Option<String> {
+    pub fn get_system_prompt(&self, _context: &crate::tool::ToolUseContext) -> Option<String> {
         let mut prompt = self.system_prompt.clone()?;
         if self.source != AgentDefinitionSource::BuiltIn {
             if let Some(memory) = self.memory {
                 if crate::memdir::paths::is_auto_memory_enabled() {
                     prompt.push_str("\n\n");
+                    // CC `agentMemory.ts:43`/`:59`: the local and project
+                    // scopes live under `getCwd()`.
                     prompt.push_str(&super::agent_memory::load_agent_memory_prompt(
                         &self.agent_type,
                         memory,
-                        &context.effective_cwd(),
+                        &crate::utils::cwd::get_cwd(),
                     ));
                 }
             }

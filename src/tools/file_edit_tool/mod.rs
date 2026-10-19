@@ -42,7 +42,6 @@ pub(crate) fn resolved_edit_destination(path: &Path) -> PathBuf {
 
 fn expected_edit_destination(
     request: &crate::types::permissions::PermissionRequest,
-    context: &crate::tool::ToolUseContext,
 ) -> Option<PathBuf> {
     let call_input = request.call_input.as_ref()?;
     let original_path = call_input.get("file_path")?.as_str()?;
@@ -50,11 +49,10 @@ fn expected_edit_destination(
         .get(CHECKED_EDIT_APPROVED_PATH_KEY)
         .and_then(serde_json::Value::as_str)
         .unwrap_or(original_path);
-    let approved_path =
-        crate::utils::path::expand_path(approved_path, Some(&context.effective_cwd())).ok()?;
+    // `expandPath` as `backfillObservableInput` uses it (`FileEditTool.ts:119`).
+    let approved_path = crate::utils::path::expand_path(approved_path, None).ok()?;
     let execution_path = request.input.get("file_path")?.as_str()?;
-    let execution_path =
-        crate::utils::path::expand_path(execution_path, Some(&context.effective_cwd())).ok()?;
+    let execution_path = crate::utils::path::expand_path(execution_path, None).ok()?;
     let destination = call_input
         .get(CHECKED_EDIT_DESTINATION_KEY)?
         .as_str()
@@ -152,8 +150,8 @@ pub(crate) fn validate_edit_input(
     input: &FileEditInput,
     context: &crate::tool::ToolUseContext,
 ) -> Result<EditValidationOk, EditValidationError> {
-    let cwd = context.effective_cwd();
-    let full_path = crate::utils::path::expand_path(&input.file_path, Some(&cwd))
+    // CC `FileEditTool.ts:141` `expandPath(file_path)`, against `getCwd()`.
+    let full_path = crate::utils::path::expand_path(&input.file_path, None)
         .map_err(|error| validation_error(error, 2))?;
     let full_path_string = full_path.display().to_string();
 
@@ -177,7 +175,7 @@ pub(crate) fn validate_edit_input(
         &context.tool_permission_context,
         crate::utils::permissions::filesystem::FilePermissionType::Edit,
         crate::types::permissions::PermissionBehavior::Deny,
-        &cwd,
+        &crate::utils::cwd::get_cwd(),
     )
     .is_some()
     {
@@ -238,6 +236,8 @@ pub(crate) fn validate_edit_input(
         if input.old_string.is_empty() {
             return Ok(EditValidationOk::default());
         }
+        // CC `:232` `getCwd()`; `suggestPathUnderCwd` (`:231`) reads it too.
+        let cwd = crate::utils::cwd::get_cwd();
         let cwd_suggestion = crate::utils::file::suggest_path_under_cwd(&full_path, &cwd);
         let similar_file = crate::utils::file::find_similar_file(&full_path);
         let mut message = format!(
@@ -335,7 +335,9 @@ pub(crate) fn validate_edit_input(
             &full_path,
             &file_content,
             &updated_settings,
-            &cwd,
+            // `isClaudeSettingsPath` expands against `getCwd()`
+            // (`filesystem.ts:203` `expandPath(filePath)`).
+            &crate::utils::cwd::get_cwd(),
         )
     {
         return Err(validation_error(error, 10));
@@ -443,7 +445,7 @@ impl crate::tool::ToolCall for FileEditTool {
     fn normalize_input_with_context(
         &self,
         args: &serde_json::Value,
-        context: &crate::tool::ToolUseContext,
+        _context: &crate::tool::ToolUseContext,
     ) -> serde_json::Value {
         let mut parsed = self.normalize_input(args);
         let Ok(input) = FileEditInput::from_args(&parsed) else {
@@ -454,8 +456,7 @@ impl crate::tool::ToolCall for FileEditTool {
             new_string: input.new_string.clone(),
             replace_all: input.replace_all,
         }];
-        let (_, normalized_edits) =
-            utils::normalize_file_edit_input(&input.file_path, &edits, &context.effective_cwd());
+        let (_, normalized_edits) = utils::normalize_file_edit_input(&input.file_path, &edits);
         let Some(edit) = normalized_edits.first() else {
             return parsed;
         };
@@ -479,14 +480,13 @@ impl crate::tool::ToolCall for FileEditTool {
     fn backfill_observable_input(
         &self,
         args: &serde_json::Value,
-        context: &crate::tool::ToolUseContext,
+        _context: &crate::tool::ToolUseContext,
     ) -> serde_json::Value {
         let Ok(input) = FileEditInput::from_args(args) else {
             return args.clone();
         };
-        let Ok(full_path) =
-            crate::utils::path::expand_path(&input.file_path, Some(&context.effective_cwd()))
-        else {
+        // CC `FileEditTool.ts:119` `expandPath(input.file_path)`.
+        let Ok(full_path) = crate::utils::path::expand_path(&input.file_path, None) else {
             return args.clone();
         };
         let mut observable = args.clone();
@@ -503,7 +503,7 @@ impl crate::tool::ToolCall for FileEditTool {
         &self,
         left: &serde_json::Value,
         right: &serde_json::Value,
-        context: &crate::tool::ToolUseContext,
+        _context: &crate::tool::ToolUseContext,
     ) -> Result<Option<bool>, String> {
         let Ok(left) = FileEditInput::from_args(left) else {
             return Ok(None);
@@ -516,7 +516,6 @@ impl crate::tool::ToolCall for FileEditTool {
             &parsed_input_to_edits(&left),
             &right.file_path,
             &parsed_input_to_edits(&right),
-            &context.effective_cwd(),
         )
         .map(Some)
         .map_err(|error| error.to_string())
@@ -545,9 +544,7 @@ impl crate::tool::ToolCall for FileEditTool {
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
         let path = FileEditInput::from_args(args)
-            .and_then(|input| {
-                crate::utils::path::expand_path(&input.file_path, Some(&context.effective_cwd()))
-            })
+            .and_then(|input| crate::utils::path::expand_path(&input.file_path, None))
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| {
                 args.get("file_path")
@@ -559,7 +556,7 @@ impl crate::tool::ToolCall for FileEditTool {
             &path,
             args,
             &context.tool_permission_context,
-            &context.effective_cwd(),
+            &crate::utils::cwd::get_cwd(),
         )
     }
 
@@ -601,10 +598,8 @@ impl crate::tool::ToolCall for FileEditTool {
                 Ok(input) => input,
                 Err(error) => return edit_error(error, Vec::new()),
             };
-            let full_path = match crate::utils::path::expand_path(
-                &input.file_path,
-                Some(&context.effective_cwd()),
-            ) {
+            // CC `FileEditTool.ts:402` `expandPath(file_path)`.
+            let full_path = match crate::utils::path::expand_path(&input.file_path, None) {
                 Ok(path) => path,
                 Err(error) => return edit_error(error, Vec::new()),
             };
@@ -618,14 +613,13 @@ impl crate::tool::ToolCall for FileEditTool {
                 );
             }
 
-            let cwd = context.effective_cwd();
+            // CC `FileEditTool.ts:406` `const cwd = getCwd()`.
+            let cwd = crate::utils::cwd::get_cwd();
             // Snapshot the user/permission-approved physical destination before
             // any skill/diagnostic/history await; final critical re-resolution
             // below must remain identical.
             let write_target = resolved_edit_destination(&full_path);
-            if expected_edit_destination(request, context)
-                .is_some_and(|expected| expected != write_target)
-            {
+            if expected_edit_destination(request).is_some_and(|expected| expected != write_target) {
                 return edit_error(FILE_UNEXPECTEDLY_MODIFIED_ERROR, Vec::new());
             }
             let touched_paths = [full_path.clone()];
@@ -1116,7 +1110,7 @@ mod tests {
         let path = root.join("src/code.rs");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "let value = “old”;\n").unwrap();
-        let context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let context = ToolUseContext::default();
         let args = serde_json::json!({
             "file_path": "src/code.rs",
             "old_string": "let value = \"old\";",
@@ -1124,24 +1118,34 @@ mod tests {
             "replace_all": "false"
         });
 
-        let observable = FileEditTool.backfill_observable_input(&args, &context);
+        // Both resolve the relative path against `getCwd()`, here an agent's
+        // override.
+        let (observable, normalized) =
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
+                (
+                    FileEditTool.backfill_observable_input(&args, &context),
+                    FileEditTool.normalize_input_with_context(&args, &context),
+                )
+            });
         assert_eq!(observable["file_path"], path.display().to_string());
         assert_eq!(args["file_path"], "src/code.rs");
-        let normalized = FileEditTool.normalize_input_with_context(&args, &context);
         assert_eq!(normalized["old_string"], "let value = \"old\";");
         assert_eq!(normalized["new_string"], "let value = \"new\";\n");
         assert_eq!(normalized["replace_all"], false);
         assert_eq!(normalized["file_path"], "src/code.rs");
 
-        std::fs::write(root.join("equivalent.txt"), "hello world\n").unwrap();
+        // CC compares already-backfilled inputs and reads `input1.file_path`
+        // as given (`FileEditTool/utils.ts:767`), so the path is absolute.
+        let equivalent = root.join("equivalent.txt");
+        std::fs::write(&equivalent, "hello world\n").unwrap();
         let narrow = serde_json::json!({
-            "file_path": "equivalent.txt",
+            "file_path": equivalent.display().to_string(),
             "old_string": "world",
             "new_string": "there",
             "replace_all": false
         });
         let broad = serde_json::json!({
-            "file_path": "equivalent.txt",
+            "file_path": equivalent.display().to_string(),
             "old_string": "hello world",
             "new_string": "hello there",
             "replace_all": false
@@ -1155,9 +1159,9 @@ mod tests {
     }
 
     #[test]
-    fn relative_permission_rules_use_tool_context_cwd_override() {
+    fn relative_permission_rules_use_the_agents_cwd_override() {
         let root = temp_root("permission-cwd");
-        let mut context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let mut context = ToolUseContext::default();
         context.tool_permission_context.always_deny_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![crate::types::permissions::PermissionRuleValue::new(
@@ -1171,7 +1175,10 @@ mod tests {
             new_string: "blocked".to_string(),
             replace_all: false,
         };
-        let error = validate_edit_input(&input, &context).unwrap_err();
+        // Validated inside an agent whose cwd override is `root`.
+        let error = crate::utils::cwd::CWD_OVERRIDE
+            .sync_scope(root.clone(), || validate_edit_input(&input, &context))
+            .unwrap_err();
         assert_eq!(error.error_code, 2);
         assert_eq!(
             error.message,
@@ -1372,7 +1379,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = "{\"defaultShell\":\"bash\"}\n";
         std::fs::write(&path, original).unwrap();
-        let mut context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let mut context = ToolUseContext::default();
         seed_read_state(&mut context, &path, original);
         let input = FileEditInput {
             file_path: path.display().to_string(),
@@ -1380,7 +1387,11 @@ mod tests {
             new_string: "fish".to_string(),
             replace_all: false,
         };
-        let error = validate_edit_input(&input, &context).unwrap_err();
+        // Inside an agent whose cwd override is `root`, so the file is that
+        // directory's project settings.
+        let error = crate::utils::cwd::CWD_OVERRIDE
+            .sync_scope(root.clone(), || validate_edit_input(&input, &context))
+            .unwrap_err();
         assert_eq!(error.error_code, 10);
         assert!(
             error
@@ -1712,12 +1723,15 @@ mod tests {
         ]);
         let path = root.join("value.txt");
         std::fs::write(&path, "old\n").unwrap();
-        let mut context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let mut context = ToolUseContext::default();
         seed_read_state(&mut context, &path, "old\n");
         let request = request(&path, "old", "new");
-        let result = FileEditTool
-            .call(&request.input, &request, &context, None, None, None)
-            .await;
+        // Edited inside an agent whose cwd override is the repository.
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            FileEditTool.call(&request.input, &request, &context, None, None, None),
+        )
+        .await;
         let ToolOutput::Edit(output) = result.data else {
             panic!("expected Edit output")
         };
@@ -1762,10 +1776,14 @@ mod tests {
         let target = package.join("src/non-regular");
         std::fs::create_dir_all(&target).unwrap();
         let request = request(&target, "old", "new");
-        let context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
-        let result = FileEditTool
-            .call(&request.input, &request, &context, None, None, None)
-            .await;
+        let context = ToolUseContext::default();
+        // Inside an agent whose cwd override is `root`, where skill discovery
+        // stops.
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            FileEditTool.call(&request.input, &request, &context, None, None, None),
+        )
+        .await;
         let ToolOutput::EditError(output) = result.data else {
             panic!("non-regular destination must fail")
         };
@@ -1805,11 +1823,13 @@ mod tests {
         }));
         std::fs::remove_file(&logical).unwrap();
         symlink(&target_b, &logical).unwrap();
-        let mut context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let mut context = ToolUseContext::default();
         seed_read_state(&mut context, &logical, "old\n");
-        let result = FileEditTool
-            .call(&request.input, &request, &context, None, None, None)
-            .await;
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            FileEditTool.call(&request.input, &request, &context, None, None, None),
+        )
+        .await;
         let ToolOutput::EditError(output) = result.data else {
             panic!("retarget must fail")
         };

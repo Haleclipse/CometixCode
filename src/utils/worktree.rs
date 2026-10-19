@@ -271,14 +271,18 @@ fn load_worktree_hooks_config_and_context(
 /// VCS backends can provide the isolation directory. The git fallback
 /// deliberately uses local `HEAD` instead of fetching remotes to avoid
 /// credential/network prompts inside a subagent launch path.
+///
+/// The repository lookup base is CC's `getCwd()` (`worktree.ts:926`
+/// `findCanonicalGitRoot(getCwd())`): inside an agent its own override, else
+/// the global cwd state.
 pub async fn create_agent_worktree(slug: &str) -> anyhow::Result<AgentWorktreeInfo> {
-    let cwd = std::env::current_dir()?;
+    let cwd = crate::utils::cwd::get_cwd();
     create_agent_worktree_from_cwd(slug, &cwd).await
 }
 
-/// Maps to: CC `utils/worktree.ts` `createAgentWorktree(...)` using
-/// `getCwd()` as the repository lookup base. AgentTool passes the parent
-/// `ToolUseContext` cwd override here instead of mutating process cwd.
+/// Maps to: CC `utils/worktree.ts` `createAgentWorktree(...)` with the
+/// `getCwd()` lookup base passed in. Rust-only split; callers other than
+/// [`create_agent_worktree`] are `create_worktree_for_session` and tests.
 pub async fn create_agent_worktree_from_cwd(
     slug: &str,
     cwd: &Path,
@@ -762,7 +766,7 @@ pub fn worktree_exit_clean_result_message() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     fn session(tmux: bool) -> WorktreeSession {
         WorktreeSession {
@@ -777,24 +781,6 @@ mod tests {
             hook_based: None,
             creation_duration_ms: None,
             used_sparse_paths: None,
-        }
-    }
-
-    struct CwdGuard {
-        old: PathBuf,
-    }
-
-    impl CwdGuard {
-        fn set(path: &Path) -> Self {
-            let old = std::env::current_dir().unwrap();
-            std::env::set_current_dir(path).unwrap();
-            Self { old }
-        }
-    }
-
-    impl Drop for CwdGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.old);
         }
     }
 
@@ -1010,7 +996,11 @@ mod tests {
             &repo,
             &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
         );
-        let _cwd = CwdGuard::set(&repo);
+        // `createAgentWorktree` looks the repository up from `getCwd()`
+        // (`worktree.ts:926`): the main thread after `cd repo`, whose cwd
+        // state is the realpath `setCwd` stores, with the original cwd kept.
+        let _project = PinnedProjectDir::at(crate::bootstrap::state::get_original_cwd());
+        crate::bootstrap::state::set_cwd_state(&repo.canonicalize().unwrap());
 
         let info = create_agent_worktree("agent-a1234567").await.unwrap();
         let worktree_path = PathBuf::from(&info.worktree_path);
@@ -1038,7 +1028,7 @@ mod tests {
             info.hook_based,
         ));
         assert!(!worktree_path.exists());
-        drop(_cwd);
+        drop(_project);
         crate::bootstrap::state::set_flag_settings_inline(previous_flag_settings);
         let _ = std::fs::remove_dir_all(root);
     }

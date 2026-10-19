@@ -31,7 +31,6 @@ pub(crate) fn resolved_notebook_destination(path: &std::path::Path) -> std::path
 
 fn expected_notebook_destination(
     request: &crate::types::permissions::PermissionRequest,
-    context: &crate::tool::ToolUseContext,
 ) -> Option<std::path::PathBuf> {
     let call_input = request.call_input.as_ref()?;
     let original_path = call_input.get("notebook_path")?.as_str()?;
@@ -39,9 +38,11 @@ fn expected_notebook_destination(
         .get(CHECKED_NOTEBOOK_APPROVED_PATH_KEY)
         .and_then(serde_json::Value::as_str)
         .unwrap_or(original_path);
-    let approved_path = resolve_notebook_path(approved_path, &context.effective_cwd());
+    // `resolve(getCwd(), notebook_path)` as `NotebookEditTool.ts:309` does.
+    let cwd = crate::utils::cwd::get_cwd();
+    let approved_path = resolve_notebook_path(approved_path, &cwd);
     let execution_path = request.input.get("notebook_path")?.as_str()?;
-    let execution_path = resolve_notebook_path(execution_path, &context.effective_cwd());
+    let execution_path = resolve_notebook_path(execution_path, &cwd);
     let destination = call_input
         .get(CHECKED_NOTEBOOK_DESTINATION_KEY)?
         .as_str()
@@ -493,7 +494,8 @@ fn validate_notebook_input(
     if notebook_path.starts_with("\\\\") || notebook_path.starts_with("//") {
         return crate::tool::ValidationResult::ok();
     }
-    let full_path = resolve_notebook_path(notebook_path, &context.effective_cwd());
+    // CC `NotebookEditTool.ts:182` `resolve(getCwd(), notebook_path)`.
+    let full_path = resolve_notebook_path(notebook_path, &crate::utils::cwd::get_cwd());
     let full_path_text = full_path.to_string_lossy().to_string();
 
     // Maps to the official UNC guard: do not touch the filesystem because a
@@ -960,12 +962,13 @@ impl crate::tool::ToolCall for NotebookEditTool {
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
         let raw_path = self.get_path(args).unwrap_or_default();
-        let full_path = resolve_notebook_path(&raw_path, &context.effective_cwd());
+        let cwd = crate::utils::cwd::get_cwd();
+        let full_path = resolve_notebook_path(&raw_path, &cwd);
         crate::utils::permissions::filesystem::check_write_permission_for_tool(
             &full_path.display().to_string(),
             args,
             &context.tool_permission_context,
-            &context.effective_cwd(),
+            &cwd,
         )
     }
 
@@ -979,7 +982,8 @@ impl crate::tool::ToolCall for NotebookEditTool {
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
-            let cwd = context.effective_cwd();
+            // CC `NotebookEditTool.ts:309` `resolve(getCwd(), notebook_path)`.
+            let cwd = crate::utils::cwd::get_cwd();
             if !crate::utils::env_utils::is_cometix_write_enabled() {
                 return crate::tool::ToolResult {
                     data: crate::tool::ToolOutput::NotebookEdit(notebook_edit_error_from_args(
@@ -997,7 +1001,7 @@ impl crate::tool::ToolCall for NotebookEditTool {
                 .unwrap_or_default();
             let full_path = resolve_notebook_path(notebook_path, &cwd);
             let write_target = resolved_notebook_destination(&full_path);
-            if expected_notebook_destination(request, context)
+            if expected_notebook_destination(request)
                 .is_some_and(|expected| expected != write_target)
             {
                 return crate::tool::ToolResult {
@@ -1808,7 +1812,6 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         let mut context = crate::tool::ToolUseContext::default();
-        context.cwd_override = Some(root);
         context.tool_permission_context.always_deny_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![crate::types::permissions::PermissionRuleValue::new(
@@ -1821,8 +1824,12 @@ mod tests {
             "cell_id": "cell-a",
             "new_source": "new"
         });
+        // Checked inside an agent whose cwd override is `root`.
+        let permission = crate::utils::cwd::CWD_OVERRIDE.sync_scope(root, || {
+            NotebookEditTool.check_permissions(&input, &context)
+        });
         assert!(matches!(
-            NotebookEditTool.check_permissions(&input, &context),
+            permission,
             crate::utils::permissions::permission_result::PermissionResult::Deny { .. }
         ));
         assert_eq!(

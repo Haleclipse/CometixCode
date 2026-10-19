@@ -373,9 +373,8 @@ pub fn normalize_patterns_to_path(
 /// CC has no `cwd` parameter: `path` is expanded against `getCwd()` (`:961`)
 /// and a rootless rule is matched relative to `root ?? getCwd()` (`:993`).
 /// The first read happens here, through [`expand_permission_path`]; `cwd`
-/// stands for the second. Callers pass `utils::cwd::get_cwd()` or a tool
-/// context's `effective_cwd()`, which inside an agent is the override the
-/// `utils::cwd` task-local also carries, so both reads see one directory.
+/// stands for the second. Callers pass `utils::cwd::get_cwd()` read in the
+/// same synchronous call, so both reads see one directory.
 pub(crate) fn matching_rule_for_input(
     path: &str,
     context: &ToolPermissionContext,

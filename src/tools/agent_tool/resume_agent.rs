@@ -169,15 +169,6 @@ pub async fn resume_agent_background(
 
     let mut background_context = params.tool_use_context.clone();
     background_context.abort_controller = task.abort_controller.clone();
-    // Maps to CC `resumeAgent.ts:227-231` `wrapWithCwd` — the whole resumed run
-    // executes inside `runWithCwdOverride(resumedWorktreePath, …)` so `getCwd()`
-    // (and the system prompt `runAgent` recomputes under it) sees the restored
-    // worktree. The task-local is entered by `wrap_with_cwd` inside the
-    // spawned lifecycle below; the context field carries the same value until
-    // it is removed (`docs/CWD_STATE_DESIGN.md` M1c-2), as in `AgentTool.call`.
-    if let Some(worktree_path) = resumed_worktree_path.as_deref() {
-        background_context.cwd_override = Some(std::path::PathBuf::from(worktree_path));
-    }
     // Maps to CC `resumeAgent.ts:170` `canUseTool` — the PARENT's permission
     // callback. #156: no separate forwarding — CC hands it to `runAgent` only
     // so `query()` threads it to the child's tool execution, and this port's
@@ -215,6 +206,14 @@ pub async fn resume_agent_background(
     // starts with no store, so carry the caller's first (PORTING A5).
     let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
     let cwd_override_path = resumed_worktree_path.clone().map(std::path::PathBuf::from);
+    // Rust-only: the resumed run's entry in the agent cwd registry, made here
+    // while the resuming agent is still registered and moved into the run
+    // (`RunAgentInput::cwd_registration`).
+    let cwd_registration = crate::utils::cwd::register_agent_cwd(
+        &agent_id_for_run,
+        cwd_override_path.as_deref(),
+        params.tool_use_context.agent_id.as_deref(),
+    );
 
     handle.spawn(async_context.scope(async move {
         crate::utils::agent_context::run_with_agent_context(agent_context, || {
@@ -277,6 +276,7 @@ pub async fn resume_agent_background(
                     // restored worktree survives `runAgent`'s `writeAgentMetadata`
                     // overwrite.
                     worktree_path: worktree_path_for_run.as_deref(),
+                    cwd_registration: Some(cwd_registration),
                     parent_tool_use_id: None,
                     on_progress: None,
                     background_task_id: Some(&agent_id_for_run),

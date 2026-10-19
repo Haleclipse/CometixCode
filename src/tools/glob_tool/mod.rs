@@ -223,8 +223,10 @@ impl crate::tool::ToolCall for GlobTool {
         true
     }
 
+    /// Maps to: CC `GlobTool.ts:88-90` `getPath({ path }) { return path ?
+    /// expandPath(path) : getCwd() }`.
     fn get_path(&self, args: &serde_json::Value) -> Option<String> {
-        requested_glob_root(args, &crate::bootstrap::state::get_original_cwd())
+        requested_glob_root(args, &crate::utils::cwd::get_cwd())
             .ok()
             .map(|path| path.display().to_string())
     }
@@ -254,7 +256,7 @@ impl crate::tool::ToolCall for GlobTool {
     fn validate_input(
         &self,
         args: &serde_json::Value,
-        context: &crate::tool::ToolUseContext,
+        _context: &crate::tool::ToolUseContext,
     ) -> crate::tool::ValidationResult {
         let Some(path) = args
             .get("path")
@@ -263,7 +265,8 @@ impl crate::tool::ToolCall for GlobTool {
         else {
             return crate::tool::ValidationResult::Ok;
         };
-        let cwd = context.effective_cwd();
+        // CC `GlobTool.ts:98` `expandPath(path)` and `:111` `getCwd()`.
+        let cwd = crate::utils::cwd::get_cwd();
         let absolute_path = match crate::utils::path::expand_path(path, Some(&cwd)) {
             Ok(path) => path,
             Err(message) => return crate::tool::ValidationResult::Fatal { message },
@@ -318,7 +321,8 @@ impl crate::tool::ToolCall for GlobTool {
         args: &serde_json::Value,
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
-        let cwd = context.effective_cwd();
+        // CC `GlobTool.ts:89` `getPath`: `path ? expandPath(path) : getCwd()`.
+        let cwd = crate::utils::cwd::get_cwd();
         let requested_root = requested_glob_root(args, &cwd).unwrap_or_else(|_| cwd.clone());
         let pattern = args
             .get("pattern")
@@ -371,7 +375,6 @@ impl crate::tool::ToolCall for GlobTool {
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         let args = args.clone();
-        let cwd = context.effective_cwd();
         let worker_abort = context.abort_controller.clone();
         let permission_context = context.tool_permission_context.clone();
         let max_results = context
@@ -380,6 +383,10 @@ impl crate::tool::ToolCall for GlobTool {
             .and_then(|limits| limits.max_results)
             .unwrap_or(100);
         Box::pin(async move {
+            // CC `GlobTool.ts:160` `getPath(input)` (`getCwd()` without a
+            // path) and `:166` `toRelativePath`, read in the tool call; the
+            // worker gets the value.
+            let cwd = crate::utils::cwd::get_cwd();
             let result = tokio::task::spawn_blocking(move || {
                 glob_output_with_context(
                     &args,
@@ -554,6 +561,20 @@ mod tests {
             })),
             Some(absolute.display().to_string())
         );
+        // CC `path ? expandPath(path) : getCwd()`: inside an agent both
+        // resolve against its override.
+        assert_eq!(
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope("/worktrees/glob-agent".into(), || {
+                [
+                    tool.get_path(&serde_json::json!({"pattern": "*"})),
+                    tool.get_path(&serde_json::json!({"pattern": "*", "path": "src"})),
+                ]
+            }),
+            [
+                Some("/worktrees/glob-agent".to_string()),
+                Some("/worktrees/glob-agent/src".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -568,30 +589,26 @@ mod tests {
         std::fs::create_dir_all(cwd.join(&suggested_name)).unwrap();
         std::fs::write(cwd.join("file.txt"), "x").unwrap();
         let cwd = cwd.canonicalize().unwrap();
-        let context = crate::tool::ToolUseContext {
-            cwd_override: Some(cwd.clone()),
-            ..crate::tool::ToolUseContext::default()
-        };
+        let context = crate::tool::ToolUseContext::default();
 
+        // Validated inside an agent whose cwd override is `cwd`.
+        let validate = |input: serde_json::Value| {
+            crate::utils::cwd::CWD_OVERRIDE
+                .sync_scope(cwd.clone(), || GlobTool.validate_input(&input, &context))
+        };
         assert_eq!(
-            GlobTool.validate_input(&serde_json::json!({"pattern": "*"}), &context),
+            validate(serde_json::json!({"pattern": "*"})),
             crate::tool::ValidationResult::Ok
         );
         assert_eq!(
-            GlobTool.validate_input(
-                &serde_json::json!({"pattern": "*", "path": "file.txt"}),
-                &context,
-            ),
+            validate(serde_json::json!({"pattern": "*", "path": "file.txt"})),
             crate::tool::ValidationResult::Error {
                 message: "Path is not a directory: file.txt".to_string(),
                 error_code: 2,
             }
         );
         assert_eq!(
-            GlobTool.validate_input(
-                &serde_json::json!({"pattern": "*", "path": "missing"}),
-                &context,
-            ),
+            validate(serde_json::json!({"pattern": "*", "path": "missing"})),
             crate::tool::ValidationResult::Error {
                 message: format!(
                     "Directory does not exist: missing. Note: your current working directory is {}.",
@@ -601,13 +618,10 @@ mod tests {
             }
         );
         assert_eq!(
-            GlobTool.validate_input(
-                &serde_json::json!({
-                    "pattern": "*",
-                    "path": cwd.parent().unwrap().join(&suggested_name).display().to_string()
-                }),
-                &context,
-            ),
+            validate(serde_json::json!({
+                "pattern": "*",
+                "path": cwd.parent().unwrap().join(&suggested_name).display().to_string()
+            })),
             crate::tool::ValidationResult::Error {
                 message: format!(
                     "Directory does not exist: {}. Note: your current working directory is {}. Did you mean {}?",
@@ -619,10 +633,7 @@ mod tests {
             }
         );
         assert_eq!(
-            GlobTool.validate_input(
-                &serde_json::json!({"pattern": "*", "path": "//server/share"}),
-                &context,
-            ),
+            validate(serde_json::json!({"pattern": "*", "path": "//server/share"})),
             crate::tool::ValidationResult::Ok
         );
         let _ = std::fs::remove_dir_all(cwd);
@@ -649,12 +660,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::create_dir_all(&traversal_outside).unwrap();
-        // CC filesystem.ts:667-674 authorizes original cwd, not every cwd override.
+        // CC filesystem.ts:667-674 authorizes original cwd, not every cwd
+        // override. The main thread's cwd is the pinned project directory.
         let _project = PinnedProjectDir::at(&root);
-        let context = crate::tool::ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..crate::tool::ToolUseContext::default()
-        };
+        let context = crate::tool::ToolUseContext::default();
 
         assert!(matches!(
             GlobTool.check_permissions(&serde_json::json!({"pattern": "**/*"}), &context),
@@ -749,17 +758,15 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
-        let context = crate::tool::ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..crate::tool::ToolUseContext::default()
-        };
-        assert!(matches!(
+        let context = crate::tool::ToolUseContext::default();
+        // Checked inside an agent whose cwd override is `root`.
+        let permission = crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
             GlobTool.check_permissions(
                 &serde_json::json!({"pattern": "*", "path": "linked"}),
                 &context,
-            ),
-            PermissionResult::Ask { .. }
-        ));
+            )
+        });
+        assert!(matches!(permission, PermissionResult::Ask { .. }));
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(outside);
     }
@@ -872,7 +879,6 @@ mod tests {
             std::fs::write(root.join(name), name).unwrap();
         }
         let context = crate::tool::ToolUseContext {
-            cwd_override: Some(root.clone()),
             glob_limits: Some(crate::tool::GlobLimits {
                 max_results: Some(2),
             }),
@@ -886,9 +892,9 @@ mod tests {
             PermissionMode::Default,
         );
         let args = serde_json::json!({"pattern": "*.txt"});
-        let result = GlobTool
-            .call(&args, &request, &context, None, None, None)
-            .await;
+        // Each call runs inside an agent whose cwd override is `root`.
+        let in_agent = |call| crate::utils::cwd::run_with_cwd_override(root.clone(), call);
+        let result = in_agent(GlobTool.call(&args, &request, &context, None, None, None)).await;
         assert!(matches!(
             result.data,
             crate::tool::ToolOutput::Glob(Output {
@@ -899,9 +905,8 @@ mod tests {
         ));
 
         let invalid_args = serde_json::json!({"pattern": "["});
-        let invalid = GlobTool
-            .call(&invalid_args, &request, &context, None, None, None)
-            .await;
+        let invalid =
+            in_agent(GlobTool.call(&invalid_args, &request, &context, None, None, None)).await;
         assert!(matches!(
             invalid.data,
             crate::tool::ToolOutput::Glob(Output {
@@ -911,14 +916,10 @@ mod tests {
             }) if num_files == &serde_json::Number::from(0)
         ));
 
-        let canceled_context = crate::tool::ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..crate::tool::ToolUseContext::default()
-        };
+        let canceled_context = crate::tool::ToolUseContext::default();
         canceled_context.abort_controller.abort();
-        let canceled = GlobTool
-            .call(&args, &request, &canceled_context, None, None, None)
-            .await;
+        let canceled =
+            in_agent(GlobTool.call(&args, &request, &canceled_context, None, None, None)).await;
         assert!(matches!(
             canceled.data,
             crate::tool::ToolOutput::Composed {

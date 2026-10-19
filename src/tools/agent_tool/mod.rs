@@ -1017,6 +1017,7 @@ fn continue_backgrounded_agent(
     model_override: Option<&str>,
     context: &crate::tool::ToolUseContext,
     worktree_info: Option<crate::utils::worktree::AgentWorktreeInfo>,
+    cwd_override_path: Option<std::path::PathBuf>,
 ) -> crate::tool::ToolResult {
     let cleanup_metadata = WorktreeCleanupMetadata::new(
         &backgrounded.agent_id,
@@ -1079,6 +1080,16 @@ fn continue_backgrounded_agent(
     // scope here — `call` entered it — so the snapshot carries it to the
     // process-runtime task, which starts with no store (PORTING A5).
     let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    // Rust-only: the continuation's entry in the agent cwd registry, the
+    // same expectation the foreground run had — its `cwdOverridePath`, else
+    // the calling agent's, who is still registered here — and moved into the
+    // run (`RunAgentInput::cwd_registration`). The foreground run's entry
+    // went when it returned the backgrounded outcome.
+    let cwd_registration = crate::utils::cwd::register_agent_cwd(
+        &agent_id_for_run,
+        cwd_override_path.as_deref(),
+        context.agent_id.as_deref(),
+    );
 
     handle.spawn(async_context.scope(async move {
         let result = run_agent::run_agent(run_agent::RunAgentInput {
@@ -1127,6 +1138,7 @@ fn continue_backgrounded_agent(
             use_exact_tools: false,
             allowed_tools: None,
             worktree_path: worktree_path_for_run.as_deref(),
+            cwd_registration: Some(cwd_registration),
             parent_tool_use_id: None,
             on_progress: None,
             background_task_id: Some(&agent_id_for_run),
@@ -1739,6 +1751,14 @@ fn launch_background_agent(
     // cleanup — runs under the agent's own cwd override. The process-runtime
     // task starts with no store, so carry the caller's first (PORTING A5).
     let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    // Rust-only: the run's entry in the agent cwd registry, made here while
+    // the spawning agent is still registered and moved into the run
+    // (`RunAgentInput::cwd_registration`).
+    let cwd_registration = crate::utils::cwd::register_agent_cwd(
+        &agent_id_for_run,
+        cwd_override_path.as_deref(),
+        context.agent_id.as_deref(),
+    );
 
     handle.spawn(async_context.scope(async move {
         crate::utils::agent_context::run_with_agent_context(agent_context, || {
@@ -1788,6 +1808,7 @@ fn launch_background_agent(
                     use_exact_tools,
                     allowed_tools: None,
                     worktree_path: worktree_path_for_run.as_deref(),
+                    cwd_registration: Some(cwd_registration),
                     parent_tool_use_id: None,
                     on_progress: None,
                     background_task_id: Some(&agent_id_for_run),
@@ -2193,15 +2214,14 @@ impl crate::tool::ToolCall for AgentTool {
             // Maps to CC `AgentTool.tsx` `earlyAgentId` used for both task id
             // and worktree slug before sync/async branching.
             let early_agent_id = run_agent::create_agent_id(None);
-            let parent_cwd = context.effective_cwd();
             let worktree_info = if effective_isolation.as_deref() == Some("worktree") {
                 let slug = format!(
                     "agent-{}",
                     early_agent_id.chars().take(8).collect::<String>()
                 );
-                match crate::utils::worktree::create_agent_worktree_from_cwd(&slug, &parent_cwd)
-                    .await
-                {
+                // CC `:861` `createAgentWorktree(slug)`, which looks the
+                // repository up from `getCwd()` (`worktree.ts:926`).
+                match crate::utils::worktree::create_agent_worktree(&slug).await {
                     Ok(info) => Some(info),
                     Err(error) => return agent_tool_error(error.to_string()),
                 }
@@ -2230,23 +2250,15 @@ impl crate::tool::ToolCall for AgentTool {
                     return agent_tool_error("Agent cwd must be an absolute path.");
                 }
             }
-            // The context field still carries the override alongside the
-            // `utils::cwd` task-local entered by `wrap_with_cwd` below; the
-            // two hold the same value until the field is removed
-            // (`docs/CWD_STATE_DESIGN.md` M1c-2).
-            let run_context = if let Some(cwd_override) = cwd_override.clone() {
-                context.clone().with_cwd_override(Some(cwd_override))
-            } else {
-                context.clone()
-            };
-
             // Maps to CC `AgentTool.tsx:712-791` + `:864-911`: the prompt
             // messages, system prompt, tool pool, parent conversation and model
             // are all decided ONCE here, on `isForkPath`, then handed to
-            // whichever of the two run branches fires. Built from `context`, not
-            // `run_context`: CC reads `toolUseContext.messages` / `.options.tools`
-            // / `renderedSystemPrompt` off the PARENT context, and the cwd
-            // override only wraps execution (`:916-917`).
+            // whichever of the two run branches fires. CC reads
+            // `toolUseContext.messages` / `.options.tools` /
+            // `renderedSystemPrompt` off the PARENT context, and the cwd
+            // override only wraps execution (`:916-917`). The worktree
+            // notice's parent directory is `:870` `getCwd()`, read after the
+            // worktree exists.
             let spawn_plan = build_agent_spawn_plan(
                 is_fork_path,
                 prompt,
@@ -2256,7 +2268,7 @@ impl crate::tool::ToolCall for AgentTool {
                 worktree_info
                     .as_ref()
                     .map(|info| info.worktree_path.as_str()),
-                &parent_cwd.to_string_lossy(),
+                &crate::utils::cwd::get_cwd().to_string_lossy(),
             );
 
             // Maps to: CC `AgentTool.tsx` `shouldRunAsync` branch where
@@ -2284,7 +2296,7 @@ impl crate::tool::ToolCall for AgentTool {
                     &agent_definition,
                     prompt,
                     input_string(args, "description").unwrap_or("agent task"),
-                    &run_context,
+                    context,
                     Some(&request.tool_use_id),
                     worktree_info,
                     spawn_plan,
@@ -2339,6 +2351,17 @@ impl crate::tool::ToolCall for AgentTool {
             // under its cwd override. The continuation re-enters the SAME
             // context object (`:1214`); it receives it through the
             // `AsyncContextSnapshot` it captures in here.
+            //
+            // Rust-only: the run's entry in the agent cwd registry, made on
+            // the calling agent's chain and moved into the run
+            // (`RunAgentInput::cwd_registration`). A backgrounded continuation
+            // registers the same expectation from the same path.
+            let cwd_registration = crate::utils::cwd::register_agent_cwd(
+                &sync_agent_id,
+                cwd_override.as_deref(),
+                context.agent_id.as_deref(),
+            );
+            let continuation_cwd_override = cwd_override.clone();
             crate::utils::agent_context::run_with_agent_context(sync_agent_context, || {
                 wrap_with_cwd(cwd_override, async move {
                     // CC `:1074` reads `runAgentParams.promptMessages` for the progress
@@ -2380,11 +2403,11 @@ impl crate::tool::ToolCall for AgentTool {
                                 auto_background_ms: get_auto_background_ms_for_agent_tool(),
                                 tool_use_id: Some(request.tool_use_id.clone()),
                             },
-                            run_context
+                            context
                                 .app_store
                                 .tasks_store
                                 .clone()
-                                .or_else(|| run_context.app_store.store.clone()),
+                                .or_else(|| context.app_store.store.clone()),
                         )
                     });
                     // Maps to CC `:1114` `foregroundTaskId = registration.taskId`, which
@@ -2411,16 +2434,14 @@ impl crate::tool::ToolCall for AgentTool {
                         prompt,
                         description: input_string(args, "description"),
                         model_override: sync_model_override.as_deref(),
-                        context: &run_context,
+                        context,
                         // Maps to: CC `AgentTool.tsx:881-886`.
-                        query_source: run_context.query_source_override.clone().unwrap_or_else(
-                            || {
-                                crate::utils::prompt_category::get_query_source_for_agent(
-                                    Some(agent_definition.agent_type.as_str()),
-                                    load_agents_dir::is_built_in_agent(&agent_definition),
-                                )
-                            },
-                        ),
+                        query_source: context.query_source_override.clone().unwrap_or_else(|| {
+                            crate::utils::prompt_category::get_query_source_for_agent(
+                                Some(agent_definition.agent_type.as_str()),
+                                load_agents_dir::is_built_in_agent(&agent_definition),
+                            )
+                        }),
                         // Maps to CC `AgentTool.tsx:875-880` `runAgentParams` on the
                         // sync branch: `isAsync: shouldRunAsync` is false here (the
                         // async branch returned earlier). The foreground
@@ -2450,6 +2471,7 @@ impl crate::tool::ToolCall for AgentTool {
                         use_exact_tools,
                         allowed_tools: None,
                         worktree_path: worktree_path_for_run.as_deref(),
+                        cwd_registration: Some(cwd_registration),
                         parent_tool_use_id: Some(&request.tool_use_id),
                         on_progress,
                         background_task_id: foreground_background_task_id.as_deref(),
@@ -2493,7 +2515,7 @@ impl crate::tool::ToolCall for AgentTool {
                             // ordinary foreground completion runs the handoff
                             // classifier and prepends its warning to the content the
                             // model receives.
-                            apply_foreground_handoff_classifier(&mut completed, &run_context).await;
+                            apply_foreground_handoff_classifier(&mut completed, context).await;
                             crate::tool::ToolResult {
                                 data: crate::tool::ToolOutput::Agent(AgentOutput {
                                     status: "completed".to_string(),
@@ -2534,8 +2556,9 @@ impl crate::tool::ToolCall for AgentTool {
                                 prompt,
                                 input_string(args, "description").unwrap_or("agent task"),
                                 model_override,
-                                &run_context,
+                                context,
                                 worktree_info,
+                                continuation_cwd_override,
                             )
                         }
                         Err(error) => {
@@ -4002,11 +4025,19 @@ mod tests {
     // The tests below drive real agent runs — AgentTool's sync and async
     // branches, the backgrounded continuation, resume — against a local
     // stand-in for the Messages endpoint, and read what the agent's tools saw
-    // through two channels: Bash `pwd` (the spawn directory, which comes from
-    // `ToolUseContext.cwd_override`) and the `CwdProbe` test tool (the
-    // `utils::cwd` task-local and agent context, read inside the tool). A
-    // capture missed on the way to a tool also trips the tool-execution
-    // consistency check, which turns into a tool error, never a hang.
+    // through two channels: Bash `pwd` (the spawn directory, which `exec`
+    // reads from `utils::cwd::pwd()` on the Bash tool's own path,
+    // `Shell.ts:218`) and the `CwdProbe` test tool (the `utils::cwd`
+    // task-local, agent context and agent cwd registry entry, read inside the
+    // tool). A capture missed on the way to a tool also trips the
+    // tool-execution consistency check against the registry. These runs take
+    // the non-streaming path (streaming tool execution is off by default),
+    // where the check's debug assertion panics the gate's worker thread or
+    // the query actor itself, and `tool_orchestration.rs`'s
+    // `join().expect` carries a worker's panic into the actor: the actor
+    // dies, its event channel closes and the run ends without the probe's
+    // row, so the test fails rather than hangs. Only the streaming
+    // executor's worker turns that panic into the tool's error result.
 
     const AGENT_CWD_PROMPT: &str = "AGENT_CWD_E2E_PROMPT";
     const AGENT_CWD_BASH_ID: &str = "toolu_agent_cwd_pwd";
@@ -4329,12 +4360,15 @@ mod tests {
     /// subagent's tools run on its query thread or a tool worker, two thread
     /// boundaries below `call`.
     ///
-    /// What each channel proves: Bash `pwd` shows the context field reached
-    /// the tool (Bash's spawn directory comes from it); the probe shows the
-    /// `utils::cwd` task-local and the sync agent context reached it; and the
-    /// tool-execution consistency check guards the task-local for Bash too.
-    /// It does not reach the orchestration gate's worker threads, which only
-    /// the non-streaming path uses (`tool_orchestration` tests cover those).
+    /// What each channel proves: Bash `pwd` shows the `utils::cwd` task-local
+    /// reached Bash's `exec`, which spawns at `pwd()` (`Shell.ts:218`) — the
+    /// only carrier left, so the directory `pwd` prints is the override as the
+    /// Bash call itself saw it; the probe shows the task-local, the sync agent
+    /// context and the agent cwd registry entry reached it; and the
+    /// tool-execution consistency check compares the task-local with that
+    /// entry for Bash too. It does not reach the orchestration gate's worker
+    /// threads, which only the non-streaming path uses (`tool_orchestration`
+    /// tests cover those).
     ///
     /// The explicit-`cwd` arm is used because it needs no git repository; the
     /// worktree arm feeds the same `cwdOverridePath` (pinned by
@@ -4386,6 +4420,14 @@ mod tests {
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0].cwd, agent_cwd);
         assert_eq!(calls[0].agent_id.as_deref(), Some(agent_id.as_str()));
+        // Registered from its own explicit `cwd` while it ran, released after.
+        assert_eq!(
+            (
+                calls[0].registered.as_ref(),
+                crate::utils::cwd::registered_agent_cwd(&agent_id)
+            ),
+            (Some(&agent_cwd), None)
+        );
         assert_eq!(crate::bootstrap::state::get_cwd_state(), fixture.project);
     }
 
@@ -4446,7 +4488,10 @@ mod tests {
     /// - without one, ALS hands the `void` the parent's override, and the
     ///   lifecycle runs there (the snapshot captured before `Handle::spawn`).
     /// Both run as their own agent context. Completion is awaited on each
-    /// run's `<task-notification>`.
+    /// run's `<task-notification>`. The parent's agent cwd registry entry is
+    /// released as soon as the launches return, so the inherited child's
+    /// expectation has to have been taken at its launch, as ALS is at the
+    /// `void`, not when its detached run starts.
     #[tokio::test]
     async fn background_agents_run_their_tools_in_their_own_or_the_inherited_directory() {
         use crate::tool::ToolCall;
@@ -4456,9 +4501,13 @@ mod tests {
         let parent_cwd = fixture.dir("parent-cwd");
         let explicit_cwd = fixture.dir("explicit-cwd");
         let queue_changes = crate::utils::message_queue_manager::subscribe_to_command_queue();
+        // The parent agent's own tool context and its registry entry, as its
+        // run would have made them.
         let parent_context = fixture
             .context()
-            .with_cwd_override(Some(parent_cwd.clone()));
+            .with_agent_id(Some("aparent0000000001".to_string()));
+        let parent_registration =
+            crate::utils::cwd::register_agent_cwd("aparent0000000001", Some(&parent_cwd), None);
         let explicit_request = fixture.agent_request(serde_json::json!({
             "run_in_background": true,
             "cwd": explicit_cwd.display().to_string(),
@@ -4502,6 +4551,11 @@ mod tests {
                 })
             })
             .await;
+        // The parent's run ends as soon as both launches have returned,
+        // whether or not the children have started: CC's ALS was captured at
+        // the `void`, so the inherited child keeps the parent's directory and
+        // the expectation that goes with it.
+        drop(parent_registration);
         for id in [&explicit_id, &inherited_id] {
             let notification = wait_for_task_notification(&queue_changes, id).await;
             assert!(
@@ -4510,23 +4564,30 @@ mod tests {
             );
         }
 
+        // What each agent's tool saw, next to what the agent cwd registry
+        // expected of it: its own override, or the parent's inherited one.
         let calls = fixture.probe_calls();
         let seen_by = |id: &str| {
             calls
                 .iter()
                 .filter(|row| row.agent_id.as_deref() == Some(id))
-                .map(|row| row.cwd.clone())
+                .map(|row| (row.cwd.clone(), row.registered.clone()))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             seen_by(&explicit_id),
-            vec![explicit_cwd.clone()],
+            vec![(explicit_cwd.clone(), Some(explicit_cwd.clone()))],
             "{calls:?}"
         );
         assert_eq!(
             seen_by(&inherited_id),
-            vec![parent_cwd.clone()],
+            vec![(parent_cwd.clone(), Some(parent_cwd.clone()))],
             "{calls:?}"
+        );
+        // Both runs have ended, so their entries are gone.
+        assert_eq!(
+            [&explicit_id, &inherited_id].map(|id| crate::utils::cwd::registered_agent_cwd(id)),
+            [None, None]
         );
         let bash = fixture.bash_results();
         for dir in [&explicit_cwd, &parent_cwd] {
@@ -4589,7 +4650,13 @@ mod tests {
         for call in &calls {
             assert_eq!(call.cwd, agent_cwd);
             assert_eq!(call.agent_id.as_deref(), Some(agent_id.as_str()));
+            // The agent cwd registry expects the agent's directory in the
+            // foreground run and in the continuation, which holds an entry of
+            // its own outliving the foreground run's `wrap_with_cwd`.
+            assert_eq!(call.registered.as_ref(), Some(&agent_cwd));
         }
+        // Released once the continuation has ended.
+        assert_eq!(crate::utils::cwd::registered_agent_cwd(&agent_id), None);
         let (foreground, continuation) = (
             calls[0]
                 .agent_store
@@ -4703,6 +4770,14 @@ mod tests {
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0].cwd, worktree);
         assert_eq!(calls[0].agent_id.as_deref(), Some(agent_id.as_str()));
+        // Registered from the restored worktree while it ran, released after.
+        assert_eq!(
+            (
+                calls[0].registered.as_ref(),
+                crate::utils::cwd::registered_agent_cwd(&agent_id)
+            ),
+            (Some(&worktree), None)
+        );
         let bash = fixture.bash_results();
         assert!(
             bash.iter()
@@ -4729,9 +4804,13 @@ mod tests {
         let _no_background = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
         let fixture = AgentCwdFixture::start(false).await;
         let parent_cwd = fixture.dir("parent-cwd");
+        // The parent agent's own tool context and its registry entry, as its
+        // run would have made them.
         let parent_context = fixture
             .context()
-            .with_cwd_override(Some(parent_cwd.clone()));
+            .with_agent_id(Some("aparent0000000002".to_string()));
+        let _parent_registration =
+            crate::utils::cwd::register_agent_cwd("aparent0000000002", Some(&parent_cwd), None);
         let request = fixture.agent_request(serde_json::json!({}));
         let parent = crate::utils::agent_context::subagent_spawn_context(
             "aparent0000000002",
@@ -4770,6 +4849,15 @@ mod tests {
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0].agent_id.as_deref(), Some(child_id.as_str()));
         assert_eq!(calls[0].cwd, parent_cwd);
+        // The child has no override of its own and inherits the parent's
+        // expectation, released when its run ended.
+        assert_eq!(
+            (
+                calls[0].registered.clone(),
+                crate::utils::cwd::registered_agent_cwd(&child_id)
+            ),
+            (Some(parent_cwd.clone()), None)
+        );
         assert!(
             !calls[0]
                 .agent_store
@@ -4778,6 +4866,126 @@ mod tests {
                 .is_same_object(&parent_store)
         );
         assert_eq!(parent_after.as_deref(), Some("aparent0000000002"));
+    }
+
+    /// An in-process teammate started by an agent: CC `inProcessRunner.ts:1549`
+    /// `void runInProcessTeammate(config)` keeps the spawning call's ALS, so
+    /// with no override of its own every teammate turn runs in the spawner's
+    /// directory. The teammate's lifetime identity is registered with the
+    /// spawner's expectation at the start, and each turn's run — under a
+    /// fresh id (`runAgent.ts:347`) — inherits it from that identity.
+    ///
+    /// The turn's model answers the prompt with Bash `pwd` and the probe;
+    /// the request that carries their results back is the event the test
+    /// waits on. The teammate then idles on its mailbox until it is aborted.
+    #[tokio::test]
+    async fn in_process_teammate_turns_run_in_the_spawning_agents_directory() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let mut fixture = AgentCwdFixture::start(false).await;
+        let spawner_cwd = fixture.dir("spawner-cwd");
+        // The spawning agent's own tool context and its registry entry, as
+        // its run would have made them. The teammate turns get the leader's
+        // tool pool (`inProcessRunner.ts` `availableTools:
+        // toolUseContext.options.tools`), so the probe goes there.
+        let mut spawner_context = fixture
+            .context()
+            .with_agent_id(Some("aspawner000000001".to_string()));
+        let _spawner_registration =
+            crate::utils::cwd::register_agent_cwd("aspawner000000001", Some(&spawner_cwd), None);
+        spawner_context.tools = crate::tools::get_tools(&spawner_context.tool_permission_context);
+        spawner_context
+            .tools
+            .push(crate::services::tools::tool_execution::cwd_probe_agent_tool());
+        let team_name = format!("cwd-team-{}", uuid::Uuid::new_v4().simple());
+        let identity = crate::tasks::in_process_teammate_task::TeammateIdentity {
+            agent_id: format!("cwd-mate@{team_name}"),
+            agent_name: "cwd-mate".to_string(),
+            team_name: team_name.clone(),
+            color: None,
+            plan_mode_required: false,
+            parent_session_id: crate::bootstrap::state::get_session_id().to_string(),
+        };
+        let abort_controller = crate::tool::AbortController::default();
+        let teammate_context = crate::utils::teammate_context::create_teammate_context(
+            crate::utils::teammate_context::CreateTeammateContextConfig {
+                agent_id: identity.agent_id.clone(),
+                agent_name: identity.agent_name.clone(),
+                team_name: identity.team_name.clone(),
+                color: None,
+                plan_mode_required: false,
+                parent_session_id: identity.parent_session_id.clone(),
+                abort_controller: abort_controller.clone(),
+            },
+        );
+        let config = crate::utils::swarm::in_process_runner::InProcessRunnerConfig {
+            identity: identity.clone(),
+            task_id: format!("t-{}", uuid::Uuid::new_v4().simple()),
+            prompt: AGENT_CWD_PROMPT.to_string(),
+            description: Some("agent cwd".to_string()),
+            model: Some("claude-sonnet-4-6".to_string()),
+            allowed_tools: None,
+            agent_definition: None,
+            teammate_context,
+            tool_use_context: spawner_context,
+            abort_controller: abort_controller.clone(),
+            invoking_request_id: None,
+        };
+
+        crate::utils::cwd::run_with_cwd_override(spawner_cwd.clone(), async {
+            crate::utils::swarm::in_process_runner::start_in_process_teammate(config)
+        })
+        .await
+        .unwrap();
+        let tool_results = loop {
+            let body = fixture
+                .bodies
+                .recv()
+                .await
+                .expect("the model stand-in stays up");
+            let results = body["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|message| message["content"].as_array().into_iter().flatten())
+                .filter(|block| block["type"] == "tool_result")
+                .map(|block| (block["tool_use_id"].clone(), block["content"].to_string()))
+                .collect::<Vec<_>>();
+            if results
+                .iter()
+                .any(|(id, _)| *id == serde_json::json!(AGENT_CWD_PROBE_ID))
+            {
+                break results;
+            }
+        };
+        let identity_registered = crate::utils::cwd::registered_agent_cwd(&identity.agent_id);
+        abort_controller.abort();
+
+        // The probe's agent context is the teammate's lifetime one
+        // (`inProcessRunner.ts:909-921`); its registry entry is looked up by
+        // the turn's own id on the tool context.
+        let calls = fixture.probe_calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            (
+                calls[0].agent_id.clone(),
+                calls[0].cwd.clone(),
+                calls[0].registered.clone(),
+                identity_registered
+            ),
+            (
+                Some(identity.agent_id.clone()),
+                spawner_cwd.clone(),
+                Some(spawner_cwd.clone()),
+                Some(spawner_cwd.clone())
+            )
+        );
+        assert!(
+            tool_results.iter().any(|(id, content)| {
+                *id == serde_json::json!(AGENT_CWD_BASH_ID)
+                    && content.contains(&spawner_cwd.display().to_string())
+            }),
+            "{tool_results:?}"
+        );
     }
 
     #[test]

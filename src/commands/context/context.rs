@@ -33,7 +33,7 @@ pub fn collect_context_data(request: &ContextCommandRequest) -> ContextData {
         .clone()
         .unwrap_or_else(crate::utils::model::model::get_main_loop_model);
     // CC `analyzeContext.ts:529` `getSlashCommandInfo(getCwd())`.
-    let cwd = request.context.effective_cwd();
+    let cwd = crate::utils::cwd::get_cwd();
 
     analyze_context_usage(AnalyzeContextUsageInput {
         messages: &compacted,

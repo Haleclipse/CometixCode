@@ -75,7 +75,6 @@ pub struct RunAgentOverride<'a> {
     pub agent_id: Option<&'a str>,
 }
 
-#[derive(Clone)]
 pub struct RunAgentInput<'a> {
     pub agent_definition: &'a AgentDefinition,
     pub prompt: &'a str,
@@ -152,6 +151,21 @@ pub struct RunAgentInput<'a> {
     /// Maps to CC `tools/AgentTool/runAgent.ts` `worktreePath`: metadata records the isolated
     /// worktree path separately from generic cwd overrides.
     pub worktree_path: Option<&'a str>,
+    /// Rust-only, no `runAgent` parameter in CC: this run's entry in the
+    /// agent cwd registry (`utils::cwd::register_agent_cwd`), the reference
+    /// the tool-execution consistency check compares the task-local with,
+    /// held until the run returns, unwinds or is dropped. It is never read as
+    /// a working directory, which inside the run is `utils::cwd::get_cwd()`.
+    ///
+    /// Callers with a `cwdOverridePath` of their own (`AgentTool.tsx:915`
+    /// `cwd ?? worktreeInfo?.worktreePath`, `resumeAgent.ts:227` the restored
+    /// worktree path) or that hand the run to a detached task register it
+    /// where they derive it and pass the guard: AgentTool's sync branch, its
+    /// background launch, the backgrounded continuation and resume. `None`
+    /// makes `run_agent` register the run itself, with no override of its
+    /// own, as derived from `context` — SkillTool forks and in-process
+    /// teammate turns, whose deriving agent is still on the call chain.
+    pub(crate) cwd_registration: Option<crate::utils::cwd::AgentCwdRegistration>,
     // #156: the former `can_use_tool`/`parent_message` params are DELETED, not
     // moved. The two cases are different and both matter:
     //
@@ -704,7 +718,7 @@ fn effective_agent_effort(
         .or_else(|| context.effort_value.clone())
 }
 
-pub async fn run_agent(input: RunAgentInput<'_>) -> anyhow::Result<RunAgentOutcome> {
+pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentOutcome> {
     let start = Instant::now();
     // Maps to CC `runAgent.ts:347` `override?.agentId ? override.agentId :
     // createAgentId()`.
@@ -713,13 +727,25 @@ pub async fn run_agent(input: RunAgentInput<'_>) -> anyhow::Result<RunAgentOutco
         .agent_id
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| create_agent_id(None));
+    // Rust-only: this run's entry in the agent cwd registry, held until the
+    // run returns, unwinds or is dropped — the caller's, or one made here.
+    // `input.context` is the context the agent is derived from, so its
+    // `agent_id` is the deriving agent's (`None` on the main thread); the
+    // run's own tools carry `agent_id`. See `utils::cwd::register_agent_cwd`.
+    let _cwd_registration = match input.cwd_registration.take() {
+        Some(registration) => registration,
+        None => crate::utils::cwd::register_agent_cwd(
+            &agent_id,
+            None,
+            input.context.agent_id.as_deref(),
+        ),
+    };
     // Maps to CC `runAgent.ts:351-353`: route this agent's transcript into a
     // grouping subdirectory if requested. JS-truthy — an empty string does
     // not register.
     if let Some(subdir) = input.transcript_subdir.filter(|subdir| !subdir.is_empty()) {
         crate::utils::session_storage::set_agent_transcript_subdir(&agent_id, subdir);
     }
-    let run_cwd = input.context.effective_cwd();
     // Maps to: CC `runAgent.ts` `writeAgentMetadata(agentId, ...)`.
     // The call lives on the official AgentTool/runAgent data-flow seam and
     // writes under the shared session persistence policy.
@@ -960,13 +986,12 @@ pub async fn run_agent(input: RunAgentInput<'_>) -> anyhow::Result<RunAgentOutco
     // does the parked assistant record that stands in for the live reference
     // CC's write queue holds (`claude.ts:2235-2247`).
     //
-    // `run_cwd` is the stamp, never the route; see
-    // `record_typed_sidechain_transcript` for the worktree split that cost a
-    // resume.
+    // Each write stamps `getCwd()` as it reads at that write, inside this
+    // run's scope, never as the route; see `record_typed_sidechain_transcript`
+    // for the worktree split that cost a resume.
     let mut sidechain = crate::utils::session_storage::SidechainTranscriptRecorder::start(
         &agent_id,
         &prompt_messages,
-        &run_cwd,
     );
 
     let mut agent_mcp =
@@ -1054,7 +1079,6 @@ pub async fn run_agent(input: RunAgentInput<'_>) -> anyhow::Result<RunAgentOutco
     agent_tool_use_context.tool_permission_context = permission_context.clone();
     agent_tool_use_context.resume_restore_stores = input.context.resume_restore_stores.clone();
     agent_tool_use_context.content_replacement_state = agent_content_replacement_state.clone();
-    agent_tool_use_context.cwd_override = input.context.cwd_override.clone();
     agent_tool_use_context.critical_system_reminder_experimental = input
         .agent_definition
         .critical_system_reminder_experimental
@@ -2015,7 +2039,6 @@ pub fn get_agent_system_prompt(
         resolved_agent_model,
         additional_working_directories,
         Some(&enabled_tool_names),
-        &context.effective_cwd(),
     )
 }
 
@@ -2256,6 +2279,7 @@ mod tests {
             use_exact_tools: false,
             allowed_tools: None,
             worktree_path: None,
+            cwd_registration: None,
             parent_tool_use_id: None,
             on_progress: None,
             background_task_id: None,
@@ -2343,9 +2367,12 @@ mod tests {
         );
         agent.system_prompt = Some("Review code.".to_string());
         agent.memory = Some(crate::tools::agent_tool::agent_memory::AgentMemoryScope::Project);
-        let context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let context = ToolUseContext::default();
 
-        let prompt = get_agent_system_prompt(&agent, &context, "claude-sonnet-4-6", &[], &[]);
+        // Built inside the agent's cwd override (`AgentTool.tsx:895-898`).
+        let prompt = crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
+            get_agent_system_prompt(&agent, &context, "claude-sonnet-4-6", &[], &[])
+        });
         let joined = prompt.join("\n");
         assert!(joined.contains("Review code."));
         assert!(joined.contains("Persistent Agent Memory"));
@@ -2366,9 +2393,12 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&cwd).unwrap();
-        let context = ToolUseContext::default().with_cwd_override(Some(cwd.clone()));
+        let context = ToolUseContext::default();
 
-        let prompt = get_agent_system_prompt(&agent, &context, "claude-sonnet-4-6", &[], &[]);
+        // Built inside the agent's cwd override (`AgentTool.tsx:895-898`).
+        let prompt = crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd.clone(), || {
+            get_agent_system_prompt(&agent, &context, "claude-sonnet-4-6", &[], &[])
+        });
         let _ = std::fs::remove_dir_all(&cwd);
 
         assert!(
@@ -2823,8 +2853,14 @@ mod tests {
             AgentDefinitionSource::ProjectSettings,
         );
         agent.skills = Some(vec!["dynamic-audit".to_string()]);
-        let context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
-        let messages = preload_agent_skill_messages(&agent, &context).unwrap();
+        let context = ToolUseContext::default();
+        // Preloaded inside the agent's cwd override, which does not apply to
+        // the skill lookup root.
+        let messages = crate::utils::cwd::CWD_OVERRIDE
+            .sync_scope(root.clone(), || {
+                preload_agent_skill_messages(&agent, &context)
+            })
+            .unwrap();
 
         crate::skills::load_skills_dir::clear_dynamic_skills();
         crate::commands::clear_commands_cache();
@@ -4599,7 +4635,7 @@ mod tests {
         });
         let prompt_uuid = prompt.uuid().to_string();
         let mut sidechain =
-            SidechainTranscriptRecorder::start(agent_id, std::slice::from_ref(&prompt), &cwd);
+            SidechainTranscriptRecorder::start(agent_id, std::slice::from_ref(&prompt));
 
         let stamped = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let handle = crate::query::spawn_query(
@@ -4774,7 +4810,7 @@ mod tests {
 
         let prompt = user("prompt-uuid", "investigate");
         let mut sidechain =
-            SidechainTranscriptRecorder::start(agent_id, std::slice::from_ref(&prompt), &cwd);
+            SidechainTranscriptRecorder::start(agent_id, std::slice::from_ref(&prompt));
 
         // Exactly what the loop sees, in order. Only four of these are
         // recordable in CC.
@@ -4923,16 +4959,22 @@ mod input_contract_tests {
             "This description must never become the system prompt",
             AgentDefinitionSource::ProjectSettings,
         );
-        let context = ToolUseContext::default().with_cwd_override(Some("/tmp".into()));
+        let context = ToolUseContext::default();
+        // Built inside the agent's cwd override (`AgentTool.tsx:895-898`).
+        let in_agent = |build: &dyn Fn() -> SystemPrompt| {
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope("/tmp".into(), build)
+        };
         for original in ["", " \n\t", "A precise instruction."] {
             agent.system_prompt = Some(original.to_string());
-            let prompt = get_agent_system_prompt(
-                &agent,
-                &context,
-                "claude-sonnet-4-6",
-                &["/tmp/second".to_string(), "/tmp/first".to_string()],
-                &[],
-            );
+            let prompt = in_agent(&|| {
+                get_agent_system_prompt(
+                    &agent,
+                    &context,
+                    "claude-sonnet-4-6",
+                    &["/tmp/second".to_string(), "/tmp/first".to_string()],
+                    &[],
+                )
+            });
             assert_eq!(prompt.len(), 3);
             assert_eq!(prompt[0], original);
             assert!(prompt[1].starts_with("Notes:\n"));
@@ -4945,7 +4987,8 @@ mod input_contract_tests {
             assert!(!prompt.iter().any(|part| part.contains(&agent.when_to_use)));
         }
         agent.system_prompt = None;
-        let fallback = get_agent_system_prompt(&agent, &context, "claude-sonnet-4-6", &[], &[]);
+        let fallback =
+            in_agent(&|| get_agent_system_prompt(&agent, &context, "claude-sonnet-4-6", &[], &[]));
         assert_eq!(fallback[0], crate::constants::prompts::DEFAULT_AGENT_PROMPT);
     }
 
@@ -4959,7 +5002,11 @@ mod input_contract_tests {
         let root =
             std::env::temp_dir().join(format!("cometix-agent-input-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        let context = ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let context = ToolUseContext::default();
+        // Built inside the agent's cwd override (`AgentTool.tsx:895-898`).
+        let in_agent = |build: &dyn Fn() -> SystemPrompt| {
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), build)
+        };
         let mut agent =
             AgentDefinition::new("reviewer", "Review", AgentDefinitionSource::ProjectSettings);
         agent.system_prompt = Some("Review carefully.".to_string());
@@ -4969,12 +5016,14 @@ mod input_contract_tests {
             agent.memory.unwrap(),
             &root,
         );
-        let prompt = get_agent_system_prompt(&agent, &context, "claude-sonnet-4-6", &[], &[]);
+        let prompt =
+            in_agent(&|| get_agent_system_prompt(&agent, &context, "claude-sonnet-4-6", &[], &[]));
         assert_eq!(prompt.len(), 3);
         assert_eq!(prompt[0], format!("Review carefully.\n\n{memory}"));
         // The closures that append memory belong only to custom-agent loaders.
         agent.source = AgentDefinitionSource::BuiltIn;
-        let builtin = get_agent_system_prompt(&agent, &context, "claude-sonnet-4-6", &[], &[]);
+        let builtin =
+            in_agent(&|| get_agent_system_prompt(&agent, &context, "claude-sonnet-4-6", &[], &[]));
         assert_eq!(builtin[0], "Review carefully.");
         std::fs::remove_dir_all(&root).unwrap();
         match previous {
@@ -5138,7 +5187,6 @@ mod input_contract_tests {
             };
             let mut context = ToolUseContext::default()
                 .with_app_store(crate::state::store::AppStore::new(initial, None))
-                .with_cwd_override(Some(root.clone()))
                 .with_main_loop_model("claude-sonnet-4-6");
             // with_app_store initially synchronizes the snapshot; deliberately
             // stale it so a fallback to the context copy would fail this oracle.
@@ -5187,6 +5235,7 @@ mod input_contract_tests {
                 transcript_subdir: None,
                 allowed_tools: None,
                 worktree_path: None,
+                cwd_registration: None,
                 parent_tool_use_id: None,
                 on_progress: None,
                 background_task_id: None,
@@ -5195,11 +5244,15 @@ mod input_contract_tests {
                 on_message: None,
                 prompt_messages: None,
             };
-            let outcome =
-                tokio::time::timeout(std::time::Duration::from_secs(15), run_agent(input))
-                    .await
-                    .unwrap()
-                    .unwrap();
+            // The caller runs the agent under its cwd override, as
+            // `wrap_with_cwd` does (`AgentTool.tsx:913-917`).
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                crate::utils::cwd::run_with_cwd_override(root.clone(), run_agent(input)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
             assert!(matches!(outcome, RunAgentOutcome::Completed(_)));
             let body = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
@@ -5391,6 +5444,7 @@ mod input_contract_tests {
                         transcript_subdir: None,
                         allowed_tools: None,
                         worktree_path: None,
+                        cwd_registration: None,
                         parent_tool_use_id: None,
                         on_progress: None,
                         background_task_id: None,

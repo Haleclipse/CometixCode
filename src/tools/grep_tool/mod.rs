@@ -483,7 +483,7 @@ fn grep_output_with_context(
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(crate::bootstrap::state::get_original_cwd);
     // Official `toRelativePath` and deny normalization use `getCwd()`, not the
-    // optional Grep `path` root. `effective_cwd` is that owner in Rust.
+    // optional Grep `path` root; `cwd` is the caller's `get_cwd()` read.
     let project_cwd = search_cwd.clone();
     let absolute_path = match args
         .get("path")
@@ -783,17 +783,15 @@ impl crate::tool::ToolCall for GrepTool {
         })
     }
 
+    /// Maps to: CC `GrepTool.ts:195-197` `getPath({ path }) { return path ||
+    /// getCwd() }`.
     fn get_path(&self, args: &serde_json::Value) -> Option<String> {
         Some(
             args.get("path")
                 .and_then(serde_json::Value::as_str)
                 .filter(|path| !path.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| {
-                    crate::bootstrap::state::get_original_cwd()
-                        .display()
-                        .to_string()
-                }),
+                .unwrap_or_else(|| crate::utils::cwd::get_cwd().display().to_string()),
         )
     }
 
@@ -829,7 +827,7 @@ impl crate::tool::ToolCall for GrepTool {
     fn validate_input(
         &self,
         args: &serde_json::Value,
-        context: &crate::tool::ToolUseContext,
+        _context: &crate::tool::ToolUseContext,
     ) -> crate::tool::ValidationResult {
         let Some(path) = args
             .get("path")
@@ -838,7 +836,8 @@ impl crate::tool::ToolCall for GrepTool {
         else {
             return crate::tool::ValidationResult::Ok;
         };
-        let cwd = context.effective_cwd();
+        // CC `GrepTool.ts:205` `expandPath(path)` and `:217` `getCwd()`.
+        let cwd = crate::utils::cwd::get_cwd();
         let absolute_path = match crate::utils::path::expand_path(path, Some(&cwd)) {
             Ok(path) => path,
             Err(message) => return crate::tool::ValidationResult::Fatal { message },
@@ -886,7 +885,8 @@ impl crate::tool::ToolCall for GrepTool {
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
         let parsed = self.normalize_input(args);
-        let cwd = context.effective_cwd();
+        // CC `GrepTool.ts:196` `getPath`: `path || getCwd()`.
+        let cwd = crate::utils::cwd::get_cwd();
         let path = parsed
             .get("path")
             .and_then(serde_json::Value::as_str)
@@ -911,10 +911,13 @@ impl crate::tool::ToolCall for GrepTool {
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         let args = args.clone();
-        let cwd = context.effective_cwd();
         let abort = context.abort_controller.clone();
         let permission_context = context.tool_permission_context.clone();
         Box::pin(async move {
+            // CC `GrepTool.ts:329` `path ? expandPath(path) : getCwd()` and
+            // `:415` `getCwd()`, read in the tool call; the worker gets the
+            // value.
+            let cwd = crate::utils::cwd::get_cwd();
             let result = tokio::task::spawn_blocking(move || {
                 grep_output_with_context(&args, Some(&cwd), &abort, &permission_context)
             })
@@ -1244,6 +1247,13 @@ mod tests {
             })
         );
         assert_eq!(tool.get_path(&input), Some("src".to_string()));
+        // CC `path || getCwd()`: inside an agent the fallback is its override.
+        assert_eq!(
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope("/worktrees/grep-agent".into(), || {
+                tool.get_path(&serde_json::json!({"pattern": "needle", "path": ""}))
+            }),
+            Some("/worktrees/grep-agent".to_string())
+        );
         assert_eq!(tool.to_auto_classifier_input(&input), "needle in src");
         assert_eq!(
             tool.to_auto_classifier_input(&serde_json::json!({"pattern": "needle"})),
@@ -1268,11 +1278,13 @@ mod tests {
         std::fs::create_dir_all(cwd.join(&suggested_name)).unwrap();
         std::fs::write(cwd.join("file.txt"), "needle").unwrap();
         let cwd = cwd.canonicalize().unwrap();
-        let context = crate::tool::ToolUseContext {
-            cwd_override: Some(cwd.clone()),
-            ..crate::tool::ToolUseContext::default()
-        };
+        let context = crate::tool::ToolUseContext::default();
 
+        // Validated inside an agent whose cwd override is `cwd`.
+        let validate = |input: serde_json::Value| {
+            crate::utils::cwd::CWD_OVERRIDE
+                .sync_scope(cwd.clone(), || GrepTool.validate_input(&input, &context))
+        };
         for input in [
             serde_json::json!({"pattern": "needle"}),
             serde_json::json!({"pattern": "needle", "path": "file.txt"}),
@@ -1280,16 +1292,10 @@ mod tests {
             serde_json::json!({"pattern": "needle", "path": "//server/share"}),
             serde_json::json!({"pattern": "needle", "path": "\\\\server\\share"}),
         ] {
-            assert_eq!(
-                GrepTool.validate_input(&input, &context),
-                crate::tool::ValidationResult::Ok
-            );
+            assert_eq!(validate(input), crate::tool::ValidationResult::Ok);
         }
         assert_eq!(
-            GrepTool.validate_input(
-                &serde_json::json!({"pattern": "needle", "path": "missing"}),
-                &context,
-            ),
+            validate(serde_json::json!({"pattern": "needle", "path": "missing"})),
             crate::tool::ValidationResult::Error {
                 message: format!(
                     "Path does not exist: missing. Note: your current working directory is {}.",
@@ -1300,13 +1306,10 @@ mod tests {
         );
         let mistaken = cwd.parent().unwrap().join(&suggested_name);
         assert_eq!(
-            GrepTool.validate_input(
-                &serde_json::json!({
-                    "pattern": "needle",
-                    "path": mistaken.display().to_string()
-                }),
-                &context,
-            ),
+            validate(serde_json::json!({
+                "pattern": "needle",
+                "path": mistaken.display().to_string()
+            })),
             crate::tool::ValidationResult::Error {
                 message: format!(
                     "Path does not exist: {}. Note: your current working directory is {}. Did you mean {}?",
@@ -1318,10 +1321,7 @@ mod tests {
             }
         );
         assert_eq!(
-            GrepTool.validate_input(
-                &serde_json::json!({"pattern": "needle", "path": "bad\0path"}),
-                &context,
-            ),
+            validate(serde_json::json!({"pattern": "needle", "path": "bad\0path"})),
             crate::tool::ValidationResult::Fatal {
                 message: "Path contains null bytes".to_string(),
             }
@@ -1345,12 +1345,10 @@ mod tests {
         ));
         std::fs::create_dir_all(root.join("blocked")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        // CC filesystem.ts:667-674 authorizes original cwd; the symlink target stays outside.
+        // CC filesystem.ts:667-674 authorizes original cwd; the symlink target
+        // stays outside. The main thread's cwd is the pinned project directory.
         let _project = PinnedProjectDir::at(&root);
-        let mut context = crate::tool::ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..crate::tool::ToolUseContext::default()
-        };
+        let mut context = crate::tool::ToolUseContext::default();
         assert!(matches!(
             GrepTool.check_permissions(&serde_json::json!({"pattern": "x"}), &context),
             PermissionResult::Allow { .. }
@@ -1413,10 +1411,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
-            let clean_context = crate::tool::ToolUseContext {
-                cwd_override: Some(root.clone()),
-                ..crate::tool::ToolUseContext::default()
-            };
+            let clean_context = crate::tool::ToolUseContext::default();
             assert!(matches!(
                 GrepTool.check_permissions(
                     &serde_json::json!({"pattern": "x", "path": "linked"}),
@@ -1864,10 +1859,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.txt"), "needle\n").unwrap();
-        let context = crate::tool::ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..crate::tool::ToolUseContext::default()
-        };
+        let context = crate::tool::ToolUseContext::default();
         let request = crate::utils::permissions::permissions::mock_permission_request(
             "permission-grep",
             "toolu-grep",
@@ -1875,37 +1867,27 @@ mod tests {
             "needle",
             crate::types::permissions::PermissionMode::Default,
         );
-        let usage_error = GrepTool
-            .call(
-                &serde_json::json!({"pattern": "["}),
-                &request,
-                &context,
-                None,
-                None,
-                None,
-            )
-            .await;
+        // Each call runs inside an agent whose cwd override is `root`.
+        let usage_args = serde_json::json!({"pattern": "["});
+        let usage_error = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            GrepTool.call(&usage_args, &request, &context, None, None, None),
+        )
+        .await;
         assert!(matches!(
             usage_error.data,
             crate::tool::ToolOutput::Grep(Output { ref num_files, .. })
                 if num_files == &usize_number(0)
         ));
 
-        let canceled = crate::tool::ToolUseContext {
-            cwd_override: Some(root.clone()),
-            ..crate::tool::ToolUseContext::default()
-        };
+        let canceled = crate::tool::ToolUseContext::default();
         canceled.abort_controller.abort();
-        let canceled_result = GrepTool
-            .call(
-                &serde_json::json!({"pattern": "needle"}),
-                &request,
-                &canceled,
-                None,
-                None,
-                None,
-            )
-            .await;
+        let needle_args = serde_json::json!({"pattern": "needle"});
+        let canceled_result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            GrepTool.call(&needle_args, &request, &canceled, None, None, None),
+        )
+        .await;
         assert!(matches!(
             canceled_result.data,
             crate::tool::ToolOutput::Composed {

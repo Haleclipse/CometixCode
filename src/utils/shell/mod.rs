@@ -216,7 +216,6 @@ pub fn reset_shell_config_for_test() {
 #[derive(Default)]
 pub struct ExecOptions {
     pub timeout: Option<Duration>,
-    pub cwd: Option<PathBuf>,
     pub prevent_cwd_changes: bool,
     pub should_use_sandbox: bool,
     pub should_auto_background: bool,
@@ -274,10 +273,9 @@ pub fn exec(
         )
         .map_err(|error| error.to_string())?;
 
-    // CC `Shell.ts:218` `let cwd = pwd()`. `options.cwd` is the Rust carrier
-    // for an agent's override while it still also lives on the tool-use
-    // context (`docs/CWD_STATE_DESIGN.md` M1c-2 leaves only `utils::cwd`).
-    let mut cwd = options.cwd.unwrap_or_else(crate::utils::cwd::pwd);
+    // CC `Shell.ts:218` `let cwd = pwd()`: inside an agent its override,
+    // otherwise the global cwd state.
+    let mut cwd = crate::utils::cwd::pwd();
     // Recover if the current working directory no longer exists on disk.
     // This can happen when a command deletes its own CWD (e.g., temp dir
     // cleanup). Maps to: CC `Shell.ts:220-237`. The recovery writes the
@@ -879,9 +877,9 @@ mod tests {
             "printf partial; printf err >&2",
             &crate::tool::AbortController::default(),
             ShellType::Bash,
+            // Spawns at `pwd()`, the main thread's cwd state.
             ExecOptions {
                 timeout: Some(Duration::from_secs(2)),
-                cwd: Some(crate::bootstrap::state::get_original_cwd()),
                 ..Default::default()
             },
         )
@@ -1074,9 +1072,9 @@ mod tests {
                         input,
                         &crate::tool::AbortController::default(),
                         ShellType::Bash,
+                        // Spawns at `pwd()`, the cwd state pinned to `root`.
                         ExecOptions {
                             timeout: Some(Duration::from_secs(2)),
-                            cwd: Some(root.clone()),
                             ..Default::default()
                         },
                     )

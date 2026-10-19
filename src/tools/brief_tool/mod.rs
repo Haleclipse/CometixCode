@@ -110,9 +110,11 @@ pub fn user_facing_name() -> &'static str {
 
 fn resolve_attachment_paths(
     input: &serde_json::Value,
-    context: &crate::tool::ToolUseContext,
 ) -> Result<Vec<BriefAttachmentOutput>, String> {
     let mut attachments = Vec::new();
+    // CC `BriefTool/attachments.ts:29` `const cwd = getCwd()`, once before the
+    // loop, for the not-found message.
+    let cwd = crate::utils::cwd::get_cwd();
     for raw_path in input
         .get("attachments")
         .and_then(serde_json::Value::as_array)
@@ -120,17 +122,12 @@ fn resolve_attachment_paths(
         .flatten()
         .filter_map(serde_json::Value::as_str)
     {
-        let path = crate::utils::permissions::path_validation::expand_tilde(raw_path);
-        let path = std::path::PathBuf::from(path);
-        let full_path = if path.is_absolute() {
-            path
-        } else {
-            context.effective_cwd().join(path)
-        };
+        // CC `:31` / `:73` `expandPath(rawPath)`, against `getCwd()`.
+        let full_path = crate::utils::path::expand_path(raw_path, None)?;
         let metadata = std::fs::metadata(&full_path).map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => format!(
                 "Attachment \"{raw_path}\" does not exist. Current working directory: {}.",
-                context.effective_cwd().display()
+                cwd.display()
             ),
             std::io::ErrorKind::PermissionDenied => {
                 format!("Attachment \"{raw_path}\" is not accessible (permission denied).")
@@ -174,7 +171,7 @@ async fn resolve_attachments(
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
 ) -> Result<Vec<BriefAttachmentOutput>, String> {
-    let stated = resolve_attachment_paths(input, context)?;
+    let stated = resolve_attachment_paths(input)?;
     // CC gates the dynamic `./upload.js` import on `feature('BRIDGE_MODE')`
     // (attachments.ts:88) so the upload module stays out of non-bridge builds.
     if !crate::utils::feature_flags::feature_enabled(
@@ -273,9 +270,9 @@ impl crate::tool::ToolCall for BriefTool {
     fn validate_input(
         &self,
         args: &serde_json::Value,
-        context: &crate::tool::ToolUseContext,
+        _context: &crate::tool::ToolUseContext,
     ) -> crate::tool::ValidationResult {
-        match resolve_attachment_paths(args, context) {
+        match resolve_attachment_paths(args) {
             Ok(_) => crate::tool::ValidationResult::ok(),
             Err(error) => crate::tool::ValidationResult::error(error, 1),
         }
@@ -379,26 +376,35 @@ mod tests {
             std::env::temp_dir().join(format!("cometix-brief-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("photo.png"), b"1234").unwrap();
-        let context = crate::tool::ToolUseContext::default().with_cwd_override(Some(root.clone()));
+        let context = crate::tool::ToolUseContext::default();
         let valid = serde_json::json!({
             "message": "done",
             "status": "normal",
-            "attachments": ["photo.png"]
+            "attachments": ["./photo.png"]
         });
-        assert!(super::BriefTool.validate_input(&valid, &context).is_ok());
-        let attachments = super::resolve_attachment_paths(&valid, &context).unwrap();
-        assert_eq!(attachments[0].size, 4);
-        assert!(attachments[0].is_image);
-
         let missing = serde_json::json!({
             "message": "done",
             "status": "normal",
             "attachments": ["missing.txt"]
         });
-        assert!(matches!(
-            super::BriefTool.validate_input(&missing, &context),
-            crate::tool::ValidationResult::Error { error_code: 1, .. }
-        ));
+        // Relative attachments resolve as `expandPath(rawPath)` does
+        // (`attachments.ts:31`, `:73`): against `getCwd()`, here an agent's
+        // override, and normalized.
+        crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
+            assert!(super::BriefTool.validate_input(&valid, &context).is_ok());
+            let attachments = super::resolve_attachment_paths(&valid).unwrap();
+            assert_eq!(
+                attachments[0].path,
+                root.join("photo.png").display().to_string()
+            );
+            assert_eq!(attachments[0].size, 4);
+            assert!(attachments[0].is_image);
+
+            assert!(matches!(
+                super::BriefTool.validate_input(&missing, &context),
+                crate::tool::ValidationResult::Error { error_code: 1, .. }
+            ));
+        });
         let _ = std::fs::remove_dir_all(root);
     }
 

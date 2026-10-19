@@ -1304,14 +1304,6 @@ pub struct ToolUseContext {
     /// Last successfully validated StructuredOutput payload for headless/SDK
     /// result projection. Out-of-band: never enters Anthropic prompt content.
     pub structured_output: Option<serde_json::Value>,
-    /// Maps to CC `utils/cwd.ts#runWithCwdOverride` / `getCwd`: nested agent
-    /// execution can carry an async-context working directory override without
-    /// mutating the process-global cwd. CC has no such field; the override
-    /// lives in the `utils::cwd` task-local, which AgentTool/resume enter
-    /// alongside this field. The two must hold the same value (checked where
-    /// tool execution starts) until `docs/CWD_STATE_DESIGN.md` M1c-2 removes
-    /// the field.
-    pub cwd_override: Option<std::path::PathBuf>,
     /// Maps to official `ToolUseContext.queryTracking`, attached by
     /// `query.ts` once per query-loop iteration and carried into tool
     /// execution, hooks, and analytics.
@@ -1454,7 +1446,6 @@ impl ToolUseContext {
             require_can_use_tool: false,
             preserve_tool_use_results: false,
             structured_output: None,
-            cwd_override: None,
             query_tracking: None,
             tool_permission_context,
             messages: Vec::new(),
@@ -1741,22 +1732,6 @@ impl ToolUseContext {
     pub fn with_agent_id(mut self, agent_id: Option<String>) -> Self {
         self.agent_id = agent_id;
         self
-    }
-
-    pub fn with_cwd_override(mut self, cwd_override: Option<std::path::PathBuf>) -> Self {
-        self.cwd_override = cwd_override;
-        self
-    }
-
-    /// Maps to CC `utils/cwd.ts:26-32` `getCwd` for tool code that holds a
-    /// context: an agent's override, otherwise the global cwd state
-    /// (`crate::utils::cwd::get_cwd`). Inside an agent the field and the
-    /// `utils::cwd` task-local carry the same override; readers move to
-    /// `get_cwd()` when the field goes (`docs/CWD_STATE_DESIGN.md` M1c-2).
-    pub fn effective_cwd(&self) -> std::path::PathBuf {
-        self.cwd_override
-            .clone()
-            .unwrap_or_else(crate::utils::cwd::get_cwd)
     }
 
     pub fn with_query_tracking(mut self, query_tracking: Option<QueryChainTracking>) -> Self {
@@ -2493,30 +2468,6 @@ mod tests {
         TerminalNotificationChannel, TerminalNotificationMethod, TerminalNotificationOptions,
         TerminalNotificationRequest,
     };
-    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
-
-    /// CC `utils/cwd.ts:19-32`: without an agent override `getCwd()` is the
-    /// global cwd state, which a main-thread `cd` moves away from the
-    /// original cwd; an agent's override still wins.
-    #[test]
-    fn effective_cwd_matches_official_cwd_state_fallback_and_override() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let _project = PinnedProjectDir::at("/projects/original");
-        crate::bootstrap::state::set_cwd_state("/projects/original/sub");
-
-        assert_eq!(
-            (
-                ToolUseContext::default().effective_cwd(),
-                ToolUseContext::default()
-                    .with_cwd_override(Some(std::path::PathBuf::from("/worktrees/agent")))
-                    .effective_cwd(),
-            ),
-            (
-                std::path::PathBuf::from("/projects/original/sub"),
-                std::path::PathBuf::from("/worktrees/agent"),
-            )
-        );
-    }
 
     #[test]
     fn source_keyed_permission_context_serde_round_trips_all_eight_sources() {

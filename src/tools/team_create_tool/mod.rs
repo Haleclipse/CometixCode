@@ -124,7 +124,7 @@ pub(crate) fn team_create_output(
         .map(str::to_string)
         .unwrap_or_else(|| crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string());
     // CC `cwd: getCwd()` (:171) — the live shell cwd, not the original cwd.
-    let cwd = context.effective_cwd().display().to_string();
+    let cwd = crate::utils::cwd::get_cwd().display().to_string();
     // CC passes `description` through untouched (:159).
     let description = input
         .get("description")

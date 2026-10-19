@@ -34,7 +34,7 @@ pub(crate) fn build_system_init_message(
     context: &crate::tool::ToolUseContext,
 ) -> serde_json::Value {
     // CC `systemInit.ts:60` `cwd: getCwd()`.
-    let cwd = context.effective_cwd();
+    let cwd = crate::utils::cwd::get_cwd();
     let tools = context
         .tools
         .iter()

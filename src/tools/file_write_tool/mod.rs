@@ -32,12 +32,11 @@ pub(crate) fn resolved_write_destination(path: &Path) -> PathBuf {
 
 fn expected_write_destination(
     request: &crate::types::permissions::PermissionRequest,
-    context: &ToolUseContext,
 ) -> Option<PathBuf> {
     let call_input = request.call_input.as_ref()?;
     let original_path = call_input.get("file_path")?.as_str()?;
-    let observable_original =
-        crate::utils::path::expand_path(original_path, Some(&context.effective_cwd())).ok()?;
+    // `backfillObservableInput`'s `expandPath` (`FileWriteTool.ts:129`).
+    let observable_original = crate::utils::path::expand_path(original_path, None).ok()?;
     let approved_path = request.input.get("file_path")?.as_str()?;
     if Path::new(approved_path) != observable_original {
         // An explicit hook/user path rewrite is authoritative by contract.
@@ -129,8 +128,10 @@ impl FileWriteInput {
         })
     }
 
-    fn full_path(&self, context: &ToolUseContext) -> Result<PathBuf, String> {
-        crate::utils::path::expand_path(&self.file_path, Some(&context.effective_cwd()))
+    /// CC `expandPath(file_path)` (`FileWriteTool.ts:129`, `:154`, `:229`),
+    /// against `getCwd()`.
+    fn full_path(&self) -> Result<PathBuf, String> {
+        crate::utils::path::expand_path(&self.file_path, None)
     }
 }
 
@@ -143,7 +144,7 @@ fn validation_error(message: impl Into<String>, error_code: i32) -> ValidationRe
 
 /// Maps to CC `FileWriteTool.validateInput(...)`.
 fn validate_write_input(input: &FileWriteInput, context: &ToolUseContext) -> ValidationResult {
-    let full_path = match input.full_path(context) {
+    let full_path = match input.full_path() {
         Ok(path) => path,
         Err(error) => return validation_error(error, 1),
     };
@@ -162,7 +163,7 @@ fn validate_write_input(input: &FileWriteInput, context: &ToolUseContext) -> Val
         &context.tool_permission_context,
         crate::utils::permissions::filesystem::FilePermissionType::Edit,
         crate::types::permissions::PermissionBehavior::Deny,
-        &context.effective_cwd(),
+        &crate::utils::cwd::get_cwd(),
     )
     .is_some()
     {
@@ -351,12 +352,12 @@ impl ToolCall for FileWriteTool {
     fn backfill_observable_input(
         &self,
         args: &serde_json::Value,
-        context: &ToolUseContext,
+        _context: &ToolUseContext,
     ) -> serde_json::Value {
         let Ok(input) = FileWriteInput::from_args(args) else {
             return args.clone();
         };
-        let Ok(full_path) = input.full_path(context) else {
+        let Ok(full_path) = input.full_path() else {
             return args.clone();
         };
         let mut observable = args.clone();
@@ -386,7 +387,7 @@ impl ToolCall for FileWriteTool {
         context: &ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
         let path = FileWriteInput::from_args(args)
-            .and_then(|input| input.full_path(context))
+            .and_then(|input| input.full_path())
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| {
                 args.get("file_path")
@@ -398,7 +399,7 @@ impl ToolCall for FileWriteTool {
             &path,
             args,
             &context.tool_permission_context,
-            &context.effective_cwd(),
+            &crate::utils::cwd::get_cwd(),
         )
     }
 
@@ -441,7 +442,7 @@ impl ToolCall for FileWriteTool {
                 Ok(input) => input,
                 Err(error) => return make_error(error, start),
             };
-            let full_path = match input.full_path(context) {
+            let full_path = match input.full_path() {
                 Ok(path) => path,
                 Err(error) => return make_error(error, start),
             };
@@ -457,7 +458,8 @@ impl ToolCall for FileWriteTool {
             }
 
             let touched_paths = [full_path.clone()];
-            let cwd = context.effective_cwd();
+            // CC `FileWriteTool.ts:233` `const cwd = getCwd()`.
+            let cwd = crate::utils::cwd::get_cwd();
             let skill_dirs = crate::skills::load_skills_dir::discover_skill_dirs_for_paths(
                 &touched_paths,
                 &cwd,
@@ -489,7 +491,7 @@ impl ToolCall for FileWriteTool {
             // swaps cannot redirect mkdir, history, freshness, or atomic
             // replacement to a different path after approval.
             let write_target = resolved_write_destination(&full_path);
-            if expected_write_destination(request, context)
+            if expected_write_destination(request)
                 .is_some_and(|expected| expected != write_target)
             {
                 return make_error_after_discovery(
@@ -1339,12 +1341,14 @@ mod tests {
         ]);
         let path = root.join("new.txt");
         let request = request(&path, "one\ntwo\n");
-        let mut context = ToolUseContext::default();
-        context.cwd_override = Some(root.clone());
+        let context = ToolUseContext::default();
 
-        let result = FileWriteTool
-            .call(&request.input, &request, &context, None, None, None)
-            .await;
+        // Written inside an agent whose cwd override is the repository.
+        let result = crate::utils::cwd::run_with_cwd_override(
+            root.clone(),
+            FileWriteTool.call(&request.input, &request, &context, None, None, None),
+        )
+        .await;
         let ToolOutput::Write(output) = result.data else {
             panic!("expected successful Write")
         };
@@ -1485,10 +1489,9 @@ mod tests {
     }
 
     #[test]
-    fn relative_permission_rules_use_tool_context_cwd_override() {
+    fn relative_permission_rules_use_the_agents_cwd_override() {
         let root = std::env::temp_dir().join("cometix-write-permission-cwd");
         let mut context = ToolUseContext::default();
-        context.cwd_override = Some(root);
         context.tool_permission_context.always_deny_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![PermissionRuleValue::new(
@@ -1500,8 +1503,11 @@ mod tests {
             "file_path": "nested/file.txt",
             "content": "blocked"
         });
+        // Validated inside an agent whose cwd override is `root`.
+        let validation = crate::utils::cwd::CWD_OVERRIDE
+            .sync_scope(root, || FileWriteTool.validate_input(&input, &context));
         assert!(matches!(
-            FileWriteTool.validate_input(&input, &context),
+            validation,
             ValidationResult::Error { error_code: 1, .. }
         ));
     }
@@ -1509,10 +1515,11 @@ mod tests {
     #[test]
     fn backfill_expands_only_the_observable_clone() {
         let root = std::env::temp_dir().join("cometix-write-backfill");
-        let mut context = ToolUseContext::default();
-        context.cwd_override = Some(root.clone());
+        let context = ToolUseContext::default();
         let original = serde_json::json!({"file_path": "nested.txt", "content": "x"});
-        let observable = FileWriteTool.backfill_observable_input(&original, &context);
+        let observable = crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
+            FileWriteTool.backfill_observable_input(&original, &context)
+        });
         assert_eq!(original["file_path"], "nested.txt");
         assert_eq!(
             observable["file_path"],

@@ -216,13 +216,10 @@ pub fn build_post_compact_messages(result: &CompactionResult) -> Vec<Message> {
     messages
 }
 
-fn normalized_compact_path(
-    path: &str,
-    context: &crate::tool::ToolUseContext,
-) -> std::path::PathBuf {
+fn normalized_compact_path(path: &str) -> std::path::PathBuf {
     // CC `compact.ts:1650` `expandPath(input.file_path)`: the base is
     // `getCwd()`, as for the FileRead call it dedups against.
-    let base = context.effective_cwd();
+    let base = crate::utils::cwd::get_cwd();
     crate::utils::path::expand_path(path, Some(&base)).unwrap_or_else(|_| base.join(path.trim()))
 }
 
@@ -230,7 +227,6 @@ fn normalized_compact_path(
 /// `collectReadToolFilePaths(...)`.
 fn collect_read_tool_file_paths(
     messages: &[Message],
-    context: &crate::tool::ToolUseContext,
 ) -> std::collections::HashSet<std::path::PathBuf> {
     let stub_ids = messages
         .iter()
@@ -270,7 +266,7 @@ fn collect_read_tool_file_paths(
             }
             _ => None,
         })
-        .map(|path| normalized_compact_path(path, context))
+        .map(normalized_compact_path)
         .collect()
 }
 
@@ -278,13 +274,12 @@ fn should_exclude_from_post_compact_restore(
     filename: &str,
     context: &crate::tool::ToolUseContext,
 ) -> bool {
-    let normalized = normalized_compact_path(filename, context);
+    let normalized = normalized_compact_path(filename);
     if normalized
         == normalized_compact_path(
             &crate::utils::plans::get_plan_file_path(context.agent_id.as_deref())
                 .display()
                 .to_string(),
-            context,
         )
     {
         return true;
@@ -292,7 +287,7 @@ fn should_exclude_from_post_compact_restore(
     ["Managed", "User", "Project", "Local", "AutoMem", "TeamMem"]
         .into_iter()
         .map(crate::utils::config::get_memory_path)
-        .map(|path| normalized_compact_path(&path.display().to_string(), context))
+        .map(|path| normalized_compact_path(&path.display().to_string()))
         .any(|path| path == normalized)
 }
 
@@ -304,13 +299,12 @@ pub async fn create_post_compact_file_attachments(
     max_files: usize,
     preserved_messages: &[Message],
 ) -> Vec<AttachmentMessage> {
-    let preserved_paths = collect_read_tool_file_paths(preserved_messages, tool_use_context);
+    let preserved_paths = collect_read_tool_file_paths(preserved_messages);
     let mut recent_files = read_file_state
         .iter()
         .filter(|entry| {
             !should_exclude_from_post_compact_restore(&entry.path, tool_use_context)
-                && !preserved_paths
-                    .contains(&normalized_compact_path(&entry.path, tool_use_context))
+                && !preserved_paths.contains(&normalized_compact_path(&entry.path))
         })
         .collect::<Vec<_>>();
     recent_files.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_ms.unwrap_or_default()));
@@ -555,7 +549,7 @@ fn compact_hook_context(
         .display()
         .to_string(),
         // CC `hooks.ts:323` `createBaseHookInput`: `cwd: getCwd()`.
-        cwd: context.effective_cwd().display().to_string(),
+        cwd: crate::utils::cwd::get_cwd().display().to_string(),
         permission_mode: Some(
             crate::utils::permissions::permission_mode::permission_mode_internal_name(
                 permission_mode,
@@ -1721,8 +1715,7 @@ mod tests {
             stop_reason: None,
             usage: None,
         })];
-        let mut context =
-            crate::tool::ToolUseContext::default().with_cwd_override(Some(temp.0.clone()));
+        let mut context = crate::tool::ToolUseContext::default();
         let authoritative_cache = context.read_file_state.clone();
         let authoritative_nested = context
             .nested_memory_attachment_triggers
@@ -1732,11 +1725,15 @@ mod tests {
         let authoritative_dynamic = context.dynamic_skill_dir_triggers.as_ref().unwrap().clone();
         context.read_file_state.clear();
 
-        let attachments = create_post_compact_file_attachments(
-            &read_state,
-            &mut context,
-            POST_COMPACT_MAX_FILES_TO_RESTORE,
-            &preserved,
+        // An agent's compaction, inside its cwd override.
+        let attachments = crate::utils::cwd::run_with_cwd_override(
+            temp.0.clone(),
+            create_post_compact_file_attachments(
+                &read_state,
+                &mut context,
+                POST_COMPACT_MAX_FILES_TO_RESTORE,
+                &preserved,
+            ),
         )
         .await;
 

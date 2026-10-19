@@ -731,8 +731,20 @@ pub fn start_in_process_teammate(config: InProcessRunnerConfig) -> Result<(), St
     // `runWithTeammateContext` / `runWithAgentContext` scopes (`:1160-1161`),
     // which shadow the spawner's. The process-runtime task starts with no
     // store, so carry them (PORTING A5).
+    //
+    // Rust-only: the teammate's lifetime identity in the agent cwd registry,
+    // derived here from the spawner — whose context `tool_use_context` is,
+    // and who is still registered — and held for as long as the runner
+    // lives; each turn's run registers under its own id from this one. See
+    // `utils::cwd::register_agent_cwd`.
+    let cwd_registration = crate::utils::cwd::register_agent_cwd(
+        &config.identity.agent_id,
+        None,
+        config.tool_use_context.agent_id.as_deref(),
+    );
     handle.spawn(
         crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
+            let _cwd_registration = cwd_registration;
             if let Err(error) = run_in_process_teammate(config).await {
                 tracing::warn!(error = %error, "in-process teammate runner failed");
             }
@@ -1418,6 +1430,11 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
                         use_exact_tools: false,
                         allowed_tools: allowed_tools.as_deref(),
                         worktree_path: None,
+                        // No override of its own: a teammate inherits its
+                        // spawner's through ALS (`:1549` `void`), so the run
+                        // registers itself as derived from the lifetime
+                        // identity on `tool_use_context`.
+                        cwd_registration: None,
                         // #156: no canUseTool param — CC `inProcessRunner.ts:1179`
                         // hands `createInProcessCanUseTool(...)` into runAgent so
                         // `query()` threads it to the child's tool execution; this

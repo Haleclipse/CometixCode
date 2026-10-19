@@ -283,6 +283,9 @@ where
     }
     let start_time = now_ms();
     let overlay = overlay_path(&id);
+    // CC `speculation.ts:426` `const cwd = getCwdState()`: the global cwd,
+    // read before the overlay directory is created.
+    let callback_cwd = crate::bootstrap::state::get_cwd_state();
     if tokio::fs::create_dir_all(&overlay).await.is_err() {
         return Ok(());
     }
@@ -309,7 +312,6 @@ where
     let callback_id = id.clone();
     let callback_abort = abort_controller.clone();
     let callback_overlay = overlay.clone();
-    let callback_cwd = root_context.effective_cwd();
     let callback_written_paths = written_paths.clone();
     let can_use_tool = CanUseToolCallback::new_async(
         move |tool, input, _context, _assistant, _tool_use_id, _force| {
@@ -678,8 +680,13 @@ pub async fn accept_active_speculation(
     active.abort_controller.abort();
     let overlay = overlay_path(&active.id);
     if clean_message_count > 0 {
-        let _ =
-            copy_overlay_to_main(&overlay, &active.written_paths, &context.effective_cwd()).await;
+        // CC `speculation.ts:740` `copyOverlayToMain(..., getCwdState())`.
+        let _ = copy_overlay_to_main(
+            &overlay,
+            &active.written_paths,
+            &crate::bootstrap::state::get_cwd_state(),
+        )
+        .await;
     }
     safe_remove_overlay(&overlay).await;
     let messages = active
@@ -925,7 +932,7 @@ mod tests {
     use super::*;
     use crate::types::ids::ToolUseId;
     use crate::types::message::{AssistantMessage, StopReason, ToolResult, ToolUseBlock};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     fn active_state(id: &str) -> ActiveSpeculationState {
         ActiveSpeculationState {
@@ -1411,13 +1418,16 @@ mod tests {
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let root = std::env::temp_dir().join(format!("cometix-spec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
+        // Accepted on the main thread, whose cwd is the global state (CC
+        // `speculation.ts:740` `getCwdState()`): move it to `root`, keep the
+        // original cwd.
+        let _pinned = PinnedProjectDir::at(crate::bootstrap::state::get_original_cwd());
+        crate::bootstrap::state::set_cwd_state(&root);
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let context = ToolUseContext::default()
-            .with_app_store(store.clone())
-            .with_cwd_override(Some(root.clone()));
+        let context = ToolUseContext::default().with_app_store(store.clone());
         let cache = Arc::new(CacheSafeParams {
             system_prompt: Vec::new(),
             user_context: Default::default(),

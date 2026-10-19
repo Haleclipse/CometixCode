@@ -296,7 +296,6 @@ impl PowerShellExecutionError {
 pub(crate) fn powershell_output(
     args: &serde_json::Value,
     abort: &crate::tool::AbortController,
-    cwd: Option<&std::path::Path>,
 ) -> Result<PowerShellOutput, PowerShellExecutionError> {
     use crate::types::message::ToolResultStatus;
     use crate::utils::shell::{run_command_streaming, shell_model_content, shell_timeout_ms};
@@ -349,13 +348,9 @@ pub(crate) fn powershell_output(
     };
 
     // CC `PowerShellTool.tsx:943` runs the command through the same
-    // `exec` as Bash, which spawns at `pwd()` (`utils/Shell.ts:218`). `cwd`
-    // is the Rust carrier for an agent's override while it still also lives
-    // on the tool-use context (`docs/CWD_STATE_DESIGN.md` M1c-2 leaves only
-    // `utils::cwd`).
-    let mut cwd = cwd
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(crate::utils::cwd::pwd);
+    // `exec` as Bash, which spawns at `pwd()` (`utils/Shell.ts:218`): inside
+    // an agent its override, otherwise the global cwd state.
+    let mut cwd = crate::utils::cwd::pwd();
     // Recover if the current working directory no longer exists on disk.
     // This can happen when a command deletes its own CWD (e.g., temp dir
     // cleanup). Maps to: CC `Shell.ts:220-237`, the block `shell::exec`
@@ -707,11 +702,7 @@ impl crate::tool::ToolCall for PowerShellTool {
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
-            match powershell_output(
-                args,
-                &context.abort_controller,
-                context.cwd_override.as_deref(),
-            ) {
+            match powershell_output(args, &context.abort_controller) {
                 Ok(output) => crate::tool::ToolResult {
                     data: crate::tool::ToolOutput::PowerShell(output),
                     new_messages: Vec::new(),
@@ -940,7 +931,6 @@ mod tests {
         let worktree = scratch.0.join("sub");
         let _project = crate::utils::test_env::PinnedProjectDir::at(&scratch.0);
         let context = crate::tool::ToolUseContext::default()
-            .with_cwd_override(Some(worktree.clone()))
             .with_agent_id(Some("agent-powershell".to_string()));
 
         let result = futures::executor::block_on(crate::utils::cwd::run_with_cwd_override(

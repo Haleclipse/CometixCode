@@ -604,16 +604,14 @@ fn get_output_efficiency_section() -> String {
 
 /// Maps to: CC `constants/prompts.ts:606-649` `computeEnvInfo(...)`.
 ///
-/// The explicit `cwd` carries the caller's existing `ToolUseContext::effective_cwd`
-/// projection of CC `utils/cwd.ts#getCwd` / `runWithCwdOverride`; no process-wide
-/// chdir is performed while concurrent agents build their prompts. This is the
-/// existing `utils/cwd.ts` / `Tool.ts` transformation in docs/MODULE_MAP.tsv.
-pub fn compute_env_info(
-    model_id: &str,
-    additional_working_directories: &[String],
-    cwd: &std::path::Path,
-) -> String {
-    let is_git = crate::utils::git::get_is_git(cwd);
+/// The working directory is CC's `getCwd()` (`:642`), so an agent building its
+/// prompt inside its cwd override (`AgentTool.tsx:895-898`, "runs inside
+/// wrapWithCwd where getCwd() returns the override path") sees that override.
+/// `getIsGit()` (`:610`) reads `getCwd()` on its first, memoized call
+/// (`utils/git.ts:218-222`); [`crate::utils::git::get_is_git`] takes that
+/// read as its argument.
+pub fn compute_env_info(model_id: &str, additional_working_directories: &[String]) -> String {
+    let is_git = crate::utils::git::get_is_git(&crate::utils::cwd::get_cwd());
     let uname_sr = get_uname_sr();
     // Internal partial seam: utils/undercover.ts:36-43 stays ON while the
     // commitAttribution repo-class cache is unprimed (null). Its transition to
@@ -643,7 +641,7 @@ pub fn compute_env_info(
         .unwrap_or_default();
     format!(
         "Here is useful information about the environment you are running in:\n<env>\nWorking directory: {}\nIs directory a git repo: {}\n{additional_dirs_info}Platform: {}\n{}\nOS Version: {uname_sr}\n</env>\n{model_description}{knowledge_cutoff_message}",
-        cwd.display(),
+        crate::utils::cwd::get_cwd().display(),
         if is_git { "Yes" } else { "No" },
         platform_name(),
         get_shell_info_line()
@@ -652,13 +650,11 @@ pub fn compute_env_info(
 
 /// Maps to: CC `constants/prompts.ts:760-792`
 /// `enhanceSystemPromptWithEnvDetails(...)`.
-/// `cwd` is the same explicit invocation-directory carrier as `compute_env_info`.
 pub fn enhance_system_prompt_with_env_details(
     existing_system_prompt: &[String],
     model: &str,
     additional_working_directories: &[String],
     _enabled_tool_names: Option<&HashSet<String>>,
-    cwd: &std::path::Path,
 ) -> SystemPrompt {
     let notes = "Notes:\n- Agent threads always have their cwd reset between bash calls, as a result please only use absolute file paths.\n- In your final response, share file paths (always absolute, never relative) that are relevant to the task. Include code snippets only when the exact text is load-bearing (e.g., a bug you found, a function signature the caller asked for) — do not recap code you merely read.\n- For clear communication with the user the assistant MUST avoid using emojis.\n- Do not use a colon before tool calls. Text like \"Let me read the file:\" followed by a read tool call should just be \"Let me read the file.\" with a period.";
     // CC :778-783: EXPERIMENTAL_SKILL_SEARCH is disabled by the canonical
@@ -666,7 +662,7 @@ pub fn enhance_system_prompt_with_env_details(
     // tools/DiscoverSkillsTool/prompt.ts are @generated-stub in CC 2.1.88,
     // so neither a tool name nor its enablement policy may be fabricated here.
     // Preserve None versus Some(empty) for enabledToolNames in the signature.
-    let env_info = compute_env_info(model, additional_working_directories, cwd);
+    let env_info = compute_env_info(model, additional_working_directories);
     let mut prompt = existing_system_prompt.to_vec();
     prompt.push(notes.to_string());
     prompt.push(env_info);
@@ -1295,13 +1291,19 @@ mod tests {
             "Custom prompt\nwith trailing space ".to_string(),
         ];
         let tools = HashSet::new();
-        let prompt = enhance_system_prompt_with_env_details(
-            &existing,
-            "unknown-agent-model",
-            &[],
-            Some(&tools),
-            root.path(),
-        );
+        // An agent builds this prompt inside its cwd override
+        // (`AgentTool.tsx:895-898`).
+        let in_agent = |build: &dyn Fn() -> SystemPrompt| {
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.path().to_path_buf(), build)
+        };
+        let prompt = in_agent(&|| {
+            enhance_system_prompt_with_env_details(
+                &existing,
+                "unknown-agent-model",
+                &[],
+                Some(&tools),
+            )
+        });
         // CC constants/prompts.ts:765-769, 785-790: spread keeps empty blocks and
         // exact whitespace, followed by notes and env (skill search is unavailable).
         assert_eq!(&prompt[..2], existing.as_slice());
@@ -1316,17 +1318,15 @@ mod tests {
         );
         assert_eq!(
             prompt[3],
-            compute_env_info("unknown-agent-model", &[], root.path())
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.path().to_path_buf(), || {
+                compute_env_info("unknown-agent-model", &[])
+            })
         );
         assert_eq!(
             prompt,
-            enhance_system_prompt_with_env_details(
-                &existing,
-                "unknown-agent-model",
-                &[],
-                None,
-                root.path(),
-            )
+            in_agent(&|| {
+                enhance_system_prompt_with_env_details(&existing, "unknown-agent-model", &[], None)
+            })
         );
         assert!(!crate::utils::feature_flags::feature_enabled(
             crate::utils::feature_flags::FeatureFlag::ExperimentalSkillSearch,
@@ -1349,7 +1349,9 @@ mod tests {
         let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
         let root = TestDir::new();
         let dirs = vec!["/z-last".to_string(), "/a-first".to_string()];
-        let actual = compute_env_info("claude-sonnet-4-6[1m]", &dirs, root.path());
+        let actual = crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.path().to_path_buf(), || {
+            compute_env_info("claude-sonnet-4-6[1m]", &dirs)
+        });
         let platform = if cfg!(target_os = "macos") {
             "darwin"
         } else if cfg!(target_os = "windows") {
@@ -1386,7 +1388,9 @@ mod tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _shell = EnvVarGuard::set("SHELL", "");
         let root = TestDir::new();
-        let actual = compute_env_info("deployment-private", &[], root.path());
+        let actual = crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.path().to_path_buf(), || {
+            compute_env_info("deployment-private", &[])
+        });
         // CC constants/prompts.ts:627, 630-638, 733: no empty dirs/cutoff; JS ||
         // treats an empty SHELL as unknown (rather than producing a bare heading).
         assert!(actual.contains("\nShell: unknown"));
@@ -1406,7 +1410,9 @@ mod tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _foundry = EnvVarGuard::set("CLAUDE_CODE_USE_FOUNDRY", "1");
         let root = TestDir::new();
-        let actual = compute_env_info("claude-opus-4-6", &[], root.path());
+        let actual = crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.path().to_path_buf(), || {
+            compute_env_info("claude-opus-4-6", &[])
+        });
         // CC utils/model/model.ts:571-574 declines deployment marketing labels.
         assert!(!actual.contains("model named"));
         if !crate::utils::build_profile::has_internal_capability(

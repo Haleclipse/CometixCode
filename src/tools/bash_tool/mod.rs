@@ -502,10 +502,8 @@ async fn apply_simulated_sed_edit(
     if !crate::utils::session_storage::is_session_write_enabled() {
         return Err(crate::tools::shared::write_gate::SED_EDIT_DISABLED_ERROR.to_string());
     }
-    let path = crate::utils::path::expand_path(
-        &simulated.file_path,
-        Some(context.effective_cwd().as_path()),
-    )?;
+    // CC `BashTool.tsx:585` `expandPath(filePath)`, against `getCwd()`.
+    let path = crate::utils::path::expand_path(&simulated.file_path, None)?;
     let fs = crate::utils::fs_operations::get_fs_implementation();
     let encoding = crate::utils::file::detect_file_encoding(&path);
     let original = match fs.read_file(&path, encoding.into()).await {
@@ -695,7 +693,6 @@ fn run_shell_command(
         ShellType::Bash,
         crate::utils::shell::ExecOptions {
             timeout: Some(std::time::Duration::from_millis(timeout_ms)),
-            cwd: Some(context.effective_cwd()),
             prevent_cwd_changes: context.agent_id.is_some(),
             should_use_sandbox: use_sandbox,
             should_auto_background,
@@ -1237,7 +1234,10 @@ impl crate::tool::ToolCall for BashTool {
                 ),
             };
         }
-        let cwd = context.effective_cwd();
+        // CC `bashToolHasPermission` reads `getCwd()` where it needs the
+        // working directory (e.g. `bashPermissions.ts:2278`); `cwd` stands
+        // for those reads.
+        let cwd = crate::utils::cwd::get_cwd();
         if let Some(commands) = ast_commands.as_deref() {
             return bash_permissions::bash_tool_has_permission_from_ast(
                 command,
@@ -2421,11 +2421,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let args = serde_json::json!({"command": "pwd -P"});
 
-        let context = crate::tool::ToolUseContext::default()
-            .with_cwd_override(Some(dir.clone()))
-            .with_agent_id(Some("test-agent".to_string()));
-        let output =
-            bash_output(&args, &context, None, None).expect("bash command runs under cwd override");
+        let context =
+            crate::tool::ToolUseContext::default().with_agent_id(Some("test-agent".to_string()));
+        // `exec` spawns at `pwd()`, the agent's override (`Shell.ts:218`).
+        let output = crate::utils::cwd::CWD_OVERRIDE
+            .sync_scope(dir.clone(), || bash_output(&args, &context, None, None))
+            .expect("bash command runs under cwd override");
         let expected = dir.canonicalize().unwrap().display().to_string();
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -2572,9 +2573,8 @@ mod tests {
         let worktree = scratch.root.join(".claude/worktrees/agent");
         std::fs::create_dir_all(&worktree).unwrap();
         let rule = PermissionRuleValue::new("Read", Some("config/secrets/**".to_string()));
-        let mut context = crate::tool::ToolUseContext::default()
-            .with_cwd_override(Some(worktree.clone()))
-            .with_agent_id(Some("agent-bash".to_string()));
+        let mut context =
+            crate::tool::ToolUseContext::default().with_agent_id(Some("agent-bash".to_string()));
         context
             .tool_permission_context
             .always_deny_rules
