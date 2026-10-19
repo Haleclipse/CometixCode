@@ -52,6 +52,12 @@ pub struct ExecResult {
     /// Bash reconstruct model-visible merged output without exposing lifecycle
     /// diagnostics that CC does not include in its merged command output.
     pub(crate) pipe_stderr: Option<String>,
+    /// ShellCommand's own notice (`ShellCommand.ts:318-327`: the timeout or
+    /// the size watchdog), or empty, captured in the same fallback and set
+    /// together with `pipe_stderr`. `stderr` is this notice prepended to the
+    /// child's stderr; in file mode the child's stderr is in the output file,
+    /// so `stderr` is the notice alone.
+    pub(crate) pipe_notice: Option<String>,
     pub code: i32,
     pub interrupted: bool,
     pub background_task_id: Option<String>,
@@ -69,6 +75,7 @@ impl Default for ExecResult {
             stdout: String::new(),
             stderr: String::new(),
             pipe_stderr: None,
+            pipe_notice: None,
             code: 0,
             interrupted: false,
             background_task_id: None,
@@ -462,22 +469,33 @@ fn finish_result(
         process_exit_code(exit_status)
     };
     let child_stderr = inner.task_output.get_stderr();
-    let pipe_stderr = (!inner.task_output.stdout_to_file()).then(|| child_stderr.clone());
-    let mut stderr = child_stderr;
-    if killed_for_size {
-        stderr = prepend_stderr(
-            &format!(
-                "Background command killed: output file exceeded {}",
-                crate::utils::task::disk_output::MAX_TASK_OUTPUT_BYTES_DISPLAY
-            ),
-            &stderr,
-        );
+    // `ShellCommand.ts:318-327`: the notice `prependStderr` puts ahead of the
+    // stderr. The duration is `formatDuration(this.#timeout)`
+    // (`utils/format.ts:34-95`).
+    let notice = if killed_for_size {
+        Some(format!(
+            "Background command killed: output file exceeded {}",
+            crate::utils::task::disk_output::MAX_TASK_OUTPUT_BYTES_DISPLAY
+        ))
     } else if code == SIGTERM_EXIT {
-        stderr = prepend_stderr(
-            &format!("Command timed out after {}", format_duration(timeout)),
-            &stderr,
-        );
-    }
+        Some(format!(
+            "Command timed out after {}",
+            crate::utils::format::format_duration(
+                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+            )
+        ))
+    } else {
+        None
+    };
+    let stderr = match notice.as_deref() {
+        Some(notice) => prepend_stderr(notice, &child_stderr),
+        None => child_stderr.clone(),
+    };
+    let (pipe_stderr, pipe_notice) = if inner.task_output.stdout_to_file() {
+        (None, None)
+    } else {
+        (Some(child_stderr), Some(notice.unwrap_or_default()))
+    };
     let background_task_id = inner
         .background_task_id
         .lock()
@@ -488,6 +506,7 @@ fn finish_result(
         stdout,
         stderr,
         pipe_stderr,
+        pipe_notice,
         code,
         interrupted: code == SIGKILL_EXIT,
         background_task_id: background_task_id.clone(),
@@ -535,17 +554,6 @@ fn prepend_stderr(prefix: &str, stderr: &str) -> String {
         prefix.to_string()
     } else {
         format!("{prefix} {stderr}")
-    }
-}
-
-fn format_duration(duration: Duration) -> String {
-    let milliseconds = duration.as_millis();
-    if milliseconds >= 60_000 && milliseconds % 60_000 == 0 {
-        format!("{}m", milliseconds / 60_000)
-    } else if milliseconds >= 1_000 && milliseconds % 1_000 == 0 {
-        format!("{}s", milliseconds / 1_000)
-    } else {
-        format!("{milliseconds}ms")
     }
 }
 
@@ -672,16 +680,58 @@ mod tests {
         let result = command.wait_result();
         assert_eq!(result.stdout, "partial");
         assert_eq!(result.stderr, "err");
+        assert_eq!(
+            (result.pipe_stderr, result.pipe_notice),
+            (Some("err".to_string()), Some(String::new()))
+        );
         assert_eq!(result.code, 0);
     }
 
+    /// CC `ShellCommand.ts:323-327`: the notice names the timeout through
+    /// `formatDuration` (`utils/format.ts:34-95`), which floors anything
+    /// under a minute to whole seconds: 50ms is `0s`.
     #[test]
     fn timeout_kills_process_tree_and_reports_official_code() {
         let command = spawned("sleep 30 & wait", Duration::from_millis(50), false);
         let result = command.wait_result();
-        assert_eq!(result.code, SIGTERM_EXIT);
-        assert_eq!(command.status(), ShellCommandStatus::Killed);
-        assert!(result.stderr.contains("Command timed out after 50ms"));
+        assert_eq!(
+            (
+                result.code,
+                command.status(),
+                result.stderr,
+                result.pipe_notice
+            ),
+            (
+                SIGTERM_EXIT,
+                ShellCommandStatus::Killed,
+                "Command timed out after 0s".to_string(),
+                Some("Command timed out after 0s".to_string())
+            )
+        );
+    }
+
+    /// CC `ShellCommand.ts:323-327` keys the notice on the exit code, not on
+    /// the timer: a child that exits 143 itself gets it too, ahead of its own
+    /// stderr (`prependStderr`). Two minutes is `2m 0s`. The pipe fallback
+    /// also exposes the two parts.
+    #[test]
+    fn sigterm_exit_code_matches_official_timeout_notice() {
+        let result =
+            spawned("printf err >&2; exit 143", Duration::from_secs(120), false).wait_result();
+        assert_eq!(
+            (
+                result.code,
+                result.stderr,
+                result.pipe_stderr,
+                result.pipe_notice
+            ),
+            (
+                SIGTERM_EXIT,
+                "Command timed out after 2m 0s err".to_string(),
+                Some("err".to_string()),
+                Some("Command timed out after 2m 0s".to_string())
+            )
+        );
     }
 
     #[test]
@@ -731,18 +781,29 @@ mod tests {
 
     #[test]
     fn low_threshold_background_watchdog_kills_and_retains_output_artifact() {
-        struct OverrideGuard;
+        struct OverrideGuard(std::path::PathBuf);
         impl Drop for OverrideGuard {
             fn drop(&mut self) {
                 TEST_SIZE_WATCHDOG_LIMIT.store(0, Ordering::Release);
                 TEST_SIZE_WATCHDOG_INTERVAL_MS.store(0, Ordering::Release);
+                crate::utils::task::disk_output::reset_task_output_dir_for_test();
+                let _ = std::fs::remove_dir_all(&self.0);
             }
         }
 
         let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // The task output directory (`getProjectTempDir()`) lives under a
+        // scratch `CLAUDE_CODE_TMPDIR`, removed afterwards.
+        let tmp = std::env::temp_dir().join(format!(
+            "cometix-shell-command-watchdog-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _tmp = crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_TMPDIR", &tmp);
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
         TEST_SIZE_WATCHDOG_LIMIT.store(1_024, Ordering::Release);
         TEST_SIZE_WATCHDOG_INTERVAL_MS.store(10, Ordering::Release);
-        let _override = OverrideGuard;
+        let _override = OverrideGuard(tmp);
 
         let task_id = crate::task::generate_task_id(crate::task::TaskType::LocalBash);
         let output = TaskOutput::new(&task_id, true);

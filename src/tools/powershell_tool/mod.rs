@@ -22,6 +22,8 @@ pub use crate::utils::shell::shell_tool_utils::{
     is_powershell_tool_enabled, is_powershell_tool_enabled_for_platform,
 };
 
+use crate::utils::string_utils::JsTrim as _;
+
 /// Maps to: CC `tools/PowerShellTool/PowerShellTool.tsx:99-104`
 /// `PS_SEARCH_COMMANDS`.
 const PS_SEARCH_COMMANDS: [&str; 4] = ["select-string", "get-childitem", "findstr", "where.exe"];
@@ -45,6 +47,9 @@ const PS_READ_COMMANDS: [&str; 11] = [
 /// Maps to: CC `tools/PowerShellTool/PowerShellTool.tsx:129-132`
 /// `PS_SEMANTIC_NEUTRAL_COMMANDS`.
 const PS_SEMANTIC_NEUTRAL_COMMANDS: [&str; 2] = ["write-output", "write-host"];
+
+/// Maps to: CC `PowerShellTool.tsx:193` `ASSISTANT_BLOCKING_BUDGET_MS`.
+const ASSISTANT_BLOCKING_BUDGET_MS: u64 = 15_000;
 
 /// Maps to: CC `PowerShellTool.tsx:198-201`
 /// `DISALLOWED_AUTO_BACKGROUND_COMMANDS`. `sleep` is a PS built-in alias for
@@ -277,8 +282,29 @@ pub(crate) struct PowerShellExecutionError {
 }
 
 impl PowerShellExecutionError {
+    /// A plain `throw new Error(message)` out of `call`, rendered by
+    /// `formatError` (`toolErrors.ts:5-22`) as the tool result.
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            content: crate::utils::tool_errors::format_error(&anyhow::Error::msg(message.into())),
+            status: crate::types::message::ToolResultStatus::Error,
+            shell_error: None,
+        }
+    }
+
+    /// `throw new ShellError(...)` (`PowerShellTool.tsx:764-771`):
+    /// `formatError` leads with `Exit code N` (`toolErrors.ts:24-31`).
+    fn shell(error: crate::utils::errors::ShellError) -> Self {
+        Self {
+            content: crate::utils::tool_errors::format_error(&anyhow::Error::new(error.clone())),
+            status: crate::types::message::ToolResultStatus::Error,
+            shell_error: Some(error),
+        }
+    }
+
     /// Maps to CC `utils/promptShellExecution.ts` reading a shell-tool failure
-    /// message for `formatBashError(...)`: `errorMessage(e)` of a plain error.
+    /// message for `formatBashError(...)`: `errorMessage(e)` of a plain error,
+    /// which for the messages `call` throws is what `formatError` renders.
     pub(crate) fn content(&self) -> &str {
         &self.content
     }
@@ -289,26 +315,116 @@ impl PowerShellExecutionError {
     }
 }
 
-/// Execute a permitted PowerShell tool use via `pwsh -NoProfile`.
-/// Maps to: CC `tools/PowerShellTool/PowerShellTool.tsx` `call` (:595) /
-/// `runPowerShellCommand` (:863) — foreground path with timeout/abort;
-/// background, image, and persisted-output branches remain staged.
+/// Maps to: CC `PowerShellTool.tsx:863-1265` `runPowerShellCommand` — its
+/// timeout, the pre-flight checks and `exec` (`:902-976`), then the settled
+/// result and the `finally` cleanup (`:1255-1264`). Not ported: explicit
+/// `run_in_background`, the auto-background `onTimeout` handler, the
+/// assistant-mode budget, interrupt backgrounding, Ctrl+B and the progress
+/// loop (`:977-1254`); the command runs in the foreground until it settles.
+///
+/// What a user sees from that gap: submitting a new message while a command
+/// runs neither backgrounds it nor (with background tasks disabled) kills it
+/// (CC `:1178-1194`), so the tool blocks until the command ends;
+/// `run_in_background: true` is ignored and the command runs in the
+/// foreground (`:1087-1104`); and when the timeout fires, a command CC would
+/// move to the background (`:1054-1062`; all but `Start-Sleep`/`sleep`, and
+/// only while background tasks are enabled) is killed instead, with
+/// `Command timed out after ...`.
+fn run_powershell_command(
+    args: &serde_json::Value,
+    command: &str,
+    context: &crate::tool::ToolUseContext,
+    prevent_cwd_changes: bool,
+) -> crate::utils::shell_command::ExecResult {
+    use crate::utils::shell_command::ExecResult;
+
+    // `Math.min(timeout || getDefaultTimeoutMs(), getMaxTimeoutMs())`, then
+    // Node's `setTimeout` coercion: a delay outside 1..=2^31-1 is 1ms.
+    let timeout_ms = args
+        .get("timeout")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|timeout| *timeout != 0.0)
+        .unwrap_or(prompt::get_default_timeout_ms() as f64)
+        .min(prompt::get_max_timeout_ms() as f64);
+    let timeout_ms = if (1.0..=f64::from(i32::MAX)).contains(&timeout_ms) {
+        timeout_ms as u64
+    } else {
+        1
+    };
+
+    let should_auto_background =
+        !*IS_BACKGROUND_TASKS_DISABLED && is_autobackgrounding_allowed(command);
+
+    if crate::utils::shell::powershell_detection::get_cached_powershell_path().is_none() {
+        // Pre-flight failure: pwsh not installed. Return code 0 so call()
+        // surfaces this as a graceful stderr message rather than throwing
+        // ShellError — the command never ran, so there is no meaningful
+        // non-zero exit to report.
+        return ExecResult {
+            stderr: "PowerShell is not available on this system.".to_string(),
+            ..Default::default()
+        };
+    }
+
+    let dangerously_disable_sandbox = args
+        .get("dangerouslyDisableSandbox")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let shell_command = match crate::utils::shell::exec(
+        command,
+        &context.abort_controller,
+        crate::utils::shell::shell_provider::ShellType::PowerShell,
+        crate::utils::shell::ExecOptions {
+            timeout: Some(std::time::Duration::from_millis(timeout_ms)),
+            prevent_cwd_changes,
+            // Sandbox works on Linux/macOS/WSL2, where pwsh is a native binary
+            // the sandbox wraps the same as bash. On Windows native, sandbox
+            // is unsupported; `shouldUseSandbox()` is already false there, and
+            // the explicit platform check is redundant-but-obvious.
+            should_use_sandbox: crate::utils::platform::get_platform()
+                != crate::utils::platform::Platform::Windows
+                && crate::tools::bash_tool::should_use_sandbox::should_use_sandbox(
+                    &crate::tools::bash_tool::should_use_sandbox::SandboxInput {
+                        command: Some(command.to_string()),
+                        dangerously_disable_sandbox,
+                    },
+                ),
+            should_auto_background,
+        },
+    ) {
+        Ok(shell_command) => shell_command,
+        Err(error) => {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.clone()));
+            // Pre-flight failure: spawn/exec rejected before the command ran.
+            // Use code 0 so call() returns stderr gracefully instead of
+            // throwing ShellError.
+            return ExecResult {
+                stderr: format!("Failed to execute PowerShell command: {error}"),
+                ..Default::default()
+            };
+        }
+    };
+
+    let result = shell_command.wait_result();
+    shell_command.cleanup();
+    result
+}
+
+/// Execute a permitted PowerShell tool use.
+/// Maps to: CC `tools/PowerShellTool/PowerShellTool.tsx:595-854` `call`. The
+/// `Out` it returns, or the error it throws; `run_powershell_command` lists
+/// the backgrounding half that is not ported.
 pub(crate) fn powershell_output(
     args: &serde_json::Value,
-    abort: &crate::tool::AbortController,
+    context: &crate::tool::ToolUseContext,
 ) -> Result<PowerShellOutput, PowerShellExecutionError> {
-    use crate::types::message::ToolResultStatus;
-    use crate::utils::shell::{run_command_streaming, shell_model_content, shell_timeout_ms};
-
     // Load-bearing guard. Maps to: CC `PowerShellTool.tsx:602-608` — direct
     // callers (`promptShellExecution.ts`, `processBashCommand.tsx`) bypass
     // `validateInput`, so this is the check that covers ALL callers.
     if is_windows_sandbox_policy_violation() {
-        return Err(PowerShellExecutionError {
-            content: WINDOWS_SANDBOX_POLICY_REFUSAL.to_string(),
-            status: ToolResultStatus::Error,
-            shell_error: None,
-        });
+        return Err(PowerShellExecutionError::error(
+            WINDOWS_SANDBOX_POLICY_REFUSAL,
+        ));
     }
 
     let command = args
@@ -317,171 +433,199 @@ pub(crate) fn powershell_output(
         .or_else(|| args.get("value").and_then(|value| value.as_str()))
         .unwrap_or_default();
     if command.is_empty() {
-        return Err(PowerShellExecutionError {
-            content: "Error running PowerShell command: missing command".to_string(),
-            status: ToolResultStatus::Error,
-            shell_error: None,
-        });
+        return Err(PowerShellExecutionError::error(
+            "Error running PowerShell command: missing command",
+        ));
     }
 
-    // Maps to: CC `PowerShellTool.tsx:928-939` — pre-flight. `exec(..., 'powershell')`
-    // resolves the interpreter through `getCachedPowerShellPath()`, which prefers
-    // `pwsh` (7+) and falls back to `powershell` (5.1, the only in-box edition on
-    // stock Windows). When neither is present CC returns code 0 with an explanatory
-    // stderr so `call()` surfaces it gracefully instead of throwing ShellError —
-    // the command never ran, so there is no meaningful non-zero exit to report.
-    let Some(powershell_path) =
-        crate::utils::shell::powershell_detection::get_cached_powershell_path()
-    else {
+    let is_main_thread = context.agent_id.is_none();
+    let mut result = run_powershell_command(args, command, context, !is_main_thread);
+    // Rust-only no-write fallback: without an output file, ShellCommand pipes
+    // the child's stderr apart from its stdout. CC's file mode gives the
+    // child one fd for both (`Shell.ts:289-313`), so the child's stderr joins
+    // stdout, and stderr keeps only ShellCommand's own notice
+    // (`ShellCommand.ts:318-327`).
+    if let Some(child_stderr) = result.pipe_stderr.take() {
+        result.stdout.push_str(&child_stderr);
+        result.stderr = result.pipe_notice.take().unwrap_or_default();
+    }
+
+    // Feed git/PR usage metrics (same counters as BashTool), before the
+    // background early return. The two pre-flight paths return code 0 +
+    // empty stdout + stderr, which tracking would read as a success; skip
+    // that sentinel (`:653-673`).
+    let is_pre_flight_sentinel = result.code == 0
+        && result.stdout.is_empty()
+        && !result.stderr.is_empty()
+        && result.background_task_id.is_none();
+    if !is_pre_flight_sentinel {
+        crate::tools::shared::git_operation_tracking::track_git_operations(
+            command,
+            result.code,
+            Some(&result.stdout),
+        );
+    }
+
+    // Distinguish user-driven interrupt (new message submitted) from other
+    // interrupted states. Only user-interrupt should suppress ShellError —
+    // timeout-kill or process-kill with isError should still throw (`:675-681`).
+    let is_interrupt =
+        result.interrupted && context.abort_controller.reason().as_deref() == Some("interrupt");
+
+    // Only the main thread tracks/resets cwd; agents have their own cwd
+    // isolation. Runs before the background early return: a command may
+    // change the cwd before being backgrounded (`:683-698`). `setCwd`'s throw
+    // escapes `call` as the tool's error.
+    let mut stderr_for_shell_reset = String::new();
+    if is_main_thread {
+        let app_state = context.get_app_state();
+        let tool_permission_context = app_state
+            .as_ref()
+            .map(|state| state.tool_permission_context.as_ref())
+            .unwrap_or(&context.tool_permission_context);
+        if crate::tools::bash_tool::utils::reset_cwd_if_outside_project(tool_permission_context)
+            .map_err(PowerShellExecutionError::error)?
+        {
+            stderr_for_shell_reset =
+                crate::tools::bash_tool::utils::stderr_append_shell_reset_message("");
+        }
+    }
+    let join_stderr = |stderr: &str| {
+        [stderr, stderr_for_shell_reset.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // If backgrounded, return immediately with task ID. Strip hints first so
+    // interrupt-backgrounded output doesn't leak the tag to the model
+    // (`:700-720`).
+    if let Some(background_task_id) = result.background_task_id.clone() {
+        let extracted =
+            crate::utils::claude_code_hints::extract_claude_code_hints(&result.stdout, command);
+        if is_main_thread {
+            for hint in extracted.hints {
+                crate::utils::plugins::hint_recommendation::maybe_record_plugin_hint(hint);
+            }
+        }
         return Ok(PowerShellOutput {
-            stdout: String::new(),
-            stderr: "PowerShell is not available on this system.".to_string(),
+            stdout: extracted.stripped,
+            stderr: join_stderr(&result.stderr),
             interrupted: false,
             return_code_interpretation: None,
             is_image: false,
             persisted_output_path: None,
             persisted_output_size: None,
-            background_task_id: None,
-            backgrounded_by_user: None,
-            assistant_auto_backgrounded: None,
+            background_task_id: Some(background_task_id),
+            backgrounded_by_user: result.backgrounded_by_user.then_some(true),
+            assistant_auto_backgrounded: result.assistant_auto_backgrounded.then_some(true),
         });
-    };
-
-    // CC `PowerShellTool.tsx:943` runs the command through the same
-    // `exec` as Bash, which spawns at `pwd()` (`utils/Shell.ts:218`): inside
-    // an agent its override, otherwise the global cwd state.
-    let mut cwd = crate::utils::cwd::pwd();
-    // Recover if the current working directory no longer exists on disk.
-    // This can happen when a command deletes its own CWD (e.g., temp dir
-    // cleanup). Maps to: CC `Shell.ts:220-237`, the block `shell::exec`
-    // carries for Bash; PowerShell meets it there once it runs through
-    // `exec` (`docs/CWD_STATE_DESIGN.md` M1b-2). The recovery writes the
-    // global cwd state even when the missing directory was an agent's
-    // override, which itself stays in place.
-    if cwd.canonicalize().is_err() {
-        let fallback = crate::bootstrap::state::get_original_cwd();
-        crate::utils::debug::log_for_debugging(&format!(
-            "Shell CWD \"{}\" no longer exists, recovering to \"{}\"",
-            cwd.display(),
-            fallback.display()
-        ));
-        if fallback.canonicalize().is_ok() {
-            crate::bootstrap::state::set_cwd_state(&fallback);
-            cwd = fallback;
-        } else {
-            // `createFailedCommand` carries the message as `preSpawnError`,
-            // which `call` throws as is (`PowerShellTool.tsx:757-763`).
-            return Err(PowerShellExecutionError {
-                content: format!(
-                    "Working directory \"{}\" no longer exists. Please restart Claude from an existing directory.",
-                    cwd.display()
-                ),
-                status: ToolResultStatus::Error,
-                shell_error: None,
-            });
-        }
     }
 
-    let timeout_ms = shell_timeout_ms(args);
-    let run = run_command_streaming(
-        &powershell_path,
-        // Maps to: CC `utils/shell/powershellProvider.ts:12`
-        // `['-NoProfile', '-NonInteractive', '-Command', cmd]`. `-NonInteractive`
-        // is load-bearing: the tool prompt promises it (`prompt.ts:105`), and
-        // without it `Read-Host` / cmdlet confirmation prompts block on stdin
-        // until the timeout fires instead of erroring immediately.
-        &["-NoProfile", "-NonInteractive", "-Command", command],
-        std::time::Duration::from_millis(timeout_ms),
-        Some(&cwd),
-        abort,
-        None,
+    let mut stdout_accumulator = crate::utils::string_utils::EndTruncatingAccumulator::default();
+    let processed_stdout = result.stdout.js_trim_end();
+    stdout_accumulator.append(&format!("{processed_stdout}\n"));
+
+    // Interpret exit code using semantic rules (`:724-736`). PS-native
+    // cmdlets exit 0 on no-match; this primarily handles external exes
+    // (grep, rg, findstr, fc, robocopy) where non-zero can mean "no match" /
+    // "files copied" rather than failure.
+    let interpretation = command_semantics::interpret_command_result(
+        command,
+        result.code,
+        processed_stdout,
+        &result.stderr,
     );
-    match run {
-        Ok(run) => {
-            let stdout = String::from_utf8_lossy(&run.output.stdout).to_string();
-            let mut stderr = String::from_utf8_lossy(&run.output.stderr).to_string();
-            let interrupted = run.timed_out || run.aborted;
-            // CC reads `result.code` off ExecResult; a signal-terminated child
-            // has no code, and CC's ShellCommand reports those as non-zero.
-            let code = run.output.status.code().unwrap_or(1);
-            if run.timed_out {
-                let timeout_message = format!("Command timed out after {timeout_ms}ms");
-                if stderr.is_empty() {
-                    stderr = timeout_message;
-                } else {
-                    stderr.push('\n');
-                    stderr.push_str(&timeout_message);
-                }
-            }
 
-            // Maps to: CC `PowerShellTool.tsx:653-673`. Feeds the same git/PR
-            // counters BashTool does (`BashTool.tsx:919`); PS invokes git/gh/glab
-            // as external binaries with identical syntax, so the shell-agnostic
-            // detection works as-is. The pre-flight sentinel guard (:666-670)
-            // keeps a command that never ran from being counted: those paths
-            // return code 0 + empty stdout + non-empty stderr, which
-            // `track_git_operations` would otherwise read as a success.
-            let is_pre_flight_sentinel = code == 0 && stdout.is_empty() && !stderr.is_empty();
-            if !is_pre_flight_sentinel {
-                crate::tools::shared::git_operation_tracking::track_git_operations(
-                    command,
-                    code,
-                    Some(&stdout),
-                );
-            }
+    let mut stdout =
+        crate::tools::bash_tool::utils::strip_empty_lines(&stdout_accumulator.to_string());
 
-            // Maps to: CC `PowerShellTool.tsx:731-736` — semantic exit-code
-            // interpretation. PS-native cmdlets exit 0 on no-match so they hit the
-            // default; this primarily rescues external exes (grep/rg/findstr exit
-            // 1 = no match, robocopy 1-7 = success) from being reported as errors.
-            let interpretation = command_semantics::interpret_command_result(
-                command,
-                code,
-                stdout.trim_end(),
-                &stderr,
-            );
-            // CC `:764-771`: only `interpretation.isError` throws, not the raw
-            // exit code, and an interrupt suppresses the throw.
-            if interpretation.is_error && !interrupted {
-                return Err(PowerShellExecutionError {
-                    content: shell_model_content(&stdout, &stderr),
-                    status: ToolResultStatus::Error,
-                    shell_error: Some(crate::utils::errors::ShellError::new(
-                        stdout,
-                        stderr,
-                        code,
-                        interrupted,
-                    )),
-                });
-            }
-            Ok(PowerShellOutput {
-                stdout,
-                stderr,
-                interrupted,
-                // CC `:845` records `interpretation.message` unconditionally.
-                return_code_interpretation: interpretation.message,
-                is_image: false,
-                persisted_output_path: None,
-                persisted_output_size: None,
-                background_task_id: None,
-                backgrounded_by_user: None,
-                assistant_auto_backgrounded: None,
-            })
+    // Claude Code hints protocol (`:745-755`): scan, record (main thread
+    // only), then strip so the model never sees the tag.
+    let extracted = crate::utils::claude_code_hints::extract_claude_code_hints(&stdout, command);
+    stdout = extracted.stripped;
+    if is_main_thread {
+        for hint in extracted.hints {
+            crate::utils::plugins::hint_recommendation::maybe_record_plugin_hint(hint);
         }
-        Err(error) => Err(PowerShellExecutionError {
-            content: format!("Error running PowerShell command: {error}"),
-            status: ToolResultStatus::Error,
-            shell_error: None,
-        }),
     }
+
+    // preSpawnError means exec() succeeded but the inner shell failed before
+    // the command ran (e.g. CWD deleted). createFailedCommand sets code=1,
+    // which interpretCommandResult can mistake for a no-match; throw it
+    // directly (`:757-763`).
+    if let Some(pre_spawn_error) = result.pre_spawn_error {
+        return Err(PowerShellExecutionError::error(pre_spawn_error));
+    }
+    if interpretation.is_error && !is_interrupt {
+        return Err(PowerShellExecutionError::shell(
+            crate::utils::errors::ShellError::new(
+                stdout,
+                result.stderr,
+                result.code,
+                result.interrupted,
+            ),
+        ));
+    }
+
+    // Large output: the file on disk has more than getMaxOutputLength()
+    // bytes; copy it to the tool-results dir so the model can read it
+    // (`:773-804`). The size comes from the file itself.
+    let mut persisted_output_path = None;
+    let mut persisted_output_size = None;
+    if let (Some(output_file_path), Some(output_task_id)) = (
+        result.output_file_path.as_deref(),
+        result.output_task_id.as_deref(),
+    ) {
+        if let Ok(metadata) = std::fs::metadata(output_file_path) {
+            persisted_output_size = Some(metadata.len());
+            persisted_output_path = crate::tools::bash_tool::persist_output_file(
+                output_file_path,
+                output_task_id,
+                metadata.len(),
+            );
+        }
+    }
+
+    // Cap image dimensions + size if present (`:806-826`); keep isImage in
+    // sync with what is actually sent.
+    let mut is_image = crate::tools::bash_tool::utils::is_image_output(&stdout);
+    let mut compressed_stdout = stdout.clone();
+    if is_image {
+        match crate::tools::bash_tool::utils::resize_shell_image_output(
+            &stdout,
+            result.output_file_path.as_deref(),
+            persisted_output_size,
+        ) {
+            Some(resized) => compressed_stdout = resized,
+            None => is_image = false,
+        }
+    }
+
+    Ok(PowerShellOutput {
+        stdout: compressed_stdout,
+        stderr: join_stderr(&result.stderr),
+        interrupted: result.interrupted,
+        // CC `:845` records `interpretation.message` unconditionally.
+        return_code_interpretation: interpretation.message,
+        is_image,
+        persisted_output_path,
+        persisted_output_size,
+        background_task_id: None,
+        backgrounded_by_user: None,
+        assistant_auto_backgrounded: None,
+    })
 }
 
+/// CC `stdout.replace(/^(\s*\n)+/, '')` (`PowerShellTool.tsx:553,563`): the
+/// leading lines that are all ECMAScript `\s`, through the last such `\n`.
 fn strip_leading_blank_lines(mut text: String) -> String {
     loop {
         let Some((first, rest)) = text.split_once('\n') else {
             break;
         };
-        if !first.trim().is_empty() {
+        if !first.js_trim().is_empty() {
             break;
         }
         text = rest.to_string();
@@ -702,7 +846,7 @@ impl crate::tool::ToolCall for PowerShellTool {
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
-            match powershell_output(args, &context.abort_controller) {
+            match powershell_output(args, context) {
                 Ok(output) => crate::tool::ToolResult {
                     data: crate::tool::ToolOutput::PowerShell(output),
                     new_messages: Vec::new(),
@@ -723,18 +867,57 @@ impl crate::tool::ToolCall for PowerShellTool {
     fn map_tool_result_to_tool_result_block_param(
         &self,
         data: &crate::tool::ToolOutput,
-        _tool_use_id: &str,
+        tool_use_id: &str,
     ) -> (String, crate::types::message::ToolResultStatus) {
         use crate::types::message::ToolResultStatus;
         match data {
             crate::tool::ToolOutput::PowerShell(output) => {
-                let mut processed_stdout = output.stdout.clone();
-                if !processed_stdout.is_empty() {
-                    processed_stdout = strip_leading_blank_lines(processed_stdout);
-                    processed_stdout = processed_stdout.trim_end().to_string();
+                // For image data, format as image content block for Claude
+                // (`:544-548`). The block itself rides the model path
+                // (`model_content_blocks_from_tool_output`); this is the
+                // transcript label, as for Bash.
+                if output.is_image
+                    && crate::tools::bash_tool::utils::build_image_tool_result(
+                        &output.stdout,
+                        tool_use_id,
+                    )
+                    .is_some()
+                {
+                    return (
+                        "[Image data detected and sent to Claude]".to_string(),
+                        ToolResultStatus::Success,
+                    );
                 }
 
-                let mut error_message = output.stderr.trim().to_string();
+                let mut processed_stdout = output.stdout.clone();
+                if let Some(path) = output.persisted_output_path.as_deref() {
+                    let trimmed = if processed_stdout.is_empty() {
+                        String::new()
+                    } else {
+                        strip_leading_blank_lines(processed_stdout)
+                            .js_trim_end()
+                            .to_string()
+                    };
+                    let (preview, has_more) = crate::utils::tool_result_storage::generate_preview(
+                        &trimmed,
+                        crate::utils::tool_result_storage::PREVIEW_SIZE_BYTES,
+                    );
+                    processed_stdout =
+                        crate::utils::tool_result_storage::build_large_tool_result_message(
+                            &crate::utils::tool_result_storage::PersistedToolResult {
+                                filepath: std::path::PathBuf::from(path),
+                                original_size: output.persisted_output_size.unwrap_or(0) as usize,
+                                is_json: false,
+                                preview,
+                                has_more,
+                            },
+                        );
+                } else if !processed_stdout.is_empty() {
+                    processed_stdout = strip_leading_blank_lines(processed_stdout);
+                    processed_stdout = processed_stdout.js_trim_end().to_string();
+                }
+
+                let mut error_message = output.stderr.js_trim().to_string();
                 if output.interrupted {
                     if !output.stderr.is_empty() {
                         error_message.push('\n');
@@ -745,7 +928,17 @@ impl crate::tool::ToolCall for PowerShellTool {
                 let background_info = output
                     .background_task_id
                     .as_ref()
-                    .map(|task_id| format!("Command running in background with ID: {task_id}"))
+                    .map(|task_id| {
+                        let output_path =
+                            crate::utils::task::disk_output::get_task_output_path(task_id);
+                        if output.assistant_auto_backgrounded == Some(true) {
+                            format!("Command exceeded the assistant-mode blocking budget ({}s) and was moved to the background with ID: {task_id}. It is still running — you will be notified when it completes. Output is being written to: {}. In assistant mode, delegate long-running work to a subagent or use run_in_background to keep this conversation responsive.", ASSISTANT_BLOCKING_BUDGET_MS / 1000, output_path.display())
+                        } else if output.backgrounded_by_user == Some(true) {
+                            format!("Command was manually backgrounded by user with ID: {task_id}. Output is being written to: {}", output_path.display())
+                        } else {
+                            format!("Command running in background with ID: {task_id}. Output is being written to: {}", output_path.display())
+                        }
+                    })
                     .unwrap_or_default();
 
                 let content = [processed_stdout, error_message, background_info]
@@ -791,7 +984,7 @@ impl crate::tool::ToolCall for PowerShellTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     fn sample_output(stdout: &str, stderr: &str, interrupted: bool) -> PowerShellOutput {
         PowerShellOutput {
@@ -903,7 +1096,7 @@ mod tests {
         }
         let scratch = Scratch::new("spawn-cwd-state");
         let sub = scratch.0.join("sub");
-        let _project = crate::utils::test_env::PinnedProjectDir::at(&scratch.0);
+        let _project = PinnedProjectDir::at(&scratch.0);
         crate::bootstrap::state::set_cwd_state(&sub);
 
         assert_eq!(
@@ -929,7 +1122,7 @@ mod tests {
         }
         let scratch = Scratch::new("spawn-agent-cwd");
         let worktree = scratch.0.join("sub");
-        let _project = crate::utils::test_env::PinnedProjectDir::at(&scratch.0);
+        let _project = PinnedProjectDir::at(&scratch.0);
         let context = crate::tool::ToolUseContext::default()
             .with_agent_id(Some("agent-powershell".to_string()));
 
@@ -958,7 +1151,7 @@ mod tests {
         }
         let scratch = Scratch::new("deleted-cwd");
         let gone = scratch.0.join("sub");
-        let _project = crate::utils::test_env::PinnedProjectDir::at(&scratch.0);
+        let _project = PinnedProjectDir::at(&scratch.0);
         crate::bootstrap::state::set_cwd_state(&gone);
         std::fs::remove_dir(&gone).unwrap();
 
@@ -977,7 +1170,7 @@ mod tests {
             )
         );
 
-        let _missing = crate::utils::test_env::PinnedProjectDir::at(&gone);
+        let _missing = PinnedProjectDir::at(&gone);
         assert_eq!(
             futures::executor::block_on(call_powershell(
                 "(Get-Location).Path",
@@ -989,6 +1182,449 @@ mod tests {
                     gone.display()
                 ),
                 crate::types::message::ToolResultStatus::Error
+            )
+        );
+    }
+
+    fn run_powershell(
+        command: &str,
+        context: &crate::tool::ToolUseContext,
+    ) -> Result<PowerShellOutput, PowerShellExecutionError> {
+        powershell_output(&serde_json::json!({ "command": command }), context)
+    }
+
+    fn cwd_events() -> Vec<(String, serde_json::Value)> {
+        crate::services::analytics::queued_events_for_test()
+            .into_iter()
+            .filter(|(name, _)| {
+                name == "tengu_shell_set_cwd" || name == "tengu_bash_tool_reset_to_original_dir"
+            })
+            .collect()
+    }
+
+    /// CC `powershellProvider.ts:65` + `Shell.ts:394-411`: on the main thread
+    /// (`PowerShellTool.tsx:612,624` `preventCwdChanges: !isMainThread`) the
+    /// trailer's `(Get-Location).Path` becomes the global cwd state through
+    /// `setCwd`, so the next command — PowerShell or Bash, each under a fresh
+    /// context — starts in `sub`.
+    #[test]
+    fn main_thread_set_location_matches_official_cwd_trailer_for_the_next_commands() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("set-location");
+        let sub = scratch.0.join("sub");
+        let _project = PinnedProjectDir::at(&scratch.0);
+
+        let moved = run_powershell("Set-Location sub", &crate::tool::ToolUseContext::default())
+            .map(|output| output.stdout);
+        let cwd_state = crate::bootstrap::state::get_cwd_state();
+        let next_powershell = run_powershell(
+            "(Get-Location).Path",
+            &crate::tool::ToolUseContext::default(),
+        )
+        .map(|output| output.stdout);
+        // Git Bash prints the POSIX spelling on Windows.
+        let next_bash = crate::tools::bash_tool::bash_output(
+            &serde_json::json!({ "command": "pwd -P" }),
+            &crate::tool::ToolUseContext::default(),
+            None,
+            None,
+        )
+        .map(|output| {
+            if cfg!(windows) {
+                crate::utils::windows_paths::posix_path_to_windows_path(&output.stdout)
+            } else {
+                output.stdout
+            }
+        });
+
+        assert_eq!(
+            (moved.ok(), cwd_state, next_powershell.ok(), next_bash.ok()),
+            (
+                Some(String::new()),
+                sub.clone(),
+                Some(sub.display().to_string()),
+                Some(sub.display().to_string())
+            )
+        );
+    }
+
+    /// CC `PowerShellTool.tsx:612,624`: an agent runs with
+    /// `preventCwdChanges`, so `Shell.ts:395` skips the trailer — its
+    /// `Set-Location` reaches neither the global cwd state nor its own next
+    /// command.
+    #[test]
+    fn agent_set_location_matches_official_prevent_cwd_changes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("agent-set-location");
+        let _project = PinnedProjectDir::at(&scratch.0);
+        let context = crate::tool::ToolUseContext::default()
+            .with_agent_id(Some("agent-set-location".to_string()));
+
+        let moved = run_powershell("Set-Location sub", &context).map(|output| output.stdout);
+        let next = run_powershell("(Get-Location).Path", &context).map(|output| output.stdout);
+
+        assert_eq!(
+            (
+                moved.ok(),
+                crate::bootstrap::state::get_cwd_state(),
+                next.ok()
+            ),
+            (
+                Some(String::new()),
+                scratch.0.clone(),
+                Some(scratch.0.display().to_string())
+            )
+        );
+    }
+
+    /// CC `powershellProvider.ts:55-65`: the trailer exits with
+    /// `$LASTEXITCODE` when a native exe ran, else 1 when `$?` is false. The
+    /// statements are `;`-joined, so unlike Bash's `&&` the location is
+    /// recorded even though the command failed; the failure surfaces as the
+    /// `ShellError` `call` throws (`PowerShellTool.tsx:764-771`), which
+    /// `formatError` leads with `Exit code N` (`toolErrors.ts:24-31`).
+    #[test]
+    fn failing_commands_match_official_exit_code_capture() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("exit-code");
+        let sub = scratch.0.join("sub");
+        let _project = PinnedProjectDir::at(&scratch.0);
+        let pwsh = crate::utils::shell::powershell_detection::get_cached_powershell_path()
+            .expect("PowerShell is available");
+        let failed = |command: &str| {
+            run_powershell(command, &crate::tool::ToolUseContext::default())
+                .err()
+                .map(|error| error.content)
+        };
+
+        let native = failed(&format!(
+            "Set-Location sub; & '{}' -NoProfile -NonInteractive -Command 'exit 3'",
+            pwsh.replace('\'', "''")
+        ));
+        let after_native = crate::bootstrap::state::get_cwd_state();
+        let cmdlet = failed(&format!(
+            "Get-Item '{}' -ErrorAction SilentlyContinue",
+            scratch.0.join("missing").display()
+        ));
+
+        assert_eq!(
+            (native, after_native, cmdlet),
+            (
+                Some("Exit code 3".to_string()),
+                sub,
+                Some("Exit code 1".to_string())
+            )
+        );
+    }
+
+    /// CC `PowerShellTool.tsx:683-698` → `BashTool/utils.ts:167-191`: after a
+    /// main-thread command the cwd is checked; outside the allowed working
+    /// directories it is reset to the original cwd, logged, and
+    /// `stdErrAppendShellResetMessage('')` joins the stderr (`:828-830`).
+    #[test]
+    fn set_location_outside_project_matches_official_reset_and_notice() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("reset-project");
+        let outside = Scratch::new("reset-outside");
+        let _project = PinnedProjectDir::at(&scratch.0);
+
+        let output = run_powershell(
+            &format!(
+                "Set-Location '{}'",
+                outside.0.display().to_string().replace('\'', "''")
+            ),
+            &crate::tool::ToolUseContext::default(),
+        )
+        .map(|output| output.stderr);
+
+        assert_eq!(
+            (
+                output.ok(),
+                crate::bootstrap::state::get_cwd_state(),
+                cwd_events()
+            ),
+            (
+                Some(format!("\nShell cwd was reset to {}", scratch.0.display())),
+                scratch.0.clone(),
+                vec![(
+                    "tengu_bash_tool_reset_to_original_dir".to_string(),
+                    serde_json::json!({})
+                )]
+            )
+        );
+    }
+
+    /// CC `PowerShellTool.tsx:675-681,764-771`: only a user interrupt
+    /// (`signal.reason === 'interrupt'`) suppresses the `ShellError`; any
+    /// other abort still throws. A signal aborted before `exec` yields
+    /// `createAbortedCommand()` (`Shell.ts:240-243`, `ShellCommand.ts:413-427`:
+    /// code 145, interrupted).
+    #[test]
+    fn interrupted_commands_match_official_semantic_failure_rule() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("abort-reason");
+        let _project = PinnedProjectDir::at(&scratch.0);
+        let aborted_with = |reason: &str| {
+            let context = crate::tool::ToolUseContext::default();
+            context.abort_controller.abort_with_reason(reason);
+            futures::executor::block_on(call_powershell("Write-Output never", &context))
+        };
+
+        assert_eq!(
+            (aborted_with("interrupt"), aborted_with("abort")),
+            (
+                (
+                    "Command aborted before execution\n<error>Command was aborted before completion</error>"
+                        .to_string(),
+                    crate::types::message::ToolResultStatus::Error
+                ),
+                (
+                    "Exit code 145\n[Request interrupted by user for tool use]\nCommand aborted before execution"
+                        .to_string(),
+                    crate::types::message::ToolResultStatus::Error
+                )
+            )
+        );
+    }
+
+    /// CC `powershellProvider.ts:50-54`: the cwd file sits in `os.tmpdir()`
+    /// and its path is a single-quoted PowerShell literal with `'` doubled,
+    /// so a temp directory with an apostrophe and a space (a profile such as
+    /// `C:\Users\O'Brien`) still receives the location.
+    #[test]
+    fn quoted_temp_directory_matches_official_cwd_file_escaping() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("quoted-tmp");
+        let sub = scratch.0.join("sub");
+        let tmp = scratch.0.join("it's tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _tmp = EnvVarGuard::set(if cfg!(windows) { "TEMP" } else { "TMPDIR" }, &tmp);
+        let _project = PinnedProjectDir::at(&scratch.0);
+
+        let moved = run_powershell("Set-Location sub", &crate::tool::ToolUseContext::default())
+            .map(|output| output.stdout);
+
+        assert_eq!(
+            (moved.ok(), crate::bootstrap::state::get_cwd_state()),
+            (Some(String::new()), sub)
+        );
+    }
+
+    /// CC `powershellProvider.ts:11-13,99-101`: on Windows the trailed
+    /// command is one `-Command` argument on a CreateProcess command line,
+    /// quoted the way Node's spawn quotes it (`"` escaped, a backslash run
+    /// before a quote doubled). pwsh must get it back intact: a literal
+    /// ending in a backslash prints as written, and the trailer after it
+    /// still records the location.
+    #[cfg(windows)]
+    #[test]
+    fn windows_command_line_matches_official_command_argument_round_trip() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("windows-quoting");
+        let sub = scratch.0.join("sub");
+        let _project = PinnedProjectDir::at(&scratch.0);
+
+        let output = run_powershell(
+            r#"Set-Location "sub"; Write-Output "C:\quoted dir\""#,
+            &crate::tool::ToolUseContext::default(),
+        )
+        .map(|output| output.stdout);
+
+        assert_eq!(
+            (output.ok(), crate::bootstrap::state::get_cwd_state()),
+            (Some(r"C:\quoted dir\".to_string()), sub)
+        );
+    }
+
+    /// CC `Shell.ts:397-399` reads the cwd file with
+    /// `readFileSync(..., 'utf8').trim()`: Node keeps a UTF-8 BOM in the text
+    /// and ECMAScript `trim` removes it. Windows PowerShell 5.1's
+    /// `Out-File -Encoding utf8` writes that BOM; the command here stands in
+    /// for it by shadowing `Out-File` (a function outranks the cmdlet) with
+    /// one that writes the same bytes.
+    #[test]
+    fn bom_prefixed_cwd_file_matches_official_trim() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("bom-cwd");
+        let sub = scratch.0.join("sub");
+        let _project = PinnedProjectDir::at(&scratch.0);
+
+        let moved = run_powershell(
+            "function Out-File { param([Parameter(ValueFromPipeline = $true)] $InputObject, $FilePath, $Encoding, [switch] $NoNewline) process { [System.IO.File]::WriteAllText($FilePath, $InputObject, [System.Text.UTF8Encoding]::new($true)) } }; Set-Location sub",
+            &crate::tool::ToolUseContext::default(),
+        )
+        .map(|output| output.stdout);
+
+        assert_eq!(
+            (moved.ok(), crate::bootstrap::state::get_cwd_state()),
+            (Some(String::new()), sub)
+        );
+    }
+
+    /// `call` on `command` with session writes on (file mode: one output
+    /// file, `Shell.ts:289-313`) and then off (the no-write pipe fallback),
+    /// each as the model would receive it. The config root and the task
+    /// output directory (`getProjectTempDir()` under `CLAUDE_CODE_TMPDIR`)
+    /// are inside `scratch`, so file mode leaves nothing behind.
+    fn call_in_both_output_modes(
+        scratch: &Scratch,
+        command: &str,
+    ) -> [(String, crate::types::message::ToolResultStatus); 2] {
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", scratch.0.join("config"));
+        let _tmp = EnvVarGuard::set("CLAUDE_CODE_TMPDIR", &scratch.0);
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
+        let call = |write_enabled: &str| {
+            let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", write_enabled);
+            futures::executor::block_on(call_powershell(
+                command,
+                &crate::tool::ToolUseContext::default(),
+            ))
+        };
+        let results = [call("1"), call("0")];
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
+        results
+    }
+
+    /// CC `Shell.ts:289-313`: stdout and stderr share one output file, so the
+    /// child's stderr is part of the command's stdout and `result.stderr`
+    /// holds only ShellCommand's own notices. The no-write fallback pipes
+    /// them apart; `call` puts them back together.
+    #[test]
+    fn child_stderr_matches_official_merged_output_in_both_output_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("merged-output");
+        let _project = PinnedProjectDir::at(&scratch.0);
+
+        let merged = (
+            "to-stderr".to_string(),
+            crate::types::message::ToolResultStatus::Success,
+        );
+        assert_eq!(
+            call_in_both_output_modes(&scratch, "[Console]::Error.WriteLine('to-stderr')"),
+            [merged.clone(), merged]
+        );
+    }
+
+    /// CC `ShellCommand.ts:323-327`: exit code 143 carries the timeout notice
+    /// — `formatDuration` of the default two minutes, `2m 0s` — as the whole
+    /// of `result.stderr`, while the child's own stderr rides stdout. `call`
+    /// throws the `ShellError` (`PowerShellTool.tsx:764-771`), which
+    /// `formatError` lays out as exit code, stderr, stdout
+    /// (`toolErrors.ts:24-31`). The pipe fallback reaches the same text.
+    #[test]
+    fn timeout_notice_matches_official_stderr_in_both_output_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("timeout-notice");
+        let _project = PinnedProjectDir::at(&scratch.0);
+        let _default = EnvVarGuard::unset("BASH_DEFAULT_TIMEOUT_MS");
+        let _max = EnvVarGuard::unset("BASH_MAX_TIMEOUT_MS");
+
+        let thrown = (
+            "Exit code 143\nCommand timed out after 2m 0s\nto-stderr".to_string(),
+            crate::types::message::ToolResultStatus::Error,
+        );
+        assert_eq!(
+            call_in_both_output_modes(
+                &scratch,
+                "[Console]::Error.WriteLine('to-stderr'); exit 143"
+            ),
+            [thrown.clone(), thrown]
+        );
+    }
+
+    /// CC `PowerShellTool.tsx:943-958` + `Shell.ts:247-279`: off Windows the
+    /// command is sandboxed when `shouldUseSandbox` says so. The provider
+    /// re-invokes pwsh with `-EncodedCommand`, /bin/sh runs that inside the
+    /// sandbox, and the cwd file lives in the sandbox temp directory
+    /// (`powershellProvider.ts:50-53`), the one place the sandbox lets it
+    /// write besides the working directory.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandboxed_command_matches_official_sh_wrapped_encoded_invocation() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("sandboxed");
+        let outside = Scratch::new("sandboxed-outside");
+        let config = scratch.0.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("settings.json"),
+            serde_json::json!({
+                "sandbox": { "enabled": true, "enabledPlatforms": ["macos"] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
+        let _managed = EnvVarGuard::set(
+            "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+            scratch.0.join("missing-managed-settings.json"),
+        );
+        let _project = PinnedProjectDir::at(&scratch.0);
+        let sandboxed = crate::utils::sandbox::sandbox_adapter::is_sandboxing_enabled();
+
+        let inside = run_powershell(
+            "Set-Content -Path inside.txt -Value ok; Set-Location sub",
+            &crate::tool::ToolUseContext::default(),
+        )
+        .map(|output| output.stdout);
+        let denied = run_powershell(
+            &format!(
+                "Set-Content -Path '{}' -Value no",
+                outside.0.join("denied.txt").display()
+            ),
+            &crate::tool::ToolUseContext::default(),
+        )
+        .is_err();
+
+        assert_eq!(
+            (
+                sandboxed,
+                inside.ok(),
+                scratch.0.join("inside.txt").is_file(),
+                crate::bootstrap::state::get_cwd_state(),
+                denied,
+                outside.0.join("denied.txt").exists(),
+            ),
+            (
+                true,
+                Some(String::new()),
+                true,
+                scratch.0.join("sub"),
+                true,
+                false,
             )
         );
     }
@@ -1284,6 +1920,52 @@ mod tests {
             "timeout\n<error>Command was aborted before completion</error>"
         );
         assert_eq!(status, crate::types::message::ToolResultStatus::Error);
+    }
+
+    /// CC `PowerShellTool.tsx:563-567`: `/^(\s*\n)+/`, `trimEnd()` and
+    /// `trim()` are ECMAScript's — a BOM-only leading line goes and so does a
+    /// BOM around stderr, while a trailing NEL stays.
+    #[test]
+    fn powershell_mapping_trims_match_official_ecmascript_whitespace() {
+        let data = crate::tool::ToolOutput::PowerShell(sample_output(
+            "\n\u{feff}\nhello\u{85}\n",
+            "\u{feff}warn\u{feff}",
+            false,
+        ));
+
+        assert_eq!(
+            crate::tool::ToolCall::map_tool_result_to_tool_result_block_param(
+                &PowerShellTool,
+                &data,
+                "toolu_ps",
+            ),
+            (
+                "hello\u{85}\nwarn".to_string(),
+                crate::types::message::ToolResultStatus::Success
+            )
+        );
+    }
+
+    /// CC `PowerShellTool.tsx:723`: `call` trims the command's stdout with
+    /// ECMAScript `trimEnd()`, which keeps a trailing NEL.
+    #[test]
+    fn call_trims_stdout_like_official_trim_end() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        if !powershell_is_available() {
+            return;
+        }
+        let scratch = Scratch::new("trim-end");
+        let _project = PinnedProjectDir::at(&scratch.0);
+
+        assert_eq!(
+            run_powershell(
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::Out.Write(\"x$([char]0x85)`n\")",
+                &crate::tool::ToolUseContext::default(),
+            )
+            .map(|output| output.stdout)
+            .ok(),
+            Some("x\u{85}".to_string())
+        );
     }
 
     #[test]

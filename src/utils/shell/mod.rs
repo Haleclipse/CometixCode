@@ -10,6 +10,7 @@
 pub mod bash_provider;
 pub mod output_limits;
 pub mod powershell_detection;
+pub mod powershell_provider;
 pub mod read_only_command_validation;
 pub mod shell_provider;
 pub mod shell_tool_utils;
@@ -199,6 +200,35 @@ pub fn get_shell_config() -> Result<Arc<bash_provider::BashShellProvider>, Strin
     Ok(created)
 }
 
+/// Maps to: CC `Shell.ts:148-154` memoized `getPsProvider()`. Like lodash
+/// `memoize` over the async function, the first answer — including the
+/// rejection when PowerShell is missing — is kept for the session.
+pub fn get_ps_provider() -> Result<Arc<powershell_provider::PowerShellProvider>, String> {
+    static PS_PROVIDER: std::sync::OnceLock<
+        Result<Arc<powershell_provider::PowerShellProvider>, String>,
+    > = std::sync::OnceLock::new();
+    PS_PROVIDER
+        .get_or_init(
+            || match powershell_detection::get_cached_powershell_path() {
+                Some(ps_path) => Ok(Arc::new(powershell_provider::create_powershell_provider(
+                    PathBuf::from(ps_path),
+                ))),
+                None => Err("PowerShell is not available".to_string()),
+            },
+        )
+        .clone()
+}
+
+/// Maps to: CC `Shell.ts:156-159` `resolveProvider`.
+fn resolve_provider(shell_type: ShellType) -> Result<Arc<dyn ShellProvider>, String> {
+    match shell_type {
+        ShellType::Bash => get_shell_config().map(|provider| provider as Arc<dyn ShellProvider>),
+        ShellType::PowerShell => {
+            get_ps_provider().map(|provider| provider as Arc<dyn ShellProvider>)
+        }
+    }
+}
+
 /// Run the shell snapshot's graceful-shutdown cleanup.
 pub fn cleanup_shell_config() {
     if let Ok(mut provider) = BASH_PROVIDER.lock() {
@@ -238,17 +268,16 @@ fn open_output_file(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// Maps to CC `exec(command, abortSignal, shellType, options)`.
+/// Maps to CC `exec(command, abortSignal, shellType, options)`
+/// (`Shell.ts:181-442`), for both shell types: the provider comes from
+/// `resolveProvider[shellType]`.
 pub fn exec(
     command: &str,
     abort_signal: &crate::tool::AbortController,
     shell_type: ShellType,
     options: ExecOptions,
 ) -> Result<crate::utils::shell_command::ShellCommand, String> {
-    if shell_type != ShellType::Bash {
-        return Err("PowerShell provider must be resolved by powershellProvider".to_string());
-    }
-    let provider = get_shell_config()?;
+    let provider = resolve_provider(shell_type)?;
     let id = &uuid::Uuid::new_v4().simple().to_string()[..4];
     // `Shell.ts:204-207`: `posixJoin(CLAUDE_CODE_TMPDIR || '/tmp',
     // getClaudeTempDirName())`, not `getClaudeTempDir()`: no symlink
@@ -304,6 +333,21 @@ pub fn exec(
         ));
     }
 
+    let bin_shell = provider.shell_path().display().to_string();
+    // Sandboxed PowerShell (`Shell.ts:247-257`): the sandbox wraps its
+    // command as `<binShell> -c '<cmd>'`, and pwsh there would lose
+    // -NoProfile -NonInteractive. The PowerShell provider has already built a
+    // `pwsh -NoProfile -NonInteractive -EncodedCommand <base64>` invocation,
+    // which /bin/sh runs inside the sandbox. CC's outer `/bin/sh -c` only
+    // parses the runtime's POSIX command string; the wrapper here returns the
+    // argv directly.
+    let is_sandboxed_powershell = options.should_use_sandbox && shell_type == ShellType::PowerShell;
+    let sandbox_bin_shell = if is_sandboxed_powershell {
+        "/bin/sh"
+    } else {
+        bin_shell.as_str()
+    };
+
     let (program, args, sandbox_cleanup_paths) = if options.should_use_sandbox {
         // `Shell.ts:266-272`: create sandbox temp directory for sandboxed
         // processes with secure permissions; a failure is logged, not fatal.
@@ -325,7 +369,7 @@ pub fn exec(
             .map_err(|error| error.to_string())?;
         let settings = crate::utils::settings::get_initial_settings();
         let wrapped = crate::utils::sandbox::sandbox_adapter::wrap_shell_command(
-            &provider.shell_path().display().to_string(),
+            sandbox_bin_shell,
             &built.command_string,
             &cwd,
             &settings,
@@ -334,7 +378,7 @@ pub fn exec(
         (wrapped.program, wrapped.args, wrapped.cleanup_paths)
     } else {
         (
-            provider.shell_path().display().to_string(),
+            bin_shell.clone(),
             provider.get_spawn_args(&built.command_string),
             Vec::new(),
         )
@@ -349,10 +393,14 @@ pub fn exec(
     // the final command of an &&/; list; earlier readers (including ls=eza)
     // would otherwise wait forever. Explicit redirects, pipelines and heredocs
     // still supply their own input. Hook payload pipes are owned separately.
+    // The authorization covers Bash only: PowerShell keeps CC's open pipe.
     process
         .args(&args)
         .current_dir(&cwd)
-        .stdin(std::process::Stdio::null());
+        .stdin(match shell_type {
+            ShellType::Bash => std::process::Stdio::null(),
+            ShellType::PowerShell => std::process::Stdio::piped(),
+        });
     if file_mode {
         std::fs::create_dir_all(crate::utils::task::disk_output::get_task_output_dir())
             .map_err(|error| error.to_string())?;
@@ -371,10 +419,13 @@ pub fn exec(
     // ...(ant ? { CLAUDE_CODE_SESSION_ID } : {}) }` — explicit entries are
     // applied after the scrubbed base so they survive the scrub.
     crate::utils::subprocess_env::apply_subprocess_env_std(&mut process);
-    process
-        .env("SHELL", provider.shell_path())
-        .env("GIT_EDITOR", "true")
-        .env("CLAUDECODE", "1");
+    // `SHELL: shellType === 'bash' ? binShell : undefined`: Node skips an
+    // undefined value, so PowerShell gets no SHELL at all.
+    match shell_type {
+        ShellType::Bash => process.env("SHELL", provider.shell_path()),
+        ShellType::PowerShell => process.env_remove("SHELL"),
+    };
+    process.env("GIT_EDITOR", "true").env("CLAUDECODE", "1");
     for (key, value) in provider.get_environment_overrides(command) {
         process.env(key, value);
     }
@@ -426,13 +477,19 @@ pub fn exec(
             let updated = std::fs::read(&cwd_file)
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| {
+                    use crate::utils::string_utils::JsTrim as _;
                     use unicode_normalization::UnicodeNormalization as _;
 
                     let value = String::from_utf8_lossy(&bytes);
+                    // `readFileSync(..., 'utf8').trim()`: Node keeps a BOM in
+                    // the decoded text and ECMAScript `trim` removes it.
+                    // Windows PowerShell 5.1's `Out-File -Encoding utf8`
+                    // writes that BOM.
+                    let value = value.js_trim();
                     let new_cwd = if cfg!(windows) {
-                        crate::utils::windows_paths::posix_path_to_windows_path(value.trim())
+                        crate::utils::windows_paths::posix_path_to_windows_path(value)
                     } else {
-                        value.trim().to_string()
+                        value.to_string()
                     };
                     // cwd is NFC-normalized (setCwdState); newCwd from `pwd -P`
                     // may be NFD on macOS APFS. Normalize before comparing so
@@ -556,100 +613,7 @@ pub fn set_cwd(path: &Path, relative_to: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-/// Transitional adapter for the not-yet-refactored PowerShell owner. Bash uses
-/// the source-shaped `exec → ShellCommand` path above.
-pub struct StreamedCommandRun {
-    pub output: std::process::Output,
-    pub timed_out: bool,
-    pub aborted: bool,
-}
-
-pub fn run_command_streaming(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-    cwd: Option<&Path>,
-    abort: &crate::tool::AbortController,
-    on_output: Option<&mut dyn FnMut(&str)>,
-) -> std::io::Result<StreamedCommandRun> {
-    let task_output = crate::utils::task::task_output::TaskOutput::new(
-        crate::task::generate_task_id(crate::task::TaskType::LocalBash),
-        false,
-    );
-    let mut process = std::process::Command::new(program);
-    process
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if let Some(cwd) = cwd {
-        process.current_dir(cwd);
-    }
-    // The PowerShell branch of CC `Shell.ts:317-328`'s env. `SHELL: undefined`
-    // removes the key (Node skips undefined values). `envOverrides` would come
-    // from `powershellProvider.getEnvironmentOverrides`, which is not ported.
-    crate::utils::subprocess_env::apply_subprocess_env_std(&mut process);
-    process
-        .env_remove("SHELL")
-        .env("GIT_EDITOR", "true")
-        .env("CLAUDECODE", "1");
-    if crate::utils::build_profile::build_audience().is_internal() {
-        process.env(
-            "CLAUDE_CODE_SESSION_ID",
-            crate::bootstrap::state::get_session_id(),
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        process.process_group(0);
-    }
-    let shell = crate::utils::shell_command::wrap_spawn(
-        process.spawn()?,
-        abort.clone(),
-        timeout,
-        task_output,
-        false,
-        None,
-    );
-    let result = shell.wait_result();
-    if let Some(on_output) = on_output {
-        on_output(&result.stdout);
-    }
-    Ok(StreamedCommandRun {
-        output: std::process::Output {
-            status: exit_status_from_code(result.code),
-            stdout: result.stdout.into_bytes(),
-            stderr: result.stderr.into_bytes(),
-        },
-        timed_out: result.code == 143,
-        aborted: result.interrupted,
-    })
-}
-
-#[cfg(unix)]
-fn exit_status_from_code(code: i32) -> std::process::ExitStatus {
-    use std::os::unix::process::ExitStatusExt;
-    std::process::ExitStatus::from_raw(code << 8)
-}
-
-#[cfg(windows)]
-fn exit_status_from_code(code: i32) -> std::process::ExitStatus {
-    use std::os::windows::process::ExitStatusExt;
-    std::process::ExitStatus::from_raw(code as u32)
-}
-
-/// Compatibility helper for shell-tool model text.
-pub fn shell_model_content(stdout: &str, stderr: &str) -> String {
-    match (stdout.is_empty(), stderr.is_empty()) {
-        (false, true) => stdout.to_string(),
-        (true, false) => stderr.to_string(),
-        (false, false) => format!("{stdout}\n{stderr}"),
-        (true, true) => "Command completed successfully.".to_string(),
-    }
-}
-
-/// Timeout selection shared by current Bash/PowerShell callers.
+/// Bash's timeout selection.
 pub fn shell_timeout_ms(input: &serde_json::Value) -> u64 {
     let default_timeout = crate::tools::bash_tool::prompt::get_default_timeout_ms();
     input

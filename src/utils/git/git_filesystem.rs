@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
+use crate::utils::string_utils::JsTrim as _;
+
 // Maps to: CC utils/git/gitFilesystem.ts:28 resolveGitDirCache.
 // Keys are resolved path strings, not PathBuf equality (which folds spelling).
 static RESOLVE_GIT_DIR_CACHE: LazyLock<Mutex<HashMap<String, Option<PathBuf>>>> =
@@ -47,7 +49,7 @@ pub async fn resolve_git_dir(start_path: &Path) -> Option<PathBuf> {
                     match read_utf8_trimmed(&git_path).await {
                         Ok(content) => {
                             if let Some(raw_dir) = content.strip_prefix("gitdir:") {
-                                Some(super::resolve_from(&root, Path::new(js_trim(raw_dir))))
+                                Some(super::resolve_from(&root, Path::new(raw_dir.js_trim())))
                             } else {
                                 Some(git_path)
                             }
@@ -100,7 +102,7 @@ pub enum GitHead {
 pub async fn read_git_head(git_dir: &Path) -> Option<GitHead> {
     let content = read_utf8_trimmed(&git_dir.join("HEAD")).await.ok()?;
     if let Some(reference) = content.strip_prefix("ref:") {
-        let reference = js_trim(reference);
+        let reference = reference.js_trim();
         if let Some(name) = reference.strip_prefix("refs/heads/") {
             return is_safe_ref_name(name).then(|| GitHead::Branch { name: name.into() });
         }
@@ -138,7 +140,7 @@ async fn resolve_ref_in_dir(dir: &Path, reference: &str) -> Option<String> {
     let ref_path = super::normalize_lexically(Path::new(&joined));
     if let Ok(content) = read_utf8_trimmed(&ref_path).await {
         if let Some(target) = content.strip_prefix("ref:") {
-            let target = js_trim(target);
+            let target = target.js_trim();
             if !is_safe_ref_name(target) {
                 return None;
             }
@@ -189,11 +191,7 @@ pub async fn get_head_for_dir(cwd: &Path) -> Option<String> {
 // lossy, and ECMAScript trim includes FEFF but excludes NEL (unlike str::trim).
 async fn read_utf8_trimmed(path: &Path) -> std::io::Result<String> {
     let bytes = tokio::fs::read(path).await?;
-    Ok(js_trim(&String::from_utf8_lossy(&bytes)).to_owned())
-}
-
-fn js_trim(value: &str) -> &str {
-    value.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}')
+    Ok(String::from_utf8_lossy(&bytes).js_trim().to_owned())
 }
 
 #[cfg(test)]

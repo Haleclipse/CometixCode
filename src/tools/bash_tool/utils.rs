@@ -4,7 +4,7 @@
 //! deterministic parsing/truncation/summary behavior.
 
 use crate::utils::shell::output_limits::get_max_output_length;
-use crate::utils::string_utils::{count_char_in_string, plural};
+use crate::utils::string_utils::{JsTrim as _, count_char_in_string, plural};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -18,15 +18,17 @@ static IMAGE_OUTPUT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^data:image/[a-z0-9.+_-]+;base64,").expect("valid image output regex")
 });
 
-/// Maps to CC `stripEmptyLines(content)`.
+/// Maps to: CC `tools/BashTool/utils.ts:22-44` `stripEmptyLines(content)`.
+/// The lines are `split('\n')`, so a kept line keeps its `\r`; a line is
+/// empty when its ECMAScript `trim()` is.
 pub fn strip_empty_lines(content: &str) -> String {
-    let lines = content.lines().collect::<Vec<_>>();
+    let lines = content.split('\n').collect::<Vec<_>>();
     let mut start = 0usize;
-    while start < lines.len() && lines[start].trim().is_empty() {
+    while start < lines.len() && lines[start].js_trim().is_empty() {
         start += 1;
     }
     let mut end = lines.len();
-    while end > start && lines[end - 1].trim().is_empty() {
+    while end > start && lines[end - 1].js_trim().is_empty() {
         end -= 1;
     }
     if start >= end {
@@ -278,6 +280,26 @@ mod tests {
     fn strip_empty_lines_preserves_internal_whitespace() {
         assert_eq!(strip_empty_lines("\n  \n  a\n\n  b  \n\n"), "  a\n\n  b  ");
         assert_eq!(strip_empty_lines("\n \n"), "");
+    }
+
+    /// CC `BashTool/utils.ts:22-44` splits on `\n` only, so CRLF output keeps
+    /// the `\r` of every kept line (a `\r`-only line is empty to `trim()`),
+    /// and emptiness is ECMAScript `trim()`: a BOM-only line is empty, a
+    /// NEL-only line is not.
+    #[test]
+    fn strip_empty_lines_matches_official_split_and_trim() {
+        assert_eq!(
+            [
+                strip_empty_lines("\r\na\r\n\r\nb\r\n\r\n"),
+                strip_empty_lines("\u{feff}\nx\n\u{feff}"),
+                strip_empty_lines("\u{85}\nx\n\u{85}"),
+            ],
+            [
+                "a\r\n\r\nb\r".to_string(),
+                "x".to_string(),
+                "\u{85}\nx\n\u{85}".to_string(),
+            ]
+        );
     }
 
     #[test]

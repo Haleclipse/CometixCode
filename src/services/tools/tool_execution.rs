@@ -10661,8 +10661,10 @@ pub(crate) async fn enter_missing_cwd_override<F: std::future::Future>(
 /// Maps to: CC `FileReadTool` / `BashTool.mapToolResultToToolResultBlockParam`
 /// multimodal branches — image (and Bash structuredContent) bytes live inside
 /// `tool_result.content`, not as sibling user messages. PDF document/page
-/// images still ride `newMessages` upstream.
-fn model_content_blocks_from_tool_output(
+/// images still ride `newMessages` upstream. For Bash and PowerShell output
+/// it is non-empty exactly when CC's block content is an array rather than a
+/// string.
+pub(crate) fn model_content_blocks_from_tool_output(
     data: &crate::tool::ToolOutput,
 ) -> Vec<crate::types::message::ToolResultContentBlock> {
     match data {
@@ -10683,6 +10685,17 @@ fn model_content_blocks_from_tool_output(
                 }
             }
             Vec::new()
+        }
+        // CC `PowerShellTool.tsx:544-548` `buildImageToolResult`, as Bash.
+        crate::tool::ToolOutput::PowerShell(output) if output.is_image => {
+            crate::tools::bash_tool::utils::parse_data_uri(&output.stdout)
+                .map(|parsed| {
+                    vec![crate::types::message::ToolResultContentBlock::image_base64(
+                        parsed.media_type,
+                        parsed.data,
+                    )]
+                })
+                .unwrap_or_default()
         }
         _ => Vec::new(),
     }

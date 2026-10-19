@@ -868,7 +868,13 @@ fn run_shell_command(
 /// Testable Rust extraction of the large-output persistence block inside CC
 /// `BashTool.call` (`BashTool.tsx:956-980`); it stays in the BashTool owner
 /// because upstream does not define a separate output-persistence module.
-fn persist_output_file(source: &str, task_id: &str, original_size: u64) -> Option<String> {
+/// `PowerShellTool.call` repeats the same block (`PowerShellTool.tsx:773-804`,
+/// "Matches BashTool.tsx:983-1005") and calls this one.
+pub(crate) fn persist_output_file(
+    source: &str,
+    task_id: &str,
+    original_size: u64,
+) -> Option<String> {
     use std::io::{Read as _, Seek as _, Write as _};
 
     const MAX_PERSISTED_SIZE: u64 = 64 * 1024 * 1024;

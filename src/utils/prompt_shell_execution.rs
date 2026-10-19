@@ -11,8 +11,10 @@
 //! lives in `utils/`, while concrete shell execution remains in Bash/PowerShell
 //! tool modules and permission decisions remain in `utils/permissions`.
 
+use crate::services::tools::tool_execution::model_content_blocks_from_tool_output;
 use crate::tool::ToolCall;
 use crate::utils::frontmatter_parser::FrontmatterShell;
+use crate::utils::string_utils::JsTrim as _;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MalformedCommandError {
@@ -172,7 +174,17 @@ fn execute_bash_prompt_command(
             let data = crate::tool::ToolOutput::Bash(output);
             let (content, _status) = crate::tools::bash_tool::BashTool
                 .map_tool_result_to_tool_result_block_param(&data, "");
-            Ok(content)
+            // CC `promptShellExecution.ts:123-126`: a block whose content is
+            // an array (an image, or structuredContent) gives way to
+            // `formatBashOutput(data.stdout, data.stderr)`.
+            Ok(match &data {
+                crate::tool::ToolOutput::Bash(output)
+                    if !model_content_blocks_from_tool_output(&data).is_empty() =>
+                {
+                    format_bash_output(&output.stdout, &output.stderr, false)
+                }
+                _ => content,
+            })
         }
         Err(message) => Err(format_bash_error(&message, None, pattern, false)),
     }
@@ -183,12 +195,22 @@ fn execute_powershell_prompt_command(
     context: &crate::tool::ToolUseContext,
     pattern: &str,
 ) -> Result<String, MalformedCommandError> {
-    match crate::tools::powershell_tool::powershell_output(input, &context.abort_controller) {
+    // CC `promptShellExecution.ts:115` `shellTool.call({ command }, context)`.
+    match crate::tools::powershell_tool::powershell_output(input, context) {
         Ok(output) => {
             let data = crate::tool::ToolOutput::PowerShell(output);
             let (content, _status) = crate::tools::powershell_tool::PowerShellTool
                 .map_tool_result_to_tool_result_block_param(&data, "");
-            Ok(content)
+            // CC `promptShellExecution.ts:123-126`, as for Bash: an image
+            // block gives way to `formatBashOutput(data.stdout, data.stderr)`.
+            Ok(match &data {
+                crate::tool::ToolOutput::PowerShell(output)
+                    if !model_content_blocks_from_tool_output(&data).is_empty() =>
+                {
+                    format_bash_output(&output.stdout, &output.stderr, false)
+                }
+                _ => content,
+            })
         }
         Err(error) => Err(format_bash_error(
             error.content(),
@@ -202,14 +224,14 @@ fn execute_powershell_prompt_command(
 /// Maps to: CC `promptShellExecution.ts:145-165` `formatBashOutput`.
 fn format_bash_output(stdout: &str, stderr: &str, inline: bool) -> String {
     let mut parts = Vec::new();
-    if !stdout.trim().is_empty() {
-        parts.push(stdout.trim().to_string());
+    if !stdout.js_trim().is_empty() {
+        parts.push(stdout.js_trim().to_string());
     }
-    if !stderr.trim().is_empty() {
+    if !stderr.js_trim().is_empty() {
         if inline {
-            parts.push(format!("[stderr: {}]", stderr.trim()));
+            parts.push(format!("[stderr: {}]", stderr.js_trim()));
         } else {
-            parts.push(format!("[stderr]\n{}", stderr.trim()));
+            parts.push(format!("[stderr]\n{}", stderr.js_trim()));
         }
     }
     parts.join(if inline { " " } else { "\n" })
@@ -404,6 +426,88 @@ mod tests {
         .expect("the command runs");
         assert_eq!(content.trim(), sub.display().to_string());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A 1x1 PNG as a data URI, and what `resizeShellImageOutput`
+    /// (`BashTool/utils.ts:110-131`) makes of it — the stdout `call` returns.
+    fn png_data_uri_and_resized() -> (String, String) {
+        use base64::Engine as _;
+        use image::ImageEncoder as _;
+
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        let resized =
+            crate::tools::bash_tool::utils::resize_shell_image_output(&uri, None, None).unwrap();
+        (uri, resized)
+    }
+
+    /// CC `promptShellExecution.ts:115-126`: image output maps to an image
+    /// block (`BashTool.tsx:792-796`), whose content is an array, so the
+    /// prompt gets `formatBashOutput(data.stdout, data.stderr)` — the data
+    /// URI, not the transcript's `[Image data detected and sent to Claude]`.
+    #[test]
+    fn bash_image_output_matches_official_format_bash_output_fallback() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let (uri, resized) = png_data_uri_and_resized();
+
+        assert_eq!(
+            execute_bash_prompt_command(
+                &serde_json::json!({ "command": format!("printf '%s' '{uri}'") }),
+                &crate::tool::ToolUseContext::default(),
+                "!`printf`",
+            ),
+            Ok(resized)
+        );
+    }
+
+    /// The same fallback for PowerShell's image block
+    /// (`PowerShellTool.tsx:545-548`). A host without PowerShell never
+    /// spawns the command, so the test returns early.
+    #[test]
+    fn powershell_image_output_matches_official_format_bash_output_fallback() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::shell::powershell_detection::reset_powershell_cache();
+        if crate::utils::shell::powershell_detection::get_cached_powershell_path().is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "cometix-prompt-powershell-image-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(&root)
+            .unwrap();
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&root);
+        let (uri, resized) = png_data_uri_and_resized();
+
+        let content = execute_powershell_prompt_command(
+            &serde_json::json!({ "command": format!("Write-Output '{uri}'") }),
+            &crate::tool::ToolUseContext::default(),
+            "!`Write-Output`",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(content, Ok(resized));
+    }
+
+    /// CC `formatBashOutput` (`promptShellExecution.ts:145-165`) trims with
+    /// ECMAScript `trim()`: a BOM goes (a BOM-only stderr is no part at
+    /// all), a NEL stays.
+    #[test]
+    fn format_bash_output_matches_official_trim() {
+        assert_eq!(
+            [
+                format_bash_output("\u{feff}out\u{85}", "\u{feff}", false),
+                format_bash_output("", " \u{85} ", true),
+            ],
+            ["out\u{85}".to_string(), "[stderr: \u{85}]".to_string()]
+        );
     }
 
     /// CC `formatBashError` (`promptShellExecution.ts:167-183`): a
