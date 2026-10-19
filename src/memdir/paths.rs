@@ -83,24 +83,59 @@ pub fn has_auto_mem_path_override() -> bool {
     get_auto_mem_path_override().is_some()
 }
 
-/// Maps to CC `memdir/paths.ts:203-205` `getAutoMemBase()`. CC starts from
-/// `getProjectRoot()`, which this port does not have yet; the original cwd
-/// stands in for it.
+/// Maps to CC `memdir/paths.ts:203-205` `getAutoMemBase()`: the canonical git
+/// root of the stable project root, so every worktree of one repository shares
+/// one auto-memory directory, and entering a worktree mid-session does not move
+/// it.
 fn get_auto_mem_base() -> PathBuf {
-    let project_root = crate::bootstrap::state::get_original_cwd();
+    let project_root = crate::bootstrap::state::get_project_root();
     crate::utils::git::find_canonical_git_root(&project_root).unwrap_or(project_root)
 }
 
-/// Maps to CC `memdir/paths.ts:223-235` `getAutoMemPath()`. CC memoizes it on
-/// the project root; this port recomputes it.
+/// `getAutoMemPath`'s lodash `memoize` cache, keyed by the project root (CC
+/// `memdir/paths.ts:234`). Nothing in CC clears it; the test lock does
+/// (`utils/test_env.rs`), as CC's per-test `cache.clear` does.
+static AUTO_MEM_PATH_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Maps to CC `memdir/paths.ts:223-235` `getAutoMemPath()`, memoized on
+/// `getProjectRoot()`: the override, the setting and the default are resolved
+/// once per project root, so a settings change later in the session does not
+/// move the directory.
 pub fn get_auto_mem_path() -> PathBuf {
-    if let Some(path) = get_auto_mem_path_override().or_else(get_auto_mem_path_setting) {
-        return path;
+    let key = crate::bootstrap::state::get_project_root();
+    if let Some(cached) = AUTO_MEM_PATH_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return cached.clone();
     }
-    get_memory_base_dir()
-        .join("projects")
-        .join(sanitize_auto_memory_project_key(&get_auto_mem_base()))
-        .join(AUTO_MEM_DIRNAME)
+    // The function `memoize` wraps.
+    let path = get_auto_mem_path_override()
+        .or_else(get_auto_mem_path_setting)
+        .unwrap_or_else(|| {
+            get_memory_base_dir()
+                .join("projects")
+                .join(sanitize_auto_memory_project_key(&get_auto_mem_base()))
+                .join(AUTO_MEM_DIRNAME)
+        });
+    AUTO_MEM_PATH_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, path.clone());
+    path
+}
+
+/// Maps to CC `getAutoMemPath.cache.clear()` — lodash's cache property, which
+/// CC's tests clear between cases; no production caller.
+#[cfg(test)]
+pub(crate) fn clear_auto_mem_path_cache() {
+    AUTO_MEM_PATH_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 /// Maps to CC `memdir/paths.ts:246-251` `getAutoMemDailyLogPath(date)`.
@@ -343,6 +378,8 @@ mod tests {
         let _inputs = pin_auto_memory_inputs();
         assert_eq!(get_auto_mem_path(), default_auto_mem_path());
 
+        // Each case starts from an empty memo, as CC's tests clear it.
+        clear_auto_mem_path_cache();
         seed_settings(
             default_settings(),
             Some(SettingsJson {
@@ -352,8 +389,91 @@ mod tests {
         );
         assert_eq!(get_auto_mem_path(), PathBuf::from(HOME).join("memory-dir"));
 
+        clear_auto_mem_path_cache();
         let _override = EnvVarGuard::set("CLAUDE_COWORK_MEMORY_PATH_OVERRIDE", "/mnt/memory");
         assert_eq!(get_auto_mem_path(), PathBuf::from("/mnt/memory"));
+    }
+
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Temporary project directories outside any git repository, so the
+    /// canonical git root lookup finds nothing and the base is the root
+    /// itself.
+    fn temp_projects(name: &str) -> RemoveOnDrop {
+        let root = std::env::temp_dir().join(format!("{name}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        RemoveOnDrop(root)
+    }
+
+    /// The default directory for `project`, the key spelled out
+    /// independently: every non-alphanumeric character becomes `-`.
+    fn expected_auto_mem_path(project: &Path) -> PathBuf {
+        let key = project
+            .to_string_lossy()
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect::<String>();
+        PathBuf::from(CONFIG_HOME)
+            .join("projects")
+            .join(key)
+            .join(AUTO_MEM_DIRNAME)
+    }
+
+    /// Maps to: CC `memdir/paths.ts:203-205` `getAutoMemBase` and the memo key
+    /// at `:234`. The session entered a worktree (the original cwd) and `cd`'d
+    /// inside it (the cwd); the project root stays, so the auto-memory
+    /// directory stays the project's, and a later setting does not move it
+    /// either, because the path is memoized on that unchanged root.
+    #[test]
+    fn auto_mem_path_is_anchored_and_memoized_on_the_project_root() {
+        let _inputs = pin_auto_memory_inputs();
+        let root = temp_projects("cometix-auto-mem-anchor");
+        let project = root.0.join("project");
+        let worktree = project.join(".claude/worktrees/feature");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        let _project = PinnedProjectDir::at(&project);
+        crate::bootstrap::state::set_original_cwd(&worktree);
+        crate::bootstrap::state::set_cwd_state(worktree.join("src"));
+
+        assert_eq!(get_auto_mem_path(), expected_auto_mem_path(&project));
+
+        seed_settings(
+            default_settings(),
+            Some(SettingsJson {
+                auto_memory_directory: Some("~/memory-dir".to_string()),
+                ..default_settings()
+            }),
+        );
+        assert_eq!(get_auto_mem_path(), expected_auto_mem_path(&project));
+    }
+
+    /// Maps to: CC `memdir/paths.ts:234` — the memo key is `getProjectRoot()`:
+    /// moving only the original cwd and the cwd keeps the cached directory,
+    /// moving the project root computes the new project's.
+    #[test]
+    fn auto_mem_path_memo_is_keyed_by_the_project_root() {
+        let _inputs = pin_auto_memory_inputs();
+        let root = temp_projects("cometix-auto-mem-memo");
+        let first = root.0.join("first");
+        let second = root.0.join("second");
+        let worktree = first.join(".claude/worktrees/feature");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let _project = PinnedProjectDir::at(&first);
+
+        assert_eq!(get_auto_mem_path(), expected_auto_mem_path(&first));
+
+        crate::bootstrap::state::set_original_cwd(&worktree);
+        crate::bootstrap::state::set_cwd_state(worktree.join("src"));
+        assert_eq!(get_auto_mem_path(), expected_auto_mem_path(&first));
+
+        crate::bootstrap::state::set_project_root(&second);
+        assert_eq!(get_auto_mem_path(), expected_auto_mem_path(&second));
     }
 
     #[test]

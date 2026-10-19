@@ -148,14 +148,11 @@ fn get_local_agent_memory_dir(dir_name: &str, cwd: &Path) -> PathBuf {
     {
         // CC agentMemory.ts:35-36:
         // `sanitizePath(findCanonicalGitRoot(getProjectRoot()) ?? getProjectRoot())`
-        // — the canonical-worktree git root (#24382) run through the shared
-        // sanitizePath (200-char cap + hash suffix), not a bespoke sanitizer.
-        // Deviation: CC anchors on `getProjectRoot()` (STATE.projectRoot, never
-        // updated mid-session); this port has no projectRoot slot yet, so
-        // `get_original_cwd()` is the nearest anchor — unlike CC's, it IS
-        // updated by the worktree tools (exit_worktree_tool), so the remote
-        // namespace can drift across worktree enter/exit.
-        let project_root = crate::bootstrap::state::get_original_cwd();
+        // — the canonical-worktree git root (#24382) of the stable project
+        // root, which entering a worktree mid-session does not move, run
+        // through the shared sanitizePath (200-char cap + hash suffix), not a
+        // bespoke sanitizer.
+        let project_root = crate::bootstrap::state::get_project_root();
         let canonical =
             crate::utils::git::find_canonical_git_root(&project_root).unwrap_or(project_root);
         return PathBuf::from(remote_memory_dir)
@@ -174,7 +171,7 @@ fn get_local_agent_memory_dir(dir_name: &str, cwd: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn agent_memory_paths_match_official_scopes_and_colon_sanitizing() {
@@ -218,6 +215,55 @@ mod tests {
         assert!(local.to_string_lossy().contains("projects"));
         crate::utils::process_env::remove("CLAUDE_CODE_REMOTE_MEMORY_DIR");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Maps to: CC `agentMemory.ts:29-44` `getLocalAgentMemoryDir`. With a
+    /// remote memory mount the local scope is namespaced by the project root,
+    /// which entering a worktree does not move; without one it is under the
+    /// cwd (`getCwd()`), which it does.
+    #[test]
+    fn local_agent_memory_namespaces_the_remote_mount_by_the_project_root() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        // Outside any git repository: the canonical root lookup finds nothing
+        // and the namespace is the project root itself.
+        let root = RemoveOnDrop(std::env::temp_dir().join(format!(
+            "cometix-agent-memory-root-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        let project = root.0.join("project");
+        let worktree = project.join(".claude/worktrees/feature");
+        let cwd = worktree.join("src");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let _project = PinnedProjectDir::at(&project);
+        crate::bootstrap::state::set_original_cwd(&worktree);
+        crate::bootstrap::state::set_cwd_state(&cwd);
+
+        // CC `sanitizePath`: every non-alphanumeric character becomes `-`.
+        let namespace = project
+            .to_string_lossy()
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect::<String>();
+        let _remote_memory = EnvVarGuard::set("CLAUDE_CODE_REMOTE_MEMORY_DIR", "/remote");
+        assert_eq!(
+            get_agent_memory_dir("reviewer", AgentMemoryScope::Local, &cwd),
+            PathBuf::from("/remote/projects")
+                .join(namespace)
+                .join("agent-memory-local/reviewer")
+        );
+
+        let _remote_memory = EnvVarGuard::unset("CLAUDE_CODE_REMOTE_MEMORY_DIR");
+        assert_eq!(
+            get_agent_memory_dir("reviewer", AgentMemoryScope::Local, &cwd),
+            cwd.join(".claude/agent-memory-local/reviewer")
+        );
     }
 
     #[test]

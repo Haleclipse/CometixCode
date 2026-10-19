@@ -4304,11 +4304,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         move || HandlePromptSubmit::new(commands)
     });
     // Maps to: CC `REPL.tsx` `useScheduledTasks` — session cron scheduler core.
+    // The mount-time gate is `useScheduledTasks.ts:61` (launch-grain): with
+    // cron off the scheduler never starts, so it never reads the cron file or
+    // the lock. The mid-session kill switch is `isKilled`, inside `check()`.
     let cron_scheduler = hooks.use_const(|| {
         std::sync::Arc::new(std::sync::Mutex::new({
             let mut scheduler =
                 crate::hooks::use_scheduled_tasks::create_repl_cron_scheduler(false);
-            scheduler.start();
+            if crate::tools::schedule_cron_tool::prompt::is_kairos_cron_enabled() {
+                scheduler.start();
+            }
             scheduler
         }))
     });
@@ -7517,43 +7522,46 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 Arc::clone(&has_interruptible_tool_in_progress);
             let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
             move || {
-                // Maps to: CC `useScheduledTasks` — cron only. The queue drain
-                // below is CC `useQueueProcessor`, a SEPARATE effect with no
-                // cron gate (`useQueueProcessor.ts:47-52` guards only on
-                // isQueryActive / hasActiveLocalJsxUI / queue length). Both
-                // share this one interval in the port, so the cron gate must
-                // not swallow the drain: while it did, a background agent that
+                // Maps to: CC `useScheduledTasks` — cron only, ungated per
+                // tick: the cron gate is checked once at mount
+                // (`useScheduledTasks.ts:61`), and an unstarted scheduler's
+                // tick returns at once. Mid-session, only `check()` polls the
+                // kill switch (`cronScheduler.ts:231`); the enable poll and
+                // the lock probe keep running. The queue drain below is CC
+                // `useQueueProcessor`, a SEPARATE effect with no cron gate
+                // (`useQueueProcessor.ts:47-52` guards only on isQueryActive /
+                // hasActiveLocalJsxUI / queue length). Both share this one
+                // interval in the port, so the cron side must not swallow the
+                // drain: while a cron gate did, a background agent that
                 // finished with the REPL idle left its `task-notification`
                 // queued forever — no `⏺ Agent "…" completed` row, and
                 // `showSpinner`'s `commandQueueLength > 0` branch
                 // (`REPL.tsx:2245-2263`) spun for the rest of the session.
-                if crate::hooks::use_scheduled_tasks::should_run_scheduled_tasks() {
-                    let is_loading_now = !pending_responses.read().is_empty()
-                        || active_query.read().is_some()
-                        || !permission_queue.read().is_empty();
+                let is_loading_now = !pending_responses.read().is_empty()
+                    || active_query.read().is_some()
+                    || !permission_queue.read().is_empty();
 
-                    let fired = match cron_scheduler.lock() {
-                        Ok(mut scheduler) => scheduler.on_tick(is_loading_now),
-                        Err(_) => Vec::new(),
-                    };
-                    for task in fired {
-                        if let Some(text) =
-                            crate::hooks::use_scheduled_tasks::handle_fired_task_for_lead(&task)
-                        {
-                            // Maps to: CC `useScheduledTasks.ts:110-114`
-                            // `createScheduledTaskFireMessage(...)` +
-                            // `setMessages(prev => [...prev, msg])` — the fire
-                            // notice is a `Message` member of the one history
-                            // (batch D3); the API projection drops system members.
-                            let mut entries = history_state.read().as_ref().clone();
-                            entries.push(HistoryEntry::Message(Message::System(
-                                SystemMessage::ScheduledTaskFire {
-                                    base: crate::types::message::SystemBase::new(),
-                                    content: text,
-                                },
-                            )));
-                            history_state.set(Arc::new(entries));
-                        }
+                let fired = match cron_scheduler.lock() {
+                    Ok(mut scheduler) => scheduler.on_tick(is_loading_now),
+                    Err(_) => Vec::new(),
+                };
+                for task in fired {
+                    if let Some(text) =
+                        crate::hooks::use_scheduled_tasks::handle_fired_task_for_lead(&task)
+                    {
+                        // Maps to: CC `useScheduledTasks.ts:110-114`
+                        // `createScheduledTaskFireMessage(...)` +
+                        // `setMessages(prev => [...prev, msg])` — the fire
+                        // notice is a `Message` member of the one history
+                        // (batch D3); the API projection drops system members.
+                        let mut entries = history_state.read().as_ref().clone();
+                        entries.push(HistoryEntry::Message(Message::System(
+                            SystemMessage::ScheduledTaskFire {
+                                base: crate::types::message::SystemBase::new(),
+                                content: text,
+                            },
+                        )));
+                        history_state.set(Arc::new(entries));
                     }
                 }
 
@@ -15271,11 +15279,13 @@ mod tests {
     struct KeybindingsTestEnv {
         config_dir: Option<EnvVarGuard>,
         write_enabled: Option<EnvVarGuard>,
+        project: Option<PinnedProjectDir>,
         root: std::path::PathBuf,
     }
 
     impl Drop for KeybindingsTestEnv {
         fn drop(&mut self) {
+            drop(self.project.take());
             drop(self.config_dir.take());
             drop(self.write_enabled.take());
             crate::utils::config::clear_global_config_cache_for_testing();
@@ -15284,10 +15294,16 @@ mod tests {
         }
     }
 
+    /// Writes are enabled, so the project is pinned to a directory under
+    /// `root` as well: anything the REPL writes in the project lands there,
+    /// not in the tracked `tests/fixtures/isolated-project`.
     fn install_keybindings_test_env(root: std::path::PathBuf) -> KeybindingsTestEnv {
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
         let restore = KeybindingsTestEnv {
             config_dir: Some(EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root)),
             write_enabled: Some(EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1")),
+            project: Some(PinnedProjectDir::at(&project)),
             root: root.clone(),
         };
         crate::utils::config::clear_global_config_cache_for_testing();

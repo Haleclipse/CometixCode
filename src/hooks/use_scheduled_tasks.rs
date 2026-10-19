@@ -63,6 +63,9 @@ pub fn enqueue_cron_fire_prompt(prompt: &str) {
 /// Maps to: CC `useScheduledTasks` effect body constructing `createCronScheduler`.
 pub fn create_repl_cron_scheduler(assistant_mode: bool) -> CronScheduler {
     CronScheduler::create(CronSchedulerOptions {
+        // CC `useScheduledTasks.ts:85-89`: `onFire: enqueueForLead`, which
+        // only the missed-task notification reaches.
+        on_fire: Box::new(enqueue_cron_fire_prompt),
         assistant_mode,
         get_jitter_config: Some(Box::new(|| DEFAULT_CRON_JITTER_CONFIG.clone())),
         is_killed: Some(Box::new(|| !is_kairos_cron_enabled())),
@@ -90,11 +93,6 @@ pub fn handle_fired_task_for_lead(task: &CronTask) -> Option<String> {
     let content = scheduled_task_fire_content();
     enqueue_cron_fire_prompt(&task.prompt);
     Some(content)
-}
-
-/// True when the kairos cron runtime should tick.
-pub fn should_run_scheduled_tasks() -> bool {
-    is_kairos_cron_enabled()
 }
 
 pub const fn check_interval_ms() -> u64 {

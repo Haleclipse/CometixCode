@@ -7,7 +7,6 @@
 //! Also owns `parseReferences` / `formatImageRef` from the same official file.
 
 use crate::components::prompt_input::input_paste::PastedContent;
-use crate::utils::config;
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -63,16 +62,28 @@ pub struct HistoryEntry {
     pub pasted_contents: BTreeMap<usize, PastedContent>,
 }
 
+/// Maps to: CC `history.ts:219-225` `LogEntry`. Every field may be missing on
+/// read, because CC's `deserializeLogEntry` only parses the line (`:102-104`):
+/// `getHistory` skips an entry without a string `project` (`:198`), and
+/// `makeHistoryReader` reads `display` and `pastedContents` alone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LogEntry {
+    #[serde(default)]
     display: String,
     #[serde(default)]
     pasted_contents: serde_json::Value,
+    #[serde(default)]
     timestamp: i64,
-    project: String,
+    #[serde(default)]
+    project: Option<String>,
     session_id: Option<String>,
 }
+
+/// CC's `AsyncGenerator<HistoryEntry>` from `makeHistoryReader()`. Dropping it
+/// closes the history file, as `.return()` does (`useHistorySearch.ts:51-58`).
+pub type HistoryReader =
+    std::pin::Pin<Box<dyn futures::Stream<Item = std::io::Result<HistoryEntry>> + Send>>;
 
 pub fn history_file_path() -> PathBuf {
     crate::utils::env_utils::get_claude_config_home_dir().join("history.jsonl")
@@ -100,11 +111,17 @@ pub fn add_to_history_with_pasted(
         return;
     }
 
+    // CC `history.ts:397-403`: `project: getProjectRoot()`, the stable root
+    // that entering a worktree does not move, as is (no separator rewrite).
     let entry = LogEntry {
         display: display.to_string(),
         pasted_contents: pasted_contents_to_json(pasted_contents),
         timestamp: Utc::now().timestamp_millis(),
-        project: current_project_root(),
+        project: Some(
+            crate::bootstrap::state::get_project_root()
+                .to_string_lossy()
+                .into_owned(),
+        ),
         session_id: Some(current_session_id().to_string()),
     };
 
@@ -116,13 +133,22 @@ pub fn add_to_history_with_pasted(
 
 /// Maps to: `getHistory()`; returns current-project entries, newest first, with
 /// this process' session entries before other sessions within the scanned window.
+///
+/// Read by Up/Down history (CC `useArrowKeyHistory.tsx:50`) and shell history
+/// completion (`shellHistoryCompletion.ts:36`), as in CC. The history picker
+/// reads it as well, where CC has `getTimestampedHistory`
+/// (`history.ts:162-180`, the same `getProjectRoot()` filter). Ctrl-R reverse
+/// search does not: it reads [`make_history_reader`], every project.
 pub fn get_history() -> Vec<HistoryEntry> {
+    // CC `history.ts:191`: the project root is read first, before the log is.
+    let project = crate::bootstrap::state::get_project_root()
+        .to_string_lossy()
+        .into_owned();
     let path = history_file_path();
     let Ok(content) = fs::read_to_string(path) else {
         return Vec::new();
     };
 
-    let project = current_project_root();
     let session = current_session_id();
     let mut current_session = Vec::new();
     let mut other_sessions = Vec::new();
@@ -131,16 +157,13 @@ pub fn get_history() -> Vec<HistoryEntry> {
         let Ok(entry) = serde_json::from_str::<LogEntry>(line) else {
             continue;
         };
-        if entry.project != project {
+        if entry.project.as_deref() != Some(project.as_str()) {
             continue;
         }
 
-        let history_entry = HistoryEntry {
-            display: entry.display,
-            timestamp_ms: entry.timestamp,
-            pasted_contents: pasted_contents_from_json(&entry.pasted_contents),
-        };
-        if entry.session_id.as_deref() == Some(session) {
+        let in_current_session = entry.session_id.as_deref() == Some(session);
+        let history_entry = log_entry_to_history_entry(entry);
+        if in_current_session {
             current_session.push(history_entry);
         } else {
             other_sessions.push(history_entry);
@@ -158,15 +181,112 @@ pub fn get_history() -> Vec<HistoryEntry> {
         .collect()
 }
 
-/// Maps to Ctrl-R reverse history search. CC uses case-sensitive `lastIndexOf`.
-pub fn find_history_match(query: &str, seen: &[String]) -> Option<HistoryEntry> {
-    if query.is_empty() {
-        return None;
-    }
+/// Maps to: CC `history.ts:102-104` `deserializeLogEntry`: `jsonParse` of the
+/// line and nothing more, so a line with fields missing is still an entry. A
+/// line that parses but is not an object, or holds a field of another type,
+/// is one CC yields and then throws on (`logEntryToHistoryEntry` reads
+/// `entry.pastedContents`; `useHistorySearch.ts:115` calls
+/// `display.lastIndexOf`); this port skips it like an unparsable line.
+fn deserialize_log_entry(line: &str) -> serde_json::Result<LogEntry> {
+    serde_json::from_str(line)
+}
 
-    get_history().into_iter().find(|entry| {
-        entry.display.rfind(query).is_some() && !seen.iter().any(|seen| seen == &entry.display)
-    })
+/// Maps to: CC `history.ts:265-279` `logEntryToHistoryEntry`, over the
+/// inline pasted contents this port writes.
+fn log_entry_to_history_entry(entry: LogEntry) -> HistoryEntry {
+    HistoryEntry {
+        display: entry.display,
+        timestamp_ms: entry.timestamp,
+        pasted_contents: pasted_contents_from_json(&entry.pasted_contents),
+    }
+}
+
+/// Maps to: CC `history.ts:106-143` `makeLogEntryReader`: the global history
+/// file, newest line first, read backwards in 4 KB chunks by
+/// `readLinesReverse` (`fsOperations.ts:721-779`) only as far as the consumer
+/// pulls. The file is opened, and its size fixed, on the first pull, so
+/// entries appended after that are not seen by this reader. Lines are decoded
+/// one by one, an invalid UTF-8 sequence affecting only its own line.
+/// Unparsable lines are skipped; a missing file is an empty history, and any
+/// other error is passed on (`:136-141`).
+///
+/// CC first yields the not-yet-flushed `pendingEntries`. This port has no
+/// pending buffer: `add_to_history` appends at once, and only when
+/// `COMETIX_WRITE_ENABLED` is truthy, so without it the prompts of this
+/// session are in no history at all. CC also skips entries
+/// `removeLastFromHistory` (`:453-464`, called by the REPL's
+/// restore-on-interrupt, `REPL.tsx:4069`) put in `skippedTimestamps`; that
+/// function is not ported, so nothing is skipped.
+fn make_log_entry_reader() -> impl futures::Stream<Item = std::io::Result<LogEntry>> + Send + 'static
+{
+    use futures::StreamExt;
+    futures::stream::once(async { history_file_path() })
+        .flat_map(|history_path| crate::utils::fs_operations::read_lines_reverse(&history_path))
+        .filter_map(|line| async move {
+            match line {
+                Ok(line) => match deserialize_log_entry(&line) {
+                    Ok(entry) => Some(Ok(entry)),
+                    Err(error) => {
+                        crate::utils::debug::log_for_debugging(&format!(
+                            "Failed to parse history line: {error}"
+                        ));
+                        None
+                    }
+                },
+                Err(error) if crate::utils::errors::io_errno_code(&error) == Some("ENOENT") => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+}
+
+/// Maps to: CC `history.ts:145-149` `makeHistoryReader()`: every entry of the
+/// global history file, newest first — no project filter and no item limit —
+/// read lazily as [`make_log_entry_reader`] describes.
+pub fn make_history_reader() -> HistoryReader {
+    use futures::StreamExt;
+    Box::pin(make_log_entry_reader().map(|entry| entry.map(log_entry_to_history_entry)))
+}
+
+/// Maps to: CC `useHistorySearch.ts:101-133`, the loop of `searchHistory`:
+/// pull from `reader` until an entry whose display contains `query`
+/// (case-sensitive `lastIndexOf`) and has not been shown yet. `None` is the
+/// reader running out (`item.done`); an error is what CC's
+/// `historyReader.current.next()` rejects with. The reader is left where the
+/// match was found, so the next call resumes from the entry after it, as
+/// `searchHistory(true)` does.
+///
+/// CC's loop is async and is aborted when the query changes; this hook is
+/// synchronous, so the loop runs to its result inside one
+/// [`crate::utils::process_runtime::block_on_from_sync`].
+pub fn find_history_match(
+    reader: &mut HistoryReader,
+    query: &str,
+    seen: &[String],
+) -> Option<std::io::Result<HistoryEntry>> {
+    use futures::StreamExt;
+    let mut stream = std::mem::replace(reader, Box::pin(futures::stream::empty()));
+    let query = query.to_owned();
+    let seen = seen.to_vec();
+    let Some((stream, outcome)) = crate::utils::process_runtime::block_on_from_sync(async move {
+        let outcome = loop {
+            match stream.next().await {
+                None => break None,
+                Some(Err(error)) => break Some(Err(error)),
+                Some(Ok(entry)) => {
+                    if entry.display.rfind(&query).is_some() && !seen.contains(&entry.display) {
+                        break Some(Ok(entry));
+                    }
+                }
+            }
+        };
+        (stream, outcome)
+    }) else {
+        return Some(Err(std::io::Error::other(
+            "no runtime to read the prompt history on",
+        )));
+    };
+    *reader = stream;
+    outcome
 }
 
 fn pasted_contents_to_json(contents: &BTreeMap<usize, PastedContent>) -> serde_json::Value {
@@ -284,17 +404,10 @@ fn current_session_id() -> &'static str {
     SESSION_ID.get_or_init(|| Uuid::new_v4().to_string())
 }
 
-fn current_project_root() -> String {
-    std::env::current_dir()
-        .ok()
-        .map(|path| config::normalize_project_path(&path.to_string_lossy()))
-        .unwrap_or_else(|| ".".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvLock};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TestEnvLock};
 
     fn env_lock() -> &'static TestEnvLock {
         &TEST_ENV_LOCK
@@ -331,6 +444,242 @@ mod tests {
         let content = fs::read_to_string(history_file_path()).unwrap();
         assert!(content.contains("/resume"));
         let _ = fs::remove_dir_all(config_home);
+    }
+
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn log_entry(display: &str, project: &str) -> LogEntry {
+        LogEntry {
+            display: display.to_string(),
+            pasted_contents: serde_json::json!({}),
+            timestamp: 1,
+            project: Some(project.to_string()),
+            session_id: Some(current_session_id().to_string()),
+        }
+    }
+
+    /// Maps to: CC `history.ts:401` (`project: getProjectRoot()`) and
+    /// `:191-199` (`getHistory` keeps `entry.project === getProjectRoot()`).
+    /// The session entered a worktree (the original cwd) and `cd`'d inside it
+    /// (the cwd); the project root stays: a prompt typed there is recorded
+    /// under the project, the project's history stays visible, and entries
+    /// keyed by the worktree or the cwd are other projects'.
+    #[test]
+    fn history_is_written_and_filtered_under_the_project_root() {
+        let _lock = env_lock().lock().unwrap();
+        let config_home = RemoveOnDrop(temp_history_home());
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home.0);
+        let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_guard = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        let project = "/workspace/project";
+        let worktree = "/workspace/project/.claude/worktrees/feature";
+        let worktree_src = "/workspace/project/.claude/worktrees/feature/src";
+        let _project = PinnedProjectDir::at(project);
+        crate::bootstrap::state::set_original_cwd(worktree);
+        crate::bootstrap::state::set_cwd_state(worktree_src);
+
+        append_log_entry(&log_entry("keyed by the worktree", worktree)).unwrap();
+        append_log_entry(&log_entry("keyed by the cwd", worktree_src)).unwrap();
+        add_to_history("typed in the worktree");
+
+        let projects = fs::read_to_string(history_file_path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<LogEntry>(line).unwrap().project)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            projects,
+            [Some(worktree), Some(worktree_src), Some(project)].map(|p| p.map(str::to_string))
+        );
+        assert_eq!(
+            get_history()
+                .into_iter()
+                .map(|entry| entry.display)
+                .collect::<Vec<_>>(),
+            ["typed in the worktree"]
+        );
+    }
+
+    /// Maps to: CC `useHistorySearch.ts:93,157` — Ctrl-R reads
+    /// `makeHistoryReader()` (`history.ts:145-149`): every project and the
+    /// whole file, newest first. Up/Down history reads `getHistory()`
+    /// (`useArrowKeyHistory.tsx:50`): this project only, within its
+    /// `MAX_HISTORY_ITEMS` window.
+    #[test]
+    fn reverse_search_reads_every_project_and_the_whole_file() {
+        let _lock = env_lock().lock().unwrap();
+        let config_home = RemoveOnDrop(temp_history_home());
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home.0);
+        let project = "/workspace/project";
+        let _project = PinnedProjectDir::at(project);
+
+        append_log_entry(&log_entry("deploy the web", project)).unwrap();
+        append_log_entry(&log_entry("deploy the api", "/workspace/other")).unwrap();
+        for index in 0..MAX_HISTORY_ITEMS {
+            append_log_entry(&log_entry(&format!("prompt {index}"), project)).unwrap();
+        }
+
+        let mut reader = make_history_reader();
+        let first = next_match(&mut reader, "deploy", &[]);
+        assert_eq!(first.as_deref(), Some("deploy the api"));
+        let next = next_match(&mut reader, "deploy", &["deploy the api"]);
+        assert_eq!(next.as_deref(), Some("deploy the web"));
+
+        let up_arrow = get_history();
+        assert_eq!(up_arrow.len(), MAX_HISTORY_ITEMS);
+        assert!(
+            up_arrow
+                .iter()
+                .all(|entry| entry.display.starts_with("prompt "))
+        );
+    }
+
+    /// The display of the next match, panicking on a reader error.
+    fn next_match(reader: &mut HistoryReader, query: &str, seen: &[&str]) -> Option<String> {
+        let seen = seen.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        find_history_match(reader, query, &seen).map(|entry| entry.unwrap().display)
+    }
+
+    fn log_line(display: &str) -> String {
+        serde_json::to_string(&log_entry(display, "/workspace/project")).unwrap()
+    }
+
+    /// Maps to: CC `history.ts:106-143` over `readLinesReverse`
+    /// (`fsOperations.ts:721-779`) — the history is read backwards in 4 KB
+    /// chunks only as far as the search pulls. The oldest line sits more
+    /// than two chunks before the newest; once the newest matches, that line
+    /// has not been read yet, so a rewrite of it in place is what the resumed
+    /// search finds.
+    #[test]
+    fn history_reader_stops_reading_at_the_match() {
+        let _lock = env_lock().lock().unwrap();
+        let config_home = RemoveOnDrop(temp_history_home());
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home.0);
+        fs::create_dir_all(&config_home.0).unwrap();
+        let oldest = log_line("deploy first");
+        let filler = (0..200)
+            .map(|index| log_line(&format!("unrelated prompt {index:04}")))
+            .collect::<Vec<_>>();
+        let newest = log_line("deploy last");
+        let path = history_file_path();
+        fs::write(
+            &path,
+            format!("{oldest}\n{}\n{newest}\n", filler.join("\n")),
+        )
+        .unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > 3 * 4096);
+
+        let mut reader = make_history_reader();
+        assert_eq!(
+            next_match(&mut reader, "deploy", &[]).as_deref(),
+            Some("deploy last")
+        );
+        let rewritten = log_line("deploy FIRST");
+        assert_eq!(rewritten.len(), oldest.len());
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(rewritten.as_bytes())
+            .unwrap();
+        assert_eq!(
+            next_match(&mut reader, "deploy", &["deploy last"]).as_deref(),
+            Some("deploy FIRST")
+        );
+        assert_eq!(next_match(&mut reader, "deploy", &["deploy last"]), None);
+    }
+
+    /// Maps to: CC `fsOperations.ts:727-729` and `useHistorySearch.ts:91-99,
+    /// 168-170` — the reader fixes the file size when it opens the file, and
+    /// "next match" resumes it: an entry appended during the search is not
+    /// found by it, only by a reader opened afterwards.
+    #[test]
+    fn resumed_history_reader_does_not_see_entries_appended_after_it_opened() {
+        let _lock = env_lock().lock().unwrap();
+        let config_home = RemoveOnDrop(temp_history_home());
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home.0);
+        let project = "/workspace/project";
+        append_log_entry(&log_entry("deploy one", project)).unwrap();
+        append_log_entry(&log_entry("deploy two", project)).unwrap();
+
+        let mut reader = make_history_reader();
+        assert_eq!(
+            next_match(&mut reader, "deploy", &[]).as_deref(),
+            Some("deploy two")
+        );
+        append_log_entry(&log_entry("deploy three", project)).unwrap();
+        assert_eq!(
+            next_match(&mut reader, "deploy", &["deploy two"]).as_deref(),
+            Some("deploy one")
+        );
+        assert_eq!(
+            next_match(&mut reader, "deploy", &["deploy two", "deploy one"]),
+            None
+        );
+
+        assert_eq!(
+            next_match(&mut make_history_reader(), "deploy", &[]).as_deref(),
+            Some("deploy three")
+        );
+    }
+
+    /// Maps to: CC `history.ts:102-104,118-134` — each line is decoded and
+    /// parsed on its own: an invalid UTF-8 byte only turns into U+FFFD in its
+    /// line, a line with fields missing is still an entry, and only a line
+    /// that does not parse is skipped.
+    #[test]
+    fn history_reader_reads_each_line_on_its_own() {
+        let _lock = env_lock().lock().unwrap();
+        let config_home = RemoveOnDrop(temp_history_home());
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home.0);
+        fs::create_dir_all(&config_home.0).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(log_line("keep the older").as_bytes());
+        bytes.extend_from_slice(b"\n{\"display\":\"bad \xff byte\",\"timestamp\":1}\n");
+        bytes.extend_from_slice(b"not json\n");
+        bytes.extend_from_slice(b"{\"display\":\"only a display\"}\n");
+        bytes.extend_from_slice(log_line("keep the newer").as_bytes());
+        bytes.push(b'\n');
+        fs::write(history_file_path(), bytes).unwrap();
+
+        let mut reader = make_history_reader();
+        assert_eq!(
+            next_match(&mut reader, "keep", &[]).as_deref(),
+            Some("keep the newer")
+        );
+        assert_eq!(
+            next_match(&mut reader, "keep", &["keep the newer"]).as_deref(),
+            Some("keep the older")
+        );
+        assert_eq!(
+            next_match(&mut make_history_reader(), "bad", &[]).as_deref(),
+            Some("bad \u{fffd} byte")
+        );
+        assert_eq!(
+            next_match(&mut make_history_reader(), "only", &[]).as_deref(),
+            Some("only a display")
+        );
+    }
+
+    /// Maps to: CC `history.ts:136-141` — a missing history file is an empty
+    /// history; any other error reading it reaches the search.
+    #[test]
+    fn history_reader_passes_on_errors_other_than_a_missing_file() {
+        let _lock = env_lock().lock().unwrap();
+        let config_home = RemoveOnDrop(temp_history_home());
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home.0);
+        assert!(find_history_match(&mut make_history_reader(), "x", &[]).is_none());
+
+        fs::create_dir_all(history_file_path()).unwrap();
+        assert!(matches!(
+            find_history_match(&mut make_history_reader(), "x", &[]),
+            Some(Err(_))
+        ));
     }
 
     #[test]

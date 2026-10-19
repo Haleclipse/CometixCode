@@ -2399,7 +2399,10 @@ fn get_skill_listing_attachments(
     {
         return Vec::new();
     }
-    let cwd = crate::bootstrap::state::get_original_cwd();
+    // CC `:2675`: `const cwd = getProjectRoot()` — the listing announces the
+    // skills of the project the session started in, whatever the agent's or
+    // the session's cwd is now.
+    let cwd = crate::bootstrap::state::get_project_root();
     let mut commands = crate::commands::get_skill_tool_commands(&cwd);
     // CC reads `toolUseContext.getAppState().mcp.commands` here. The cloned
     // context snapshot remains the headless/test fallback when no live store
@@ -3481,6 +3484,63 @@ mod tests {
                 .as_str()
                 .is_some_and(|content| content.contains("mcp:second"))
         );
+    }
+
+    /// Maps to: CC `attachments.ts:2675-2676` —
+    /// `getSkillToolCommands(getProjectRoot())`. With the original cwd and the
+    /// cwd each in another checkout, the listing announces the project's
+    /// skills and neither checkout's.
+    #[test]
+    fn skill_listing_reads_the_project_root_skills() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _node_env = EnvVarGuard::unset("NODE_ENV");
+        reset_sent_skill_names_for_test();
+        let root = RemoveOnDrop(std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "cometix-skill-listing-root-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        let project = root.0.join("project");
+        let worktree = root.0.join("worktree");
+        let cwd = root.0.join("cwd");
+        for (checkout, name) in [
+            (&project, "project-probe"),
+            (&worktree, "worktree-probe"),
+            (&cwd, "cwd-probe"),
+        ] {
+            let skill = checkout.join(".claude/skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::create_dir_all(checkout.join(".git")).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\ndescription: {name} description\n---\n{name} body"),
+            )
+            .unwrap();
+        }
+        let _project = PinnedProjectDir::at(&project);
+        crate::bootstrap::state::set_original_cwd(&worktree);
+        crate::bootstrap::state::set_cwd_state(&cwd);
+        let mut context = ToolUseContext::default();
+        context.tools = vec![crate::tools::skill_tool::skill_tool_schema()];
+
+        let attachments = get_skill_listing_attachments(&mut context);
+        let [attachment] = attachments.as_slice() else {
+            panic!("expected one skill listing, got {}", attachments.len());
+        };
+        let Message::Attachment(message) = &attachment.model_message else {
+            panic!("expected skill listing");
+        };
+        let wire = message.attachment.to_wire();
+        let content = wire["content"].as_str().expect("skill listing content");
+        assert!(content.contains("project-probe"), "{content}");
+        assert!(!content.contains("worktree-probe"), "{content}");
+        assert!(!content.contains("cwd-probe"), "{content}");
     }
 
     #[test]

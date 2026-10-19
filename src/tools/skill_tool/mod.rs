@@ -268,9 +268,11 @@ fn skill_has_only_safe_properties(command: &crate::commands::Command) -> bool {
 /// Maps to: CC `SkillTool.ts:81-95#getAllCommands`.
 /// Execution resolves the full command catalog; the discovery listing has a
 /// different filter and must not decide whether a command can be invoked.
+///
+/// The catalog root is `getProjectRoot()` (`:91-92`): skills stay those of the
+/// project the session started in, inside a worktree or an agent's cwd too.
 fn get_all_commands(context: &crate::tool::ToolUseContext) -> Vec<crate::commands::Command> {
-    let cwd = crate::bootstrap::state::get_original_cwd();
-    let mut commands = crate::commands::get_commands(&cwd);
+    let mut commands = crate::commands::get_commands(&crate::bootstrap::state::get_project_root());
     let state = context.get_app_state();
     let mcp_commands = state
         .as_ref()
@@ -900,6 +902,62 @@ mod tests {
                 .source,
             crate::commands::CommandSource::Builtin
         );
+    }
+
+    /// Maps to: CC `SkillTool.ts:91-92` — the invocable catalog is
+    /// `getCommands(getProjectRoot())`. With the original cwd and the cwd each
+    /// in another checkout, the project's skill validates and theirs are
+    /// unknown.
+    #[test]
+    fn skill_catalog_is_the_project_root_commands() {
+        use crate::tool::{ToolCall, ValidationResult};
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let root = RemoveOnDrop(std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "cometix-skill-catalog-root-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        let project = root.0.join("project");
+        let worktree = root.0.join("worktree");
+        let cwd = root.0.join("cwd");
+        for (checkout, name) in [
+            (&project, "project-probe"),
+            (&worktree, "worktree-probe"),
+            (&cwd, "cwd-probe"),
+        ] {
+            let skill = checkout.join(".claude/skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::create_dir_all(checkout.join(".git")).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\ndescription: {name} description\n---\n{name} body"),
+            )
+            .unwrap();
+        }
+        let _project = PinnedProjectDir::at(&project);
+        crate::bootstrap::state::set_original_cwd(&worktree);
+        crate::bootstrap::state::set_cwd_state(&cwd);
+        let context = crate::tool::ToolUseContext::default();
+
+        assert!(matches!(
+            SkillTool.validate_input(&serde_json::json!({"skill": "project-probe"}), &context),
+            ValidationResult::Ok
+        ));
+        for other in ["worktree-probe", "cwd-probe"] {
+            assert!(
+                matches!(
+                    SkillTool.validate_input(&serde_json::json!({"skill": other}), &context),
+                    ValidationResult::Error { error_code: 2, .. }
+                ),
+                "{other}"
+            );
+        }
     }
 
     #[test]

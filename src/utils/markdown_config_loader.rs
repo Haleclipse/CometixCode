@@ -7,6 +7,7 @@
 //! Telemetry and the alternate ripgrep implementation remain intentionally
 //! omitted.
 
+use crate::utils::file::normalize_path_for_comparison;
 use crate::utils::frontmatter_parser::{FrontmatterData, parse_frontmatter};
 use crate::utils::settings::managed_path::get_managed_file_path;
 use std::collections::HashSet;
@@ -69,8 +70,34 @@ pub fn extract_description_from_markdown(content: &str, default_description: &st
     default_description.to_owned()
 }
 
-fn normalize_path_for_comparison(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+/// Maps to: CC `utils/markdownConfigLoader.ts:191-220` `resolveStopBoundary`:
+/// the walk normally stops at the nearest `.git` above `cwd`, but a nested
+/// repository (submodule, vendored clone) inside the session's project is
+/// walked past to the project's git root, so the project's `.claude/` stays
+/// reachable after a `cd` into it (#31905). A worktree resolves back to the
+/// main repository and keeps the nearest stop.
+fn resolve_stop_boundary(cwd: &Path) -> Option<PathBuf> {
+    let (cwd_git_root, session_git_root) = match (
+        crate::utils::git::find_git_root(cwd),
+        crate::utils::git::find_git_root(&crate::bootstrap::state::get_project_root()),
+    ) {
+        (Some(cwd_git_root), Some(session_git_root)) => (cwd_git_root, session_git_root),
+        (cwd_git_root, _) => return cwd_git_root,
+    };
+    if crate::utils::git::find_canonical_git_root(cwd).is_some_and(|cwd_canonical| {
+        normalize_path_for_comparison(&cwd_canonical)
+            == normalize_path_for_comparison(&session_git_root)
+    }) {
+        return Some(cwd_git_root);
+    }
+    let n_cwd_git_root = normalize_path_for_comparison(&cwd_git_root);
+    let n_session_root = normalize_path_for_comparison(&session_git_root);
+    if n_cwd_git_root != n_session_root
+        && n_cwd_git_root.starts_with(&format!("{n_session_root}{}", std::path::MAIN_SEPARATOR))
+    {
+        return Some(session_git_root);
+    }
+    Some(cwd_git_root)
 }
 
 /// Maps to: CC `utils/markdownConfigLoader.ts#getProjectDirsUpToHome`.
@@ -78,7 +105,7 @@ pub fn get_project_dirs_up_to_home(subdir: &str, cwd: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let home = crate::utils::node_os::homedir();
     let home = home.canonicalize().unwrap_or(home);
-    let git_root = crate::utils::git::find_git_root(cwd);
+    let git_root = resolve_stop_boundary(cwd);
     let mut current = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
 
     loop {
@@ -385,6 +412,155 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["linked.md", "nested.md"]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A temporary root for the stop-boundary tests. Canonical, so the walk's
+    /// realpath'd directories and the lexical git roots spell the same path
+    /// (macOS `/var` is a link to `/private/var`).
+    fn stop_boundary_root(name: &str) -> RemoveOnDrop {
+        RemoveOnDrop(temp_dir(name).canonicalize().unwrap())
+    }
+
+    fn create_dirs(dirs: &[PathBuf]) {
+        for dir in dirs {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Lays out `worktree` as a linked worktree of `main` the way `git
+    /// worktree add` does, so `findCanonicalGitRoot(worktree)` is `main`.
+    fn link_worktree(main: &Path, worktree: &Path) {
+        let git_dir = main.join(".git/worktrees/feature");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            git_dir.join("gitdir"),
+            format!("{}\n", worktree.join(".git").display()),
+        )
+        .unwrap();
+    }
+
+    /// Maps to: CC `markdownConfigLoader.ts:191-220` `resolveStopBoundary`,
+    /// whose session git root is `findGitRoot(getProjectRoot())`. From a
+    /// nested repository inside the project the walk goes on to the project's
+    /// `.claude/`; the original cwd and the cwd, each a checkout outside the
+    /// project, do not decide the boundary.
+    #[test]
+    fn project_dirs_walk_past_a_nested_repository_to_the_project_root() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = stop_boundary_root("cometix-md-loader-stop-boundary");
+        let project = root.0.join("project");
+        let nested = project.join("vendor/lib");
+        let original = root.0.join("original");
+        let cwd = root.0.join("cwd");
+        create_dirs(&[
+            project.join(".git"),
+            project.join(".claude/skills"),
+            nested.join(".git"),
+            nested.join(".claude/skills"),
+            original.join(".git"),
+            cwd.join(".git"),
+        ]);
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&project);
+        crate::bootstrap::state::set_original_cwd(&original);
+        crate::bootstrap::state::set_cwd_state(&cwd);
+
+        assert_eq!(
+            get_project_dirs_up_to_home("skills", &nested),
+            [
+                nested.join(".claude/skills"),
+                project.join(".claude/skills")
+            ]
+        );
+    }
+
+    /// Maps to: CC `markdownConfigLoader.ts:199-207` — a linked worktree of
+    /// the session's repository resolves back to it
+    /// (`findCanonicalGitRoot`), so the walk keeps stopping at the worktree's
+    /// own `.git`: it is not widened to the main checkout around it, and the
+    /// main checkout's `.claude/` is not collected a second time.
+    #[test]
+    fn project_dirs_stop_at_a_worktree_of_the_session_repository() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = stop_boundary_root("cometix-md-loader-same-repo");
+        let main = root.0.join("main");
+        let worktree = main.join(".claude/worktrees/feature");
+        create_dirs(&[main.join(".claude/skills")]);
+        link_worktree(&main, &worktree);
+        create_dirs(&[worktree.join(".claude/skills"), worktree.join("src")]);
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&main);
+        crate::bootstrap::state::set_original_cwd(&worktree);
+        crate::bootstrap::state::set_cwd_state(worktree.join("src"));
+
+        assert_eq!(
+            get_project_dirs_up_to_home("skills", &worktree),
+            [worktree.join(".claude/skills")]
+        );
+    }
+
+    /// Maps to: CC `markdownConfigLoader.ts:194-196` — with no git root above
+    /// the project root, the boundary is the cwd's own nearest `.git`: a
+    /// `.claude/` above that repository is not collected.
+    #[test]
+    fn project_dirs_stop_at_the_cwd_repository_when_the_project_has_none() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = stop_boundary_root("cometix-md-loader-no-session-root");
+        let project = root.0.join("plain");
+        let repo = root.0.join("repo");
+        let sub = repo.join("sub");
+        create_dirs(&[
+            project.clone(),
+            root.0.join(".claude/skills"),
+            repo.join(".git"),
+            repo.join(".claude/skills"),
+            sub.join(".claude/skills"),
+        ]);
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&project);
+        crate::bootstrap::state::set_original_cwd(&repo);
+        crate::bootstrap::state::set_cwd_state(&sub);
+
+        assert_eq!(
+            get_project_dirs_up_to_home("skills", &sub),
+            [sub.join(".claude/skills"), repo.join(".claude/skills")]
+        );
+    }
+
+    /// Maps to: CC `markdownConfigLoader.ts:208-219` — a session started in a
+    /// linked worktree has that worktree as its git root. A cwd inside it has
+    /// the same nearest `.git` (`nCwdGitRoot === nSessionRoot`), which is not
+    /// a nested repository, so the walk stops there and leaves the main
+    /// checkout's `.claude/` out.
+    #[test]
+    fn project_dirs_stop_at_the_worktree_a_session_started_in() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = stop_boundary_root("cometix-md-loader-worktree-session");
+        let main = root.0.join("main");
+        let worktree = main.join(".claude/worktrees/feature");
+        let src = worktree.join("src");
+        create_dirs(&[main.join(".claude/skills")]);
+        link_worktree(&main, &worktree);
+        create_dirs(&[worktree.join(".claude/skills"), src.join(".claude/skills")]);
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&worktree);
+        crate::bootstrap::state::set_original_cwd(&main);
+        crate::bootstrap::state::set_cwd_state(&src);
+
+        assert_eq!(
+            get_project_dirs_up_to_home("skills", &src),
+            [src.join(".claude/skills"), worktree.join(".claude/skills")]
+        );
     }
 
     #[test]

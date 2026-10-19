@@ -255,9 +255,12 @@ pub fn discover_claude_md_files_with_external_policy(
         directories.reverse();
         let git_root = crate::utils::git::find_git_root(&cwd);
         let canonical_root = crate::utils::git::find_canonical_git_root(&cwd);
+        // CC `claudemd.ts:868-875`: the two roots differ under
+        // `normalizePathForComparison`, and the worktree is inside the main one.
         let is_nested_worktree = git_root.as_ref().is_some_and(|git_root| {
             canonical_root.as_ref().is_some_and(|canonical_root| {
-                normalize_for_dedup(git_root) != normalize_for_dedup(canonical_root)
+                crate::utils::file::normalize_path_for_comparison(git_root)
+                    != crate::utils::file::normalize_path_for_comparison(canonical_root)
                     && is_path_inside(git_root, canonical_root)
             })
         });

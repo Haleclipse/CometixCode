@@ -73,6 +73,11 @@ pub async fn exec_command_hook(
     }
 
     let execution = async move {
+        // CC `hooks.ts:813-816`: `CLAUDE_PROJECT_DIR` is the stable project
+        // root, not the worktree path — entering a worktree never moves it —
+        // read before the plugin setup.
+        let project_dir = crate::bootstrap::state::get_project_root();
+
         // Maps to CC `execCommandHook` plugin setup (`utils/hooks.ts:801-904`).
         // Plugin variables are substituted before user-config values so values
         // containing `${CLAUDE_PLUGIN_ROOT}` remain opaque. Plugin env entries are
@@ -150,15 +155,12 @@ pub async fn exec_command_hook(
             shell.kill_on_drop(true).args(["-c", command.as_str()]);
             shell
         };
-        // CC hooks.ts:813-816,882-885: `{ ...subprocessEnv(), CLAUDE_PROJECT_DIR:
-        // getProjectRoot() }`, set here for every caller; the caller's and the
-        // plugin variables in `env_vars` go over it. The original cwd stands in
-        // for the project root this port does not have.
+        // CC hooks.ts:882-885: `{ ...subprocessEnv(), CLAUDE_PROJECT_DIR:
+        // toHookPath(projectDir) }`, set here for every caller; the caller's and
+        // the plugin variables in `env_vars` go over it.
         crate::utils::subprocess_env::apply_subprocess_env(&mut shell);
-        shell.env(
-            "CLAUDE_PROJECT_DIR",
-            crate::bootstrap::state::get_original_cwd(),
-        );
+        // Not converted: `toHookPath`'s Windows POSIX conversion is not ported.
+        shell.env("CLAUDE_PROJECT_DIR", project_dir);
         let mut child = match shell
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -265,7 +267,7 @@ pub async fn exec_command_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     #[tokio::test]
     async fn echo_command_captures_stdout() {
@@ -395,6 +397,32 @@ mod tests {
         .await;
         assert_eq!(result.status, 0);
         assert_eq!(result.stdout.trim(), "works");
+    }
+
+    /// Maps to: CC `hooks.ts:813-816,882-885` — `CLAUDE_PROJECT_DIR` is
+    /// `getProjectRoot()`, which entering a worktree (the original cwd) and
+    /// a `cd` inside it (the cwd) leave alone.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn claude_project_dir_is_the_project_root_inside_a_worktree() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _project = PinnedProjectDir::at("/workspace/project");
+        crate::bootstrap::state::set_original_cwd("/workspace/project/.claude/worktrees/feature");
+        crate::bootstrap::state::set_cwd_state("/workspace/project/.claude/worktrees/feature/src");
+
+        let result = exec_command_hook(
+            r#"printf '%s' "$CLAUDE_PROJECT_DIR""#,
+            "{}",
+            Duration::from_secs(5),
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(result.status, 0, "{}", result.stderr);
+        assert_eq!(result.stdout, "/workspace/project");
     }
 
     #[cfg(not(windows))]

@@ -2880,6 +2880,71 @@ mod tests {
         );
     }
 
+    /// Maps to: CC `runAgent.ts:580` — `getSkillToolCommands(getProjectRoot())`.
+    /// The session's original cwd is one other checkout, its cwd (and the
+    /// agent's cwd override) another; the agent's `skills:` frontmatter still
+    /// resolves against the project's skills, not either checkout's.
+    #[test]
+    fn preloads_agent_skills_from_the_project_root() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let root = RemoveOnDrop(std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "cometix-agent-skill-root-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        let project = root.0.join("project");
+        let worktree = root.0.join("worktree");
+        let cwd = root.0.join("cwd");
+        for (checkout, name) in [
+            (&project, "project-probe"),
+            (&worktree, "worktree-probe"),
+            (&cwd, "cwd-probe"),
+        ] {
+            let skill = checkout.join(".claude/skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::create_dir_all(checkout.join(".git")).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\ndescription: {name} description\n---\n{name} body"),
+            )
+            .unwrap();
+        }
+        let _project = PinnedProjectDir::at(&project);
+        crate::bootstrap::state::set_original_cwd(&worktree);
+        crate::bootstrap::state::set_cwd_state(&cwd);
+
+        let mut agent = AgentDefinition::new(
+            "custom",
+            "Use custom",
+            AgentDefinitionSource::ProjectSettings,
+        );
+        agent.skills = Some(vec![
+            "project-probe".to_string(),
+            "worktree-probe".to_string(),
+            "cwd-probe".to_string(),
+        ]);
+        let context = ToolUseContext::default();
+        let messages = crate::utils::cwd::CWD_OVERRIDE
+            .sync_scope(cwd.clone(), || {
+                preload_agent_skill_messages(&agent, &context)
+            })
+            .unwrap();
+
+        assert_eq!(messages.len(), 1);
+        let Message::User(message) = &messages[0] else {
+            panic!("expected user message");
+        };
+        assert!(
+            matches!(&message.content[1], UserContent::MetaText(text) if text.contains("project-probe body"))
+        );
+    }
+
     #[test]
     fn preloads_agent_plugin_skill_by_prefix_and_suffix_like_official_run_agent() {
         let root = std::env::temp_dir().join(format!(

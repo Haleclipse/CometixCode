@@ -5,7 +5,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Raw fs access, independent of getFsImplementation, as in the source.
 /// Dropping the stream closes the file just as returning from the generator does.
-pub fn read_lines_reverse(path: &Path) -> impl Stream<Item = io::Result<String>> + Send + 'static {
+/// The path is copied, so the stream borrows nothing from the caller.
+pub fn read_lines_reverse(path: &Path) -> impl Stream<Item = io::Result<String>> + Send + use<> {
     struct State {
         path: std::path::PathBuf,
         file: Option<tokio::fs::File>,

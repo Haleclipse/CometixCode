@@ -31,6 +31,29 @@ struct SearchCells {
     original_cursor_offset: State<usize>,
     seen: State<Vec<String>>,
     pending_submit: State<Option<String>>,
+    /// CC `historyReader` (`useHistorySearch.ts:45-47`): the reader a search
+    /// resumes. The mutex only makes the `Send` stream `Sync`, as a ref
+    /// requires; the ref's write access is exclusive already.
+    history_reader: Ref<std::sync::Mutex<Option<prompt_history::HistoryReader>>>,
+}
+
+impl SearchCells {
+    /// Runs `f` on the held reader slot.
+    fn with_history_reader<T>(
+        mut self,
+        f: impl FnOnce(&mut Option<prompt_history::HistoryReader>) -> T,
+    ) -> T {
+        let mut slot = self.history_reader.write();
+        f(slot
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Maps to: CC `useHistorySearch.ts:51-58` `closeHistoryReader`;
+    /// dropping the reader closes the file.
+    fn close_history_reader(self) {
+        self.with_history_reader(|reader| *reader = None);
+    }
 }
 
 pub struct HistorySearchState {
@@ -67,6 +90,7 @@ pub fn use_history_search(
         original_cursor_offset: hooks.use_state(|| 0usize),
         seen: hooks.use_state(Vec::<String>::new),
         pending_submit: hooks.use_state(|| Option::<String>::None),
+        history_reader: hooks.use_ref(|| std::sync::Mutex::new(None)),
     };
 
     let runtime = hooks
@@ -175,6 +199,7 @@ pub fn use_history_search(
     }
 }
 
+/// Maps to: CC `useHistorySearch.ts:151-165` `handleStartSearch`.
 fn start(mut cells: SearchCells, options: UseHistorySearchOptions) {
     cells.is_searching.set(true);
     cells.query.set(String::new());
@@ -184,6 +209,7 @@ fn start(mut cells: SearchCells, options: UseHistorySearchOptions) {
     cells
         .original_cursor_offset
         .set(options.cursor_offset.get());
+    cells.with_history_reader(|reader| *reader = Some(prompt_history::make_history_reader()));
     cells.seen.set(Vec::new());
 }
 
@@ -221,6 +247,10 @@ fn execute(mut cells: SearchCells, options: UseHistorySearchOptions) {
     let _ = options;
 }
 
+/// Maps to: CC `useHistorySearch.ts:73-148` `searchHistory(resume)`: a new
+/// query opens a new reader (`:91-95`); "next match" resumes the held one,
+/// so it continues past the entry shown last instead of reading the file
+/// again from its end.
 fn search(
     mut cells: SearchCells,
     mut options: UseHistorySearchOptions,
@@ -228,6 +258,7 @@ fn search(
     resume: bool,
 ) {
     if query.is_empty() {
+        cells.close_history_reader();
         restore_original(cells, options);
         cells.current_match.set(None);
         cells.failed_match.set(false);
@@ -236,25 +267,40 @@ fn search(
     }
 
     if !resume {
+        cells.with_history_reader(|reader| *reader = Some(prompt_history::make_history_reader()));
         cells.seen.set(Vec::new());
     }
 
     let seen = cells.seen.read().clone();
-    if let Some(entry) = prompt_history::find_history_match(&query, &seen) {
-        let match_offset = entry.display.rfind(&query).unwrap_or(entry.display.len());
-        let mut next_seen = seen;
-        next_seen.push(entry.display.clone());
-        cells.seen.set(next_seen);
-        cells.failed_match.set(false);
-        cells.current_match.set(Some(entry.display.clone()));
-        options
-            .cursor_offset
-            .set(clamp_cursor(&entry.display, match_offset));
-        options.input.set(entry.display);
-    } else {
+    let Some(outcome) = cells.with_history_reader(|reader| {
+        reader
+            .as_mut()
+            .map(|reader| prompt_history::find_history_match(reader, &query, &seen))
+    }) else {
+        // `if (!historyReader.current) return` (`:97-99`).
+        return;
+    };
+    match outcome {
+        Some(Ok(entry)) => {
+            let match_offset = entry.display.rfind(&query).unwrap_or(entry.display.len());
+            let mut next_seen = seen;
+            next_seen.push(entry.display.clone());
+            cells.seen.set(next_seen);
+            cells.failed_match.set(false);
+            cells.current_match.set(Some(entry.display.clone()));
+            options
+                .cursor_offset
+                .set(clamp_cursor(&entry.display, match_offset));
+            options.input.set(entry.display);
+        }
         // CC keeps the last successful match visible and marks the query as
         // failed when no further result exists.
-        cells.failed_match.set(true);
+        None => cells.failed_match.set(true),
+        // The rejection of CC's unawaited `searchHistory(...)`: the search
+        // stops with the state as it was.
+        Some(Err(error)) => {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()))
+        }
     }
 }
 
@@ -265,6 +311,7 @@ fn restore_original(cells: SearchCells, mut options: UseHistorySearchOptions) {
     options.input.set(original);
 }
 
+/// Maps to: CC `useHistorySearch.ts:60-71` `reset`.
 fn clear(mut cells: SearchCells) {
     cells.is_searching.set(false);
     cells.query.set(String::new());
@@ -272,5 +319,6 @@ fn clear(mut cells: SearchCells) {
     cells.current_match.set(None);
     cells.original_input.set(String::new());
     cells.original_cursor_offset.set(0);
+    cells.close_history_reader();
     cells.seen.set(Vec::new());
 }

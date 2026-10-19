@@ -35,29 +35,15 @@ static TRACKER: LazyLock<Mutex<DiagnosticTrackerState>> =
     LazyLock::new(|| Mutex::new(DiagnosticTrackerState::default()));
 const TRUNCATION_MARKER: &str = "…[truncated]";
 
+/// Maps to: CC `DiagnosticTrackingService.normalizeFileUri` (`:78-97`): strip
+/// the first matching protocol prefix, then the shared
+/// `normalizePathForComparison`.
 fn normalize_file_uri(file_uri: &str) -> String {
     let without_protocol = ["file://", "_claude_fs_right:", "_claude_fs_left:"]
         .into_iter()
         .find_map(|prefix| file_uri.strip_prefix(prefix))
         .unwrap_or(file_uri);
-    let mut normalized = std::path::Path::new(without_protocol)
-        .components()
-        .fold(std::path::PathBuf::new(), |mut path, component| {
-            match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    path.pop();
-                }
-                other => path.push(other.as_os_str()),
-            }
-            path
-        })
-        .display()
-        .to_string();
-    if cfg!(windows) {
-        normalized = normalized.replace('/', "\\").to_lowercase();
-    }
-    normalized
+    crate::utils::file::normalize_path_for_comparison(std::path::Path::new(without_protocol))
 }
 
 /// Maps to CC `DiagnosticTrackingService.parseDiagnosticResult(result)`
@@ -149,7 +135,15 @@ pub async fn before_file_edited(file_path: &str) {
     };
     let expected = normalize_file_uri(file_path);
     let diagnostics = match files.first() {
-        Some(file) if normalize_file_uri(&file.uri) == expected => file.diagnostics.clone(),
+        // CC `:155-159`: `pathsEqual` of the two normalized URIs.
+        Some(file)
+            if crate::utils::file::paths_equal(
+                std::path::Path::new(&expected),
+                std::path::Path::new(&normalize_file_uri(&file.uri)),
+            ) =>
+        {
+            file.diagnostics.clone()
+        }
         Some(file) => {
             crate::utils::debug::log_for_debugging(&format!(
                 "Diagnostics file path mismatch: expected {file_path}, got {})",

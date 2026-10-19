@@ -462,6 +462,35 @@ fn expand_path_for_display(path: &str, cwd: &std::path::Path) -> String {
     cwd.join(candidate).to_string_lossy().replace('\\', "/")
 }
 
+/// Normalize a file path for comparison, handling platform differences. On
+/// Windows, normalizes path separators and converts to lowercase for
+/// case-insensitive comparison.
+///
+/// Maps to: CC `utils/file.ts:560-577` `normalizePathForComparison`.
+pub fn normalize_path_for_comparison(file_path: &std::path::Path) -> String {
+    use crate::utils::fs_operations::path::SugarPath as _;
+
+    // `path.normalize()` cleans up redundant separators and resolves `.` and
+    // `..`.
+    let mut normalized = file_path.normalize().to_string_lossy().into_owned();
+
+    // On Windows, forward slashes become backslashes (`path.normalize` only
+    // does that on actual Windows) and the path is lowercased (Windows paths
+    // are case-insensitive).
+    if crate::utils::platform::get_platform() == crate::utils::platform::Platform::Windows {
+        normalized = normalized.replace('/', "\\").to_lowercase();
+    }
+
+    normalized
+}
+
+/// Compare two file paths for equality, handling Windows case-insensitivity.
+///
+/// Maps to: CC `utils/file.ts:579-584` `pathsEqual`.
+pub fn paths_equal(path1: &std::path::Path, path2: &std::path::Path) -> bool {
+    normalize_path_for_comparison(path1) == normalize_path_for_comparison(path2)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -709,5 +738,49 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// Maps to: CC `utils/file.ts:565-577` — `path.normalize` comes first on
+    /// every platform: `.` and `..` resolve, repeated separators collapse, and
+    /// one trailing separator survives, so `pathsEqual` tells it apart.
+    #[test]
+    fn normalize_path_for_comparison_applies_node_path_normalize() {
+        let (lib, lib_slash) = if cfg!(windows) {
+            (r"\repo\vendor\lib", r"\repo\vendor\lib\")
+        } else {
+            ("/repo/vendor/lib", "/repo/vendor/lib/")
+        };
+        assert_eq!(
+            normalize_path_for_comparison(std::path::Path::new("/repo//vendor/./pkg/../lib")),
+            lib
+        );
+        assert_eq!(
+            normalize_path_for_comparison(std::path::Path::new("/repo/vendor/lib/")),
+            lib_slash
+        );
+        assert!(paths_equal(
+            std::path::Path::new("/repo/vendor/pkg/../lib"),
+            std::path::Path::new("/repo//vendor/lib")
+        ));
+        assert!(!paths_equal(
+            std::path::Path::new("/repo/vendor/lib/"),
+            std::path::Path::new("/repo/vendor/lib")
+        ));
+    }
+
+    /// Maps to: CC `utils/file.ts:572-574` — on Windows the normalized path
+    /// takes backslashes and is lowercased, so a drive letter or a directory
+    /// spelled in another case is the same path.
+    #[cfg(windows)]
+    #[test]
+    fn normalize_path_for_comparison_folds_windows_case_and_separators() {
+        assert_eq!(
+            normalize_path_for_comparison(std::path::Path::new(r"C:\Proj/Vendor\..\Lib")),
+            r"c:\proj\lib"
+        );
+        assert!(paths_equal(
+            std::path::Path::new(r"C:\Proj\vendor\lib"),
+            std::path::Path::new("c:/proj/Vendor/LIB")
+        ));
     }
 }

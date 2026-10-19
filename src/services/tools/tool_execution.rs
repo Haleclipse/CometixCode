@@ -4290,9 +4290,9 @@ mod tests {
         assert_eq!(payload["agent_type"], "code-reviewer");
         assert_eq!(payload["permission_mode"], "acceptEdits");
 
-        // The env rail: `CLAUDE_PROJECT_DIR` only, from the project root that
-        // `exec_command_hook` reads (the original cwd stands in for it).
-        let project_dir = crate::bootstrap::state::get_original_cwd()
+        // The env rail: `CLAUDE_PROJECT_DIR` only, the project root that
+        // `exec_command_hook` reads (`hooks.ts:816`).
+        let project_dir = crate::bootstrap::state::get_project_root()
             .display()
             .to_string();
         assert_eq!(

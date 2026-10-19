@@ -43,11 +43,17 @@ impl TestEnvLock {
 /// a test that moved neither pinned THIS repository's hooks for the rest of the
 /// run. Clearing can never produce a wrong answer, only drop a stale one: the
 /// next read re-derives from disk and the environment as they are then.
+///
+/// The auto-memory path cache is keyed by the project root only, while its
+/// value also derives from the memory variables and the trusted settings
+/// sources, so it is cleared on the same edges (CC's tests clear it per test,
+/// `memdir/paths.ts:219-222`).
 pub struct TestEnvGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
 
 fn reset_settings_derived_caches() {
     crate::utils::settings::settings_cache::reset_settings_cache();
     crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+    crate::memdir::paths::clear_auto_mem_path_cache();
 }
 
 impl Drop for TestEnvGuard<'_> {
