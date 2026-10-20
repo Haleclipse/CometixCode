@@ -20,8 +20,9 @@ static FILESYSTEM_PROVIDER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DRIVE_RELATIVE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z]:($|[^/\\])").expect("valid drive-relative regex"));
+/// CC `gitSafety.ts:126`, `:175` `/^git~\d+($|\/)/`; JS `\d` is ASCII.
 static SHORT_NAME_GIT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^git~\d+($|/)").expect("valid 8.3 short name regex"));
+    LazyLock::new(|| Regex::new(r"^git~[0-9]+($|/)").expect("valid 8.3 short name regex"));
 static DRIVE_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z]:").expect("valid drive prefix regex"));
 
@@ -266,6 +267,21 @@ pub fn is_dot_git_path_ps(arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CC `gitSafety.ts:126`, `:175` `/^git~\d+($|\/)/`: JS `\d` is ASCII, so
+    /// an Arabic-Indic digit is not an 8.3 short name.
+    #[test]
+    fn short_git_name_digits_are_ascii_as_official() {
+        let cases = [
+            ("git~1", true),
+            ("git~1/hooks", true),
+            ("git~\u{665}", false),
+        ];
+        assert_eq!(
+            cases.map(|(path, _)| (path, matches_dot_git_prefix(path))),
+            cases
+        );
+    }
 
     #[test]
     fn git_internal_paths_match_official_prefix_set() {

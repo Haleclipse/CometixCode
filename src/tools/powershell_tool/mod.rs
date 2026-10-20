@@ -81,9 +81,10 @@ pub fn detect_blocked_sleep_pattern(command: &str) -> Option<String> {
     use regex::Regex;
     use std::sync::LazyLock;
 
-    // JS `/^(?:start-sleep|sleep)(?:\s+-s(?:econds)?)?\s+(\d+)\s*$/i`.
+    // JS `/^(?:start-sleep|sleep)(?:\s+-s(?:econds)?)?\s+(\d+)\s*$/i`; JS `\d`
+    // is ASCII, hence `[0-9]`.
     static SLEEP_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:start-sleep|sleep)(?:\s+-s(?:econds)?)?\s+(\d+)\s*$")
+        Regex::new(r"(?i)^(?:start-sleep|sleep)(?:\s+-s(?:econds)?)?\s+([0-9]+)\s*$")
             .expect("valid blocked-sleep regex")
     });
 

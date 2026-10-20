@@ -7,6 +7,7 @@
 //! separate unported consumer slice.
 
 use super::shell_quote::ParseEntry;
+use crate::utils::string_utils::{JsTrim, is_js_whitespace};
 
 const COMMAND_LIST_SEPARATORS: &[&str] = &["&&", "||", ";", ";;", "|"];
 pub const ALL_SUPPORTED_CONTROL_OPERATORS: &[&str] = &["&&", "||", ";", ";;", "|", ">&", ">", ">>"];
@@ -79,12 +80,15 @@ pub fn split_command_with_operators(command: &str) -> Vec<String> {
             index += 2;
             continue;
         }
-        if character.is_whitespace() && character != '\n' {
+        // shell-quote's BAREWORD is `[^\s'"…]`: JS `\s` ends a word. The
+        // newline is an operator here, as CC's placeholder makes it.
+        if is_js_whitespace(character) && character != '\n' {
             flush_word(&mut word, &mut command_words);
             index += 1;
             continue;
         }
-        if character == '#' && word.is_empty() && (index == 0 || chars[index - 1].is_whitespace()) {
+        if character == '#' && word.is_empty() && (index == 0 || is_js_whitespace(chars[index - 1]))
+        {
             flush_command(&mut command_words, &mut parts);
             let mut comment = String::from("#");
             index += 1;
@@ -169,9 +173,11 @@ pub fn filter_control_operators(commands_and_operators: Vec<String>) -> Vec<Stri
         .collect()
 }
 
+/// Maps to CC `isStaticRedirectTarget` (`utils/bash/commands.ts:47-82`); the
+/// `/[\s'"]/` rejection is JS `\s`, so a BOM is whitespace and NEL is not.
 fn is_static_redirect_target(target: &str) -> bool {
     !target.is_empty()
-        && !target.chars().any(char::is_whitespace)
+        && !target.chars().any(is_js_whitespace)
         && !target.contains(['\'', '"', '$', '`', '*', '?', '[', '{', '~', '(', '<'])
         && !target.starts_with(['#', '!', '=', '&'])
 }
@@ -191,15 +197,23 @@ pub fn split_command_deprecated(command: &str) -> Vec<String> {
         if !matches!(operator, ">&" | ">" | ">>") {
             continue;
         }
+        // CC `commands.ts:278-280`: all three neighbours are `.trim()`med.
         let previous = index
             .checked_sub(1)
             .and_then(|previous| parts[previous].as_deref())
-            .map(str::trim)
+            .map(JsTrim::js_trim)
             .map(ToOwned::to_owned);
-        let Some(next) = parts.get(index + 1).and_then(Option::as_deref) else {
+        let Some(next) = parts
+            .get(index + 1)
+            .and_then(Option::as_deref)
+            .map(JsTrim::js_trim)
+        else {
             continue;
         };
-        let after_next = parts.get(index + 2).and_then(Option::as_deref);
+        let after_next = parts
+            .get(index + 2)
+            .and_then(Option::as_deref)
+            .map(JsTrim::js_trim);
         let mut effective_next = next;
         if matches!(operator, ">" | ">>")
             && next.len() >= 3
@@ -292,7 +306,7 @@ fn is_command_list(command: &str) -> bool {
         if part == ">&" {
             if parts
                 .get(index + 1)
-                .is_some_and(|next| matches!(next.trim(), "0" | "1" | "2"))
+                .is_some_and(|next| matches!(next.js_trim(), "0" | "1" | "2"))
             {
                 continue;
             }
@@ -573,6 +587,8 @@ fn detect_command_substitution(previous: Option<&ParseEntry>) -> bool {
     entry_string(previous).is_some_and(|value| value == "$" || value.ends_with('$'))
 }
 
+/// Maps to CC `needsQuoting` (`utils/bash/commands.ts:1171-1187`); the
+/// whitespace test is `/\s/`.
 fn needs_quoting(value: &str) -> bool {
     if value.len() >= 2
         && value.ends_with('>')
@@ -583,10 +599,7 @@ fn needs_quoting(value: &str) -> bool {
     {
         return false;
     }
-    value
-        .chars()
-        .any(|character| character.is_whitespace() || character == '\u{feff}')
-        || (value.chars().count() == 1 && "><|&;()".contains(value))
+    value.chars().any(is_js_whitespace) || (value.chars().count() == 1 && "><|&;()".contains(value))
 }
 
 fn add_token(result: &mut String, token: &str, no_space: bool) {
@@ -687,7 +700,7 @@ fn reconstruct_command(kept: &[ParseEntry], original_command: &str) -> String {
         }
         index += 1;
     }
-    let result = result.trim();
+    let result = result.js_trim();
     if result.is_empty() {
         original_command.to_string()
     } else {
@@ -777,12 +790,16 @@ pub fn extract_output_redirections(command: &str) -> ExtractOutputRedirectionsRe
 
 /// Maps to CC `isHelpCommand(command)`.
 pub fn is_help_command(command: &str) -> bool {
-    let trimmed = command.trim();
+    let trimmed = command.js_trim();
     if !trimmed.ends_with("--help") || trimmed.contains(['\'', '"']) {
         return false;
     }
     let mut found_help = false;
-    for token in trimmed.split_whitespace() {
+    // shell-quote splits words on JS `\s`.
+    for token in trimmed
+        .split(is_js_whitespace)
+        .filter(|token| !token.is_empty())
+    {
         if token.starts_with('-') {
             if token != "--help" {
                 return false;
@@ -872,6 +889,128 @@ mod tests {
                 "deprecated: {command:?}"
             );
         }
+    }
+
+    /// Whitespace here is JS `\s` (shell-quote's word boundary, CC's
+    /// `/[\s'"]/` static-target test and its `.trim()` calls): a BOM splits
+    /// words and makes a redirect target dynamic, NEL is word content (so a
+    /// trailing `2\u{85}` is not a descriptor to strip), and the parts around
+    /// a redirect are trimmed before they are tested (`:278-280`). Expected
+    /// values are CC 2.1.88's `splitCommandWithOperators` /
+    /// `splitCommand_DEPRECATED` run under Bun.
+    #[test]
+    fn split_whitespace_matches_official_js_class() {
+        let fixtures: &[(&str, &[&str], &[&str])] = &[
+            (
+                "echo x > out\u{feff}put",
+                &["echo x", ">", "out put"],
+                &["echo x", "out put"],
+            ),
+            (
+                "echo x > out\u{85}put",
+                &["echo x", ">", "out\u{85}put"],
+                &["echo x"],
+            ),
+            (
+                "echo\u{feff}hi there",
+                &["echo hi there"],
+                &["echo hi there"],
+            ),
+            (
+                "echo\u{85}hi there",
+                &["echo\u{85}hi there"],
+                &["echo\u{85}hi there"],
+            ),
+            ("echo x > \\ foo", &["echo x", ">", " foo"], &["echo x"]),
+            ("echo x >  foo\\ ", &["echo x", ">", "foo "], &["echo x"]),
+            ("echo x \u{feff}# c", &["echo x", "# c"], &["echo x", "# c"]),
+            (
+                "cat a \u{feff}2 > out",
+                &["cat a 2", ">", "out"],
+                &["cat a"],
+            ),
+            ("echo x >&\u{feff}1", &["echo x", ">&", "1"], &["echo x"]),
+            (
+                "cat a 2\u{85} > out",
+                &["cat a 2\u{85}", ">", "out"],
+                &["cat a 2\u{85}"],
+            ),
+            ("echo x > & \\ 1", &["echo x", ">", "&", " 1"], &["echo x"]),
+            ("cat a \\ 2 > out", &["cat a  2", ">", "out"], &["cat a "]),
+        ];
+        assert_eq!(
+            fixtures
+                .iter()
+                .map(|(command, _, _)| (
+                    *command,
+                    split_command_with_operators(command),
+                    split_command_deprecated(command)
+                ))
+                .collect::<Vec<_>>(),
+            fixtures
+                .iter()
+                .map(|(command, with_operators, deprecated)| (
+                    *command,
+                    with_operators.iter().map(|part| part.to_string()).collect(),
+                    deprecated.iter().map(|part| part.to_string()).collect()
+                ))
+                .collect::<Vec<(&str, Vec<String>, Vec<String>)>>()
+        );
+    }
+
+    /// CC `isCommandList` (`commands.ts:586`) trims the part after `>&` with
+    /// `.trim()`: NEL stays, so `1\u{85}` is not a descriptor and the list
+    /// is unsafe; a BOM before the descriptor splits words instead. Expected
+    /// values are CC 2.1.88's `isUnsafeCompoundCommand_DEPRECATED` and
+    /// `splitCommand_DEPRECATED` run under Bun.
+    #[test]
+    fn compound_descriptor_trim_matches_official_js_class() {
+        let cases: [(&str, bool, &[&str]); 3] = [
+            (
+                "echo a >&1\u{85}; echo b",
+                true,
+                &["echo a", "1\u{85}", "echo b"],
+            ),
+            ("echo a >&1; echo b", false, &["echo a", "echo b"]),
+            ("echo a >&\u{feff}1; echo b", false, &["echo a", "echo b"]),
+        ];
+        assert_eq!(
+            cases.map(|(command, _, _)| (
+                command,
+                is_unsafe_compound_command_deprecated(command),
+                split_command_deprecated(command)
+            )),
+            cases.map(|(command, unsafe_compound, parts)| (
+                command,
+                unsafe_compound,
+                parts
+                    .iter()
+                    .map(|part| part.to_string())
+                    .collect::<Vec<_>>()
+            ))
+        );
+    }
+
+    /// CC `needsQuoting` (`commands.ts:1181`) quotes on `/\s/`: a BOM is
+    /// quoted when the command is rebuilt, NEL is not, so a NEL word keeps a
+    /// `#` that `quote()` would have escaped. Expected values are CC 2.1.88's
+    /// `extractOutputRedirections` run under Bun.
+    #[test]
+    fn rebuilt_command_quotes_only_js_whitespace() {
+        let cases = [
+            ("echo \u{85} > out", "echo \u{85}"),
+            ("echo \"a\u{feff}b\" > out", "echo 'a\u{feff}b'"),
+            ("echo \"a\u{85}b\" > out", "echo a\u{85}b"),
+            ("echo \"a\u{85}#\" > out", "echo a\u{85}#"),
+            ("echo \"a\u{feff}#\" > out", "echo 'a\u{feff}#'"),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (
+                command,
+                extract_output_redirections(command).command_without_redirections
+            )),
+            cases.map(|(command, rebuilt)| (command, rebuilt.to_string()))
+        );
     }
 
     #[test]
@@ -972,5 +1111,22 @@ mod tests {
         assert!(!is_help_command("python -m module --help"));
         assert!(!is_help_command("python 'module' --help"));
         assert!(!is_help_command("./python --help"));
+    }
+
+    /// CC `isHelpCommand` trims and tokenizes on JS `\s`: a BOM separates and
+    /// is trimmed, NEL is part of a token. Expected values are CC 2.1.88 run
+    /// under Bun.
+    #[test]
+    fn help_command_whitespace_matches_official_js_class() {
+        let cases = [
+            ("foo\u{feff}--help", true),
+            ("\u{feff}foo --help\u{feff}", true),
+            ("foo\u{85}--help", false),
+            ("foo --help\u{85}", false),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_help_command(command))),
+            cases
+        );
     }
 }

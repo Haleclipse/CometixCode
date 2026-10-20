@@ -85,11 +85,15 @@ static GLOB_META_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .map(|pattern| Regex::new(pattern).expect("valid glob meta regex"))
     .collect()
 });
+// CC `bashSecurity.ts:749`, `:765`: JS `\b` is an ASCII word boundary;
+// Rust's is Unicode, hence `(?-u:\b)`.
 static JQ_SYSTEM_FUNCTION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bsystem\s*\(").expect("valid jq system regex"));
+    LazyLock::new(|| Regex::new(r"(?-u:\b)system\s*\(").expect("valid jq system regex"));
 static JQ_FILE_ARGUMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|\s)(?:-f\b|--from-file|--rawfile|--slurpfile|-L\b|--library-path)")
-        .expect("valid jq file argument regex")
+    Regex::new(
+        r"(?:^|\s)(?:-f(?-u:\b)|--from-file|--rawfile|--slurpfile|-L(?-u:\b)|--library-path)",
+    )
+    .expect("valid jq file argument regex")
 });
 static IFS_INJECTION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$IFS|\$\{[^}]*IFS").expect("valid IFS injection regex"));
@@ -103,6 +107,16 @@ static BACKSLASH_ESCAPED_WHITESPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\[ \t]").expect("valid escaped whitespace regex"));
 static BACKSLASH_ESCAPED_OPERATOR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\[;&|<>]").expect("valid escaped operator regex"));
+/// Maps to CC `UNICODE_WS_RE` (`tools/BashTool/bashSecurity.ts:1899-1900`),
+/// character for character: Unicode whitespace that shell-quote splits words
+/// on but bash keeps as word content. TAB, VT, FF, NEL and the ASCII line
+/// breaks are not in the class.
+static UNICODE_WS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"[\u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]",
+    )
+    .expect("valid unicode whitespace regex")
+});
 static MID_WORD_HASH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\S#").expect("valid mid-word hash regex"));
 static BRACE_EXPANSION_RE: LazyLock<Regex> =
@@ -272,14 +286,14 @@ pub fn has_safe_heredoc_substitution(command: &str) -> bool {
 /// Maps to CC `bashCommandIsSafe_DEPRECATED(command)`.
 pub fn bash_command_is_safe_deprecated(command: &str) -> PermissionResult {
     if CONTROL_CHAR_RE.is_match(command) {
-        return ask(
+        return mark_misparsing(ask(
             "Command contains non-printable control characters that could be used to bypass security checks",
-        );
+        ));
     }
     if crate::utils::bash::shell_quote::has_shell_quote_single_quote_bug(command) {
-        return ask(
+        return mark_misparsing(ask(
             "Command contains single-quoted backslash pattern that could bypass security checks",
-        );
+        ));
     }
     let processed_command = strip_quoted_heredoc_bodies(command);
     let base_command = command.split(' ').next().unwrap_or_default().to_string();
@@ -311,14 +325,14 @@ pub async fn bash_command_is_safe_async_deprecated(command: &str) -> PermissionR
     };
 
     if CONTROL_CHAR_RE.is_match(command) {
-        return ask(
+        return mark_misparsing(ask(
             "Command contains non-printable control characters that could be used to bypass security checks",
-        );
+        ));
     }
     if crate::utils::bash::shell_quote::has_shell_quote_single_quote_bug(command) {
-        return ask(
+        return mark_misparsing(ask(
             "Command contains single-quoted backslash pattern that could bypass security checks",
-        );
+        ));
     }
 
     let base_command = command.split(' ').next().unwrap_or_default().to_string();
@@ -354,7 +368,7 @@ fn run_security_validators(context: &ValidationContext) -> PermissionResult {
             });
         }
         if !matches!(result, PermissionResult::Passthrough { .. }) {
-            return result;
+            return mark_misparsing(result);
         }
     }
 
@@ -390,7 +404,7 @@ fn run_security_validators(context: &ValidationContext) -> PermissionResult {
                 }
                 continue;
             }
-            return result;
+            return mark_misparsing(result);
         }
     }
     deferred_non_misparsing
@@ -622,12 +636,11 @@ fn validate_backslash_escaped_operators(context: &ValidationContext) -> Permissi
     passthrough("No backslash-escaped operators".to_string())
 }
 
+/// Maps to CC `validateUnicodeWhitespace` (`tools/BashTool/bashSecurity.ts:1902-1917`):
+/// `UNICODE_WS_RE` tested against `originalCommand`, so quoted characters
+/// count too.
 fn validate_unicode_whitespace(context: &ValidationContext) -> PermissionResult {
-    if context
-        .fully_unquoted_content
-        .chars()
-        .any(|ch| ch.is_whitespace() && !matches!(ch, ' ' | '\t' | '\n' | '\r'))
-    {
+    if UNICODE_WS_RE.is_match(&context.original_command) {
         return ask(
             "Command contains Unicode whitespace characters that could cause parsing inconsistencies",
         );
@@ -799,15 +812,17 @@ fn strip_quoted_heredoc_bodies(command: &str) -> String {
     crate::utils::bash::heredoc::strip_quoted_heredoc_bodies(command)
 }
 
+/// The validators' `{ behavior: 'ask', message }` (e.g.
+/// `bashSecurity.ts:1910-1914`): CC attaches no `decisionReason` here. Each
+/// caller builds its own: CC uses `{ type: 'other', reason: message }`
+/// (`bashPermissions.ts:1224-1230`, `:2119-2122`; `bashCommandHelpers.ts:227-233`);
+/// the Rust legacy gate in `bash_tool_has_permission` still uses
+/// `safetyCheck` until audit T10 (see the deviation note there).
 fn ask(message: impl Into<String>) -> PermissionResult {
-    let reason = message.into();
     PermissionResult::Ask {
-        message: reason.clone(),
+        message: message.into(),
         updated_input: None,
-        decision_reason: Some(PermissionDecisionReason::SafetyCheck {
-            reason,
-            classifier_approvable: true,
-        }),
+        decision_reason: None,
         suggestions: Vec::new(),
         blocked_path: None,
         metadata: None,
@@ -815,6 +830,20 @@ fn ask(message: impl Into<String>) -> PermissionResult {
         pending_classifier_check: None,
         content_blocks: Vec::new(),
     }
+}
+
+/// CC `{ ...result, isBashSecurityCheckForMisparsing: true }` on every ask
+/// except the deferred newline and redirection ones (`bashSecurity.ts:2271`,
+/// `:2282`, `:2329`, `:2402`).
+fn mark_misparsing(mut result: PermissionResult) -> PermissionResult {
+    if let PermissionResult::Ask {
+        is_bash_security_check_for_misparsing,
+        ..
+    } = &mut result
+    {
+        *is_bash_security_check_for_misparsing = true;
+    }
+    result
 }
 
 fn passthrough(message: impl Into<String>) -> PermissionResult {
@@ -1095,6 +1124,65 @@ mod tests {
                 bash_command_is_safe_deprecated(command)
             );
         }
+    }
+
+    /// CC `bashSecurity.ts:1899-1917` tests `UNICODE_WS_RE` against the
+    /// original command, quotes included. Expected values are CC 2.1.88's
+    /// `bashCommandIsSafe_DEPRECATED` run under Bun: NBSP and U+3000 inside
+    /// quotes and U+FEFF anywhere ask; VT and FF are caught first by the
+    /// control-character check; NEL is in neither class and passes.
+    #[test]
+    fn unicode_whitespace_check_matches_official_class_on_the_original_command() {
+        let unicode = "Command contains Unicode whitespace characters that could cause parsing inconsistencies";
+        let control = "Command contains non-printable control characters that could be used to bypass security checks";
+        let passed = "Command passed all security checks";
+        let cases = [
+            ("echo \"a\u{a0}b\"", "ask", unicode),
+            ("echo 'a\u{a0}b'", "ask", unicode),
+            ("echo \"a\u{3000}b\"", "ask", unicode),
+            ("echo \"a\u{feff}b\"", "ask", unicode),
+            ("echo\u{feff}hello", "ask", unicode),
+            ("echo a\u{b}b", "ask", control),
+            ("echo a\u{c}b", "ask", control),
+            ("echo\u{85}hello", "passthrough", passed),
+            ("echo \"a\u{85}b\"", "passthrough", passed),
+        ];
+        let outcome = |command: &str| match bash_command_is_safe_deprecated(command) {
+            PermissionResult::Ask { message, .. } => ("ask", message),
+            PermissionResult::Passthrough { message, .. } => ("passthrough", message),
+            other => ("other", format!("{other:?}")),
+        };
+        assert_eq!(
+            cases.map(|(command, _, _)| (command, outcome(command))),
+            cases.map(|(command, behavior, message)| (command, (behavior, message.to_string())))
+        );
+    }
+
+    /// CC `bashSecurity.ts:749`, `:765`: JS `\b` is ASCII, so `é` next to
+    /// `system(`, `-f` or `-L` is a word boundary. Expected values are CC
+    /// 2.1.88's `bashCommandIsSafe_DEPRECATED` run under Bun.
+    #[test]
+    fn jq_word_boundaries_are_ascii_as_official() {
+        let system = "jq command contains system() function which executes arbitrary commands";
+        let flags =
+            "jq command contains dangerous flags that could execute code or read arbitrary files";
+        let passed = "Command passed all security checks";
+        let cases = [
+            ("jq '\u{e9}system(1)' f", "ask", system),
+            ("jq 'xsystem(1)' f", "passthrough", passed),
+            ("jq -f\u{e9} x", "ask", flags),
+            ("jq -L\u{e9} x", "ask", flags),
+            ("jq -fx x", "passthrough", passed),
+        ];
+        let outcome = |command: &str| match bash_command_is_safe_deprecated(command) {
+            PermissionResult::Ask { message, .. } => ("ask", message),
+            PermissionResult::Passthrough { message, .. } => ("passthrough", message),
+            other => ("other", format!("{other:?}")),
+        };
+        assert_eq!(
+            cases.map(|(command, _, _)| (command, outcome(command))),
+            cases.map(|(command, behavior, message)| (command, (behavior, message.to_string())))
+        );
     }
 
     fn context_with_analysis(

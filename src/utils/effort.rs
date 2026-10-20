@@ -52,7 +52,9 @@ impl ModelEffortLevel {
     }
 }
 
-/// Maps to CC `utils/effort.ts` `EFFORT_LEVELS`, widened with 2.1.198 `xhigh`.
+/// Maps to CC `utils/effort.ts:13-18` `EFFORT_LEVELS`, which lists `low`,
+/// `medium`, `high` and `max`. `xhigh` has no counterpart in CC 2.1.88; it
+/// belongs to the CC 2.1.198 extended effort policy in `utils/ultracode.rs`.
 pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Maps to CC `utils/effort.ts` `EffortValue`.
@@ -124,7 +126,12 @@ pub fn is_valid_numeric_effort(_value: i64) -> bool {
     true
 }
 
-/// Maps to CC 2.1.198 `iv` / `modelSupportsEffortExtended`.
+/// Counterpart of CC `utils/effort.ts:23-49` `modelSupportsEffort`; follows
+/// the CC 2.1.198 extended effort policy (the model catalog in
+/// `utils/ultracode.rs`) and differs from 2.1.88, which checks `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT`
+/// before the 3P override, accepts `opus-4-6` and `sonnet-4-6`, rejects every
+/// other name containing `haiku`, `sonnet` or `opus`, and otherwise answers
+/// true only on the first-party provider.
 pub fn model_supports_effort(model: &str) -> bool {
     if let Some(value) = get_3p_model_capability_override(model, ModelCapabilityOverride::Effort) {
         return value;
@@ -152,7 +159,12 @@ pub fn model_supports_effort(model: &str) -> bool {
         || provider_supports_effort_default()
 }
 
-/// Maps to CC 2.1.198 `$0e` / `modelSupportsMaxEffortExtended`.
+/// Counterpart of CC `utils/effort.ts:53-65` `modelSupportsMaxEffort`;
+/// follows the CC 2.1.198 extended effort policy (the model catalog in
+/// `utils/ultracode.rs`) and differs from 2.1.88, which after the 3P override
+/// accepts only names
+/// containing `opus-4-6` and, for internal users, any `resolveAntModel`
+/// match.
 pub fn model_supports_max_effort(model: &str) -> bool {
     if let Some(value) = get_3p_model_capability_override(model, ModelCapabilityOverride::MaxEffort)
     {
@@ -177,7 +189,8 @@ pub fn model_supports_max_effort(model: &str) -> bool {
         || provider_supports_effort_default()
 }
 
-/// Maps to CC 2.1.198 `Zne` / `modelSupportsXhighEffort`.
+/// No counterpart in CC 2.1.88, which has no `xhigh` level; part of the
+/// CC 2.1.198 extended effort policy in `utils/ultracode.rs`.
 pub fn model_supports_xhigh_effort(model: &str) -> bool {
     if let Some(value) =
         get_3p_model_capability_override(model, ModelCapabilityOverride::XhighEffort)
@@ -205,8 +218,10 @@ pub fn model_supports_xhigh_effort(model: &str) -> bool {
         || provider_supports_effort_default()
 }
 
-/// Maps to reconstruction `providerSupportsXhighDefault` / CC `IN`.
-/// Keep the provider gate; do not copy ALLOW_THIRD_PARTY_WORKFLOWS's bypass.
+/// No counterpart in CC 2.1.88: the provider default of the CC 2.1.198
+/// extended effort policy in `utils/ultracode.rs` (first-party, Bedrock and
+/// Foundry). Keep the
+/// provider gate; do not copy ALLOW_THIRD_PARTY_WORKFLOWS's bypass.
 fn provider_supports_effort_default() -> bool {
     use crate::utils::model::providers::{ApiProvider, get_api_provider};
     matches!(
@@ -215,7 +230,11 @@ fn provider_supports_effort_default() -> bool {
     )
 }
 
-/// Maps to: CC `utils/effort.ts:136-142#getEffortEnvOverride`.
+/// Counterpart of CC `utils/effort.ts:136-142#getEffortEnvOverride`; follows
+/// the CC 2.1.198 extended effort policy and differs from 2.1.88: 2.1.88
+/// passes the value to `parseEffortValue` (a level or an integer), this reads
+/// it with `ultracode::parse_extended_effort_level` (named levels, `xhigh`
+/// included, no integers).
 ///
 /// Rust uses `Option<Option<EffortValue>>` for the official three states:
 /// `None` = absent/invalid, `Some(None)` = `auto`/`unset`, and
@@ -230,7 +249,12 @@ pub fn get_effort_env_override() -> Option<Option<EffortValue>> {
         .map(|level| Some(EffortValue::Named(level.to_string())))
 }
 
-/// Maps to CC `utils/effort.ts#resolveAppliedEffort`.
+/// Counterpart of CC `utils/effort.ts:152-167#resolveAppliedEffort`; follows
+/// the CC 2.1.198 extended effort policy and differs from 2.1.88, which has
+/// no `modelSupportsEffort` gate, no launch-pinned model default, no
+/// organization-limit clamp and no `xhigh` clamp: env override (`null` →
+/// none) ?? app state ?? model default, then `max` → `high` without max
+/// support.
 pub fn resolve_applied_effort(
     model: &str,
     app_state_effort: Option<&EffortValue>,
@@ -295,9 +319,10 @@ fn is_ant_user() -> bool {
     )
 }
 
-/// Maps to CC `utils/effort.ts#toPersistableEffort`.
-/// 2.1.241 folded the ultracode `w5e` allowlist into this same filter;
-/// the 2.1.88 name is kept as the single persist entry.
+/// Maps to CC `utils/effort.ts:95-105` `toPersistableEffort`, which keeps
+/// `low`, `medium` and `high`, and `max` for internal users only. `xhigh`
+/// has no counterpart in CC 2.1.88; it is the CC 2.1.198 extended effort level
+/// of `utils/ultracode.rs`, persisted through this same filter.
 pub fn to_persistable_effort(value: Option<&EffortValue>) -> Option<String> {
     match value {
         Some(EffortValue::Named(level))
@@ -325,7 +350,9 @@ pub fn resolve_picker_effort_persistence(
         .flatten()
 }
 
-/// Maps to CC `utils/effort.ts#convertEffortValueToLevel`.
+/// Counterpart of CC `utils/effort.ts:202-216#convertEffortValueToLevel`;
+/// follows the CC 2.1.198 extended effort policy and differs from 2.1.88 by
+/// keeping `xhigh`, which 2.1.88 does not know and maps to `high`.
 pub fn convert_effort_value_to_level(value: &EffortValue) -> &'static str {
     match value {
         EffortValue::Named(level) => {
@@ -358,7 +385,10 @@ pub fn convert_effort_value_to_level(value: &EffortValue) -> &'static str {
     }
 }
 
-/// Maps to CC `utils/effort.ts#getEffortLevelDescription`.
+/// Counterpart of CC `utils/effort.ts:224-235#getEffortLevelDescription`;
+/// follows the CC 2.1.198 extended effort policy and differs from 2.1.88,
+/// which has no `xhigh` text and describes `max` as "Maximum capability with
+/// deepest reasoning (Opus 4.6 only)".
 pub fn get_effort_level_description(level: &str) -> &'static str {
     match level {
         "low" => "Quick, straightforward implementation with minimal overhead",
@@ -384,7 +414,12 @@ pub fn get_effort_value_description(value: &EffortValue) -> String {
     }
 }
 
-/// Maps to CC `utils/effort.ts#getDefaultEffortForModel`.
+/// Counterpart of CC `utils/effort.ts:279-329#getDefaultEffortForModel`;
+/// follows the CC 2.1.198 extended effort policy (the model catalog's default,
+/// else `high`) and differs from 2.1.88, which returns the internal model
+/// config's level for internal users, `medium` for `opus-4-6` on Pro (and on
+/// Max/Team with the Opus default-effort config), `medium` when ultrathink is
+/// on and the model supports effort, and otherwise no value.
 pub fn get_default_effort_for_model(model: &str) -> Option<EffortValue> {
     let n = normalize_model_name(model);
     Some(EffortValue::Named(

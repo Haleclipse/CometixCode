@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{Local, TimeZone, Timelike};
 
 use crate::utils::cron::{compute_next_cron_run, parse_cron_expression};
+use crate::utils::string_utils::js_parse_int;
 
 /// Maps to: CC `utils/cronTasks.ts` `CronTask`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,16 +373,31 @@ pub fn next_cron_run_ms(cron: &str, from_ms: u64) -> Option<u64> {
     Some(next.timestamp_millis() as u64)
 }
 
+/// Maps to: CC `utils/cronTasks.ts:362-365` `jitterFrac`:
+/// `parseInt(taskId.slice(0, 8), 16) / 0x1_0000_0000`, and 0 when that is not
+/// finite. `slice(0, 8)` counts UTF-16 code units; a character that would
+/// straddle the cut is left out, which `parseInt` cannot tell from the lone
+/// surrogate JS keeps, since neither is a digit or whitespace. Like
+/// `parseInt`, a hex prefix counts (`ab-…` is 171) and a leading `-` makes
+/// the fraction negative.
 fn jitter_frac(task_id: &str) -> f64 {
-    let hex = &task_id[..task_id.len().min(8)];
-    let parsed = u64::from_str_radix(hex, 16).ok();
-    match parsed {
-        Some(n) => (n as f64) / (0x1_0000_0000u64 as f64),
-        None => 0.0,
-    }
+    let mut units = 0;
+    let end = task_id
+        .char_indices()
+        .find_map(|(index, ch)| {
+            units += ch.len_utf16();
+            (units > 8).then_some(index)
+        })
+        .unwrap_or(task_id.len());
+    let frac = js_parse_int(&task_id[..end], Some(16)) / 4_294_967_296.0;
+    if frac.is_finite() { frac } else { 0.0 }
 }
 
-/// Maps to: CC `utils/cronTasks.ts` `jitteredNextCronRunMs`.
+/// Maps to: CC `utils/cronTasks.ts:381-398` `jitteredNextCronRunMs`. The
+/// arithmetic is CC's, in floating point, so a negative fraction moves the
+/// fire time earlier. Epoch milliseconds are `u64` here: CC's scheduler fires
+/// once the integer `Date.now()` is no longer below the fractional result
+/// (`cronScheduler.ts:283`), so the result is rounded up to that millisecond.
 pub fn jittered_next_cron_run_ms(
     cron: &str,
     from_ms: u64,
@@ -392,12 +408,16 @@ pub fn jittered_next_cron_run_ms(
     let Some(t2) = next_cron_run_ms(cron, t1) else {
         return Some(t1);
     };
-    let jitter = ((jitter_frac(task_id) * cfg.recurring_frac * (t2 - t1) as f64) as u64)
-        .min(cfg.recurring_cap_ms);
-    Some(t1 + jitter)
+    let jitter = (jitter_frac(task_id) * cfg.recurring_frac * (t2 - t1) as f64)
+        .min(cfg.recurring_cap_ms as f64);
+    Some((t1 as f64 + jitter).ceil() as u64)
 }
 
-/// Maps to: CC `utils/cronTasks.ts` `oneShotJitteredNextCronRunMs`.
+/// Maps to: CC `utils/cronTasks.ts:421-445` `oneShotJitteredNextCronRunMs`.
+/// The lead is computed in floating point as CC does (a negative fraction
+/// gives a negative lead, a floor above the max a negative span); the result
+/// is rounded up to the millisecond at which CC's scheduler fires, as in
+/// [`jittered_next_cron_run_ms`].
 pub fn one_shot_jittered_next_cron_run_ms(
     cron: &str,
     from_ms: u64,
@@ -413,9 +433,9 @@ pub fn one_shot_jittered_next_cron_run_ms(
     if cfg.one_shot_minute_mod == 0 || minute % cfg.one_shot_minute_mod != 0 {
         return Some(t1);
     }
-    let lead = cfg.one_shot_floor_ms
-        + (jitter_frac(task_id) * (cfg.one_shot_max_ms - cfg.one_shot_floor_ms) as f64) as u64;
-    Some(t1.saturating_sub(lead).max(from_ms))
+    let lead = cfg.one_shot_floor_ms as f64
+        + jitter_frac(task_id) * (cfg.one_shot_max_ms as f64 - cfg.one_shot_floor_ms as f64);
+    Some((t1 as f64 - lead).max(from_ms as f64).ceil() as u64)
 }
 
 /// Maps to: CC `cronTasks.ts:447-458` `findMissedTasks`: a task whose next run
@@ -664,6 +684,92 @@ mod tests {
                 .map(|t| t.id)
                 .collect::<Vec<_>>(),
             ["one-shot", "recurring"]
+        );
+    }
+
+    /// CC `cronTasks.ts:362-365`. Expected values are Node's
+    /// `String(jitterFrac(id))`: `parseInt` keeps the hex prefix (`ab-cdef1`
+    /// is 171 / 2^32), `slice(0, 8)` counts UTF-16 code units (a non-ASCII id
+    /// does not split a character), a short id is read whole, and NaN is 0.
+    #[test]
+    fn jitter_frac_matches_official_parse_int_of_the_first_eight_units() {
+        let cases = [
+            ("ab-cdef1", "3.9814040064811707e-8"),
+            ("deadbeef", "0.8698386510368437"),
+            ("abc", "6.398186087608337e-7"),
+            ("\u{fc}1234567", "0"),
+            ("1234567\u{fc}", "0.004444444319233298"),
+            ("1234567\u{1f600}", "0.004444444319233298"),
+            ("\u{1f600}abc", "0"),
+            ("-1", "-2.3283064365386963e-10"),
+            ("", "0"),
+            ("0x1f", "7.2177499532699585e-9"),
+            ("123456789", "0.07111111097037792"),
+            ("zzzzzzzz", "0"),
+            ("\u{a0}1234567", "0.004444444319233298"),
+        ];
+        assert_eq!(
+            cases.map(|(id, _)| (
+                id,
+                crate::utils::zod::javascript_number_to_string(jitter_frac(id))
+            )),
+            cases.map(|(id, frac)| (id, frac.to_string()))
+        );
+    }
+
+    /// CC `cronTasks.ts:381-398` and `:421-445` with the default config on an
+    /// hourly cron: a `-`-prefixed id has a negative fraction, so the
+    /// recurring fire moves earlier and the one-shot lead turns into a delay.
+    /// Offsets are the millisecond at which CC's `now < next` check first
+    /// fires, from Node evaluating CC's expressions at an hour boundary of
+    /// this magnitude: `t1 + jitter` is exactly -22500 and 5625 for the first
+    /// id (the addition rounds), then 313141.91 → 313142 and -78285.48 →
+    /// -78285, 5.49 → 6 and -1.37 → -1, 87.89 → 88 and -21.97 → -21 (rounding
+    /// up, not to nearest or down).
+    #[test]
+    fn jittered_fire_times_follow_official_arithmetic() {
+        let from = 1_721_000_000_000u64;
+        let t1 = next_cron_run_ms("0 * * * *", from).expect("hourly match") as i64;
+        let offset = |next: Option<u64>| next.map(|next| next as i64 - t1);
+        let cfg = DEFAULT_CRON_JITTER_CONFIG;
+        assert_eq!(
+            ["-fffffff", "deadbeef", "0000ffff", "00100000"].map(|id| (
+                offset(jittered_next_cron_run_ms("0 * * * *", from, id, &cfg)),
+                offset(one_shot_jittered_next_cron_run_ms(
+                    "0 * * * *",
+                    from,
+                    id,
+                    &cfg
+                ))
+            )),
+            [
+                (Some(-22_500), Some(5_625)),
+                (Some(313_142), Some(-78_285)),
+                (Some(6), Some(-1)),
+                (Some(88), Some(-21)),
+            ]
+        );
+    }
+
+    /// CC `cronTasks.ts:393-396`: the recurring jitter is capped at
+    /// `recurringCapMs` (15 minutes); a daily cron with `deadbeef` would be
+    /// 7515406.6 ms. CC `:444`: a one-shot lead never moves the fire before
+    /// `fromMs` — created 10 s before the mark, the 78285.5 ms lead is cut
+    /// to `fromMs`.
+    #[test]
+    fn jitter_cap_and_one_shot_floor_follow_official_bounds() {
+        let from = 1_721_000_000_000u64;
+        let cfg = DEFAULT_CRON_JITTER_CONFIG;
+        let daily_t1 = next_cron_run_ms("0 9 * * *", from).expect("daily match");
+        let hourly_t1 = next_cron_run_ms("0 * * * *", from).expect("hourly match");
+        let late_from = hourly_t1 - 10_000;
+        assert_eq!(
+            (
+                jittered_next_cron_run_ms("0 9 * * *", from, "deadbeef", &cfg)
+                    .map(|next| next - daily_t1),
+                one_shot_jittered_next_cron_run_ms("0 * * * *", late_from, "deadbeef", &cfg),
+            ),
+            (Some(900_000), Some(late_from))
         );
     }
 

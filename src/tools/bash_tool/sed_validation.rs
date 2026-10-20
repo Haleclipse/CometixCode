@@ -3,6 +3,7 @@
 //! Cross-cutting sed allowlist/denylist validation. This module intentionally
 //! returns `ask` rather than trying to execute or persist edits; execution-time
 //! `_simulatedSedEdit` handling stays in `BashTool.tsx`/`mod.rs` parity code.
+//! CC's patterns use JS `\d`, which is ASCII, so it is written `[0-9]` here.
 
 use crate::tool::ToolPermissionContext;
 use crate::types::permissions::PermissionMode;
@@ -79,8 +80,9 @@ pub fn is_line_printing_command(command: &str, expressions: &[String]) -> bool {
 
 /// Maps to CC `isPrintCommand(cmd)`.
 pub fn is_print_command(cmd: &str) -> bool {
-    static PRINT_COMMAND_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(?:\d+|\d+,\d+)?p$").expect("valid sed print regex"));
+    static PRINT_COMMAND_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:[0-9]+|[0-9]+,[0-9]+)?p$").expect("valid sed print regex")
+    });
     !cmd.is_empty() && PRINT_COMMAND_RE.is_match(cmd)
 }
 
@@ -354,9 +356,9 @@ fn contains_dangerous_operations(expression: &str) -> bool {
 }
 
 static NEGATION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[/\d$]!").expect("valid negation regex"));
+    LazyLock::new(|| Regex::new(r"[/0-9$]!").expect("valid negation regex"));
 static GNU_STEP_ADDRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\d\s*~\s*\d|,\s*~\s*\d|\$\s*~\s*\d").expect("valid GNU sed step regex")
+    Regex::new(r"[0-9]\s*~\s*[0-9]|,\s*~\s*[0-9]|\$\s*~\s*[0-9]").expect("valid GNU sed step regex")
 });
 static COMMA_OFFSET_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r",\s*[+-]").expect("valid sed offset regex"));
@@ -370,11 +372,11 @@ static STRICT_SLASH_SUBSTITUTION_RE: LazyLock<Regex> = LazyLock::new(|| {
 static WRITE_COMMAND_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"^[wW]\s*\S+",
-        r"^\d+\s*[wW]\s*\S+",
+        r"^[0-9]+\s*[wW]\s*\S+",
         r"^\$\s*[wW]\s*\S+",
         r"^/[^/]*/[IMim]*\s*[wW]\s*\S+",
-        r"^\d+,\d+\s*[wW]\s*\S+",
-        r"^\d+,\$\s*[wW]\s*\S+",
+        r"^[0-9]+,[0-9]+\s*[wW]\s*\S+",
+        r"^[0-9]+,\$\s*[wW]\s*\S+",
         r"^/[^/]*/[IMim]*,/[^/]*/[IMim]*\s*[wW]\s*\S+",
     ]
     .into_iter()
@@ -384,11 +386,11 @@ static WRITE_COMMAND_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 static EXEC_COMMAND_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"^e",
-        r"^\d+\s*e",
+        r"^[0-9]+\s*e",
         r"^\$\s*e",
         r"^/[^/]*/[IMim]*\s*e",
-        r"^\d+,\d+\s*e",
-        r"^\d+,\$\s*e",
+        r"^[0-9]+,[0-9]+\s*e",
+        r"^[0-9]+,\$\s*e",
         r"^/[^/]*/[IMim]*,/[^/]*/[IMim]*\s*e",
     ]
     .into_iter()
@@ -574,6 +576,17 @@ fn parse_shell_words(input: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// JS `\d` is ASCII: an Arabic-Indic digit is not a sed line address.
+    /// Expected values are CC 2.1.88's `isPrintCommand` run under Bun.
+    #[test]
+    fn print_command_line_numbers_are_ascii_as_official() {
+        let cases = [("\u{665}p", false), ("1,\u{665}p", false), ("5p", true)];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_print_command(command))),
+            cases
+        );
+    }
 
     #[test]
     fn line_printing_allowlist_matches_official_strict_forms() {

@@ -45,8 +45,9 @@ static DOS_DEVICE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static THREE_DOTS_COMPONENT_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|/|\\)\.{3,}(/|\\|$)").expect("valid dots regex"));
+/// CC `filesystem.ts:556` `/~\d/`; JS `\d` is ASCII.
 static SHORT_NAME_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"~\d").expect("valid short name regex"));
+    LazyLock::new(|| Regex::new(r"~[0-9]").expect("valid short name regex"));
 static TRAILING_DOT_SPACE_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[.\s]+$").expect("valid trailing regex"));
 
@@ -1666,6 +1667,17 @@ mod tests {
         assert!(!has_suspicious_windows_path_pattern(
             "/mnt/c/project/file.txt"
         ));
+    }
+
+    /// CC `filesystem.ts:556` `/~\d/`: JS `\d` is ASCII, so only an ASCII
+    /// digit after `~` reads as an 8.3 short name.
+    #[test]
+    fn short_name_digit_is_ascii_as_official() {
+        assert_eq!(
+            ["/repo/SETTIN~1.JSON", "/repo/SETTIN~\u{665}.JSON"]
+                .map(has_suspicious_windows_path_pattern),
+            [true, false]
+        );
     }
 
     #[test]

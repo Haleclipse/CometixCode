@@ -191,7 +191,11 @@ impl CronScheduler {
     }
 
     /// Epoch ms of the soonest scheduled fire, or None.
-    /// Maps to: CC `CronScheduler.getNextFireTime`.
+    /// Maps to: CC `CronScheduler.getNextFireTime` (`cronScheduler.ts:520-529`).
+    /// Representation deviation: CC returns the jittered time as computed, a
+    /// fractional millisecond; the times here are already rounded up to the
+    /// millisecond `now < next` first fires at (`cron_tasks.rs`
+    /// `jittered_next_cron_run_ms`), so this is that ceiling.
     pub fn get_next_fire_time(&self) -> Option<u64> {
         self.next_fire_at
             .values()

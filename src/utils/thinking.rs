@@ -219,16 +219,6 @@ pub fn production_thinking_config_from_env_and_settings(settings: &SettingsJson)
     config
 }
 
-/// Compatibility entry for callers that historically passed `GlobalConfig`.
-/// Loads merged settings so enable uses `alwaysThinkingEnabled` (CC), not
-/// `GlobalConfig.thinking_enabled`.
-pub fn production_thinking_config_from_env_and_config(
-    _config: &crate::utils::config::GlobalConfig,
-) -> ThinkingConfig {
-    let settings = crate::utils::settings::get_initial_settings();
-    production_thinking_config_from_env_and_settings(&settings)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

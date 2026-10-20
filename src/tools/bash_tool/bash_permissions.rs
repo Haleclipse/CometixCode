@@ -20,6 +20,7 @@ use crate::utils::permissions::shell_rule_matching::{
     suggestion_for_exact_command as shared_suggestion_for_exact_command,
     suggestion_for_prefix as shared_suggestion_for_prefix,
 };
+use crate::utils::string_utils::JsTrim;
 
 /// Maps to: CC `MAX_SUBCOMMANDS_FOR_SECURITY_CHECK`.
 pub const MAX_SUBCOMMANDS_FOR_SECURITY_CHECK: usize = 50;
@@ -30,8 +31,11 @@ static SPECULATIVE_CLASSIFIER_CHECKS: LazyLock<
     Mutex<HashMap<String, crate::utils::permissions::bash_classifier::ClassifierResult>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+// The CC patterns these port use JS `\d` / `\w`, which are ASCII; Rust's are
+// Unicode, so they are spelled out as `[0-9]` / `[A-Za-z0-9_]`.
+/// Maps to CC `ENV_VAR_ASSIGN_RE` (`bashPermissions.ts:93`).
 static ENV_VAR_ASSIGN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z_]\w*=").expect("valid env assignment regex"));
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").expect("valid env assignment regex"));
 static SIMPLE_SUBCOMMAND_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$").expect("valid subcommand regex"));
 static SAFE_ENV_VAR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -45,13 +49,13 @@ static STRIP_ALL_ENV_VAR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid broad env var regex")
 });
 static TIMEOUT_WRAPPER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^timeout[ \t]+(?:(?:--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)=[A-Za-z0-9_.+-]+|--(?:kill-after|signal)[ \t]+[A-Za-z0-9_.+-]+|-v|-[ks][ \t]+[A-Za-z0-9_.+-]+|-[ks][A-Za-z0-9_.+-]+)[ \t]+)*(?:--[ \t]+)?\d+(?:\.\d+)?[smhd]?[ \t]+")
+    Regex::new(r"^timeout[ \t]+(?:(?:--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)=[A-Za-z0-9_.+-]+|--(?:kill-after|signal)[ \t]+[A-Za-z0-9_.+-]+|-v|-[ks][ \t]+[A-Za-z0-9_.+-]+|-[ks][A-Za-z0-9_.+-]+)[ \t]+)*(?:--[ \t]+)?[0-9]+(?:\.[0-9]+)?[smhd]?[ \t]+")
         .expect("valid timeout wrapper regex")
 });
 static TIME_WRAPPER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^time[ \t]+(?:--[ \t]+)?").expect("valid time regex"));
 static NICE_WRAPPER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^nice(?:[ \t]+-n[ \t]+-?\d+|[ \t]+-\d+)?[ \t]+(?:--[ \t]+)?")
+    Regex::new(r"^nice(?:[ \t]+-n[ \t]+-?[0-9]+|[ \t]+-[0-9]+)?[ \t]+(?:--[ \t]+)?")
         .expect("valid nice regex")
 });
 static STDBUF_WRAPPER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -61,8 +65,9 @@ static NOHUP_WRAPPER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^nohup[ \t]+(?:--[ \t]+)?").expect("valid nohup regex"));
 static TIMEOUT_FLAG_VALUE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.+-]+$").expect("valid timeout value regex"));
-static TIMEOUT_DURATION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d+(?:\.\d+)?[smhd]?$").expect("valid timeout duration regex"));
+static TIMEOUT_DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[0-9]+(?:\.[0-9]+)?[smhd]?$").expect("valid timeout duration regex")
+});
 static SHORT_TIMEOUT_FLAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^-[ks][A-Za-z0-9_.+-]+$").expect("valid flag regex"));
 
@@ -317,7 +322,8 @@ pub fn strip_safe_wrappers(command: &str) -> String {
         }
     }
 
-    stripped.trim().to_string()
+    // CC `:614` `stripped.trim()`.
+    stripped.js_trim().to_string()
 }
 
 /// Maps to: CC `stripWrappersFromArgv(argv)`.
@@ -347,9 +353,14 @@ pub fn strip_wrappers_from_argv(argv: &[String]) -> Vec<String> {
                 }
                 args = args.into_iter().skip(index + 1).collect();
             }
+            // CC `bashPermissions.ts:690-695`: the adjustment must match
+            // `/^-?\d+$/` — an optional `-` and ASCII digits, no `+`.
             Some("nice")
                 if args.get(1).is_some_and(|arg| arg == "-n")
-                    && args.get(2).is_some_and(|arg| parse_i64(arg).is_some()) =>
+                    && args.get(2).is_some_and(|arg| {
+                        let digits = arg.strip_prefix('-').unwrap_or(arg);
+                        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    }) =>
             {
                 let cut = if args.get(3).is_some_and(|arg| arg == "--") {
                     4
@@ -380,7 +391,8 @@ pub fn strip_all_leading_env_vars(command: &str, blocklist: Option<&Regex>) -> S
         let end = captures.get(0).map(|m| m.end()).unwrap_or(0);
         stripped = stripped[end..].to_string();
     }
-    stripped.trim().to_string()
+    // CC `:775` `stripped.trim()`.
+    stripped.js_trim().to_string()
 }
 
 /// Maps to: CC `isNormalizedGitCommand(command)`.
@@ -478,7 +490,8 @@ fn strip_comment_lines(command: &str) -> String {
     let non_comment_lines = command
         .lines()
         .filter(|line| {
-            let trimmed = line.trim();
+            // CC `:511` `line.trim()`.
+            let trimmed = line.js_trim();
             !trimmed.is_empty() && !trimmed.starts_with('#')
         })
         .collect::<Vec<_>>();
@@ -487,10 +500,6 @@ fn strip_comment_lines(command: &str) -> String {
     } else {
         non_comment_lines.join("\n")
     }
-}
-
-fn parse_i64(value: &str) -> Option<i64> {
-    value.parse::<i64>().ok()
 }
 
 pub(super) fn has_obscured_command_names(command: &str) -> bool {
@@ -530,7 +539,8 @@ pub fn filter_rules_by_contents_matching_input(
     strip_all_env_vars: bool,
     skip_compound_check: bool,
 ) -> Vec<PermissionRule> {
-    let command = command.trim();
+    // CC `:787` `input.command.trim()`.
+    let command = command.js_trim();
     let command_without_redirections =
         super::bash_command_helpers::build_segment_without_redirections(command);
     let mut commands_to_try = match match_mode {
@@ -652,14 +662,16 @@ pub fn matching_rules_for_input(
     }
 }
 
-/// Maps to: CC `bashToolCheckExactMatchPermission(...)`.
+/// Maps to: CC `bashToolCheckExactMatchPermission(...)` (`:991-1043`). The
+/// trimmed `command` (`:995`) is only for the deny message and the suggestion;
+/// matching takes `input` and the allow returns `updatedInput: input`.
 pub fn bash_tool_check_exact_match_permission(
-    command: &str,
+    input_command: &str,
     tool_permission_context: &ToolPermissionContext,
 ) -> PermissionResult {
-    let command = command.trim();
+    let command = input_command.js_trim();
     let matching = matching_rules_for_input(
-        command,
+        input_command,
         tool_permission_context,
         BashRuleMatchMode::Exact,
         false,
@@ -686,7 +698,7 @@ pub fn bash_tool_check_exact_match_permission(
     }
     if let Some(rule) = matching.matching_allow_rules.first() {
         return PermissionResult::Allow {
-            updated_input: Some(serde_json::json!({ "command": command })),
+            updated_input: Some(serde_json::json!({ "command": input_command })),
             user_modified: None,
             decision_reason: Some(PermissionDecisionReason::Rule { rule: rule.clone() }),
             tool_use_id: None,
@@ -759,15 +771,19 @@ pub(super) fn ast_security_result(
     }
 }
 
-/// Maps to: CC `bashToolCheckPermission(...)` legacy-string path.
+/// Maps to: CC `bashToolCheckPermission(...)` legacy-string path
+/// (`:1050-1178`). The trimmed `command` (`:1056`) is only for the deny
+/// message and the suggestion; rule matching, the path, sed, mode and
+/// read-only checks and every `updatedInput` take `input`.
 fn bash_tool_check_permission(
-    command: &str,
+    input_command: &str,
     tool_permission_context: &ToolPermissionContext,
     compound_command_has_cd: bool,
     cwd: &std::path::Path,
 ) -> PermissionResult {
-    let command = command.trim();
-    let exact_match = bash_tool_check_exact_match_permission(command, tool_permission_context);
+    let command = input_command.js_trim();
+    let exact_match =
+        bash_tool_check_exact_match_permission(input_command, tool_permission_context);
     if matches!(
         exact_match,
         PermissionResult::Deny { .. } | PermissionResult::Ask { .. }
@@ -776,7 +792,7 @@ fn bash_tool_check_permission(
     }
 
     let matching = matching_rules_for_input(
-        command,
+        input_command,
         tool_permission_context,
         BashRuleMatchMode::Prefix,
         false,
@@ -804,7 +820,7 @@ fn bash_tool_check_permission(
 
     let cwd_string = cwd.display().to_string();
     let path_result = super::path_validation::check_path_constraints(
-        command,
+        input_command,
         &cwd_string,
         tool_permission_context,
         compound_command_has_cd,
@@ -818,7 +834,7 @@ fn bash_tool_check_permission(
     }
     if let Some(rule) = matching.matching_allow_rules.first() {
         return PermissionResult::Allow {
-            updated_input: Some(serde_json::json!({ "command": command })),
+            updated_input: Some(serde_json::json!({ "command": input_command })),
             user_modified: None,
             decision_reason: Some(PermissionDecisionReason::Rule { rule: rule.clone() }),
             tool_use_id: None,
@@ -827,20 +843,21 @@ fn bash_tool_check_permission(
         };
     }
 
-    let sed_result = super::sed_validation::check_sed_constraints(command, tool_permission_context);
+    let sed_result =
+        super::sed_validation::check_sed_constraints(input_command, tool_permission_context);
     if !matches!(sed_result, PermissionResult::Passthrough { .. }) {
         return sed_result;
     }
 
     let mode_result =
-        super::mode_validation::check_permission_mode(command, tool_permission_context);
+        super::mode_validation::check_permission_mode(input_command, tool_permission_context);
     if !matches!(mode_result, PermissionResult::Passthrough { .. }) {
         return mode_result;
     }
 
-    if super::read_only_validation::check_read_only_constraints(command, cwd) {
+    if super::read_only_validation::check_read_only_constraints(input_command, cwd) {
         return PermissionResult::Allow {
-            updated_input: Some(serde_json::json!({ "command": command })),
+            updated_input: Some(serde_json::json!({ "command": input_command })),
             user_modified: None,
             decision_reason: Some(PermissionDecisionReason::Other {
                 reason: "Read-only command is allowed".to_string(),
@@ -895,20 +912,16 @@ fn check_command_and_suggest_rules(
     if !crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK").as_deref(),
     ) {
+        // CC `bashPermissions.ts:1221-1236`: an `'other'` reason carrying the
+        // validator's message.
         let safety_result = super::bash_security::bash_command_is_safe_deprecated(command);
         if !matches!(safety_result, PermissionResult::Passthrough { .. }) {
-            let reason = match safety_result {
-                PermissionResult::Ask {
-                    decision_reason: Some(PermissionDecisionReason::SafetyCheck { reason, .. }),
-                    ..
-                } => reason,
-                PermissionResult::Ask { message, .. } => message,
-                _ => "This command contains patterns that could pose security risks and requires approval"
-                    .to_string(),
-            };
-            let reason = PermissionDecisionReason::SafetyCheck {
-                reason,
-                classifier_approvable: true,
+            let reason = PermissionDecisionReason::Other {
+                reason: match safety_result {
+                    PermissionResult::Ask { message, .. } if !message.is_empty() => message,
+                    _ => "This command contains patterns that could pose security risks and requires approval"
+                        .to_string(),
+                },
             };
             return PermissionResult::Ask {
                 message: create_permission_request_message(Some(&reason)),
@@ -979,7 +992,8 @@ fn check_sandbox_auto_allow_with_subcommands(
     tool_permission_context: &ToolPermissionContext,
     verified_subcommands: Option<&[&str]>,
 ) -> PermissionResult {
-    let command = command.trim();
+    // CC `:1274` `input.command.trim()`.
+    let command = command.js_trim();
     let full = matching_rules_for_input(
         command,
         tool_permission_context,
@@ -1066,7 +1080,8 @@ pub fn bash_tool_has_permission_from_ast(
 ) -> PermissionResult {
     use std::collections::BTreeMap;
 
-    let command = command.trim();
+    // `command` is `input.command`, untrimmed (`BashTool.tsx:755-756`); the
+    // deny messages below print `input.command` as CC does (`:1410`, `:1447`).
     let exact = bash_tool_check_exact_match_permission(command, tool_permission_context);
     if matches!(
         exact,
@@ -1279,12 +1294,14 @@ fn ask_without_suggestions(reason: &str) -> PermissionResult {
 }
 
 /// Maps to: CC `bashToolHasPermission(...)` legacy path in external builds.
+/// `command` is `input.command` as the tool received it: CC trims nowhere on
+/// the way in (`BashTool.tsx:755-756`), so the security validators see the
+/// leading and trailing characters too.
 pub fn bash_tool_has_permission(
     command: &str,
     tool_permission_context: &ToolPermissionContext,
     cwd: &std::path::Path,
 ) -> PermissionResult {
-    let command = command.trim();
     let exact_match = bash_tool_check_exact_match_permission(command, tool_permission_context);
     if !matches!(exact_match, PermissionResult::Passthrough { .. }) {
         return exact_match;
@@ -1293,17 +1310,32 @@ pub fn bash_tool_has_permission(
     if !crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK").as_deref(),
     ) {
+        // CC `bashPermissions.ts:2085-2141` legacy gate.
+        //
+        // Deviation until audit T10 is done: every ask here carries the
+        // bypass-immune `safetyCheck` reason, misparsing ones included, where
+        // CC gives a misparsing ask `{ type: 'other' }` (`:2119-2122`). The gate
+        // around it is not 1:1 yet: CC stops only on misparsing asks
+        // (`:2092-2095`) and re-checks what is left after stripping safe
+        // heredoc substitutions (`:2096-2108`), which is not ported; and the
+        // Rust validators do not decide "misparsing" exactly as CC's do (some
+        // report it where CC does not, some still use Rust trim and `\s`). With
+        // `other`, those differences would let bypassPermissions run commands
+        // that CC stops at the path check, e.g. a heredoc substitution or a
+        // Rust-only misparsing ask redirected into `~/.bashrc` or
+        // `.claude/settings.json`. Switching misparsing asks to `other` has to
+        // wait for T10; `is_bash_security_check_for_misparsing` is already set
+        // by `bash_security` for that.
         let safety_result = super::bash_security::bash_command_is_safe_deprecated(command);
-        if let PermissionResult::Ask {
-            message,
-            decision_reason,
-            ..
-        } = safety_result
-        {
+        if let PermissionResult::Ask { message, .. } = safety_result {
+            let decision_reason = PermissionDecisionReason::SafetyCheck {
+                reason: message,
+                classifier_approvable: true,
+            };
             return PermissionResult::Ask {
-                message,
+                message: create_permission_request_message(Some(&decision_reason)),
                 updated_input: None,
-                decision_reason,
+                decision_reason: Some(decision_reason),
                 suggestions: Vec::new(),
                 blocked_path: None,
                 metadata: None,
@@ -1670,6 +1702,231 @@ mod tests {
                 "status".into()
             ]),
             vec!["git".to_string(), "status".to_string()]
+        );
+    }
+
+    /// The legacy gate (`bashPermissions.ts:2085-2141`) keeps `safetyCheck`
+    /// on every ask until audit T10, misparsing ones included (CC: `other`),
+    /// so these protected-path writes still ask in bypassPermissions. The
+    /// inputs are the review's: Unicode whitespace, heredoc substitutions
+    /// (C1), Rust-only misparsing reports (C2) and NEL read as whitespace (C3).
+    #[test]
+    fn legacy_gate_asks_keep_safety_check_until_t10() {
+        let context = ToolPermissionContext {
+            mode: crate::types::permissions::PermissionMode::BypassPermissions,
+            ..ToolPermissionContext::default()
+        };
+        let cwd = crate::utils::cwd::get_cwd();
+        let commands = [
+            "echo \"\u{4f60}\u{597d}\u{3000}\u{4e16}\u{754c}\"",
+            "echo \"a\u{a0}b\"",
+            "echo hi > .claude/settings.json",
+            "echo \"$(cat <<'EOF'\nexport X=1\nEOF\n)\" > ~/.bashrc",
+            "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" > .claude/settings.json",
+            "git commit --allow-empty -m 'x `id`' > .claude/settings.json",
+            "IFS=x echo hi > .claude/settings.json",
+            "echo {a.b} > .claude/settings.json",
+            "echo a\\ b > .claude/settings.json",
+            "echo \\x > .claude/settings.json",
+            "\u{85}-x > .claude/settings.json",
+            "echo $x\u{85}> .claude/settings.json",
+        ];
+        assert_eq!(
+            commands.map(|command| (
+                command,
+                matches!(
+                    bash_tool_has_permission(command, &context, &cwd),
+                    PermissionResult::Ask {
+                        decision_reason: Some(PermissionDecisionReason::SafetyCheck { .. }),
+                        ..
+                    }
+                )
+            )),
+            commands.map(|command| (command, true))
+        );
+    }
+
+    /// CC passes `input.command` untrimmed into the permission check
+    /// (`BashTool.tsx:755-756`) and into `checkReadOnlyConstraints`
+    /// (`readOnlyValidation.ts:1880`), so a leading or trailing NBSP, U+3000,
+    /// BOM or tab reaches the security validators. Expected behavior and text
+    /// are CC 2.1.88's `bashToolHasPermission` and `checkReadOnlyConstraints`
+    /// run under Bun with an empty permission context (`ls\u{85}` is not a
+    /// read-only command there, so it is a plain prompt). The legacy-gate asks
+    /// carry `safetyCheck` here where CC's are `other`, the deviation
+    /// `bash_tool_has_permission` keeps until audit T10.
+    #[test]
+    fn untrimmed_input_reaches_security_checks_as_official() {
+        let context = ToolPermissionContext::default();
+        let cwd = crate::utils::cwd::get_cwd();
+        let unicode = "Command contains Unicode whitespace characters that could cause parsing inconsistencies";
+        let outcome = |command: &'static str| {
+            let read_only =
+                super::super::read_only_validation::check_read_only_constraints(command, &cwd);
+            let (behavior, message, reason) =
+                match bash_tool_has_permission(command, &context, &cwd) {
+                    PermissionResult::Ask {
+                        message,
+                        decision_reason: Some(PermissionDecisionReason::SafetyCheck { reason, .. }),
+                        ..
+                    } => ("ask", message, reason),
+                    PermissionResult::Passthrough {
+                        message,
+                        decision_reason: Some(PermissionDecisionReason::Other { reason }),
+                        ..
+                    } => ("passthrough", message, reason),
+                    PermissionResult::Allow { .. } => ("allow", String::new(), String::new()),
+                    other => ("other", format!("{other:?}"), String::new()),
+                };
+            (command, read_only, behavior, message, reason)
+        };
+        let ask = |command, message: &str| {
+            (
+                command,
+                false,
+                "ask",
+                message.to_string(),
+                message.to_string(),
+            )
+        };
+        assert_eq!(
+            [
+                "ls\u{a0}",
+                "\u{3000}ls",
+                "\tls",
+                "\u{feff}ls",
+                "ls\u{85}",
+                "  ls"
+            ]
+            .map(outcome),
+            [
+                ask("ls\u{a0}", unicode),
+                ask("\u{3000}ls", unicode),
+                ask(
+                    "\tls",
+                    "Command appears to be an incomplete fragment (starts with tab)"
+                ),
+                ask("\u{feff}ls", unicode),
+                (
+                    "ls\u{85}",
+                    false,
+                    "passthrough",
+                    "This command requires approval".to_string(),
+                    "This command requires approval".to_string()
+                ),
+                ("  ls", true, "allow", String::new(), String::new()),
+            ]
+        );
+    }
+
+    /// CC matches rules against `input.command.trim()` (`:787`, JS trim) and
+    /// allows with `updatedInput: input` (`:1022-1030`): surrounding spaces and
+    /// a trailing NBSP still match `Bash(npm test)` and the untouched input
+    /// runs; a trailing NEL is not trimmed, so it is a plain prompt. Expected
+    /// values are CC 2.1.88's `bashToolHasPermission` run under Bun.
+    #[test]
+    fn exact_allow_rule_matches_js_trimmed_input_as_official() {
+        let mut context = ToolPermissionContext::default();
+        context.always_allow_rules.insert(
+            crate::types::permissions::PermissionRuleSource::Session,
+            vec![crate::types::permissions::PermissionRuleValue::new(
+                "Bash",
+                Some("npm test".to_string()),
+            )],
+        );
+        let cwd = crate::utils::cwd::get_cwd();
+        let outcome =
+            |command: &'static str| match bash_tool_has_permission(command, &context, &cwd) {
+                PermissionResult::Allow {
+                    updated_input,
+                    decision_reason: Some(PermissionDecisionReason::Rule { .. }),
+                    ..
+                } => (
+                    command,
+                    "allow",
+                    updated_input
+                        .and_then(|input| input["command"].as_str().map(str::to_string))
+                        .unwrap_or_default(),
+                ),
+                PermissionResult::Passthrough {
+                    decision_reason: Some(PermissionDecisionReason::Other { reason }),
+                    ..
+                } => (command, "passthrough", reason),
+                other => (command, "other", format!("{other:?}")),
+            };
+        assert_eq!(
+            ["npm test", " npm test ", "npm test\u{a0}", "npm test\u{85}"].map(outcome),
+            [
+                ("npm test", "allow", "npm test".to_string()),
+                (" npm test ", "allow", " npm test ".to_string()),
+                ("npm test\u{a0}", "allow", "npm test\u{a0}".to_string()),
+                (
+                    "npm test\u{85}",
+                    "passthrough",
+                    "This command requires approval".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// CC `bashPermissions.ts:690-696` strips `nice -n N` only when N matches
+    /// `/^-?\d+$/`: no `+`, ASCII digits only, any length, no trailing
+    /// newline. Expected values are CC 2.1.88's `stripWrappersFromArgv` run
+    /// under Bun.
+    #[test]
+    fn argv_nice_adjustment_matches_official_digit_pattern() {
+        let cases: [(&[&str], &[&str]); 8] = [
+            (&["nice", "-n", "+5", "cmd"], &["nice", "-n", "+5", "cmd"]),
+            (&["nice", "-n", "-5", "cmd"], &["cmd"]),
+            (&["nice", "-n", "5", "cmd"], &["cmd"]),
+            (&["nice", "-n", "99999999999999999999", "cmd"], &["cmd"]),
+            (&["nice", "-n", "-", "cmd"], &["nice", "-n", "-", "cmd"]),
+            (
+                &["nice", "-n", "\u{665}", "cmd"],
+                &["nice", "-n", "\u{665}", "cmd"],
+            ),
+            (&["nice", "-n", "5", "--", "cmd"], &["cmd"]),
+            (&["nice", "-n", "5\n", "cmd"], &["nice", "-n", "5\n", "cmd"]),
+        ];
+        let owned = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            cases.map(|(argv, _)| strip_wrappers_from_argv(&owned(argv))),
+            cases.map(|(_, stripped)| owned(stripped))
+        );
+    }
+
+    /// CC's wrapper and env-var patterns (`bashPermissions.ts:93`, `:542`,
+    /// `:554`, `:688`) use JS `\d` / `\w`, which are ASCII. An Arabic-Indic
+    /// digit is no nice adjustment or timeout duration: `timeout ٥` stays,
+    /// and `nice -n ٥` only loses the bare `nice ` the optional group allows.
+    /// `Vé=1` is no env assignment, so it is the first word of the prefix.
+    /// Expected values are CC 2.1.88 run under Bun.
+    #[test]
+    fn wrapper_and_env_patterns_use_ascii_classes_as_official() {
+        let strip = [
+            ("nice -n \u{665} git status", "-n \u{665} git status"),
+            ("nice -\u{665} git status", "-\u{665} git status"),
+            ("timeout \u{665} git status", "timeout \u{665} git status"),
+            ("nice -n 5 git status", "git status"),
+            ("timeout 5 git status", "git status"),
+        ];
+        assert_eq!(
+            strip.map(|(command, _)| (command, strip_safe_wrappers(command))),
+            strip.map(|(command, stripped)| (command, stripped.to_string()))
+        );
+        let owned = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            strip_wrappers_from_argv(&owned(&["timeout", "\u{665}", "git", "status"])),
+            owned(&["timeout", "\u{665}", "git", "status"])
+        );
+        let prefixes = [
+            ("V\u{e9}=1 npm run build", Some("V\u{e9}=1 npm")),
+            ("VAR=1 npm run build", None),
+            ("NODE_ENV=prod npm run build", Some("npm run")),
+        ];
+        assert_eq!(
+            prefixes.map(|(command, _)| (command, get_simple_command_prefix(command))),
+            prefixes.map(|(command, prefix)| (command, prefix.map(str::to_string)))
         );
     }
 

@@ -138,14 +138,19 @@ impl std::fmt::Display for EndTruncatingAccumulator {
     }
 }
 
-/// L1 (`JS string trim`): ECMAScript `String.prototype.trim` and `trimEnd`
-/// strip WhiteSpace and LineTerminator code points — the same set as RegExp
-/// `\s`. That set includes U+FEFF (a UTF-8 BOM that Node keeps when it
-/// decodes a file) and excludes U+0085 (NEL); Rust's `str::trim` uses Unicode
-/// White_Space, which does the reverse on both. CC's `x.trim()` /
-/// `x.trimEnd()` on a string are `x.js_trim()` / `x.js_trim_end()`.
+/// L1 (`JS string trim`). Maps to: ECMAScript `String.prototype.trim`,
+/// `String.prototype.trimStart` and `String.prototype.trimEnd`, language
+/// built-ins with no CC file; this trait is their Rust representation.
+///
+/// They strip WhiteSpace and LineTerminator code points — the same set as
+/// RegExp `\s` ([`is_js_whitespace`]). That set includes U+FEFF (a UTF-8 BOM
+/// that Node keeps when it decodes a file) and excludes U+0085 (NEL); Rust's
+/// `str::trim` uses Unicode White_Space, which does the reverse on both. CC's
+/// `x.trim()` / `x.trimStart()` / `x.trimEnd()` on a string are
+/// `x.js_trim()` / `x.js_trim_start()` / `x.js_trim_end()`.
 pub trait JsTrim {
     fn js_trim(&self) -> &str;
+    fn js_trim_start(&self) -> &str;
     fn js_trim_end(&self) -> &str;
 }
 
@@ -154,33 +159,427 @@ impl JsTrim for str {
         self.trim_matches(is_js_whitespace)
     }
 
+    fn js_trim_start(&self) -> &str {
+        self.trim_start_matches(is_js_whitespace)
+    }
+
     fn js_trim_end(&self) -> &str {
         self.trim_end_matches(is_js_whitespace)
     }
 }
 
-fn is_js_whitespace(ch: char) -> bool {
+/// L1 (`JS string trim`). Maps to: ECMAScript RegExp `\s` for one character
+/// (WhiteSpace ∪ LineTerminator), the set `trim`, `parseInt`, `parseFloat`
+/// and `Number` skip: U+0009–U+000D, U+0020, U+00A0, U+1680, U+2000–U+200A,
+/// U+2028, U+2029, U+202F, U+205F, U+3000 and U+FEFF. Unicode White_Space
+/// (`char::is_whitespace`) is the same set plus U+0085 and minus U+FEFF.
+pub fn is_js_whitespace(ch: char) -> bool {
     (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}'
+}
+
+/// L1 (`JS number parsing`). Maps to: ECMAScript `parseInt(string, radix)`
+/// (ECMA-262 §19.2.5), a language built-in with no CC file; this function is
+/// its Rust representation. CC's `parseInt(x, r)` is `js_parse_int(x, Some(r))`
+/// and `parseInt(x)` is `js_parse_int(x, None)`. The result is the JS Number:
+/// NaN stays NaN, so the guards CC writes after the call (`isNaN`,
+/// `|| default`, `> 0`) are written after this call too.
+///
+/// `radix` is the value after `ToInt32`; `Some(0)` behaves as `None`, the way
+/// the specification treats `R = 0`. Leading JS whitespace is skipped, one
+/// `+`/`-` is taken, and `0x`/`0X` is stripped when the radix is absent or 16
+/// (`0b`/`0o` are not prefixes here). A radix outside 2..=36 gives NaN. The
+/// longest run of radix digits is converted and the rest ignored; no digits
+/// gives NaN. Radix 10 and the power-of-two radices round once to the nearest
+/// Number (ties to even); any other radix accumulates digit by digit in
+/// floating point, an approximation the specification permits. A negative
+/// zero stays negative (`parseInt("-0")` is `-0`).
+pub fn js_parse_int(s: &str, radix: Option<u32>) -> f64 {
+    let s = s.js_trim_start();
+    let (negative, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let mut radix = radix.unwrap_or(0);
+    let strip_prefix = match radix {
+        0 => {
+            radix = 10;
+            true
+        }
+        2..=36 => radix == 16,
+        _ => return f64::NAN,
+    };
+    let mut s = s;
+    if strip_prefix {
+        if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            s = rest;
+            radix = 16;
+        }
+    }
+    let end = s
+        .find(|ch: char| ch.to_digit(radix).is_none())
+        .unwrap_or(s.len());
+    let digits = &s[..end];
+    if digits.is_empty() {
+        return f64::NAN;
+    }
+    let magnitude = match radix {
+        // The digits are ASCII decimal digits, which `f64::from_str` accepts
+        // and rounds correctly.
+        10 => digits.parse::<f64>().unwrap_or(f64::NAN),
+        2 | 4 | 8 | 16 | 32 => number_value_for_binary_digits(digits, radix),
+        _ => digits
+            .chars()
+            .filter_map(|ch| ch.to_digit(radix))
+            .fold(0.0, |value, digit| {
+                value * f64::from(radix) + f64::from(digit)
+            }),
+    };
+    if negative { -magnitude } else { magnitude }
+}
+
+/// L1 (`JS number parsing`). Maps to: ECMAScript `Number(string)`, i.e.
+/// ToNumber applied to a String (ECMA-262 §7.1.4.1.1 StringToNumber), a
+/// language built-in with no CC file; this function is its Rust
+/// representation. CC's `Number(x)` and unary `+x` on a string are
+/// `js_string_to_number(x)`; NaN stays NaN.
+///
+/// The whole string must be a StringNumericLiteral once JS whitespace is
+/// trimmed from both ends: empty gives 0; `0x`/`0o`/`0b` (either case, no
+/// sign) take hex/octal/binary digits; `Infinity` with an optional sign; or
+/// a decimal literal with an optional sign, fraction and exponent. Anything
+/// else, numeric separators included, gives NaN. Every value is rounded once
+/// to the nearest Number (ties to even), so `-0` stays negative.
+pub fn js_string_to_number(s: &str) -> f64 {
+    let s = s.js_trim();
+    if s.is_empty() {
+        return 0.0;
+    }
+    for (prefix, radix) in [
+        ("0x", 16),
+        ("0X", 16),
+        ("0o", 8),
+        ("0O", 8),
+        ("0b", 2),
+        ("0B", 2),
+    ] {
+        if let Some(digits) = s.strip_prefix(prefix) {
+            if digits.is_empty() || digits.chars().any(|ch| ch.to_digit(radix).is_none()) {
+                return f64::NAN;
+            }
+            return number_value_for_binary_digits(digits, radix);
+        }
+    }
+    match s {
+        "Infinity" | "+Infinity" => return f64::INFINITY,
+        "-Infinity" => return f64::NEG_INFINITY,
+        _ => {}
+    }
+
+    // StrDecimalLiteral: sign? (digits ('.' digits?)? | '.' digits) exponent?
+    let bytes = s.as_bytes();
+    let mut index = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let integer_start = index;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    let mut has_digit = index > integer_start;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        has_digit |= index > fraction_start;
+    }
+    if !has_digit {
+        return f64::NAN;
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == exponent_start {
+            return f64::NAN;
+        }
+    }
+    if index != bytes.len() {
+        return f64::NAN;
+    }
+    // The literal was validated above and is within `f64::from_str`'s
+    // grammar, which rounds correctly and overflows to infinity.
+    s.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// ECMA-262 "the Number value for x" (§6.1.6.1) when x is the integer that
+/// `digits` denote in a power-of-two `radix`: the integer is taken exactly
+/// and rounded once, ties to even. `digits` holds radix digits only.
+fn number_value_for_binary_digits(digits: &str, radix: u32) -> f64 {
+    const SIGNIFICAND_BITS: u32 = 53;
+    let bits_per_digit = radix.trailing_zeros();
+    // The leading significant bits, up to the significand plus one rounding
+    // bit; every later bit only counts as a count and a sticky flag.
+    let mut head = 0u64;
+    let mut head_bits = 0u32;
+    let mut dropped_bits = 0u64;
+    let mut sticky = false;
+    for digit in digits.chars().filter_map(|ch| ch.to_digit(radix)) {
+        for shift in (0..bits_per_digit).rev() {
+            let bit = u64::from((digit >> shift) & 1);
+            if head_bits == 0 && bit == 0 {
+                continue;
+            }
+            if head_bits <= SIGNIFICAND_BITS {
+                head = (head << 1) | bit;
+                head_bits += 1;
+            } else {
+                dropped_bits += 1;
+                sticky |= bit == 1;
+            }
+        }
+    }
+    if head_bits <= SIGNIFICAND_BITS {
+        // Fewer than 2^53: exact.
+        return head as f64;
+    }
+    let round_bit = head & 1 == 1;
+    let mut significand = head >> 1;
+    if round_bit && (sticky || significand & 1 == 1) {
+        significand += 1;
+    }
+    // `significand` is at most 2^53, so both factors are exact and the
+    // product is the rounded value, or infinity past the largest Number.
+    let exponent = dropped_bits + 1;
+    let scale = if exponent > 1023 {
+        f64::INFINITY
+    } else {
+        f64::from_bits((exponent + 1023) << 52)
+    };
+    significand as f64 * scale
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::zod::javascript_number_to_string;
 
-    /// ECMAScript `trim` / `trimEnd`: every WhiteSpace (TAB, VT, FF, ZWNBSP,
-    /// the Zs category) and LineTerminator (LF, CR, LS, PS) code point goes;
-    /// NEL and the zero-width space stay.
+    /// ECMAScript `trim` / `trimStart` / `trimEnd`: every WhiteSpace (TAB,
+    /// VT, FF, ZWNBSP, the Zs category) and LineTerminator (LF, CR, LS, PS)
+    /// code point goes; NEL and the zero-width space stay.
     #[test]
     fn js_trim_matches_official_whitespace_set() {
         let whitespace = "\t\u{b}\u{c} \u{a0}\u{1680}\u{2000}\u{200a}\u{202f}\u{205f}\u{3000}\u{feff}\n\r\u{2028}\u{2029}";
         let padded = format!("{whitespace}\u{85}x\u{200b}{whitespace}");
 
         assert_eq!(
-            (padded.js_trim(), padded.js_trim_end()),
+            (
+                padded.js_trim(),
+                padded.js_trim_start(),
+                padded.js_trim_end()
+            ),
             (
                 "\u{85}x\u{200b}",
+                format!("\u{85}x\u{200b}{whitespace}").as_str(),
                 format!("{whitespace}\u{85}x\u{200b}").as_str()
             )
+        );
+    }
+
+    /// RegExp `\s` one character at a time: the WhiteSpace and
+    /// LineTerminator code points match; NEL, the Mongolian vowel separator
+    /// and the zero-width space do not.
+    #[test]
+    fn is_js_whitespace_matches_official_regexp_class() {
+        let matched = "\t\n\u{b}\u{c}\r \u{a0}\u{1680}\u{2000}\u{2005}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
+        let unmatched = "\u{85}\u{180e}\u{200b}x0";
+
+        assert_eq!(
+            (
+                matched.chars().filter(|ch| !is_js_whitespace(*ch)).count(),
+                unmatched.chars().filter(|ch| is_js_whitespace(*ch)).count()
+            ),
+            (0, 0)
+        );
+    }
+
+    /// Expected values are the ECMAScript results, checked as
+    /// `String(parseInt(input, radix))` under Node. Covers the JS whitespace
+    /// skip, the sign, the `0x` prefix (absent radix, 0 and 16 only), the
+    /// radix bounds, the digit prefix, single rounding for radix 10 and the
+    /// power-of-two radices (ties to even, overflow at 2^1024, and a scale past
+    /// 2^1023 on its own), and digit-by-digit accumulation for the other
+    /// radices. That last one is the approximation the specification permits;
+    /// the base-36 value is the one Bun/JSC's accumulation gives.
+    #[test]
+    fn js_parse_int_matches_official_results() {
+        let max_finite = format!("fffffffffffff8{}", "0".repeat(242));
+        let halfway_past_max = format!("fffffffffffffc{}", "0".repeat(242));
+        let just_below_halfway = format!("fffffffffffffbf{}", "0".repeat(241));
+        let huge_decimal = format!("1{}", "0".repeat(400));
+        let two_pow_1024 = format!("1{}", "0".repeat(1024));
+        let two_pow_1100 = format!("1{}", "0".repeat(1100));
+        let cases: Vec<(&str, Option<u32>, &str)> = vec![
+            ("\u{feff}\u{a0}\t42", None, "42"),
+            ("\u{85}42", None, "NaN"),
+            ("\u{200b}42", None, "NaN"),
+            ("+5", None, "5"),
+            ("-5", None, "-5"),
+            ("+-5", None, "NaN"),
+            ("- 5", None, "NaN"),
+            ("0x1F", None, "31"),
+            ("0X1f", Some(16), "31"),
+            ("0x1F", Some(10), "0"),
+            ("-0x10", None, "-16"),
+            ("0x", None, "NaN"),
+            ("0x10", Some(0), "16"),
+            ("0x10", Some(8), "0"),
+            ("10", Some(1), "NaN"),
+            ("10", Some(37), "NaN"),
+            ("z", Some(36), "35"),
+            ("Z", Some(36), "35"),
+            ("101", Some(2), "5"),
+            ("0b11", None, "0"),
+            ("0o17", None, "0"),
+            ("ab-cdef1", Some(16), "171"),
+            ("32k", Some(10), "32"),
+            ("1e3", None, "1"),
+            ("12.9", None, "12"),
+            ("abc", Some(10), "NaN"),
+            ("", None, "NaN"),
+            ("   ", None, "NaN"),
+            ("9007199254740993", Some(10), "9007199254740992"),
+            ("9007199254740995", Some(10), "9007199254740996"),
+            (
+                "123456789012345678901234567890",
+                None,
+                "1.2345678901234568e+29",
+            ),
+            (&huge_decimal, Some(10), "Infinity"),
+            ("20000000000001", Some(16), "9007199254740992"),
+            ("20000000000003", Some(16), "9007199254740996"),
+            ("4824ba801eab023b", Some(16), "5198484929325499000"),
+            (&two_pow_1024, Some(2), "Infinity"),
+            (&two_pow_1100, Some(2), "Infinity"),
+            (&max_finite, Some(16), "1.7976931348623157e+308"),
+            (&halfway_past_max, Some(16), "Infinity"),
+            (&just_below_halfway, Some(16), "1.7976931348623157e+308"),
+            ("zzzzzzzzzzzzzzzz", Some(36), "7.958661109946401e+24"),
+            ("777", Some(8), "511"),
+            ("vv", Some(32), "1023"),
+            ("33", Some(4), "15"),
+            ("22", Some(3), "8"),
+        ];
+        let expected = cases
+            .iter()
+            .map(|(input, radix, output)| (*input, *radix, output.to_string()))
+            .collect::<Vec<_>>();
+        let actual = cases
+            .iter()
+            .map(|(input, radix, _)| {
+                (
+                    *input,
+                    *radix,
+                    javascript_number_to_string(js_parse_int(input, *radix)),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+
+        assert_eq!(
+            ["-0", "-0x0", "-00"].map(|input| {
+                let value = js_parse_int(input, None);
+                value == 0.0 && value.is_sign_negative()
+            }),
+            [true; 3]
+        );
+    }
+
+    /// Expected values are Node's `String(Number(input))`: both ends trimmed
+    /// of JS whitespace, empty is 0, unsigned `0x`/`0o`/`0b` rounded once,
+    /// signed `Infinity`, and decimal literals with fraction and exponent;
+    /// everything else is NaN.
+    #[test]
+    fn js_string_to_number_matches_official_results() {
+        let cases = [
+            ("", "0"),
+            (" \n\t", "0"),
+            ("\u{feff}\u{a0}42\u{3000}", "42"),
+            ("\u{85}42", "NaN"),
+            ("0x10", "16"),
+            ("0X1f", "31"),
+            ("0o17", "15"),
+            ("0O17", "15"),
+            ("0b101", "5"),
+            ("0B11", "3"),
+            ("0x", "NaN"),
+            ("0xg", "NaN"),
+            ("-0x10", "NaN"),
+            ("+0x10", "NaN"),
+            ("0x+5", "NaN"),
+            ("0b2", "NaN"),
+            ("0o8", "NaN"),
+            ("0x20000000000001", "9007199254740992"),
+            ("0x4824ba801eab023b", "5198484929325499000"),
+            ("Infinity", "Infinity"),
+            ("+Infinity", "Infinity"),
+            ("-Infinity", "-Infinity"),
+            ("infinity", "NaN"),
+            ("Inf", "NaN"),
+            ("1e3", "1000"),
+            ("1E3", "1000"),
+            ("1.5", "1.5"),
+            ("1.", "1"),
+            (".5", "0.5"),
+            ("+.5", "0.5"),
+            ("-.5", "-0.5"),
+            (".", "NaN"),
+            ("1e", "NaN"),
+            ("1e+", "NaN"),
+            ("e3", "NaN"),
+            ("1.5e-3", "0.0015"),
+            ("-1.5E+2", "-150"),
+            ("00012", "12"),
+            ("1e400", "Infinity"),
+            ("-1e400", "-Infinity"),
+            ("1e-400", "0"),
+            ("1.e2", "100"),
+            ("32k", "NaN"),
+            ("1_000", "NaN"),
+            ("5 5", "NaN"),
+            ("+-1", "NaN"),
+            ("nan", "NaN"),
+            ("NaN", "NaN"),
+            ("0x10 ", "16"),
+            (" 0b11 ", "3"),
+            ("--1", "NaN"),
+            ("1e3.5", "NaN"),
+            ("0.1", "0.1"),
+            ("123456789012345678901234567890", "1.2345678901234568e+29"),
+        ];
+        assert_eq!(
+            cases.map(|(input, _)| (
+                input,
+                javascript_number_to_string(js_string_to_number(input))
+            )),
+            cases.map(|(input, output)| (input, output.to_string()))
+        );
+
+        assert_eq!(
+            ["-0", "-0.0e5", "-.0"].map(|input| {
+                let value = js_string_to_number(input);
+                value == 0.0 && value.is_sign_negative()
+            }),
+            [true; 3]
+        );
+
+        // 2^1080: the power-of-two scale alone is past the largest Number.
+        assert_eq!(
+            javascript_number_to_string(js_string_to_number(&format!("0x1{}", "0".repeat(270)))),
+            "Infinity"
         );
     }
 

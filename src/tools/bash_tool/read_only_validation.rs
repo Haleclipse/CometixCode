@@ -13,6 +13,7 @@
 //! independently satisfy the complete private + shared flag maps. Unknown
 //! syntax fails closed.
 
+use crate::utils::string_utils::JsTrim;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -1429,7 +1430,8 @@ fn regex_allowlist_command(raw: &str, first: &str, rest: &[&str], unmatched_quot
 
 /// Maps to CC `isCommandReadOnly(command)`.
 fn command_is_read_only(raw: &str) -> bool {
-    let mut effective_raw = raw.trim();
+    // CC `readOnlyValidation.ts:1682` `command.trim()` (and `:1685`).
+    let mut effective_raw = raw.js_trim();
     if crate::utils::shell::read_only_command_validation::contains_vulnerable_unc_path(
         effective_raw,
     ) || contains_unquoted_expansion(effective_raw)
@@ -1447,7 +1449,7 @@ fn command_is_read_only(raw: &str) -> bool {
             effective_raw = effective_raw
                 .strip_suffix(" 2>&1")
                 .unwrap_or(effective_raw)
-                .trim();
+                .js_trim();
         } else {
             return false;
         }
@@ -1568,8 +1570,10 @@ fn is_bare_git_repo(cwd: &std::path::Path) -> bool {
 /// that value. Callers pass `utils::cwd::get_cwd()` or the permission check's
 /// context cwd (inside an agent, the override the `utils::cwd` task-local
 /// also carries), never the process cwd.
+///
+/// `command` is `input.command` untrimmed, as `readOnlyValidation.ts:1880`
+/// reads it, so the security check sees leading and trailing characters.
 pub(crate) fn check_read_only_constraints(command: &str, cwd: &std::path::Path) -> bool {
-    let command = command.trim();
     if command.is_empty()
         || crate::utils::bash::shell_quote::try_parse_shell_command(command).is_err()
         || !matches!(

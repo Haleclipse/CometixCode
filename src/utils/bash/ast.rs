@@ -27,8 +27,10 @@ static PS4_REFERENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PS4_SAFE_REMAINDER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z0-9 _+:./=\[\]-]*$").expect("valid PS4 safe-character regex")
 });
+/// CC `utils/bash/ast.ts:1773`, `:2596` `/\bsystem\s*\(/`: JS `\b` is an
+/// ASCII word boundary, hence `(?-u:\b)`.
 static JQ_SYSTEM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bsystem\s*\(").expect("valid jq system regex"));
+    LazyLock::new(|| Regex::new(r"(?-u:\b)system\s*\(").expect("valid jq system regex"));
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Redirect {
@@ -2259,6 +2261,22 @@ mod tests {
                 "expected fail-closed parse for {command:?}"
             );
         }
+    }
+
+    /// CC `ast.ts:1773` tests a quoted cat heredoc body with
+    /// `/\bsystem\s*\(/`; JS `\b` is ASCII, so `é` before `system(` is a word
+    /// boundary (Node: true) and `x` is not (false). Bun cannot run CC's
+    /// parser here, so the expected values are that regex's under Node.
+    #[test]
+    fn heredoc_jq_system_boundary_is_ascii_as_official() {
+        let body = |text: &str| format!("cat \"$(cat <<'EOF'\n{text}\nEOF\n)\"");
+        assert_eq!(
+            ["\u{e9}system(1)", "xsystem(1)"].map(|text| matches!(
+                parse_for_security(&body(text)),
+                ParseForSecurityResult::TooComplex { .. }
+            )),
+            [true, false]
+        );
     }
 
     #[test]

@@ -3,6 +3,11 @@
 //! canonicalization, organization limits, launch pinning and cache-break
 //! decisions share that single file. Workflow orchestration remains
 //! unavailable.
+//!
+//! CC 2.1.88 has no counterpart: it has no `ultracode.ts`, no `xhigh` level
+//! and no baked-in model catalog. The `utils/effort.rs` functions built on this module
+//! follow the 2.1.198 policy and differ from 2.1.88's `utils/effort.ts`; each
+//! one's doc comment says how.
 
 use crate::utils::effort::{EffortValue, resolve_applied_effort, to_persistable_effort};
 use crate::utils::process_env::JsTruthy;

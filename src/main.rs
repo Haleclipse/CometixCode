@@ -43,6 +43,7 @@ use crate::utils::settings::{
 };
 use crate::utils::settings::{SettingsJson, ValidationError};
 use crate::utils::status::StartupDiagnosticsSnapshot;
+use crate::utils::string_utils::js_string_to_number;
 use crate::utils::thinking::{
     ThinkingConfig, parse_js_decimal_i64, should_enable_thinking_by_default,
 };
@@ -63,9 +64,9 @@ struct InteractiveLaunch {
 /// Atomic result of CC `main.tsx`'s paired `thinkingEnabled` /
 /// `thinkingConfig` startup calculation.
 #[derive(Clone, Debug, PartialEq)]
-struct ResolvedThinkingLaunch {
-    enabled: bool,
-    config: ThinkingConfig,
+pub(crate) struct ResolvedThinkingLaunch {
+    pub(crate) enabled: bool,
+    pub(crate) config: ThinkingConfig,
 }
 
 /// Maps to: CC `main.tsx:2955-3031` command/agent loading and main-thread
@@ -115,11 +116,14 @@ fn resolve_agent_launch(
 }
 
 /// Maps to: CC `main.tsx:3515-3541` startup resolution of the mutable
-/// `thinkingEnabled` state and immutable `thinkingConfig` REPL prop.
+/// `thinkingEnabled` state and immutable `thinkingConfig` REPL prop. CC
+/// computes it once for both launches: the same `thinkingConfig` goes to
+/// `runHeadless` (`main.tsx:3944`), which is why the headless engine reads it
+/// here too.
 ///
 /// Step 1 uses [`should_enable_thinking_by_default`] (`utils/thinking.ts`).
 /// Step 2 applies `--thinking` or deprecated max-token budget overrides.
-fn resolve_thinking_launch(
+pub(crate) fn resolve_thinking_launch(
     settings: &SettingsJson,
     cli: &crate::cli::CliConfig,
 ) -> ResolvedThinkingLaunch {
@@ -145,29 +149,38 @@ fn resolve_thinking_launch(
             resolved.config = ThinkingConfig::Disabled;
         }
         _ => {
-            // Maps to: CC MAX_THINKING_TOKENS env (truthy) ?? options.maxThinkingTokens.
-            // Invalid non-empty env parses to NaN and blocks CLI fallback.
+            // Maps to: CC `main.tsx:3526-3528` MAX_THINKING_TOKENS env (truthy,
+            // `parseInt(…, 10)`) ?? `options.maxThinkingTokens`, which
+            // commander produced with `.argParser(Number)` (`main.tsx:1437`).
+            // A non-empty env value that parses to NaN still blocks the CLI
+            // fallback.
             let env_max = crate::utils::process_env::var("MAX_THINKING_TOKENS").truthy();
             let max_thinking_tokens = match env_max.as_deref() {
-                Some(value) => parse_js_decimal_i64(value),
-                None => cli
-                    .max_thinking_tokens
-                    .as_deref()
-                    .and_then(parse_js_decimal_i64),
+                Some(value) => {
+                    Some(parse_js_decimal_i64(value).map_or(f64::NAN, |tokens| tokens as f64))
+                }
+                None => cli.max_thinking_tokens.as_deref().map(js_string_to_number),
             };
+            // CC `main.tsx:3529-3540`: NaN and negative budgets match neither
+            // branch and keep the first-stage result; `-0` is `=== 0`.
             if let Some(tokens) = max_thinking_tokens {
-                if tokens > 0 {
+                if tokens > 0.0 {
                     resolved.enabled = true;
+                    // Representation deviation: `budget_tokens` is an
+                    // integer. CC keeps the Number: a fractional budget such
+                    // as 1.5 goes into the request's `budget_tokens` as 1.5,
+                    // where Rust sends the truncated 1. `Infinity` saturates
+                    // to `i64::MAX`, which `claude.ts:1624`'s
+                    // `Math.min(maxOutputTokens - 1, …)` clamp reduces to the
+                    // same value CC sends.
                     resolved.config = ThinkingConfig::Enabled {
-                        budget_tokens: Some(tokens),
+                        budget_tokens: Some(tokens as i64),
                     };
-                } else if tokens == 0 {
+                } else if tokens == 0.0 {
                     resolved.enabled = false;
                     resolved.config = ThinkingConfig::Disabled;
                 }
             }
-            // When env is non-empty but parse fails (NaN), leave first-stage
-            // result (enable already false from should_enable_thinking_by_default).
         }
     }
 
@@ -2930,6 +2943,51 @@ mod tests {
         assert_eq!(launch.initial_state.thinking_enabled, Some(false));
         assert_eq!(launch.repl_props.thinking_config, ThinkingConfig::Disabled);
         crate::utils::process_env::remove("MAX_THINKING_TOKENS");
+    }
+
+    /// CC `main.tsx:1437` parses `--max-thinking-tokens` with `Number`, and
+    /// `:3529-3540` enables only for `> 0` and disables only for `=== 0`:
+    /// `0x10` is 16, `1e3` is 1000, an empty value is 0, `-0` is 0, while
+    /// `32k` (NaN) and `-5` keep the default. A fraction is truncated and
+    /// `Infinity` saturates (the integer representation of `budget_tokens`).
+    /// The env value is still `parseInt(…, 10)`, so `0x10` there is 0.
+    #[test]
+    fn max_thinking_tokens_cli_value_matches_official_number_parsing() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::unset("MAX_THINKING_TOKENS");
+        let settings = SettingsJson::default();
+        let resolve = |value: &str| {
+            let cli = crate::cli::parse_cli_config(&argv(&["--max-thinking-tokens", value]));
+            let launch = resolve_thinking_launch(&settings, &cli);
+            (launch.enabled, launch.config)
+        };
+        let enabled = |budget: i64| {
+            (
+                true,
+                ThinkingConfig::Enabled {
+                    budget_tokens: Some(budget),
+                },
+            )
+        };
+        let cases = [
+            ("0x10", enabled(16)),
+            ("1e3", enabled(1000)),
+            (" 12 ", enabled(12)),
+            ("1.5", enabled(1)),
+            ("Infinity", enabled(i64::MAX)),
+            ("0", (false, ThinkingConfig::Disabled)),
+            ("-0", (false, ThinkingConfig::Disabled)),
+            ("", (false, ThinkingConfig::Disabled)),
+            ("32k", (true, ThinkingConfig::Adaptive)),
+            ("-5", (true, ThinkingConfig::Adaptive)),
+        ];
+        assert_eq!(
+            cases.clone().map(|(value, _)| (value, resolve(value))),
+            cases
+        );
+
+        let _env = EnvVarGuard::set("MAX_THINKING_TOKENS", "0x10");
+        assert_eq!(resolve("8000"), (false, ThinkingConfig::Disabled));
     }
 
     fn cli_args(args: &[&str]) -> Vec<String> {

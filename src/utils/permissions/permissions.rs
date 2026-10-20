@@ -5003,6 +5003,140 @@ mod tests {
         );
     }
 
+    /// Until audit T10, every ask from the Bash legacy gate keeps the
+    /// bypass-immune `safetyCheck` reason, misparsing ones included
+    /// (`bash_tool_has_permission`). CC gives a misparsing ask `{type:'other'}`
+    /// (`bashPermissions.ts:2119-2122`), which step 1g (`:1253-1257`) lets
+    /// through to step 2a's bypassPermissions allow; Rust cannot follow yet,
+    /// because its gate lacks the heredoc remainder re-check (`:2096-2108`) and
+    /// its validators do not decide "misparsing" exactly as CC's. The second
+    /// group is review input where `other` would let bypassPermissions write
+    /// a protected path that CC asks about: heredoc substitutions (C1),
+    /// Rust-only misparsing reports (C2) and NEL read as whitespace (C3).
+    /// Default mode asks; auto mode hands the ask to the classifier (forced
+    /// to block here).
+    ///
+    /// External build only: internal builds parse with tree-sitter first and
+    /// take the AST path, where a too-complex parse is CC's `other` ask
+    /// (`bashPermissions.ts:1740-1750`), not this gate.
+    /// `bash_permissions::tests::legacy_gate_asks_keep_safety_check_until_t10`
+    /// pins the gate itself in both audiences.
+    #[cfg(not(feature = "anthropic_internal"))]
+    #[test]
+    fn bash_legacy_gate_asks_stay_safety_check_in_bypass_until_t10() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
+        let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+        let decide = |command: &str, mode: PermissionMode| {
+            let input = serde_json::json!({ "command": command });
+            let context = ToolPermissionContext {
+                mode,
+                ..ToolPermissionContext::default()
+            };
+            has_permissions_to_use_tool(HasPermissionsToUseToolParams {
+                tool_use_id: "toolu_bash_unicode_whitespace",
+                tool_name: "Bash",
+                mcp_info: None,
+                input_summary: command,
+                input: &input,
+                context: &context,
+                messages: &[],
+                app_store: None,
+                local_denial_tracking: None,
+                abort_signal: None,
+            })
+        };
+        let outcome = |decision: HasPermissionsToUseToolResult| match decision {
+            HasPermissionsToUseToolResult::Allow {
+                decision_reason: Some(PermissionDecisionReason::Mode { mode }),
+                ..
+            } => format!("allow:mode:{mode:?}"),
+            HasPermissionsToUseToolResult::Ask(request) => match request.decision_reason {
+                Some(PermissionDecisionReason::Other { .. }) => "ask:other".to_string(),
+                Some(PermissionDecisionReason::SafetyCheck { .. }) => "ask:safetyCheck".to_string(),
+                other => format!("ask:{other:?}"),
+            },
+            HasPermissionsToUseToolResult::Deny(request) => match request.decision_reason {
+                Some(PermissionDecisionReason::Classifier { classifier, .. }) => {
+                    format!("deny:classifier:{classifier}")
+                }
+                other => format!("deny:{other:?}"),
+            },
+            other => format!("{other:?}"),
+        };
+
+        let mut actual = Vec::new();
+        for command in [
+            "echo \"\u{4f60}\u{597d}\u{3000}\u{4e16}\u{754c}\"",
+            "echo \"a\u{a0}b\"",
+        ] {
+            for mode in [
+                PermissionMode::BypassPermissions,
+                PermissionMode::Default,
+                PermissionMode::Auto,
+            ] {
+                actual.push((command, mode, outcome(decide(command, mode))));
+            }
+        }
+        let protected_writes = [
+            "echo hi > .claude/settings.json",
+            // C1: heredoc substitution, remainder re-check not ported.
+            "echo \"$(cat <<'EOF'\nexport X=1\nEOF\n)\" > ~/.bashrc",
+            "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" > .claude/settings.json",
+            // C2: Rust-only misparsing reports.
+            "git commit --allow-empty -m 'x `id`' > .claude/settings.json",
+            "IFS=x echo hi > .claude/settings.json",
+            "echo {a.b} > .claude/settings.json",
+            "echo a\\ b > .claude/settings.json",
+            "echo \\x > .claude/settings.json",
+            // C3: NEL as whitespace inside the validators.
+            "\u{85}-x > .claude/settings.json",
+            "echo $x\u{85}> .claude/settings.json",
+        ];
+        for command in protected_writes {
+            actual.push((
+                command,
+                PermissionMode::BypassPermissions,
+                outcome(decide(command, PermissionMode::BypassPermissions)),
+            ));
+        }
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+
+        let expected = |command| {
+            [
+                (
+                    command,
+                    PermissionMode::BypassPermissions,
+                    "ask:safetyCheck".to_string(),
+                ),
+                (
+                    command,
+                    PermissionMode::Default,
+                    "ask:safetyCheck".to_string(),
+                ),
+                (
+                    command,
+                    PermissionMode::Auto,
+                    "deny:classifier:auto-mode".to_string(),
+                ),
+            ]
+        };
+        let mut wanted = Vec::new();
+        wanted.extend(expected(
+            "echo \"\u{4f60}\u{597d}\u{3000}\u{4e16}\u{754c}\"",
+        ));
+        wanted.extend(expected("echo \"a\u{a0}b\""));
+        for command in protected_writes {
+            wanted.push((
+                command,
+                PermissionMode::BypassPermissions,
+                "ask:safetyCheck".to_string(),
+            ));
+        }
+        assert_eq!(actual, wanted);
+    }
+
     #[test]
     fn bash_permission_integration_respects_deny_rules_and_security_checks() {
         let mut context = ToolPermissionContext::default();

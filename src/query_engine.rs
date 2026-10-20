@@ -49,7 +49,11 @@ struct QueryEngineOverrides {
     system_prompt: Option<String>,
     append_system_prompt: Option<String>,
     model: Option<String>,
-    thinking: Option<crate::utils::thinking::ThinkingConfig>,
+    /// CC `options.thinkingConfig` in `print.ts`. `None`: still the launch
+    /// value (`main.tsx:3515-3541`, resolved by [`resolve_thinking`]);
+    /// `Some(value)`: what a `set_max_thinking_tokens` control request left
+    /// (`print.ts:2945-2955`), `Some(None)` being its `null` → `undefined`.
+    thinking: Option<Option<crate::utils::thinking::ThinkingConfig>>,
     permission_mode: Option<crate::types::permissions::PermissionMode>,
     mcp_state: Option<crate::state::app_state_store::McpState>,
     read_state_seeds: Vec<crate::utils::query_helpers::ReadFileStateEntry>,
@@ -382,11 +386,22 @@ impl QueryEngine {
         self.overrides.model.as_deref()
     }
 
+    /// The thinking config the next submit would run with.
+    #[cfg(test)]
+    pub(crate) fn initial_thinking_config_for_test(
+        &self,
+        settings: &crate::utils::settings::SettingsJson,
+    ) -> crate::utils::thinking::ThinkingConfig {
+        initial_thinking_config(&self.overrides.thinking, settings, &self.config)
+    }
+
+    /// CC `print.ts:2945-2955`: `options.thinkingConfig = …`, `None` for the
+    /// `null` request (`undefined`).
     pub(crate) fn set_thinking(
         &mut self,
         thinking: Option<crate::utils::thinking::ThinkingConfig>,
     ) {
-        self.overrides.thinking = thinking;
+        self.overrides.thinking = Some(thinking);
     }
 
     pub(crate) fn set_permission_mode(&mut self, mode: crate::types::permissions::PermissionMode) {
@@ -587,7 +602,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     context.append_system_prompt = append_system_prompt;
     let initial_main_loop_model = initial_main_loop_model(overrides);
     context.main_loop_model = Some(initial_main_loop_model.clone());
-    context.thinking_config = Some(resolve_thinking(config));
     context.effort_value = initial_state.effort_value.clone();
     // CC QueryEngine.ts:348/496 — the config's handleElicitation leg rides the
     // tool-use context so MCP URL-elicitation retries reach the SDK consumer.
@@ -694,9 +708,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     // CC computes `initialMainLoopModel` on every submit; a carried context
     // still holds the previous turn's.
     context.main_loop_model = Some(initial_main_loop_model.clone());
-    if let Some(thinking) = &overrides.thinking {
-        context.thinking_config = Some(thinking.clone());
-    }
+    // On every submit, after a carried context replaced the fresh one.
+    context.thinking_config = Some(initial_thinking_config(
+        &overrides.thinking,
+        &settings.settings,
+        config,
+    ));
     if let Some(mode) = overrides.permission_mode {
         let mut permission = context.tool_permission_context.clone();
         permission.mode = mode;
@@ -1363,23 +1380,38 @@ async fn build_all_tools_off_executor(
     .map_err(|error| error.to_string())
 }
 
-fn resolve_thinking(config: &CliConfig) -> crate::utils::thinking::ThinkingConfig {
+/// The `thinkingConfig` option `runHeadless` receives: CC computes it once in
+/// `main.tsx:3515-3541` for both launches and passes that value on
+/// (`main.tsx:3944`), so `--thinking`, `MAX_THINKING_TOKENS` and
+/// `--max-thinking-tokens` resolve exactly as for the REPL.
+fn resolve_thinking(
+    settings: &crate::utils::settings::SettingsJson,
+    config: &CliConfig,
+) -> crate::utils::thinking::ThinkingConfig {
+    crate::main::resolve_thinking_launch(settings, config).config
+}
+
+/// CC `QueryEngine.ts:278-282` `initialThinkingConfig`, evaluated on every
+/// submit: `thinkingConfig` (print's `options.thinkingConfig`, see
+/// `QueryEngineOverrides::thinking`) when set, else adaptive unless
+/// `shouldEnableThinkingByDefault()` is false.
+fn initial_thinking_config(
+    thinking: &Option<Option<crate::utils::thinking::ThinkingConfig>>,
+    settings: &crate::utils::settings::SettingsJson,
+    config: &CliConfig,
+) -> crate::utils::thinking::ThinkingConfig {
     use crate::utils::thinking::ThinkingConfig;
-    if let Some(value) = config.thinking.as_deref() {
-        return match value.to_ascii_lowercase().as_str() {
-            "false" | "off" | "disabled" => ThinkingConfig::Disabled,
-            "adaptive" => ThinkingConfig::Adaptive,
-            _ => ThinkingConfig::Enabled {
-                budget_tokens: config
-                    .max_thinking_tokens
-                    .as_deref()
-                    .and_then(crate::utils::thinking::parse_js_decimal_i64),
-            },
-        };
+    match thinking {
+        None => resolve_thinking(settings, config),
+        Some(Some(thinking)) => thinking.clone(),
+        Some(None) => {
+            if crate::utils::thinking::should_enable_thinking_by_default(settings) {
+                ThinkingConfig::Adaptive
+            } else {
+                ThinkingConfig::Disabled
+            }
+        }
     }
-    crate::utils::thinking::production_thinking_config_from_env_and_config(
-        &crate::utils::config::load_global_config(),
-    )
 }
 
 /// The `(customSystemPrompt, appendSystemPrompt)` pair the engine sees
@@ -1666,6 +1698,48 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// CC hands `runHeadless` the `thinkingConfig` from `main.tsx:3515-3541`
+    /// (`:3944`): `--thinking enabled` is adaptive whatever the budget,
+    /// `--max-thinking-tokens` alone sets the budget through `Number`
+    /// (`0x10` is 16), `0` disables, and NaN keeps the default.
+    #[test]
+    fn headless_thinking_matches_official_launch_resolution() {
+        use crate::utils::thinking::ThinkingConfig;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::unset("MAX_THINKING_TOKENS");
+        let settings = crate::utils::settings::SettingsJson::default();
+        let resolve = |args: &[&str]| {
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            resolve_thinking(&settings, &crate::cli::parse_cli_config(&args))
+        };
+        assert_eq!(
+            [
+                resolve(&[
+                    "-p",
+                    "--thinking",
+                    "enabled",
+                    "--max-thinking-tokens",
+                    "8000"
+                ]),
+                resolve(&["-p", "--thinking", "disabled"]),
+                resolve(&["-p", "--max-thinking-tokens", "0x10"]),
+                resolve(&["-p", "--max-thinking-tokens", "0"]),
+                resolve(&["-p", "--max-thinking-tokens", "32k"]),
+                resolve(&["-p"]),
+            ],
+            [
+                ThinkingConfig::Adaptive,
+                ThinkingConfig::Disabled,
+                ThinkingConfig::Enabled {
+                    budget_tokens: Some(16),
+                },
+                ThinkingConfig::Disabled,
+                ThinkingConfig::Adaptive,
+                ThinkingConfig::Adaptive,
+            ]
+        );
     }
 
     #[test]

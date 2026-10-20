@@ -1,5 +1,7 @@
 //! Maps to: CC `tools/BashTool/destructiveCommandWarning.ts`.
 //! Informational warning strings only; these do not affect permission logic.
+//! CC's patterns use JS `\b` / `\w`, which are ASCII, so they are written
+//! `(?-u:\b)` / `[A-Za-z0-9_]` here.
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -19,45 +21,45 @@ macro_rules! destructive_pattern {
 }
 
 static GIT_CLEAN_FORCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bgit\s+clean\b[^;&|\n]*-[a-zA-Z]*f").expect("valid git clean regex")
+    Regex::new(r"(?-u:\b)git\s+clean(?-u:\b)[^;&|\n]*-[a-zA-Z]*f").expect("valid git clean regex")
 });
 static GIT_CLEAN_DRY_RUN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bgit\s+clean\b[^;&|\n]*(?:-[a-zA-Z]*n|--dry-run)")
+    Regex::new(r"(?-u:\b)git\s+clean(?-u:\b)[^;&|\n]*(?:-[a-zA-Z]*n|--dry-run)")
         .expect("valid git clean dry-run regex")
 });
 
 static DESTRUCTIVE_PATTERNS: LazyLock<Vec<DestructivePattern>> = LazyLock::new(|| {
     vec![
         destructive_pattern!(
-            r"\bgit\s+reset\s+--hard\b",
+            r"(?-u:\b)git\s+reset\s+--hard(?-u:\b)",
             "Note: may discard uncommitted changes"
         ),
         destructive_pattern!(
-            r"\bgit\s+push\b[^;&|\n]*[ \t](--force|--force-with-lease|-f)\b",
+            r"(?-u:\b)git\s+push(?-u:\b)[^;&|\n]*[ \t](--force|--force-with-lease|-f)(?-u:\b)",
             "Note: may overwrite remote history"
         ),
         destructive_pattern!(
-            r"\bgit\s+checkout\s+(--\s+)?\.[ \t]*($|[;&|\n])",
+            r"(?-u:\b)git\s+checkout\s+(--\s+)?\.[ \t]*($|[;&|\n])",
             "Note: may discard all working tree changes"
         ),
         destructive_pattern!(
-            r"\bgit\s+restore\s+(--\s+)?\.[ \t]*($|[;&|\n])",
+            r"(?-u:\b)git\s+restore\s+(--\s+)?\.[ \t]*($|[;&|\n])",
             "Note: may discard all working tree changes"
         ),
         destructive_pattern!(
-            r"\bgit\s+stash[ \t]+(drop|clear)\b",
+            r"(?-u:\b)git\s+stash[ \t]+(drop|clear)(?-u:\b)",
             "Note: may permanently remove stashed changes"
         ),
         destructive_pattern!(
-            r"\bgit\s+branch\s+(-D[ \t]|--delete\s+--force|--force\s+--delete)\b",
+            r"(?-u:\b)git\s+branch\s+(-D[ \t]|--delete\s+--force|--force\s+--delete)(?-u:\b)",
             "Note: may force-delete a branch"
         ),
         destructive_pattern!(
-            r"\bgit\s+(commit|push|merge)\b[^;&|\n]*--no-verify\b",
+            r"(?-u:\b)git\s+(commit|push|merge)(?-u:\b)[^;&|\n]*--no-verify(?-u:\b)",
             "Note: may skip safety hooks"
         ),
         destructive_pattern!(
-            r"\bgit\s+commit\b[^;&|\n]*--amend\b",
+            r"(?-u:\b)git\s+commit(?-u:\b)[^;&|\n]*--amend(?-u:\b)",
             "Note: may rewrite the last commit"
         ),
         destructive_pattern!(
@@ -73,19 +75,19 @@ static DESTRUCTIVE_PATTERNS: LazyLock<Vec<DestructivePattern>> = LazyLock::new(|
             "Note: may force-remove files"
         ),
         destructive_pattern!(
-            r"(?i)\b(DROP|TRUNCATE)\s+(TABLE|DATABASE|SCHEMA)\b",
+            r"(?i)(?-u:\b)(DROP|TRUNCATE)\s+(TABLE|DATABASE|SCHEMA)(?-u:\b)",
             "Note: may drop or truncate database objects"
         ),
         destructive_pattern!(
-            r#"(?i)\bDELETE\s+FROM\s+\w+[ \t]*(;|"|'|\n|$)"#,
+            r#"(?i)(?-u:\b)DELETE\s+FROM\s+[A-Za-z0-9_]+[ \t]*(;|"|'|\n|$)"#,
             "Note: may delete all rows from a database table"
         ),
         destructive_pattern!(
-            r"\bkubectl\s+delete\b",
+            r"(?-u:\b)kubectl\s+delete(?-u:\b)",
             "Note: may delete Kubernetes resources"
         ),
         destructive_pattern!(
-            r"\bterraform\s+destroy\b",
+            r"(?-u:\b)terraform\s+destroy(?-u:\b)",
             "Note: may destroy Terraform infrastructure"
         ),
     ]
@@ -125,5 +127,27 @@ mod tests {
             Some("Note: may delete all rows from a database table")
         );
         assert!(get_destructive_command_warning("git status").is_none());
+    }
+
+    /// JS `\b` / `\w` are ASCII: `é` before `git` is a word boundary and `é`
+    /// ends a `\w+` table name. Expected values are CC 2.1.88's
+    /// `getDestructiveCommandWarning` run under Bun.
+    #[test]
+    fn word_classes_are_ascii_as_official() {
+        let cases = [
+            (
+                "\u{e9}git reset --hard",
+                Some("Note: may discard uncommitted changes"),
+            ),
+            ("DELETE FROM t\u{e9}st;", None),
+            (
+                "DELETE FROM test;",
+                Some("Note: may delete all rows from a database table"),
+            ),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, get_destructive_command_warning(command))),
+            cases
+        );
     }
 }

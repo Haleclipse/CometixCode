@@ -2905,6 +2905,87 @@ mod tests {
         ));
     }
 
+    /// CC `print.ts:2945-2955` sets `options.thinkingConfig` (`null` →
+    /// `undefined`, `0` → disabled, `N` → enabled with budget `N`), and
+    /// `QueryEngine.ts:278-282` reads it on every submit, falling back to
+    /// adaptive or, when `shouldEnableThinkingByDefault()` is false, disabled.
+    #[tokio::test]
+    async fn set_max_thinking_tokens_replaces_and_clears_like_cc() {
+        use crate::utils::thinking::ThinkingConfig;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = EnvVarGuard::unset("MAX_THINKING_TOKENS");
+        let engine = |args: &[&str]| {
+            QueryEngine::new(crate::query_engine::QueryEngineConfig {
+                cli_config: crate::cli::parse_cli_config(
+                    &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+                ),
+                schema: None,
+                resume_seed: None,
+                mcp_state: Some(crate::state::app_state_store::McpState::default()),
+                output_sink: None,
+                permission_resolver: None,
+                handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+                user_specified_model: None,
+            })
+        };
+        let bridge = SdkControlBridge::default();
+        let mut initialized = true;
+        let set = |tokens: serde_json::Value| ControlInput {
+            request_id: "1".to_string(),
+            request: serde_json::json!({
+                "subtype": "set_max_thinking_tokens",
+                "max_thinking_tokens": tokens,
+            }),
+        };
+        let thinking_on = crate::utils::settings::types::SettingsJson::default();
+        let thinking_off = crate::utils::settings::types::SettingsJson {
+            always_thinking_enabled: Some(false),
+            ..Default::default()
+        };
+
+        let mut budget = engine(&["-p", "--max-thinking-tokens", "5000"]);
+        let mut seen = vec![budget.initial_thinking_config_for_test(&thinking_on)];
+        for tokens in [
+            serde_json::json!(8000),
+            serde_json::json!(0),
+            serde_json::Value::Null,
+        ] {
+            handle_control_request(set(tokens), &mut initialized, &mut budget, &bridge).await;
+            seen.push(budget.initial_thinking_config_for_test(&thinking_on));
+        }
+        seen.push(budget.initial_thinking_config_for_test(&thinking_off));
+
+        let mut disabled = engine(&["-p", "--thinking", "disabled"]);
+        seen.push(disabled.initial_thinking_config_for_test(&thinking_on));
+        handle_control_request(
+            set(serde_json::Value::Null),
+            &mut initialized,
+            &mut disabled,
+            &bridge,
+        )
+        .await;
+        seen.push(disabled.initial_thinking_config_for_test(&thinking_on));
+
+        assert_eq!(
+            seen,
+            [
+                ThinkingConfig::Enabled {
+                    budget_tokens: Some(5000)
+                },
+                ThinkingConfig::Enabled {
+                    budget_tokens: Some(8000)
+                },
+                ThinkingConfig::Disabled,
+                ThinkingConfig::Adaptive,
+                ThinkingConfig::Disabled,
+                ThinkingConfig::Disabled,
+                ThinkingConfig::Adaptive,
+            ]
+        );
+    }
+
     /// CC `main.tsx:3052-3071` then `print.ts:1220`, `:2932-2940` and
     /// `:3700-3752`: the launch model is the override and
     /// `activeUserSpecifiedModel` before any control request; `set_model`

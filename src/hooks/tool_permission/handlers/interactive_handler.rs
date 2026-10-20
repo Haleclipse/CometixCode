@@ -934,16 +934,27 @@ mod tests {
     /// and is absent from the interactive copy (`buildAllow` with no `opts`,
     /// `PermissionContext.ts:264-284`).
     ///
-    /// The fresh evaluation here really does rewrite the input: an exact-match
-    /// Bash allow rule returns `updated_input: Some({command: <trimmed>})`
-    /// (`bash_permissions.rs:687-695`), so the untrimmed command below makes the
-    /// two policies observably different values rather than two spellings of
-    /// the same one.
+    /// The fresh evaluation here has to really rewrite the input, or the two
+    /// policies are two spellings of the same value and no assertion can tell
+    /// them apart. Bash cannot be that tool: CC's Bash permission engine never
+    /// rewrites the input — all six `updatedInput` sites in
+    /// `bashPermissions.ts` are `updatedInput: input`. Agent's does, by
+    /// construction: `hasPermissionsToUseToolInner` hands `checkPermissions`
+    /// the zod parse result (`permissions.ts:1215-1216`
+    /// `tool.inputSchema.parse(input)`), and
+    /// Agent's plain `z.object` strips unknown keys during that parse;
+    /// `AgentTool.tsx:1692-1708` then returns `{ behavior: 'allow',
+    /// updatedInput: input }` — the PARSED input — and step 2b's whole-tool
+    /// allow (`permissions.ts:1283-1295`) keeps it through
+    /// `getUpdatedInputOrFallback` (`:1477-1486`) while adding
+    /// `decisionReason: { type: 'rule', rule }`. So a row whose original input
+    /// carries a key the schema does not declare gets back a fresh
+    /// `updatedInput` without it.
     ///
     /// OLD SHAPE: one merged body took `interactiveHandler.ts:229`'s nullish
     /// fallback for both classes and cited "`:229` / `:326`" as if the two CC
     /// sites agreed. The teammate assertions below both failed: `updated_input`
-    /// came back as the rewritten command, and `decision_reason` came back
+    /// came back as the rewritten input, and `decision_reason` came back
     /// `None`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_teammate_rows_recheck_re_runs_the_original_input_and_keeps_the_fresh_reason() {
@@ -954,27 +965,26 @@ mod tests {
         let mut granted = store.tool_permission_context();
         granted.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
-            vec![PermissionRuleValue::new(
-                "Bash",
-                Some("cargo build".to_string()),
-            )],
+            vec![PermissionRuleValue::new("Agent", None)],
         );
         store.set_tool_permission_context(granted);
 
-        // The model's own input, as the row carries it: not yet trimmed, which
-        // is what the permission engine rewrites.
-        let untrimmed = |tool_use_id: &str| {
-            let mut request = request_for_tool("Bash", tool_use_id);
-            request.input_summary = "  cargo build  ".to_string();
-            request.input = serde_json::json!({ "command": "  cargo build  " });
-            request.rule = PermissionRuleValue::new("Bash", Some("  cargo build  ".to_string()));
+        // The input as the row carries it, with a key Agent's schema does not
+        // declare — what the parse in front of `checkPermissions` strips.
+        let original_input =
+            serde_json::json!({ "description": "d", "prompt": "p", "extra": true });
+        let with_undeclared_key = |tool_use_id: &str| {
+            let mut request = request_for_tool("Agent", tool_use_id);
+            request.input_summary = "d".to_string();
+            request.input = original_input.clone();
+            request.rule = PermissionRuleValue::new("Agent", None);
             request
         };
 
         let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
         let (interactive_tx, interactive_rx) = async_channel::bounded(1);
         let interactive = tool_use_confirm_for_request(
-            untrimmed("toolu_interactive"),
+            with_undeclared_key("toolu_interactive"),
             crate::types::permissions::PermissionPromptResponder::new(interactive_tx),
             None,
         );
@@ -982,7 +992,7 @@ mod tests {
         let interactive_response = interactive_rx.try_recv().expect("resolved");
         assert_eq!(
             interactive_response.updated_input,
-            Some(serde_json::json!({ "command": "cargo build" })),
+            Some(serde_json::json!({ "description": "d", "prompt": "p" })),
             "CC `:229` takes `freshResult.updatedInput` when there is one"
         );
         assert!(
@@ -992,7 +1002,7 @@ mod tests {
 
         let (teammate_tx, teammate_rx) = async_channel::bounded(1);
         let mut teammate = tool_use_confirm_for_request(
-            untrimmed("toolu_teammate"),
+            with_undeclared_key("toolu_teammate"),
             crate::types::permissions::PermissionPromptResponder::new(teammate_tx),
             None,
         );
@@ -1008,7 +1018,8 @@ mod tests {
             teammate_response
                 .apply_to_request(teammate.request.clone())
                 .input,
-            serde_json::json!({ "command": "  cargo build  " })
+            original_input,
+            "the teammate's tool re-runs on the input it asked with, undeclared key and all"
         );
         assert!(
             teammate_response.decision_reason.is_some(),
