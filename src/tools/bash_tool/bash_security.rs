@@ -8,8 +8,30 @@
 
 use crate::utils::bash::tree_sitter_analysis::TreeSitterAnalysis;
 use crate::utils::permissions::permission_result::{PermissionDecisionReason, PermissionResult};
+use crate::utils::string_utils::JsTrim;
 use regex::Regex;
 use std::sync::LazyLock;
+
+/// Maps to CC `HEREDOC_IN_SUBSTITUTION` (`tools/BashTool/bashSecurity.ts:12`),
+/// `/\$\(.*<</`: JS `.` stops at the four line terminators.
+static HEREDOC_IN_SUBSTITUTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$\([^\n\r\u{2028}\u{2029}]*<<").expect("valid heredoc in substitution regex")
+});
+/// Maps to CC's `heredocPattern` in `isSafeHeredoc` and
+/// `stripSafeHeredocSubstitutions` (`bashSecurity.ts:324-325`, `:524-525`),
+/// `/\$\(cat[ \t]*<<(-?)[ \t]*(?:'+([A-Za-z_]\w*)'+|\\([A-Za-z_]\w*))/g`, with
+/// JS's ASCII `\w`. Its matches, captures and successive positions are the
+/// same under this crate's leftmost-first engine.
+static SAFE_HEREDOC_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\$\(cat[ \t]*<<(-?)[ \t]*(?:'+([A-Za-z_][A-Za-z0-9_]*)'+|\\([A-Za-z_][A-Za-z0-9_]*))",
+    )
+    .expect("valid safe heredoc regex")
+});
+/// CC `/^([ \t]*)\)/` (`bashSecurity.ts:394`, `:405`) and `/^[ \t]*\)/`
+/// (`:550`, `:558`).
+static CLOSE_PAREN_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([ \t]*)\)").expect("valid close paren line regex"));
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuoteExtraction {
@@ -220,65 +242,91 @@ pub fn has_unescaped_char(content: &str, target: char) -> bool {
     false
 }
 
-/// Maps to CC `stripSafeHeredocSubstitutions(command)`.
+/// Maps to CC `stripSafeHeredocSubstitutions(command)`
+/// (`tools/BashTool/bashSecurity.ts:521-578`). The ranges are found with byte
+/// offsets, each a character boundary naming the same character as CC's
+/// UTF-16 index. CC then cuts them back to front with no nesting check, so a
+/// nested range is cut from the already shortened string with its stale
+/// index; that cut is done on UTF-16 code units, as JS slices. A cut inside a
+/// surrogate pair leaves a lone surrogate in JS and U+FFFD here.
 pub fn strip_safe_heredoc_substitutions(command: &str) -> Option<String> {
-    if !command.contains("$(") || !command.contains("<<") {
+    if !HEREDOC_IN_SUBSTITUTION.is_match(command) {
         return None;
     }
-    let start = command.find("$(cat")?;
-    let open = command[start..].find("<<")? + start;
-    let after_operator = &command[open + 2..];
-    let trimmed = after_operator.trim_start_matches([' ', '\t', '-']);
-    let (delimiter, quoted_len) = if let Some(rest) = trimmed.strip_prefix('\'') {
-        let end = rest.find('\'')?;
-        (&rest[..end], end + 2)
-    } else if let Some(rest) = trimmed.strip_prefix('\\') {
-        let end = rest
-            .find(|ch: char| ch.is_whitespace())
-            .unwrap_or(rest.len());
-        (&rest[..end], end + 1)
-    } else {
-        return None;
-    };
-    if delimiter.is_empty()
-        || !delimiter
-            .chars()
-            .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    let after_delim_start = trimmed.as_ptr() as usize - command.as_ptr() as usize + quoted_len;
-    let after_delim = &command[after_delim_start..];
-    let newline = after_delim.find('\n')?;
-    if !after_delim[..newline]
-        .chars()
-        .all(|ch| matches!(ch, ' ' | '\t'))
-    {
-        return None;
-    }
-    let body_start = after_delim_start + newline + 1;
-    let body = &command[body_start..];
-    let mut offset = body_start;
-    for line in body.split_inclusive('\n') {
-        let raw = line.trim_end_matches('\n');
-        let line_no_tabs = raw.trim_start_matches('\t');
-        if line_no_tabs == delimiter {
-            let after_line = &command[offset + line.len()..];
-            let close_line = after_line.strip_prefix(')').or_else(|| {
-                after_line
-                    .strip_prefix('\n')
-                    .and_then(|rest| rest.trim_start_matches([' ', '\t']).strip_prefix(')'))
-            });
-            if close_line.is_some() {
-                let close_index = command[offset + line.len()..]
-                    .find(')')
-                    .map(|idx| offset + line.len() + idx + 1)?;
-                return Some(format!("{}{}", &command[..start], &command[close_index..]));
-            }
+
+    let mut found = false;
+    let mut ranges = Vec::new();
+    for captures in SAFE_HEREDOC_PATTERN.captures_iter(command) {
+        let heredoc = captures.get(0).expect("group 0 is the whole match");
+        if heredoc.start() > 0 && command.as_bytes()[heredoc.start() - 1] == b'\\' {
+            continue;
         }
-        offset += line.len();
+        let Some(delimiter) = captures.get(2).or_else(|| captures.get(3)) else {
+            continue;
+        };
+        let delimiter = delimiter.as_str();
+        let is_dash = captures.get(1).is_some_and(|dash| dash.as_str() == "-");
+        let operator_end = heredoc.end();
+
+        let after_operator = &command[operator_end..];
+        let Some(open_line_end) = after_operator.find('\n') else {
+            continue;
+        };
+        if !after_operator[..open_line_end]
+            .chars()
+            .all(|character| matches!(character, ' ' | '\t'))
+        {
+            continue;
+        }
+
+        let body_start = operator_end + open_line_end + 1;
+        let body_lines = command[body_start..].split('\n').collect::<Vec<_>>();
+        for (index, raw_line) in body_lines.iter().enumerate() {
+            let line = if is_dash {
+                raw_line.trim_start_matches('\t')
+            } else {
+                raw_line
+            };
+            let Some(after) = line.strip_prefix(delimiter) else {
+                continue;
+            };
+            let mut close_pos = None;
+            if CLOSE_PAREN_LINE_RE.is_match(after) {
+                let line_start = body_start
+                    + body_lines[..index].join("\n").len()
+                    + if index > 0 { 1 } else { 0 };
+                close_pos = command[line_start..]
+                    .find(')')
+                    .map(|offset| line_start + offset);
+            } else if after.is_empty()
+                && let Some(next_line) = body_lines.get(index + 1)
+                && CLOSE_PAREN_LINE_RE.is_match(next_line)
+            {
+                let next_line_start = body_start + body_lines[..index + 1].join("\n").len() + 1;
+                close_pos = command[next_line_start..]
+                    .find(')')
+                    .map(|offset| next_line_start + offset);
+            }
+            if let Some(close_pos) = close_pos {
+                ranges.push((heredoc.start(), close_pos + 1));
+                found = true;
+            }
+            break;
+        }
     }
-    None
+    if !found {
+        return None;
+    }
+
+    let utf16_index = |byte: usize| command[..byte].encode_utf16().count();
+    let mut result = command.encode_utf16().collect::<Vec<_>>();
+    for &(start, end) in ranges.iter().rev() {
+        // JS `slice` clamps both indices to the current length.
+        let start = utf16_index(start).min(result.len());
+        let end = utf16_index(end).min(result.len());
+        result = [&result[..start], &result[end..]].concat();
+    }
+    Some(String::from_utf16_lossy(&result))
 }
 
 /// Maps to CC `hasSafeHeredocSubstitution(command)`.
@@ -444,35 +492,161 @@ fn validate_incomplete_commands(context: &ValidationContext) -> PermissionResult
     passthrough("Command appears complete".to_string())
 }
 
-fn is_safe_heredoc_substitution(command: &str) -> bool {
-    static SAFE_REMAINDER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"^[a-zA-Z0-9 \t\"'.\-/_@=,:+~]*$"#)
-            .expect("valid safe heredoc remainder regex")
-    });
-    if command.matches("$(cat").count() != 1 {
+/// Maps to CC `isSafeHeredoc(command)` (`tools/BashTool/bashSecurity.ts:317-514`):
+/// the early allow that lets `bashCommandIsSafe` skip every later validator.
+/// Positions are byte offsets where CC's are UTF-16 code units; each is a
+/// character boundary naming the same character, the comparisons keep their
+/// order, and the ranges are cut only once nested ones are rejected, so the
+/// cuts are the same.
+fn is_safe_heredoc(command: &str) -> bool {
+    if !HEREDOC_IN_SUBSTITUTION.is_match(command) {
         return false;
     }
-    let Some(remaining) = strip_safe_heredoc_substitutions(command) else {
+
+    struct HeredocMatch<'a> {
+        start: usize,
+        operator_end: usize,
+        delimiter: &'a str,
+        is_dash: bool,
+    }
+    let mut safe_heredocs = Vec::new();
+    for captures in SAFE_HEREDOC_PATTERN.captures_iter(command) {
+        let heredoc = captures.get(0).expect("group 0 is the whole match");
+        if let Some(delimiter) = captures.get(2).or_else(|| captures.get(3)) {
+            safe_heredocs.push(HeredocMatch {
+                start: heredoc.start(),
+                operator_end: heredoc.end(),
+                delimiter: delimiter.as_str(),
+                is_dash: captures.get(1).is_some_and(|dash| dash.as_str() == "-"),
+            });
+        }
+    }
+    if safe_heredocs.is_empty() {
         return false;
-    };
+    }
+
+    // CC `:359-437`: the first line that closes the heredoc decides, as in
+    // bash.
+    let mut verified = Vec::new();
+    for HeredocMatch {
+        start,
+        operator_end,
+        delimiter,
+        is_dash,
+    } in safe_heredocs
+    {
+        let after_operator = &command[operator_end..];
+        let Some(open_line_end) = after_operator.find('\n') else {
+            return false;
+        };
+        if !after_operator[..open_line_end]
+            .chars()
+            .all(|character| matches!(character, ' ' | '\t'))
+        {
+            return false;
+        }
+
+        let body_start = operator_end + open_line_end + 1;
+        let body_lines = command[body_start..].split('\n').collect::<Vec<_>>();
+        let mut closing = None;
+        for (index, raw_line) in body_lines.iter().enumerate() {
+            let line = if is_dash {
+                raw_line.trim_start_matches('\t')
+            } else {
+                raw_line
+            };
+
+            // Form 1: the delimiter alone, `)` starting the next line.
+            if line == delimiter {
+                let Some(next_line) = body_lines.get(index + 1) else {
+                    return false;
+                };
+                let Some(paren) = CLOSE_PAREN_LINE_RE.captures(next_line) else {
+                    return false;
+                };
+                closing = Some((index + 1, paren[1].len()));
+                break;
+            }
+
+            // Form 2: `DELIM)` on one line.
+            if let Some(after_delim) = line.strip_prefix(delimiter) {
+                if let Some(paren) = CLOSE_PAREN_LINE_RE.captures(after_delim) {
+                    let tab_prefix = raw_line.len() - line.len();
+                    closing = Some((index, tab_prefix + delimiter.len() + paren[1].len()));
+                    break;
+                }
+                // CC `:421`: an early closure is ambiguous.
+                if after_delim.starts_with([')', '}', '`', '|', '&', ';', '(', '<', '>']) {
+                    return false;
+                }
+            }
+        }
+        let Some((close_paren_line_idx, close_paren_col_idx)) = closing else {
+            return false;
+        };
+
+        let mut end_pos = body_start;
+        for line in &body_lines[..close_paren_line_idx] {
+            end_pos += line.len() + 1;
+        }
+        end_pos += close_paren_col_idx + 1;
+        verified.push((start, end_pos));
+    }
+
+    // CC `:450-457`: a nested match is literal text in the outer body.
+    for (outer_index, &(outer_start, outer_end)) in verified.iter().enumerate() {
+        for (inner_index, &(inner_start, _)) in verified.iter().enumerate() {
+            if inner_index == outer_index {
+                continue;
+            }
+            if inner_start > outer_start && inner_start < outer_end {
+                return false;
+            }
+        }
+    }
+
+    // CC `:461-465`: back to front, so earlier indices stay valid.
+    let mut sorted_verified = verified.clone();
+    sorted_verified.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut remaining = command.to_string();
+    for (start, end) in sorted_verified {
+        remaining.replace_range(start..end, "");
+    }
+
+    // CC `:478-490`: the substitution must not be the command name.
+    if !remaining.js_trim().is_empty() {
+        let first_heredoc_start = verified
+            .iter()
+            .map(|(start, _)| *start)
+            .min()
+            .expect("verified is not empty");
+        if command[..first_heredoc_start].js_trim().is_empty() {
+            return false;
+        }
+    }
+
+    // CC `:500`: explicit ASCII space and tab, not `\s`.
+    static SAFE_REMAINDER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^[a-zA-Z0-9 \t"'.\-/_@=,:+~]*$"#).expect("valid safe heredoc remainder regex")
+    });
     if !SAFE_REMAINDER.is_match(&remaining) {
         return false;
     }
-    let start = command.find("$(cat").unwrap_or_default();
-    if !remaining.trim().is_empty() && command[..start].trim().is_empty() {
-        return false;
-    }
+
+    // CC `:510-511`.
     matches!(
         bash_command_is_safe_deprecated(&remaining),
         PermissionResult::Passthrough { .. }
     )
 }
 
+/// Maps to CC `validateSafeCommandSubstitution(context)`
+/// (`tools/BashTool/bashSecurity.ts:585-610`).
 fn validate_safe_command_substitution(context: &ValidationContext) -> PermissionResult {
-    if !context.original_command.contains("$(") || !context.original_command.contains("<<") {
+    if !HEREDOC_IN_SUBSTITUTION.is_match(&context.original_command) {
         return passthrough("No heredoc in substitution".to_string());
     }
-    if is_safe_heredoc_substitution(&context.original_command) {
+    if is_safe_heredoc(&context.original_command) {
         return PermissionResult::Allow {
             updated_input: Some(serde_json::json!({"command": context.original_command})),
             user_modified: None,
@@ -952,6 +1126,387 @@ mod tests {
             Some("printf %s ")
         );
         assert!(!has_safe_heredoc_substitution("$(cat <<EOF\n$(id)\nEOF\n)"));
+    }
+
+    /// CC `isSafeHeredoc` (`bashSecurity.ts:317-514`) seen through
+    /// `bashCommandIsSafe_DEPRECATED`: the first closing line decides
+    /// (`:384-425`), so a command between two delimiter lines is not safe;
+    /// the pattern is anchored on `$(cat[ \t]*<<` (`:324-325`); only `<<-`
+    /// strips tabs; nested ranges are rejected (`:450-457`); several
+    /// heredocs are stripped (`:461-465`); the remainder must not put the
+    /// substitution in command-name position (`:478-490`), must use the ASCII
+    /// character set (`:500`, so NBSP and emoji fail) and must pass every
+    /// validator (`:510`). Expected values are CC 2.1.88's
+    /// `bashCommandIsSafe_DEPRECATED` run under Bun.
+    #[test]
+    fn safe_heredoc_early_allow_matches_official() {
+        let cases = [
+            (
+                "echo \"$(cat <<'EOF'\nbody\nEOF\necho marker\nEOF\n)\"",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\necho marker\nEOF\n)\"",
+                "ask",
+                true,
+                "Git commit message contains command substitution patterns",
+            ),
+            (
+                "echo \"$(cat /etc/hosts <<'EOF'\nx\nEOF\n)\"",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF'\nhello\nEOF\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<'EOF'\nhello\nEOF)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<-'EOF'\n\thello\n\tEOF\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<-'EOF'\n\thello\n\tEOF)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<'EOF'\nhello\n\tEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<\\EOF\nhello\nEOF\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<''EOF''\nhello\nEOF\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat<<'EOF'\nhello\nEOF\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat \t<< \t'EOF'\nhello\nEOF\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<'EOF' ; ls\nhello\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF' \t\nhello\nEOF\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<'EOF'\nEOF;ls\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF'\nEOF|ls\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF'\nEOFX\nEOF\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<'EOF'\nEOF  )",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<'EOF'\nEOF\n  ) y",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<'A'\n$(cat <<'B'\nB\n)\nA\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'A'\na\nA\n) $(cat <<'B'\nb\nB\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "$(cat <<'EOF'\nchmod\nEOF\n) 777 x",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "$(cat <<'EOF'\nx\nEOF\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "  $(cat <<'EOF'\nx\nEOF\n)  ",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "printf %s $(cat <<'EOF'\nhello\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "zmodload zsh/system $(cat <<'EOF'\nx\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo \u{a0}$(cat <<'EOF'\nx\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF'\n😀\nEOF\n) ok",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo 😀 $(cat <<'EOF'\nx\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo \"$(cat <<'EOF'\nmsg\nEOF\n)\" && rm x",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF'\nx\n",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF'\nx\nEOF",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF'\nx\nEOF\nnot paren\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<EOF\nx\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF\nx\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'E-F'\nx\nE-F\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'é'\nx\né\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF'x\nx\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo x\n$(cat <<'EOF'\nx\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF'\nx\nEOF\n)\n",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<'EOF'\r\nx\r\nEOF\r\n)",
+                "ask",
+                true,
+                "Command contains carriage return (\\r) which shell-quote and bash tokenize differently",
+            ),
+            (
+                "echo $(cat <<'EOF'\nx\nEOF\n) $(cat <<'EOF'\ny\nEOF\n)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<'EOF'\nx\nEOF\n) ~/a:b,c=d+e@f",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<'EOF'\nx\nEOF\n)\t'q' \"r\"",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\"",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+            (
+                "echo $(cat <<-EOF\nx\nEOF\n)",
+                "ask",
+                true,
+                "Command contains $() command substitution",
+            ),
+            (
+                "echo $(cat <<- 'EOF'\n\t\tx\n\t\tEOF\n\t)",
+                "passthrough",
+                false,
+                "Safe command substitution: cat with quoted/escaped heredoc delimiter",
+            ),
+        ];
+        let outcome = |command: &str| match bash_command_is_safe_deprecated(command) {
+            PermissionResult::Ask {
+                message,
+                is_bash_security_check_for_misparsing,
+                ..
+            } => ("ask", is_bash_security_check_for_misparsing, message),
+            PermissionResult::Passthrough { message, .. } => ("passthrough", false, message),
+            other => ("other", false, format!("{other:?}")),
+        };
+        assert_eq!(
+            cases.map(|(command, _, _, _)| (command, outcome(command))),
+            cases.map(|(command, behavior, misparsing, message)| (
+                command,
+                (behavior, misparsing, message.to_string())
+            ))
+        );
+    }
+
+    /// CC `stripSafeHeredocSubstitutions` (`bashSecurity.ts:521-578`): an
+    /// escaped `\$(` is skipped (`:531`), the first line starting with the
+    /// delimiter ends the search whether or not it closes (`:568`), the end is
+    /// the first `)` from that line (`:555`, `:561`), and the ranges are cut
+    /// back to front without a nesting check, so a nested pair cuts with a
+    /// stale index. Indices are UTF-16 code units: the emoji rows check that
+    /// the stale cut lands where JS's does, and the last row that a cut
+    /// inside a surrogate pair leaves U+FFFD where JS leaves a lone
+    /// surrogate. Expected values are CC 2.1.88's
+    /// `stripSafeHeredocSubstitutions` run under Bun.
+    #[test]
+    fn strip_safe_heredoc_substitutions_matches_official() {
+        let cases = [
+            (
+                "echo \"$(cat <<'EOF'\nbody\nEOF\necho marker\nEOF\n)\"",
+                None,
+            ),
+            ("echo \"$(cat /etc/hosts <<'EOF'\nx\nEOF\n)\"", None),
+            ("echo $(cat <<'EOF'\nhello\nEOF\n)", Some("echo ")),
+            ("echo $(cat <<'EOF'\nhello\nEOF)", Some("echo ")),
+            ("echo $(cat <<-'EOF'\n\thello\n\tEOF\n)", Some("echo ")),
+            ("echo $(cat <<'EOF'\nhello\n\tEOF\n)", None),
+            ("echo \\$(cat <<'EOF'\nhello\nEOF\n)", None),
+            ("echo $(cat <<'EOF'\nEOFX\nEOF\n)", None),
+            ("echo $(cat <<'EOF'\nEOF )\n", Some("echo \n")),
+            ("echo $(cat <<'EOF'\nEOF\n  ) y", Some("echo  y")),
+            ("echo $(cat <<'EOF'\nEOF\nnot paren\n) y", None),
+            ("echo $(cat <<'EOF' ; ls\nhello\nEOF\n)", None),
+            (
+                "echo $(cat <<'A'\n$(cat <<'B'\nB\n)\nA\n) tail",
+                Some("echo "),
+            ),
+            (
+                "echo $(cat <<'A'\n$(cat <<'B'\nB\n)\nA\n) 😀😀 tail more text here",
+                Some("echo  text here"),
+            ),
+            (
+                "echo 😀 $(cat <<'A'\n😀$(cat <<'B'\nB\n)\nA\n) 😀😀😀 tail more text here to slice",
+                Some("echo 😀 re text here to slice"),
+            ),
+            (
+                "echo $(cat <<'A'\na\nA\n) mid $(cat <<'B'\nb\nB\n) end",
+                Some("echo  mid  end"),
+            ),
+            (
+                "echo 😀 $(cat <<'EOF'\nx\nEOF\n) 😀 tail",
+                Some("echo 😀  😀 tail"),
+            ),
+            ("x $(cat <<'EOF'\n\tEOF\n)", None),
+            ("x $(cat <<-'EOF'\n\tEOF\n)", Some("x ")),
+            ("x $(cat <<'EOF'\nEOF\n", None),
+            ("x $(cat <<'EOF'\nfoo\n", None),
+            ("x $(cat <<'EOF'\nEOF\t)\n)", Some("x \n)")),
+            ("x $(cat <<EOF\nEOF\n)", None),
+            ("no heredoc here", None),
+            ("x $(\ncat <<'EOF'\nEOF\n)", None),
+            (
+                "echo $(cat <<'A'\n$(cat <<'B'\nB\n)\nA\n)😀😀😀😀😀😀😀😀😀😀😀😀 end",
+                Some("echo \u{fffd}😀😀😀😀 end"),
+            ),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, strip_safe_heredoc_substitutions(command))),
+            cases.map(|(command, stripped)| (command, stripped.map(str::to_string)))
+        );
     }
 
     #[test]

@@ -348,10 +348,26 @@ fn entry_operator(entry: Option<&ParseEntry>, operator: &str) -> bool {
     matches!(entry, Some(ParseEntry::Operator(value)) if value == operator)
 }
 
+/// CC `/^\d+$/.test(value)`, JS `\d` being ASCII.
+fn is_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// CC `handleRedirection`'s local `isFileDescriptor` (`commands.ts:869-870`)
+/// and `handleFileDescriptorRedirection`'s `isFdTarget` (`:1107`): the word is
+/// trimmed first.
 fn is_file_descriptor(entry: Option<&ParseEntry>) -> bool {
-    entry_string(entry).is_some_and(|value| {
-        !value.is_empty() && value.chars().all(|character| character.is_ascii_digit())
-    })
+    entry_string(entry).is_some_and(|value| is_digits(value.js_trim()))
+}
+
+/// JS truthiness of a shell-quote entry, as CC tests it (`commands.ts:735`,
+/// `:1133`): a missing entry and the empty word are falsy.
+fn is_truthy_entry(entry: Option<&ParseEntry>) -> bool {
+    match entry {
+        None => false,
+        Some(ParseEntry::String(value)) => !value.is_empty(),
+        Some(_) => true,
+    }
 }
 
 fn is_simple_target(entry: Option<&ParseEntry>) -> Option<&str> {
@@ -384,6 +400,7 @@ fn push_redirection(
     });
 }
 
+/// Maps to CC `handleFileDescriptorRedirection(...)` (`commands.ts:1093-1140`).
 fn handle_file_descriptor_redirection(
     fd: &str,
     operator: &str,
@@ -394,8 +411,7 @@ fn handle_file_descriptor_redirection(
 ) -> (usize, bool) {
     let is_stdout = fd == "1";
     let simple_target = is_simple_target(target);
-    let is_file_target = simple_target
-        .is_some_and(|target| !target.chars().all(|character| character.is_ascii_digit()));
+    let is_file_target = simple_target.is_some_and(|target| !is_digits(target));
     let is_fd_target = is_file_descriptor(target);
     let _ = kept.pop();
 
@@ -413,8 +429,9 @@ fn handle_file_descriptor_redirection(
     }
     if !is_stdout {
         kept.push(ParseEntry::String(format!("{fd}{operator}")));
-        if let Some(ParseEntry::String(target)) = target {
-            kept.push(ParseEntry::String(target.clone()));
+        // CC `:1133` `if (target)`: any entry but the empty word.
+        if let Some(target) = target.filter(|target| is_truthy_entry(Some(target))) {
+            kept.push(target.clone());
             return (1, false);
         }
     }
@@ -427,6 +444,7 @@ fn non_history_bang_target(value: &str) -> Option<&str> {
     (!matches!(first, '!' | '-' | '?') && !first.is_ascii_digit()).then_some(target)
 }
 
+/// Maps to CC `handleRedirection(...)` (`commands.ts:860-1091`).
 fn handle_redirection(
     parts: &[ParseEntry],
     index: usize,
@@ -447,7 +465,10 @@ fn handle_redirection(
 
     if !operator.is_empty() {
         if is_file_descriptor(previous) {
-            let fd = entry_string(previous).expect("descriptor checked");
+            // CC `prev.trim()` (`:881`, `:896`, `:932`, `:941`).
+            let fd = entry_string(previous)
+                .expect("descriptor checked")
+                .js_trim();
             if entry_string(next) == Some("!") && is_simple_target(next_next).is_some() {
                 return handle_file_descriptor_redirection(
                     fd,
@@ -586,8 +607,41 @@ fn handle_redirection(
     (0, false)
 }
 
-fn detect_command_substitution(previous: Option<&ParseEntry>) -> bool {
-    entry_string(previous).is_some_and(|value| value == "$" || value.ends_with('$'))
+/// Maps to CC `detectCommandSubstitution(prev, kept, index)`
+/// (`utils/bash/commands.ts:1143-1168`): `x$(…)` is a substitution only when
+/// a word follows its `)` directly.
+fn detect_command_substitution(
+    previous: Option<&ParseEntry>,
+    kept: &[ParseEntry],
+    index: usize,
+) -> bool {
+    let Some(previous) = entry_string(previous).filter(|previous| !previous.is_empty()) else {
+        return false;
+    };
+    if previous == "$" {
+        return true;
+    }
+    if previous.ends_with('$') {
+        if previous.contains('=') && previous.ends_with("=$") {
+            return true;
+        }
+        let mut depth = 1usize;
+        let mut cursor = index + 1;
+        while cursor < kept.len() && depth > 0 {
+            if entry_operator(kept.get(cursor), "(") {
+                depth += 1;
+            }
+            if entry_operator(kept.get(cursor), ")") {
+                depth -= 1;
+                if depth == 0 {
+                    return entry_string(kept.get(cursor + 1))
+                        .is_some_and(|after| !after.is_empty() && !after.starts_with(' '));
+                }
+            }
+            cursor += 1;
+        }
+    }
+    false
 }
 
 /// Maps to CC `needsQuoting` (`utils/bash/commands.ts:1171-1187`); the
@@ -612,6 +666,8 @@ fn add_token(result: &mut String, token: &str, no_space: bool) {
     result.push_str(token);
 }
 
+/// Maps to CC `reconstructCommand(kept, originalCmd)`
+/// (`utils/bash/commands.ts:1195-1339`).
 fn reconstruct_command(kept: &[ParseEntry], original_command: &str) -> String {
     if kept.is_empty() {
         return original_command.to_string();
@@ -644,36 +700,52 @@ fn reconstruct_command(kept: &[ParseEntry], original_command: &str) -> String {
             }
             ParseEntry::Glob(pattern) => add_token(&mut result, pattern, false),
             ParseEntry::Comment(_) => {}
-            ParseEntry::Operator(operator) if operator == ">&" => {
-                if is_file_descriptor(previous) && is_file_descriptor(next) {
-                    let previous = entry_string(previous).expect("descriptor checked");
-                    let next = entry_string(next).expect("descriptor checked");
-                    if let Some(position) = result.rfind(previous) {
-                        result.truncate(position);
-                        result.push_str(previous);
-                        result.push_str(operator);
-                        result.push_str(next);
-                    }
-                    index += 1;
+            // CC `:1254-1266`: `/^\d+$/` without the trim of
+            // `isFileDescriptor`.
+            ParseEntry::Operator(operator)
+                if operator == ">&"
+                    && entry_string(previous).is_some_and(is_digits)
+                    && entry_string(next).is_some_and(is_digits) =>
+            {
+                let previous = entry_string(previous).expect("descriptor checked");
+                let next = entry_string(next).expect("descriptor checked");
+                if let Some(position) = result.rfind(previous) {
+                    result.truncate(position);
+                    result.push_str(previous);
+                    result.push_str(operator);
+                    result.push_str(next);
                 }
+                index += 1;
             }
-            ParseEntry::Operator(operator) if operator == "<" && entry_operator(next, "<") => {
-                if let Some(delimiter) = entry_string(kept.get(index + 2)) {
-                    add_token(&mut result, delimiter, false);
-                    index += 2;
-                }
+            // CC `:1269-1276`: without a delimiter word, `<` falls through to
+            // the operator list below.
+            ParseEntry::Operator(operator)
+                if operator == "<"
+                    && entry_operator(next, "<")
+                    && entry_string(kept.get(index + 2)).is_some_and(|word| !word.is_empty()) =>
+            {
+                let delimiter = entry_string(kept.get(index + 2)).expect("delimiter checked");
+                add_token(&mut result, delimiter, false);
+                index += 2;
             }
             ParseEntry::Operator(operator) if operator == "<<<" => {
                 add_token(&mut result, operator, false)
             }
             ParseEntry::Operator(operator) if operator == "(" => {
-                let is_command_substitution = detect_command_substitution(previous);
+                let is_command_substitution = detect_command_substitution(previous, kept, index);
                 if is_command_substitution || command_substitution_depth > 0 {
                     command_substitution_depth += 1;
                     if result.ends_with(' ') {
                         let _ = result.pop();
                     }
                     result.push('(');
+                } else if result.ends_with('$') {
+                    if detect_command_substitution(previous, kept, index) {
+                        command_substitution_depth += 1;
+                        result.push('(');
+                    } else {
+                        add_token(&mut result, "(", false);
+                    }
                 } else {
                     let no_space = result.ends_with("<(") || result.ends_with('(');
                     add_token(&mut result, "(", no_space);
@@ -711,7 +783,11 @@ fn reconstruct_command(kept: &[ParseEntry], original_command: &str) -> String {
     }
 }
 
-/// Maps to CC `extractOutputRedirections(cmd)`.
+/// Maps to CC `extractOutputRedirections(cmd)` (`utils/bash/commands.ts:634-790`).
+/// The command it gives back is rebuilt from shell-quote words
+/// (`reconstructCommand`), so quotes and escapes are gone whether or not there
+/// was a redirection; on a parse failure it is `cmd` unchanged, flagged
+/// dangerous.
 pub fn extract_output_redirections(command: &str) -> ExtractOutputRedirectionsResult {
     let extraction = super::heredoc::extract_heredocs(command, false);
     let processed = join_continuation_lines(&extraction.processed_command);
@@ -752,6 +828,11 @@ pub fn extract_output_redirections(command: &str) -> ExtractOutputRedirectionsRe
     let mut index = 0usize;
     while index < parts.len() {
         let part = &parts[index];
+        // CC `:735` `if (!part) continue`: the empty word is dropped.
+        if !is_truthy_entry(Some(part)) {
+            index += 1;
+            continue;
+        }
         if (entry_operator(Some(part), "(") || entry_operator(Some(part), ")"))
             && redirected_subshells.contains(&index)
         {
@@ -1190,6 +1271,166 @@ mod tests {
             "cat <<'EOF'\n$HOME > hidden\nEOF"
         );
         assert_eq!(heredoc.redirections[0].target, "out");
+    }
+
+    /// CC `extractOutputRedirections` (`commands.ts:634-790`) rebuilds the
+    /// command from shell-quote words, so quotes and escapes are gone
+    /// (`'rm'` is `rm`), with or without a redirection. It skips empty words
+    /// (`:735`), reads a descriptor after `trim()` (`:869-870`, `:1107`),
+    /// keeps whatever entry follows an unhandled descriptor redirection
+    /// (`:1131-1137`), keeps `<` when no delimiter follows `< <`
+    /// (`:1269-1276`, `:1333`), and spaces `x$(…)` apart unless text follows
+    /// the `)` (`detectCommandSubstitution`, `:1143-1168`). Expected values are
+    /// CC 2.1.88's `extractOutputRedirections` run under Bun.
+    #[test]
+    fn extract_output_redirections_rebuilds_words_as_official() {
+        let cases: [(&str, &str, Vec<(&str, &str)>, bool); 39] = [
+            ("'rm' -rf x", "rm -rf x", vec![], false),
+            ("r''m -rf x", "rm -rf x", vec![], false),
+            ("\"rm\" -rf x", "rm -rf x", vec![], false),
+            ("r\\m -rf x", "rm -rf x", vec![], false),
+            ("git 'push' origin", "git push origin", vec![], false),
+            (
+                "echo hi && 'rm' -rf x",
+                "echo hi && rm -rf x",
+                vec![],
+                false,
+            ),
+            ("echo '' x", "echo x", vec![], false),
+            ("echo '' x > out", "echo x", vec![("out", ">")], false),
+            ("echo x$(date)", "echo x$ (date)", vec![], false),
+            (
+                "echo x$(date) > out",
+                "echo x$ (date)",
+                vec![("out", ">")],
+                false,
+            ),
+            (
+                "echo $(date) > out",
+                "echo $(date)",
+                vec![("out", ">")],
+                false,
+            ),
+            ("a=$(date) > out", "a=$(date)", vec![("out", ">")], false),
+            (
+                "echo x$(date)y > out",
+                "echo x$(date)y",
+                vec![("out", ">")],
+                false,
+            ),
+            ("cat < < ''", "cat < <", vec![], false),
+            ("cat < < '' > out", "cat < <", vec![("out", ">")], false),
+            ("echo x 2> ;", "echo x 2> ;", vec![], false),
+            ("echo x 2> ''", "echo x 2> >", vec![], false),
+            (
+                "echo x 2> '' > out",
+                "echo x 2> >",
+                vec![("out", ">")],
+                false,
+            ),
+            ("echo ' 2'> out", "echo 2> out", vec![("out", ">")], false),
+            (
+                "echo x ' 2'>&1 > out",
+                "echo x ' 2'",
+                vec![("out", ">")],
+                false,
+            ),
+            ("echo x ' 2'>&1", "echo x ' 2' 1", vec![], false),
+            (
+                "echo \"a b\" > out",
+                "echo 'a b'",
+                vec![("out", ">")],
+                false,
+            ),
+            (
+                "echo \"a;b\" > out",
+                "echo \"a;b\"",
+                vec![("out", ">")],
+                false,
+            ),
+            ("echo > out", "echo", vec![("out", ">")], false),
+            ("> out", "> out", vec![("out", ">")], false),
+            (
+                "echo hi > /dev/null",
+                "echo hi",
+                vec![("/dev/null", ">")],
+                false,
+            ),
+            ("echo x 2>&1", "echo x 2>&1", vec![], false),
+            (
+                "echo x 2>err >out",
+                "echo x 2> err",
+                vec![("err", ">"), ("out", ">")],
+                false,
+            ),
+            ("echo 'a  b'", "echo 'a  b'", vec![], false),
+            (
+                "grep foo file.txt > out.txt",
+                "grep foo file.txt",
+                vec![("out.txt", ">")],
+                false,
+            ),
+            ("echo é😀 > out", "echo é😀", vec![("out", ">")], false),
+            (
+                "echo x >> out 2>> err",
+                "echo x 2>> err",
+                vec![("out", ">>"), ("err", ">>")],
+                false,
+            ),
+            ("(echo hi) > out", "echo hi", vec![("out", ">")], false),
+            (
+                "echo x > out; echo y",
+                "echo x ; echo y",
+                vec![("out", ">")],
+                false,
+            ),
+            (
+                "cat <<'EOF' > out\nhi\nEOF",
+                "cat <<'EOF'\nhi\nEOF",
+                vec![("out", ">")],
+                false,
+            ),
+            (
+                "echo 'it'\"'\"'s' > out",
+                "echo it's",
+                vec![("out", ">")],
+                false,
+            ),
+            ("echo a\\ b > out", "echo 'a b'", vec![("out", ">")], false),
+            ("echo ${", "echo ${", vec![], true),
+            ("echo \\\n > out", "echo", vec![("out", ">")], false),
+        ];
+        let actual = cases
+            .iter()
+            .map(|(command, ..)| {
+                let extracted = extract_output_redirections(command);
+                (
+                    *command,
+                    extracted.command_without_redirections,
+                    extracted
+                        .redirections
+                        .into_iter()
+                        .map(|redirection| (redirection.target, redirection.operator))
+                        .collect::<Vec<_>>(),
+                    extracted.has_dangerous_redirection,
+                )
+            })
+            .collect::<Vec<_>>();
+        let expected = cases
+            .iter()
+            .map(|(command, rebuilt, redirections, dangerous)| {
+                (
+                    *command,
+                    rebuilt.to_string(),
+                    redirections
+                        .iter()
+                        .map(|(target, operator)| (target.to_string(), operator.to_string()))
+                        .collect::<Vec<_>>(),
+                    *dangerous,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
     }
 
     #[test]

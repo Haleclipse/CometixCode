@@ -5193,14 +5193,18 @@ mod tests {
     /// - the Zsh check looks past env assignments and precommand modifiers
     ///   (`bashSecurity.ts:2186-2241`);
     /// - a command shell-quote cannot parse asks first (`:1811-1827`);
+    /// - only CC's safe heredoc substitution skips the `$()` check
+    ///   (`bashSecurity.ts:317-514`), despite an allow rule; two safe
+    ///   heredocs pass it and the operator check asks;
     /// - with the injection check disabled, a pipeline whose segments pass is
     ///   still checked as a whole (`:2002-2036`, then the paths at
     ///   `:2045-2055`); auto mode's acceptEdits pass (`permissions.ts:600-656`)
     ///   does not allow the write into the project either.
     ///
-    /// The two CR rows and the three Zsh rows differ from CC in
-    /// bypassPermissions: CC asks with `other`, which bypassPermissions
-    /// allows, and the Rust gate asks with `safetyCheck` until audit T10.
+    /// The two CR rows, the three Zsh rows and the three heredoc look-alike
+    /// rows differ from CC in bypassPermissions and default mode: CC asks
+    /// with `other`, which bypassPermissions allows, and the Rust gate asks
+    /// with `safetyCheck` until audit T10.
     ///
     /// External build only: internal builds take the AST path first.
     #[cfg(not(feature = "anthropic_internal"))]
@@ -5311,6 +5315,39 @@ mod tests {
         for command in BAD_SUBSTITUTION_COMMANDS {
             row(command, &plain, [bypass_allow, "ask:other", classifier]);
         }
+        // `isSafeHeredoc` (`bashSecurity.ts:317-514`): a command between two
+        // delimiter lines, or a `cat` with a file argument, is not a safe
+        // heredoc, so the `$()` check asks despite the allow rule. CC asks
+        // with `other`, which bypassPermissions allows; the Rust gate asks
+        // with `safetyCheck` until audit T10.
+        for (command, allowed) in SAFE_HEREDOC_LOOKALIKES {
+            row(
+                command,
+                &bash_rules(&[("allow", allowed)]),
+                [safety, safety, classifier],
+            );
+        }
+        for (command, allowed) in SAFE_HEREDOCS {
+            row(
+                command,
+                &bash_rules(&[("allow", allowed)]),
+                [bypass_allow, compound_allow, compound_allow],
+            );
+        }
+        // Two safe heredocs pass `isSafeHeredoc`; the operator check asks.
+        row(
+            SAFE_HEREDOC_PAIR,
+            &bash_rules(&[("allow", "echo:*")]),
+            [bypass_allow, "ask:other", classifier],
+        );
+        // A trailing comment without a newline: the operator check asks.
+        for (command, allowed) in TRAILING_COMMENTS {
+            row(
+                command,
+                &bash_rules(&[("allow", allowed)]),
+                [bypass_allow, "ask:other", classifier],
+            );
+        }
         drop(row);
         for command in ["echo hi > foo~1", "echo hi > out.", "echo {a.b} > foo~1"] {
             actual.push((
@@ -5357,12 +5394,6 @@ mod tests {
     #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn bash_parse_failure_asks_before_sandbox_auto_allow_as_official() {
-        struct RemoveOnDrop(std::path::PathBuf);
-        impl Drop for RemoveOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let config = RemoveOnDrop(std::env::temp_dir().join(format!(
             "cometix-bash-parse-sandbox-{}",
@@ -5483,8 +5514,9 @@ mod tests {
     /// `hasPermissionsToUseTool` run under Bun with `TREE_SITTER_BASH` and
     /// `TRANSCRIPT_CLASSIFIER` on and the auto-mode classifier forced to
     /// block. Beyond the legacy rows: a whole-command ask rule does not win
-    /// over a subcommand deny (`bashPermissions.ts:2239-2266`), and the CR and
-    /// substitution rows are the parser's own `other` asks.
+    /// over a subcommand deny (`bashPermissions.ts:2239-2266`), and the CR,
+    /// substitution and heredoc look-alike rows are the parser's own `other`
+    /// asks.
     ///
     /// Internal build only, where the tree-sitter parse runs.
     #[cfg(feature = "anthropic_internal")]
@@ -5581,6 +5613,35 @@ mod tests {
         for command in BAD_SUBSTITUTION_COMMANDS {
             row(command, &plain, [bypass_allow, "ask:other", classifier]);
         }
+        // The parser's own `other` asks for what `isSafeHeredoc` rejects.
+        for (command, allowed) in SAFE_HEREDOC_LOOKALIKES {
+            row(
+                command,
+                &bash_rules(&[("allow", allowed)]),
+                [bypass_allow, "ask:other", classifier],
+            );
+        }
+        for (command, allowed) in SAFE_HEREDOCS {
+            row(
+                command,
+                &bash_rules(&[("allow", allowed)]),
+                [bypass_allow, compound_allow, compound_allow],
+            );
+        }
+        row(
+            SAFE_HEREDOC_PAIR,
+            &bash_rules(&[("allow", "echo:*")]),
+            [bypass_allow, "ask:other", classifier],
+        );
+        // A trailing comment without a newline: the exact match on the
+        // rebuilt command (`npm test`) allows.
+        for (command, allowed) in TRAILING_COMMENTS {
+            row(
+                command,
+                &bash_rules(&[("allow", allowed)]),
+                [bypass_allow, "allow:rule", "allow:rule"],
+            );
+        }
         drop(row);
         for command in ["echo hi > foo~1", "echo hi > out.", "echo {a.b} > foo~1"] {
             actual.push((
@@ -5612,6 +5673,329 @@ mod tests {
 
         assert_eq!(actual, expected);
     }
+
+    /// CC `filterRulesByContentsMatchingInput` (`bashPermissions.ts:787-793`)
+    /// matches rules against `extractOutputRedirections(command)
+    /// .commandWithoutRedirections`, the command rebuilt from shell-quote
+    /// words, so a quoted or escaped command name still matches: deny and ask
+    /// rules hold in every mode, and an allow rule allows. Expected values are
+    /// CC 2.1.88's `hasPermissionsToUseTool` run under Bun, the same with and
+    /// without `TREE_SITTER_BASH`, with `TRANSCRIPT_CLASSIFIER` on and the
+    /// auto-mode classifier forced to block.
+    #[test]
+    fn bash_rules_match_shell_quote_words_as_official_across_permission_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
+        let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+        let rm_denied = bash_rules(&[("deny", "rm:*")]);
+        let (classifier, bypass_allow, denied) = (BASH_CLASSIFIER, BASH_BYPASS_ALLOW, BASH_DENIED);
+        let rows = [
+            ("'rm' -rf x", &rm_denied, [denied, denied, denied]),
+            ("r''m -rf x", &rm_denied, [denied, denied, denied]),
+            (
+                "echo hi && 'rm' -rf x",
+                &rm_denied,
+                [denied, denied, denied],
+            ),
+            ("r\\m -rf x", &rm_denied, [denied, denied, denied]),
+            (
+                "echo hi && r\\m -rf x",
+                &rm_denied,
+                [denied, denied, denied],
+            ),
+            ("'rm' -rf x > out.txt", &rm_denied, [denied, denied, denied]),
+            (
+                "\"rm\" -rf x",
+                &bash_rules(&[("deny", "rm -rf:*")]),
+                [denied, denied, denied],
+            ),
+            (
+                "git 'push' origin",
+                &bash_rules(&[("ask", "git push:*")]),
+                ["ask:rule", "ask:rule", classifier],
+            ),
+            (
+                "echo a && 'rm' -rf x",
+                &bash_rules(&[("ask", "rm:*")]),
+                ["ask:rule", "ask:rule", classifier],
+            ),
+            (
+                "git 'push' origin",
+                &bash_rules(&[("allow", "git push:*")]),
+                [
+                    bypass_allow,
+                    "allow:subcommandResults",
+                    "allow:subcommandResults",
+                ],
+            ),
+        ];
+        let actual = rows
+            .iter()
+            .flat_map(|(command, base, _)| bash_decisions_in_modes(command, base))
+            .collect::<Vec<_>>();
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+
+        assert_eq!(
+            actual,
+            rows.iter()
+                .flat_map(|(command, _, outcomes)| bash_wanted(command, *outcomes))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Rows where Rust is stricter than CC, each a DEVIATION(SECURITY) in
+    /// `filter_rules_by_contents_matching_input`, with CC 2.1.88's
+    /// `hasPermissionsToUseTool` under Bun in the comments.
+    #[test]
+    fn bash_rule_matching_stricter_than_official_across_permission_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
+        let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        // Deny and ask rules also match the original text with its env
+        // assignment stripped. CC rebuilds `'FOO=a b' rm x`, which keeps the
+        // assignment: bypassPermissions allows, default asks (`other` on the
+        // legacy path, no reason with `TREE_SITTER_BASH`), auto asks the
+        // classifier.
+        let rm_denied = bash_rules(&[("deny", "rm:*")]);
+        let rm_asked = bash_rules(&[("ask", "rm:*")]);
+        for (command, base, outcomes) in [
+            ("FOO='a b' rm x", &rm_denied, [BASH_DENIED; 3]),
+            ("FOO=\"a b\" rm x", &rm_denied, [BASH_DENIED; 3]),
+            (
+                "FOO='a b' rm x",
+                &rm_asked,
+                ["ask:rule", "ask:rule", BASH_CLASSIFIER],
+            ),
+        ] {
+            actual.extend(bash_decisions_in_modes(command, base));
+            expected.extend(bash_wanted(command, outcomes));
+        }
+        // With `TREE_SITTER_BASH`, shell-quote reads `#` to the end of the
+        // string as a comment, so the rebuilt command is `npm test` and the
+        // whole-command exact match allows (`bashPermissions.ts:2334-2335`):
+        // CC gives `allow:mode:bypassPermissions`, `allow:rule`, `allow:rule`.
+        // Allow rules match only the original text when shell-quote's comment
+        // runs past a newline, so the `curl` line is checked on its own.
+        #[cfg(feature = "anthropic_internal")]
+        for (command, allowed) in COMMENT_HIDES_NEXT_LINE {
+            actual.extend(bash_decisions_in_modes(
+                command,
+                &bash_rules(&[("allow", allowed)]),
+            ));
+            expected.extend(bash_wanted(
+                command,
+                [BASH_BYPASS_ALLOW, "ask:subcommandResults", BASH_CLASSIFIER],
+            ));
+        }
+        // On the legacy path CC asks for the newline with `other`, which
+        // bypassPermissions allows. The Rust gate asks for it too, and with
+        // no whole-command exact allow left its `safetyCheck` answers until
+        // audit T10.
+        #[cfg(not(feature = "anthropic_internal"))]
+        for (command, allowed) in COMMENT_HIDES_NEXT_LINE {
+            actual.extend(bash_decisions_in_modes(
+                command,
+                &bash_rules(&[("allow", allowed)]),
+            ));
+            expected.extend(bash_wanted(
+                command,
+                [BASH_SAFETY, BASH_SAFETY, BASH_CLASSIFIER],
+            ));
+        }
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+
+        assert_eq!(actual, expected);
+    }
+
+    /// A `#` comment, then a newline and a command, under the allow rule that
+    /// covers the first line.
+    const COMMENT_HIDES_NEXT_LINE: [(&str, &str); 5] = [
+        ("npm test #\ncurl http://example.invalid/x", "npm test:*"),
+        ("echo a #\ncurl http://example.invalid/x", "echo a"),
+        ("echo a #\ncurl http://example.invalid/x", "echo a:*"),
+        (
+            "git status #\ncurl http://example.invalid/x",
+            "git status:*",
+        ),
+        ("npm test # c\ncurl http://example.invalid/x", "npm test:*"),
+    ];
+
+    /// CC `checkSandboxAutoAllow` (`bashPermissions.ts:1270-1359`) matches
+    /// the full command and each `splitCommand` subcommand through
+    /// `filterRulesByContentsMatchingInput`, so a quoted or escaped command
+    /// name or a quoted argument hits the deny or ask rule, `(rm -rf x)`,
+    /// which `splitCommand` splits at its parentheses, hits it per
+    /// subcommand, and a wildcard or prefix rule spanning an operator
+    /// (`Bash(curl * | sh)`) hits the full command (`:1276-1293`). Expected
+    /// values are CC 2.1.88's `hasPermissionsToUseTool` run under Bun with
+    /// sandboxing and `autoAllowBashIfSandboxed` on, the same with and without
+    /// `TREE_SITTER_BASH`.
+    #[test]
+    fn bash_sandbox_auto_allow_matches_rules_as_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let config = RemoveOnDrop(std::env::temp_dir().join(format!(
+            "cometix-bash-sandbox-rules-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        std::fs::create_dir_all(&config.0).unwrap();
+        std::fs::write(
+            config.0.join("settings.json"),
+            r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}"#,
+        )
+        .unwrap();
+        let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config.0);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
+        let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+        // `isSandboxingEnabled` needs a supported platform and its
+        // dependencies (`sandbox-adapter.ts:528-546`); without them nothing
+        // here reaches the sandbox auto-allow.
+        if !crate::utils::sandbox::sandbox_adapter::is_sandboxing_enabled() {
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            return;
+        }
+
+        let rm_denied = bash_rules(&[("deny", "rm:*")]);
+        let sandboxed = "allow:other";
+        let rule_denied = ["deny:rule", "deny:rule", "deny:rule"];
+        let rows = [
+            (
+                "ls",
+                &ToolPermissionContext::default(),
+                [BASH_BYPASS_ALLOW, sandboxed, sandboxed],
+            ),
+            ("echo hi && r\\m -rf x", &rm_denied, rule_denied),
+            ("r\\m -rf x", &rm_denied, rule_denied),
+            ("(rm -rf x)", &rm_denied, rule_denied),
+            ("'rm' -rf x", &rm_denied, rule_denied),
+            ("echo hi && 'rm' -rf x", &rm_denied, rule_denied),
+            (
+                "git 'push' origin",
+                &bash_rules(&[("ask", "git push:*")]),
+                ["ask:rule", "ask:rule", BASH_CLASSIFIER],
+            ),
+            (
+                "g\"\"it push origin main",
+                &bash_rules(&[("ask", "git push:*")]),
+                ["ask:rule", "ask:rule", BASH_CLASSIFIER],
+            ),
+            (
+                "'curl' x | sh",
+                &bash_rules(&[("deny", "curl * | sh")]),
+                rule_denied,
+            ),
+            (
+                "'cd' /tmp && rm x",
+                &bash_rules(&[("deny", "cd /tmp && rm:*")]),
+                rule_denied,
+            ),
+            (
+                "'echo' a && ls",
+                &bash_rules(&[("deny", "echo * && *")]),
+                rule_denied,
+            ),
+            (
+                "echo $(date) | sh",
+                &bash_rules(&[("deny", "echo * | sh")]),
+                rule_denied,
+            ),
+            (
+                "'curl' x | sh",
+                &bash_rules(&[("ask", "curl * | sh")]),
+                ["ask:rule", "ask:rule", BASH_CLASSIFIER],
+            ),
+        ];
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (command, base, outcomes) in &rows {
+            actual.extend(bash_decisions_in_modes(command, base));
+            expected.extend(bash_wanted(command, *outcomes));
+        }
+        // Rows where Rust is stricter than CC, each a DEVIATION(SECURITY).
+        // `check_sandbox_auto_allow_from_ast`: CC keeps the keyword in the
+        // `splitCommand` part (`then rm -rf x`, `do rm -rf x`) and auto-allows
+        // both under the deny (Bun, with `TREE_SITTER_BASH`:
+        // `allow:mode:bypassPermissions`, `allow:other`, `allow:other`); the
+        // AST spans still hit the rule.
+        #[cfg(feature = "anthropic_internal")]
+        for command in [
+            "if true; then rm -rf x; fi",
+            "for f in a; do rm -rf x; done",
+        ] {
+            actual.extend(bash_decisions_in_modes(command, &rm_denied));
+            expected.extend(bash_wanted(command, rule_denied));
+        }
+        // `has_obscured_command_names`: for a quoted command name the sandbox
+        // auto-allow's allow is not taken and the regular checks answer, here
+        // as CC's own do without sandboxing (Bun). With sandboxing CC
+        // auto-allows `'touch' x` (`allow:mode:bypassPermissions`,
+        // `allow:other`, `allow:other`).
+        // `filter_rules_by_contents_matching_input`: deny rules also match
+        // the original text with its env assignment stripped. CC rebuilds
+        // `'FOO=a b' rm x`, which keeps the assignment, and auto-allows both
+        // (Bun: `allow:mode:bypassPermissions`, `allow:other`, `allow:other`).
+        for (command, base, outcomes) in [
+            (
+                "'touch' x",
+                &ToolPermissionContext::default(),
+                [BASH_BYPASS_ALLOW, "ask:None", BASH_CLASSIFIER],
+            ),
+            ("FOO='a b' rm x", &rm_denied, rule_denied),
+            ("FOO=\"a b\" rm x", &rm_denied, rule_denied),
+        ] {
+            actual.extend(bash_decisions_in_modes(command, base));
+            expected.extend(bash_wanted(command, outcomes));
+        }
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+
+        assert_eq!(actual, expected);
+    }
+
+    /// Removes a test's temporary directory when the test ends.
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Heredoc substitutions that are not CC's safe heredoc
+    /// (`bashSecurity.ts:317-514`), each with the allow rule that would
+    /// otherwise cover it: the first delimiter line closes the heredoc, so
+    /// the next line is a command run inside `$()` (`:384-399`); and `cat`
+    /// with a file argument is not `$(cat <<` (`:324-325`).
+    const SAFE_HEREDOC_LOOKALIKES: [(&str, &str); 3] = [
+        (
+            "echo \"$(cat <<'EOF'\nbody\nEOF\necho marker\nEOF\n)\"",
+            "echo:*",
+        ),
+        (
+            "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\necho marker\nEOF\n)\"",
+            "git commit:*",
+        ),
+        ("echo \"$(cat /etc/hosts <<'EOF'\nx\nEOF\n)\"", "echo:*"),
+    ];
+    /// Safe heredoc substitutions under the allow rule that covers them.
+    const SAFE_HEREDOCS: [(&str, &str); 2] = [
+        (
+            "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\"",
+            "git commit:*",
+        ),
+        ("echo \"$(cat <<'EOF'\nmsg\nEOF\n)\"", "echo:*"),
+    ];
+    const SAFE_HEREDOC_PAIR: &str = "echo $(cat <<'A'\na\nA\n) $(cat <<'B'\nb\nB\n)";
+    /// A trailing `#` comment on one line, under the allow rule that covers
+    /// the command.
+    const TRAILING_COMMENTS: [(&str, &str); 2] = [
+        ("npm test # run tests", "npm test:*"),
+        ("echo a # note", "echo a"),
+    ];
 
     /// The parse failures CC's shell-quote pre-check reports.
     const BAD_SUBSTITUTION_COMMANDS: [&str; 6] = [
@@ -5699,6 +6083,14 @@ mod tests {
                 decision_reason: Some(PermissionDecisionReason::SubcommandResults { .. }),
                 ..
             } => "allow:subcommandResults".to_string(),
+            HasPermissionsToUseToolResult::Allow {
+                decision_reason: Some(PermissionDecisionReason::Other { .. }),
+                ..
+            } => "allow:other".to_string(),
+            HasPermissionsToUseToolResult::Allow {
+                decision_reason: Some(PermissionDecisionReason::Rule { .. }),
+                ..
+            } => "allow:rule".to_string(),
             HasPermissionsToUseToolResult::Ask(request) => match request.decision_reason {
                 Some(PermissionDecisionReason::SafetyCheck {
                     classifier_approvable,
@@ -5717,6 +6109,7 @@ mod tests {
                 Some(PermissionDecisionReason::SubcommandResults { .. }) => {
                     "deny:subcommandResults".to_string()
                 }
+                Some(PermissionDecisionReason::Rule { .. }) => "deny:rule".to_string(),
                 other => format!("deny:{other:?}"),
             },
             other => format!("{other:?}"),

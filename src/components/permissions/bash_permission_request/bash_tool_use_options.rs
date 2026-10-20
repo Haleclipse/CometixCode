@@ -165,36 +165,16 @@ pub fn bash_description_already_exists(
     description_already_exists(description, existing_descriptions)
 }
 
-/// Maps to: CC `stripBashRedirections(...)`.
+/// Maps to: CC `stripBashRedirections(...)`
+/// (`components/permissions/BashPermissionRequest/bashToolUseOptions.tsx:34-39`):
+/// the rebuilt command only when a redirection was taken out.
 pub fn strip_bash_redirections(command: &str) -> String {
-    // This mirrors the display-only behavior of the official helper for the
-    // common redirection forms used in generated labels. The shell parser slice
-    // can replace this with `extractOutputRedirections` parity later.
-    let tokens = command.split_whitespace().collect::<Vec<_>>();
-    let mut output = Vec::new();
-    let mut skip_next = false;
-    for token in tokens {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if matches!(
-            token,
-            ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "&>" | "&>>"
-        ) {
-            skip_next = true;
-            continue;
-        }
-        if token.starts_with('>')
-            || token.starts_with("1>")
-            || token.starts_with("2>")
-            || token.starts_with("&>")
-        {
-            continue;
-        }
-        output.push(token);
+    let extracted = crate::utils::bash::commands::extract_output_redirections(command);
+    if extracted.redirections.is_empty() {
+        command.to_string()
+    } else {
+        extracted.command_without_redirections
     }
-    output.join(" ")
 }
 
 /// Maps to: CC `bashToolUseOptions(...)`.
@@ -315,6 +295,28 @@ mod tests {
             current_cwd: "/repo".to_string(),
             ..BashToolUseOptionsInput::default()
         }
+    }
+
+    /// CC `stripBashRedirections` (`bashToolUseOptions.tsx:34-39`) keeps the
+    /// command as written unless `extractOutputRedirections` took a
+    /// redirection out (`2>&1` and `2> err.txt` stay). Expected values are
+    /// CC 2.1.88's `extractOutputRedirections` run under Bun, through that
+    /// function's two lines.
+    #[test]
+    fn strip_bash_redirections_matches_official() {
+        let cases = [
+            ("grep foo file.txt > out.txt", "grep foo file.txt"),
+            ("echo  'a  b'", "echo  'a  b'"),
+            ("echo \"a  b\" > out", "echo 'a  b'"),
+            ("npm run build 2>&1", "npm run build 2>&1"),
+            ("echo x >> log.txt", "echo x"),
+            ("python3  script.py", "python3  script.py"),
+            ("cat x 2> err.txt", "cat x 2> err.txt"),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, strip_bash_redirections(command))),
+            cases.map(|(command, label)| (command, label.to_string()))
+        );
     }
 
     #[test]

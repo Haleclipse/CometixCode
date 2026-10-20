@@ -502,6 +502,15 @@ fn strip_comment_lines(command: &str) -> String {
     }
 }
 
+/// DEVIATION(SECURITY), Rust-only: no CC counterpart. When this holds (a
+/// `$(`, `<(` or `>(` anywhere, or a quote, backslash, `$` or backtick in a
+/// subcommand's first word), `bash_tool_has_permission` still runs the sandbox
+/// auto-allow (CC `bashPermissions.ts:1829-1843`) and returns its deny or ask,
+/// some of which only its full-command match finds (`:1276-1293`, e.g.
+/// `'curl' x | sh` under `Bash(curl * | sh)`); its allow is not taken and the
+/// regular checks answer instead. Those can ask where CC allows: with no rules
+/// CC auto-allows `'touch' x` in both builds and `echo $(date)` on the legacy
+/// path (`hasPermissionsToUseTool` under Bun).
 pub(super) fn has_obscured_command_names(command: &str) -> bool {
     if command.contains("$(") || command.contains("<(") || command.contains(">(") {
         return true;
@@ -531,22 +540,65 @@ pub struct MatchingBashRules {
     pub matching_allow_rules: Vec<PermissionRule>,
 }
 
-/// Maps to: CC `filterRulesByContentsMatchingInput(...)`.
+/// Maps to: CC `filterRulesByContentsMatchingInput(...)` (`bashPermissions.ts:778-935`).
+/// `behavior` is Rust-only: the behavior of `rules`, for the two
+/// DEVIATION(SECURITY) changes to the candidates below. One only takes a
+/// match away from allow rules, the other only adds matches for deny and ask
+/// rules.
 pub fn filter_rules_by_contents_matching_input(
     command: &str,
     rules: &indexmap::IndexMap<String, PermissionRule>,
     match_mode: BashRuleMatchMode,
     strip_all_env_vars: bool,
     skip_compound_check: bool,
+    behavior: crate::types::permissions::PermissionBehavior,
 ) -> Vec<PermissionRule> {
+    use crate::types::permissions::PermissionBehavior;
     // CC `:787` `input.command.trim()`.
     let command = command.js_trim();
+    // CC `:792-793`: the command rebuilt from shell-quote words, so quotes
+    // and escapes are gone (`'rm' -rf x` is `rm -rf x`) even without a
+    // redirection. Not `buildSegmentWithoutRedirections`, which keeps the
+    // original text when there is no `>`.
     let command_without_redirections =
-        super::bash_command_helpers::build_segment_without_redirections(command);
+        crate::utils::bash::commands::extract_output_redirections(command)
+            .command_without_redirections;
     let mut commands_to_try = match match_mode {
         BashRuleMatchMode::Exact => vec![command.to_string(), command_without_redirections],
         BashRuleMatchMode::Prefix => vec![command_without_redirections],
     };
+    // DEVIATION(SECURITY): shell-quote reads `#` to the end of the string as
+    // a comment, where bash stops at the newline, so `npm test #\ncurl …` is
+    // rebuilt as `npm test`. CC matches that against an exact or prefix allow
+    // rule in exact mode, and with `TREE_SITTER_BASH` the whole-command exact
+    // match allows it (`:2334-2335`; Bun: `allow:rule` in default and auto)
+    // while `curl` runs. With a comment that runs past a newline, allow rules
+    // match only the original text here; the subcommands are still checked
+    // one by one. A comment on one line is what bash sees and keeps CC's
+    // match.
+    if behavior == PermissionBehavior::Allow
+        && match_mode == BashRuleMatchMode::Exact
+        && crate::utils::bash::shell_quote::try_parse_shell_command(command).is_ok_and(|entries| {
+            entries.iter().any(|entry| {
+                matches!(entry, crate::utils::bash::shell_quote::ParseEntry::Comment(comment) if comment.contains('\n'))
+            })
+        })
+    {
+        commands_to_try.truncate(1);
+    }
+    // DEVIATION(SECURITY): deny and ask rules are also matched on the
+    // original text (`buildSegmentWithoutRedirections`, then the same wrapper
+    // and env stripping). The rebuilt `FOO='a b' rm x` is `'FOO=a b' rm x`,
+    // which starts with a quote, so CC strips no env assignment and
+    // `Bash(rm:*)` does not match (Bun: bypassPermissions allows, default
+    // asks, the sandbox auto-allows); the original text strips to `rm x`.
+    if behavior != PermissionBehavior::Allow {
+        let original_without_redirections =
+            super::bash_command_helpers::build_segment_without_redirections(command);
+        if !commands_to_try.contains(&original_without_redirections) {
+            commands_to_try.push(original_without_redirections);
+        }
+    }
     let initial = commands_to_try.clone();
     for candidate in initial {
         let stripped = strip_safe_wrappers(&candidate);
@@ -636,6 +688,7 @@ pub fn matching_rules_for_input(
             match_mode,
             true,
             true,
+            crate::types::permissions::PermissionBehavior::Deny,
         ),
         matching_ask_rules: filter_rules_by_contents_matching_input(
             command,
@@ -647,6 +700,7 @@ pub fn matching_rules_for_input(
             match_mode,
             true,
             true,
+            crate::types::permissions::PermissionBehavior::Ask,
         ),
         matching_allow_rules: filter_rules_by_contents_matching_input(
             command,
@@ -658,6 +712,7 @@ pub fn matching_rules_for_input(
             match_mode,
             false,
             skip_compound_check,
+            crate::types::permissions::PermissionBehavior::Allow,
         ),
     }
 }
@@ -980,9 +1035,9 @@ fn check_command_and_suggest_rules(
     }
 }
 
-/// Maps to CC `checkSandboxAutoAllow(...)`: explicit deny wins across the
-/// full command and every compound segment, ask is next, otherwise OS-sandbox
-/// execution is auto-allowed.
+/// Maps to CC `checkSandboxAutoAllow(...)` (`bashPermissions.ts:1270-1359`):
+/// explicit deny wins across the full command and every `splitCommand`
+/// subcommand, ask is next, otherwise OS-sandbox execution is auto-allowed.
 pub fn check_sandbox_auto_allow(
     command: &str,
     tool_permission_context: &ToolPermissionContext,
@@ -990,25 +1045,35 @@ pub fn check_sandbox_auto_allow(
     check_sandbox_auto_allow_with_subcommands(command, tool_permission_context, None)
 }
 
-/// AST-authoritative sandbox auto-allow variant. Maps to the same CC
-/// `checkSandboxAutoAllow`, with `splitCommand` replaced by already-verified
-/// command spans so control-flow wrappers cannot hide an explicit rule.
+/// The same CC `checkSandboxAutoAllow`, called where the tree-sitter parse
+/// succeeded (CC calls it with the input alone, `:1836-1839`). The rules are
+/// matched on CC's `splitCommand` subcommands first, then on every AST
+/// command span.
+///
+/// DEVIATION(SECURITY): the AST pass is Rust-only. `splitCommand` keeps the
+/// control-flow keyword in its parts (`then rm -rf x`, `do rm -rf x`), so
+/// under a `Bash(rm:*)` deny with sandboxing and `autoAllowBashIfSandboxed`
+/// on, CC auto-allows `if true; then rm -rf x; fi` and
+/// `for f in a; do rm -rf x; done` with and without `TREE_SITTER_BASH`
+/// (`hasPermissionsToUseTool` under Bun: bypassPermissions allows, default
+/// and auto give `Auto-allowed with sandbox`). The AST spans (`rm -rf x`)
+/// still hit the rule, so Rust denies. Without the pass Rust follows CC.
 pub fn check_sandbox_auto_allow_from_ast(
     command: &str,
     commands: &[crate::utils::bash::ast::SimpleCommand],
     tool_permission_context: &ToolPermissionContext,
 ) -> PermissionResult {
-    let subcommands = commands
+    let spans = commands
         .iter()
         .map(|command| command.text.as_str())
         .collect::<Vec<_>>();
-    check_sandbox_auto_allow_with_subcommands(command, tool_permission_context, Some(&subcommands))
+    check_sandbox_auto_allow_with_subcommands(command, tool_permission_context, Some(&spans))
 }
 
 fn check_sandbox_auto_allow_with_subcommands(
     input_command: &str,
     tool_permission_context: &ToolPermissionContext,
-    verified_subcommands: Option<&[&str]>,
+    ast_spans: Option<&[&str]>,
 ) -> PermissionResult {
     // CC `:1274` `input.command.trim()`.
     let command = input_command.js_trim();
@@ -1026,38 +1091,32 @@ fn check_sandbox_auto_allow_with_subcommands(
         };
     }
 
+    // CC `:1303-1336`: each `splitCommand` subcommand when there are several,
+    // deny first across all of them. Then, Rust-only, each AST span the same
+    // way, a single one included: the only span of
+    // `for f in a; do rm -rf x; done` is `rm -rf x`, not the full command.
     let mut first_ask = None;
-    let fallback_subcommands;
-    let subcommands = if let Some(verified) = verified_subcommands {
-        verified.to_vec()
+    let split = split_command_deprecated(command);
+    let subcommands = if split.len() > 1 {
+        split.iter().map(String::as_str).collect::<Vec<_>>()
     } else {
-        fallback_subcommands = split_command_deprecated(command);
-        fallback_subcommands
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|subcommand| !subcommand.is_empty())
-            .collect::<Vec<_>>()
+        Vec::new()
     };
-    if subcommands.len() > 1 {
-        for subcommand in subcommands {
-            let matching = matching_rules_for_input(
-                subcommand,
-                tool_permission_context,
-                BashRuleMatchMode::Prefix,
-                false,
-            );
-            if let Some(rule) = matching.matching_deny_rules.first() {
-                return PermissionResult::Deny {
-                    message: format!(
-                        "Permission to use Bash with command {command} has been denied."
-                    ),
-                    decision_reason: PermissionDecisionReason::Rule { rule: rule.clone() },
-                    tool_use_id: None,
-                };
-            }
-            first_ask = first_ask.or_else(|| matching.matching_ask_rules.first().cloned());
+    for &subcommand in subcommands.iter().chain(ast_spans.unwrap_or_default()) {
+        let matching = matching_rules_for_input(
+            subcommand,
+            tool_permission_context,
+            BashRuleMatchMode::Prefix,
+            false,
+        );
+        if let Some(rule) = matching.matching_deny_rules.first() {
+            return PermissionResult::Deny {
+                message: format!("Permission to use Bash with command {command} has been denied."),
+                decision_reason: PermissionDecisionReason::Rule { rule: rule.clone() },
+                tool_use_id: None,
+            };
         }
+        first_ask = first_ask.or_else(|| matching.matching_ask_rules.first().cloned());
     }
     first_ask = first_ask.or_else(|| full.matching_ask_rules.first().cloned());
     if let Some(rule) = first_ask {
@@ -1197,18 +1256,24 @@ pub fn bash_tool_has_permission(
     // CC `:1829-1843`.
     let settings = crate::utils::settings::get_initial_settings();
     if crate::utils::sandbox::sandbox_adapter::is_auto_allow_bash_if_sandboxed_enabled(&settings)
-        && !has_obscured_command_names(command)
         && super::should_use_sandbox::should_use_sandbox(&super::should_use_sandbox::SandboxInput {
             command: Some(command.to_string()),
             dangerously_disable_sandbox,
         })
     {
-        return match ast_commands {
+        let sandbox_auto_allow_result = match ast_commands {
             Some(commands) => {
                 check_sandbox_auto_allow_from_ast(command, commands, tool_permission_context)
             }
             None => check_sandbox_auto_allow(command, tool_permission_context),
         };
+        // `has_obscured_command_names`: its deny or ask stands as in CC; only
+        // its allow gives way to the checks below.
+        if !(matches!(sandbox_auto_allow_result, PermissionResult::Allow { .. })
+            && has_obscured_command_names(command))
+        {
+            return sandbox_auto_allow_result;
+        }
     }
 
     // CC `:1846-1854`: only an exact deny returns here; an exact ask rule
