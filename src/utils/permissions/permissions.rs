@@ -3353,7 +3353,19 @@ mod tests {
             other => panic!("expected compound Bash permission prompt, got {other:?}"),
         };
         assert!(compound_request.is_compound_command);
-        assert_eq!(compound_request.suggestions.len(), 2);
+        // CC `bashPermissions.ts:2523-2537` merges the subcommands' rules into
+        // one `addRules` update (CC 2.1.88 under Bun gives this value).
+        assert_eq!(
+            compound_request.suggestions,
+            vec![PermissionUpdate::AddRules {
+                destination: PermissionUpdateDestination::LocalSettings,
+                behavior: PermissionBehavior::Allow,
+                rules: vec![
+                    PermissionRuleValue::new("Bash", Some("cargo test:*".to_string())),
+                    PermissionRuleValue::new("Bash", Some("npm test:*".to_string())),
+                ],
+            }]
+        );
         let response = crate::components::permissions::bash_permission_request::bash_tool_use_option_to_prompt_response(
             crate::components::permissions::bash_permission_request::bash_tool_use_options::BashToolUseOptionValue::YesApplySuggestions,
             &compound_request,
@@ -5013,6 +5025,11 @@ mod tests {
     /// group is review input where `other` would let bypassPermissions write
     /// a protected path that CC asks about: heredoc substitutions (C1),
     /// Rust-only misparsing reports (C2) and NEL read as whitespace (C3).
+    /// Each is one CC 2.1.88's `hasPermissionsToUseTool` under Bun asks about
+    /// in bypassPermissions with `safetyCheck`: the heredoc writes into
+    /// `.claude/settings.json` and the escaped space is `\\ ` (an escaped
+    /// backslash, then a space). Written `> ~/.bashrc` or with a single
+    /// backslash, CC asks with `other` and bypassPermissions allows them.
     /// Default mode asks; auto mode hands the ask to the classifier (forced
     /// to block here).
     ///
@@ -5020,7 +5037,7 @@ mod tests {
     /// take the AST path, where a too-complex parse is CC's `other` ask
     /// (`bashPermissions.ts:1740-1750`), not this gate.
     /// `bash_permissions::tests::legacy_gate_asks_keep_safety_check_until_t10`
-    /// pins the gate itself in both audiences.
+    /// pins the gate itself.
     #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn bash_legacy_gate_asks_stay_safety_check_in_bypass_until_t10() {
@@ -5082,14 +5099,18 @@ mod tests {
         let protected_writes = [
             "echo hi > .claude/settings.json",
             // C1: heredoc substitution, remainder re-check not ported.
-            "echo \"$(cat <<'EOF'\nexport X=1\nEOF\n)\" > ~/.bashrc",
+            "echo \"$(cat <<'EOF'\nexport X=1\nEOF\n)\" > .claude/settings.json",
             "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" > .claude/settings.json",
             // C2: Rust-only misparsing reports.
             "git commit --allow-empty -m 'x `id`' > .claude/settings.json",
             "IFS=x echo hi > .claude/settings.json",
+            "IFS=: ; echo x > .git/config",
             "echo {a.b} > .claude/settings.json",
-            "echo a\\ b > .claude/settings.json",
+            "echo {\"v\":1.5} > .claude/settings.json",
+            "sed -i 's/a/b/' .claude/settings.json {a.b}",
+            "echo a\\\\ b > .claude/settings.json",
             "echo \\x > .claude/settings.json",
+            "sed -i s/\\x41/b/ .claude/settings.json",
             // C3: NEL as whitespace inside the validators.
             "\u{85}-x > .claude/settings.json",
             "echo $x\u{85}> .claude/settings.json",
@@ -5135,6 +5156,595 @@ mod tests {
             ));
         }
         assert_eq!(actual, wanted);
+    }
+
+    /// What the Bash legacy path answers in bypassPermissions, default and
+    /// auto mode for asks it used to lose or soften. Expected values are CC
+    /// 2.1.88's `hasPermissionsToUseTool` run under Bun in a temporary
+    /// project with every build feature off except `TRANSCRIPT_CLASSIFIER`
+    /// (auto mode) and the auto-mode classifier forced to block, as here: in
+    /// auto mode `deny:classifier` means the classifier was asked, an ask
+    /// means the prompt was shown directly.
+    ///
+    /// - one subcommand of several asks, and its own `safetyCheck` is the
+    ///   answer (`bashPermissions.ts:2319-2331`);
+    /// - an exact allow rule does not skip the path check of a redirection
+    ///   (`:2276-2312`, then `:2334`);
+    /// - a suspicious Windows path is a `safetyCheck` the classifier may not
+    ///   approve (`filesystem.ts:630-639`), so auto mode prompts and a
+    ///   headless session denies (`permissions.ts:532-548`); the last command
+    ///   is a Rust-only misparsing report that CC passes to the path check;
+    /// - a CR inside single quotes is misparsing (`bashSecurity.ts:971-1015`);
+    ///   an escaped CR is a line break to `validateNewlines` (`:905-941`).
+    ///   For `echo a\<CR>b | cat` CC decides at the whole-pipeline re-check
+    ///   (`:2002-2036`), since its pipeline never reaches the gate; Rust
+    ///   decides at its gate on the whole command, whose transitional
+    ///   answering (`bash_tool_has_permission`, until audit T10) also covers
+    ///   pipelines;
+    /// - a subshell asks before any subcommand is checked
+    ///   (`bashCommandHelpers.ts:216-240`);
+    /// - a subcommand deny wins over the redirection ask (`:2249-2266`), and
+    ///   over an exact ask rule, which CC enforces per subcommand only
+    ///   (`:1846-1854`, `:1065-1070`);
+    /// - a trailing backslash parses (`commands.ts:609-624`), so the
+    ///   subcommand checks run;
+    /// - `cd <cwd>` is dropped (`:2147-2157`, `:1367-1382`), also before the
+    ///   50-subcommand cap;
+    /// - the Zsh check looks past env assignments and precommand modifiers
+    ///   (`bashSecurity.ts:2186-2241`);
+    /// - a command shell-quote cannot parse asks first (`:1811-1827`);
+    /// - with the injection check disabled, a pipeline whose segments pass is
+    ///   still checked as a whole (`:2002-2036`, then the paths at
+    ///   `:2045-2055`); auto mode's acceptEdits pass (`permissions.ts:600-656`)
+    ///   does not allow the write into the project either.
+    ///
+    /// The two CR rows and the three Zsh rows differ from CC in
+    /// bypassPermissions: CC asks with `other`, which bypassPermissions
+    /// allows, and the Rust gate asks with `safetyCheck` until audit T10.
+    ///
+    /// External build only: internal builds take the AST path first.
+    #[cfg(not(feature = "anthropic_internal"))]
+    #[test]
+    fn bash_legacy_path_asks_match_official_across_permission_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
+        let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+        let plain = ToolPermissionContext::default();
+        let rm_denied = bash_rules(&[("deny", "rm:*")]);
+        let exact_asked = bash_rules(&EXACT_ASK_RULES);
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut row = |command: &str, base: &ToolPermissionContext, outcomes: [&str; 3]| {
+            actual.extend(bash_decisions_in_modes(command, base));
+            expected.extend(bash_wanted(command, outcomes));
+        };
+        let (safety, windows, classifier, bypass_allow, denied) = (
+            BASH_SAFETY,
+            BASH_WINDOWS,
+            BASH_CLASSIFIER,
+            BASH_BYPASS_ALLOW,
+            BASH_DENIED,
+        );
+        row(
+            "git status && touch .bashrc",
+            &plain,
+            [safety, safety, classifier],
+        );
+        row(
+            "echo hi > .claude/settings.json",
+            &bash_rules(&[("allow", "echo hi > .claude/settings.json")]),
+            [safety, safety, classifier],
+        );
+        for command in ["echo hi > foo~1", "echo hi > out.", "echo {a.b} > foo~1"] {
+            row(command, &plain, [windows, windows, windows]);
+        }
+        row("echo 'a\rb'", &plain, [safety, safety, classifier]);
+        row("echo a\\\rb | cat", &plain, [safety, safety, classifier]);
+        row("(echo hi)", &plain, [bypass_allow, "ask:other", classifier]);
+        row("rm -rf x > out.txt", &rm_denied, [denied, denied, denied]);
+        // A trailing backslash parses (`commands.ts:609-624`), so the
+        // subcommand checks run.
+        row("rm -rf x \\", &rm_denied, [denied, denied, denied]);
+        row("cat x && rm -rf y \\", &rm_denied, [denied, denied, denied]);
+        row("touch .bashrc \\", &plain, [safety, safety, classifier]);
+        row(
+            "git push origin main \\",
+            &bash_rules(&[("ask", "git push:*")]),
+            ["ask:rule", "ask:rule", classifier],
+        );
+        // `cd <cwd>` is dropped (`:2147-2157`, `:1367-1382`).
+        let cd_cwd = format!("cd {}", crate::utils::cwd::get_cwd().display());
+        row(
+            &format!("{cd_cwd} && git status && rm y"),
+            &rm_denied,
+            [denied, denied, denied],
+        );
+        row(
+            &format!("{cd_cwd} && cd sub && rm y"),
+            &rm_denied,
+            [denied, denied, denied],
+        );
+        let compound_allow = "allow:subcommandResults";
+        row(
+            &format!("{cd_cwd} && git status"),
+            &plain,
+            [bypass_allow, compound_allow, compound_allow],
+        );
+        let fifty = (1..=50).map(|n| format!("echo {n}")).collect::<Vec<_>>();
+        row(
+            &format!("{cd_cwd} && {}", fifty.join(" && ")),
+            &plain,
+            [bypass_allow, compound_allow, compound_allow],
+        );
+        row(
+            &format!("{} && echo 51", fifty.join(" && ")),
+            &plain,
+            [bypass_allow, "ask:other", classifier],
+        );
+        // An exact ask rule is enforced per subcommand only (`:1846-1854`,
+        // `:1065-1070`), and a subcommand deny wins (`:2249-2266`).
+        row("echo a && rm x", &exact_asked, [denied, denied, denied]);
+        row("echo a | rm x", &exact_asked, [denied, denied, denied]);
+        row("rm -rf x && ls", &exact_asked, [denied, denied, denied]);
+        row(
+            "echo a && echo b",
+            &exact_asked,
+            [bypass_allow, compound_allow, compound_allow],
+        );
+        // `validateZshDangerousCommands` (`bashSecurity.ts:2186-2241`) past
+        // env assignments and precommand modifiers. CC asks with `other`,
+        // which bypassPermissions allows; the Rust gate asks with
+        // `safetyCheck` until audit T10.
+        for command in [
+            "fc -e vim",
+            "NODE_ENV=x zmodload zsh/system",
+            "command emulate -c 'id'",
+        ] {
+            row(
+                command,
+                &bash_rules(&ZSH_ALLOW_RULES),
+                [safety, safety, classifier],
+            );
+        }
+        // The shell-quote pre-check (`:1811-1827`).
+        for command in BAD_SUBSTITUTION_COMMANDS {
+            row(command, &plain, [bypass_allow, "ask:other", classifier]);
+        }
+        drop(row);
+        for command in ["echo hi > foo~1", "echo hi > out.", "echo {a.b} > foo~1"] {
+            actual.push((
+                command.to_string(),
+                PermissionMode::Auto,
+                bash_decision(command, &headless_auto_context()),
+            ));
+            expected.push((
+                command.to_string(),
+                PermissionMode::Auto,
+                "deny:asyncAgent".to_string(),
+            ));
+        }
+        {
+            let _injection_check =
+                EnvVarGuard::set("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK", "1");
+            for command in ["echo x | cat > .bashrc", "echo x | cat > out.txt"] {
+                actual.extend(bash_decisions_in_modes(command, &plain));
+                expected.extend(bash_wanted(
+                    command,
+                    [bypass_allow, "ask:other", classifier],
+                ));
+            }
+            actual.extend(bash_decisions_in_modes(
+                "echo ${a b}",
+                &bash_rules(&[("allow", "echo:*")]),
+            ));
+            expected.extend(bash_wanted(
+                "echo ${a b}",
+                [bypass_allow, "ask:other", classifier],
+            ));
+        }
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+
+        assert_eq!(actual, expected);
+    }
+
+    /// CC `bashToolHasPermission`'s shell-quote pre-check (`:1811-1827`)
+    /// runs before the sandbox auto-allow (`:1829-1843`), so these still ask
+    /// with sandboxing and `autoAllowBashIfSandboxed` on, while `ls` is
+    /// auto-allowed. Expected values are CC 2.1.88's `hasPermissionsToUseTool`
+    /// run under Bun with sandboxing on, and the reason texts are
+    /// shell-quote's.
+    #[cfg(not(feature = "anthropic_internal"))]
+    #[test]
+    fn bash_parse_failure_asks_before_sandbox_auto_allow_as_official() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let config = RemoveOnDrop(std::env::temp_dir().join(format!(
+            "cometix-bash-parse-sandbox-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        std::fs::create_dir_all(&config.0).unwrap();
+        std::fs::write(
+            config.0.join("settings.json"),
+            r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}"#,
+        )
+        .unwrap();
+        let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config.0);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        // `isSandboxingEnabled` also needs a supported platform and its
+        // dependencies (`sandbox-adapter.ts:528-546`). Without them (Windows,
+        // Linux without bwrap) `ls` is not auto-allowed, so only the
+        // parse-failure rows are checked there.
+        let can_sandbox = crate::utils::sandbox::sandbox_adapter::is_sandboxing_enabled();
+        let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
+        let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+
+        let context = ToolPermissionContext::default();
+        let reason = |command: &str| {
+            let input = serde_json::json!({ "command": command });
+            match has_permissions_to_use_tool(HasPermissionsToUseToolParams {
+                tool_use_id: "toolu_bash_parse_sandbox",
+                tool_name: "Bash",
+                mcp_info: None,
+                input_summary: command,
+                input: &input,
+                context: &context,
+                messages: &[],
+                app_store: None,
+                local_denial_tracking: None,
+                abort_signal: None,
+            }) {
+                HasPermissionsToUseToolResult::Ask(request) => {
+                    format!("{:?}", request.decision_reason)
+                }
+                HasPermissionsToUseToolResult::Allow {
+                    decision_reason, ..
+                } => {
+                    format!("allow {decision_reason:?}")
+                }
+                other => format!("{other:?}"),
+            }
+        };
+        let other = |reason: &str| {
+            format!(
+                "{:?}",
+                Some(PermissionDecisionReason::Other {
+                    reason: reason.to_string()
+                })
+            )
+        };
+        let mut actual = BAD_SUBSTITUTION_COMMANDS
+            .iter()
+            .map(|command| (command.to_string(), reason(command)))
+            .collect::<Vec<_>>();
+        if can_sandbox {
+            actual.push(("ls".to_string(), reason("ls")));
+        }
+        let mut expected = BAD_SUBSTITUTION_COMMANDS
+            .iter()
+            .zip([
+                "Bad substitution: ",
+                "Bad substitution: ${}",
+                "Bad substitution: a",
+                "Bad substitution: x:-a",
+                "Bad substitution: a\"",
+                "Bad substitution: HOME:-/x",
+            ])
+            .map(|(command, error)| {
+                (
+                    command.to_string(),
+                    other(&format!(
+                        "Command contains malformed syntax that cannot be parsed: {error}"
+                    )),
+                )
+            })
+            .collect::<Vec<_>>();
+        if can_sandbox {
+            expected.push((
+                "ls".to_string(),
+                format!(
+                    "allow {:?}",
+                    Some(PermissionDecisionReason::Other {
+                        reason: "Auto-allowed with sandbox (autoAllowBashIfSandboxed enabled)"
+                            .to_string()
+                    })
+                ),
+            ));
+        }
+        let in_modes = BAD_SUBSTITUTION_COMMANDS
+            .iter()
+            .flat_map(|command| bash_decisions_in_modes(command, &context))
+            .collect::<Vec<_>>();
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+
+        assert_eq!(actual, expected);
+        assert_eq!(
+            in_modes,
+            BAD_SUBSTITUTION_COMMANDS
+                .iter()
+                .flat_map(|command| bash_wanted(
+                    command,
+                    [BASH_BYPASS_ALLOW, "ask:other", BASH_CLASSIFIER]
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The AST path's answers in bypassPermissions, default and auto mode,
+    /// for the rows of the legacy table above where CC's `TREE_SITTER_BASH`
+    /// path has its own expectation. Expected values are CC 2.1.88's
+    /// `hasPermissionsToUseTool` run under Bun with `TREE_SITTER_BASH` and
+    /// `TRANSCRIPT_CLASSIFIER` on and the auto-mode classifier forced to
+    /// block. Beyond the legacy rows: a whole-command ask rule does not win
+    /// over a subcommand deny (`bashPermissions.ts:2239-2266`), and the CR and
+    /// substitution rows are the parser's own `other` asks.
+    ///
+    /// Internal build only, where the tree-sitter parse runs.
+    #[cfg(feature = "anthropic_internal")]
+    #[test]
+    fn bash_ast_path_asks_match_official_across_permission_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
+        let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+        let plain = ToolPermissionContext::default();
+        let rm_denied = bash_rules(&[("deny", "rm:*")]);
+        let exact_asked = bash_rules(&EXACT_ASK_RULES);
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut row = |command: &str, base: &ToolPermissionContext, outcomes: [&str; 3]| {
+            actual.extend(bash_decisions_in_modes(command, base));
+            expected.extend(bash_wanted(command, outcomes));
+        };
+        let (safety, windows, classifier, bypass_allow, denied) = (
+            BASH_SAFETY,
+            BASH_WINDOWS,
+            BASH_CLASSIFIER,
+            BASH_BYPASS_ALLOW,
+            BASH_DENIED,
+        );
+        let compound_allow = "allow:subcommandResults";
+        row(
+            "git status && touch .bashrc",
+            &plain,
+            [safety, safety, classifier],
+        );
+        row(
+            "echo hi > .claude/settings.json",
+            &bash_rules(&[("allow", "echo hi > .claude/settings.json")]),
+            [safety, safety, classifier],
+        );
+        for command in ["echo hi > foo~1", "echo hi > out.", "echo {a.b} > foo~1"] {
+            row(command, &plain, [windows, windows, windows]);
+        }
+        row(
+            "echo 'a\rb'",
+            &plain,
+            [bypass_allow, "ask:other", classifier],
+        );
+        row("(echo hi)", &plain, [bypass_allow, "ask:other", classifier]);
+        row("rm -rf x > out.txt", &rm_denied, [denied, denied, denied]);
+        let asked_and_denied =
+            bash_rules(&[("ask", "git push:*"), ("ask", "*echo*"), ("deny", "rm:*")]);
+        row(
+            "git push && rm -rf x",
+            &asked_and_denied,
+            [denied, denied, denied],
+        );
+        row(
+            "echo hi && rm -rf /tmp/x",
+            &asked_and_denied,
+            [denied, denied, denied],
+        );
+        let cd_cwd = format!("cd {}", crate::utils::cwd::get_cwd().display());
+        row(
+            &format!("{cd_cwd} && git status && rm y"),
+            &rm_denied,
+            [denied, denied, denied],
+        );
+        row(
+            &format!("{cd_cwd} && cd sub && rm y"),
+            &rm_denied,
+            [denied, denied, denied],
+        );
+        row(
+            &format!("{cd_cwd} && git status"),
+            &plain,
+            [bypass_allow, compound_allow, compound_allow],
+        );
+        row("echo a && rm x", &exact_asked, [denied, denied, denied]);
+        row("echo a | rm x", &exact_asked, [denied, denied, denied]);
+        row("rm -rf x && ls", &exact_asked, [denied, denied, denied]);
+        row(
+            "echo a && echo b",
+            &exact_asked,
+            [bypass_allow, compound_allow, compound_allow],
+        );
+        for command in [
+            "fc -e vim",
+            "NODE_ENV=x zmodload zsh/system",
+            "command emulate -c 'id'",
+        ] {
+            row(
+                command,
+                &bash_rules(&ZSH_ALLOW_RULES),
+                [bypass_allow, "ask:other", classifier],
+            );
+        }
+        for command in BAD_SUBSTITUTION_COMMANDS {
+            row(command, &plain, [bypass_allow, "ask:other", classifier]);
+        }
+        drop(row);
+        for command in ["echo hi > foo~1", "echo hi > out.", "echo {a.b} > foo~1"] {
+            actual.push((
+                command.to_string(),
+                PermissionMode::Auto,
+                bash_decision(command, &headless_auto_context()),
+            ));
+            expected.push((
+                command.to_string(),
+                PermissionMode::Auto,
+                "deny:asyncAgent".to_string(),
+            ));
+        }
+        {
+            // The injection-check switch skips the tree-sitter parse
+            // (`:1688-1692`), so the legacy shell-quote pre-check answers.
+            let _injection_check =
+                EnvVarGuard::set("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK", "1");
+            actual.extend(bash_decisions_in_modes(
+                "echo ${a b}",
+                &bash_rules(&[("allow", "echo:*")]),
+            ));
+            expected.extend(bash_wanted(
+                "echo ${a b}",
+                [bypass_allow, "ask:other", classifier],
+            ));
+        }
+        crate::utils::permissions::auto_mode_state::reset_for_testing();
+
+        assert_eq!(actual, expected);
+    }
+
+    /// The parse failures CC's shell-quote pre-check reports.
+    const BAD_SUBSTITUTION_COMMANDS: [&str; 6] = [
+        "echo ${",
+        "echo ${}",
+        "echo ${a b}",
+        "echo ${x:-a b}",
+        "echo \"${a\" b}\"",
+        "cat ${HOME:-/x y}",
+    ];
+    const BASH_SAFETY: &str = "ask:safetyCheck:approvable=true";
+    const BASH_WINDOWS: &str = "ask:safetyCheck:approvable=false";
+    const BASH_CLASSIFIER: &str = "deny:classifier";
+    const BASH_BYPASS_ALLOW: &str = "allow:mode:BypassPermissions";
+    const BASH_DENIED: &str = "deny:subcommandResults";
+    const BASH_MODES: [PermissionMode; 3] = [
+        PermissionMode::BypassPermissions,
+        PermissionMode::Default,
+        PermissionMode::Auto,
+    ];
+
+    /// A permission context with these session Bash rules
+    /// (`allow` / `ask` / `deny`, rule content).
+    fn bash_rules(pairs: &[(&str, &str)]) -> ToolPermissionContext {
+        let mut context = ToolPermissionContext::default();
+        for (behavior, content) in pairs {
+            let rule = PermissionRuleValue::new("Bash", Some(content.to_string()));
+            let target = match *behavior {
+                "allow" => &mut context.always_allow_rules,
+                "ask" => &mut context.always_ask_rules,
+                _ => &mut context.always_deny_rules,
+            };
+            target
+                .entry(PermissionRuleSource::Session)
+                .or_default()
+                .push(rule);
+        }
+        context
+    }
+
+    /// The rules of the exact-ask rows: CC enforces an exact ask rule per
+    /// subcommand only, and a subcommand deny wins.
+    const EXACT_ASK_RULES: [(&str, &str); 6] = [
+        ("deny", "rm:*"),
+        ("deny", "ls:*"),
+        ("ask", "echo a && rm x"),
+        ("ask", "echo a | rm x"),
+        ("ask", "rm -rf x && ls"),
+        ("ask", "echo a && echo b"),
+    ];
+    const ZSH_ALLOW_RULES: [(&str, &str); 3] = [
+        ("allow", "fc:*"),
+        ("allow", "zmodload:*"),
+        ("allow", "command:*"),
+    ];
+    fn headless_auto_context() -> ToolPermissionContext {
+        ToolPermissionContext {
+            mode: PermissionMode::Auto,
+            should_avoid_permission_prompts: true,
+            ..ToolPermissionContext::default()
+        }
+    }
+
+    /// One Bash decision through `has_permissions_to_use_tool`, as
+    /// `behavior:reason`.
+    fn bash_decision(command: &str, context: &ToolPermissionContext) -> String {
+        let input = serde_json::json!({ "command": command });
+        match has_permissions_to_use_tool(HasPermissionsToUseToolParams {
+            tool_use_id: "toolu_bash_modes",
+            tool_name: "Bash",
+            mcp_info: None,
+            input_summary: command,
+            input: &input,
+            context,
+            messages: &[],
+            app_store: None,
+            local_denial_tracking: None,
+            abort_signal: None,
+        }) {
+            HasPermissionsToUseToolResult::Allow {
+                decision_reason: Some(PermissionDecisionReason::Mode { mode }),
+                ..
+            } => format!("allow:mode:{mode:?}"),
+            HasPermissionsToUseToolResult::Allow {
+                decision_reason: Some(PermissionDecisionReason::SubcommandResults { .. }),
+                ..
+            } => "allow:subcommandResults".to_string(),
+            HasPermissionsToUseToolResult::Ask(request) => match request.decision_reason {
+                Some(PermissionDecisionReason::SafetyCheck {
+                    classifier_approvable,
+                    ..
+                }) => format!("ask:safetyCheck:approvable={classifier_approvable}"),
+                Some(PermissionDecisionReason::Other { .. }) => "ask:other".to_string(),
+                Some(PermissionDecisionReason::Rule { .. }) => "ask:rule".to_string(),
+                Some(PermissionDecisionReason::SubcommandResults { .. }) => {
+                    "ask:subcommandResults".to_string()
+                }
+                other => format!("ask:{other:?}"),
+            },
+            HasPermissionsToUseToolResult::Deny(request) => match request.decision_reason {
+                Some(PermissionDecisionReason::Classifier { .. }) => "deny:classifier".to_string(),
+                Some(PermissionDecisionReason::AsyncAgent { .. }) => "deny:asyncAgent".to_string(),
+                Some(PermissionDecisionReason::SubcommandResults { .. }) => {
+                    "deny:subcommandResults".to_string()
+                }
+                other => format!("deny:{other:?}"),
+            },
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn bash_decisions_in_modes(
+        command: &str,
+        base: &ToolPermissionContext,
+    ) -> Vec<(String, PermissionMode, String)> {
+        BASH_MODES
+            .iter()
+            .map(|mode| {
+                let context = ToolPermissionContext {
+                    mode: *mode,
+                    ..base.clone()
+                };
+                (command.to_string(), *mode, bash_decision(command, &context))
+            })
+            .collect()
+    }
+
+    fn bash_wanted(command: &str, outcomes: [&str; 3]) -> Vec<(String, PermissionMode, String)> {
+        BASH_MODES
+            .iter()
+            .zip(outcomes)
+            .map(|(mode, outcome)| (command.to_string(), *mode, outcome.to_string()))
+            .collect()
     }
 
     #[test]

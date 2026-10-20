@@ -960,8 +960,11 @@ pub enum PermissionDecisionReason {
     Mode {
         mode: PermissionMode,
     },
+    /// CC `types/permissions.ts:281-282` `reasons: Map<string,
+    /// PermissionResult>`: insertion-ordered, and the compound prompt lists
+    /// the parts in that order.
     SubcommandResults {
-        reasons: BTreeMap<String, Box<PermissionResult>>,
+        reasons: indexmap::IndexMap<String, Box<PermissionResult>>,
     },
     PermissionPromptTool {
         permission_prompt_tool_name: String,

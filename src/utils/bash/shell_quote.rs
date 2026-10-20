@@ -52,22 +52,88 @@ fn closing_quote(chars: &[char], start: usize, quote: char) -> Option<usize> {
     None
 }
 
-fn parse_env_var(chars: &[char], dollar: usize) -> Result<(String, usize), String> {
+/// shell-quote's `META` (`parse.js:18`).
+const META: &[char] = &['|', '&', ';', '(', ')', '<', '>', ' ', '\t'];
+
+/// The end of the chunk that starts at `start`: shell-quote's chunk pattern
+/// (`parse.js:71-76`), a run of barewords and quoted strings. A bareword
+/// character is a backslash before a quote or `META` character, or anything
+/// but whitespace, a quote or `META`.
+fn chunk_end(chars: &[char], start: usize) -> usize {
+    let mut index = start;
+    while let Some(&character) = chars.get(index) {
+        if character == '\\'
+            && chars
+                .get(index + 1)
+                .is_some_and(|next| matches!(next, '\'' | '"') || META.contains(next))
+        {
+            index += 2;
+        } else if matches!(character, '\'' | '"') {
+            match quoted_string_end(chars, index, character) {
+                Some(end) => index = end + 1,
+                None => break,
+            }
+        } else if !is_shell_whitespace(character) && !META.contains(&character) {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+/// shell-quote's quoted-string patterns (`parse.js:19-20`,
+/// `"((\\"|[^"])*?)"`): the lazy match closes at the first quote not taken
+/// by a backslash pair, and backtracks to the last such pair when there is
+/// none.
+fn quoted_string_end(chars: &[char], start: usize, quote: char) -> Option<usize> {
+    let mut escaped_quote = None;
+    let mut index = start + 1;
+    while index < chars.len() {
+        if chars[index] == '\\' && chars.get(index + 1) == Some(&quote) {
+            escaped_quote = Some(index + 1);
+            index += 2;
+            continue;
+        }
+        if chars[index] == quote {
+            return Some(index);
+        }
+        index += 1;
+    }
+    escaped_quote
+}
+
+/// Maps to shell-quote's `parseEnvVar` (`parse.js:115-147`). `s` there is
+/// the chunk, so a `${` looks for its `}` before `chunk_end` only, and the
+/// error texts are shell-quote's.
+fn parse_env_var(
+    chars: &[char],
+    dollar: usize,
+    chunk_end: usize,
+) -> Result<(String, usize), String> {
     let mut index = dollar + 1;
     let Some(character) = chars.get(index).copied() else {
         return Ok(("$".to_string(), index));
     };
     let name = if character == '{' {
         index += 1;
+        if chars.get(index) == Some(&'}') {
+            return Err("Bad substitution: ${}".to_string());
+        }
         let start = index;
-        while chars.get(index).is_some_and(|character| *character != '}') {
-            index += 1;
-        }
-        if index == start || chars.get(index) != Some(&'}') {
-            return Err("Bad substitution".to_string());
-        }
-        let name = chars[start..index].iter().collect::<String>();
-        index += 1;
+        let end = chunk_end.min(chars.len());
+        let Some(close) = chars[start.min(end)..end]
+            .iter()
+            .position(|character| *character == '}')
+            .map(|offset| start + offset)
+        else {
+            return Err(format!(
+                "Bad substitution: {}",
+                chars[start.min(end)..end].iter().collect::<String>()
+            ));
+        };
+        let name = chars[start..close].iter().collect::<String>();
+        index = close + 1;
         name
     } else if "*@#?$!_-".contains(character) {
         index += 1;
@@ -109,6 +175,9 @@ pub fn try_parse_shell_command(command: &str) -> Result<Vec<ParseEntry>, String>
         let mut output = String::new();
         let mut is_glob = false;
         let mut consumed_fragment = false;
+        // A token here can run past shell-quote's chunk (a backslash before
+        // a newline), so the chunk is found again from a `$` past its end.
+        let mut current_chunk_end = chunk_end(&chars, index);
         loop {
             if index >= chars.len()
                 || is_shell_whitespace(chars[index])
@@ -141,7 +210,10 @@ pub fn try_parse_shell_command(command: &str) -> Result<Vec<ParseEntry>, String>
                         }
                     }
                     if quote == '"' && character == '$' {
-                        let (value, next) = parse_env_var(&chars, index)?;
+                        if index >= current_chunk_end {
+                            current_chunk_end = chunk_end(&chars, index);
+                        }
+                        let (value, next) = parse_env_var(&chars, index, current_chunk_end)?;
                         output.push_str(&value);
                         index = next;
                         continue;
@@ -180,7 +252,10 @@ pub fn try_parse_shell_command(command: &str) -> Result<Vec<ParseEntry>, String>
                 continue;
             }
             if character == '$' {
-                let (value, next) = parse_env_var(&chars, index)?;
+                if index >= current_chunk_end {
+                    current_chunk_end = chunk_end(&chars, index);
+                }
+                let (value, next) = parse_env_var(&chars, index, current_chunk_end)?;
                 output.push_str(&value);
                 index = next;
                 continue;
@@ -354,6 +429,31 @@ fn quote_argument(argument: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// shell-quote's `parseEnvVar` (`parse.js:115-131`) looks for a `}` only
+    /// inside the chunk, and its errors are `Bad substitution: ` plus the rest
+    /// of the chunk (or `${}`). Expected values are CC 2.1.88's
+    /// `tryParseShellCommand` run under Bun.
+    #[test]
+    fn bad_substitution_matches_official_chunk_bounds_and_text() {
+        let cases = [
+            ("echo ${", Some("Bad substitution: ")),
+            ("echo ${}", Some("Bad substitution: ${}")),
+            ("echo ${a b}", Some("Bad substitution: a")),
+            ("echo ${x:-a b}", Some("Bad substitution: x:-a")),
+            ("echo \"${a\" b}\"", Some("Bad substitution: a\"")),
+            ("cat ${HOME:-/x y}", Some("Bad substitution: HOME:-/x")),
+            ("echo x${", Some("Bad substitution: ")),
+            ("echo ${a}b", None),
+            ("echo \"${a}\" x", None),
+            ("echo ${a\\ b}", None),
+            ("echo '${' ok", None),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, try_parse_shell_command(command).err())),
+            cases.map(|(command, error)| (command, error.map(str::to_string)))
+        );
+    }
 
     #[test]
     fn quote_matches_shell_quote_shapes_used_by_resume_commands() {

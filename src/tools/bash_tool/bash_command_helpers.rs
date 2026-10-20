@@ -4,7 +4,6 @@
 //! to `utils/bash/ParsedCommand.ts`'s Rust owner, matching the CC boundary.
 
 use crate::utils::permissions::permission_result::{PermissionDecisionReason, PermissionResult};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 pub struct CommandIdentityCheckers {
@@ -90,7 +89,9 @@ where
         };
     }
 
-    let mut segment_results: BTreeMap<String, Box<PermissionResult>> = BTreeMap::new();
+    // CC `:84` `new Map<string, PermissionResult>()`.
+    let mut segment_results: indexmap::IndexMap<String, Box<PermissionResult>> =
+        indexmap::IndexMap::new();
     for segment in segments {
         let trimmed = segment.trim();
         if trimmed.is_empty() {

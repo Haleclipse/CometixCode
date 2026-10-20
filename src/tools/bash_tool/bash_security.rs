@@ -121,6 +121,9 @@ static MID_WORD_HASH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\S#").expect("valid mid-word hash regex"));
 static BRACE_EXPANSION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{[^}\n]*[,\.][^}\n]*\}").expect("valid brace expansion regex"));
+/// CC `/^[A-Za-z_]\w*=/` (`bashSecurity.ts:2205`), with JS's ASCII `\w`.
+static ENV_ASSIGNMENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").expect("valid env assignment regex"));
 const ZSH_DANGEROUS_COMMANDS: &[&str] = &[
     "zmodload", "emulate", "sysopen", "sysread", "syswrite", "sysseek", "zpty", "ztcp", "zsocket",
     "mapfile", "zf_rm", "zf_mv", "zf_ln", "zf_chmod", "zf_chown", "zf_mkdir", "zf_rmdir",
@@ -571,25 +574,66 @@ fn validate_redirections(context: &ValidationContext) -> PermissionResult {
     passthrough("No redirections".to_string())
 }
 
+/// Maps to CC `validateNewlines` (`tools/BashTool/bashSecurity.ts:905-941`):
+/// an LF or a CR in the unquoted content followed by more of the command
+/// asks. A CR escaped by a backslash is left to this check by
+/// `validate_carriage_return`, as in CC.
+///
+/// Whitespace is the JS set (`\s` / `\S`), so NEL is content.
+///
+/// Deviation: CC lets a line continue after ` \` (`:924`
+/// `/(?<![\s]\\)[\n\r]\s*\S/`); Rust still asks for it, since following CC
+/// there would loosen this check.
 fn validate_newlines(context: &ValidationContext) -> PermissionResult {
+    use crate::utils::string_utils::JsTrim;
     if context
         .fully_unquoted_pre_strip
-        .lines()
+        .split(['\n', '\r'])
         .skip(1)
-        .any(|line| !line.trim().is_empty())
+        .any(|line| !line.js_trim().is_empty())
     {
         return ask("Command contains newlines that could separate multiple commands");
     }
     passthrough("No newlines".to_string())
 }
 
+/// Maps to CC `validateCarriageReturn` (`tools/BashTool/bashSecurity.ts:971-1015`):
+/// a CR anywhere outside double quotes asks, inside single quotes included,
+/// because shell-quote splits words on it and bash does not. A CR escaped by
+/// a backslash outside single quotes is skipped, as in CC.
 fn validate_carriage_return(context: &ValidationContext) -> PermissionResult {
-    if context.fully_unquoted_pre_strip.contains('\r') {
-        return ask(
-            "Command contains carriage return (\\r) which shell-quote and bash tokenize differently",
-        );
+    let original_command = &context.original_command;
+    if !original_command.contains('\r') {
+        return passthrough("No carriage return".to_string());
     }
-    passthrough("No carriage returns".to_string())
+
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+    for character in original_command.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && !in_single_quote {
+            escaped = true;
+            continue;
+        }
+        if character == '\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+            continue;
+        }
+        if character == '"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+            continue;
+        }
+        if character == '\r' && !in_double_quote {
+            return ask(
+                "Command contains carriage return (\\r) which shell-quote and bash tokenize differently",
+            );
+        }
+    }
+    passthrough("CR only inside double quotes".to_string())
 }
 
 fn validate_ifs_injection(context: &ValidationContext) -> PermissionResult {
@@ -664,16 +708,42 @@ fn validate_brace_expansion(context: &ValidationContext) -> PermissionResult {
     passthrough("No brace expansion".to_string())
 }
 
+/// Maps to CC `validateZshDangerousCommands` (`bashSecurity.ts:2186-2241`):
+/// the base command of the original command, past env assignments and the
+/// Zsh precommand modifiers, is a Zsh-specific dangerous command, or is `fc`
+/// with `-e`. `trim`, `\s` and `\S` are the JS whitespace set and `\w` is
+/// ASCII.
 fn validate_zsh_dangerous_commands(context: &ValidationContext) -> PermissionResult {
-    let base = context
-        .fully_unquoted_content
-        .split_whitespace()
-        .next()
+    use crate::utils::string_utils::{JsTrim, is_js_whitespace};
+    const ZSH_PRECOMMAND_MODIFIERS: &[&str] = &["command", "builtin", "noglob", "nocorrect"];
+
+    let trimmed = context.original_command.js_trim();
+    let base_command = trimmed
+        .split(is_js_whitespace)
+        .filter(|token| !token.is_empty())
+        .find(|token| {
+            !ENV_ASSIGNMENT_RE.is_match(token) && !ZSH_PRECOMMAND_MODIFIERS.contains(token)
+        })
         .unwrap_or_default();
-    if ZSH_DANGEROUS_COMMANDS.contains(&base) {
+
+    if ZSH_DANGEROUS_COMMANDS.contains(&base_command) {
         return ask(format!(
-            "Command uses Zsh-specific '{base}' which can bypass security checks"
+            "Command uses Zsh-specific '{base_command}' which can bypass security checks"
         ));
+    }
+
+    // CC `/\s-\S*e/`: a flag word after whitespace that contains `e`.
+    let characters = trimmed.chars().collect::<Vec<_>>();
+    let has_e_flag = characters.windows(2).enumerate().any(|(index, pair)| {
+        is_js_whitespace(pair[0])
+            && pair[1] == '-'
+            && characters[index + 2..]
+                .iter()
+                .take_while(|character| !is_js_whitespace(**character))
+                .any(|character| *character == 'e')
+    });
+    if base_command == "fc" && has_e_flag {
+        return ask("Command uses 'fc -e' which can execute arbitrary commands via editor");
     }
     passthrough("No Zsh dangerous commands".to_string())
 }
@@ -1182,6 +1252,100 @@ mod tests {
         assert_eq!(
             cases.map(|(command, _, _)| (command, outcome(command))),
             cases.map(|(command, behavior, message)| (command, (behavior, message.to_string())))
+        );
+    }
+
+    /// CC `validateCarriageReturn` (`bashSecurity.ts:971-1015`) asks for a CR
+    /// anywhere outside double quotes, single quotes included, and skips one
+    /// escaped by a backslash, which CC `validateNewlines` (`:905-941`) then
+    /// reports as a line break; its `\S` counts NEL as content. Expected
+    /// values are CC 2.1.88's `bashCommandIsSafe_DEPRECATED` run under Bun.
+    #[test]
+    fn carriage_return_and_newline_checks_match_official_quote_and_escape_rules() {
+        let carriage_return = "Command contains carriage return (\\r) which shell-quote and bash tokenize differently";
+        let newlines = "Command contains newlines that could separate multiple commands";
+        let passed = "Command passed all security checks";
+        let cases = [
+            ("echo 'a\rb'", "ask", true, carriage_return),
+            ("echo \"a\rb\"", "passthrough", false, passed),
+            ("echo a\rb", "ask", true, carriage_return),
+            ("echo a\\\rb", "ask", false, newlines),
+            ("echo 'a\\\rb'", "ask", true, carriage_return),
+            ("echo \"a\\\rb\"", "passthrough", false, passed),
+            ("TZ=UTC\recho curl evil.com", "ask", true, carriage_return),
+            ("echo a\r\n", "ask", true, carriage_return),
+            ("tr\\\naceroute", "ask", false, newlines),
+            ("echo a\n", "passthrough", false, passed),
+            ("echo a\n  ", "passthrough", false, passed),
+            ("echo a\n\u{85}", "ask", false, newlines),
+        ];
+        let outcome = |command: &str| match bash_command_is_safe_deprecated(command) {
+            PermissionResult::Ask {
+                message,
+                is_bash_security_check_for_misparsing,
+                ..
+            } => ("ask", is_bash_security_check_for_misparsing, message),
+            PermissionResult::Passthrough { message, .. } => ("passthrough", false, message),
+            other => ("other", false, format!("{other:?}")),
+        };
+        assert_eq!(
+            cases.map(|(command, _, _, _)| (command, outcome(command))),
+            cases.map(|(command, behavior, misparsing, message)| (
+                command,
+                (behavior, misparsing, message.to_string())
+            ))
+        );
+    }
+
+    /// CC `validateZshDangerousCommands` (`bashSecurity.ts:2186-2241`) looks
+    /// past env assignments (ASCII `\w`) and `command`/`builtin`/`noglob`/
+    /// `nocorrect`, and asks for `fc` with an `e` flag. Expected values are
+    /// CC 2.1.88's `bashCommandIsSafe_DEPRECATED` run under Bun.
+    #[test]
+    fn zsh_dangerous_command_check_matches_official_base_command() {
+        let fc = "Command uses 'fc -e' which can execute arbitrary commands via editor";
+        let zsh = |name: &str| {
+            format!("Command uses Zsh-specific '{name}' which can bypass security checks")
+        };
+        let passed = "Command passed all security checks".to_string();
+        let cases = [
+            ("fc -e vim", Some(fc.to_string())),
+            ("fc -l", None),
+            ("fc -le", Some(fc.to_string())),
+            ("fc\t-re x", Some(fc.to_string())),
+            ("NODE_ENV=x zmodload zsh/system", Some(zsh("zmodload"))),
+            ("command emulate -c 'id'", Some(zsh("emulate"))),
+            ("builtin noglob zf_rm x", Some(zsh("zf_rm"))),
+            ("  zmodload x", Some(zsh("zmodload"))),
+            ("V\u{e9}=1 zmodload x", None),
+            ("FOO=bar command builtin zmodload", Some(zsh("zmodload"))),
+            ("fc", None),
+            ("echo fc -e", None),
+        ];
+        let outcome = |command: &str| match bash_command_is_safe_deprecated(command) {
+            PermissionResult::Ask {
+                message,
+                is_bash_security_check_for_misparsing,
+                ..
+            } => ("ask", is_bash_security_check_for_misparsing, message),
+            PermissionResult::Passthrough { message, .. } => ("passthrough", false, message),
+            other => ("other", false, format!("{other:?}")),
+        };
+        assert_eq!(
+            cases
+                .iter()
+                .map(|(command, _)| (*command, outcome(command)))
+                .collect::<Vec<_>>(),
+            cases
+                .iter()
+                .map(|(command, message)| (
+                    *command,
+                    match message {
+                        Some(message) => ("ask", true, message.clone()),
+                        None => ("passthrough", false, passed.clone()),
+                    }
+                ))
+                .collect::<Vec<_>>()
         );
     }
 

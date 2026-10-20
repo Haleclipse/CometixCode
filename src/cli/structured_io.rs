@@ -1193,7 +1193,7 @@ mod tests {
         );
         assert_eq!(
             serialize_decision_reason(Some(&PermissionDecisionReason::SubcommandResults {
-                reasons: std::collections::BTreeMap::new(),
+                reasons: indexmap::IndexMap::new(),
             })),
             None,
         );

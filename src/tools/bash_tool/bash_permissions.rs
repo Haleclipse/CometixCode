@@ -771,14 +771,17 @@ pub(super) fn ast_security_result(
     }
 }
 
-/// Maps to: CC `bashToolCheckPermission(...)` legacy-string path
-/// (`:1050-1178`). The trimmed `command` (`:1056`) is only for the deny
-/// message and the suggestion; rule matching, the path, sed, mode and
-/// read-only checks and every `updatedInput` take `input`.
+/// Maps to: CC `bashToolCheckPermission(...)` (`:1050-1178`). The trimmed
+/// `command` (`:1056`) is only for the deny message and the suggestion; rule
+/// matching, the path, sed, mode and read-only checks and every
+/// `updatedInput` take `input`. With the subcommand's AST (`astCommand`),
+/// prefix rules skip the compound re-split (`:1077-1080`) and the path check
+/// takes its argv and redirects (`:1112-1119`).
 fn bash_tool_check_permission(
     input_command: &str,
     tool_permission_context: &ToolPermissionContext,
     compound_command_has_cd: bool,
+    ast_command: Option<&crate::utils::bash::ast::SimpleCommand>,
     cwd: &std::path::Path,
 ) -> PermissionResult {
     let command = input_command.js_trim();
@@ -795,7 +798,7 @@ fn bash_tool_check_permission(
         input_command,
         tool_permission_context,
         BashRuleMatchMode::Prefix,
-        false,
+        ast_command.is_some(),
     );
     if let Some(rule) = matching.matching_deny_rules.first() {
         return PermissionResult::Deny {
@@ -819,12 +822,20 @@ fn bash_tool_check_permission(
     }
 
     let cwd_string = cwd.display().to_string();
-    let path_result = super::path_validation::check_path_constraints(
-        input_command,
-        &cwd_string,
-        tool_permission_context,
-        compound_command_has_cd,
-    );
+    let path_result = match ast_command {
+        Some(ast_command) => super::path_validation::check_path_constraints_from_ast(
+            std::slice::from_ref(ast_command),
+            &cwd_string,
+            tool_permission_context,
+            compound_command_has_cd,
+        ),
+        None => super::path_validation::check_path_constraints(
+            input_command,
+            &cwd_string,
+            tool_permission_context,
+            compound_command_has_cd,
+        ),
+    };
     if !matches!(path_result, PermissionResult::Passthrough { .. }) {
         return path_result;
     }
@@ -880,12 +891,13 @@ fn bash_tool_check_permission(
     }
 }
 
-/// Maps to: CC `checkCommandAndSuggestRules(...)`.
+/// Maps to: CC `checkCommandAndSuggestRules(...)` (`:1183-1255`).
 fn check_command_and_suggest_rules(
     command: &str,
     tool_permission_context: &ToolPermissionContext,
     command_prefix: Option<&str>,
     compound_command_has_cd: bool,
+    ast_parse_succeeded: bool,
     cwd: &std::path::Path,
 ) -> PermissionResult {
     let exact_match = bash_tool_check_exact_match_permission(command, tool_permission_context);
@@ -896,10 +908,12 @@ fn check_command_and_suggest_rules(
         return exact_match;
     }
 
+    // CC `:1200-1204` passes no AST command here.
     let permission_result = bash_tool_check_permission(
         command,
         tool_permission_context,
         compound_command_has_cd,
+        None,
         cwd,
     );
     if matches!(
@@ -909,9 +923,13 @@ fn check_command_and_suggest_rules(
         return permission_result;
     }
 
-    if !crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK").as_deref(),
-    ) {
+    // CC `:1217-1220`: skipped when the AST parse succeeded.
+    if !ast_parse_succeeded
+        && !crate::utils::env_utils::is_env_truthy(
+            crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK")
+                .as_deref(),
+        )
+    {
         // CC `bashPermissions.ts:1221-1236`: an `'other'` reason carrying the
         // validator's message.
         let safety_result = super::bash_security::bash_command_is_safe_deprecated(command);
@@ -988,12 +1006,12 @@ pub fn check_sandbox_auto_allow_from_ast(
 }
 
 fn check_sandbox_auto_allow_with_subcommands(
-    command: &str,
+    input_command: &str,
     tool_permission_context: &ToolPermissionContext,
     verified_subcommands: Option<&[&str]>,
 ) -> PermissionResult {
     // CC `:1274` `input.command.trim()`.
-    let command = command.js_trim();
+    let command = input_command.js_trim();
     let full = matching_rules_for_input(
         command,
         tool_permission_context,
@@ -1056,222 +1074,15 @@ fn check_sandbox_auto_allow_with_subcommands(
         };
     }
 
+    // CC `:1351-1358` `updatedInput: input`, not the trimmed command.
     PermissionResult::Allow {
-        updated_input: Some(serde_json::json!({ "command": command })),
+        updated_input: Some(serde_json::json!({ "command": input_command })),
         user_modified: None,
         decision_reason: Some(PermissionDecisionReason::Other {
             reason: "Auto-allowed with sandbox (autoAllowBashIfSandboxed enabled)".to_string(),
         }),
         tool_use_id: None,
         accept_feedback: None,
-        content_blocks: Vec::new(),
-    }
-}
-
-/// Maps to CC `bashToolHasPermission(...)` after a successful native AST
-/// projection (`bashPermissions.ts:1798-2480`). The parser has already proved
-/// each argv trustworthy, so this path checks every extracted command without
-/// routing the original control-flow source back through the legacy splitter.
-pub fn bash_tool_has_permission_from_ast(
-    command: &str,
-    commands: &[crate::utils::bash::ast::SimpleCommand],
-    tool_permission_context: &ToolPermissionContext,
-    cwd: &std::path::Path,
-) -> PermissionResult {
-    use std::collections::BTreeMap;
-
-    // `command` is `input.command`, untrimmed (`BashTool.tsx:755-756`); the
-    // deny messages below print `input.command` as CC does (`:1410`, `:1447`).
-    let exact = bash_tool_check_exact_match_permission(command, tool_permission_context);
-    if matches!(
-        exact,
-        PermissionResult::Deny { .. } | PermissionResult::Ask { .. }
-    ) {
-        return exact;
-    }
-
-    let full_matching = matching_rules_for_input(
-        command,
-        tool_permission_context,
-        BashRuleMatchMode::Prefix,
-        false,
-    );
-    if let Some(rule) = full_matching.matching_deny_rules.first() {
-        return PermissionResult::Deny {
-            message: format!("Permission to use Bash with command {command} has been denied."),
-            decision_reason: PermissionDecisionReason::Rule { rule: rule.clone() },
-            tool_use_id: None,
-        };
-    }
-    if let Some(rule) = full_matching.matching_ask_rules.first() {
-        return PermissionResult::Ask {
-            message: create_permission_request_message(None),
-            updated_input: None,
-            decision_reason: Some(PermissionDecisionReason::Rule { rule: rule.clone() }),
-            suggestions: Vec::new(),
-            blocked_path: None,
-            metadata: None,
-            is_bash_security_check_for_misparsing: false,
-            pending_classifier_check: None,
-            content_blocks: Vec::new(),
-        };
-    }
-
-    let normalized = commands
-        .iter()
-        .map(|command| strip_wrappers_from_argv(&command.argv))
-        .collect::<Vec<_>>();
-    let cd_count = normalized
-        .iter()
-        .filter(|argv| {
-            argv.first()
-                .is_some_and(|name| matches!(name.as_str(), "cd" | "pushd" | "popd"))
-        })
-        .count();
-    if cd_count > 1 {
-        return ask_without_suggestions(
-            "Multiple directory changes in one command require approval for clarity",
-        );
-    }
-    let compound_command_has_cd = cd_count > 0;
-    if compound_command_has_cd
-        && normalized
-            .iter()
-            .any(|argv| argv.first().is_some_and(|name| name == "git"))
-    {
-        return ask_without_suggestions(
-            "Compound commands with cd and git require approval to prevent bare repository attacks",
-        );
-    }
-
-    // Explicit subcommand deny rules must win before path asks.
-    for extracted in commands {
-        let matching = matching_rules_for_input(
-            &extracted.text,
-            tool_permission_context,
-            BashRuleMatchMode::Prefix,
-            false,
-        );
-        if let Some(rule) = matching.matching_deny_rules.first() {
-            return PermissionResult::Deny {
-                message: format!("Permission to use Bash with command {command} has been denied."),
-                decision_reason: PermissionDecisionReason::Rule { rule: rule.clone() },
-                tool_use_id: None,
-            };
-        }
-    }
-
-    let path_result = super::path_validation::check_path_constraints_from_ast(
-        commands,
-        &cwd.display().to_string(),
-        tool_permission_context,
-    );
-    if matches!(path_result, PermissionResult::Deny { .. }) {
-        return path_result;
-    }
-
-    let mut decisions = Vec::with_capacity(commands.len());
-    for extracted in commands {
-        let decision = bash_tool_check_permission(
-            &extracted.text,
-            tool_permission_context,
-            compound_command_has_cd,
-            cwd,
-        );
-        if matches!(decision, PermissionResult::Deny { .. }) {
-            return PermissionResult::Deny {
-                message: format!("Permission to use Bash with command {command} has been denied."),
-                decision_reason: PermissionDecisionReason::SubcommandResults {
-                    reasons: BTreeMap::from([(extracted.text.clone(), Box::new(decision))]),
-                },
-                tool_use_id: None,
-            };
-        }
-        decisions.push((extracted.text.clone(), decision));
-    }
-
-    let ask_count = decisions
-        .iter()
-        .filter(|(_, result)| matches!(result, PermissionResult::Ask { .. }))
-        .count();
-    let non_allow_count = decisions
-        .iter()
-        .filter(|(_, result)| !matches!(result, PermissionResult::Allow { .. }))
-        .count();
-    if matches!(path_result, PermissionResult::Ask { .. }) && ask_count == 0 {
-        return path_result;
-    }
-    if ask_count == 1 && non_allow_count == 1 {
-        if let Some((_, result)) = decisions
-            .into_iter()
-            .find(|(_, result)| matches!(result, PermissionResult::Ask { .. }))
-        {
-            return result;
-        }
-        unreachable!("ask_count guarantees an ask result");
-    }
-
-    if matches!(exact, PermissionResult::Allow { .. }) {
-        return exact;
-    }
-    if decisions
-        .iter()
-        .all(|(_, result)| matches!(result, PermissionResult::Allow { .. }))
-    {
-        return PermissionResult::Allow {
-            updated_input: Some(serde_json::json!({ "command": command })),
-            user_modified: None,
-            decision_reason: Some(PermissionDecisionReason::SubcommandResults {
-                reasons: decisions
-                    .into_iter()
-                    .map(|(subcommand, result)| (subcommand, Box::new(result)))
-                    .collect(),
-            }),
-            tool_use_id: None,
-            accept_feedback: None,
-            content_blocks: Vec::new(),
-        };
-    }
-
-    // CC's successful-AST path still sends a single non-allow command through
-    // `checkCommandAndSuggestRules` directly; only true multi-command input is
-    // wrapped in a `subcommandResults` aggregate for compound-command UI.
-    if decisions.len() == 1 {
-        return decisions
-            .into_iter()
-            .next()
-            .expect("single decision exists")
-            .1;
-    }
-
-    let mut suggestions = Vec::new();
-    let mut reasons = BTreeMap::new();
-    for (subcommand, result) in decisions {
-        if !matches!(result, PermissionResult::Allow { .. }) {
-            for suggestion in suggestion_for_exact_command(&subcommand) {
-                if suggestions.len() >= MAX_SUGGESTED_RULES_FOR_COMPOUND {
-                    break;
-                }
-                if !suggestions.contains(&suggestion) {
-                    suggestions.push(suggestion);
-                }
-            }
-        }
-        reasons.insert(subcommand, Box::new(result));
-    }
-    let decision_reason = PermissionDecisionReason::SubcommandResults { reasons };
-    PermissionResult::Ask {
-        message: create_permission_request_message(Some(&decision_reason)),
-        updated_input: None,
-        decision_reason: Some(decision_reason),
-        suggestions,
-        blocked_path: match path_result {
-            PermissionResult::Ask { blocked_path, .. } => blocked_path,
-            _ => None,
-        },
-        metadata: None,
-        is_bash_security_check_for_misparsing: false,
-        pending_classifier_check: build_pending_classifier_check(command, tool_permission_context),
         content_blocks: Vec::new(),
     }
 }
@@ -1293,49 +1104,244 @@ fn ask_without_suggestions(reason: &str) -> PermissionResult {
     }
 }
 
-/// Maps to: CC `bashToolHasPermission(...)` legacy path in external builds.
-/// `command` is `input.command` as the tool received it: CC trims nowhere on
-/// the way in (`BashTool.tsx:755-756`), so the security validators see the
-/// leading and trailing characters too.
+/// Maps to CC `filterCdCwdSubcommands(...)` (`bashPermissions.ts:1367-1382`):
+/// drops the `cd <cwd>` a model likes to prepend and keeps the AST commands
+/// aligned with what is left.
+fn filter_cd_cwd_subcommands<'a>(
+    raw_subcommands: Vec<String>,
+    ast_commands: Option<&'a [crate::utils::bash::ast::SimpleCommand]>,
+    cwd: &str,
+    cwd_mingw: &str,
+) -> (
+    Vec<String>,
+    Vec<Option<&'a crate::utils::bash::ast::SimpleCommand>>,
+) {
+    let cd_cwd = format!("cd {cwd}");
+    let cd_cwd_mingw = format!("cd {cwd_mingw}");
+    raw_subcommands
+        .into_iter()
+        .enumerate()
+        .filter(|(_, command)| *command != cd_cwd && *command != cd_cwd_mingw)
+        .map(|(index, command)| {
+            (
+                command,
+                ast_commands.and_then(|commands| commands.get(index)),
+            )
+        })
+        .unzip()
+}
+
+/// Maps to: CC `bashToolHasPermission(...)` (`bashPermissions.ts:1663-2557`),
+/// all of `BashTool.checkPermissions` (`BashTool.tsx:755-757`). `command` is
+/// `input.command` as the tool received it: CC trims nowhere on the way in, so
+/// the security validators see the leading and trailing characters too. The
+/// tree-sitter parse runs in internal builds only (CC `TREE_SITTER_BASH`);
+/// external builds take the legacy path. The Bash prompt-rule classifiers
+/// (`:1859-1971`) are disabled in both.
 pub fn bash_tool_has_permission(
     command: &str,
+    dangerously_disable_sandbox: bool,
     tool_permission_context: &ToolPermissionContext,
     cwd: &std::path::Path,
 ) -> PermissionResult {
-    let exact_match = bash_tool_check_exact_match_permission(command, tool_permission_context);
-    if !matches!(exact_match, PermissionResult::Passthrough { .. }) {
-        return exact_match;
+    let injection_check_disabled = crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK").as_deref(),
+    );
+
+    // CC `:1670-1806`.
+    let mut ast_result = None;
+    if crate::utils::build_profile::build_audience().is_internal() && !injection_check_disabled {
+        match crate::utils::bash::ast::parse_for_security(command) {
+            crate::utils::bash::ast::ParseForSecurityResult::TooComplex { reason, .. } => {
+                return ast_security_result(command, tool_permission_context, &reason, &[]);
+            }
+            crate::utils::bash::ast::ParseForSecurityResult::Simple { commands } => {
+                if let crate::utils::bash::ast::SemanticCheckResult::Unsafe { reason } =
+                    crate::utils::bash::ast::check_semantics(&commands)
+                {
+                    return ast_security_result(
+                        command,
+                        tool_permission_context,
+                        &reason,
+                        &commands,
+                    );
+                }
+                ast_result = Some(commands);
+            }
+            crate::utils::bash::ast::ParseForSecurityResult::ParseUnavailable => {}
+        }
+    }
+    let ast_commands = ast_result.as_deref();
+
+    // CC `:1811-1827`: the shell-quote pre-check of the legacy path, which the
+    // injection-check switch does not skip.
+    if ast_commands.is_none()
+        && let Err(error) = crate::utils::bash::shell_quote::try_parse_shell_command(command)
+    {
+        let decision_reason = PermissionDecisionReason::Other {
+            reason: format!("Command contains malformed syntax that cannot be parsed: {error}"),
+        };
+        return PermissionResult::Ask {
+            message: create_permission_request_message(Some(&decision_reason)),
+            updated_input: None,
+            decision_reason: Some(decision_reason),
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check: None,
+            content_blocks: Vec::new(),
+        };
     }
 
-    if !crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK").as_deref(),
-    ) {
-        // CC `bashPermissions.ts:2085-2141` legacy gate.
-        //
-        // Deviation until audit T10 is done: every ask here carries the
-        // bypass-immune `safetyCheck` reason, misparsing ones included, where
-        // CC gives a misparsing ask `{ type: 'other' }` (`:2119-2122`). The gate
-        // around it is not 1:1 yet: CC stops only on misparsing asks
-        // (`:2092-2095`) and re-checks what is left after stripping safe
-        // heredoc substitutions (`:2096-2108`), which is not ported; and the
-        // Rust validators do not decide "misparsing" exactly as CC's do (some
-        // report it where CC does not, some still use Rust trim and `\s`). With
-        // `other`, those differences would let bypassPermissions run commands
-        // that CC stops at the path check, e.g. a heredoc substitution or a
-        // Rust-only misparsing ask redirected into `~/.bashrc` or
-        // `.claude/settings.json`. Switching misparsing asks to `other` has to
-        // wait for T10; `is_bash_security_check_for_misparsing` is already set
-        // by `bash_security` for that.
-        let safety_result = super::bash_security::bash_command_is_safe_deprecated(command);
-        if let PermissionResult::Ask { message, .. } = safety_result {
-            let decision_reason = PermissionDecisionReason::SafetyCheck {
-                reason: message,
-                classifier_approvable: true,
+    // CC `:1829-1843`.
+    let settings = crate::utils::settings::get_initial_settings();
+    if crate::utils::sandbox::sandbox_adapter::is_auto_allow_bash_if_sandboxed_enabled(&settings)
+        && !has_obscured_command_names(command)
+        && super::should_use_sandbox::should_use_sandbox(&super::should_use_sandbox::SandboxInput {
+            command: Some(command.to_string()),
+            dangerously_disable_sandbox,
+        })
+    {
+        return match ast_commands {
+            Some(commands) => {
+                check_sandbox_auto_allow_from_ast(command, commands, tool_permission_context)
+            }
+            None => check_sandbox_auto_allow(command, tool_permission_context),
+        };
+    }
+
+    // CC `:1846-1854`: only an exact deny returns here; an exact ask rule
+    // takes effect where a subcommand matches it (`:1065-1070`).
+    let exact_match_result =
+        bash_tool_check_exact_match_permission(command, tool_permission_context);
+    if matches!(exact_match_result, PermissionResult::Deny { .. }) {
+        return exact_match_result;
+    }
+    let injection_check_enabled = !injection_check_disabled;
+    // CC `:2085-2142` legacy gate, skipped when the AST parse succeeded; how
+    // its ask is answered is below `checks`.
+    let legacy_gate_ask = if ast_commands.is_none() && injection_check_enabled {
+        match super::bash_security::bash_command_is_safe_deprecated(command) {
+            PermissionResult::Ask {
+                message,
+                is_bash_security_check_for_misparsing,
+                ..
+            } => Some((message, is_bash_security_check_for_misparsing)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // CC's `getCwd()` for the path checks (`:2047`, `:2278`).
+    let cwd_string = cwd.display().to_string();
+    let result = 'checks: {
+        // CC `:1976-2076`: operators first, every pipe segment going through
+        // this whole function.
+        let mut command_operator_result =
+            super::bash_command_helpers::check_command_operator_permissions(
+                command,
+                |segment| {
+                    bash_tool_has_permission(
+                        segment,
+                        dangerously_disable_sandbox,
+                        tool_permission_context,
+                        cwd,
+                    )
+                },
+                super::bash_command_helpers::CommandIdentityCheckers::default(),
+            );
+        if !matches!(
+            command_operator_result,
+            PermissionResult::Passthrough { .. }
+        ) {
+            if matches!(command_operator_result, PermissionResult::Allow { .. }) {
+                // CC `:2002-2036`: the segments were checked without their
+                // redirections, so the original command is checked again,
+                // on the legacy path only.
+                if ast_commands.is_none()
+                    && let PermissionResult::Ask { message, .. } =
+                        super::bash_security::bash_command_is_safe_deprecated(command)
+                {
+                    let reason = PermissionDecisionReason::Other { reason: message };
+                    break 'checks PermissionResult::Ask {
+                        message: create_permission_request_message(Some(&reason)),
+                        updated_input: None,
+                        decision_reason: Some(reason),
+                        suggestions: Vec::new(),
+                        blocked_path: None,
+                        metadata: None,
+                        is_bash_security_check_for_misparsing: false,
+                        pending_classifier_check: build_pending_classifier_check(
+                            command,
+                            tool_permission_context,
+                        ),
+                        content_blocks: Vec::new(),
+                    };
+                }
+                // CC `:2045-2055`.
+                let path_result = match ast_commands {
+                    Some(commands) => super::path_validation::check_path_constraints_from_ast(
+                        commands,
+                        &cwd_string,
+                        tool_permission_context,
+                        command_has_any_cd(command),
+                    ),
+                    None => super::path_validation::check_path_constraints(
+                        command,
+                        &cwd_string,
+                        tool_permission_context,
+                        command_has_any_cd(command),
+                    ),
+                };
+                if !matches!(path_result, PermissionResult::Passthrough { .. }) {
+                    break 'checks path_result;
+                }
+            }
+            // CC `:2060-2073`.
+            if let PermissionResult::Ask {
+                pending_classifier_check,
+                ..
+            } = &mut command_operator_result
+            {
+                *pending_classifier_check =
+                    build_pending_classifier_check(command, tool_permission_context);
+            }
+            break 'checks command_operator_result;
+        }
+
+        // CC `:2147-2157`.
+        let cwd_mingw = if matches!(
+            crate::utils::platform::get_platform(),
+            crate::utils::platform::Platform::Windows
+        ) {
+            crate::utils::windows_paths::windows_path_to_posix_path(&cwd_string)
+        } else {
+            cwd_string.clone()
+        };
+        let raw_subcommands = match ast_commands {
+            Some(commands) => commands
+                .iter()
+                .map(|command| command.text.clone())
+                .collect(),
+            None => split_command_deprecated(command),
+        };
+        let (subcommands, ast_commands_by_index) =
+            filter_cd_cwd_subcommands(raw_subcommands, ast_commands, &cwd_string, &cwd_mingw);
+
+        // CC `:2162-2179`, legacy path only.
+        if ast_commands.is_none() && subcommands.len() > MAX_SUBCOMMANDS_FOR_SECURITY_CHECK {
+            let reason = PermissionDecisionReason::Other {
+                reason: format!(
+                    "Command splits into {} subcommands, too many to safety-check individually",
+                    subcommands.len()
+                ),
             };
-            return PermissionResult::Ask {
-                message: create_permission_request_message(Some(&decision_reason)),
+            break 'checks PermissionResult::Ask {
+                message: create_permission_request_message(Some(&reason)),
                 updated_input: None,
-                decision_reason: Some(decision_reason),
+                decision_reason: Some(reason),
                 suggestions: Vec::new(),
                 blocked_path: None,
                 metadata: None,
@@ -1344,80 +1350,382 @@ pub fn bash_tool_has_permission(
                 content_blocks: Vec::new(),
             };
         }
-    }
 
-    let subcommands = split_command_deprecated(command)
-        .into_iter()
-        .map(|command| command.trim().to_string())
-        .filter(|command| !command.is_empty())
-        .collect::<Vec<_>>();
-    if subcommands.len() > MAX_SUBCOMMANDS_FOR_SECURITY_CHECK {
-        let reason = PermissionDecisionReason::Other {
-            reason: "Command is too complex to analyze safely".to_string(),
+        // CC `:2182-2200`.
+        let cd_commands = subcommands
+            .iter()
+            .filter(|subcommand| is_normalized_cd_command(subcommand))
+            .count();
+        if cd_commands > 1 {
+            break 'checks ask_without_suggestions(
+                "Multiple directory changes in one command require approval for clarity",
+            );
+        }
+        let compound_command_has_cd = cd_commands > 0;
+
+        // CC `:2209-2225`.
+        if compound_command_has_cd
+            && subcommands
+                .iter()
+                .any(|subcommand| is_normalized_git_command(subcommand.js_trim()))
+        {
+            break 'checks ask_without_suggestions(
+                "Compound commands with cd and git require approval to prevent bare repository attacks",
+            );
+        }
+
+        // CC `:2239-2246`.
+        let subcommand_permission_decisions = subcommands
+            .iter()
+            .zip(&ast_commands_by_index)
+            .map(|(subcommand, ast_command)| {
+                bash_tool_check_permission(
+                    subcommand,
+                    tool_permission_context,
+                    compound_command_has_cd,
+                    *ast_command,
+                    cwd,
+                )
+            })
+            .collect::<Vec<_>>();
+        let decision_reasons = || -> indexmap::IndexMap<String, Box<PermissionResult>> {
+            subcommands
+                .iter()
+                .cloned()
+                .zip(
+                    subcommand_permission_decisions
+                        .iter()
+                        .cloned()
+                        .map(Box::new),
+                )
+                .collect()
         };
-        return PermissionResult::Ask {
-            message: create_permission_request_message(Some(&reason)),
-            updated_input: None,
-            decision_reason: Some(reason),
-            suggestions: Vec::new(),
-            blocked_path: None,
-            metadata: None,
-            is_bash_security_check_for_misparsing: false,
-            pending_classifier_check: build_pending_classifier_check(
+
+        // CC `:2249-2266`.
+        if subcommand_permission_decisions
+            .iter()
+            .any(|decision| matches!(decision, PermissionResult::Deny { .. }))
+        {
+            break 'checks PermissionResult::Deny {
+                message: format!("Permission to use Bash with command {command} has been denied."),
+                decision_reason: PermissionDecisionReason::SubcommandResults {
+                    reasons: decision_reasons(),
+                },
+                tool_use_id: None,
+            };
+        }
+
+        // CC `:2276-2286`: redirections were stripped from the subcommands, so
+        // the original command's paths are checked here (every AST command's,
+        // the dropped `cd <cwd>` included).
+        let path_result = match ast_commands {
+            Some(commands) => super::path_validation::check_path_constraints_from_ast(
+                commands,
+                &cwd_string,
+                tool_permission_context,
+                compound_command_has_cd,
+            ),
+            None => super::path_validation::check_path_constraints(
+                command,
+                &cwd_string,
+                tool_permission_context,
+                compound_command_has_cd,
+            ),
+        };
+        if matches!(path_result, PermissionResult::Deny { .. }) {
+            break 'checks path_result;
+        }
+
+        // CC `:2288-2312`.
+        let ask_subresult = subcommand_permission_decisions
+            .iter()
+            .find(|decision| matches!(decision, PermissionResult::Ask { .. }));
+        let non_allow_count = subcommand_permission_decisions
+            .iter()
+            .filter(|decision| !matches!(decision, PermissionResult::Allow { .. }))
+            .count();
+        if matches!(path_result, PermissionResult::Ask { .. }) && ask_subresult.is_none() {
+            break 'checks path_result;
+        }
+
+        // CC `:2319-2331`: one subcommand needs approval, so its own answer is
+        // the answer.
+        if let Some(ask_subresult) = ask_subresult
+            && non_allow_count == 1
+        {
+            let mut result = ask_subresult.clone();
+            if let PermissionResult::Ask {
+                pending_classifier_check,
+                ..
+            } = &mut result
+            {
+                *pending_classifier_check =
+                    build_pending_classifier_check(command, tool_permission_context);
+            }
+            break 'checks result;
+        }
+        let has_ask_subresult = ask_subresult.is_some();
+
+        // CC `:2334-2336`.
+        if matches!(exact_match_result, PermissionResult::Allow { .. }) {
+            break 'checks exact_match_result.clone();
+        }
+
+        // CC `:2343-2367`, legacy path only.
+        let has_possible_command_injection = ast_commands.is_none()
+            && injection_check_enabled
+            && subcommands.iter().any(|subcommand| {
+                !matches!(
+                    super::bash_security::bash_command_is_safe_deprecated(subcommand),
+                    PermissionResult::Passthrough { .. }
+                )
+            });
+
+        // CC lets a command that splits into no subcommands through below: an
+        // empty list passes both `every` checks (`:2368-2385`, `:2455-2470`).
+        // Rust checks the command itself instead, which prompts for an empty
+        // or blank command; allowing that would loosen this check.
+        if subcommands.is_empty() {
+            break 'checks check_command_and_suggest_rules(
                 command,
                 tool_permission_context,
-            ),
-            content_blocks: Vec::new(),
+                None,
+                compound_command_has_cd,
+                ast_commands.is_some(),
+                cwd,
+            );
+        }
+
+        // CC `:2368-2385`.
+        if !has_possible_command_injection
+            && subcommand_permission_decisions
+                .iter()
+                .all(|decision| matches!(decision, PermissionResult::Allow { .. }))
+        {
+            break 'checks PermissionResult::Allow {
+                updated_input: Some(serde_json::json!({ "command": command })),
+                user_modified: None,
+                decision_reason: Some(PermissionDecisionReason::SubcommandResults {
+                    reasons: decision_reasons(),
+                }),
+                tool_use_id: None,
+                accept_feedback: None,
+                content_blocks: Vec::new(),
+            };
+        }
+
+        // CC `:2390-2402` asks a prefix function only when a test injects one;
+        // the prefix stays null.
+        // CC `:2406-2432`.
+        if subcommands.len() == 1 {
+            let mut result = check_command_and_suggest_rules(
+                &subcommands[0],
+                tool_permission_context,
+                None,
+                compound_command_has_cd,
+                ast_commands.is_some(),
+                cwd,
+            );
+            if let PermissionResult::Ask {
+                pending_classifier_check,
+                ..
+            }
+            | PermissionResult::Passthrough {
+                pending_classifier_check,
+                ..
+            } = &mut result
+            {
+                *pending_classifier_check =
+                    build_pending_classifier_check(command, tool_permission_context);
+            }
+            break 'checks result;
+        }
+
+        // CC `:2435-2451`: a `Map` keyed by subcommand, so a repeated
+        // subcommand keeps its first position and its last result.
+        let mut subcommand_results = indexmap::IndexMap::new();
+        for subcommand in &subcommands {
+            subcommand_results.insert(
+                subcommand.clone(),
+                check_command_and_suggest_rules(
+                    subcommand,
+                    tool_permission_context,
+                    None,
+                    compound_command_has_cd,
+                    ast_commands.is_some(),
+                    cwd,
+                ),
+            );
+        }
+
+        // CC `:2455-2470`.
+        if subcommand_results
+            .values()
+            .all(|result| matches!(result, PermissionResult::Allow { .. }))
+        {
+            break 'checks PermissionResult::Allow {
+                updated_input: Some(serde_json::json!({ "command": command })),
+                user_modified: None,
+                decision_reason: Some(PermissionDecisionReason::SubcommandResults {
+                    reasons: subcommand_results
+                        .into_iter()
+                        .map(|(subcommand, result)| (subcommand, Box::new(result)))
+                        .collect(),
+                }),
+                tool_use_id: None,
+                accept_feedback: None,
+                content_blocks: Vec::new(),
+            };
+        }
+
+        // CC `:2473-2514`: a `Map` keyed by the rule string.
+        let mut collected_rules = indexmap::IndexMap::new();
+        let mut collect_rule = |rule: crate::types::permissions::PermissionRuleValue| {
+            collected_rules.insert(
+                crate::utils::permissions::permission_rule_parser::permission_rule_value_to_string(
+                    &rule,
+                ),
+                rule,
+            );
         };
-    }
+        for (subcommand, permission_result) in &subcommand_results {
+            let (updates, is_ask, decision_reason) = match permission_result {
+                PermissionResult::Ask {
+                    suggestions,
+                    decision_reason,
+                    ..
+                } => (suggestions, true, decision_reason),
+                PermissionResult::Passthrough {
+                    suggestions,
+                    decision_reason,
+                    ..
+                } => (suggestions, false, decision_reason),
+                PermissionResult::Allow { .. } | PermissionResult::Deny { .. } => continue,
+            };
+            let rules = crate::utils::permissions::permission_update::extract_rules(updates);
+            let has_rules = !rules.is_empty();
+            for rule in rules {
+                collect_rule(rule);
+            }
+            if is_ask
+                && !has_rules
+                && !matches!(decision_reason, Some(PermissionDecisionReason::Rule { .. }))
+            {
+                for rule in crate::utils::permissions::permission_update::extract_rules(
+                    &suggestion_for_exact_command(subcommand),
+                ) {
+                    collect_rule(rule);
+                }
+            }
+        }
 
-    if command.contains('|') {
-        return super::bash_command_helpers::check_command_operator_permissions(
-            command,
-            |subcommand| {
-                let prefix = get_simple_command_prefix(subcommand);
-                check_command_and_suggest_rules(
-                    subcommand,
-                    tool_permission_context,
-                    prefix.as_deref(),
-                    command_has_any_cd(command),
-                    cwd,
-                )
-            },
-            super::bash_command_helpers::CommandIdentityCheckers::default(),
-        );
-    }
-
-    if subcommands.len() > 1 {
-        let segments = subcommands
-            .iter()
-            .map(|s| s.to_string())
+        // CC `:2523-2537`.
+        let capped_rules = collected_rules
+            .into_values()
+            .take(MAX_SUGGESTED_RULES_FOR_COMPOUND)
             .collect::<Vec<_>>();
-        return super::bash_command_helpers::segmented_command_permission_result(
-            command,
-            &segments,
-            |subcommand| {
-                let prefix = get_simple_command_prefix(subcommand);
-                check_command_and_suggest_rules(
-                    subcommand,
-                    tool_permission_context,
-                    prefix.as_deref(),
-                    command_has_any_cd(command),
-                    cwd,
-                )
-            },
-            super::bash_command_helpers::CommandIdentityCheckers::default(),
-        );
-    }
+        let suggested_updates = if capped_rules.is_empty() {
+            Vec::new()
+        } else {
+            vec![PermissionUpdate::AddRules {
+                destination: crate::types::permissions::PermissionUpdateDestination::LocalSettings,
+                behavior: crate::types::permissions::PermissionBehavior::Allow,
+                rules: capped_rules,
+            }]
+        };
 
-    let prefix = get_simple_command_prefix(command);
-    check_command_and_suggest_rules(
-        command,
-        tool_permission_context,
-        prefix.as_deref(),
-        false,
-        cwd,
-    )
+        // CC `:2516-2519`, `:2543-2556`.
+        let decision_reason = PermissionDecisionReason::SubcommandResults {
+            reasons: subcommand_results
+                .into_iter()
+                .map(|(subcommand, result)| (subcommand, Box::new(result)))
+                .collect(),
+        };
+        let message = create_permission_request_message(Some(&decision_reason));
+        let pending_classifier_check =
+            build_pending_classifier_check(command, tool_permission_context);
+        if has_ask_subresult {
+            PermissionResult::Ask {
+                message,
+                updated_input: None,
+                decision_reason: Some(decision_reason),
+                suggestions: suggested_updates,
+                blocked_path: None,
+                metadata: None,
+                is_bash_security_check_for_misparsing: false,
+                pending_classifier_check,
+                content_blocks: Vec::new(),
+            }
+        } else {
+            PermissionResult::Passthrough {
+                message,
+                decision_reason: Some(decision_reason),
+                suggestions: suggested_updates,
+                blocked_path: None,
+                pending_classifier_check,
+            }
+        }
+    };
+
+    let Some((gate_message, gate_ask_is_misparsing)) = legacy_gate_ask else {
+        return result;
+    };
+    // Deviation until audit T10; this whole block goes when the gate follows
+    // CC. CC's gate runs after the operator check, so a pipeline never reaches
+    // it; the Rust gate also answers for a pipeline, which is stricter than
+    // CC. CC's gate stops only on a misparsing ask
+    // (`:2092-2095`) that survives the heredoc-remainder re-check
+    // (`:2096-2108`); it answers that ask with an exact allow rule if one
+    // matches (`:2111-2117`), otherwise with `{ type: 'other' }`
+    // (`:2119-2122`). Every other ask falls through to the checks above, so
+    // `result` is CC's answer for it. The Rust gate stops on every ask and
+    // answers with the bypass-immune `safetyCheck`, because the remainder
+    // re-check is not ported and the Rust validators do not decide
+    // "misparsing" exactly as CC's do (some report it where CC does not, some
+    // still use Rust trim and `\s`): with `other`, bypassPermissions would run
+    // protected-path writes that CC stops at the path check. So that stopping
+    // never answers below what CC gives:
+    // - with an exact allow rule, `result` answers. That is CC's answer when
+    //   CC falls through; for a misparsing ask CC would allow at once, and
+    //   `result` still asks when a path check does.
+    // - a deny from the checks above wins, which is CC's answer when CC falls
+    //   through and stricter than CC's `other` ask otherwise.
+    // - a `safetyCheck` ask from them is CC's answer when CC falls through,
+    //   which is certain for a non-misparsing ask. For a misparsing ask only
+    //   the one the classifier may not approve wins (a suspicious Windows
+    //   path, `filesystem.ts:630-639`), so auto mode prompts and headless
+    //   sessions deny (`permissions.ts:532-548`) instead of asking the
+    //   classifier.
+    if matches!(exact_match_result, PermissionResult::Allow { .. }) {
+        return result;
+    }
+    match &result {
+        PermissionResult::Deny { .. } => return result,
+        PermissionResult::Ask {
+            decision_reason:
+                Some(PermissionDecisionReason::SafetyCheck {
+                    classifier_approvable,
+                    ..
+                }),
+            ..
+        } if !gate_ask_is_misparsing || !*classifier_approvable => return result,
+        _ => {}
+    }
+    let decision_reason = PermissionDecisionReason::SafetyCheck {
+        reason: gate_message,
+        classifier_approvable: true,
+    };
+    PermissionResult::Ask {
+        message: create_permission_request_message(Some(&decision_reason)),
+        updated_input: None,
+        decision_reason: Some(decision_reason),
+        suggestions: Vec::new(),
+        blocked_path: None,
+        metadata: None,
+        is_bash_security_check_for_misparsing: false,
+        pending_classifier_check: None,
+        content_blocks: Vec::new(),
+    }
 }
 
 /// Maps to CC `peekSpeculativeClassifierCheck(command)`.
@@ -1710,6 +2018,14 @@ mod tests {
     /// so these protected-path writes still ask in bypassPermissions. The
     /// inputs are the review's: Unicode whitespace, heredoc substitutions
     /// (C1), Rust-only misparsing reports (C2) and NEL read as whitespace (C3).
+    /// The heredoc writes into `.claude/settings.json` and the escaped space
+    /// is `\\ ` (an escaped backslash, then a space): for those CC 2.1.88's
+    /// `bashToolHasPermission` under Bun gives `safetyCheck` from its path
+    /// check. Written `> ~/.bashrc` or with a single backslash, CC asks with
+    /// `other` and bypassPermissions allows them.
+    ///
+    /// External build only: internal builds take the AST path first.
+    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn legacy_gate_asks_keep_safety_check_until_t10() {
         let context = ToolPermissionContext {
@@ -1721,12 +2037,12 @@ mod tests {
             "echo \"\u{4f60}\u{597d}\u{3000}\u{4e16}\u{754c}\"",
             "echo \"a\u{a0}b\"",
             "echo hi > .claude/settings.json",
-            "echo \"$(cat <<'EOF'\nexport X=1\nEOF\n)\" > ~/.bashrc",
+            "echo \"$(cat <<'EOF'\nexport X=1\nEOF\n)\" > .claude/settings.json",
             "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" > .claude/settings.json",
             "git commit --allow-empty -m 'x `id`' > .claude/settings.json",
             "IFS=x echo hi > .claude/settings.json",
             "echo {a.b} > .claude/settings.json",
-            "echo a\\ b > .claude/settings.json",
+            "echo a\\\\ b > .claude/settings.json",
             "echo \\x > .claude/settings.json",
             "\u{85}-x > .claude/settings.json",
             "echo $x\u{85}> .claude/settings.json",
@@ -1735,7 +2051,7 @@ mod tests {
             commands.map(|command| (
                 command,
                 matches!(
-                    bash_tool_has_permission(command, &context, &cwd),
+                    bash_tool_has_permission(command, false, &context, &cwd),
                     PermissionResult::Ask {
                         decision_reason: Some(PermissionDecisionReason::SafetyCheck { .. }),
                         ..
@@ -1754,7 +2070,9 @@ mod tests {
     /// run under Bun with an empty permission context (`ls\u{85}` is not a
     /// read-only command there, so it is a plain prompt). The legacy-gate asks
     /// carry `safetyCheck` here where CC's are `other`, the deviation
-    /// `bash_tool_has_permission` keeps until audit T10.
+    /// `bash_tool_has_permission` keeps until audit T10. External build only:
+    /// internal builds take the AST path first.
+    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn untrimmed_input_reaches_security_checks_as_official() {
         let context = ToolPermissionContext::default();
@@ -1764,7 +2082,7 @@ mod tests {
             let read_only =
                 super::super::read_only_validation::check_read_only_constraints(command, &cwd);
             let (behavior, message, reason) =
-                match bash_tool_has_permission(command, &context, &cwd) {
+                match bash_tool_has_permission(command, false, &context, &cwd) {
                     PermissionResult::Ask {
                         message,
                         decision_reason: Some(PermissionDecisionReason::SafetyCheck { reason, .. }),
@@ -1823,7 +2141,9 @@ mod tests {
     /// allows with `updatedInput: input` (`:1022-1030`): surrounding spaces and
     /// a trailing NBSP still match `Bash(npm test)` and the untouched input
     /// runs; a trailing NEL is not trimmed, so it is a plain prompt. Expected
-    /// values are CC 2.1.88's `bashToolHasPermission` run under Bun.
+    /// values are CC 2.1.88's `bashToolHasPermission` run under Bun (legacy
+    /// path; internal builds take the AST path first).
+    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn exact_allow_rule_matches_js_trimmed_input_as_official() {
         let mut context = ToolPermissionContext::default();
@@ -1835,25 +2155,26 @@ mod tests {
             )],
         );
         let cwd = crate::utils::cwd::get_cwd();
-        let outcome =
-            |command: &'static str| match bash_tool_has_permission(command, &context, &cwd) {
-                PermissionResult::Allow {
-                    updated_input,
-                    decision_reason: Some(PermissionDecisionReason::Rule { .. }),
-                    ..
-                } => (
-                    command,
-                    "allow",
-                    updated_input
-                        .and_then(|input| input["command"].as_str().map(str::to_string))
-                        .unwrap_or_default(),
-                ),
-                PermissionResult::Passthrough {
-                    decision_reason: Some(PermissionDecisionReason::Other { reason }),
-                    ..
-                } => (command, "passthrough", reason),
-                other => (command, "other", format!("{other:?}")),
-            };
+        let outcome = |command: &'static str| match bash_tool_has_permission(
+            command, false, &context, &cwd,
+        ) {
+            PermissionResult::Allow {
+                updated_input,
+                decision_reason: Some(PermissionDecisionReason::Rule { .. }),
+                ..
+            } => (
+                command,
+                "allow",
+                updated_input
+                    .and_then(|input| input["command"].as_str().map(str::to_string))
+                    .unwrap_or_default(),
+            ),
+            PermissionResult::Passthrough {
+                decision_reason: Some(PermissionDecisionReason::Other { reason }),
+                ..
+            } => (command, "passthrough", reason),
+            other => (command, "other", format!("{other:?}")),
+        };
         assert_eq!(
             ["npm test", " npm test ", "npm test\u{a0}", "npm test\u{85}"].map(outcome),
             [
@@ -1972,12 +2293,12 @@ mod tests {
         );
 
         assert!(matches!(
-            bash_tool_check_permission("FOO=a=b rm -rf target", &context, false, &std::env::current_dir().unwrap()),
+            bash_tool_check_permission("FOO=a=b rm -rf target", &context, false, None, &std::env::current_dir().unwrap()),
             PermissionResult::Deny { decision_reason: PermissionDecisionReason::Rule { ref rule }, .. }
                 if rule.rule_behavior == PermissionBehavior::Deny
         ));
         assert!(matches!(
-            bash_tool_check_permission("NODE_ENV=test timeout 10 npm run build", &context, false, &std::env::current_dir().unwrap()),
+            bash_tool_check_permission("NODE_ENV=test timeout 10 npm run build", &context, false, None, &std::env::current_dir().unwrap()),
             PermissionResult::Allow { decision_reason: Some(PermissionDecisionReason::Rule { ref rule }), .. }
                 if rule.rule_behavior == PermissionBehavior::Allow
         ));
@@ -2052,11 +2373,11 @@ mod tests {
         );
 
         assert!(matches!(
-            bash_tool_has_permission("cat ../allowed/file", &context, &child),
+            bash_tool_has_permission("cat ../allowed/file", false, &context, &child),
             PermissionResult::Allow { .. }
         ));
         assert!(!matches!(
-            bash_tool_has_permission("cat ../allowed/file", &context, &unrelated),
+            bash_tool_has_permission("cat ../allowed/file", false, &context, &unrelated),
             PermissionResult::Allow { .. }
         ));
         let _ = std::fs::remove_dir_all(root);
@@ -2069,12 +2390,12 @@ mod tests {
         let _project_dir = PinnedProjectDir::at_manifest_root();
         let default_context = ToolPermissionContext::default();
         assert!(matches!(
-            bash_tool_check_permission("git status", &default_context, false, &std::env::current_dir().unwrap()),
+            bash_tool_check_permission("git status", &default_context, false, None, &std::env::current_dir().unwrap()),
             PermissionResult::Allow { decision_reason: Some(PermissionDecisionReason::Other { ref reason }), .. }
                 if reason == "Read-only command is allowed"
         ));
         assert!(matches!(
-            bash_tool_check_permission("sed 's/a/b/w /tmp/out'", &default_context, false, &std::env::current_dir().unwrap()),
+            bash_tool_check_permission("sed 's/a/b/w /tmp/out'", &default_context, false, None, &std::env::current_dir().unwrap()),
             PermissionResult::Ask { ref message, .. }
                 if message == "sed command requires approval (contains potentially dangerous operations)"
         ));
@@ -2087,6 +2408,7 @@ mod tests {
                 "mkdir target",
                 &accept,
                 false,
+                None,
                 &std::env::current_dir().unwrap()
             ),
             PermissionResult::Allow {
@@ -2125,26 +2447,21 @@ mod tests {
         );
     }
 
+    /// The AST path checks each extracted command: CC 2.1.88 with
+    /// `TREE_SITTER_BASH` under Bun allows `if true; then echo hi; fi`, asks
+    /// for `cat "$P"` with the blocked path, and denies with `Bash(echo:*)`.
+    /// Internal build only, where the tree-sitter parse runs.
+    #[cfg(feature = "anthropic_internal")]
     #[test]
     fn ast_permission_path_checks_extracted_control_flow_without_legacy_resplit() {
-        fn parsed(source: &str) -> Vec<crate::utils::bash::ast::SimpleCommand> {
-            match crate::utils::bash::ast::parse_for_security(source) {
-                crate::utils::bash::ast::ParseForSecurityResult::Simple { commands } => commands,
-                other => panic!("expected simple AST for {source:?}, got {other:?}"),
-            }
-        }
-
         let context = ToolPermissionContext::default();
         let cwd = std::env::current_dir().unwrap();
-        let source = "if true; then echo hi; fi";
         assert!(matches!(
-            bash_tool_has_permission_from_ast(source, &parsed(source), &context, &cwd),
+            bash_tool_has_permission("if true; then echo hi; fi", false, &context, &cwd),
             PermissionResult::Allow { .. }
         ));
-
-        let source = "P=/etc/passwd && cat \"$P\"";
         assert!(matches!(
-            bash_tool_has_permission_from_ast(source, &parsed(source), &context, &cwd),
+            bash_tool_has_permission("P=/etc/passwd && cat \"$P\"", false, &context, &cwd),
             PermissionResult::Ask {
                 blocked_path: Some(_),
                 ..
@@ -2157,32 +2474,317 @@ mod tests {
             vec![PermissionRuleValue::new("Bash", Some("echo:*".to_string()))],
         );
         assert!(matches!(
-            bash_tool_has_permission_from_ast(
-                "if true; then echo hi; fi",
-                &parsed("if true; then echo hi; fi"),
-                &denied,
-                &cwd,
-            ),
+            bash_tool_has_permission("if true; then echo hi; fi", false, &denied, &cwd),
             PermissionResult::Deny { .. }
         ));
     }
 
+    /// After a successful AST parse CC skips the legacy regex re-check of a
+    /// subcommand (`bashPermissions.ts:1217-1220`, `astParseSucceeded`), so
+    /// the escaped `;` of `-exec` is no ask: CC 2.1.88 with
+    /// `TREE_SITTER_BASH` under Bun gives the plain passthrough, where the
+    /// legacy path asks about the backslash. Internal build only.
+    #[cfg(feature = "anthropic_internal")]
+    #[test]
+    fn ast_path_skips_the_legacy_security_recheck_as_official() {
+        let context = ToolPermissionContext::default();
+        let cwd = crate::utils::cwd::get_cwd();
+        assert!(matches!(
+            bash_tool_has_permission("find . -name x -exec echo {} \\;", false, &context, &cwd),
+            PermissionResult::Passthrough {
+                decision_reason: Some(PermissionDecisionReason::Other { ref reason }),
+                ..
+            } if reason == "This command requires approval"
+        ));
+    }
+
+    /// CC `checkSandboxAutoAllow` matches rules against the trimmed command
+    /// but allows with `updatedInput: input` (`bashPermissions.ts:1351-1358`).
+    /// Expected values are CC 2.1.88's `bashToolHasPermission` run under Bun
+    /// with sandbox auto-allow on.
+    #[test]
+    fn sandbox_auto_allow_keeps_untrimmed_input_as_official() {
+        let context = ToolPermissionContext::default();
+        let updated_command =
+            |command: &'static str| match check_sandbox_auto_allow(command, &context) {
+                PermissionResult::Allow {
+                    updated_input: Some(input),
+                    decision_reason: Some(PermissionDecisionReason::Other { reason }),
+                    ..
+                } => (
+                    command,
+                    input["command"].as_str().map(str::to_string),
+                    reason,
+                ),
+                other => (command, None, format!("{other:?}")),
+            };
+        let reason = "Auto-allowed with sandbox (autoAllowBashIfSandboxed enabled)";
+        assert_eq!(
+            ["  echo hi  ", "echo hi\u{a0}", " rm -rf build "].map(updated_command),
+            ["  echo hi  ", "echo hi\u{a0}", " rm -rf build "].map(|command| (
+                command,
+                Some(command.to_string()),
+                reason.to_string()
+            ))
+        );
+    }
+
+    /// CC checks each pipe segment through the whole of `bashToolHasPermission`
+    /// (`bashPermissions.ts:1976-1982`), so a segment's answer is that
+    /// function's: `echo x` comes back allowed with its own
+    /// `subcommandResults`. Expected values are CC 2.1.88's
+    /// `bashToolHasPermission` run under Bun.
+    #[test]
+    fn pipe_segments_go_through_the_whole_check_as_official() {
+        let context = ToolPermissionContext::default();
+        let cwd = crate::utils::cwd::get_cwd();
+        let reason_type = |reason: &Option<PermissionDecisionReason>| match reason {
+            Some(PermissionDecisionReason::SubcommandResults { .. }) => "subcommandResults",
+            Some(PermissionDecisionReason::Other { .. }) => "other",
+            Some(PermissionDecisionReason::SafetyCheck { .. }) => "safetyCheck",
+            Some(_) => "another",
+            None => "none",
+        };
+        let shape = |result: &PermissionResult| {
+            let reason = match result {
+                PermissionResult::Allow {
+                    decision_reason, ..
+                }
+                | PermissionResult::Ask {
+                    decision_reason, ..
+                }
+                | PermissionResult::Passthrough {
+                    decision_reason, ..
+                } => decision_reason.clone(),
+                PermissionResult::Deny {
+                    decision_reason, ..
+                } => Some(decision_reason.clone()),
+            };
+            format!("{}:{}", result.behavior(), reason_type(&reason))
+        };
+        let result = bash_tool_has_permission("echo x | tee .bashrc", false, &context, &cwd);
+        let PermissionResult::Ask {
+            decision_reason: Some(PermissionDecisionReason::SubcommandResults { ref reasons }),
+            ..
+        } = result
+        else {
+            panic!("expected a subcommandResults ask, got {result:?}");
+        };
+        assert_eq!(
+            reasons
+                .iter()
+                .map(|(segment, result)| (segment.as_str(), shape(result)))
+                .collect::<Vec<_>>(),
+            vec![
+                ("echo x", "allow:subcommandResults".to_string()),
+                ("tee .bashrc", "passthrough:other".to_string()),
+            ]
+        );
+    }
+
+    /// CC's checks for several subcommands (`bashPermissions.ts:2181-2225`)
+    /// and its merge of their answers (`:2435-2556`): every subcommand's own
+    /// rules are kept, an ask from an ask rule adds none, the rules become one
+    /// `addRules` update capped at five, and the merge is an ask only when a
+    /// subcommand asked. Expected values are CC 2.1.88's
+    /// `bashToolHasPermission` run under Bun, the same on the legacy and the
+    /// `TREE_SITTER_BASH` path.
+    #[test]
+    fn compound_checks_and_merge_match_official() {
+        let cwd = crate::utils::cwd::get_cwd();
+        let plain = ToolPermissionContext::default();
+        let mut publish_asked = ToolPermissionContext::default();
+        publish_asked.always_ask_rules.insert(
+            PermissionRuleSource::Session,
+            vec![PermissionRuleValue::new(
+                "Bash",
+                Some("npm publish:*".to_string()),
+            )],
+        );
+        let outcome =
+            |command: &str, context: &ToolPermissionContext| match bash_tool_has_permission(
+                command, false, context, &cwd,
+            ) {
+                PermissionResult::Ask {
+                    decision_reason,
+                    suggestions,
+                    ..
+                } => ("ask", format!("{decision_reason:?}"), suggestions),
+                PermissionResult::Passthrough {
+                    decision_reason,
+                    suggestions,
+                    ..
+                } => ("passthrough", format!("{decision_reason:?}"), suggestions),
+                other => ("other", format!("{other:?}"), Vec::new()),
+            };
+        let reason_kind =
+            |(behavior, reason, suggestions): (&'static str, String, Vec<PermissionUpdate>)| {
+                let kind = if reason.starts_with("Some(SubcommandResults") {
+                    "subcommandResults".to_string()
+                } else {
+                    reason
+                };
+                (behavior, kind, suggestions)
+            };
+        let add_rules = |rules: &[(&str, &str)]| {
+            vec![PermissionUpdate::AddRules {
+                destination: PermissionUpdateDestination::LocalSettings,
+                behavior: PermissionBehavior::Allow,
+                rules: rules
+                    .iter()
+                    .map(|(tool, content)| {
+                        PermissionRuleValue::new(*tool, Some(content.to_string()))
+                    })
+                    .collect(),
+            }]
+        };
+        let other = |reason: &str| {
+            format!(
+                "{:?}",
+                Some(PermissionDecisionReason::Other {
+                    reason: reason.to_string()
+                })
+            )
+        };
+        // CC's `Map` keeps the subcommands in order, and the prompt lists them
+        // so (`types/permissions.ts:281-282`).
+        assert!(matches!(
+            bash_tool_has_permission("npm test && cargo test", false, &plain, &cwd),
+            PermissionResult::Passthrough { ref message, .. }
+                if message == "This Bash command contains multiple operations. The following parts require approval: npm test, cargo test"
+        ));
+        let touches = "touch a1 && touch a2 && touch a3 && touch a4 && touch a5 && touch a6";
+        assert_eq!(
+            [
+                ("cd /usr && git status", &plain),
+                ("cd a && cd b", &plain),
+                ("cat /usr/share/x && npm test", &plain),
+                ("npm publish && cargo test", &publish_asked),
+                ("echo hi && cargo test", &plain),
+                (touches, &plain),
+                ("cd /usr && npm test && cargo test", &plain),
+            ]
+            .map(|(command, context)| (command, reason_kind(outcome(command, context)))),
+            [
+                (
+                    "cd /usr && git status",
+                    (
+                        "ask",
+                        other(
+                            "Compound commands with cd and git require approval to prevent bare repository attacks"
+                        ),
+                        Vec::new()
+                    )
+                ),
+                (
+                    "cd a && cd b",
+                    (
+                        "ask",
+                        other(
+                            "Multiple directory changes in one command require approval for clarity"
+                        ),
+                        Vec::new()
+                    )
+                ),
+                (
+                    "cat /usr/share/x && npm test",
+                    (
+                        "ask",
+                        "subcommandResults".to_string(),
+                        add_rules(&[("Read", "//usr/share/**"), ("Bash", "npm test:*")])
+                    )
+                ),
+                (
+                    "npm publish && cargo test",
+                    (
+                        "ask",
+                        "subcommandResults".to_string(),
+                        add_rules(&[("Bash", "cargo test:*")])
+                    )
+                ),
+                (
+                    "echo hi && cargo test",
+                    (
+                        "passthrough",
+                        "subcommandResults".to_string(),
+                        add_rules(&[("Bash", "cargo test:*")])
+                    )
+                ),
+                (
+                    touches,
+                    (
+                        "ask",
+                        "subcommandResults".to_string(),
+                        add_rules(&[
+                            ("Bash", "touch a1:*"),
+                            ("Bash", "touch a2:*"),
+                            ("Bash", "touch a3:*"),
+                            ("Bash", "touch a4:*"),
+                            ("Bash", "touch a5:*"),
+                        ])
+                    )
+                ),
+                (
+                    "cd /usr && npm test && cargo test",
+                    (
+                        "ask",
+                        "subcommandResults".to_string(),
+                        add_rules(&[
+                            ("Read", "//usr/**"),
+                            ("Bash", "npm test:*"),
+                            ("Bash", "cargo test:*"),
+                        ])
+                    )
+                ),
+            ]
+        );
+    }
+
+    /// Deliberate deviation: a command that splits into no subcommands passes
+    /// both of CC's `every` checks (`bashPermissions.ts:2368-2385`) and is
+    /// allowed (CC 2.1.88 under Bun allows `""` and `"   "`); Rust checks the
+    /// command itself and prompts, since allowing it would loosen the check.
+    #[test]
+    fn empty_command_prompts_where_official_allows() {
+        let context = ToolPermissionContext::default();
+        let cwd = crate::utils::cwd::get_cwd();
+        assert_eq!(
+            ["", "   "].map(|command| (
+                command,
+                bash_tool_has_permission(command, false, &context, &cwd).behavior()
+            )),
+            [("", "passthrough"), ("   ", "passthrough")]
+        );
+    }
+
+    /// CC's legacy aggregation (`bashPermissions.ts:2406-2556`): with one
+    /// subcommand allowed and one needing a prompt and no subcommand asking,
+    /// the result is a `passthrough` carrying `subcommandResults`. Expected
+    /// value is CC 2.1.88's `bashToolHasPermission` run under Bun (legacy
+    /// path; internal builds take the AST path first).
+    #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn bash_tool_has_permission_shapes_compound_and_security_results() {
         let context = ToolPermissionContext::default();
         assert!(matches!(
             bash_tool_has_permission(
                 "echo hi && cargo test",
+                false,
                 &context,
                 &std::env::current_dir().unwrap()
             ),
-            PermissionResult::Ask {
+            PermissionResult::Passthrough {
                 decision_reason: Some(PermissionDecisionReason::SubcommandResults { .. }),
                 ..
             }
         ));
         assert!(matches!(
-            bash_tool_has_permission("echo $(id)", &context, &std::env::current_dir().unwrap()),
+            bash_tool_has_permission(
+                "echo $(id)",
+                false,
+                &context,
+                &std::env::current_dir().unwrap()
+            ),
             PermissionResult::Ask { ref message, ref suggestions, .. }
                 if message == "Command contains $() command substitution" && suggestions.is_empty()
         ));

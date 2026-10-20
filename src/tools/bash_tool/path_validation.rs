@@ -971,22 +971,15 @@ pub fn check_path_constraints(
     passthrough("All path commands validated successfully".to_string())
 }
 
-/// AST-backed half of CC `checkPathConstraints(...)`.
+/// AST-backed half of CC `checkPathConstraints(...)` (`astRedirects` and
+/// `astCommands` given): `compound_command_has_cd` is the caller's, as CC
+/// passes it in.
 pub fn check_path_constraints_from_ast(
     commands: &[crate::utils::bash::ast::SimpleCommand],
     cwd: &str,
     tool_permission_context: &ToolPermissionContext,
+    compound_command_has_cd: bool,
 ) -> PermissionResult {
-    let compound_command_has_cd = commands
-        .iter()
-        .filter(|command| {
-            strip_wrappers_from_argv(&command.argv)
-                .first()
-                .is_some_and(|name| matches!(name.as_str(), "cd" | "pushd" | "popd"))
-        })
-        .count()
-        > 0;
-
     let redirections = commands
         .iter()
         .flat_map(|command| command.redirects.iter())
@@ -1401,6 +1394,7 @@ mod tests {
                 &commands,
                 &allowed.display().to_string(),
                 &context,
+                false,
             ),
             PermissionResult::Ask { ref message, .. } if message.contains("Output redirection")
         ));
@@ -1412,7 +1406,12 @@ mod tests {
             panic!("wrapped command parses");
         };
         assert!(matches!(
-            check_path_constraints_from_ast(&commands, &allowed.display().to_string(), &context,),
+            check_path_constraints_from_ast(
+                &commands,
+                &allowed.display().to_string(),
+                &context,
+                false
+            ),
             PermissionResult::Ask { .. }
         ));
         let _ = std::fs::remove_dir_all(allowed);

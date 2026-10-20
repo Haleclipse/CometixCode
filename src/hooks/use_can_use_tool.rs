@@ -1296,7 +1296,7 @@ mod tests {
                 message: "compound".to_string(),
                 updated_input: None,
                 decision_reason: Some(PermissionDecisionReason::SubcommandResults {
-                    reasons: std::collections::BTreeMap::new(),
+                    reasons: indexmap::IndexMap::new(),
                 }),
                 suggestions: Vec::new(),
                 blocked_path: None,

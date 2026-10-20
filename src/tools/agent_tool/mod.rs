@@ -4434,10 +4434,11 @@ mod tests {
     /// A rootless deny rule through the real agent pipeline. CC checks a
     /// subagent's Bash inside `runWithCwdOverride` (`AgentTool.tsx:913-917`),
     /// so `cat config/secrets/key.pem` resolves against the agent's directory
-    /// (`bashPermissions.ts:2278` `getCwd()`) and `Read(config/secrets/**)` is
-    /// matched from there (`filesystem.ts:993` `root ?? getCwd()`). The
+    /// (`bashPermissions.ts:1112-1114` `getCwd()`) and `Read(config/secrets/**)`
+    /// is matched from there (`filesystem.ts:993` `root ?? getCwd()`). The
     /// agent's directory is a worktree inside the main checkout, from which
-    /// the same rule would not match.
+    /// the same rule would not match and `cat` would run. The subcommand's
+    /// deny comes back as CC's generic one (`bashPermissions.ts:2249-2266`).
     #[tokio::test]
     async fn sync_agent_bash_is_denied_by_a_rootless_rule_from_its_own_directory() {
         use crate::tool::ToolCall;
@@ -4468,10 +4469,8 @@ mod tests {
             crate::tool::ToolOutput::Composed { content, .. } => panic!("agent failed: {content}"),
             _ => panic!("unexpected AgentTool output"),
         }
-        let denial = format!(
-            "cat in '{}' was blocked",
-            agent_cwd.join("config/secrets/key.pem").display()
-        );
+        let denial =
+            "Permission to use Bash with command cat config/secrets/key.pem has been denied.";
         let bash = fixture.bash_results();
         assert!(
             bash.iter().any(|result| result.contains(&denial)),

@@ -34,6 +34,11 @@ pub fn split_command_with_operators(command: &str) -> Vec<String> {
         // Extraction ambiguity follows the source's safe fallback direction.
         return vec![original];
     }
+    // CC `:141-160`: a command shell-quote cannot parse is one part, the
+    // continuation-joined original.
+    if super::shell_quote::try_parse_shell_command(&extraction.processed_command).is_err() {
+        return vec![original];
+    }
     let command = extraction.processed_command.as_str();
     let chars = command.chars().collect::<Vec<_>>();
     let mut parts = Vec::new();
@@ -68,10 +73,14 @@ pub fn split_command_with_operators(command: &str) -> Vec<String> {
         }
         if character == '\\' {
             let Some(next) = chars.get(index + 1).copied() else {
-                return super::heredoc::restore_heredocs(
-                    vec![command.to_string()],
-                    &extraction.heredocs,
-                );
+                // shell-quote reads a trailing backslash as escaping nothing
+                // (`parse.js:186-187`): it ends the word, and on its own it is
+                // an empty word, which the join keeps as a trailing space.
+                if word.is_empty() {
+                    command_words.push(String::new());
+                }
+                index += 1;
+                continue;
             };
             if matches!(next, '(' | ')') {
                 word.push('\\');
@@ -270,58 +279,52 @@ pub fn split_command_deprecated(command: &str) -> Vec<String> {
     )
 }
 
-fn syntax_is_balanced(command: &str) -> bool {
-    let mut quote = None;
-    let mut escaped = false;
-    for character in command.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if character == '\\' && quote != Some('\'') {
-            escaped = true;
-            continue;
-        }
-        if quote == Some(character) {
-            quote = None;
-        } else if quote.is_none() && matches!(character, '\'' | '"') {
-            quote = Some(character);
-        }
-    }
-    quote.is_none() && !escaped
-}
-
+/// Maps to CC `isCommandList(command)` (`commands.ts:538-603`): the
+/// shell-quote tokens of the command, heredocs extracted and every quote
+/// followed by a placeholder, hold only strings, globs, list separators,
+/// `>`/`>>` and `>&` to a standard descriptor. A parse failure is no list.
 fn is_command_list(command: &str) -> bool {
-    if !syntax_is_balanced(command) {
+    use super::shell_quote::ParseEntry;
+
+    let salt = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+    let extraction = super::heredoc::extract_heredocs(command, false);
+    let Ok(parts) = super::shell_quote::try_parse_shell_command(
+        &extraction
+            .processed_command
+            .replace('"', &format!("\"__DOUBLE_QUOTE_{salt}__"))
+            .replace('\'', &format!("'__SINGLE_QUOTE_{salt}__")),
+    ) else {
         return false;
-    }
-    let parts = split_command_with_operators(command);
+    };
     for (index, part) in parts.iter().enumerate() {
-        if part.starts_with('#') {
-            return false;
-        }
-        if COMMAND_LIST_SEPARATORS.contains(&part.as_str()) || matches!(part.as_str(), ">" | ">>") {
+        let operator = match part {
+            ParseEntry::String(_) | ParseEntry::Glob(_) => continue,
+            ParseEntry::Comment(_) => return false,
+            ParseEntry::Operator(operator) => operator.as_str(),
+        };
+        if COMMAND_LIST_SEPARATORS.contains(&operator) || matches!(operator, ">" | ">>") {
             continue;
         }
-        if part == ">&" {
-            if parts
-                .get(index + 1)
-                .is_some_and(|next| matches!(next.js_trim(), "0" | "1" | "2"))
-            {
-                continue;
-            }
-            return false;
+        if operator == ">&"
+            && matches!(
+                parts.get(index + 1),
+                Some(ParseEntry::String(next)) if matches!(next.js_trim(), "0" | "1" | "2")
+            )
+        {
+            continue;
         }
-        if matches!(part.as_str(), "(" | ")" | "&" | "|&" | "<") {
-            return false;
-        }
+        return false;
     }
     true
 }
 
-/// Maps to CC `isUnsafeCompoundCommand_DEPRECATED(command)`.
+/// Maps to CC `isUnsafeCompoundCommand_DEPRECATED(command)`
+/// (`commands.ts:609-624`): unsafe when shell-quote cannot parse the command
+/// (heredocs extracted), or when it splits into several commands that are no
+/// plain list.
 pub fn is_unsafe_compound_command_deprecated(command: &str) -> bool {
-    if !syntax_is_balanced(command) {
+    let extraction = super::heredoc::extract_heredocs(command, false);
+    if super::shell_quote::try_parse_shell_command(&extraction.processed_command).is_err() {
         return true;
     }
     split_command_deprecated(command).len() > 1 && !is_command_list(command)
@@ -987,6 +990,90 @@ mod tests {
                     .iter()
                     .map(|part| part.to_string())
                     .collect::<Vec<_>>()
+            ))
+        );
+    }
+
+    /// CC `isUnsafeCompoundCommand_DEPRECATED` (`commands.ts:609-624`) is
+    /// unsafe only when shell-quote fails to parse or when several commands
+    /// are no plain list (`isCommandList`, `:538-603`); a trailing backslash
+    /// parses as an escaped nothing, which the split keeps as a trailing
+    /// space. Expected values are CC 2.1.88's `splitCommandWithOperators`,
+    /// `splitCommand_DEPRECATED` and `isUnsafeCompoundCommand_DEPRECATED` run
+    /// under Bun.
+    #[test]
+    fn compound_safety_and_trailing_backslash_match_official_shell_quote_parse() {
+        let cases: [(&str, &[&str], &[&str], bool); 11] = [
+            (
+                "cat x && rm -rf y \\",
+                &["cat x", "&&", "rm -rf y "],
+                &["cat x", "rm -rf y "],
+                false,
+            ),
+            ("rm -rf x\\", &["rm -rf x"], &["rm -rf x"], false),
+            ("\\", &[""], &[], false),
+            ("rm -rf x \\", &["rm -rf x "], &["rm -rf x "], false),
+            (
+                "echo a \\ && ls",
+                &["echo a  ", "&&", "ls"],
+                &["echo a  ", "ls"],
+                false,
+            ),
+            (
+                "(echo hi)",
+                &["(", "echo hi", ")"],
+                &["(", "echo hi", ")"],
+                true,
+            ),
+            (
+                "echo ${a b} && rm x",
+                &["echo ${a b} && rm x"],
+                &["echo ${a b} && rm x"],
+                true,
+            ),
+            (
+                "echo \"unterminated",
+                &["echo \"unterminated"],
+                &["echo \"unterminated"],
+                false,
+            ),
+            (
+                "echo a; echo b",
+                &["echo a", ";", "echo b"],
+                &["echo a", "echo b"],
+                false,
+            ),
+            (
+                "echo a & echo b",
+                &["echo a", "&", "echo b"],
+                &["echo a", "&", "echo b"],
+                true,
+            ),
+            (
+                "echo a >&1; echo b",
+                &["echo a", ">&", "1", ";", "echo b"],
+                &["echo a", "echo b"],
+                false,
+            ),
+        ];
+        let owned = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| part.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            cases.map(|(command, _, _, _)| (
+                command,
+                split_command_with_operators(command),
+                split_command_deprecated(command),
+                is_unsafe_compound_command_deprecated(command)
+            )),
+            cases.map(|(command, with_operators, deprecated, unsafe_compound)| (
+                command,
+                owned(with_operators),
+                owned(deprecated),
+                unsafe_compound
             ))
         );
     }

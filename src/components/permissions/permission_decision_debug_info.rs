@@ -507,7 +507,7 @@ mod tests {
         PermissionResult as RuntimeResult,
     };
     use crate::utils::theme;
-    use std::collections::BTreeMap;
+    use indexmap::IndexMap;
 
     fn decision_with_suggestions() -> PromptDecision {
         PromptDecision {
@@ -575,7 +575,7 @@ mod tests {
                 Some("cargo test:*".to_string()),
             )],
         }];
-        let reasons = BTreeMap::from([
+        let reasons = IndexMap::from([
             (
                 "cargo check".to_string(),
                 Box::new(RuntimeResult::Allow {

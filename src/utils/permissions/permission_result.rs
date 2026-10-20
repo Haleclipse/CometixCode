@@ -29,7 +29,7 @@ mod tests {
     use crate::types::permissions::{
         PermissionBehavior, PermissionRule, PermissionRuleSource, PermissionRuleValue,
     };
-    use std::collections::BTreeMap;
+    use indexmap::IndexMap;
 
     #[test]
     fn permission_result_behavior_description_matches_official() {
@@ -62,7 +62,7 @@ mod tests {
 
     #[test]
     fn permission_result_carries_passthrough_and_subcommand_results() {
-        let mut reasons = BTreeMap::new();
+        let mut reasons = IndexMap::new();
         reasons.insert(
             "git status".to_string(),
             Box::new(PermissionResult::Allow {

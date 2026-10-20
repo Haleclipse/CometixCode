@@ -1180,79 +1180,22 @@ impl crate::tool::ToolCall for BashTool {
         args: &serde_json::Value,
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
+        // CC `BashTool.tsx:755-757` `return bashToolHasPermission(input, context)`.
         let command = args
             .get("command")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        let mut ast_commands = None;
-        if crate::utils::build_profile::build_audience().is_internal()
-            && !crate::utils::env_utils::is_env_truthy(
-                crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK")
-                    .as_deref(),
-            )
-        {
-            match crate::utils::bash::ast::parse_for_security(command) {
-                crate::utils::bash::ast::ParseForSecurityResult::TooComplex { reason, .. } => {
-                    return bash_permissions::ast_security_result(
-                        command,
-                        &context.tool_permission_context,
-                        &reason,
-                        &[],
-                    );
-                }
-                crate::utils::bash::ast::ParseForSecurityResult::Simple { commands } => {
-                    if let crate::utils::bash::ast::SemanticCheckResult::Unsafe { reason } =
-                        crate::utils::bash::ast::check_semantics(&commands)
-                    {
-                        return bash_permissions::ast_security_result(
-                            command,
-                            &context.tool_permission_context,
-                            &reason,
-                            &commands,
-                        );
-                    }
-                    ast_commands = Some(commands);
-                }
-                crate::utils::bash::ast::ParseForSecurityResult::ParseUnavailable => {}
-            }
-        }
-        let settings = crate::utils::settings::get_initial_settings();
-        if crate::utils::sandbox::sandbox_adapter::is_auto_allow_bash_if_sandboxed_enabled(
-            &settings,
-        ) && !bash_permissions::has_obscured_command_names(command)
-            && should_use_sandbox::should_use_sandbox(&should_use_sandbox::SandboxInput {
-                command: Some(command.to_string()),
-                dangerously_disable_sandbox: args
-                    .get("dangerouslyDisableSandbox")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-            })
-        {
-            return match ast_commands.as_deref() {
-                Some(commands) => bash_permissions::check_sandbox_auto_allow_from_ast(
-                    command,
-                    commands,
-                    &context.tool_permission_context,
-                ),
-                None => bash_permissions::check_sandbox_auto_allow(
-                    command,
-                    &context.tool_permission_context,
-                ),
-            };
-        }
         // CC `bashToolHasPermission` reads `getCwd()` where it needs the
         // working directory (e.g. `bashPermissions.ts:2278`); `cwd` stands
         // for those reads.
-        let cwd = crate::utils::cwd::get_cwd();
-        if let Some(commands) = ast_commands.as_deref() {
-            return bash_permissions::bash_tool_has_permission_from_ast(
-                command,
-                commands,
-                &context.tool_permission_context,
-                &cwd,
-            );
-        }
-        bash_permissions::bash_tool_has_permission(command, &context.tool_permission_context, &cwd)
+        bash_permissions::bash_tool_has_permission(
+            command,
+            args.get("dangerouslyDisableSandbox")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            &context.tool_permission_context,
+            &crate::utils::cwd::get_cwd(),
+        )
     }
 
     fn call<'a>(
@@ -2563,11 +2506,14 @@ mod tests {
 
     /// CC runs an agent's tools inside `runWithCwdOverride`
     /// (`AgentTool.tsx:913-917`), so each `getCwd()` on Bash's path is the
-    /// agent's worktree: the base `checkPathConstraints` resolves `cat`'s
-    /// argument against (`bashPermissions.ts:2278`), the `root ??
-    /// getCwd()` a rootless deny rule is matched from (`filesystem.ts:993`),
-    /// and `exec`'s `pwd()` (`Shell.ts:218`). The original cwd, which is also
-    /// the main thread's cwd state, is another directory.
+    /// agent's worktree: the base the subcommand's `checkPathConstraints`
+    /// resolves `cat`'s argument against (`bashPermissions.ts:1112-1114`),
+    /// the `root ?? getCwd()` a rootless deny rule is matched from
+    /// (`filesystem.ts:993`), and `exec`'s `pwd()` (`Shell.ts:218`). The
+    /// original cwd, which is also the main thread's cwd state, is another
+    /// directory. The subcommand's deny comes back inside `subcommandResults`
+    /// (`bashPermissions.ts:2249-2266`), the shape CC 2.1.88's
+    /// `bashToolHasPermission` gives under Bun.
     #[test]
     fn agent_bash_checks_and_spawn_match_official_run_with_cwd_override() {
         use crate::types::permissions::{
@@ -2599,21 +2545,32 @@ mod tests {
             }),
         );
 
+        let subcommand_deny = PermissionResult::Deny {
+            message: format!(
+                "cat in '{}' was blocked. For security, Claude Code may only concatenate files from the allowed working directories for this session: '{}'.",
+                worktree.join("config/secrets/key.pem").display(),
+                scratch.root.display()
+            ),
+            decision_reason: PermissionDecisionReason::Rule {
+                rule: PermissionRule {
+                    source: PermissionRuleSource::Session,
+                    rule_behavior: PermissionBehavior::Deny,
+                    rule_value: rule,
+                },
+            },
+            tool_use_id: None,
+        };
         assert_eq!(
             (permission, spawned_at),
             (
                 PermissionResult::Deny {
-                    message: format!(
-                        "cat in '{}' was blocked. For security, Claude Code may only concatenate files from the allowed working directories for this session: '{}'.",
-                        worktree.join("config/secrets/key.pem").display(),
-                        scratch.root.display()
-                    ),
-                    decision_reason: PermissionDecisionReason::Rule {
-                        rule: PermissionRule {
-                            source: PermissionRuleSource::Session,
-                            rule_behavior: PermissionBehavior::Deny,
-                            rule_value: rule,
-                        },
+                    message: "Permission to use Bash with command cat config/secrets/key.pem has been denied."
+                        .to_string(),
+                    decision_reason: PermissionDecisionReason::SubcommandResults {
+                        reasons: indexmap::IndexMap::from([(
+                            "cat config/secrets/key.pem".to_string(),
+                            Box::new(subcommand_deny),
+                        )]),
                     },
                     tool_use_id: None,
                 },
