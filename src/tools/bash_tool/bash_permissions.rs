@@ -581,9 +581,11 @@ pub fn filter_rules_by_contents_matching_input(
     // allow rule in exact mode, and with `TREE_SITTER_BASH` the whole-command
     // exact match allows it (`:2334-2335`; Bun: `allow:rule` in default and
     // auto). When shell-quote's comment runs past a newline or its `#` is no
-    // comment in bash, allow rules match only the original text here; the
-    // subcommands are still checked one by one. A comment that bash reads the
-    // same way (`npm test # run tests`) keeps CC's match. The parse is the
+    // comment in bash (`shell_quote_comment_is_bash_comment`, which also
+    // reads `$'…'`, where `\'` does not end the quote), allow rules match
+    // only the original text here; the subcommands are still checked one by
+    // one. A comment that bash reads the same way (`npm test # run tests`)
+    // keeps CC's match. The parse is the
     // one `extractOutputRedirections` rebuilds from (`commands.ts:686`,
     // variables kept); it calls shell-quote directly, as this Rust-only check
     // has no `tryParseShellCommand` error to log.
@@ -598,7 +600,10 @@ pub fn filter_rules_by_contents_matching_input(
                 let crate::utils::bash::shell_quote::ParseEntry::Comment(comment) = entry else {
                     return false;
                 };
-                comment.contains('\n') || !shell_quote_comment_is_bash_comment(command, comment)
+                comment.contains('\n')
+                    || !crate::utils::bash::shell_quote::shell_quote_comment_is_bash_comment(
+                        command, comment,
+                    )
             })
         })
     {
@@ -654,61 +659,6 @@ pub fn filter_rules_by_contents_matching_input(
             matched.then(|| rule.clone())
         })
         .collect()
-}
-
-/// Part of the DEVIATION(SECURITY) in `filter_rules_by_contents_matching_input`:
-/// whether the `#` that starts shell-quote's comment also starts a comment in
-/// bash. shell-quote's comment is the whole rest of the string after its `#`
-/// (`parse.js:181`), which locates that `#`. Bash reads it as a comment only
-/// at a word start: outside quotes, not escaped, and after the start of the
-/// command, a blank (space, tab, newline) or an operator character
-/// (`|&;(<>`). Checked with bash: `echo a''#b`, `echo a#b`, `echo a\ #b`,
-/// `echo "a "#b`, `echo a<NBSP>#b` and `echo $(echo x)#b` print the `#`;
-/// `echo a #b`, `echo a;#b` and `echo a&#b` print `a`. After `)` this answers
-/// no: right for `$(…)#`, not for a subshell's `(…)#`, and answering no only
-/// narrows the allow-rule match.
-fn shell_quote_comment_is_bash_comment(command: &str, comment: &str) -> bool {
-    let Some(hash) = command.len().checked_sub(comment.len() + 1) else {
-        return false;
-    };
-    if !command.is_char_boundary(hash) || &command[hash..] != format!("#{comment}") {
-        return false;
-    }
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut escaped = false;
-    // The start of the command is a word start.
-    let mut at_word_start = true;
-    for character in command[..hash].chars() {
-        if escaped {
-            escaped = false;
-            at_word_start = false;
-            continue;
-        }
-        match character {
-            '\\' if !in_single_quote => {
-                escaped = true;
-                at_word_start = false;
-            }
-            '\'' if !in_double_quote => {
-                in_single_quote = !in_single_quote;
-                at_word_start = false;
-            }
-            '"' if !in_single_quote => {
-                in_double_quote = !in_double_quote;
-                at_word_start = false;
-            }
-            _ => {
-                at_word_start = !in_single_quote
-                    && !in_double_quote
-                    && matches!(
-                        character,
-                        ' ' | '\t' | '\n' | '|' | '&' | ';' | '(' | '<' | '>'
-                    );
-            }
-        }
-    }
-    !in_single_quote && !in_double_quote && !escaped && at_word_start
 }
 
 fn bash_rule_matches_candidate(
@@ -2028,41 +1978,38 @@ mod tests {
     };
     use crate::utils::test_env::PinnedProjectDir;
 
-    /// Expected values are what GNU bash 5 prints for the command (`bash
-    /// --norc -c`): a `#` that bash takes as a comment drops the rest. The
-    /// second element is shell-quote's comment, the text after its `#`.
+    /// The DEVIATION(SECURITY) in `filter_rules_by_contents_matching_input`
+    /// for a `#` inside `$'…'`: `\'` there does not end the quote, so bash
+    /// and zsh print `a' #b` and then run `curl x`. shell-quote reads `$` and
+    /// `'a\'`, so its comment starts at that `#` and the rebuilt command
+    /// leaves out `; curl x`. An exact allow rule equal to the rebuilt
+    /// command matches only that command, not this one.
     #[test]
-    fn shell_quote_comment_word_start_matches_bash() {
-        let cases = [
-            ("echo a''#b", "b", false),
-            ("echo \"\"#b", "b", false),
-            ("echo a#b", "b", false),
-            ("echo a\\ #b", "b", false),
-            ("echo \"a \"#b", "b", false),
-            ("echo 'a;'#b", "b", false),
-            ("echo a\u{a0}#b", "b", false),
-            ("echo a\u{feff}#b", "b", false),
-            ("echo a\u{85}#b", "b", false),
-            ("echo $(echo x)#b", "b", false),
-            ("echo {#a}", "a}", false),
-            ("echo a=#b", "b", false),
-            ("#b", "b", true),
-            ("echo a #b", "b", true),
-            ("echo a;#b", "b", true),
-            ("echo a&#b", "b", true),
-            ("echo a|#b", "b", true),
-            ("echo (#b)", "b)", true),
-            ("echo a>#b", "b", true),
-            ("echo a\n#b", "b", true),
-            ("echo a\t#b", "b", true),
-        ];
-        assert_eq!(
-            cases.map(|(command, comment, _)| (
+    fn allow_rule_equal_to_rebuild_ending_inside_ansi_c_quote_does_not_match() {
+        let command = "echo $'a\\' #b' ; curl x";
+        let rebuilt = crate::utils::bash::commands::extract_output_redirections(command)
+            .command_without_redirections;
+        assert!(!rebuilt.contains("curl"), "{rebuilt:?}");
+        let rules = indexmap::IndexMap::from([(
+            rebuilt.clone(),
+            PermissionRule {
+                source: PermissionRuleSource::Session,
+                rule_behavior: PermissionBehavior::Allow,
+                rule_value: PermissionRuleValue::new("Bash", Some(rebuilt.clone())),
+            },
+        )]);
+        let matching = |command: &str| {
+            filter_rules_by_contents_matching_input(
                 command,
-                shell_quote_comment_is_bash_comment(command, comment)
-            )),
-            cases.map(|(command, _, comment)| (command, comment))
-        );
+                &rules,
+                BashRuleMatchMode::Exact,
+                false,
+                false,
+                PermissionBehavior::Allow,
+            )
+            .len()
+        };
+        assert_eq!((matching(command), matching(&rebuilt)), (0, 1));
     }
 
     #[test]

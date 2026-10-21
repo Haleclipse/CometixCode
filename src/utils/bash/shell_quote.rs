@@ -529,6 +529,139 @@ pub fn has_malformed_tokens(command: &str, parsed: &[ParseEntry]) -> bool {
     })
 }
 
+/// DEVIATION(SECURITY), Rust-only (CC has no such check): whether the `#`
+/// that starts shell-quote's comment also starts a comment in bash that runs
+/// to the end of `command`. shell-quote reads every unquoted `#` as a comment
+/// to the end of the string (`parse.js:181`); bash starts one only at a word
+/// start. Two places rely on the answer: allow-rule matching drops the
+/// shell-quote rebuilt candidate (`bash_permissions.rs`
+/// `filter_rules_by_contents_matching_input`), and the pipe rearrangement
+/// falls back to the whole-command eval (`bash_pipe_command.rs`
+/// `rearrange_pipe_command`) when it is no. An answer of no only keeps a
+/// rebuilt command from standing in for the original, so wherever the
+/// reading is unsure this answers no.
+///
+/// shell-quote's comment is the whole rest of the string after its `#`,
+/// which locates that `#`. The text before it is scanned as bash reads it
+/// (checked with bash 5.3.20, bash 3.2.57 and zsh 5.9; the cases are in
+/// `shell_quote_comment_word_start_matches_bash`):
+/// - A word starts at the start of the command and after an unquoted,
+///   unescaped blank (space, tab, newline) or operator character
+///   (`|&;(<>`). NBSP, BOM, NEL, CR and the other JS `\s` characters are
+///   word characters to bash.
+/// - `'…'` is literal; in `"…"` and outside quotes a backslash escapes the
+///   next character; `$'…'` (an unescaped `$` before `'`, outside quotes) is
+///   ANSI-C quoting, where a backslash escapes too. The `$` in `$"…"` changes
+///   nothing here.
+/// - `\'` in `$'…'` answers no, which is stricter than bash: bash reads it
+///   as an escaped quote and goes on (`echo $'\'' #b` prints `'` in all
+///   three shells). A plain `'…'` reading ends the quote there instead, and
+///   so took the `#` in `$'a\' #b' ; curl x` for a comment (bash and zsh
+///   print `a' #b`, then run `curl`). Going on after `\'` as bash does would
+///   answer yes where that reading answered no (`$'\'' #b`), widening the
+///   allow-rule match. zsh reads `$$'…'` as `$` and `$'…'` where bash reads
+///   `$$` and `'…'`; taking it as `$'…'` is the stricter of the two.
+/// - Answers no, stricter than bash: after `` ` ``, `$(`, `${` or `$[`
+///   (outside quotes or in `"…"`), `<(` or `>(` (their bodies have words and
+///   quotes of their own); after a word-start `[[` (past `=~`, `(` and `|`
+///   do not end a word); after a newline that follows `<<` (a heredoc body
+///   may hold the `#`); right after `)`; after a backslash-newline (bash
+///   drops it and joins the words around it).
+/// - Answers no while an unquoted `(` is open: zsh reads `(` in an argument
+///   as a glob pattern (`echo (#b)` fails with "unknown file attribute: #"),
+///   as bash does `@(…)` under extglob, and `((…))` is arithmetic.
+pub fn shell_quote_comment_is_bash_comment(command: &str, comment: &str) -> bool {
+    let Some(hash) = command.len().checked_sub(comment.len() + 1) else {
+        return false;
+    };
+    if !command.is_char_boundary(hash) || &command[hash..] != format!("#{comment}") {
+        return false;
+    }
+    enum Quote {
+        Single,
+        AnsiC,
+        Double,
+    }
+    let prefix = command[..hash].chars().collect::<Vec<_>>();
+    let mut quote = None;
+    let mut escaped = false;
+    // The start of the command is a word start.
+    let mut at_word_start = true;
+    let mut open_parens = 0usize;
+    let mut after_heredoc_operator = false;
+    let mut index = 0;
+    while index < prefix.len() {
+        let character = prefix[index];
+        let next = prefix.get(index + 1).copied();
+        index += 1;
+        if after_heredoc_operator && character == '\n' {
+            return false;
+        }
+        if escaped {
+            escaped = false;
+            at_word_start = false;
+            continue;
+        }
+        match quote {
+            Some(Quote::Single) => {
+                if character == '\'' {
+                    quote = None;
+                }
+                continue;
+            }
+            Some(Quote::AnsiC) => {
+                match (character, next) {
+                    ('\\', Some('\'')) => return false,
+                    ('\\', _) => escaped = true,
+                    ('\'', _) => quote = None,
+                    _ => {}
+                }
+                continue;
+            }
+            Some(Quote::Double) => {
+                match (character, next) {
+                    ('\\', _) => escaped = true,
+                    ('"', _) => quote = None,
+                    ('`', _) | ('$', Some('(' | '{' | '[')) => return false,
+                    _ => {}
+                }
+                continue;
+            }
+            None => {}
+        }
+        let word_start = std::mem::replace(&mut at_word_start, false);
+        match (character, next) {
+            ('\\', _) => escaped = true,
+            ('\'', _) => quote = Some(Quote::Single),
+            ('"', _) => quote = Some(Quote::Double),
+            ('$', Some('\'')) => {
+                quote = Some(Quote::AnsiC);
+                index += 1;
+            }
+            ('`', _) | ('$', Some('(' | '{' | '[')) | ('<' | '>', Some('(')) => return false,
+            ('[', Some('[')) if word_start => return false,
+            ('(', _) => {
+                open_parens += 1;
+                at_word_start = true;
+            }
+            (')', _) => open_parens = open_parens.saturating_sub(1),
+            ('<', Some('<')) => {
+                // `<<<` is a here-string, `<<` and `<<-` a heredoc.
+                if prefix.get(index + 1) == Some(&'<') {
+                    index += 2;
+                } else {
+                    after_heredoc_operator = true;
+                    index += 1;
+                }
+                at_word_start = true;
+            }
+            (' ' | '\t' | '\n' | '|' | '&' | ';' | '<' | '>', _) => at_word_start = true,
+            _ => {}
+        }
+    }
+    quote.is_none() && !escaped && at_word_start && open_parens == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +864,192 @@ mod tests {
                 && !token[0].is_empty()
                 && token[0].chars().all(|c| c.is_ascii_hexdigit() || c == '.'),
             "{word}"
+        );
+    }
+
+    /// Expected values are how GNU bash 5.3.20 and 3.2.57 (`--norc
+    /// --noprofile -c`) and zsh 5.9 (`-f -c`) read the command, in the C and
+    /// UTF-8 locales: with `ZQ9` appended, both `declare -f` (zsh `functions`)
+    /// of a function wrapping the command and running it drop the `ZQ9`
+    /// exactly when the `#` starts a comment that runs to the end; where the
+    /// parse fails, the error names the token after the comment (`newline`,
+    /// the wrapper's `}`). The second element is shell-quote's comment, the
+    /// text after its `#`.
+    #[test]
+    fn shell_quote_comment_word_start_matches_bash() {
+        let cases = [
+            // Not a comment: mid-word, quoted or escaped. NBSP, BOM, NEL, CR,
+            // VT, FF, U+3000 and U+2028 are word characters in bash and zsh.
+            ("echo a''#b", "b", false),
+            ("echo \"\"#b", "b", false),
+            ("echo a#b", "b", false),
+            ("echo a\\ #b", "b", false),
+            ("echo \"a \"#b", "b", false),
+            ("echo 'a;'#b", "b", false),
+            ("echo a\u{a0}#b", "b", false),
+            ("echo a\u{feff}#b", "b", false),
+            ("echo a\u{85}#b", "b", false),
+            ("echo a\r#b", "b", false),
+            ("echo a\u{b}#b", "b", false),
+            ("echo a\u{c}#b", "b", false),
+            ("echo a\u{3000}#b", "b", false),
+            ("echo a\u{2028}#b", "b", false),
+            ("echo \u{e9}#b", "b", false),
+            ("echo $(echo x)#b", "b", false),
+            ("echo {#a}", "a}", false),
+            ("echo a=#b", "b", false),
+            ("echo a 2>&1#b", "b", false),
+            ("echo 'a'\"b\"#c", "c", false),
+            ("echo 'a #b", "b", false),
+            ("echo \"a #b", "b", false),
+            ("echo \\#b", "b", false),
+            ("echo \\\\#b", "b", false),
+            ("echo a\\\n#b", "b", false),
+            ("{ echo a; }#b", "b", false),
+            // ANSI-C quoting: a backslash escapes, so `\'` does not end it.
+            ("echo $'a\\' #b' ; echo c", "b' ; echo c", false),
+            ("echo $'a\\' #b'", "b'", false),
+            ("echo $'a\\\\\\' #b' ; echo c", "b' ; echo c", false),
+            ("echo $'a #b'", "b'", false),
+            ("echo $'a'#b", "b", false),
+            ("echo \\$'a #b'", "b'", false),
+            ("echo $$$'a\\' #b' ; echo c", "b' ; echo c", false),
+            // Double quotes and `$"…"`.
+            ("echo \"a\\\" #b\"", "b\"", false),
+            ("echo $\"a #b\"", "b\"", false),
+            ("echo $\"a\\\" #b\"", "b\"", false),
+            // Constructs inside which the `#` is no comment, or one that
+            // ends before the end of the command.
+            ("echo `echo a #b` c", "b` c", false),
+            ("echo ${x:-a #b} c", "b} c", false),
+            ("echo $[1 #b] c", "b] c", false),
+            ("(( 1 #b )) ; echo c", "b )) ; echo c", false),
+            ("[[ a =~ x(#b) ]] ; echo c", "b) ]] ; echo c", false),
+            ("[[ a =~ x|#b ]] ; echo c", "b ]] ; echo c", false),
+            ("cat <<E\n#b", "b", false),
+            ("echo x | rm -rf a#b", "b", false),
+            // A comment: unquoted, unescaped, at a word start.
+            ("#b", "b", true),
+            ("echo a #b", "b", true),
+            ("echo \u{e9} #b", "b", true),
+            ("echo a;#b", "b", true),
+            ("echo a&#b", "b", true),
+            ("echo a|#b", "b", true),
+            ("echo a>#b", "b", true),
+            ("echo a<#b", "b", true),
+            ("echo a\n#b", "b", true),
+            ("echo a\t#b", "b", true),
+            ("echo a&&#b", "b", true),
+            ("echo a||#b", "b", true),
+            ("echo a|&#b", "b", true),
+            ("echo a >&#b", "b", true),
+            ("! #b", "b", true),
+            ("echo \\\\ #b", "b", true),
+            ("echo 'a' \"b\" #c", "c", true),
+            ("(echo a) #b", "b", true),
+            ("(( 1 )) #b", "b", true),
+            ("a=(x) #b", "b", true),
+            ("case a in a) echo x;; esac #b", "b", true),
+            ("cat <<<a #b", "b", true),
+            ("echo x | grep a # note", " note", true),
+            ("echo $'a\\\\' #b", "b", true),
+            ("echo $'a' #b", "b", true),
+            ("echo $'a\\x27' #b", "b", true),
+            ("echo $'' #b", "b", true),
+            ("echo a$'b'c #d", "d", true),
+            ("echo \\$'a\\' #b", "b", true),
+            ("echo \"$'a\" #b", "b", true),
+            ("echo \"$'\" #b", "b", true),
+            ("echo \"$'\\'\" #b", "b", true),
+            ("echo \"a\\\\\" #b", "b", true),
+            ("echo $\"a\" #b", "b", true),
+            ("echo $\"a\\\" b\" #c", "c", true),
+            ("echo $ #b", "b", true),
+            ("echo $# #b", "b", true),
+            ("echo $$ #b", "b", true),
+            ("echo $$$ #b", "b", true),
+            ("echo \"\\`\" #b", "b", true),
+            ("echo \\` #b", "b", true),
+            ("echo '`' #b", "b", true),
+            ("echo '$(' #b", "b", true),
+            ("echo \"$\" #b", "b", true),
+            ("echo \"\\$(\" #b", "b", true),
+        ];
+        assert_eq!(
+            cases.map(|(command, comment, _)| (
+                command,
+                shell_quote_comment_is_bash_comment(command, comment)
+            )),
+            cases.map(|(command, _, comment)| (command, comment))
+        );
+    }
+
+    /// Commands whose `#` bash reads as a comment but this answers no, by
+    /// the rule that an unsure answer is no (an answer of no only keeps a
+    /// rebuilt command from standing in for the original). Checked as in
+    /// `shell_quote_comment_word_start_matches_bash`:
+    /// - `\'` in `$'…'`: `echo $'\'' #ZQ9` prints `'` in bash 5.3.20, bash
+    ///   3.2.57 and zsh 5.9; `echo $'a\' #ZQ9' ; echo RAN` prints `a' #ZQ9`
+    ///   and `RAN` in all three. A plain `'…'` reading ends the quote one
+    ///   `'` too early there, and the two readings part only after `\'`.
+    ///   zsh reads `$$'a\' #b` as `$` and an unterminated `$'…'`.
+    /// - `` ` ``, `$(`, `${`, `$((`, `<(` and `>(`: their bodies hold quotes
+    ///   and words of their own.
+    /// - `[[`: after `=~`, `(` and `|` do not end a word.
+    /// - A newline after `<<`: the lines after it may be a heredoc body.
+    /// - A backslash-newline: bash drops it, joining the words around it.
+    /// - Right after `)`, and while a `(` is open (zsh below).
+    #[test]
+    fn shell_quote_comment_word_start_stricter_than_bash() {
+        let cases = [
+            ("echo $'\\'' #b", "b"),
+            ("echo $'a\\'b' #c", "c"),
+            ("echo $$'a\\' #b", "b"),
+            ("echo `echo a` #b", "b"),
+            ("echo $(echo a) #b", "b"),
+            ("echo \"$(echo \")\")\" #b", "b"),
+            ("echo ${x:-a} #b", "b"),
+            ("echo ${x:-'}'} #b", "b"),
+            ("echo ${#} #b", "b"),
+            ("echo $((1)) #b", "b"),
+            ("echo <(true) #b", "b"),
+            ("[[ a == a ]] #b", "b"),
+            ("[[ a == #b ]] ; echo c", "b ]] ; echo c"),
+            ("cat <<E\nE\n#b", "b"),
+            ("echo a \\\n#b", "b"),
+            ("(echo a)#b", "b"),
+            ("a=(x #b) ; echo c", "b) ; echo c"),
+        ];
+        assert_eq!(
+            cases.map(|(command, comment)| (
+                command,
+                shell_quote_comment_is_bash_comment(command, comment)
+            )),
+            cases.map(|(command, _)| (command, false))
+        );
+    }
+
+    /// zsh, the default login shell on macOS and a shell CC runs Bash
+    /// commands in, reads a `(` in an argument as a glob pattern, so the `#`
+    /// after it is no comment (zsh 5.9: `echo (#ZQ9)` fails with "unknown
+    /// file attribute: #", and `functions` keeps the `ZQ9`). Bash 5.3.20 and
+    /// 3.2.57 fail at the `(` here, `echo (#b)` at the newline after the
+    /// comment.
+    #[test]
+    fn shell_quote_comment_after_open_paren_is_no_comment_as_zsh() {
+        let cases = [
+            ("echo (#b)", "b)"),
+            ("echo a ( #b)", "b)"),
+            ("echo x(#b)", "b)"),
+            ("echo *(#b)", "b)"),
+            ("echo @(#b)", "b)"),
+        ];
+        assert_eq!(
+            cases.map(|(command, comment)| (
+                command,
+                shell_quote_comment_is_bash_comment(command, comment)
+            )),
+            cases.map(|(command, _)| (command, false))
         );
     }
 }

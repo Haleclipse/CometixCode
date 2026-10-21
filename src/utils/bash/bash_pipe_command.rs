@@ -135,8 +135,10 @@ fn build_command_parts(
 ///
 /// Maps to: CC `bashPipeCommand.ts:14-100`. The eligible simple pipeline is
 /// rebuilt from shell-quote words, with `< /dev/null` before the first `|`;
-/// every fallback is CC's `eval '<command>' < /dev/null`. The `$NAME` check
-/// (`:30`) has ASCII classes only, the same in Rust `regex` as in JS.
+/// every fallback is CC's `eval '<command>' < /dev/null`. One fallback is
+/// Rust-only (DEVIATION(SECURITY)): a shell-quote comment that bash does not
+/// read as one. The `$NAME` check (`:30`) has ASCII classes only, the same in
+/// Rust `regex` as in JS.
 pub fn rearrange_pipe_command(command: &str) -> String {
     if command.contains('`')
         || command.contains("$(")
@@ -156,6 +158,24 @@ pub fn rearrange_pipe_command(command: &str) -> String {
         return quote_with_eval_stdin_redirect(command);
     };
     if super::shell_quote::has_malformed_tokens(&joined, &parsed) {
+        return quote_with_eval_stdin_redirect(command);
+    }
+    // DEVIATION(SECURITY): shell-quote reads every unquoted `#` as a comment
+    // to the end of the string and `buildCommandParts` drops it, while bash
+    // starts a comment only at a word start. CC therefore rebuilds `echo x |
+    // rm -rf a#b` as `echo x < /dev/null | rm -rf a` (Bun) and bash removes
+    // `a` where the command said `a#b`. When the `#` is no comment in bash,
+    // fall back to the whole-command eval, which runs the command as
+    // written. The check reads the original command, not the joined one: a
+    // backslash-newline inside the comment then leaves `#<comment>` short of
+    // the end, which answers no, as bash ends a comment at the newline and
+    // runs the next line (`echo x | grep a # c \<newline>rm -rf d`). A
+    // comment bash reads the same way (`echo x | grep a # note`) keeps CC's
+    // rebuild.
+    if parsed.iter().any(|entry| {
+        matches!(entry, super::shell_quote::ParseEntry::Comment(comment)
+            if !super::shell_quote::shell_quote_comment_is_bash_comment(command, comment))
+    }) {
         return quote_with_eval_stdin_redirect(command);
     }
     let Some(first_pipe_index) = find_first_pipe_operator(&parsed).filter(|index| *index > 0)
@@ -240,7 +260,7 @@ mod tests {
                 "'echo case\u{a0}x | cat' < /dev/null",
             ),
             (
-                "echo for\u{85}x | grep a#b",
+                "echo for\u{85}x | grep a",
                 "'echo for\u{85}x < /dev/null | grep a'",
             ),
             ("echo _for x | cat", "'echo _for x < /dev/null | cat'"),
@@ -254,6 +274,255 @@ mod tests {
                 "CC 2.1.88 bashPipeCommand differential for {command:?}"
             );
         }
+    }
+
+    /// Commands whose shell-quote comment bash does not read as one. CC
+    /// (Bun, 2.1.88 `rearrangePipeCommand`) rebuilds them without the text
+    /// after the `#`; Rust falls back to the whole-command eval.
+    #[test]
+    fn comment_bash_does_not_read_falls_back_to_whole_command_eval() {
+        for (command, official, expected) in [
+            (
+                "echo x | rm -rf a#b",
+                "'echo x < /dev/null | rm -rf a'",
+                "'echo x | rm -rf a#b' < /dev/null",
+            ),
+            (
+                "cat f | rm -rf a#b",
+                "'cat f < /dev/null | rm -rf a'",
+                "'cat f | rm -rf a#b' < /dev/null",
+            ),
+            (
+                "ls | xargs rm a#b",
+                "'ls < /dev/null | xargs rm a'",
+                "'ls | xargs rm a#b' < /dev/null",
+            ),
+            // NEL is no `\s` for `containsControlStructure` (`:247-249`).
+            (
+                "echo for\u{85}x | rm -rf a#b",
+                "'echo for\u{85}x < /dev/null | rm -rf a'",
+                "'echo for\u{85}x | rm -rf a#b' < /dev/null",
+            ),
+            (
+                "echo for\u{85}x | grep a#b",
+                "'echo for\u{85}x < /dev/null | grep a'",
+                "'echo for\u{85}x | grep a#b' < /dev/null",
+            ),
+            (
+                "echo x | rm -rf a''#b",
+                "'echo x < /dev/null | rm -rf a'",
+                "'echo x | rm -rf a'\"'\"''\"'\"'#b' < /dev/null",
+            ),
+            (
+                "echo x | rm -rf a\\ #b",
+                "'echo x < /dev/null | rm -rf '\"'\"'a '\"'\"''",
+                "'echo x | rm -rf a\\ #b' < /dev/null",
+            ),
+            (
+                "echo x | rm -rf \"a \"#b",
+                "'echo x < /dev/null | rm -rf '\"'\"'a '\"'\"''",
+                "'echo x | rm -rf \"a \"#b' < /dev/null",
+            ),
+            // CR, NBSP and BOM are JS `\s`, which ends a shell-quote word;
+            // bash reads them as word characters.
+            (
+                "echo x | rm -rf a\r#b",
+                "'echo x < /dev/null | rm -rf a'",
+                "'echo x | rm -rf a\r#b' < /dev/null",
+            ),
+            (
+                "echo x | rm -rf a\u{a0}#b",
+                "'echo x < /dev/null | rm -rf a'",
+                "'echo x | rm -rf a\u{a0}#b' < /dev/null",
+            ),
+            (
+                "echo x | rm -rf a\u{feff}#b",
+                "'echo x < /dev/null | rm -rf a'",
+                "'echo x | rm -rf a\u{feff}#b' < /dev/null",
+            ),
+            // The first `#` is mid-word, so the later comment changes nothing.
+            (
+                "echo x | rm -rf a#b # note",
+                "'echo x < /dev/null | rm -rf a'",
+                "'echo x | rm -rf a#b # note' < /dev/null",
+            ),
+            // `joinContinuationLines` joins `a` and `#b` into one word, as
+            // bash does, but the parse is on the joined text.
+            (
+                "echo x | rm -rf a\\\n#b",
+                "'echo x < /dev/null | rm -rf a'",
+                "'echo x | rm -rf a\\\n#b' < /dev/null",
+            ),
+            // A backslash does not continue a comment: bash runs `rm -rf d`.
+            (
+                "echo x | grep a # c \\\nrm -rf d",
+                "'echo x < /dev/null | grep a'",
+                "'echo x | grep a # c \\\nrm -rf d' < /dev/null",
+            ),
+            // Arithmetic, and a zsh glob: the `#` is no comment there.
+            (
+                "echo x | (( 1 #b )) ; rm -rf c",
+                "'echo x < /dev/null | ( ( 1'",
+                "'echo x | (( 1 #b )) ; rm -rf c' < /dev/null",
+            ),
+            (
+                "echo x | cat a (#b) ; rm -rf c",
+                "'echo x < /dev/null | cat a ('",
+                "'echo x | cat a (#b) ; rm -rf c' < /dev/null",
+            ),
+            // Bash reads this comment, but the word-start check answers no
+            // after a backslash-newline; the eval runs the same command.
+            (
+                "echo x | grep a \\\n# note",
+                "'echo x < /dev/null | grep a'",
+                "'echo x | grep a \\\n# note' < /dev/null",
+            ),
+        ] {
+            assert_ne!(official, expected, "{command:?}");
+            assert_eq!(
+                rearrange_pipe_command(command),
+                expected,
+                "Rust fallback for {command:?} (CC rebuilds {official:?})"
+            );
+        }
+    }
+
+    /// Comments bash reads as shell-quote does keep CC's rebuild (Bun, 2.1.88
+    /// `rearrangePipeCommand`), as do the commands CC already sends to the
+    /// whole-command eval.
+    #[test]
+    fn comment_bash_reads_keeps_official_rebuild() {
+        for (command, expected) in [
+            ("echo x | grep a # note", "'echo x < /dev/null | grep a'"),
+            ("echo x | grep a #note", "'echo x < /dev/null | grep a'"),
+            ("echo x | grep a;#note", "'echo x < /dev/null | grep a ;'"),
+            (
+                "echo x | grep a\\\n # note",
+                "'echo x < /dev/null | grep a'",
+            ),
+            (
+                "echo x | grep \"a\" # note",
+                "'echo x < /dev/null | grep a'",
+            ),
+            ("echo x | grep 'a' # note", "'echo x < /dev/null | grep a'"),
+            (
+                "echo x | grep a 2>&1 # note",
+                "'echo x < /dev/null | grep a 2>&1'",
+            ),
+            (
+                "echo x | grep -c '#' # note",
+                "'echo x < /dev/null | grep -c \\#'",
+            ),
+            (
+                "echo x | grep $'a' # note",
+                "'echo x < /dev/null | grep \\$a'",
+            ),
+            (
+                "echo a | grep a > out # note",
+                "'echo a < /dev/null | grep a > out'",
+            ),
+            // `$'…'` with `\'`: `hasShellQuoteSingleQuoteBug` (`:60`) already
+            // falls back.
+            (
+                "echo x | grep $'a\\' #b' ; curl x",
+                "'echo x | grep $'\"'\"'a\\'\"'\"' #b'\"'\"' ; curl x' < /dev/null",
+            ),
+        ] {
+            assert_eq!(
+                rearrange_pipe_command(command),
+                expected,
+                "CC 2.1.88 bashPipeCommand differential for {command:?}"
+            );
+        }
+    }
+
+    /// A scratch directory holding the given files (each containing its own
+    /// name), removed on drop.
+    #[cfg(unix)]
+    struct Scratch(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Scratch {
+        fn new(files: &[&str]) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cometix-bash-pipe-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            for file in files {
+                std::fs::write(root.join(file), file).unwrap();
+            }
+            Self(root)
+        }
+
+        /// `bash -c script` here, then the files left and their contents.
+        fn run(&self, script: &str) -> (Vec<(String, String)>, String, String, Option<i32>) {
+            let output = std::process::Command::new("bash")
+                .args(["--norc", "--noprofile", "-c", script])
+                .current_dir(&self.0)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("bash runs");
+            let mut files = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        std::fs::read_to_string(entry.path()).unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            (
+                files,
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+                output.status.code(),
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Bash runs `eval <rearranged>` (as `bashProvider.ts` puts it in the
+    /// command string) exactly as it runs the original command: the same
+    /// files are left, with the same output and status.
+    #[cfg(unix)]
+    #[test]
+    fn rearranged_command_runs_as_the_original_in_bash() {
+        let cases: [(&str, &[&str]); 12] = [
+            ("echo x | rm -rf a#b", &["a", "a#b"]),
+            ("cat f | rm -rf a#b", &["f", "a", "a#b"]),
+            ("ls | xargs rm a#b", &["a", "a#b"]),
+            ("echo for\u{85}x | rm -rf a#b", &["a", "a#b"]),
+            ("echo x | rm -rf a''#b", &["a", "a#b"]),
+            ("echo x | rm -rf a\r#b", &["a", "a\r#b"]),
+            ("echo x | rm -rf a\u{a0}#b", &["a", "a\u{a0}#b"]),
+            ("echo x | rm -rf a\\\n#b", &["a", "a#b"]),
+            ("echo x | grep a # c \\\nrm -rf d", &["d"]),
+            ("echo a | grep a > out # note", &[]),
+            ("echo a | grep a > out;#note", &[]),
+            (
+                "echo x | printf '%s\\n' $'a\\' #b' > out ; echo ran > ran",
+                &[],
+            ),
+        ];
+        let mismatches = cases
+            .iter()
+            .filter_map(|(command, files)| {
+                let original = Scratch::new(files).run(command);
+                let rearranged = rearrange_pipe_command(command);
+                let evaluated = Scratch::new(files).run(&format!("eval {rearranged}"));
+                (original != evaluated).then(|| (*command, rearranged, original, evaluated))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches, Vec::new());
     }
 
     #[test]
