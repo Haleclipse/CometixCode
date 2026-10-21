@@ -14,9 +14,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::tools::agent_tool::agent_color_manager::AgentColorName;
 use crate::utils::agent_id::{format_agent_id, parse_agent_id};
+use crate::utils::bash::shell_quote::quote;
 use crate::utils::swarm::constants::TEAM_LEAD_NAME;
 use crate::utils::swarm::spawn_utils::{
-    build_inherited_cli_flags, build_inherited_env_vars, get_teammate_command, shell_quote,
+    build_inherited_cli_flags, build_inherited_env_vars, get_teammate_command,
 };
 use crate::utils::teammate_mailbox::{TeammateMessageInput, write_to_mailbox};
 
@@ -335,20 +336,20 @@ fn build_teammate_identity_cli_args(
     color: AgentColorName,
 ) -> String {
     let mut args = vec![
-        format!("--agent-id {}", shell_quote(agent_id)),
-        format!("--agent-name {}", shell_quote(&config.name)),
-        format!("--team-name {}", shell_quote(&config.team_name)),
-        format!("--agent-color {}", shell_quote(color.official_name())),
+        format!("--agent-id {}", quote(&[agent_id])),
+        format!("--agent-name {}", quote(&[&config.name])),
+        format!("--team-name {}", quote(&[&config.team_name])),
+        format!("--agent-color {}", quote(&[color.official_name()])),
         format!(
             "--parent-session-id {}",
-            shell_quote(&config.parent_session_id)
+            quote(&[&config.parent_session_id])
         ),
     ];
     if config.plan_mode_required {
         args.push("--plan-mode-required".to_string());
     }
     if let Some(agent_type) = config.agent_type.as_ref().filter(|value| !value.is_empty()) {
-        args.push(format!("--agent-type {}", shell_quote(agent_type)));
+        args.push(format!("--agent-type {}", quote(&[agent_type])));
     }
     args.join(" ")
 }
@@ -385,9 +386,9 @@ fn build_pane_spawn_command(
     if let Some(model) = config.model.as_ref().filter(|value| !value.is_empty()) {
         inherited_flags = without_model_flags(&inherited_flags);
         if inherited_flags.is_empty() {
-            inherited_flags = format!("--model {}", shell_quote(model));
+            inherited_flags = format!("--model {}", quote(&[model]));
         } else {
-            inherited_flags = format!("{inherited_flags} --model {}", shell_quote(model));
+            inherited_flags = format!("{inherited_flags} --model {}", quote(&[model]));
         }
     }
     let flags_str = if inherited_flags.is_empty() {
@@ -398,9 +399,9 @@ fn build_pane_spawn_command(
     let env_str = build_inherited_env_vars();
     format!(
         "cd {} && env {} {} {}{}",
-        shell_quote(&config.cwd),
+        quote(&[&config.cwd]),
         env_str,
-        shell_quote(&binary_path),
+        quote(&[&binary_path]),
         teammate_args,
         flags_str
     )

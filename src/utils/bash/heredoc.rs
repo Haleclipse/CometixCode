@@ -211,7 +211,12 @@ pub fn extract_heredocs(command: &str, quoted_only: bool) -> HeredocExtractionRe
     }
 }
 
-/// Maps to CC `restoreHeredocs(parts, heredocs)`.
+/// Maps to CC `restoreHeredocs(parts, heredocs)` and its helper
+/// `restoreHeredocsInString` (`heredoc.ts:693-720`). Each placeholder is put
+/// back with JS `replaceAll`, whose replacement string expands `$$`, `$&`,
+/// `` $` `` and `$'` (a heredoc body's `$$` comes back as `$`), in the order
+/// the CC `Map` was filled: last heredoc in the command first
+/// (`heredoc.ts:659`, `:671`).
 pub fn restore_heredocs(
     parts: Vec<String>,
     heredocs: &std::collections::BTreeMap<String, HeredocInfo>,
@@ -219,11 +224,14 @@ pub fn restore_heredocs(
     if heredocs.is_empty() {
         return parts;
     }
+    let mut in_map_order = heredocs.iter().collect::<Vec<_>>();
+    in_map_order.sort_by_key(|(_, info)| std::cmp::Reverse(info.content_end_index));
     parts
         .into_iter()
         .map(|mut part| {
-            for (placeholder, info) in heredocs {
-                part = part.replace(placeholder, &info.full_text);
+            for (placeholder, info) in &in_map_order {
+                part =
+                    crate::utils::string_utils::js_replace_all(&part, placeholder, &info.full_text);
             }
             part
         })

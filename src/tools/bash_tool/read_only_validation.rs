@@ -1110,6 +1110,20 @@ static HOSTNAME_READ_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^hostname(?:\s+(?:-[A-Za-z]|--[A-Za-z-]+))*\s*$")
         .expect("valid hostname read-only regex")
 });
+/// Maps to: CC `READONLY_COMMAND_REGEXES` `find` entry
+/// (`readOnlyValidation.ts:1565-1569`), tested on the command text as CC
+/// does, so an operator, substitution or brace character anywhere fails it,
+/// quoted or not, and so does a dangerous flag starting at any position.
+/// The negative lookahead makes it an ECMAScript regex (`regress`): `\s` is
+/// JS whitespace and `\b` ASCII, as in JS. Without the `u` flag JS matches
+/// code units; every class here takes both halves of a surrogate pair or
+/// neither, so matching characters gives the same answer.
+static FIND_READ_ONLY_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+    regress::Regex::new(
+        r"^find(?:\s+(?:\\[()]|(?!-delete\b|-exec\b|-execdir\b|-ok\b|-okdir\b|-fprint0?\b|-fls\b|-fprintf\b)[^<>()$`|{}&;\n\r\s]|\s)+)?$",
+    )
+    .expect("valid find read-only regex")
+});
 static ECHO_READ_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?s)^echo(?:\s+(?:'[^']*'|"[^"$<>\n\r]*"|[^|;&`$(){}><#\\!"'\s]+))*(?:\s+2>&1)?\s*$"#,
@@ -1135,18 +1149,22 @@ const READONLY_COMMANDS: &[&str] = &[
 ];
 
 /// Maps to CC `isCommandSafeViaFlagParsing(...)`'s shell-quote token
-/// projection. Compound splitting remains owned by `utils/bash/commands.rs`.
+/// projection (`readOnlyValidation.ts:1250-1268`, variables kept). Compound
+/// splitting remains owned by `utils/bash/commands.rs`.
 fn parse_read_only_words(command: &str) -> Option<Vec<String>> {
-    crate::utils::bash::shell_quote::try_parse_shell_command(command)
-        .ok()?
-        .into_iter()
-        .map(|entry| match entry {
-            crate::utils::bash::shell_quote::ParseEntry::String(value)
-            | crate::utils::bash::shell_quote::ParseEntry::Glob(value) => Some(value),
-            crate::utils::bash::shell_quote::ParseEntry::Operator(_)
-            | crate::utils::bash::shell_quote::ParseEntry::Comment(_) => None,
-        })
-        .collect()
+    crate::utils::bash::shell_quote::try_parse_shell_command(
+        command,
+        Some(&|env: &str| Some(format!("${env}"))),
+    )
+    .ok()?
+    .into_iter()
+    .map(|entry| match entry {
+        crate::utils::bash::shell_quote::ParseEntry::String(value)
+        | crate::utils::bash::shell_quote::ParseEntry::Glob(value) => Some(value),
+        crate::utils::bash::shell_quote::ParseEntry::Operator(_)
+        | crate::utils::bash::shell_quote::ParseEntry::Comment(_) => None,
+    })
+    .collect()
 }
 
 /// Maps to CC `containsUnquotedExpansion(command)`.
@@ -1410,20 +1428,7 @@ fn regex_allowlist_command(raw: &str, first: &str, rest: &[&str], unmatched_quot
         }
         "cd" => rest.len() <= 1,
         "ls" => true,
-        "find" => !rest.iter().any(|argument| {
-            matches!(
-                *argument,
-                "-delete"
-                    | "-exec"
-                    | "-execdir"
-                    | "-ok"
-                    | "-okdir"
-                    | "-fprint"
-                    | "-fprint0"
-                    | "-fls"
-                    | "-fprintf"
-            )
-        }),
+        "find" => FIND_READ_ONLY_RE.find(raw).is_some(),
         _ => false,
     }
 }
@@ -1505,9 +1510,13 @@ fn is_git_internal_path(path: &str) -> bool {
         })
 }
 
-/// Maps to CC `extractWritePathsFromSubcommand(subcommand)`.
+/// Maps to CC `extractWritePathsFromSubcommand(subcommand)`
+/// (`readOnlyValidation.ts:1795-1822`).
 fn extract_write_paths_from_subcommand(subcommand: &str) -> Vec<String> {
-    let Ok(entries) = crate::utils::bash::shell_quote::try_parse_shell_command(subcommand) else {
+    let Ok(entries) = crate::utils::bash::shell_quote::try_parse_shell_command(
+        subcommand,
+        Some(&|env: &str| Some(format!("${env}"))),
+    ) else {
         return Vec::new();
     };
     let tokens = entries
@@ -1575,7 +1584,12 @@ fn is_bare_git_repo(cwd: &std::path::Path) -> bool {
 /// reads it, so the security check sees leading and trailing characters.
 pub(crate) fn check_read_only_constraints(command: &str, cwd: &std::path::Path) -> bool {
     if command.is_empty()
-        || crate::utils::bash::shell_quote::try_parse_shell_command(command).is_err()
+        // CC `:1883`, variables kept.
+        || crate::utils::bash::shell_quote::try_parse_shell_command(
+            command,
+            Some(&|env: &str| Some(format!("${env}"))),
+        )
+        .is_err()
         || !matches!(
             super::bash_security::bash_command_is_safe_deprecated(command),
             crate::utils::permissions::permission_result::PermissionResult::Passthrough { .. }
@@ -1651,6 +1665,45 @@ mod tests {
                 "expected allow: {command}"
             );
         }
+    }
+
+    /// CC's `find` entry in `READONLY_COMMAND_REGEXES`
+    /// (`readOnlyValidation.ts:1565-1569`) runs on the command text: an
+    /// operator character anywhere (here inside the quotes shell-quote keeps
+    /// apart, `"a""b" ' & 'rm '`) fails it, as does a dangerous flag starting
+    /// at any position (`a-delete`), braces, and an unescaped parenthesis.
+    /// Expected values are CC 2.1.88's `checkReadOnlyConstraints({ command },
+    /// false)` under Bun (`allow` is `true`, `passthrough` is `false`).
+    #[test]
+    fn find_read_only_regex_matches_official() {
+        let cases = [
+            ("find . -name \"*.rs\"", true),
+            ("find \"a\"\"b\" ' & 'rm '", false),
+            ("find . -name a-delete", false),
+            ("find . -newer x -delete", false),
+            ("find . \\( -name a \\)", true),
+            ("find . -name '{a,b}'", false),
+            ("find . -name 'a b'", true),
+            ("find . -fprint0x", true),
+            ("find . -fprint0 out", false),
+            ("find . -name \u{e9}", true),
+            ("find .", true),
+            ("find", true),
+            ("find . -name x-execdir", false),
+            ("find . -name 'a|b'", false),
+            ("find . -name \"a;b\"", false),
+            ("find . -name a\\;b", false),
+            ("find . -type f -o -name '*.md'", true),
+            ("find . -okdir", false),
+            ("find . -oknot", true),
+            ("find .\t-name a", true),
+            ("find . -name a\u{a0}b", false),
+        ];
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            cases.map(|(command, _)| (command, check_read_only_constraints(command, &cwd))),
+            cases
+        );
     }
 
     #[test]

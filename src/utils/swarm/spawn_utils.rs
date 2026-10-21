@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::types::permissions::PermissionMode;
+use crate::utils::bash::shell_quote::quote;
 use crate::utils::process_env::JsTruthy;
 use crate::utils::swarm::backends::teammate_mode_snapshot::get_teammate_mode_from_snapshot;
 use crate::utils::swarm::constants::TEAMMATE_COMMAND_ENV_VAR;
@@ -38,19 +39,6 @@ pub const TEAMMATE_ENV_VARS: &[&str] = &[
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
 ];
-
-pub(crate) fn shell_quote(value: &str) -> String {
-    if value.is_empty() {
-        return "''".to_string();
-    }
-    if value
-        .bytes()
-        .all(|byte| matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'+' | b'=' | b','))
-    {
-        return value.to_string();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
 
 /// Maps to: CC `getTeammateCommand()` pure selection rules.
 pub fn get_teammate_command_from_parts(
@@ -113,20 +101,20 @@ pub fn build_inherited_cli_flags_with_options(options: BuildInheritedCliFlagsOpt
     }
 
     if let Some(model_override) = options.model_override.filter(|value| !value.is_empty()) {
-        flags.push(format!("--model {}", shell_quote(&model_override)));
+        flags.push(format!("--model {}", quote(&[&model_override])));
     }
 
     if let Some(settings_path) = options.settings_path {
         flags.push(format!(
             "--settings {}",
-            shell_quote(&settings_path.display().to_string())
+            quote(&[&settings_path.display().to_string()])
         ));
     }
 
     for plugin_dir in options.inline_plugins {
         flags.push(format!(
             "--plugin-dir {}",
-            shell_quote(&plugin_dir.display().to_string())
+            quote(&[&plugin_dir.display().to_string()])
         ));
     }
 
@@ -168,7 +156,7 @@ pub fn build_inherited_env_vars_from_map(env: &BTreeMap<String, String>) -> Stri
 
     for key in TEAMMATE_ENV_VARS {
         if let Some(value) = env.get(*key).filter(|value| !value.is_empty()) {
-            env_vars.push(format!("{key}={}", shell_quote(value)));
+            env_vars.push(format!("{key}={}", quote(&[value])));
         }
     }
 

@@ -730,6 +730,11 @@ pub(crate) async fn git_clone(
     .await;
     let redacted = redact_url_credentials(git_url);
     if git_url != redacted {
+        // DEVIATION(SECURITY): CC `marketplaceManager.ts:851` and `:853` use
+        // `replaceAll(gitUrl, redacted)`, where the replacement string is
+        // data: a URL path containing `$&` expands it to the match, which is
+        // the original URL with its credentials, so the error and stderr
+        // CC keeps still leak them. `str::replace` is literal and does not.
         if let Some(error) = &mut result.error {
             *error = error.replace(git_url, &redacted);
         }

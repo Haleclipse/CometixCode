@@ -695,13 +695,273 @@ fn validate_jq_command(context: &ValidationContext) -> PermissionResult {
     passthrough("jq command is safe".to_string())
 }
 
+/// Maps to: CC `bashSecurity.ts:1130-1514` `validateObfuscatedFlags`, a
+/// misparsing check (it is not in `nonMisparsingValidators`, `:2343-2346`).
+/// CC indexes `originalCommand` by UTF-16 code unit; walking characters gives
+/// the same answers, as every character it tests is ASCII or JS whitespace
+/// (BMP) and a surrogate tests as nothing. JS `\s` is `is_js_whitespace` /
+/// `JS_WHITESPACE_CLASS`.
 fn validate_obfuscated_flags(context: &ValidationContext) -> PermissionResult {
-    if context.fully_unquoted_content.contains("$'")
-        || context.fully_unquoted_content.contains("\\x")
-    {
-        return ask("Command contains obfuscated flags or ANSI-C escape sequences");
+    use crate::utils::string_utils::{JS_WHITESPACE_CLASS, is_js_whitespace};
+    static ANSI_C_QUOTING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\$'[^']*'").expect("valid ANSI-C quoting regex"));
+    static LOCALE_QUOTING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\$"[^"]*""#).expect("valid locale quoting regex"));
+    static EMPTY_SPECIAL_QUOTES_DASH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r#"\$['"]{{2}}[{JS_WHITESPACE_CLASS}]*-"#))
+            .expect("valid empty special quotes regex")
+    });
+    static EMPTY_QUOTES_DASH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?:^|[{JS_WHITESPACE_CLASS}])(?:''|"")+[{JS_WHITESPACE_CLASS}]*-"#
+        ))
+        .expect("valid empty quotes regex")
+    });
+    static EMPTY_PAIR_QUOTED_DASH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:""|'')+['"]-"#).expect("valid empty pair quoted dash regex")
+    });
+    static QUOTE_RUN_AT_WORD_START: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r#"(?:^|[{JS_WHITESPACE_CLASS}])['"]{{3,}}"#))
+            .expect("valid quote run regex")
+    });
+    static SPACE_QUOTE_DASH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r#"[{JS_WHITESPACE_CLASS}]['"`]-"#))
+            .expect("valid space quote dash regex")
+    });
+    static TWO_QUOTES_DASH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"['"`]{2}-"#).expect("valid two quotes dash regex"));
+
+    let original_command = &context.original_command;
+    let base_command = &context.base_command;
+
+    // Echo is safe for obfuscated flags, BUT only for simple echo commands.
+    // For compound commands (with |, &, ;), the dangerous ANSI-C quoting
+    // might be after the operator.
+    let has_shell_operators = original_command.contains(['|', '&', ';']);
+    if base_command == "echo" && !has_shell_operators {
+        return passthrough("echo command is safe and has no dangerous flags");
     }
-    passthrough("No obfuscated flags".to_string())
+
+    // 1. Block ANSI-C quoting ($'...') - can encode any character via escape sequences
+    if ANSI_C_QUOTING.is_match(original_command) {
+        return ask("Command contains ANSI-C quoting which can hide characters");
+    }
+
+    // 2. Block locale quoting ($"...") - can also use escape sequences
+    if LOCALE_QUOTING.is_match(original_command) {
+        return ask("Command contains locale quoting which can hide characters");
+    }
+
+    // 3. Block empty ANSI-C or locale quotes followed by dash: $''-exec or $""-exec
+    if EMPTY_SPECIAL_QUOTES_DASH.is_match(original_command) {
+        return ask("Command contains empty special quotes before dash (potential bypass)");
+    }
+
+    // 4. Block ANY sequence of empty quotes followed by dash: ''-  ""-  ''""-  …
+    if EMPTY_QUOTES_DASH.is_match(original_command) {
+        return ask("Command contains empty quotes before dash (potential bypass)");
+    }
+
+    // 4b. Homogeneous empty quote pair(s) immediately adjacent to a quoted
+    // dash: `"""-f"` concatenates to `-f` in bash. Position-agnostic.
+    if EMPTY_PAIR_QUOTED_DASH.is_match(original_command) {
+        return ask(
+            "Command contains empty quote pair adjacent to quoted dash (potential flag obfuscation)",
+        );
+    }
+
+    // 4c. 3+ consecutive quotes at word start even without an immediate dash.
+    if QUOTE_RUN_AT_WORD_START.is_match(original_command) {
+        return ask(
+            "Command contains consecutive quote characters at word start (potential obfuscation)",
+        );
+    }
+
+    let command = original_command.chars().collect::<Vec<_>>();
+    let is_quote = |character: char| matches!(character, '\'' | '"' | '`');
+    // `/^-+$/`.
+    let only_dashes = |text: &[char]| !text.is_empty() && text.iter().all(|c| *c == '-');
+    // `/^-+[a-zA-Z0-9$`]/`.
+    let dashes_then_flag_char = |text: &[char]| {
+        let dashes = text.iter().take_while(|c| **c == '-').count();
+        dashes > 0
+            && text
+                .get(dashes)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '$' | '`'))
+    };
+    // `FLAG_CONTINUATION_CHARS`, `/[a-zA-Z0-9\\${`-]/`.
+    let flag_continuation =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '\\' | '$' | '{' | '`' | '-');
+
+    // Track quote state to avoid false positives for flags inside quoted strings
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+
+    let mut i = 0usize;
+    while i + 1 < command.len() {
+        let current_char = command[i];
+        let next_char = command[i + 1];
+
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+
+        // Only treat backslash as escape OUTSIDE single quotes.
+        if current_char == '\\' && !in_single_quote {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+
+        if current_char == '\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+            i += 1;
+            continue;
+        }
+
+        if current_char == '"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+            i += 1;
+            continue;
+        }
+
+        // Only look for flags when not inside quoted strings
+        if in_single_quote || in_double_quote {
+            i += 1;
+            continue;
+        }
+
+        // Whitespace followed by a quote that contains a dash.
+        if is_js_whitespace(current_char) && is_quote(next_char) {
+            let quote_char = next_char;
+            let mut j = i + 2;
+            let mut inside_quote = Vec::new();
+            while j < command.len() && command[j] != quote_char {
+                inside_quote.push(command[j]);
+                j += 1;
+            }
+
+            let char_after_quote = command.get(j + 1).copied();
+            let has_flag_chars_inside = dashes_then_flag_char(&inside_quote);
+            let has_flag_chars_continuing =
+                only_dashes(&inside_quote) && char_after_quote.is_some_and(flag_continuation);
+            // Adjacent quote chaining: "-""exec", "-""-"exec, """-"exec.
+            let has_flag_chars_in_next_quote = (inside_quote.is_empty()
+                || only_dashes(&inside_quote))
+                && char_after_quote.is_some_and(is_quote)
+                && {
+                    let mut pos = j + 1;
+                    let mut combined_content = inside_quote.clone();
+                    let mut found = None;
+                    while pos < command.len() && is_quote(command[pos]) {
+                        let seg_quote = command[pos];
+                        let mut end = pos + 1;
+                        while end < command.len() && command[end] != seg_quote {
+                            end += 1;
+                        }
+                        let segment = &command[pos + 1..end];
+                        let prior_content = combined_content.clone();
+                        combined_content.extend_from_slice(segment);
+
+                        if dashes_then_flag_char(&combined_content) {
+                            found = Some(true);
+                            break;
+                        }
+                        if only_dashes(&prior_content)
+                            && segment
+                                .iter()
+                                .any(|c| c.is_ascii_alphanumeric() || matches!(c, '$' | '`'))
+                        {
+                            found = Some(true);
+                            break;
+                        }
+
+                        if end >= command.len() {
+                            break; // Unclosed quote
+                        }
+                        pos = end + 1;
+                    }
+                    found.unwrap_or_else(|| {
+                        // Also check the unquoted char at the end of the chain
+                        if pos < command.len() && flag_continuation(command[pos]) {
+                            if only_dashes(&combined_content) || combined_content.is_empty() {
+                                let next_char = command[pos];
+                                if next_char == '-' {
+                                    return true;
+                                }
+                                if (next_char.is_ascii_alphanumeric()
+                                    || matches!(next_char, '\\' | '$' | '{' | '`'))
+                                    && !combined_content.is_empty()
+                                {
+                                    return true;
+                                }
+                            }
+                            if combined_content.first() == Some(&'-') {
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                };
+            if j < command.len()
+                && command[j] == quote_char
+                && (has_flag_chars_inside
+                    || has_flag_chars_continuing
+                    || has_flag_chars_in_next_quote)
+            {
+                return ask("Command contains quoted characters in flag names");
+            }
+        }
+
+        // Whitespace followed by dash - this starts a flag
+        if is_js_whitespace(current_char) && next_char == '-' {
+            let mut j = i + 1;
+            let mut flag_content = String::new();
+            while j < command.len() {
+                let flag_char = command[j];
+                // End flag content once we hit whitespace or an equals sign
+                if is_js_whitespace(flag_char) || flag_char == '=' {
+                    break;
+                }
+                // End flag collection at a quote followed by a non-flag character.
+                if is_quote(flag_char) {
+                    // Special case for cut -d flag: the delimiter value can be quoted
+                    if base_command == "cut" && flag_content == "-d" {
+                        break;
+                    }
+                    if let Some(next_flag_char) = command.get(j + 1)
+                        && !(next_flag_char.is_ascii_alphanumeric()
+                            || matches!(next_flag_char, '_' | '\'' | '"' | '-'))
+                    {
+                        break;
+                    }
+                }
+                flag_content.push(flag_char);
+                j += 1;
+            }
+
+            if flag_content.contains(['"', '\'']) {
+                return ask("Command contains quoted characters in flag names");
+            }
+        }
+
+        i += 1;
+    }
+
+    // Flags that start with quotes: "--"output, '-'-output, etc.
+    if SPACE_QUOTE_DASH.is_match(&context.fully_unquoted_content) {
+        return ask("Command contains quoted characters in flag names");
+    }
+
+    // Cases like ""--output
+    if TWO_QUOTES_DASH.is_match(&context.fully_unquoted_content) {
+        return ask("Command contains quoted characters in flag names");
+    }
+
+    passthrough("No obfuscated flags detected")
 }
 
 fn validate_shell_metacharacters(context: &ValidationContext) -> PermissionResult {
@@ -1032,14 +1292,38 @@ fn validate_quoted_newline(context: &ValidationContext) -> PermissionResult {
     passthrough("No quoted newline-hash pattern".to_string())
 }
 
+/// Maps to: CC `bashSecurity.ts:1082-1128` `validateMalformedTokenInjection`.
 fn validate_malformed_token_injection(context: &ValidationContext) -> PermissionResult {
-    if crate::utils::bash::shell_quote::has_malformed_syntax(&context.original_command) {
-        ask(
-            "Command contains ambiguous syntax with command separators that could be misinterpreted",
+    let original_command = &context.original_command;
+
+    let Ok(parsed) =
+        crate::utils::bash::shell_quote::try_parse_shell_command(original_command, None)
+    else {
+        // Parse failed - handled elsewhere (bashToolHasPermission checks this).
+        return passthrough("Parse failed, handled elsewhere".to_string());
+    };
+
+    // Check for command separators (;, &&, ||).
+    let has_command_separator = parsed.iter().any(|entry| {
+        matches!(
+            entry,
+            crate::utils::bash::shell_quote::ParseEntry::Operator(operator)
+                if matches!(operator.as_str(), ";" | "&&" | "||")
         )
-    } else {
-        passthrough("No malformed token injection".to_string())
+    });
+
+    if !has_command_separator {
+        return passthrough("No command separators".to_string());
     }
+
+    // Check for malformed tokens (unbalanced delimiters).
+    if crate::utils::bash::shell_quote::has_malformed_tokens(original_command, &parsed) {
+        return ask(
+            "Command contains ambiguous syntax with command separators that could be misinterpreted",
+        );
+    }
+
+    passthrough("No malformed token injection detected".to_string())
 }
 
 fn is_non_misparsing_validator(validator: fn(&ValidationContext) -> PermissionResult) -> bool {
@@ -1920,6 +2204,312 @@ mod tests {
             unquoted_keep_quote_chars: quote.unquoted_keep_quote_chars,
             tree_sitter: analysis,
         }
+    }
+
+    /// CC `validateMalformedTokenInjection` (`bashSecurity.ts:1082-1128`):
+    /// only a command shell-quote parses into a `;`, `&&` or `||` operator and
+    /// malformed tokens asks. Expected values are its three steps run under
+    /// Bun on CC's `tryParseShellCommand` and `hasMalformedTokens`; a special
+    /// parameter swallows the quote after it, so `echo $?"a;b"` is one `op`
+    /// chunk and no separator.
+    /// `validateObfuscatedFlags` (`bashSecurity.ts:1130-1514`) through the
+    /// whole legacy check: each branch, the echo and `cut -d` exceptions, a
+    /// flag inside a double-quoted value, and JS whitespace (BOM separates,
+    /// NEL does not). Expected values are CC 2.1.88's
+    /// `bashCommandIsSafe_DEPRECATED` under Bun: behavior, the ask message and
+    /// `isBashSecurityCheckForMisparsing`.
+    #[test]
+    fn obfuscated_flags_match_official() {
+        let cases = [
+            (
+                "ls $'x'",
+                "ask",
+                "Command contains ANSI-C quoting which can hide characters",
+                true,
+            ),
+            (
+                "ls $\"x\"",
+                "ask",
+                "Command contains locale quoting which can hide characters",
+                true,
+            ),
+            (
+                "ls $'\"-x",
+                "ask",
+                "Command contains empty special quotes before dash (potential bypass)",
+                true,
+            ),
+            (
+                "ls $\"\"-la",
+                "ask",
+                "Command contains locale quoting which can hide characters",
+                true,
+            ),
+            (
+                "ls ''-la",
+                "ask",
+                "Command contains empty quotes before dash (potential bypass)",
+                true,
+            ),
+            (
+                "ls \"\"-la",
+                "ask",
+                "Command contains empty quotes before dash (potential bypass)",
+                true,
+            ),
+            (
+                "ls ''\"\"-la",
+                "ask",
+                "Command contains empty quotes before dash (potential bypass)",
+                true,
+            ),
+            (
+                "ls \"\"\"-la\"",
+                "ask",
+                "Command contains empty quote pair adjacent to quoted dash (potential flag obfuscation)",
+                true,
+            ),
+            (
+                "ls '''-la'",
+                "ask",
+                "Command contains empty quote pair adjacent to quoted dash (potential flag obfuscation)",
+                true,
+            ),
+            (
+                "ls \"\"\"x\"-la",
+                "ask",
+                "Command contains consecutive quote characters at word start (potential obfuscation)",
+                true,
+            ),
+            (
+                "find . \"-\"exec rm {} +",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "find . \"-exec\" rm {} +",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "find . \"-\"\"exec\" rm {} +",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "find . \"-\"-delete",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "find . \"-\"\\exec",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "find . \"-\"{exec,delete}",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "find . \"-\"$X",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "find . \"-\"`x`",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            ("find . \"--\"", "passthrough", "", false),
+            ("find . \"-\" x", "passthrough", "", false),
+            ("find . \"-\"*", "passthrough", "", false),
+            (
+                "find . -e\"xec\"",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "find . -dele\"\"te",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "find . -name x -\"\"delete",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            ("cut -d'\"' -f1", "passthrough", "", false),
+            ("cut -d\",\" -f1", "passthrough", "", false),
+            ("echo $'a'", "passthrough", "", false),
+            (
+                "echo $'a' | cat",
+                "ask",
+                "Command contains ANSI-C quoting which can hide characters",
+                true,
+            ),
+            ("make test TEST=\"file.py -v\"", "passthrough", "", false),
+            ("grep -e 'x' file", "passthrough", "", false),
+            ("ls -la", "passthrough", "", false),
+            ("git log --format=\"%h\"", "passthrough", "", false),
+            ("find . \\\"-exec", "passthrough", "", false),
+            (
+                "find . '-'exec",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "find . `-`exec",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "ls \"-\"la",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "git log \"-\"p",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "sed --'s|a|b|'",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "ls \"-\"\"-\"la",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            ("ls \"-\"\"\"", "passthrough", "", false),
+            (
+                "ls \"\" -la",
+                "ask",
+                "Command contains empty quotes before dash (potential bypass)",
+                true,
+            ),
+            (
+                "find . -name '-file'",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "ls -l\"a\"",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "ls -l\"a b\"",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "ls -'l'a",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            (
+                "ls\t\"-\"la",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            ("ls\u{85}\"-\"la", "passthrough", "", false),
+            (
+                "ls\u{feff}\"-\"la",
+                "ask",
+                "Command contains quoted characters in flag names",
+                true,
+            ),
+            ("x=\"-\"la ls", "passthrough", "", false),
+            ("ls \"\u{1f600}\" -la", "passthrough", "", false),
+            ("ls \"-\u{1f600}\"", "passthrough", "", false),
+            ("ls \"\"", "passthrough", "", false),
+            ("ls \"-\"", "passthrough", "", false),
+        ];
+        assert_eq!(
+            cases.map(|(command, ..)| (
+                command,
+                match bash_command_is_safe_deprecated(command) {
+                    PermissionResult::Ask {
+                        message,
+                        is_bash_security_check_for_misparsing,
+                        ..
+                    } => ("ask", message, is_bash_security_check_for_misparsing),
+                    PermissionResult::Passthrough { .. } => ("passthrough", String::new(), false),
+                    other => ("other", format!("{other:?}"), false),
+                }
+            )),
+            cases.map(|(command, behavior, message, misparsing)| (
+                command,
+                (behavior, message.to_string(), misparsing)
+            ))
+        );
+    }
+
+    #[test]
+    fn malformed_token_injection_matches_official() {
+        let cases = [
+            ("echo \"unterminated", "passthrough:No command separators"),
+            ("echo \"hi;evil | cat", "ask"),
+            ("echo {foo; cat", "ask"),
+            (
+                "echo foo(bar; cat",
+                "passthrough:No malformed token injection detected",
+            ),
+            (
+                "echo {\"hi\":\"hi;evil\"}",
+                "passthrough:No command separators",
+            ),
+            (
+                "echo '{\"hi\":\"safe\"}'",
+                "passthrough:No command separators",
+            ),
+            ("echo $?\"a;b\"", "passthrough:No command separators"),
+            (
+                "echo $?'a;b' && x",
+                "passthrough:No malformed token injection detected",
+            ),
+            ("echo ${a; b", "passthrough:Parse failed, handled elsewhere"),
+        ];
+        let ask_message = "Command contains ambiguous syntax with command separators that could be misinterpreted";
+        assert_eq!(
+            cases.map(|(command, _)| (
+                command,
+                match validate_malformed_token_injection(&context_with_analysis(command, None)) {
+                    PermissionResult::Ask { message, .. } if message == ask_message => {
+                        "ask".to_string()
+                    }
+                    PermissionResult::Passthrough { message, .. } =>
+                        format!("passthrough:{message}"),
+                    other => format!("{other:?}"),
+                }
+            )),
+            cases.map(|(command, outcome)| (command, outcome.to_string()))
+        );
     }
 
     #[test]

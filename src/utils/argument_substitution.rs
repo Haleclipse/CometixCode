@@ -11,8 +11,8 @@ pub fn parse_arguments(args: &str) -> Vec<String> {
     if args.is_empty() || !NON_WHITESPACE.find(args).is_some() {
         return Vec::new();
     }
-    // Canonical shellQuote already preserves variables as literal `$KEY`.
-    match try_parse_shell_command(args) {
+    // Return $KEY to preserve variable syntax literally (don't expand variables).
+    match try_parse_shell_command(args, Some(&|key: &str| Some(format!("${key}")))) {
         Ok(tokens) => tokens
             .into_iter()
             .filter_map(|token| match token {

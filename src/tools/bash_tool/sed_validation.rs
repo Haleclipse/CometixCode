@@ -7,7 +7,9 @@
 
 use crate::tool::ToolPermissionContext;
 use crate::types::permissions::PermissionMode;
+use crate::utils::bash::shell_quote::{ParseEntry, try_parse_shell_command};
 use crate::utils::permissions::permission_result::{PermissionDecisionReason, PermissionResult};
+use crate::utils::string_utils::{JsTrim, is_js_whitespace};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -38,13 +40,15 @@ pub fn is_line_printing_command(command: &str, expressions: &[String]) -> bool {
     let Some(without_sed) = without_sed_prefix(command) else {
         return false;
     };
-    let Ok(parsed) = parse_shell_words(without_sed) else {
+    let Ok(parsed) = try_parse_shell_command(without_sed, None) else {
         return false;
     };
     let flags = parsed
         .iter()
-        .filter(|arg| arg.starts_with('-') && arg.as_str() != "--")
-        .cloned()
+        .filter_map(|arg| match arg {
+            ParseEntry::String(arg) if arg.starts_with('-') && arg != "--" => Some(arg.clone()),
+            _ => None,
+        })
         .collect::<Vec<_>>();
 
     let allowed_flags = [
@@ -75,7 +79,7 @@ pub fn is_line_printing_command(command: &str, expressions: &[String]) -> bool {
     expressions
         .iter()
         .flat_map(|expr| expr.split(';'))
-        .all(|cmd| is_print_command(cmd.trim()))
+        .all(|cmd| is_print_command(cmd.js_trim()))
 }
 
 /// Maps to CC `isPrintCommand(cmd)`.
@@ -100,13 +104,15 @@ fn is_substitution_command(
     let Some(without_sed) = without_sed_prefix(command) else {
         return false;
     };
-    let Ok(parsed) = parse_shell_words(without_sed) else {
+    let Ok(parsed) = try_parse_shell_command(without_sed, None) else {
         return false;
     };
     let flags = parsed
         .iter()
-        .filter(|arg| arg.starts_with('-') && arg.as_str() != "--")
-        .cloned()
+        .filter_map(|arg| match arg {
+            ParseEntry::String(arg) if arg.starts_with('-') && arg != "--" => Some(arg.clone()),
+            _ => None,
+        })
         .collect::<Vec<_>>();
 
     let mut allowed_flags = vec!["-E", "--regexp-extended", "-r", "--posix"];
@@ -121,7 +127,9 @@ fn is_substitution_command(
     let [expr] = expressions else {
         return false;
     };
-    let expr = expr.trim();
+    // CC `:189` `.trim()`: JS whitespace, so a NEL the shell-quote word kept
+    // stays in the expression.
+    let expr = expr.js_trim();
     if !expr.starts_with('s') {
         return false;
     }
@@ -199,7 +207,7 @@ pub fn has_file_args(command: &str) -> bool {
     let Some(without_sed) = without_sed_prefix(command) else {
         return false;
     };
-    let Ok(parsed) = parse_shell_words(without_sed) else {
+    let Ok(parsed) = try_parse_shell_command(without_sed, None) else {
         return true;
     };
 
@@ -207,7 +215,16 @@ pub fn has_file_args(command: &str) -> bool {
     let mut has_e_flag = false;
     let mut index = 0usize;
     while index < parsed.len() {
-        let arg = &parsed[index];
+        // A glob pattern counts as a file argument; other non-string
+        // entries are skipped.
+        let arg = match &parsed[index] {
+            ParseEntry::Glob(_) => return true,
+            ParseEntry::String(arg) => arg,
+            ParseEntry::Operator(_) | ParseEntry::Comment(_) => {
+                index += 1;
+                continue;
+            }
+        };
 
         if (arg == "-e" || arg == "--expression") && index + 1 < parsed.len() {
             has_e_flag = true;
@@ -248,18 +265,25 @@ pub fn extract_sed_expressions(command: &str) -> Result<Vec<String>, String> {
         return Err("Dangerous flag combination detected".to_string());
     }
 
-    let parsed = parse_shell_words(without_sed)
+    let parsed = try_parse_shell_command(without_sed, None)
         .map_err(|error| format!("Malformed shell syntax: {error}"))?;
     let mut found_e_flag = false;
     let mut found_expression = false;
     let mut index = 0usize;
     while index < parsed.len() {
-        let arg = &parsed[index];
+        // Skip non-string arguments (like control operators).
+        let ParseEntry::String(arg) = &parsed[index] else {
+            index += 1;
+            continue;
+        };
 
         if (arg == "-e" || arg == "--expression") && index + 1 < parsed.len() {
             found_e_flag = true;
-            expressions.push(parsed[index + 1].clone());
-            index += 2;
+            if let ParseEntry::String(next_arg) = &parsed[index + 1] {
+                expressions.push(next_arg.clone());
+                index += 1;
+            }
+            index += 1;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--expression=") {
@@ -292,7 +316,7 @@ pub fn extract_sed_expressions(command: &str) -> Result<Vec<String>, String> {
 
 /// Maps to CC local `containsDangerousOperations(expression)`.
 fn contains_dangerous_operations(expression: &str) -> bool {
-    let cmd = expression.trim();
+    let cmd = expression.js_trim();
     if cmd.is_empty() {
         return false;
     }
@@ -463,8 +487,10 @@ pub fn check_sed_constraints(
     tool_permission_context: &ToolPermissionContext,
 ) -> PermissionResult {
     for cmd in crate::utils::bash::commands::split_command_deprecated(command) {
-        let trimmed = cmd.trim();
-        let base_cmd = trimmed.split_whitespace().next().unwrap_or_default();
+        // CC `:652-653` `cmd.trim()` and `trimmed.split(/\s+/)[0]`: JS
+        // whitespace, so a NEL neither trims nor splits.
+        let trimmed = cmd.js_trim();
+        let base_cmd = trimmed.split(is_js_whitespace).next().unwrap_or_default();
         if base_cmd != "sed" {
             continue;
         }
@@ -498,84 +524,93 @@ pub fn check_sed_constraints(
     }
 }
 
+/// `command.slice(command.match(/^\s*sed\s+/)[0].length)`, which each of
+/// CC's sed checks computes before parsing (`sedValidation.ts:48-51`,
+/// `:155-158`, `:308-311`, `:392-395`); JS `\s`, so a BOM is whitespace and
+/// NEL is not.
 fn without_sed_prefix(command: &str) -> Option<&str> {
-    let trimmed = command.trim_start();
-    let without_sed = trimmed.strip_prefix("sed")?;
-    if !without_sed
-        .chars()
-        .next()
-        .is_some_and(|ch| ch.is_whitespace())
-    {
+    let without_sed = command.js_trim_start().strip_prefix("sed")?;
+    if !without_sed.starts_with(is_js_whitespace) {
         return None;
     }
-    Some(without_sed.trim_start())
-}
-
-fn parse_shell_words(input: &str) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut chars = input.chars().peekable();
-    let mut quote: Option<char> = None;
-    let mut in_word = false;
-
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    current.push(ch);
-                }
-            }
-            Some('"') => {
-                if ch == '"' {
-                    quote = None;
-                } else if ch == '\\' {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                    }
-                } else {
-                    current.push(ch);
-                }
-            }
-            _ if ch == '\'' || ch == '"' => {
-                quote = Some(ch);
-                in_word = true;
-            }
-            _ if ch.is_whitespace() => {
-                if in_word {
-                    words.push(std::mem::take(&mut current));
-                    in_word = false;
-                }
-            }
-            _ if matches!(ch, '|' | '&' | ';' | '<' | '>' | '(' | ')') => {
-                return Err(format!("unexpected operator {ch}"));
-            }
-            _ if ch == '\\' => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                    in_word = true;
-                }
-            }
-            _ => {
-                current.push(ch);
-                in_word = true;
-            }
-        }
-    }
-
-    if quote.is_some() {
-        return Err("unterminated quote".to_string());
-    }
-    if in_word {
-        words.push(current);
-    }
-    Ok(words)
+    Some(without_sed.js_trim_start())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Expected values are CC 2.1.88's `sedCommandIsAllowedByAllowlist`
+    /// (without and with `allowFileWrites`), `hasFileArgs`,
+    /// `extractSedExpressions` (a throw is `{error}` with its message),
+    /// `isLinePrintingCommand` and `sedEditParser.ts` `parseSedEditCommand`
+    /// run under Bun, on a pick of every outcome from a seeded random run of
+    /// 300,000 sed commands; they parse with shell-quote, so operators,
+    /// comments, globs, unmatched quotes and `$VAR` (empty without an env)
+    /// are CC's.
+    #[test]
+    fn sed_checks_match_official_oracle_corpus() {
+        use serde_json::json;
+        let corpus = include_str!("../../../tests/fixtures/oracles/bash-commands-2.1.88/sed.jsonl");
+        let mismatches = corpus
+            .lines()
+            .filter_map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                let s = row["s"].as_str().unwrap();
+                let exprs = extract_sed_expressions(s);
+                let actual = json!({
+                    "s": s,
+                    "allow": sed_command_is_allowed_by_allowlist(s, SedValidationOptions { allow_file_writes: false }),
+                    "allowW": sed_command_is_allowed_by_allowlist(s, SedValidationOptions { allow_file_writes: true }),
+                    "hasFile": has_file_args(s),
+                    "exprs": match &exprs {
+                        Ok(expressions) => json!(expressions),
+                        Err(error) => json!({"error": error}),
+                    },
+                    "lineP": is_line_printing_command(s, exprs.as_deref().unwrap_or(&[])),
+                    "edit": super::super::sed_edit_parser::parse_sed_edit_command(s).map(|info| json!({
+                        "filePath": info.file_path,
+                        "pattern": info.pattern,
+                        "replacement": info.replacement,
+                        "flags": info.flags,
+                        "extendedRegex": info.extended_regex,
+                    })),
+                });
+                (actual != row).then(|| (row, actual))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches, Vec::new());
+    }
+
+    /// `checkSedConstraints` (`sedValidation.ts:644-684`) finds the base
+    /// command with `cmd.trim().split(/\s+/)[0]`, JS whitespace: a BOM is
+    /// trimmed and splits, so the sed check runs; a NEL does neither, so the
+    /// part is no sed command. Expected values are CC 2.1.88's
+    /// `checkSedConstraints` under Bun in default mode.
+    #[test]
+    fn sed_constraints_find_sed_with_js_whitespace_as_official() {
+        let cases = [
+            ("\u{85}sed 's/a/b/;e'", "passthrough"),
+            ("sed\u{85}'s/a/b/;e'", "passthrough"),
+            ("\u{feff}sed 's/a/b/;e'", "ask"),
+            ("sed\u{feff}'s/a/b/;e'", "ask"),
+            ("sed 's/a/b/;e'", "ask"),
+            ("sed -n 1p f", "passthrough"),
+            (" sed 'e' ", "ask"),
+        ];
+        let context = ToolPermissionContext::default();
+        assert_eq!(
+            cases.map(|(command, _)| (
+                command,
+                match check_sed_constraints(command, &context) {
+                    PermissionResult::Ask { .. } => "ask",
+                    PermissionResult::Passthrough { .. } => "passthrough",
+                    _ => "other",
+                }
+            )),
+            cases
+        );
+    }
 
     /// JS `\d` is ASCII: an Arabic-Indic digit is not a sed line address.
     /// Expected values are CC 2.1.88's `isPrintCommand` run under Bun.

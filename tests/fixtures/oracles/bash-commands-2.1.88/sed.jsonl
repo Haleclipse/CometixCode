@@ -1,0 +1,440 @@
+{"s": " sed 's/a/b/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "\tsed & 's/a/b/g'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/g"], "lineP": false, "edit": null}
+{"s": "sed  's/a/b/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "﻿sed s/$x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "﻿sed 's/a/b/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\t'1p' 's/a\\/b/c/' -nE 'x'", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed  s/$x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sed\n'1p' s/a/b/I -z -n", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed s/x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/x/y/"], "lineP": false, "edit": null}
+{"s": "sed \"s/a/b/\"", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "﻿sed \"1p\" --silent 'w out' file", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "\tsed ' 's/a/b/gp'", "allow": true, "allowW": true, "hasFile": false, "exprs": [" s/a/b/gp"], "lineP": false, "edit": null}
+{"s": "sed s/$x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/gp'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/gp"], "lineP": false, "edit": null}
+{"s": "﻿sed s/a/b/I", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/I"], "lineP": false, "edit": null}
+{"s": "﻿sed && 's/(a)/\\1/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\n's/a/b/gp'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/gp"], "lineP": false, "edit": null}
+{"s": "sed\t\"s/a/b/\" >", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\n's/a/b/g'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/g"], "lineP": false, "edit": null}
+{"s": " sed p --silent -n $(x) -r", "allow": true, "allowW": false, "hasFile": true, "exprs": ["p"], "lineP": true, "edit": null}
+{"s": "sed\ts/$x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": " sed s/$x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "﻿sed s/x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/x/y/"], "lineP": false, "edit": null}
+{"s": "\tsed s/a/b/I", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/I"], "lineP": false, "edit": null}
+{"s": "sed\ts/x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/x/y/"], "lineP": false, "edit": null}
+{"s": "﻿sed 1,5p > -n --silent", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1,5p"], "lineP": true, "edit": null}
+{"s": "\tsed s/$x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sed  \"s/a/b/\"", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\t's/(a)/\\1/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": null}
+{"s": "sed\ns/x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/x/y/"], "lineP": false, "edit": null}
+{"s": "sed 's/(a)/\\1/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": null}
+{"s": "sed  s/x/y/", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/x/y/"], "lineP": false, "edit": null}
+{"s": "sed\n  \"1p\" -n", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed  's/a/b/' ", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed 1,5p $FILE --quiet", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1,5p"], "lineP": true, "edit": null}
+{"s": "\tsed \"1p\" \"a b\" --quiet", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": " sed \"1p\" --quiet >out ~/x", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed '1p'  -nE", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed 's/a/b/'  ~/x", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/g' '1~2p' 's/a/b/;e'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/g"], "lineP": false, "edit": null}
+{"s": "\tsed 's/(a)/\\1/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": null}
+{"s": "sed s/a/b/;s/c/d/ -i '' 's/a/b/' ", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/g'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/g"], "lineP": false, "edit": null}
+{"s": "sed\ts/$x/y/ 'x' s/x/y/", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sed\ns/$x/y/ -i ''", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "\tsed -i s/a/b/;s/c/d/ $FILE s/a/b/;s/c/d/", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\t's/(a)/\\1/' \"s/a/b/\" é ~/x", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": null}
+{"s": "sed 's/(a)/\\1/' '1~2p' '1p;2p'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": null}
+{"s": "sed s/x/y/ \"1p\" .claude/settings.json 'x'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/x/y/"], "lineP": false, "edit": null}
+{"s": "sed -r 's/a/b/' 'x' -i", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "x", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": true}}
+{"s": "sed s/$x/y/ 'x'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/'${FILE}", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\ts/x/y/\"1p\"", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/x/y/1p"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/'  file", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed  s/a/b/I a\\ b", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/I"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/' ", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": " sed 's/a/b/'  f? \"1p\"", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/'  ", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed f? 's/a/b/' --in-place", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed  s/a/b/I", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/I"], "lineP": false, "edit": null}
+{"s": " sed \"s/a/b/\" 's/a/b/g' 's/a/b/gp' 's/a/b/'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed 's/(a)/\\1/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": null}
+{"s": "sed\ts/a/b/;s/c/d/", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": " sed s/a/b/;s/c/d/", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed s/a/b/;s/c/d/", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/'  '1~2p' -i -i 'x'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\ns/a/b/;s/c/d/ 'w out' 1,5p", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed 's/(a)/\\1/' é 's/a\\/b/c/' 's/a/b/;e'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": null}
+{"s": " sed s/$x/y/ 's/(a)/\\1/' \"s/a/b/\" \" 2>&1", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sed\ts/a/b/;s/c/d/ s/$x/y/ *.log", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\t\"s/a/b/\" 'y/a/b/'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed 's/(a)/\\1/' 'w out' \"a b\"", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": null}
+{"s": "sed  \" 's/a/b/'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed & 's/a/b/g' *.log", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/g"], "lineP": false, "edit": null}
+{"s": "sed\n--in-place s/$x/y/", "allow": false, "allowW": true, "hasFile": false, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sed  's/a/b/'  ~/x --in-place", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "~/x", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": "sed  -- 's/a/b/gp'", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/gp"], "lineP": false, "edit": null}
+{"s": "sed s/x/y/ #c f? a\\ b 's/a/b/' ", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/x/y/"], "lineP": false, "edit": null}
+{"s": "sed 's/(a)/\\1/' -in file", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": {"filePath": "file", "pattern": "(a)", "replacement": "\\1", "flags": "", "extendedRegex": false}}
+{"s": " sed 's/a\\/b/c/' \"a b\" -i", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a\\/b/c/"], "lineP": false, "edit": {"filePath": "a b", "pattern": "a\\/b", "replacement": "c", "flags": "", "extendedRegex": false}}
+{"s": "﻿sed 's/(a)/\\1/' & -i file", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": {"filePath": "file", "pattern": "(a)", "replacement": "\\1", "flags": "", "extendedRegex": false}}
+{"s": "sed \"s/a/b/\" -i '' a.txt", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "a.txt", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": "\tsed 's/a/b/gp' -i '' s/a/b/I --in-place \\", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/gp"], "lineP": false, "edit": {"filePath": "s/a/b/I", "pattern": "a", "replacement": "b", "flags": "gp", "extendedRegex": false}}
+{"s": "sed \"s/a/b/\"  -i", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": "﻿sed s/x/y/ 's/a/b/;e' -i .bak", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/x/y/"], "lineP": false, "edit": {"filePath": "s/a/b/;e", "pattern": "x", "replacement": "y", "flags": "", "extendedRegex": false}}
+{"s": "sed s/$x/y/ --in-place 's|a|b|'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s//y/"], "lineP": false, "edit": {"filePath": "s|a|b|", "pattern": "", "replacement": "y", "flags": "", "extendedRegex": false}}
+{"s": "sed s/a/b/I --in-place 'x'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/I"], "lineP": false, "edit": {"filePath": "x", "pattern": "a", "replacement": "b", "flags": "I", "extendedRegex": false}}
+{"s": "sed 's/a/b/gp' é -in --in-place", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/gp"], "lineP": false, "edit": {"filePath": "é", "pattern": "a", "replacement": "b", "flags": "gp", "extendedRegex": false}}
+{"s": "sed -i .bak 's/a\\/b/c/' 's/(a)/\\1/'", "allow": false, "allowW": false, "hasFile": true, "exprs": [".bak"], "lineP": false, "edit": {"filePath": "s/(a)/\\1/", "pattern": "a\\/b", "replacement": "c", "flags": "", "extendedRegex": false}}
+{"s": "sed --expression 's/a\\/b/c/' 's/a/b/w x' -i", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a\\/b/c/"], "lineP": false, "edit": {"filePath": "s/a/b/w x", "pattern": "a\\/b", "replacement": "c", "flags": "", "extendedRegex": false}}
+{"s": "sed 's/a\\/b/c/' --in-place \"a b\" -E", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a\\/b/c/"], "lineP": false, "edit": {"filePath": "a b", "pattern": "a\\/b", "replacement": "c", "flags": "", "extendedRegex": true}}
+{"s": " sed 's/a/b/'  --in-place a\\ b -E", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "a b", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": true}}
+{"s": "﻿sed 's/a/b/'  \"*.txt\" -i ''", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "*.txt", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": "sed \" -i $FILE s/a/b/I 's|a|b|'", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": {"filePath": "s|a|b|", "pattern": "a", "replacement": "b", "flags": "I", "extendedRegex": false}}
+{"s": "sed  s/a/b/I '1p;2p' -i ''", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/I"], "lineP": false, "edit": {"filePath": "1p;2p", "pattern": "a", "replacement": "b", "flags": "I", "extendedRegex": false}}
+{"s": "﻿sed --expression 's/a\\/b/c/' --in-place f[1]", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a\\/b/c/"], "lineP": false, "edit": {"filePath": "f[1]", "pattern": "a\\/b", "replacement": "c", "flags": "", "extendedRegex": false}}
+{"s": "sed -i '' -e 's/a/b/'  file -r", "allow": false, "allowW": false, "hasFile": true, "exprs": ["", "s/a/b/"], "lineP": false, "edit": {"filePath": "file", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": true}}
+{"s": " sed 's/a/b/g' file -i", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/g"], "lineP": false, "edit": {"filePath": "file", "pattern": "a", "replacement": "b", "flags": "g", "extendedRegex": false}}
+{"s": "sed -i s/x/y/ -in 's|a|b|'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/x/y/"], "lineP": false, "edit": {"filePath": "s|a|b|", "pattern": "x", "replacement": "y", "flags": "", "extendedRegex": false}}
+{"s": " sed -i --regexp-extended -in 's/a/b/g' '1p' ", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/g"], "lineP": false, "edit": {"filePath": "1p", "pattern": "a", "replacement": "b", "flags": "g", "extendedRegex": true}}
+{"s": "sed -i.bak s/a/b/;s/c/d/", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "s/c/d/", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": "sed\n's/a/b/g' --in-place s/x/y/", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/g"], "lineP": false, "edit": {"filePath": "s/x/y/", "pattern": "a", "replacement": "b", "flags": "g", "extendedRegex": false}}
+{"s": "﻿sed s/a/b/;s/c/d/ -i '' \t -in", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "s/c/d/", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": "﻿sed 's/a\\/b/c/' 's/a/b/g' \" -i ''", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a\\/b/c/"], "lineP": false, "edit": {"filePath": "s/a/b/g", "pattern": "a\\/b", "replacement": "c", "flags": "", "extendedRegex": false}}
+{"s": "sed\t--in-place s/a/b/;s/c/d/", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "s/c/d/", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": " sed --in-place 's/a/b/gp' 'e'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/gp"], "lineP": false, "edit": {"filePath": "e", "pattern": "a", "replacement": "b", "flags": "gp", "extendedRegex": false}}
+{"s": "﻿sed 's/a/b/' --in-place 'd'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "d", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": "sed  -i.bak 's/a\\/b/c/' ~/x", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a\\/b/c/"], "lineP": false, "edit": {"filePath": "~/x", "pattern": "a\\/b", "replacement": "c", "flags": "", "extendedRegex": false}}
+{"s": " sed -r -i 's/a/b/g' 's|a|b|'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/g"], "lineP": false, "edit": {"filePath": "s|a|b|", "pattern": "a", "replacement": "b", "flags": "g", "extendedRegex": true}}
+{"s": "sed 's/(a)/\\1/' \"s/a/b/\" --in-place --in-place", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": {"filePath": "s/a/b/", "pattern": "(a)", "replacement": "\\1", "flags": "", "extendedRegex": false}}
+{"s": "\tsed s/a/b/I p -i '' -i ''", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/I"], "lineP": false, "edit": {"filePath": "p", "pattern": "a", "replacement": "b", "flags": "I", "extendedRegex": false}}
+{"s": "\tsed s/x/y/ \"s/a/b/\" -i", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/x/y/"], "lineP": false, "edit": {"filePath": "s/a/b/", "pattern": "x", "replacement": "y", "flags": "", "extendedRegex": false}}
+{"s": "sed 's/a/b/gp' -i -i.bak 'x'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/gp"], "lineP": false, "edit": {"filePath": "x", "pattern": "a", "replacement": "b", "flags": "gp", "extendedRegex": false}}
+{"s": "﻿sed s/a/b/;s/c/d/ -i.bak -i -E", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "s/c/d/", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": true}}
+{"s": "sed 's/(a)/\\1/' f[1] --in-place", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/(a)/\\1/"], "lineP": false, "edit": {"filePath": "f[1]", "pattern": "(a)", "replacement": "\\1", "flags": "", "extendedRegex": false}}
+{"s": "sed s/a/b/;s/c/d/ -i .bak", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "s/c/d/", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": " sed -i '' s/a/b/;s/c/d/", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": {"filePath": "s/c/d/", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": "sed\n-in 's/a/b/' .claude/settings.json -i .bak", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": ".claude/settings.json", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": "sed -ew \"s/a/b/\" 's/a/b/w x' --zero-terminated", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed  --silent 'd' -n -ew -u", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed -ew --quiet", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed  -ew", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "\tsed 'e' # c 'e' -ew", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed -ew --in-place -ne 's/a/b/;e'", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed --silent -ew file", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed  é ${ -ew -w -w", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed\t\"s/a/b/\" 's/a/b/g' \"a b\" -ew", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed\n-i .bak \"a b\" -ew 'y/a/b/'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "﻿sed 's/a/b/g'\"*.txt\"-ew-i .bak-ni", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": " sed 'x' 's/a\\/b/c/' -ew a\\ b", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed\t# c - -ew ${FILE} -i ''", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed file -ew -nE -u 's/(a)/\\1/'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "\tsed 's|a|b|' -ew   \"s/a/b/\"", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed -e=p --silent -ew a\\ b -i ''", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed a.txt '$p' -ew  \"*.txt\"", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed  's/a/b/'  a.txt -ew ; 's/(a)/\\1/'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed  f? é s/a/b/I -ew", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed '1p'  's/a\\/b/c/' 2>&1 '1p;2p' -ew", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "﻿sed $FILE --in-place -ew", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed --posix s/$x/y/ -ew '", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed\ns/a/b/I --in-place \"*.txt\" a\\ b -ew", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed  --posix --in-place ~/x -ew -", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed -ew --expression=p 'y/a/b/' -", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "﻿sed -ew", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": " sed -e=p file -ew", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed\t--zero-terminated 's/a/b/g' -ew 'e'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed -u *.log -ew .claude/settings.json", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed -ew a.txt -ew -ne '1p' ", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed\n-s-ew\"*.txt\"-e", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed  a\\ b -ew \"*.txt\"", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "\tsed s/a/b/I '1~2p' -ew *.log", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed '1p;2p' -ew", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": " sed -ew s/a/b/;s/c/d/", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed 'y/a/b/' -ew", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed --ew$?", "allow": false, "allowW": false, "hasFile": false, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "\tsed '1p'  'e' -nE -i .bak -ew", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "﻿sed f? '1p' -ew \"", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed -e=p 's/a/b/'  -ew", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "﻿sed ${ é -u a.txt &&", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": " sed '1~2p' s/a/b/I 1,5p '1p' ${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\t-i.bak -u --quiet ${ 's|a|b|'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\t*.log ~/x é ${ # c", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\n\"*.txt\" ${ \"1p\" 's/a/b/'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\n${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed ${ -i .bak é \"*.txt\" s/a/b/I", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "\tsed 's/a/b/g' '1p' 's/a/b/w x' ${ é", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\n\"*.txt\" 's/a/b/'  ${ -ne", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": " sed \"*.txt\" 's/(a)/\\1/' ${ 's/a/b/' ", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed -E ${ .claude/settings.json '", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "﻿sed <infile--posix${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed 's/a/b/g' ${ -nE", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\t${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed ${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed ${ -- 'y/a/b/' -i .bak |", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\n${ -u --quiet 's/a/b/gp'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": " sed >out \t f? ${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed ${FILE} a.txt .claude/settings.json ${ -in", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "﻿sed ${$(x)", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: $"}, "lineP": false, "edit": null}
+{"s": "sed \"1p\"f?${-z", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: -z"}, "lineP": false, "edit": null}
+{"s": "sed 'e' $FILE ${ -i .bak", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed 's/a\\/b/c/'-r-i ''${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "﻿sed '1~2p' ${ s/$x/y/ '1p' --posix", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": " sed --quiet 2>&1 ${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed --silent -- 's/a/b/gp' ${ --in-place", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed '$p' ${ -i '' '1p;2p'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "﻿sed ${ -ne -i .bak $?", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed -w'1,5p${FILE}${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\n-ne >out é ${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "\tsed ${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed s/$x/y/ f[1] ${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed ${ f? -nE", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed -z 's/(a)/\\1/' ${ file", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\n${ -n *.log \"*.txt\"", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed  '1p' ${ <in 'x'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "\tsed --in-place ${ -i .bak \"*.txt\" -z", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": " sed ${ -z", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\t-ni -- > ${", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\n${ && 's/a/b/gp' # c", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed\nf? p -s", "allow": false, "allowW": false, "hasFile": true, "exprs": ["p"], "lineP": false, "edit": null}
+{"s": "﻿sed s/x/y/ s/a/b/I", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/x/y/"], "lineP": false, "edit": null}
+{"s": " sed \\ 's/(a)/\\1/' 2>&1 's/a/b/g'", "allow": false, "allowW": true, "hasFile": true, "exprs": [" s/(a)/\\1/"], "lineP": false, "edit": null}
+{"s": "sed\tf?'1p' 's/a/b/g''$p'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/g$p"], "lineP": false, "edit": null}
+{"s": "sed  *.log", "allow": false, "allowW": false, "hasFile": true, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed\n'y/a/b/' -i.bak 's/a/b/w x'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["y/a/b/"], "lineP": false, "edit": null}
+{"s": "﻿sed $(x) $FILE a.txt", "allow": false, "allowW": false, "hasFile": true, "exprs": ["$"], "lineP": false, "edit": null}
+{"s": "sed -ni --regexp-extended 's/a/b/gp' é", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/gp"], "lineP": false, "edit": null}
+{"s": "sed\n& f?", "allow": false, "allowW": false, "hasFile": true, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed -in 's/(a)/\\1/' --expression=p -ew 'y/a/b/'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "sed ${ '$p'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": " sed <in 's/a\\/b/c/' -i é -e", "allow": false, "allowW": false, "hasFile": true, "exprs": ["in"], "lineP": false, "edit": null}
+{"s": "sed  's/a/b/g' 's/a/b/'  -- 's|a|b|'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/g"], "lineP": false, "edit": null}
+{"s": "sed -i.bak *.log >out", "allow": false, "allowW": false, "hasFile": true, "exprs": ["out"], "lineP": false, "edit": null}
+{"s": " sed 2>&1 -z", "allow": false, "allowW": false, "hasFile": true, "exprs": ["2"], "lineP": false, "edit": null}
+{"s": "sed 'w out' a.txt 's/a/b/;e' -E 's/a/b/' ", "allow": false, "allowW": false, "hasFile": true, "exprs": ["w out"], "lineP": false, "edit": null}
+{"s": "sed\n'1p'  s/x/y/ 's/a/b/gp' 'e'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": false, "edit": null}
+{"s": " sed \" \"*.txt\"", "allow": false, "allowW": false, "hasFile": true, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed f? file -i.bak \t", "allow": false, "allowW": false, "hasFile": true, "exprs": ["file"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/' 's/a/b/g'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "﻿sed -e -nE '$p' -i .bak a.txt", "allow": false, "allowW": false, "hasFile": true, "exprs": ["-nE"], "lineP": false, "edit": null}
+{"s": "﻿sed 's/a/b/w x' file  ", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/w x"], "lineP": false, "edit": null}
+{"s": "sed  '1p'  f[1] --quiet", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed s/$x/y/ >out", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sed \"a b\" ; -z f? '1~2p'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["a b"], "lineP": false, "edit": null}
+{"s": "﻿sed -e=p $(x)", "allow": false, "allowW": false, "hasFile": true, "exprs": ["p"], "lineP": false, "edit": null}
+{"s": "sed\n-s 's/a/b/g' 's/a/b/;e' --zero-terminated", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/g"], "lineP": false, "edit": null}
+{"s": "﻿sed s/$x/y/ 1,5p --expression=p a.txt file", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sed a.txt 1,5p '1~2p'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["a.txt"], "lineP": false, "edit": null}
+{"s": " sed --silent $FILE -i '' &&", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": null}
+{"s": "sed 's/a\\/b/c/' $FILE \"s/a/b/\"", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a\\/b/c/"], "lineP": false, "edit": null}
+{"s": "\tsed ${FILE} '$p'", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": null}
+{"s": "sed é a.txt", "allow": false, "allowW": false, "hasFile": true, "exprs": ["é"], "lineP": false, "edit": null}
+{"s": "sed 2>&1", "allow": false, "allowW": false, "hasFile": true, "exprs": ["2"], "lineP": false, "edit": null}
+{"s": "sed\t'1~2p' 1,5p \"s/a/b/\" -z", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1~2p"], "lineP": false, "edit": null}
+{"s": "sed --quiet p '1p' ", "allow": true, "allowW": false, "hasFile": true, "exprs": ["p"], "lineP": true, "edit": null}
+{"s": "\tsed 's/a/b/' && p -i", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": {"filePath": "p", "pattern": "a", "replacement": "b", "flags": "", "extendedRegex": false}}
+{"s": "sed '$p' f?", "allow": false, "allowW": false, "hasFile": true, "exprs": ["$p"], "lineP": false, "edit": null}
+{"s": "sed  -ne 'x' 's|a|b|' 'd' \"*.txt\"", "allow": false, "allowW": false, "hasFile": true, "exprs": ["x"], "lineP": false, "edit": null}
+{"s": "sed -nE a\\ b   '$p' -e", "allow": false, "allowW": false, "hasFile": true, "exprs": ["a b"], "lineP": false, "edit": null}
+{"s": "sed 's|a|b|' --quiet \"a b\" 'x' $?", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed --posix\"*.txt\"'x'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed --posix", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sedf[1] $FILE 's|a|b|'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed f[1] 's/a/b/' s/a/b/I --expression", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed'y/a/b/' -i '' 's/a/b/g' & a.txt", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed s/a/b/I", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/I"], "lineP": false, "edit": null}
+{"s": "sed\"a b\" -n 's/a/b/'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/gp'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "﻿sed .claude/settings.json--regexp-extended--", "allow": false, "allowW": false, "hasFile": false, "exprs": [".claude/settings.json--regexp-extended--"], "lineP": false, "edit": null}
+{"s": "sed's/(a)/\\1/' 's/a/b/w x' p '1p;2p'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed f? ~/x -z --posix", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed ${FILE}-ni", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/'  -r > -", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "﻿sed 'y/a/b/' -e -s", "allow": false, "allowW": false, "hasFile": false, "exprs": ["y/a/b/", "-s"], "lineP": false, "edit": null}
+{"s": "sed--silent f[1] <in 's/a/b/' ", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "﻿sed ", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed --regexp-extended", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed's/a/b/g' 's/a/b/' --zero-terminated -nE", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed é p", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed -ni '1p'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed's/a/b/' ${FILE} a.txt $FILE", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed -ni *.log", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed a.txt   $FILE \"a b\" 's/a/b/w x'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["a.txt"], "lineP": false, "edit": null}
+{"s": "sed- --in-place | --zero-terminated 's/a/b/gp'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed 'x' -i s/a/b/;s/c/d/ -in", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed ", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed\n  f[1] 'd' *.log", "allow": false, "allowW": false, "hasFile": true, "exprs": ["f[1]"], "lineP": false, "edit": null}
+{"s": "sed ${FILE} -i .bak s/$x/y/ 's/a/b/w x'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed - -ne -", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sedx ${FILE}\"*.txt\" --in-place", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "﻿sed a\\ b", "allow": false, "allowW": false, "hasFile": false, "exprs": ["a b"], "lineP": false, "edit": null}
+{"s": "﻿sed '1~2p' p", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1~2p"], "lineP": false, "edit": null}
+{"s": "sed -E - $(x) --quiet p", "allow": false, "allowW": false, "hasFile": true, "exprs": ["$"], "lineP": false, "edit": null}
+{"s": "﻿sed 'y/a/b/' a\\ b", "allow": false, "allowW": false, "hasFile": true, "exprs": ["y/a/b/"], "lineP": false, "edit": null}
+{"s": "sed-ne \"*.txt\" --expression=p", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "﻿sed 's/a/b/' '1p' '1p' ", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed -e '1~2p'  ${FILE} \"*.txt\"", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1~2p"], "lineP": false, "edit": null}
+{"s": "sed --in-place 1,5p -i '1~2p' \"*.txt\"", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1,5p"], "lineP": false, "edit": null}
+{"s": " sed '1p'  ;  --expression -n", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": false, "edit": null}
+{"s": "sed '1p;2p' .claude/settings.json ~/x -nE", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p;2p"], "lineP": true, "edit": null}
+{"s": "\tsed -E \"1p\" --silent", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": " sed '1p'  é .claude/settings.json -nE", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "﻿sed -nE \"1p\" -z ~/x", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed --silent p f?", "allow": true, "allowW": false, "hasFile": true, "exprs": ["p"], "lineP": true, "edit": null}
+{"s": "sed\t&& '1p' --quiet", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed 1,5p --posix 'x' -nE 'y/a/b/'", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1,5p"], "lineP": true, "edit": null}
+{"s": "sed -n '1p' ", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "﻿sed -nE \"1p\" \"*.txt\"", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed  p --silent $? --posix 'y/a/b/'", "allow": true, "allowW": false, "hasFile": true, "exprs": ["p"], "lineP": true, "edit": null}
+{"s": "﻿sed --quiet '1p;2p' '1p'  'y/a/b/'", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p;2p"], "lineP": true, "edit": null}
+{"s": "sed -nE -r \"1p\"", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "﻿sed '1p' --quiet --posix é --", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed -n \"1p\"", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": " sed '1p' *.log --quiet", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed\n& --quiet p -r", "allow": true, "allowW": false, "hasFile": false, "exprs": ["p"], "lineP": true, "edit": null}
+{"s": "sed\t'1p' -n", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed  -nE \"1p\" --zero-terminated", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed \"1p\" --silent '$p' --regexp-extended", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed '1p;2p' --quiet 's|a|b|' \"1p\" *.log", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p;2p"], "lineP": true, "edit": null}
+{"s": " sed '1p;2p' --silent", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p;2p"], "lineP": true, "edit": null}
+{"s": "sed  '1p'  --silent", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed '1p' --silent", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed '1p;2p' -n", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p;2p"], "lineP": true, "edit": null}
+{"s": "sed p -nE \"", "allow": true, "allowW": false, "hasFile": false, "exprs": ["p"], "lineP": true, "edit": null}
+{"s": "sed '1p'  -n -z s/a/b/I é", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed '1p;2p' \\ é -n", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p;2p"], "lineP": true, "edit": null}
+{"s": "sed p -nE", "allow": true, "allowW": false, "hasFile": false, "exprs": ["p"], "lineP": true, "edit": null}
+{"s": "﻿sed '1p;2p' f? -nE $(x)", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p;2p"], "lineP": true, "edit": null}
+{"s": "sed -n \"1p\" 's/a/b/gp' #c -e", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed\n-n '1p' ", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed\t'1p' '1~2p' --silent", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed  --silent \"1p\"", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed\t'1p;2p' -nE *.log", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p;2p"], "lineP": true, "edit": null}
+{"s": "\tsed -nE 1,5p -r '$p'", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1,5p"], "lineP": true, "edit": null}
+{"s": "\tsed '1p' --silent --regexp-extended", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed \"1p\" s/x/y/ --silent \"*.txt\" 's/a/b/w x'", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed\t'1p' 's/a\\/b/c/' 's/(a)/\\1/' --quiet -n", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed '1p'  -n", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed\t\"1p\" -n | -nE", "allow": true, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": true, "edit": null}
+{"s": "sed \"", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed -s \" - 'd' $FILE", "allow": false, "allowW": false, "hasFile": true, "exprs": ["d"], "lineP": false, "edit": null}
+{"s": "sedx '1p' -i-u-i.bak\"", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed --zero-terminated \t -s ' ${FILE}", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed  ' -z", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed\n'1p' ' -i '' 's/a/b/w x' -e", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": false, "edit": null}
+{"s": "sed  -- \" -- '1p;2p'", "allow": false, "allowW": false, "hasFile": false, "exprs": ["1p;2p"], "lineP": false, "edit": null}
+{"s": "sed \" 's/a/b/;e' \"1p\" -in", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/gp' ' --", "allow": true, "allowW": true, "hasFile": false, "exprs": ["s/a/b/gp"], "lineP": false, "edit": null}
+{"s": "sed --quiet ' -E 's/a/b/g' é", "allow": false, "allowW": false, "hasFile": true, "exprs": [" -E s/a/b/g"], "lineP": false, "edit": null}
+{"s": "sed  \"", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed \" é", "allow": false, "allowW": false, "hasFile": false, "exprs": ["é"], "lineP": false, "edit": null}
+{"s": "sed\t\" -ne ;", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed *.log \"", "allow": false, "allowW": false, "hasFile": true, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed\né ' -", "allow": false, "allowW": false, "hasFile": false, "exprs": ["é"], "lineP": false, "edit": null}
+{"s": "sed #c s/x/y/ \"  ", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sedf[1] <in \"1p\" \"", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed -ni file ' 's/a/b/;e' \"a b\"", "allow": false, "allowW": false, "hasFile": true, "exprs": ["file"], "lineP": false, "edit": null}
+{"s": " sed \"s/a/b/\" --expression \" f? &", "allow": false, "allowW": false, "hasFile": false, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\n' -r", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed\t'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed'y/a/b/' ' - -nE &&", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "\tsed -i s/x/y/ \" .claude/settings.json -z", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/x/y/"], "lineP": false, "edit": null}
+{"s": "sed ' .claude/settings.json", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed\n's/a\\/b/c/'f?'", "allow": false, "allowW": false, "hasFile": true, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed \" -nE '1p;2p' ${FILE} 's|a|b|'", "allow": true, "allowW": false, "hasFile": true, "exprs": ["1p;2p"], "lineP": true, "edit": null}
+{"s": " sed 's/a/b/w x' '1p' '", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/w x"], "lineP": false, "edit": null}
+{"s": "\tsed \" a.txt -s #c", "allow": false, "allowW": false, "hasFile": false, "exprs": ["a.txt"], "lineP": false, "edit": null}
+{"s": "sed ' --silent", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": " sed s/$x/y/ .claude/settings.json -i .bak \" f?", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "﻿sed -nE s/a/b/I -E ' \"1p\"", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/I"], "lineP": false, "edit": null}
+{"s": "sed --expression=p \"", "allow": false, "allowW": false, "hasFile": false, "exprs": ["p"], "lineP": false, "edit": null}
+{"s": "sed \" -i -w --", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "﻿sed -i -ni .claude/settings.json ' -in", "allow": false, "allowW": false, "hasFile": false, "exprs": [".claude/settings.json"], "lineP": false, "edit": null}
+{"s": "sed\t' a.txt --regexp-extended '1p'  -i .bak", "allow": false, "allowW": false, "hasFile": true, "exprs": [" a.txt --regexp-extended 1p"], "lineP": false, "edit": null}
+{"s": "sed\n\" -- -i '' -in", "allow": false, "allowW": false, "hasFile": false, "exprs": [""], "lineP": false, "edit": null}
+{"s": "sed -n \" -i 'y/a/b/'", "allow": false, "allowW": false, "hasFile": false, "exprs": ["y/a/b/"], "lineP": false, "edit": null}
+{"s": "﻿sed \" && f? -E", "allow": false, "allowW": false, "hasFile": true, "exprs": [], "lineP": false, "edit": null}
+{"s": " sed s/a/b/;s/c/d/ ' \"1p\" -E -e", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\n'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed \t <in # c -u 2>&1", "allow": false, "allowW": false, "hasFile": false, "exprs": ["in"], "lineP": false, "edit": null}
+{"s": "﻿sed && -i .bak", "allow": false, "allowW": false, "hasFile": false, "exprs": [".bak"], "lineP": false, "edit": null}
+{"s": "sed\n'1~2p' > -u \"*.txt\" |", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1~2p"], "lineP": false, "edit": null}
+{"s": "\tsed --in-place \"a b\" '1p;2p' \"a b\"", "allow": false, "allowW": false, "hasFile": true, "exprs": ["a b"], "lineP": false, "edit": null}
+{"s": "sed\n-u # c '1p;2p'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed  -r >out - --regexp-extended", "allow": false, "allowW": false, "hasFile": false, "exprs": ["out"], "lineP": false, "edit": null}
+{"s": "sed'$p' 's/a/b/;e' ${FILE} '1p'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "\tsed -s --posix \"1p\" ;", "allow": false, "allowW": false, "hasFile": false, "exprs": ["1p"], "lineP": false, "edit": null}
+{"s": "sed s/a/b/I 's/a/b/;e'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/I"], "lineP": false, "edit": null}
+{"s": "sed >out -nE 's/a/b/'  --posix", "allow": false, "allowW": false, "hasFile": true, "exprs": ["out"], "lineP": false, "edit": null}
+{"s": "sed # c -", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed 2>&1 > # c", "allow": false, "allowW": false, "hasFile": true, "exprs": ["2"], "lineP": false, "edit": null}
+{"s": "sed 's|a|b|' s/x/y/ 's|a|b|' '1~2p' 's/a\\/b/c/'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s|a|b|"], "lineP": false, "edit": null}
+{"s": "sed '1p;2p' '$p' -n -w --silent", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1p;2p"], "lineP": false, "edit": null}
+{"s": "sed 's|a|b|' --", "allow": false, "allowW": false, "hasFile": false, "exprs": ["s|a|b|"], "lineP": false, "edit": null}
+{"s": "﻿sed -ne '1p;2p' 's/a/b/;e'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1p;2p"], "lineP": false, "edit": null}
+{"s": "sedx 'e's/a/b/;s/c/d/-r-nE'1p'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": " sed - | \"*.txt\" -in", "allow": false, "allowW": false, "hasFile": false, "exprs": ["*.txt"], "lineP": false, "edit": null}
+{"s": "sedx s/a/b/;s/c/d/ --posix ${FILE}", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": " sed '1p;2p' `x` \"1p\" p", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1p;2p"], "lineP": false, "edit": null}
+{"s": "sed  >'s|a|b|''1p;2p'<in's/a/b/' ", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s|a|b|1p;2p"], "lineP": false, "edit": null}
+{"s": "sed\t<in s/a/b/I '1p;2p' 's/(a)/\\1/' --regexp-extended", "allow": false, "allowW": false, "hasFile": true, "exprs": ["in"], "lineP": false, "edit": null}
+{"s": "sed --expression ; -", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed -E # c", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "\tsed -e=p~/x's/a/b/;e'", "allow": false, "allowW": false, "hasFile": false, "exprs": ["p~/xs/a/b/;e"], "lineP": false, "edit": null}
+{"s": "sed 'd' >out -i ${FILE} 's/a\\/b/c/'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["d"], "lineP": false, "edit": null}
+{"s": "sed-z.claude/settings.json-i ''#c", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/;e' -ne", "allow": false, "allowW": false, "hasFile": false, "exprs": ["s/a/b/;e"], "lineP": false, "edit": null}
+{"s": "sed -w 's/a/b/'  's/a/b/;e' f? 's/a/b/w x'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed ; -i.bak --regexp-extended", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed\t's|a|b|' 's/a/b/'  's|a|b|' -i '' -nE", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s|a|b|"], "lineP": false, "edit": null}
+{"s": "sed 's/a/b/;e' --silent", "allow": false, "allowW": false, "hasFile": false, "exprs": ["s/a/b/;e"], "lineP": false, "edit": null}
+{"s": "sed > '$p'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed 's|a|b|' -z 'x' -z f[1]", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s|a|b|"], "lineP": false, "edit": null}
+{"s": "sed\t's/a/b/w x' '1p;2p' -in -", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/w x"], "lineP": false, "edit": null}
+{"s": " sed --expression s/a/b/;s/c/d/ \"*.txt\" 'x'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed\t-ew-i .bak&&'w out'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "\tsed # c 'e' 's|a|b|' -w", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "seds/a/b/;s/c/d/", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "﻿sed -ne  1,5p 's|a|b|'", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": null}
+{"s": "sed -u ${FILE}", "allow": false, "allowW": false, "hasFile": false, "exprs": [""], "lineP": false, "edit": null}
+{"s": "sed  -i .bak-e's/a/b/;e's/$x/y/", "allow": false, "allowW": false, "hasFile": false, "exprs": [".bak-es/a/b/;es//y/"], "lineP": false, "edit": null}
+{"s": "sed-ni 's/(a)/\\1/' s/$x/y/ 's/a/b/gp'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed -ew ${ 'e'", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Dangerous flag combination detected"}, "lineP": false, "edit": null}
+{"s": "﻿sed \"a b\"'x''s/(a)/\\1/'${FILE}'s/a/b/w x'", "allow": false, "allowW": false, "hasFile": false, "exprs": ["a bxs/(a)/\\1/s/a/b/w x"], "lineP": false, "edit": null}
+{"s": "sedx s/$x/y/ >out \"s/a/b/\"", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "﻿sed   ${FILE} --posix", "allow": false, "allowW": false, "hasFile": false, "exprs": [""], "lineP": false, "edit": null}
+{"s": "sed.claude/settings.json a\\ b -e $FILE", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed\n| ~/x $FILE -n", "allow": false, "allowW": false, "hasFile": true, "exprs": ["~/x"], "lineP": false, "edit": null}
+{"s": "sed -e=p --expression -z $?", "allow": false, "allowW": false, "hasFile": true, "exprs": ["p", "-z"], "lineP": false, "edit": null}
+{"s": "sed  's/a/b/' -i '' 's/a/b/gp' $FILE", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed -i $FILE 1,5p", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": null}
+{"s": " sed 's/a/b/' ~/x - ${FILE}", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s/a/b/"], "lineP": false, "edit": null}
+{"s": "sed'$p'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed '1p' $FILE --in-place -w --", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1p"], "lineP": false, "edit": null}
+{"s": "sed $FILE 's/(a)/\\1/'", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": null}
+{"s": "seda.txt${-i ''", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed '$p' s/a/b/;s/c/d/", "allow": false, "allowW": false, "hasFile": true, "exprs": ["$p"], "lineP": false, "edit": null}
+{"s": "sed s/$x/y/ \"a b\" 'x' '1~2p'", "allow": false, "allowW": true, "hasFile": true, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sed --in-place $FILE ${FILE} ~/x", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": null}
+{"s": "sed '$p' f[1] -ne ", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed $? s/x/y/ '1p' ", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": null}
+{"s": " sed 'x' ${FILE} 's|a|b|' $FILE '1~2p'", "allow": false, "allowW": false, "hasFile": true, "exprs": ["x"], "lineP": false, "edit": null}
+{"s": "sed--zero-terminated -i .claude/settings.json '$p' f?", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sedx 's/a/b/'  'y/a/b/' ${FILE} f? -i", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": " sed ${ s/a/b/I", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "﻿sed ${ a.txt --quiet --quiet", "allow": false, "allowW": false, "hasFile": true, "exprs": {"error": "Malformed shell syntax: Bad substitution: "}, "lineP": false, "edit": null}
+{"s": "sed-e=p '$p' 'x' -e=p", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sedx 's/a/b/gp' s/$x/y/ 'x' *.log --zero-terminated", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed \t -- $? -ew '1~2p'", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "sed$FILE p", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "﻿sed s/$x/y/ 'x' --expression", "allow": false, "allowW": false, "hasFile": true, "exprs": ["s//y/"], "lineP": false, "edit": null}
+{"s": "sedx -up-nE$?f[1]", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}
+{"s": "\tsed $?'$p'f?", "allow": false, "allowW": false, "hasFile": false, "exprs": ["f?"], "lineP": false, "edit": null}
+{"s": " sed ${FILE} - '1p'  2>&1 $FILE", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": null}
+{"s": "sed\t1,5p 'y/a/b/' $(x)", "allow": false, "allowW": false, "hasFile": true, "exprs": ["1,5p"], "lineP": false, "edit": null}
+{"s": "sed -i '' s/a/b/I ${FILE} 's/a/b/'", "allow": false, "allowW": false, "hasFile": true, "exprs": [""], "lineP": false, "edit": null}
+{"s": "sed 'y/a/b/' -s a\\ b ${FILE} -s", "allow": false, "allowW": false, "hasFile": true, "exprs": ["y/a/b/"], "lineP": false, "edit": null}
+{"s": "\tsed 'y/a/b/' \\ $FILE 's/a/b/w x' ~/x", "allow": false, "allowW": false, "hasFile": true, "exprs": ["y/a/b/"], "lineP": false, "edit": null}
+{"s": "sed'y/a/b/' s/$x/y/ -i -u -i .bak", "allow": false, "allowW": false, "hasFile": false, "exprs": [], "lineP": false, "edit": null}

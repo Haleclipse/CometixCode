@@ -12,144 +12,140 @@ use crate::utils::string_utils::{JsTrim, is_js_whitespace};
 const COMMAND_LIST_SEPARATORS: &[&str] = &["&&", "||", ";", ";;", "|"];
 pub const ALL_SUPPORTED_CONTROL_OPERATORS: &[&str] = &["&&", "||", ";", ";;", "|", ">&", ">", ">>"];
 
-fn flush_word(word: &mut String, command_words: &mut Vec<String>) {
-    if !word.is_empty() {
-        command_words.push(std::mem::take(word));
+/// Maps to CC `generatePlaceholders()` (`commands.ts:20-36`): placeholders
+/// with a random salt, so a command cannot contain them literally.
+struct Placeholders {
+    single_quote: String,
+    double_quote: String,
+    new_line: String,
+    escaped_open_paren: String,
+    escaped_close_paren: String,
+}
+
+fn generate_placeholders() -> Placeholders {
+    // Generate 8 random bytes as hex (16 characters) for salt
+    let salt = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+    Placeholders {
+        single_quote: format!("__SINGLE_QUOTE_{salt}__"),
+        double_quote: format!("__DOUBLE_QUOTE_{salt}__"),
+        new_line: format!("__NEW_LINE_{salt}__"),
+        escaped_open_paren: format!("__ESCAPED_OPEN_PAREN_{salt}__"),
+        escaped_close_paren: format!("__ESCAPED_CLOSE_PAREN_{salt}__"),
     }
 }
 
-fn flush_command(command_words: &mut Vec<String>, parts: &mut Vec<String>) {
-    if !command_words.is_empty() {
-        parts.push(std::mem::take(command_words).join(" "));
-    }
-}
-
-/// Maps to CC `splitCommandWithOperators(command)`. The TS implementation uses
-/// shell-quote then collapses adjacent string/glob tokens; this native scanner
-/// preserves the resulting quote/operator boundaries directly.
+/// Maps to CC `splitCommandWithOperators(command)` (`commands.ts:85-249`):
+/// shell-quote words of the heredoc-extracted, continuation-joined command,
+/// each quote and newline followed by a placeholder and each `\(` / `\)`
+/// replaced by one, collapsed into one string per command between
+/// operators, then mapped back.
 pub fn split_command_with_operators(command: &str) -> Vec<String> {
-    let original = join_continuation_lines(command);
-    let extraction = super::heredoc::extract_heredocs(&original, false);
-    if original.contains("<<") && extraction.heredocs.is_empty() {
-        // Extraction ambiguity follows the source's safe fallback direction.
-        return vec![original];
-    }
-    // CC `:141-160`: a command shell-quote cannot parse is one part, the
-    // continuation-joined original.
-    if super::shell_quote::try_parse_shell_command(&extraction.processed_command).is_err() {
-        return vec![original];
-    }
-    let command = extraction.processed_command.as_str();
-    let chars = command.chars().collect::<Vec<_>>();
-    let mut parts = Vec::new();
-    let mut command_words = Vec::new();
-    let mut word = String::new();
-    let mut quote: Option<char> = None;
-    let mut index = 0usize;
+    let mut parts: Vec<Option<ParseEntry>> = Vec::new();
 
-    while index < chars.len() {
-        let character = chars[index];
-        if let Some(active) = quote {
-            word.push(character);
-            if character == '\\' && active == '"' {
-                if let Some(next) = chars.get(index + 1) {
-                    word.push(*next);
-                    index += 2;
-                    continue;
-                }
-            }
-            if character == active {
-                quote = None;
-            }
-            index += 1;
-            continue;
-        }
+    // Generate unique placeholders for this parse to prevent injection attacks
+    let placeholders = generate_placeholders();
 
-        if matches!(character, '\'' | '"') {
-            quote = Some(character);
-            word.push(character);
-            index += 1;
-            continue;
-        }
-        if character == '\\' {
-            let Some(next) = chars.get(index + 1).copied() else {
-                // shell-quote reads a trailing backslash as escaping nothing
-                // (`parse.js:186-187`): it ends the word, and on its own it is
-                // an empty word, which the join keeps as a trailing space.
-                if word.is_empty() {
-                    command_words.push(String::new());
+    // Extract heredocs before parsing - shell-quote parses << incorrectly
+    let extraction = super::heredoc::extract_heredocs(command, false);
+
+    // `:96-121`: an odd number of backslashes before a newline is a line
+    // continuation; both go, the other backslashes stay.
+    let command_with_continuations_joined = join_continuation_lines(&extraction.processed_command);
+
+    // `:123-139`: the parse-failure fallback returns the ORIGINAL command
+    // continuation-joined, not the raw original.
+    let command_original_joined = join_continuation_lines(command);
+
+    // Try to parse the command to detect malformed syntax
+    let parse_result = super::shell_quote::try_parse_shell_command(
+        &command_with_continuations_joined
+            .replace('"', &format!("\"{}", placeholders.double_quote)) // parse() strips out quotes :P
+            .replace('\'', &format!("'{}", placeholders.single_quote)) // parse() strips out quotes :P
+            .replace('\n', &format!("\n{}\n", placeholders.new_line)) // parse() strips out new lines :P
+            .replace("\\(", &placeholders.escaped_open_paren) // parse() converts \( to ( :P
+            .replace("\\)", &placeholders.escaped_close_paren), // parse() converts \) to ) :P
+        Some(&|var_name: &str| Some(format!("${var_name}"))), // Preserve shell variables
+    );
+
+    // `:152-160`: a command shell-quote cannot parse is one part.
+    let Ok(parsed) = parse_result else {
+        return vec![command_original_joined];
+    };
+
+    // If parse returned empty array (empty command)
+    if parsed.is_empty() {
+        // Special case: empty or whitespace-only string should return empty array
+        return Vec::new();
+    }
+
+    // 1. Collapse adjacent strings and globs
+    for part in parsed {
+        let after_string = matches!(parts.last(), Some(Some(ParseEntry::String(_))));
+        match &part {
+            ParseEntry::String(value) if after_string => {
+                if *value == placeholders.new_line {
+                    // If the part is NEW_LINE, we want to terminate the previous string and start a new command
+                    parts.push(None);
+                } else if let Some(Some(ParseEntry::String(last))) = parts.last_mut() {
+                    last.push(' ');
+                    last.push_str(value);
                 }
-                index += 1;
                 continue;
-            };
-            if matches!(next, '(' | ')') {
-                word.push('\\');
             }
-            word.push(next);
-            index += 2;
-            continue;
-        }
-        // shell-quote's BAREWORD is `[^\s'"…]`: JS `\s` ends a word. The
-        // newline is an operator here, as CC's placeholder makes it.
-        if is_js_whitespace(character) && character != '\n' {
-            flush_word(&mut word, &mut command_words);
-            index += 1;
-            continue;
-        }
-        if character == '#' && word.is_empty() && (index == 0 || is_js_whitespace(chars[index - 1]))
-        {
-            flush_command(&mut command_words, &mut parts);
-            let mut comment = String::from("#");
-            index += 1;
-            while index < chars.len() && chars[index] != '\n' {
-                comment.push(chars[index]);
-                index += 1;
+            // If the previous part is a string (not an operator), collapse the glob with it
+            ParseEntry::Glob(pattern) if after_string => {
+                if let Some(Some(ParseEntry::String(last))) = parts.last_mut() {
+                    last.push(' ');
+                    last.push_str(pattern);
+                }
+                continue;
             }
-            parts.push(comment);
-            if index < chars.len() {
-                index += 1;
-            }
-            continue;
+            _ => {}
         }
-
-        let (operator, consumed) = match character {
-            '\n' => (Some("\n"), 1),
-            '(' => (Some("("), 1),
-            ')' => (Some(")"), 1),
-            ';' if chars.get(index + 1) == Some(&';') => (Some(";;"), 2),
-            ';' => (Some(";"), 1),
-            '|' if chars.get(index + 1) == Some(&'|') => (Some("||"), 2),
-            '|' if chars.get(index + 1) == Some(&'&') => (Some("|&"), 2),
-            '|' => (Some("|"), 1),
-            '&' if chars.get(index + 1) == Some(&'&') => (Some("&&"), 2),
-            '&' => (Some("&"), 1),
-            '>' if chars.get(index + 1) == Some(&'>') => (Some(">>"), 2),
-            '>' if chars.get(index + 1) == Some(&'&') => (Some(">&"), 2),
-            '>' => (Some(">"), 1),
-            '<' => (Some("<"), 1),
-            _ => (None, 1),
-        };
-        if let Some(operator) = operator {
-            flush_word(&mut word, &mut command_words);
-            flush_command(&mut command_words, &mut parts);
-            if operator != "\n" {
-                parts.push(operator.to_string());
-            }
-            index += consumed;
-            continue;
-        }
-        word.push(character);
-        index += 1;
+        parts.push(Some(part));
     }
 
-    if quote.is_some() {
-        return super::heredoc::restore_heredocs(vec![command.to_string()], &extraction.heredocs);
-    }
-    flush_word(&mut word, &mut command_words);
-    flush_command(&mut command_words, &mut parts);
-    super::heredoc::restore_heredocs(parts, &extraction.heredocs)
+    // 2. Map tokens to strings
+    let string_parts = parts.into_iter().flatten().map(|part| match part {
+        ParseEntry::String(part) => part,
+        // shell-quote keeps comment text verbatim, including the injected
+        // `"PLACEHOLDER` / `'PLACEHOLDER` markers; un-placeholdering them
+        // would double each quote. Strip the injected quote first (`:202-219`).
+        ParseEntry::Comment(comment) => {
+            let cleaned = comment
+                .replace(
+                    &format!("\"{}", placeholders.double_quote),
+                    &placeholders.double_quote,
+                )
+                .replace(
+                    &format!("'{}", placeholders.single_quote),
+                    &placeholders.single_quote,
+                );
+            format!("#{cleaned}")
+        }
+        ParseEntry::Glob(pattern) => pattern,
+        ParseEntry::Operator(op) => op,
+    });
+
+    // 3. Map quotes and escaped parentheses back to their original form
+    let new_line = format!("\n{}\n", placeholders.new_line);
+    let quoted_parts = string_parts
+        .map(|part| {
+            part.replace(&placeholders.single_quote, "'")
+                .replace(&placeholders.double_quote, "\"")
+                .replace(&new_line, "\n")
+                .replace(&placeholders.escaped_open_paren, "\\(")
+                .replace(&placeholders.escaped_close_paren, "\\)")
+        })
+        .collect::<Vec<_>>();
+
+    // Restore heredocs that were extracted before parsing
+    super::heredoc::restore_heredocs(quoted_parts, &extraction.heredocs)
 }
 
+/// The `/\\+\n/g` replacement of `commands.ts:106-121`, `:133-139` and
+/// `:677-684`: an odd run of backslashes before a newline loses its last
+/// backslash and the newline; an even run is kept with its newline.
 fn join_continuation_lines(command: &str) -> String {
     let bytes = command.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
@@ -286,13 +282,14 @@ pub fn split_command_deprecated(command: &str) -> Vec<String> {
 fn is_command_list(command: &str) -> bool {
     use super::shell_quote::ParseEntry;
 
-    let salt = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+    let placeholders = generate_placeholders();
     let extraction = super::heredoc::extract_heredocs(command, false);
     let Ok(parts) = super::shell_quote::try_parse_shell_command(
         &extraction
             .processed_command
-            .replace('"', &format!("\"__DOUBLE_QUOTE_{salt}__"))
-            .replace('\'', &format!("'__SINGLE_QUOTE_{salt}__")),
+            .replace('"', &format!("\"{}", placeholders.double_quote))
+            .replace('\'', &format!("'{}", placeholders.single_quote)),
+        Some(&|var_name: &str| Some(format!("${var_name}"))),
     ) else {
         return false;
     };
@@ -324,7 +321,12 @@ fn is_command_list(command: &str) -> bool {
 /// plain list.
 pub fn is_unsafe_compound_command_deprecated(command: &str) -> bool {
     let extraction = super::heredoc::extract_heredocs(command, false);
-    if super::shell_quote::try_parse_shell_command(&extraction.processed_command).is_err() {
+    if super::shell_quote::try_parse_shell_command(
+        &extraction.processed_command,
+        Some(&|var_name: &str| Some(format!("${var_name}"))),
+    )
+    .is_err()
+    {
         return true;
     }
     split_command_deprecated(command).len() > 1 && !is_command_list(command)
@@ -791,7 +793,10 @@ fn reconstruct_command(kept: &[ParseEntry], original_command: &str) -> String {
 pub fn extract_output_redirections(command: &str) -> ExtractOutputRedirectionsResult {
     let extraction = super::heredoc::extract_heredocs(command, false);
     let processed = join_continuation_lines(&extraction.processed_command);
-    let parts = match super::shell_quote::try_parse_shell_command(&processed) {
+    let parts = match super::shell_quote::try_parse_shell_command(
+        &processed,
+        Some(&|env: &str| Some(format!("${env}"))),
+    ) {
         Ok(parts) => parts,
         Err(_) => {
             return ExtractOutputRedirectionsResult {
@@ -872,30 +877,48 @@ pub fn extract_output_redirections(command: &str) -> ExtractOutputRedirectionsRe
     }
 }
 
-/// Maps to CC `isHelpCommand(command)`.
+/// Maps to CC `isHelpCommand(command)` (`commands.ts:388-436`). shell-quote
+/// words without an env, so a `$NAME` is an empty word and fails the
+/// alphanumeric test; operators are skipped, so CC takes `foo; rm --help` as a
+/// help command. Rust has no caller yet (CC's is the Haiku prefix pre-check,
+/// `commands.ts:507`).
 pub fn is_help_command(command: &str) -> bool {
     let trimmed = command.js_trim();
-    if !trimmed.ends_with("--help") || trimmed.contains(['\'', '"']) {
+
+    // Check if command ends with --help
+    if !trimmed.ends_with("--help") {
         return false;
     }
+
+    // Reject commands with quotes, as they might be trying to bypass restrictions
+    if trimmed.contains('"') || trimmed.contains('\'') {
+        return false;
+    }
+
+    // Parse the command to check for other flags
+    let Ok(tokens) = super::shell_quote::try_parse_shell_command(trimmed, None) else {
+        return false;
+    };
+
     let mut found_help = false;
-    // shell-quote splits words on JS `\s`.
-    for token in trimmed
-        .split(is_js_whitespace)
-        .filter(|token| !token.is_empty())
-    {
+
+    // Only allow alphanumeric tokens (besides --help); `/^[a-zA-Z0-9]+$/`.
+    // Entries that are not strings (operators, globs, comments) are skipped.
+    for token in &tokens {
+        let ParseEntry::String(token) = token else {
+            continue;
+        };
         if token.starts_with('-') {
-            if token != "--help" {
+            if token == "--help" {
+                found_help = true;
+            } else {
                 return false;
             }
-            found_help = true;
-        } else if !token
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric())
-        {
+        } else if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
             return false;
         }
     }
+
     found_help
 }
 
@@ -1203,11 +1226,108 @@ mod tests {
         );
     }
 
+    /// Expected values are CC 2.1.88's `splitCommandWithOperators`,
+    /// `splitCommand_DEPRECATED`, `isUnsafeCompoundCommand_DEPRECATED` and
+    /// `extractOutputRedirections` run under Bun, on a pick of every shape
+    /// (comments, placeholders shell-quote left behind, `\(`, continuations,
+    /// single heredocs, redirections, special parameters, unmatched quotes)
+    /// from a seeded random run of 500,000 commands. The random salts of
+    /// `generatePlaceholders` and heredoc placeholders that CC leaves in a
+    /// part are written as `<salt>`. Commands with several heredocs, where
+    /// `extract_heredocs` is not yet CC's, are not in the file.
     #[test]
-    fn malformed_quote_falls_back_to_one_joined_command() {
+    fn shell_quote_consumers_match_official_oracle_corpus() {
+        let salt = regex::Regex::new(
+            r"(SINGLE_QUOTE|DOUBLE_QUOTE|NEW_LINE|ESCAPED_OPEN_PAREN|ESCAPED_CLOSE_PAREN|HEREDOC_\d+)_[0-9a-f]{16}__",
+        )
+        .unwrap();
+        let norm = |s: &str| salt.replace_all(s, "${1}_<salt>__").into_owned();
+        let corpus =
+            include_str!("../../../tests/fixtures/oracles/bash-commands-2.1.88/consumers.jsonl");
+        let mismatches = corpus
+            .lines()
+            .filter_map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                let s = row["s"].as_str().unwrap();
+                let redir = extract_output_redirections(s);
+                let actual = serde_json::json!({
+                    "s": s,
+                    "split": split_command_with_operators(s).iter().map(|part| norm(part)).collect::<Vec<_>>(),
+                    "dep": split_command_deprecated(s).iter().map(|part| norm(part)).collect::<Vec<_>>(),
+                    "unsafe": is_unsafe_compound_command_deprecated(s),
+                    "redir": {
+                        "commandWithoutRedirections": norm(&redir.command_without_redirections),
+                        "redirections": redir.redirections.iter().map(|r| serde_json::json!({
+                            "target": norm(&r.target),
+                            "operator": r.operator,
+                        })).collect::<Vec<_>>(),
+                        "hasDangerousRedirection": redir.has_dangerous_redirection,
+                    },
+                });
+                (actual != row).then(|| (row, actual))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches, Vec::new());
+    }
+
+    /// CC puts heredocs back with JS `replaceAll` (`heredoc.ts:693-703`), so
+    /// the body's `$$` is `$`, `$&` is the placeholder itself and `` $` `` the
+    /// part before it; `$1` and `$<n>` stay. Expected values are CC 2.1.88's
+    /// `splitCommandWithOperators` and `extractOutputRedirections` under Bun,
+    /// with the random placeholder salt written as `<salt>`.
+    #[test]
+    fn heredoc_restore_expands_js_replacement_patterns_as_official() {
+        let salt = regex::Regex::new(r"(HEREDOC_\d+)_[0-9a-f]{16}__").unwrap();
+        let norm = |s: &str| salt.replace_all(s, "${1}_<salt>__").into_owned();
+        let cases = [
+            (
+                "cat <<EOF\na $$ b $& c $` d\nEOF",
+                vec!["cat <<EOF\na $ b __HEREDOC_0_<salt>__ c cat  d\nEOF"],
+                "cat <<EOF\na $ b __HEREDOC_0_<salt>__ c cat  d\nEOF",
+            ),
+            (
+                "echo x && cat <<EOF > out\n$$\nEOF",
+                vec!["echo x", "&&", "cat <<EOF\n$\nEOF", ">", "out"],
+                "echo x && cat <<EOF\n$\nEOF",
+            ),
+            (
+                "cat <<\"EOF\"\n$$$$ $1 $<n>\nEOF",
+                vec!["cat <<\"EOF\"\n$$ $1 $<n>\nEOF"],
+                "cat <<\"EOF\"\n$$ $1 $<n>\nEOF",
+            ),
+        ];
+        assert_eq!(
+            cases
+                .iter()
+                .map(|(command, _, _)| (
+                    split_command_with_operators(command)
+                        .iter()
+                        .map(|part| norm(part))
+                        .collect::<Vec<_>>(),
+                    norm(&extract_output_redirections(command).command_without_redirections),
+                ))
+                .collect::<Vec<_>>(),
+            cases
+                .iter()
+                .map(|(_, parts, rebuilt)| (
+                    parts
+                        .iter()
+                        .map(|part| part.to_string())
+                        .collect::<Vec<_>>(),
+                    rebuilt.to_string(),
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// shell-quote's chunker skips an unmatched quote, so the `&&` after it
+    /// still splits the command; a line continuation is joined first.
+    /// Expected values are CC 2.1.88's `splitCommand_DEPRECATED` under Bun.
+    #[test]
+    fn unmatched_quote_and_continuation_split_as_official() {
         assert_eq!(
             split_command_deprecated("echo 'x && rm file"),
-            ["echo 'x && rm file"]
+            ["echo 'x", "rm file"]
         );
         assert_eq!(split_command_deprecated("ec\\\nho ok"), ["echo ok"]);
     }

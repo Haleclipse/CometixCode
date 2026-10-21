@@ -3,6 +3,7 @@
 use crate::tool::ToolPermissionContext;
 use crate::types::permissions::PermissionMode;
 use crate::utils::permissions::permission_result::{PermissionDecisionReason, PermissionResult};
+use crate::utils::string_utils::JsTrim;
 
 const ACCEPT_EDITS_ALLOWED_COMMANDS: &[&str] =
     &["mkdir", "touch", "rm", "rmdir", "mv", "cp", "sed"];
@@ -38,7 +39,7 @@ pub fn check_permission_mode(command: &str, context: &ToolPermissionContext) -> 
     }
 
     for subcommand in crate::utils::bash::commands::split_command_deprecated(command) {
-        let result = validate_command_for_mode(subcommand.trim(), context);
+        let result = validate_command_for_mode(&subcommand, context);
         if !matches!(result, PermissionResult::Passthrough { .. }) {
             return result;
         }
@@ -53,8 +54,16 @@ pub fn check_permission_mode(command: &str, context: &ToolPermissionContext) -> 
     }
 }
 
+/// Maps to CC local `validateCommandForMode(cmd, toolPermissionContext)`
+/// (`modeValidation.ts:23-56`): `cmd.trim().split(/\s+/)[0]` with JS
+/// whitespace, so a NEL does not end the base command; the allowed input is
+/// the untrimmed `cmd`.
 fn validate_command_for_mode(command: &str, context: &ToolPermissionContext) -> PermissionResult {
-    let base_command = command.split_whitespace().next();
+    let base_command = command
+        .js_trim()
+        .split(crate::utils::string_utils::is_js_whitespace)
+        .next()
+        .filter(|base_command| !base_command.is_empty());
     let Some(base_command) = base_command else {
         return PermissionResult::Passthrough {
             message: "Base command not found".to_string(),

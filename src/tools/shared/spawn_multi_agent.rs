@@ -14,6 +14,7 @@
 
 use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
 use crate::utils::agent_id::format_agent_id;
+use crate::utils::bash::shell_quote::quote;
 use crate::utils::debug::log_for_debugging;
 use crate::utils::swarm::backends::registry::{
     detect_and_get_backend, is_in_process_enabled, mark_in_process_fallback,
@@ -27,7 +28,7 @@ use crate::utils::swarm::constants::{
     SWARM_SESSION_NAME, SWARM_VIEW_WINDOW_NAME, TEAM_LEAD_NAME, TMUX_COMMAND,
 };
 use crate::utils::swarm::spawn_utils::{
-    BuildInheritedCliFlagsOptions, build_inherited_env_vars, get_teammate_command, shell_quote,
+    BuildInheritedCliFlagsOptions, build_inherited_env_vars, get_teammate_command,
 };
 use crate::utils::swarm::team_helpers::{
     TeamMemberRecord, generate_unique_teammate_name, sanitize_agent_name, write_team_record,
@@ -181,14 +182,14 @@ fn build_inherited_cli_flags_with_options(options: BuildInheritedCliFlagsOptions
 
     // CC `:234-237` — JS truthiness, so an empty override is skipped.
     if let Some(model_override) = options.model_override.filter(|value| !value.is_empty()) {
-        flags.push(format!("--model {}", shell_quote(&model_override)));
+        flags.push(format!("--model {}", quote(&[&model_override])));
     }
 
     // CC `:240-243`.
     if let Some(settings_path) = options.settings_path {
         flags.push(format!(
             "--settings {}",
-            shell_quote(&settings_path.display().to_string())
+            quote(&[&settings_path.display().to_string()])
         ));
     }
 
@@ -196,7 +197,7 @@ fn build_inherited_cli_flags_with_options(options: BuildInheritedCliFlagsOptions
     for plugin_dir in options.inline_plugins {
         flags.push(format!(
             "--plugin-dir {}",
-            shell_quote(&plugin_dir.display().to_string())
+            quote(&[&plugin_dir.display().to_string()])
         ));
     }
 
@@ -243,7 +244,7 @@ fn apply_teammate_model_flag(inherited_flags: String, model: &str) -> String {
         kept.push(part);
     }
     let stripped = kept.join(" ");
-    let quoted_model = shell_quote(model);
+    let quoted_model = quote(&[model]);
     if stripped.is_empty() {
         format!("--model {quoted_model}")
     } else {
@@ -264,13 +265,13 @@ fn build_teammate_identity_cli_args(
     agent_type: Option<&str>,
 ) -> String {
     let mut args = vec![
-        format!("--agent-id {}", shell_quote(teammate_id)),
-        format!("--agent-name {}", shell_quote(sanitized_name)),
-        format!("--team-name {}", shell_quote(team_name)),
-        format!("--agent-color {}", shell_quote(teammate_color)),
+        format!("--agent-id {}", quote(&[teammate_id])),
+        format!("--agent-name {}", quote(&[sanitized_name])),
+        format!("--team-name {}", quote(&[team_name])),
+        format!("--agent-color {}", quote(&[teammate_color])),
         format!(
             "--parent-session-id {}",
-            shell_quote(&crate::bootstrap::state::get_session_id())
+            quote(&[&crate::bootstrap::state::get_session_id()])
         ),
     ];
     // CC `:410-413` — `.filter(Boolean)` drops the empty-string slots, so an
@@ -279,7 +280,7 @@ fn build_teammate_identity_cli_args(
         args.push("--plan-mode-required".to_string());
     }
     if let Some(agent_type) = agent_type.filter(|value| !value.is_empty()) {
-        args.push(format!("--agent-type {}", shell_quote(agent_type)));
+        args.push(format!("--agent-type {}", quote(&[agent_type])));
     }
     args.join(" ")
 }
@@ -319,9 +320,9 @@ fn build_teammate_spawn_command(
     let env_str = build_inherited_env_vars();
     format!(
         "cd {} && env {} {} {}{}",
-        shell_quote(working_dir),
+        quote(&[working_dir]),
         env_str,
-        shell_quote(&binary_path),
+        quote(&[&binary_path]),
         teammate_args,
         flags_str
     )

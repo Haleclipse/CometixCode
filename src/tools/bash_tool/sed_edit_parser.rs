@@ -5,6 +5,8 @@
 //! Claude Code's permission UI and can apply the previewed substitution without
 //! shelling out when `_simulatedSedEdit` is approved.
 
+use crate::utils::bash::shell_quote::{ParseEntry, try_parse_shell_command};
+use crate::utils::string_utils::{JsTrim, is_js_whitespace};
 use regex::{Captures, RegexBuilder};
 
 const BACKSLASH_PLACEHOLDER: &str = "\0BACKSLASH\0";
@@ -29,19 +31,29 @@ pub fn is_sed_in_place_edit(command: &str) -> bool {
     parse_sed_edit_command(command).is_some()
 }
 
-/// Maps to: CC `parseSedEditCommand`.
+/// Maps to: CC `parseSedEditCommand` (`sedEditParser.ts:49-238`).
 pub fn parse_sed_edit_command(command: &str) -> Option<SedEditInfo> {
-    let trimmed = command.trim();
+    let trimmed = command.js_trim();
+
+    // Must start with sed: `/^\s*sed\s+/`, JS `\s`.
     let without_sed = trimmed.strip_prefix("sed")?;
-    if !without_sed
-        .chars()
-        .next()
-        .is_some_and(|ch| ch.is_whitespace())
-    {
+    if !without_sed.starts_with(is_js_whitespace) {
         return None;
     }
+    let without_sed = without_sed.js_trim_start();
+    let tokens = try_parse_shell_command(without_sed, None).ok()?;
 
-    let args = parse_shell_words(without_sed.trim())?;
+    // Extract string tokens only; glob patterns are too complex for this
+    // simple parser.
+    let mut args = Vec::new();
+    for token in tokens {
+        match token {
+            ParseEntry::String(token) => args.push(token),
+            ParseEntry::Glob(_) => return None,
+            ParseEntry::Operator(_) | ParseEntry::Comment(_) => {}
+        }
+    }
+
     let mut has_in_place_flag = false;
     let mut extended_regex = false;
     let mut expression: Option<String> = None;
@@ -101,14 +113,15 @@ pub fn parse_sed_edit_command(command: &str) -> Option<SedEditInfo> {
         index += 1;
     }
 
-    if !has_in_place_flag {
+    // Must have -i flag, expression, and file path (JS truthiness: an empty
+    // string is none).
+    let (true, Some(expression), Some(file_path)) = (
+        has_in_place_flag,
+        expression.filter(|expression| !expression.is_empty()),
+        file_path.filter(|file_path| !file_path.is_empty()),
+    ) else {
         return None;
-    }
-    let expression = expression?;
-    let file_path = file_path?;
-    if shell_arg_has_glob_pattern(&file_path) {
-        return None;
-    }
+    };
     parse_sed_substitution_expression(&expression, file_path, extended_regex)
 }
 
@@ -267,70 +280,6 @@ fn sed_replacement_for_match(replacement: &str, captures: &Captures<'_>) -> Stri
     }
 
     out
-}
-
-fn shell_arg_has_glob_pattern(value: &str) -> bool {
-    value.chars().any(|ch| matches!(ch, '*' | '?' | '[' | ']'))
-}
-
-fn parse_shell_words(input: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut chars = input.chars().peekable();
-    let mut quote: Option<char> = None;
-    let mut in_word = false;
-
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    current.push(ch);
-                }
-            }
-            Some('"') => {
-                if ch == '"' {
-                    quote = None;
-                } else if ch == '\\' {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                    }
-                } else {
-                    current.push(ch);
-                }
-            }
-            _ if ch == '\'' || ch == '"' => {
-                quote = Some(ch);
-                in_word = true;
-            }
-            _ if ch.is_whitespace() => {
-                if in_word {
-                    words.push(std::mem::take(&mut current));
-                    in_word = false;
-                }
-            }
-            _ if matches!(ch, '|' | '&' | ';' | '<' | '>' | '(' | ')') => return None,
-            _ if ch == '\\' => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                    in_word = true;
-                }
-            }
-            _ => {
-                current.push(ch);
-                in_word = true;
-            }
-        }
-    }
-
-    if quote.is_some() {
-        return None;
-    }
-    if in_word {
-        words.push(current);
-    }
-    Some(words)
 }
 
 #[cfg(test)]

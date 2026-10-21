@@ -1,8 +1,30 @@
-//! Maps to: CC `utils/bash/shellQuote.ts`.
+//! Maps to: CC `utils/bash/shellQuote.ts`, and to the `shell-quote` 1.8.3
+//! package it wraps (`node_modules/shell-quote/parse.js` and `quote.js`),
+//! which is ported here 1:1.
 //!
-//! Owns parsing/quoting plus the legacy shell-quote differential guards
-//! consumed by Bash permission checks.
+//! JS strings are UTF-16 and `parse.js` indexes them by code unit (`charAt`,
+//! `slice`, `indexOf`, `length`), so each chunk is scanned as a `Vec<u16>`.
+//! Where JS leaves a lone surrogate in a word (a special parameter swallows
+//! the high half of a non-BMP character), the Rust word has U+FFFD in its
+//! place (`String::from_utf16_lossy`).
+//!
+//! The regexes keep their JS classes: `\s` is [`JS_WHITESPACE_CLASS`] (BOM
+//! in, NEL out) and `\w`/`\d` are ASCII. The chunker runs on the UTF-8 text:
+//! without the `u` flag JS matches code units, but every class here takes
+//! both halves of a surrogate pair or neither, so the match bounds are the
+//! same. Rust `regex` is leftmost-first, which for patterns with no
+//! backreference and no lookaround is the match a JS backtracking engine
+//! finds, lazy `*?` included; it is also linear-time, so the catastrophic
+//! backtracking CC guards against in `commands.ts:207-209` cannot occur (the
+//! guard itself, which changes the comment text, is ported with
+//! `splitCommandWithOperators`).
 
+use crate::utils::string_utils::JS_WHITESPACE_CLASS;
+use regex::Regex;
+use std::sync::LazyLock;
+
+/// Maps to: shell-quote's `ParseEntry` (re-exported at `shellQuote.ts:14`):
+/// a word, `{ op }`, `{ op: 'glob', pattern }` or `{ comment }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParseEntry {
     String(String),
@@ -11,281 +33,410 @@ pub enum ParseEntry {
     Comment(String),
 }
 
-// L1: shell-quote's ECMAScript /\s/ set (Rust includes NEL and omits BOM).
-fn is_shell_whitespace(character: char) -> bool {
-    matches!(character, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}'
-        | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}'
-        | '\u{3000}' | '\u{feff}')
-}
+/// Maps to: shell-quote 1.8.3 `parse.js:3-16` `CONTROL`; `<(` is process
+/// substitution, parsed as a control operator. JS's identity escapes (`\&`,
+/// `\<`) are written bare: in Rust `regex`, `\<` is a word boundary.
+const CONTROL: &str = r"(?:\|\||&&|;;|\|&|<\(|<<<|>>|>&|<&|[&;()|<>])";
 
-fn control_operator(chars: &[char], index: usize) -> Option<&'static str> {
-    for operator in ["||", "&&", ";;", "|&", "<(", "<<<", ">>", ">&", "<&"] {
-        let operator_chars = operator.chars().collect::<Vec<_>>();
-        if chars.get(index..index + operator_chars.len()) == Some(operator_chars.as_slice()) {
-            return Some(operator);
+/// Maps to: `parse.js:17` `controlRE`.
+static CONTROL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("^{CONTROL}$")).expect("valid shell-quote controlRE"));
+
+/// Maps to: `parse.js:18` `META`, as the inside of a character class (`\t`
+/// is a tab there, as in the JS pattern).
+const META: &str = r"|&;()<> \t";
+
+/// Maps to: `parse.js:19` `SINGLE_QUOTE`. It matches a double-quoted string;
+/// the names are shell-quote's.
+const SINGLE_QUOTE: &str = r#""((\\"|[^"])*?)""#;
+
+/// Maps to: `parse.js:20` `DOUBLE_QUOTE`. It matches a single-quoted string.
+const DOUBLE_QUOTE: &str = r"'((\\'|[^'])*?)'";
+
+/// Maps to: `parse.js:23-25` `SQ`, `DQ`, `DS`, and `parse.js:70` `BS`, which
+/// is `\` because CC passes no `opts`.
+const SQ: u16 = b'\'' as u16;
+const DQ: u16 = b'"' as u16;
+const DS: u16 = b'$' as u16;
+const BS: u16 = b'\\' as u16;
+
+/// Maps to: `parse.js:27-31` `TOKEN`: four `(0x100000000 *
+/// Math.random()).toString(16)` joined, drawn once per process. Nothing
+/// outside the process can know its digits, so the Rust value keeps its
+/// shape (hex digits and `.`) rather than JavaScriptCore's digit count.
+static TOKEN: LazyLock<String> = LazyLock::new(|| {
+    let mut bytes = [0u8; 32];
+    // `Math.random()` cannot fail; without OS randomness the digits are 0.
+    let _ = getrandom::fill(&mut bytes);
+    let mut token = String::new();
+    for chunk in bytes.chunks_exact(8) {
+        let random = u64::from_le_bytes(chunk.try_into().unwrap_or_default()) >> 11;
+        // `random / 2^53 * 2^32`: 32 integer bits, 21 fraction bits.
+        token.push_str(&format!("{:x}", random >> 21));
+        let fraction = random & 0x1f_ffff;
+        if fraction != 0 {
+            token.push('.');
+            token.push_str(format!("{:06x}", fraction << 3).trim_end_matches('0'));
         }
     }
-    chars.get(index).and_then(|character| match character {
-        '&' => Some("&"),
-        ';' => Some(";"),
-        '(' => Some("("),
-        ')' => Some(")"),
-        '|' => Some("|"),
-        '<' => Some("<"),
-        '>' => Some(">"),
-        _ => None,
-    })
-}
+    token
+});
 
-fn closing_quote(chars: &[char], start: usize, quote: char) -> Option<usize> {
-    let mut index = start + 1;
-    while index < chars.len() {
-        if quote == '"' && chars[index] == '\\' {
-            index += 2;
-            continue;
-        }
-        if chars[index] == quote {
-            return Some(index);
-        }
-        index += 1;
-    }
-    None
-}
+/// Maps to: `parse.js:71-76` `BAREWORD` and `chunker`: a control operator, or
+/// a run of barewords and quoted strings. A bareword character is a backslash
+/// before a quote or `META` character, or anything but JS whitespace, a quote
+/// or `META`.
+static CHUNKER: LazyLock<Regex> = LazyLock::new(|| {
+    let bareword = format!(r#"(\\['"{META}]|[^{JS_WHITESPACE_CLASS}'"{META}])+"#);
+    Regex::new(&format!(
+        "({CONTROL})|({bareword}|{SINGLE_QUOTE}|{DOUBLE_QUOTE})+"
+    ))
+    .expect("valid shell-quote chunker")
+});
 
-/// shell-quote's `META` (`parse.js:18`).
-const META: &[char] = &['|', '&', ';', '(', ')', '<', '>', ' ', '\t'];
-
-/// The end of the chunk that starts at `start`: shell-quote's chunk pattern
-/// (`parse.js:71-76`), a run of barewords and quoted strings. A bareword
-/// character is a backslash before a quote or `META` character, or anything
-/// but whitespace, a quote or `META`.
-fn chunk_end(chars: &[char], start: usize) -> usize {
-    let mut index = start;
-    while let Some(&character) = chars.get(index) {
-        if character == '\\'
-            && chars
-                .get(index + 1)
-                .is_some_and(|next| matches!(next, '\'' | '"') || META.contains(next))
-        {
-            index += 2;
-        } else if matches!(character, '\'' | '"') {
-            match quoted_string_end(chars, index, character) {
-                Some(end) => index = end + 1,
-                None => break,
-            }
-        } else if !is_shell_whitespace(character) && !META.contains(&character) {
-            index += 1;
-        } else {
+/// Maps to: `parse.js:34-50` `matchAll`: `r.exec` from `lastIndex` until it
+/// finds nothing, stepping past an empty match. `exec` finds nothing once
+/// `lastIndex` is past the end. JS steps one code unit and Rust one
+/// character; the chunker cannot match the empty string (every alternative
+/// takes at least one character), so `parseInternal` never takes that step.
+fn match_all<'s>(s: &'s str, r: &Regex) -> Vec<regex::Match<'s>> {
+    let mut matches = Vec::new();
+    let mut last_index = 0;
+    while last_index <= s.len() {
+        let Some(match_obj) = r.find_at(s, last_index) else {
             break;
+        };
+        matches.push(match_obj);
+        last_index = match_obj.end();
+        if last_index == match_obj.start() {
+            last_index += s[last_index..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    index
+    matches
 }
 
-/// shell-quote's quoted-string patterns (`parse.js:19-20`,
-/// `"((\\"|[^"])*?)"`): the lazy match closes at the first quote not taken
-/// by a backslash pair, and backtracks to the last such pair when there is
-/// none.
-fn quoted_string_end(chars: &[char], start: usize, quote: char) -> Option<usize> {
-    let mut escaped_quote = None;
-    let mut index = start + 1;
-    while index < chars.len() {
-        if chars[index] == '\\' && chars.get(index + 1) == Some(&quote) {
-            escaped_quote = Some(index + 1);
-            index += 2;
-            continue;
-        }
-        if chars[index] == quote {
-            return Some(index);
-        }
-        index += 1;
+/// The JS value `getVar` reads (`parse.js:53`), as far as `typeof` tells it
+/// apart there.
+enum EnvValue {
+    Undefined,
+    String(String),
+    /// An object, held as its `JSON.stringify` text.
+    Object(&'static str),
+}
+
+/// `env[key]` on the `{}` that `parse.js:83-85` puts in when CC passes no
+/// env. It has no own property, so only the ones it inherits from
+/// `Object.prototype` (Bun's JavaScriptCore) answer: a method is a function,
+/// which `getVar`'s `pre + r` turns into its source text; `__proto__` is
+/// `Object.prototype` itself, an object that `JSON.stringify` writes as `{}`.
+fn object_prototype_property(key: &str) -> EnvValue {
+    match key {
+        "toString"
+        | "toLocaleString"
+        | "valueOf"
+        | "hasOwnProperty"
+        | "propertyIsEnumerable"
+        | "isPrototypeOf"
+        | "__defineGetter__"
+        | "__defineSetter__"
+        | "__lookupGetter__"
+        | "__lookupSetter__" => EnvValue::String(format!("function {key}() {{ [native code] }}")),
+        "constructor" => EnvValue::String("function Object() { [native code] }".to_string()),
+        "__proto__" => EnvValue::Object("{}"),
+        _ => EnvValue::Undefined,
     }
-    escaped_quote
 }
 
-/// Maps to shell-quote's `parseEnvVar` (`parse.js:115-147`). `s` there is
-/// the chunk, so a `${` looks for its `}` before `chunk_end` only, and the
-/// error texts are shell-quote's.
-fn parse_env_var(
-    chars: &[char],
-    dollar: usize,
-    chunk_end: usize,
-) -> Result<(String, usize), String> {
-    let mut index = dollar + 1;
-    let Some(character) = chars.get(index).copied() else {
-        return Ok(("$".to_string(), index));
+/// Maps to: `parse.js:52-64` `getVar`. A missing value is `''`, or `$` for
+/// the empty name; an object is wrapped in `TOKEN`s.
+fn get_var(env: Option<&dyn Fn(&str) -> Option<String>>, pre: &str, key: &str) -> String {
+    let r = match env {
+        Some(env) => env(key).map_or(EnvValue::Undefined, EnvValue::String),
+        None => object_prototype_property(key),
     };
-    let name = if character == '{' {
-        index += 1;
-        if chars.get(index) == Some(&'}') {
-            return Err("Bad substitution: ${}".to_string());
+    let r = match r {
+        EnvValue::Undefined if !key.is_empty() => String::new(),
+        EnvValue::Undefined => "$".to_string(),
+        EnvValue::Object(json) => {
+            let token = TOKEN.as_str();
+            return format!("{pre}{token}{json}{token}");
         }
-        let start = index;
-        let end = chunk_end.min(chars.len());
-        let Some(close) = chars[start.min(end)..end]
+        EnvValue::String(r) => r,
+    };
+    format!("{pre}{r}")
+}
+
+/// Maps to: `parse.js:115-147` `parseEnvVar`, the closure over the chunk `s`
+/// and the loop index `i`. On entry `s[i]` is the `$`; on return `i` is the
+/// index the caller's `i++` steps from. A special parameter's `i += 1`
+/// (`:133`) and that `i++` both run, so the character after it is skipped.
+fn parse_env_var(
+    s: &[u16],
+    i: &mut usize,
+    env: Option<&dyn Fn(&str) -> Option<String>>,
+) -> Result<String, String> {
+    *i += 1;
+    let varname: &[u16];
+    // `s.charAt(i)`: `''` (here `None`) past the end.
+    let char = s.get(*i).copied();
+
+    if char == Some(u16::from(b'{')) {
+        *i += 1;
+        if s.get(*i) == Some(&u16::from(b'}')) {
+            return Err(format!(
+                "Bad substitution: {}",
+                String::from_utf16_lossy(&s[*i - 2..*i + 1])
+            ));
+        }
+        // `s.indexOf('}', i)`.
+        let from = (*i).min(s.len());
+        let Some(varend) = s[from..]
             .iter()
-            .position(|character| *character == '}')
-            .map(|offset| start + offset)
+            .position(|unit| *unit == u16::from(b'}'))
+            .map(|offset| from + offset)
         else {
             return Err(format!(
                 "Bad substitution: {}",
-                chars[start.min(end)..end].iter().collect::<String>()
+                String::from_utf16_lossy(&s[from..])
             ));
         };
-        let name = chars[start..close].iter().collect::<String>();
-        index = close + 1;
-        name
-    } else if "*@#?$!_-".contains(character) {
-        index += 1;
-        character.to_string()
-    } else if character.is_ascii_alphanumeric() || character == '_' {
-        let start = index;
-        while chars
-            .get(index)
-            .is_some_and(|character| character.is_ascii_alphanumeric() || *character == '_')
-        {
-            index += 1;
-        }
-        chars[start..index].iter().collect()
+        varname = &s[*i..varend];
+        *i = varend;
+    } else if char.is_some_and(|unit| {
+        // `/[*@#?$!_-]/.test(char)`.
+        b"*@#?$!_-"
+            .iter()
+            .any(|special| u16::from(*special) == unit)
+    }) {
+        varname = &s[*i..*i + 1];
+        *i += 1;
     } else {
-        String::new()
-    };
-    Ok((format!("${name}"), index))
-}
-
-/// Maps to CC `tryParseShellCommand(command, env?)` using the same shell-quote
-/// token model needed by legacy Bash security consumers.
-pub fn try_parse_shell_command(command: &str) -> Result<Vec<ParseEntry>, String> {
-    let chars = command.chars().collect::<Vec<_>>();
-    let mut entries = Vec::new();
-    let mut index = 0usize;
-    let mut commented = false;
-
-    while index < chars.len() && !commented {
-        if is_shell_whitespace(chars[index]) {
-            index += 1;
-            continue;
-        }
-        if let Some(operator) = control_operator(&chars, index) {
-            entries.push(ParseEntry::Operator(operator.to_string()));
-            index += operator.chars().count();
-            continue;
-        }
-
-        let mut output = String::new();
-        let mut is_glob = false;
-        let mut consumed_fragment = false;
-        // A token here can run past shell-quote's chunk (a backslash before
-        // a newline), so the chunk is found again from a `$` past its end.
-        let mut current_chunk_end = chunk_end(&chars, index);
-        loop {
-            if index >= chars.len()
-                || is_shell_whitespace(chars[index])
-                || control_operator(&chars, index).is_some()
-            {
-                break;
+        let sliced_from_i = &s[(*i).min(s.len())..];
+        // `/[^\w\d_]/`, ASCII `\w` and `\d`.
+        match sliced_from_i.iter().position(|unit| {
+            !(*unit < 0x80 && (*unit as u8 == b'_' || (*unit as u8).is_ascii_alphanumeric()))
+        }) {
+            None => {
+                varname = sliced_from_i;
+                *i = s.len();
             }
-            if matches!(chars[index], '\'' | '"') {
-                let quote = chars[index];
-                let Some(end) = closing_quote(&chars, index, quote) else {
-                    // shell-quote's chunk regex skips an unmatched delimiter;
-                    // text after it is parsed as a separate token.
-                    index += 1;
-                    break;
-                };
-                consumed_fragment = true;
-                index += 1;
-                while index < end {
-                    let character = chars[index];
-                    if quote == '"' && character == '\\' {
-                        if let Some(next) = chars.get(index + 1).copied() {
-                            if matches!(next, '"' | '\\' | '$') {
-                                output.push(next);
-                            } else {
-                                output.push('\\');
-                                output.push(next);
-                            }
-                            index += 2;
-                            continue;
-                        }
-                    }
-                    if quote == '"' && character == '$' {
-                        if index >= current_chunk_end {
-                            current_chunk_end = chunk_end(&chars, index);
-                        }
-                        let (value, next) = parse_env_var(&chars, index, current_chunk_end)?;
-                        output.push_str(&value);
-                        index = next;
-                        continue;
-                    }
-                    output.push(character);
-                    index += 1;
-                }
-                index = end + 1;
-                continue;
+            Some(index) => {
+                varname = &sliced_from_i[..index];
+                // `i += varend.index - 1`: `i` is at least 1 (the `$`).
+                *i = *i + index - 1;
             }
-
-            consumed_fragment = true;
-            let character = chars[index];
-            if character == '#' {
-                let comment = chars[index + 1..].iter().collect::<String>();
-                if !output.is_empty() {
-                    entries.push(if is_glob {
-                        ParseEntry::Glob(std::mem::take(&mut output))
-                    } else {
-                        ParseEntry::String(std::mem::take(&mut output))
-                    });
-                }
-                entries.push(ParseEntry::Comment(comment));
-                consumed_fragment = false;
-                commented = true;
-                index = chars.len();
-                break;
-            }
-            if character == '\\' {
-                if let Some(next) = chars.get(index + 1).copied() {
-                    output.push(next);
-                    index += 2;
-                } else {
-                    index += 1;
-                }
-                continue;
-            }
-            if character == '$' {
-                if index >= current_chunk_end {
-                    current_chunk_end = chunk_end(&chars, index);
-                }
-                let (value, next) = parse_env_var(&chars, index, current_chunk_end)?;
-                output.push_str(&value);
-                index = next;
-                continue;
-            }
-            is_glob |= matches!(character, '*' | '?');
-            output.push(character);
-            index += 1;
-        }
-        if !output.is_empty() || consumed_fragment {
-            entries.push(if is_glob {
-                ParseEntry::Glob(output)
-            } else {
-                ParseEntry::String(output)
-            });
         }
     }
-    Ok(entries)
+    Ok(get_var(env, "", &String::from_utf16_lossy(varname)))
 }
 
-/// Quote shell arguments and join them with spaces.
-///
-/// Maps to: CC `utils/bash/shellQuote.ts::quote`.
-pub fn quote(args: &[&str]) -> String {
-    args.iter()
-        .map(|argument| quote_argument(argument))
+/// Maps to: `parse.js:66-204` `parseInternal`, `opts` absent (CC passes
+/// none). Each chunk the chunker finds is mapped (`:89-199`) and the results
+/// concatenated (`:200-203`).
+fn parse_internal(
+    string: &str,
+    env: Option<&dyn Fn(&str) -> Option<String>>,
+) -> Result<Vec<ParseEntry>, String> {
+    let matches = match_all(string, &CHUNKER);
+
+    if matches.is_empty() {
+        return Ok(Vec::new());
+    }
+    // `:83-85` `env = {}` when none is given: `None` here, which `get_var`
+    // reads as `{}`.
+
+    let string_units = string.encode_utf16().collect::<Vec<_>>();
+    let mut commented = false;
+    // `match.index` in UTF-16 code units, counted as the matches go by.
+    let mut index_bytes = 0;
+    let mut index_units = 0;
+
+    let mapped = matches
+        .iter()
+        .map(|matched| -> Result<Option<Vec<ParseEntry>>, String> {
+            index_units += string[index_bytes..matched.start()].encode_utf16().count();
+            index_bytes = matched.start();
+            let match_index = index_units;
+
+            let s = matched.as_str().encode_utf16().collect::<Vec<_>>();
+            if s.is_empty() || commented {
+                return Ok(None);
+            }
+            if CONTROL_RE.is_match(matched.as_str()) {
+                return Ok(Some(vec![ParseEntry::Operator(
+                    matched.as_str().to_string(),
+                )]));
+            }
+
+            // `:98-108`: single quotes keep everything; double quotes keep
+            // everything but `$` variables and a backslash before `"`, `\`
+            // or `$`; outside quotes a backslash escapes the next character;
+            // quote contexts switch mid-word.
+            let mut quote: Option<u16> = None;
+            let mut esc = false;
+            let mut out: Vec<u16> = Vec::new();
+            let mut is_glob = false;
+            let mut i = 0usize;
+
+            while i < s.len() {
+                let c = s[i];
+                is_glob =
+                    is_glob || (quote.is_none() && (c == u16::from(b'*') || c == u16::from(b'?')));
+                if esc {
+                    out.push(c);
+                    esc = false;
+                } else if let Some(active) = quote {
+                    if c == active {
+                        quote = None;
+                    } else if active == SQ {
+                        out.push(c);
+                    } else {
+                        // Double quote.
+                        if c == BS {
+                            i += 1;
+                            // `s.charAt(i)`: `''` past the end.
+                            let c = s.get(i).copied();
+                            if c == Some(DQ) || c == Some(BS) || c == Some(DS) {
+                                out.extend(c);
+                            } else {
+                                out.push(BS);
+                                out.extend(c);
+                            }
+                        } else if c == DS {
+                            out.extend(parse_env_var(&s, &mut i, env)?.encode_utf16());
+                        } else {
+                            out.push(c);
+                        }
+                    }
+                } else if c == DQ || c == SQ {
+                    quote = Some(c);
+                } else if char::from_u32(u32::from(c))
+                    .is_some_and(|c| CONTROL_RE.is_match(c.encode_utf8(&mut [0; 4])))
+                {
+                    return Ok(Some(vec![ParseEntry::Operator(
+                        matched.as_str().to_string(),
+                    )]));
+                } else if c == u16::from(b'#') {
+                    // `hash.test(c)`, `parse.js:21`.
+                    commented = true;
+                    let comment_obj = ParseEntry::Comment(String::from_utf16_lossy(
+                        &string_units[(match_index + i + 1).min(string_units.len())..],
+                    ));
+                    if !out.is_empty() {
+                        return Ok(Some(vec![
+                            ParseEntry::String(String::from_utf16_lossy(&out)),
+                            comment_obj,
+                        ]));
+                    }
+                    return Ok(Some(vec![comment_obj]));
+                } else if c == BS {
+                    esc = true;
+                } else if c == DS {
+                    out.extend(parse_env_var(&s, &mut i, env)?.encode_utf16());
+                } else {
+                    out.push(c);
+                }
+                i += 1;
+            }
+
+            let out = String::from_utf16_lossy(&out);
+            if is_glob {
+                return Ok(Some(vec![ParseEntry::Glob(out)]));
+            }
+
+            Ok(Some(vec![ParseEntry::String(out)]))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // `:200-203`: `undefined` is dropped and a comment's array spread.
+    Ok(mapped.into_iter().flatten().flatten().collect())
+}
+
+/// Maps to: `parse.js:206-226` `parse`, which `shellQuote.ts:8` imports as
+/// `shellQuoteParse`. With a function `env`, `:211-225` splits each string
+/// token around `TOKEN…TOKEN` to put back the objects `getVar` wrapped. A
+/// Rust `env` returns a string or nothing (as CC's only function env,
+/// `env => '$' + env`, does), so `getVar` wraps nothing; a split would need
+/// the input itself to hold this process's random `TOKEN` twice, which no
+/// one outside the process can write. The step is a no-op and not ported.
+pub fn shell_quote_parse(
+    s: &str,
+    env: Option<&dyn Fn(&str) -> Option<String>>,
+) -> Result<Vec<ParseEntry>, String> {
+    parse_internal(s, env)
+}
+
+/// Maps to: shell-quote 1.8.3 `quote.js:3-19`, which `shellQuote.ts:9`
+/// imports as `shellQuoteQuote`. CC hands it strings only (`quote` and
+/// `tryQuoteShellArgs` turn every argument into one first), so the `{ op }`
+/// branch (`:8-10`) is not ported.
+pub fn shell_quote_quote(xs: &[&str]) -> String {
+    static SINGLE_QUOTE_TEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r#"["{JS_WHITESPACE_CLASS}\\]"#)).expect("valid quote.js regex")
+    });
+    static DOUBLE_QUOTE_TEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r#"["'{JS_WHITESPACE_CLASS}]"#)).expect("valid quote.js regex")
+    });
+    static DOUBLE_QUOTE_ESCAPE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(["\\$`!])"#).expect("valid quote.js regex"));
+    static PUNCTUATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"([A-Za-z]:)?([#!"$&'()*,:;<=>?@\[\\\]^`{|}])"#).expect("valid quote.js regex")
+    });
+
+    xs.iter()
+        .map(|s| {
+            if s.is_empty() {
+                return "''".to_string();
+            }
+            if SINGLE_QUOTE_TEST.is_match(s) && !s.contains('\'') {
+                return format!("'{}'", s.replace('\'', "\\'"));
+            }
+            if DOUBLE_QUOTE_TEST.is_match(s) {
+                return format!("\"{}\"", DOUBLE_QUOTE_ESCAPE.replace_all(s, r"\$1"));
+            }
+            PUNCTUATION.replace_all(s, r"${1}\${2}").into_owned()
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// Maps to CC `hasShellQuoteSingleQuoteBug(command)`.
+/// Maps to: CC `shellQuote.ts:24-45` `tryParseShellCommand(cmd, env?)`.
+/// `env` is CC's optional argument. `None` is a call without one: `$NAME`
+/// becomes `''` and a lone `$` stays `$`. The CC callers that pass one pass
+/// `` env => `$${env}` ``, written at each Rust call site as
+/// `Some(&|env| Some(format!("${env}")))`, which keeps variables as written.
+pub fn try_parse_shell_command(
+    cmd: &str,
+    env: Option<&dyn Fn(&str) -> Option<String>>,
+) -> Result<Vec<ParseEntry>, String> {
+    // `:31-34`: both branches pass `env` on unchanged.
+    shell_quote_parse(cmd, env).inspect_err(|error| {
+        // `:37-39`; shell-quote throws `Error`s only, so `:42` is the message.
+        // The logged error carries no stack: a JS `Error` has its stack for
+        // free, while `LogError::new` would format a Rust backtrace on every
+        // parse failure, and one Bash permission check parses several times.
+        crate::utils::log::log_error(crate::utils::log::LogError {
+            name: "Error".to_string(),
+            message: error.clone(),
+            stack: None,
+            axios: None,
+        });
+    })
+}
+
+/// Maps to: CC `shellQuote.ts:267-304` `quote(args)`. Rust callers pass
+/// strings, which `tryQuoteShellArgs` (`:47-95`) returns unchanged and cannot
+/// fail on, so this is `shellQuoteQuote(args)`. The lenient fallback
+/// (`:275-303`) is for non-string values and has no Rust counterpart, nor
+/// does `tryQuoteShellArgs`, whose only caller is `quote`.
+pub fn quote(args: &[&str]) -> String {
+    shell_quote_quote(args)
+}
+
+/// Maps to: CC `shellQuote.ts:190-265` `hasShellQuoteSingleQuoteBug(command)`.
+/// CC walks UTF-16 code units; walking characters gives the same answer, as
+/// every character it tests is ASCII and a skipped high surrogate leaves a
+/// low one that tests as nothing.
 pub fn has_shell_quote_single_quote_bug(command: &str) -> bool {
     let chars = command.chars().collect::<Vec<_>>();
     let mut in_single = false;
@@ -321,7 +472,9 @@ pub fn has_shell_quote_single_quote_bug(command: &str) -> bool {
     false
 }
 
-/// Maps to CC `hasMalformedTokens(command, parsed)`.
+/// Maps to: CC `shellQuote.ts:117-176` `hasMalformedTokens(command, parsed)`.
+/// As in `has_shell_quote_single_quote_bug`, characters stand in for CC's
+/// code units: the quote walk and the `(?<!\\)` look-behind test ASCII only.
 pub fn has_malformed_tokens(command: &str, parsed: &[ParseEntry]) -> bool {
     let chars = command.chars().collect::<Vec<_>>();
     let mut in_single = false;
@@ -376,56 +529,6 @@ pub fn has_malformed_tokens(command: &str, parsed: &[ParseEntry]) -> bool {
     })
 }
 
-/// Source-shaped caller boundary used by Bash security: malformed tokens only
-/// matter when shell-quote exposed a list separator.
-pub fn has_malformed_syntax(command: &str) -> bool {
-    let Ok(parsed) = try_parse_shell_command(command) else {
-        return false;
-    };
-    let has_command_separator = parsed.iter().any(|entry| {
-        matches!(entry, ParseEntry::Operator(operator) if matches!(operator.as_str(), ";" | "&&" | "||"))
-    });
-    has_command_separator && has_malformed_tokens(command, &parsed)
-}
-
-fn quote_argument(argument: &str) -> String {
-    if argument.is_empty() {
-        return "''".to_string();
-    }
-    let js_whitespace = is_shell_whitespace;
-    if (argument.contains('"') || argument.contains('\\') || argument.chars().any(js_whitespace))
-        && !argument.contains('\'')
-    {
-        return format!("'{argument}'");
-    }
-    if argument.contains('"') || argument.contains('\'') || argument.chars().any(js_whitespace) {
-        let mut escaped = String::with_capacity(argument.len());
-        for character in argument.chars() {
-            if matches!(character, '"' | '\\' | '$' | '`' | '!') {
-                escaped.push('\\');
-            }
-            escaped.push(character);
-        }
-        return format!("\"{escaped}\"");
-    }
-
-    let punctuation = "#!\"$&'()*,:;<=>?@[\\]^`{|}";
-    let chars = argument.chars().collect::<Vec<_>>();
-    let mut escaped = String::with_capacity(argument.len());
-    for (index, character) in chars.iter().copied().enumerate() {
-        let drive_colon = character == ':'
-            && index == 1
-            && chars
-                .first()
-                .is_some_and(|first| first.is_ascii_alphabetic());
-        if punctuation.contains(character) && !drive_colon {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    escaped
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,7 +553,7 @@ mod tests {
             ("echo '${' ok", None),
         ];
         assert_eq!(
-            cases.map(|(command, _)| (command, try_parse_shell_command(command).err())),
+            cases.map(|(command, _)| (command, shell_quote_parse(command, None).err())),
             cases.map(|(command, error)| (command, error.map(str::to_string)))
         );
     }
@@ -473,29 +576,23 @@ mod tests {
             r"git ls-remote 'safe\\' '--upload-pack=evil' 'repo'"
         ));
         assert!(!has_shell_quote_single_quote_bug(r"printf 'C:\\path'"));
-        assert!(!has_malformed_syntax(r#"echo "unterminated"#));
-        assert!(has_malformed_syntax(r#"echo "hi;evil | cat"#));
-        assert!(has_malformed_syntax("echo {foo; cat"));
-        assert!(!has_malformed_syntax("echo foo(bar; cat"));
-        assert!(!has_malformed_syntax(r#"echo {"hi":"hi;evil"}"#));
-        assert!(!has_malformed_syntax(r#"echo '{"hi":"safe"}'"#));
     }
     #[test]
     fn shell_whitespace_matches_official_bun_nel_and_bom() {
         // Actual source shellQuote.ts oracle captures parse and quote outputs.
         assert_eq!(
-            try_parse_shell_command("a\u{0085}b").unwrap(),
+            shell_quote_parse("a\u{0085}b", None).unwrap(),
             vec![ParseEntry::String("a\u{0085}b".into())]
         );
         assert_eq!(
-            try_parse_shell_command("a\u{feff}b").unwrap(),
+            shell_quote_parse("a\u{feff}b", None).unwrap(),
             vec![
                 ParseEntry::String("a".into()),
                 ParseEntry::String("b".into())
             ]
         );
         assert_eq!(
-            try_parse_shell_command("a\u{00a0}b").unwrap(),
+            shell_quote_parse("a\u{00a0}b", None).unwrap(),
             vec![
                 ParseEntry::String("a".into()),
                 ParseEntry::String("b".into())
@@ -503,5 +600,137 @@ mod tests {
         );
         assert_eq!(quote(&["a\u{0085}b"]), "a\u{0085}b");
         assert_eq!(quote(&["a\u{feff}b"]), "'a\u{feff}b'");
+    }
+
+    /// A parse result as the oracle files write it: a word is a JSON string,
+    /// `{op}`, `{glob}` (shell-quote's `{op: 'glob', pattern}`) or
+    /// `{comment}`, a throw is `{error}` with its message, and the process's
+    /// random `TOKEN` is `<TOKEN>`.
+    fn oracle_json(result: &Result<Vec<ParseEntry>, String>) -> serde_json::Value {
+        use serde_json::json;
+        let norm = |s: &str| s.replace(TOKEN.as_str(), "<TOKEN>");
+        match result {
+            Ok(tokens) => tokens
+                .iter()
+                .map(|token| match token {
+                    ParseEntry::String(s) => json!(norm(s)),
+                    ParseEntry::Operator(s) => json!({"op": norm(s)}),
+                    ParseEntry::Glob(s) => json!({"glob": norm(s)}),
+                    ParseEntry::Comment(s) => json!({"comment": norm(s)}),
+                })
+                .collect(),
+            Err(error) => json!({"error": norm(error)}),
+        }
+    }
+
+    /// Expected values are the real shell-quote 1.8.3
+    /// (`node_modules/shell-quote`) run under Bun. Each row of
+    /// `tests/fixtures/oracles/shell-quote-1.8.3/parse.jsonl` holds an input
+    /// `s`, `parse(s)` as `n` and ``parse(s, env => `$${env}`)`` as `f`, CC's
+    /// two env modes; JS lone surrogates are written as U+FFFD
+    /// (`toWellFormed`). The rows are hand-written edge cases plus a pick of
+    /// every quirk from a seeded random run of 1,000,294 inputs that matched
+    /// this port word for word.
+    #[test]
+    fn parse_matches_shell_quote_1_8_3_oracle_corpus() {
+        let corpus = include_str!("../../../tests/fixtures/oracles/shell-quote-1.8.3/parse.jsonl");
+        let keep = |env: &str| Some(format!("${env}"));
+        let mismatches = corpus
+            .lines()
+            .filter_map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                let s = row["s"].as_str().unwrap();
+                let actual = serde_json::json!({
+                    "s": s,
+                    "n": oracle_json(&shell_quote_parse(s, None)),
+                    "f": oracle_json(&shell_quote_parse(s, Some(&keep))),
+                });
+                (actual != row).then(|| (row, actual))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches, Vec::new());
+    }
+
+    /// Expected values are shell-quote 1.8.3's `quote` run under Bun on
+    /// hand-written arguments and a pick of each branch (empty, single
+    /// quotes, double quotes, backslash escapes, drive letters) from a
+    /// seeded random run of 1,000,074 argument lists that matched.
+    #[test]
+    fn quote_matches_shell_quote_1_8_3_oracle_corpus() {
+        let corpus = include_str!("../../../tests/fixtures/oracles/shell-quote-1.8.3/quote.jsonl");
+        let mismatches = corpus
+            .lines()
+            .filter_map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                let args = row["q"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|arg| arg.as_str().unwrap())
+                    .collect::<Vec<_>>();
+                let actual = serde_json::json!({"q": row["q"], "o": shell_quote_quote(&args)});
+                (actual != row).then(|| (row, actual))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches, Vec::new());
+    }
+
+    /// Expected values are `parse.js`'s own `matchAll` under Bun, as
+    /// `[match.index, match[0]]` with the index in UTF-16 code units: on the
+    /// chunker (`chunker.jsonl`, quote-heavy inputs for the lazy `*?`), and on
+    /// `/x*/g` (`match-all-empty.json`), whose empty matches take the
+    /// `lastIndex += 1` step the chunker never needs.
+    #[test]
+    fn match_all_matches_shell_quote_1_8_3_oracle_corpus() {
+        let matches = |s: &str, r: &Regex| {
+            match_all(s, r)
+                .iter()
+                .map(|m| serde_json::json!([s[..m.start()].encode_utf16().count(), m.as_str()]))
+                .collect::<Vec<_>>()
+        };
+        let x_star = Regex::new("x*").unwrap();
+        let chunker_rows =
+            include_str!("../../../tests/fixtures/oracles/shell-quote-1.8.3/chunker.jsonl")
+                .lines()
+                .map(|line| {
+                    (
+                        serde_json::from_str::<serde_json::Value>(line).unwrap(),
+                        &*CHUNKER,
+                    )
+                });
+        let empty_rows = serde_json::from_str::<Vec<serde_json::Value>>(include_str!(
+            "../../../tests/fixtures/oracles/shell-quote-1.8.3/match-all-empty.json"
+        ))
+        .unwrap()
+        .into_iter()
+        .map(|row| (row, &x_star));
+        let mismatches = chunker_rows
+            .chain(empty_rows)
+            .filter_map(|(row, r)| {
+                let s = row["s"].as_str().unwrap();
+                let actual = serde_json::json!({"s": s, "m": matches(s, r)});
+                (actual != row).then(|| (row, actual))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches, Vec::new());
+    }
+
+    /// No env: `getVar` reads the `{}` `parse.js:83-85` puts in, so
+    /// `Object.prototype`'s `__proto__` is an object wrapped in `TOKEN`s
+    /// (Bun: `<TOKEN>{}<TOKEN>`, both `TOKEN`s the same hex-and-dot string).
+    #[test]
+    fn proto_variable_without_env_is_wrapped_in_token_as_official() {
+        let parsed = shell_quote_parse("${__proto__}", None).unwrap();
+        let [ParseEntry::String(word)] = parsed.as_slice() else {
+            panic!("{parsed:?}");
+        };
+        let token = word.split("{}").collect::<Vec<_>>();
+        assert!(
+            token.len() == 2
+                && token[0] == token[1]
+                && !token[0].is_empty()
+                && token[0].chars().all(|c| c.is_ascii_hexdigit() || c == '.'),
+            "{word}"
+        );
     }
 }

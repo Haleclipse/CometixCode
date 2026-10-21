@@ -395,42 +395,48 @@ pub fn strip_all_leading_env_vars(command: &str, blocklist: Option<&Regex>) -> S
     stripped.js_trim().to_string()
 }
 
-/// Maps to: CC `isNormalizedGitCommand(command)`.
+/// Maps to: CC `bashPermissions.ts:2567-2588` `isNormalizedGitCommand(command)`.
 pub fn is_normalized_git_command(command: &str) -> bool {
-    if command == "git" || command.starts_with("git ") {
+    use crate::utils::bash::shell_quote::ParseEntry;
+
+    if command.starts_with("git ") || command == "git" {
         return true;
     }
     let stripped = strip_safe_wrappers(command);
-    if let Ok(tokens) = crate::utils::bash::shell_quote::try_parse_shell_command(&stripped) {
-        if let Some(crate::utils::bash::shell_quote::ParseEntry::String(first)) = tokens.first() {
-            if first == "git" {
-                return true;
-            }
-            if first == "xargs"
-                && tokens.iter().any(|token| {
-                    matches!(token, crate::utils::bash::shell_quote::ParseEntry::String(value) if value == "git")
-                })
-            {
-                return true;
-            }
-            return false;
+    let is_word = |token: &ParseEntry, word: &str| matches!(token, ParseEntry::String(value) if value == word);
+    if let Ok(tokens) = crate::utils::bash::shell_quote::try_parse_shell_command(&stripped, None)
+        && !tokens.is_empty()
+    {
+        if is_word(&tokens[0], "git") {
+            return true;
         }
+        if is_word(&tokens[0], "xargs") && tokens.iter().any(|token| is_word(token, "git")) {
+            return true;
+        }
+        return false;
     }
-    stripped == "git" || stripped.starts_with("git ")
+    // `/^git(?:\s|$)/`, JS `\s`.
+    stripped.strip_prefix("git").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(crate::utils::string_utils::is_js_whitespace)
+    })
 }
 
-/// Maps to: CC `isNormalizedCdCommand(command)`.
+/// Maps to: CC `bashPermissions.ts:2603-2611` `isNormalizedCdCommand(command)`.
 pub fn is_normalized_cd_command(command: &str) -> bool {
+    use crate::utils::bash::shell_quote::ParseEntry;
+
     let stripped = strip_safe_wrappers(command);
-    if let Ok(tokens) = crate::utils::bash::shell_quote::try_parse_shell_command(&stripped) {
-        if let Some(crate::utils::bash::shell_quote::ParseEntry::String(first)) = tokens.first() {
-            return matches!(first.as_str(), "cd" | "pushd" | "popd");
-        }
+    if let Ok(tokens) = crate::utils::bash::shell_quote::try_parse_shell_command(&stripped, None)
+        && !tokens.is_empty()
+    {
+        return matches!(&tokens[0], ParseEntry::String(cmd) if matches!(cmd.as_str(), "cd" | "pushd" | "popd"));
     }
-    matches!(
-        stripped.split_whitespace().next(),
-        Some("cd" | "pushd" | "popd")
-    )
+    // `/^(?:cd|pushd|popd)(?:\s|$)/`, JS `\s`.
+    ["cd", "pushd", "popd"].iter().any(|name| {
+        stripped.strip_prefix(name).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(crate::utils::string_utils::is_js_whitespace)
+        })
+    })
 }
 
 /// Maps to: CC `commandHasAnyCd(command)`.
@@ -567,20 +573,32 @@ pub fn filter_rules_by_contents_matching_input(
         BashRuleMatchMode::Exact => vec![command.to_string(), command_without_redirections],
         BashRuleMatchMode::Prefix => vec![command_without_redirections],
     };
-    // DEVIATION(SECURITY): shell-quote reads `#` to the end of the string as
-    // a comment, where bash stops at the newline, so `npm test #\ncurl …` is
-    // rebuilt as `npm test`. CC matches that against an exact or prefix allow
-    // rule in exact mode, and with `TREE_SITTER_BASH` the whole-command exact
-    // match allows it (`:2334-2335`; Bun: `allow:rule` in default and auto)
-    // while `curl` runs. With a comment that runs past a newline, allow rules
-    // match only the original text here; the subcommands are still checked
-    // one by one. A comment on one line is what bash sees and keeps CC's
-    // match.
+    // DEVIATION(SECURITY): shell-quote reads every unquoted `#` as a comment
+    // to the end of the string. Bash stops a comment at the newline and only
+    // starts one at a word start, so `npm test #\ncurl …` and
+    // `git status ''#$(curl …)` are rebuilt as `npm test` and `git status`
+    // while bash runs the `curl`. CC matches that against an exact or prefix
+    // allow rule in exact mode, and with `TREE_SITTER_BASH` the whole-command
+    // exact match allows it (`:2334-2335`; Bun: `allow:rule` in default and
+    // auto). When shell-quote's comment runs past a newline or its `#` is no
+    // comment in bash, allow rules match only the original text here; the
+    // subcommands are still checked one by one. A comment that bash reads the
+    // same way (`npm test # run tests`) keeps CC's match. The parse is the
+    // one `extractOutputRedirections` rebuilds from (`commands.ts:686`,
+    // variables kept); it calls shell-quote directly, as this Rust-only check
+    // has no `tryParseShellCommand` error to log.
     if behavior == PermissionBehavior::Allow
         && match_mode == BashRuleMatchMode::Exact
-        && crate::utils::bash::shell_quote::try_parse_shell_command(command).is_ok_and(|entries| {
+        && crate::utils::bash::shell_quote::shell_quote_parse(
+            command,
+            Some(&|env: &str| Some(format!("${env}"))),
+        )
+        .is_ok_and(|entries| {
             entries.iter().any(|entry| {
-                matches!(entry, crate::utils::bash::shell_quote::ParseEntry::Comment(comment) if comment.contains('\n'))
+                let crate::utils::bash::shell_quote::ParseEntry::Comment(comment) = entry else {
+                    return false;
+                };
+                comment.contains('\n') || !shell_quote_comment_is_bash_comment(command, comment)
             })
         })
     {
@@ -636,6 +654,61 @@ pub fn filter_rules_by_contents_matching_input(
             matched.then(|| rule.clone())
         })
         .collect()
+}
+
+/// Part of the DEVIATION(SECURITY) in `filter_rules_by_contents_matching_input`:
+/// whether the `#` that starts shell-quote's comment also starts a comment in
+/// bash. shell-quote's comment is the whole rest of the string after its `#`
+/// (`parse.js:181`), which locates that `#`. Bash reads it as a comment only
+/// at a word start: outside quotes, not escaped, and after the start of the
+/// command, a blank (space, tab, newline) or an operator character
+/// (`|&;(<>`). Checked with bash: `echo a''#b`, `echo a#b`, `echo a\ #b`,
+/// `echo "a "#b`, `echo a<NBSP>#b` and `echo $(echo x)#b` print the `#`;
+/// `echo a #b`, `echo a;#b` and `echo a&#b` print `a`. After `)` this answers
+/// no: right for `$(…)#`, not for a subshell's `(…)#`, and answering no only
+/// narrows the allow-rule match.
+fn shell_quote_comment_is_bash_comment(command: &str, comment: &str) -> bool {
+    let Some(hash) = command.len().checked_sub(comment.len() + 1) else {
+        return false;
+    };
+    if !command.is_char_boundary(hash) || &command[hash..] != format!("#{comment}") {
+        return false;
+    }
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+    // The start of the command is a word start.
+    let mut at_word_start = true;
+    for character in command[..hash].chars() {
+        if escaped {
+            escaped = false;
+            at_word_start = false;
+            continue;
+        }
+        match character {
+            '\\' if !in_single_quote => {
+                escaped = true;
+                at_word_start = false;
+            }
+            '\'' if !in_double_quote => {
+                in_single_quote = !in_single_quote;
+                at_word_start = false;
+            }
+            '"' if !in_single_quote => {
+                in_double_quote = !in_double_quote;
+                at_word_start = false;
+            }
+            _ => {
+                at_word_start = !in_single_quote
+                    && !in_double_quote
+                    && matches!(
+                        character,
+                        ' ' | '\t' | '\n' | '|' | '&' | ';' | '(' | '<' | '>'
+                    );
+            }
+        }
+    }
+    !in_single_quote && !in_double_quote && !escaped && at_word_start
 }
 
 fn bash_rule_matches_candidate(
@@ -1235,7 +1308,7 @@ pub fn bash_tool_has_permission(
     // CC `:1811-1827`: the shell-quote pre-check of the legacy path, which the
     // injection-check switch does not skip.
     if ast_commands.is_none()
-        && let Err(error) = crate::utils::bash::shell_quote::try_parse_shell_command(command)
+        && let Err(error) = crate::utils::bash::shell_quote::try_parse_shell_command(command, None)
     {
         let decision_reason = PermissionDecisionReason::Other {
             reason: format!("Command contains malformed syntax that cannot be parsed: {error}"),
@@ -1954,6 +2027,43 @@ mod tests {
         PermissionBehavior, PermissionRuleSource, PermissionRuleValue, PermissionUpdateDestination,
     };
     use crate::utils::test_env::PinnedProjectDir;
+
+    /// Expected values are what GNU bash 5 prints for the command (`bash
+    /// --norc -c`): a `#` that bash takes as a comment drops the rest. The
+    /// second element is shell-quote's comment, the text after its `#`.
+    #[test]
+    fn shell_quote_comment_word_start_matches_bash() {
+        let cases = [
+            ("echo a''#b", "b", false),
+            ("echo \"\"#b", "b", false),
+            ("echo a#b", "b", false),
+            ("echo a\\ #b", "b", false),
+            ("echo \"a \"#b", "b", false),
+            ("echo 'a;'#b", "b", false),
+            ("echo a\u{a0}#b", "b", false),
+            ("echo a\u{feff}#b", "b", false),
+            ("echo a\u{85}#b", "b", false),
+            ("echo $(echo x)#b", "b", false),
+            ("echo {#a}", "a}", false),
+            ("echo a=#b", "b", false),
+            ("#b", "b", true),
+            ("echo a #b", "b", true),
+            ("echo a;#b", "b", true),
+            ("echo a&#b", "b", true),
+            ("echo a|#b", "b", true),
+            ("echo (#b)", "b)", true),
+            ("echo a>#b", "b", true),
+            ("echo a\n#b", "b", true),
+            ("echo a\t#b", "b", true),
+        ];
+        assert_eq!(
+            cases.map(|(command, comment, _)| (
+                command,
+                shell_quote_comment_is_bash_comment(command, comment)
+            )),
+            cases.map(|(command, _, comment)| (command, comment))
+        );
+    }
 
     #[test]
     fn simple_and_first_word_prefixes_match_official_filters() {

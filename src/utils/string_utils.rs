@@ -177,6 +177,51 @@ pub fn is_js_whitespace(ch: char) -> bool {
     (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}'
 }
 
+/// L1 (`JS string trim`). Maps to: ECMAScript RegExp `\s` written as the
+/// inside of a Rust `regex` character class, so a pattern can say `[^…]` or
+/// `[…"']` the way the JS source does. It is the set of [`is_js_whitespace`];
+/// Rust's own `\s` is Unicode White_Space (NEL in, BOM out) and must not stand
+/// in for JS `\s`.
+pub const JS_WHITESPACE_CLASS: &str = r"\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
+
+/// L1 (`JS string replace`). Maps to: ECMAScript
+/// `String.prototype.replaceAll(searchValue, replaceValue)` with a string for
+/// both, a language built-in with no CC file. Unlike `str::replace`, the
+/// replacement goes through GetSubstitution (ECMA-262 §22.1.3.19.1), which
+/// for a string search has no captures: `$$` is `$`, `$&` the match,
+/// `` $` `` the text before it and `$'` the text after it, and any other
+/// `$` stays as written. Matches are found left to right without overlap, as
+/// JS does; `search_value` must not be empty (JS then matches at every code
+/// unit, `str::match_indices` at every character).
+pub fn js_replace_all(s: &str, search_value: &str, replace_value: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut end_of_last_match = 0;
+    for (position, matched) in s.match_indices(search_value) {
+        result.push_str(&s[end_of_last_match..position]);
+        let mut rest = replace_value;
+        while let Some(dollar) = rest.find('$') {
+            result.push_str(&rest[..dollar]);
+            let after = &rest[dollar + 1..];
+            match after.as_bytes().first() {
+                Some(b'$') => result.push('$'),
+                Some(b'&') => result.push_str(matched),
+                Some(b'`') => result.push_str(&s[..position]),
+                Some(b'\'') => result.push_str(&s[position + matched.len()..]),
+                _ => {
+                    result.push('$');
+                    rest = after;
+                    continue;
+                }
+            }
+            rest = &after[1..];
+        }
+        result.push_str(rest);
+        end_of_last_match = position + matched.len();
+    }
+    result.push_str(&s[end_of_last_match..]);
+    result
+}
+
 /// L1 (`JS number parsing`). Maps to: ECMAScript `parseInt(string, radix)`
 /// (ECMA-262 §19.2.5), a language built-in with no CC file; this function is
 /// its Rust representation. CC's `parseInt(x, r)` is `js_parse_int(x, Some(r))`

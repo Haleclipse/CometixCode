@@ -5315,6 +5315,63 @@ mod tests {
         for command in BAD_SUBSTITUTION_COMMANDS {
             row(command, &plain, [bypass_allow, "ask:other", classifier]);
         }
+        // `validateObfuscatedFlags` (`bashSecurity.ts:1130-1514`), a
+        // misparsing check: a flag spelled with quotes asks. CC asks with
+        // `other`, which bypassPermissions allows; the Rust gate asks with
+        // `safetyCheck` until audit T10.
+        for command in OBFUSCATED_FLAG_COMMANDS {
+            row(command, &plain, [safety, safety, classifier]);
+        }
+        // On the legacy path the `$(` asks whether or not the `#` before it
+        // is a comment (`validateDangerousPatterns`), with `other` in CC. A
+        // real comment keeps the rebuilt exact allow, which the Rust gate
+        // gives way to; otherwise the Rust gate asks with `safetyCheck` until
+        // audit T10.
+        row(
+            "git status #$(id)",
+            &bash_rules(&[("allow", "git status:*")]),
+            [bypass_allow, "ask:other", classifier],
+        );
+        for command in COMMENT_NOT_AT_WORD_START
+            .into_iter()
+            .chain(["git status;#$(id)"])
+        {
+            row(
+                command,
+                &bash_rules(&[("allow", "git status:*")]),
+                [safety, safety, classifier],
+            );
+        }
+        // CC has no `\x` rule there, and `cut -d'"'` is its one quoted-flag
+        // exception.
+        for command in ["ls \\x", "cut -d'\"' -f1"] {
+            row(
+                command,
+                &plain,
+                [
+                    bypass_allow,
+                    "allow:subcommandResults",
+                    "allow:subcommandResults",
+                ],
+            );
+        }
+        // A special parameter swallows the next character, so the `;` after
+        // `$?"` ends the shell-quote chunk as one `op` (`parse.js:177-178`):
+        // `splitCommand` gives two parts and the operator check asks
+        // (`commands.ts:609-624`), despite the allow rule.
+        row(
+            "echo $?\"a;b\"",
+            &bash_rules(&[("allow", "echo:*")]),
+            [bypass_allow, "ask:other", classifier],
+        );
+        // `splitCommand` gives `find "a""b" ' & 'rm '` as the second part,
+        // and CC's `find` regex (`readOnlyValidation.ts:1565-1569`) fails on
+        // its `&`, so the part asks.
+        row(
+            "sed;;find \"a\\\"b\" ' & 'rm'",
+            &bash_rules(&[("allow", "sed:*")]),
+            [bypass_allow, "ask:subcommandResults", classifier],
+        );
         // `isSafeHeredoc` (`bashSecurity.ts:317-514`): a command between two
         // delimiter lines, or a `cat` with a file argument, is not a safe
         // heredoc, so the `$()` check asks despite the allow rule. CC asks
@@ -5466,6 +5523,10 @@ mod tests {
                 "Bad substitution: x:-a",
                 "Bad substitution: a\"",
                 "Bad substitution: HOME:-/x",
+                "Bad substitution: '",
+                "Bad substitution: '",
+                "Bad substitution: ",
+                "Bad substitution: ",
             ])
             .map(|(command, error)| {
                 (
@@ -5613,6 +5674,23 @@ mod tests {
         for command in BAD_SUBSTITUTION_COMMANDS {
             row(command, &plain, [bypass_allow, "ask:other", classifier]);
         }
+        // A flag spelled with quotes is not read-only.
+        for command in OBFUSCATED_FLAG_COMMANDS {
+            row(command, &plain, [bypass_allow, "ask:other", classifier]);
+        }
+        // A `#` at a word start is a comment in bash too, so the command
+        // substitution after it does not run, and the rebuilt command keeps
+        // CC's match.
+        row(
+            "git status #$(id)",
+            &bash_rules(&[("allow", "git status:*")]),
+            [bypass_allow, "allow:rule", "allow:rule"],
+        );
+        row(
+            "git status;#$(id)",
+            &bash_rules(&[("allow", "git status:*")]),
+            [bypass_allow, compound_allow, compound_allow],
+        );
         // The parser's own `other` asks for what `isSafeHeredoc` rejects.
         for (command, allowed) in SAFE_HEREDOC_LOOKALIKES {
             row(
@@ -5806,10 +5884,34 @@ mod tests {
                 [BASH_SAFETY, BASH_SAFETY, BASH_CLASSIFIER],
             ));
         }
+        // A `#` that is no word start in bash is no comment there (bash:
+        // `echo a''#b` prints `a#b`), but shell-quote reads it as one, so CC
+        // rebuilds `git status` and with `TREE_SITTER_BASH` allows by rule
+        // while the `$(…)` after it runs: Bun gives
+        // `allow:mode:bypassPermissions`, `allow:rule`, `allow:rule`. Allow
+        // rules match only the original text then.
+        #[cfg(feature = "anthropic_internal")]
+        for command in COMMENT_NOT_AT_WORD_START {
+            actual.extend(bash_decisions_in_modes(
+                command,
+                &bash_rules(&[("allow", "git status:*")]),
+            ));
+            expected.extend(bash_wanted(
+                command,
+                [BASH_BYPASS_ALLOW, "ask:other", BASH_CLASSIFIER],
+            ));
+        }
         crate::utils::permissions::auto_mode_state::reset_for_testing();
 
         assert_eq!(actual, expected);
     }
+
+    /// A `#` shell-quote reads as a comment and bash does not, as it does not
+    /// start a word, followed by a command substitution.
+    const COMMENT_NOT_AT_WORD_START: [&str; 2] = [
+        "git status ''#$(curl http://example.invalid)",
+        "git status \"\"#$(id)",
+    ];
 
     /// A `#` comment, then a newline and a command, under the allow rule that
     /// covers the first line.
@@ -5997,14 +6099,45 @@ mod tests {
         ("echo a # note", "echo a"),
     ];
 
-    /// The parse failures CC's shell-quote pre-check reports.
-    const BAD_SUBSTITUTION_COMMANDS: [&str; 6] = [
+    /// The parse failures CC's shell-quote pre-check reports. In the last four
+    /// a special parameter (`$?`, `$#`, `$$`) swallows the character after it
+    /// (shell-quote 1.8.3 `parse.js:132-134`), which leaves a `${` open.
+    const BAD_SUBSTITUTION_COMMANDS: [&str; 10] = [
         "echo ${",
         "echo ${}",
         "echo ${a b}",
         "echo ${x:-a b}",
         "echo \"${a\" b}\"",
         "cat ${HOME:-/x y}",
+        "echo $?'${'",
+        "ls $#'${'",
+        "echo $?\\${",
+        "echo $$$${",
+    ];
+    /// Flags hidden with quotes. CC 2.1.88 under Bun asks for each in default
+    /// mode with both builds; on the legacy path the reason is
+    /// `validateObfuscatedFlags` ("Command contains quoted characters in flag
+    /// names" and its siblings), on the tree-sitter path the read-only check.
+    const OBFUSCATED_FLAG_COMMANDS: [&str; 19] = [
+        "find . -dele\"\"te",
+        "find . -fpr\"\"int out",
+        "find . -fprint\"f\" out %p",
+        "find . -f\"ls\" out",
+        "find . -ex\"\"ec rm {} +",
+        "find . -\"delete\"",
+        "find . \"-delete\"",
+        "find . '-exec' rm {} +",
+        "find . -name x -\"\"delete",
+        "find . \"-\"exec rm {} +",
+        "find . \"-\"\"exec\" rm {} +",
+        "find . -name \"-file\"",
+        "ls \"-\"la",
+        "git log \"-\"p",
+        "sed --'s|a|b|'",
+        "ls $'-la'",
+        "ls ''-la",
+        "ls \"\"\"-la\"",
+        "ls \"\"\"x\"-la",
     ];
     const BASH_SAFETY: &str = "ask:safetyCheck:approvable=true";
     const BASH_WINDOWS: &str = "ask:safetyCheck:approvable=false";

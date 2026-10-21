@@ -10,10 +10,18 @@ fn quote_with_eval_stdin_redirect(command: &str) -> String {
     format!("{} < /dev/null", single_quote_for_eval(command))
 }
 
+/// Maps to: CC `bashPipeCommand.ts:247-249` `containsControlStructure`. A JS
+/// regex run with `regress`, so `\b` is ASCII (`éfor` has a boundary before
+/// `f`) and `\s` is JS whitespace (BOM in, NEL out); Rust `regex` would use
+/// Unicode for both. Without the `u` flag JS matches code units, and no part
+/// of the pattern can match half of a surrogate pair.
 fn contains_control_structure(command: &str) -> bool {
-    regex::Regex::new(r"\b(?:for|while|until|if|case|select)\s")
-        .expect("valid Bash control-structure regex")
-        .is_match(command)
+    static CONTROL_STRUCTURE: std::sync::LazyLock<regress::Regex> =
+        std::sync::LazyLock::new(|| {
+            regress::Regex::new(r"\b(for|while|until|if|case|select)\s")
+                .expect("valid Bash control-structure regex")
+        });
+    CONTROL_STRUCTURE.find(command).is_some()
 }
 
 fn join_continuation_lines(command: &str) -> String {
@@ -125,10 +133,10 @@ fn build_command_parts(
 
 /// Maps to CC `rearrangePipeCommand(command)`.
 ///
-/// CC tokenizes and rebuilds the eligible simple-pipeline branch with
-/// `shell-quote`. Rust preserves the same raw shell text and inserts the same
-/// redirect immediately before the first unquoted pipe. All source fallback
-/// conditions use CC's own `eval '<command>' < /dev/null` safe branch.
+/// Maps to: CC `bashPipeCommand.ts:14-100`. The eligible simple pipeline is
+/// rebuilt from shell-quote words, with `< /dev/null` before the first `|`;
+/// every fallback is CC's `eval '<command>' < /dev/null`. The `$NAME` check
+/// (`:30`) has ASCII classes only, the same in Rust `regex` as in JS.
 pub fn rearrange_pipe_command(command: &str) -> String {
     if command.contains('`')
         || command.contains("$(")
@@ -144,7 +152,7 @@ pub fn rearrange_pipe_command(command: &str) -> String {
     if joined.contains('\n') || super::shell_quote::has_shell_quote_single_quote_bug(&joined) {
         return quote_with_eval_stdin_redirect(command);
     }
-    let Ok(parsed) = super::shell_quote::try_parse_shell_command(&joined) else {
+    let Ok(parsed) = super::shell_quote::try_parse_shell_command(&joined, None) else {
         return quote_with_eval_stdin_redirect(command);
     };
     if super::shell_quote::has_malformed_tokens(&joined, &parsed) {
@@ -208,6 +216,37 @@ mod tests {
                 "'echo \\{hi\\:hi\\;evil\\} < /dev/null | cat'",
             ),
             ("printf \"a|b\" | cat", "'printf a\\|b < /dev/null | cat'"),
+            // shell-quote without an env expands `$?` to `''` (CC
+            // `bashPipeCommand.ts:64` passes none; `$?` escapes the `$NAME`
+            // check at `:30`).
+            ("echo $? | cat", "'echo '\"'\"''\"'\"' < /dev/null | cat'"),
+            // `containsControlStructure` (`:247-249`) is a JS regex: `\b` is
+            // ASCII (`é` is no word character) and `\s` is JS whitespace (BOM
+            // and NBSP in, NEL out).
+            (
+                "echo \u{e9}for x | rm -rf a#b",
+                "'echo \u{e9}for x | rm -rf a#b' < /dev/null",
+            ),
+            (
+                "echo \u{f1}while x | cat",
+                "'echo \u{f1}while x | cat' < /dev/null",
+            ),
+            (
+                "echo for\u{feff}x | grep a#b",
+                "'echo for\u{feff}x | grep a#b' < /dev/null",
+            ),
+            (
+                "echo case\u{a0}x | cat",
+                "'echo case\u{a0}x | cat' < /dev/null",
+            ),
+            (
+                "echo for\u{85}x | grep a#b",
+                "'echo for\u{85}x < /dev/null | grep a'",
+            ),
+            ("echo _for x | cat", "'echo _for x < /dev/null | cat'"),
+            ("echo 1if x | cat", "'echo 1if x < /dev/null | cat'"),
+            ("echo if\tx | cat", "'echo if\tx | cat' < /dev/null"),
+            ("echo -select x | cat", "'echo -select x | cat' < /dev/null"),
         ] {
             assert_eq!(
                 rearrange_pipe_command(command),

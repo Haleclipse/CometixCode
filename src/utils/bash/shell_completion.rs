@@ -97,13 +97,15 @@ fn parse_input_context(input: &str, cursor_offset: usize) -> InputContext {
         };
     }
 
-    let Ok(tokens) = try_parse_shell_command(before_cursor) else {
+    let Ok(tokens) = try_parse_shell_command(before_cursor, None) else {
+        // CC `:93-98`: `split(/\s+/)`, JS `\s`; one token means no JS
+        // whitespace at all, which also rules out a space.
         let prefix = before_cursor
-            .split(char::is_whitespace)
+            .split(crate::utils::string_utils::is_js_whitespace)
             .next_back()
             .unwrap_or_default()
             .to_string();
-        let first_token = !before_cursor.contains(char::is_whitespace);
+        let first_token = !before_cursor.contains(crate::utils::string_utils::is_js_whitespace);
         return InputContext {
             completion_type: if first_token {
                 ShellCompletionType::Command
@@ -120,7 +122,8 @@ fn parse_input_context(input: &str, cursor_offset: usize) -> InputContext {
             completion_type: ShellCompletionType::Command,
         };
     };
-    if before_cursor.ends_with(char::is_whitespace) {
+    // CC `:115` `beforeCursor.endsWith(' ')`.
+    if before_cursor.ends_with(' ') {
         return InputContext {
             prefix: String::new(),
             completion_type: ShellCompletionType::File,

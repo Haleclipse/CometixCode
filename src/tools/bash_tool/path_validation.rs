@@ -768,9 +768,12 @@ pub fn check_path_command(
     }
 }
 
-/// Maps to CC local `parseCommandArguments(cmd)`.
+/// Maps to CC local `parseCommandArguments(cmd)` (`pathValidation.ts:791-817`).
 pub fn parse_command_arguments(command: &str) -> Vec<String> {
-    let Ok(arguments) = crate::utils::bash::shell_quote::try_parse_shell_command(command) else {
+    let Ok(arguments) = crate::utils::bash::shell_quote::try_parse_shell_command(
+        command,
+        Some(&|env: &str| Some(format!("${env}"))),
+    ) else {
         return Vec::new();
     };
     arguments
