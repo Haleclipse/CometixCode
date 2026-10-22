@@ -6,12 +6,10 @@
 //! `isCommandSafeViaFlagParsing` (:1246) on shell-quote words against the
 //! per-flag `COMMAND_ALLOWLIST` (:128, with the shared maps of
 //! `utils/shell/readOnlyCommandValidation.ts`), then the
-//! `READONLY_COMMAND_REGEXES` (:1509) on the command text. The `cd`, `ls`
-//! and `find` regexes are CC's; the other regex entries are still decided on
-//! shell-quote words (`regex_allowlist_command`).
+//! `READONLY_COMMAND_REGEXES` (:1509), CC's ECMAScript regexes, on the
+//! command text.
 
 use crate::utils::string_utils::JsTrim;
-use regex::Regex;
 use std::sync::LazyLock;
 
 #[cfg(test)]
@@ -1103,40 +1101,13 @@ fn private_command_config(
     None
 }
 
-static HOSTNAME_READ_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^hostname(?:\s+(?:-[A-Za-z]|--[A-Za-z-]+))*\s*$")
+/// Maps to: CC `COMMAND_ALLOWLIST.hostname.regex` (`readOnlyValidation.ts:827`),
+/// which `isCommandSafeViaFlagParsing` tests on the command text once the
+/// flags pass (`:1383`): no positional argument. `regress`, so `\s` is JS
+/// whitespace (a BOM is a blank, a NEL is not).
+static HOSTNAME_READ_ONLY_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+    regress::Regex::new(r"^hostname(?:\s+(?:-[a-zA-Z]|--[a-zA-Z-]+))*\s*$")
         .expect("valid hostname read-only regex")
-});
-/// Maps to: CC `READONLY_COMMAND_REGEXES` `find` entry
-/// (`readOnlyValidation.ts:1565-1569`), tested on the command text as CC
-/// does, so an operator, substitution or brace character anywhere fails it,
-/// quoted or not, and so does a dangerous flag starting at any position.
-/// The negative lookahead makes it an ECMAScript regex (`regress`): `\s` is
-/// JS whitespace and `\b` ASCII, as in JS. Without the `u` flag JS matches
-/// code units; every class here takes both halves of a surrogate pair or
-/// neither, so matching characters gives the same answer.
-static FIND_READ_ONLY_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
-    regress::Regex::new(
-        r"^find(?:\s+(?:\\[()]|(?!-delete\b|-exec\b|-execdir\b|-ok\b|-okdir\b|-fprint0?\b|-fls\b|-fprintf\b)[^<>()$`|{}&;\n\r\s]|\s)+)?$",
-    )
-    .expect("valid find read-only regex")
-});
-/// Maps to: CC `READONLY_COMMAND_REGEXES` `cd` entry
-/// (`readOnlyValidation.ts:1561-1562`): one single-quoted, double-quoted or
-/// bare word, tested on the command text. A backslash, a quote joined to a
-/// bare word and an unterminated quote all fail it. `regress`, so `\s` is JS
-/// whitespace; the classes take both halves of a surrogate pair or neither,
-/// so matching characters answers as JS's code units do.
-static CD_READ_ONLY_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
-    regress::Regex::new(r#"^cd(?:\s+(?:'[^']*'|"[^"]*"|[^\s;|&`$(){}><#\\]+))?$"#)
-        .expect("valid cd read-only regex")
-});
-/// Maps to: CC `READONLY_COMMAND_REGEXES` `ls` entry
-/// (`readOnlyValidation.ts:1563-1564`), tested on the command text, so an
-/// operator, substitution, brace or newline character anywhere fails it,
-/// quoted or escaped. `regress` as for `cd`.
-static LS_READ_ONLY_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
-    regress::Regex::new(r"^ls(?:\s+[^<>()$`|{}&;\n\r]*)?$").expect("valid ls read-only regex")
 });
 /// Maps to: CC `isCommandReadOnly`'s git flag checks
 /// (`readOnlyValidation.ts:1726`, `:1734`, `:1744`), JS `\s`.
@@ -1148,16 +1119,22 @@ static GIT_EXEC_PATH_FLAG_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
 static GIT_CONFIG_ENV_FLAG_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
     regress::Regex::new(r"\s--config-env[\s=]").expect("valid git --config-env regex")
 });
-static ECHO_READ_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?s)^echo(?:\s+(?:'[^']*'|"[^"$<>\n\r]*"|[^|;&`$(){}><#\\!"'\s]+))*(?:\s+2>&1)?\s*$"#,
-    )
-    .expect("valid echo read-only regex")
-});
 
-/// Maps to: CC `READONLY_COMMANDS` (readOnlyValidation.ts:1432) — commands
-/// with no side-effecting flags at all; arbitrary arguments are safe once
-/// the metacharacter gate has passed.
+/// Maps to: CC `makeRegexForSafeCommand(command)`
+/// (`readOnlyValidation.ts:1422-1425`):
+/// `^<command>(?:\s|$)[^<>()$\`|{}&;\n\r]*$`, the name interpolated as is
+/// (none holds a regex metacharacter; `docker ps` keeps its literal space).
+fn make_regex_for_safe_command(command: &str) -> regress::Regex {
+    regress::Regex::new(&format!("^{command}(?:\\s|$)[^<>()$`|{{}}&;\\n\\r]*$"))
+        .expect("valid safe-command regex")
+}
+
+/// Maps to: CC `READONLY_COMMANDS` (`readOnlyValidation.ts:1432-1503`):
+/// commands with no flag that writes a file or runs a command, each given
+/// `makeRegexForSafeCommand`'s regex. CC's list starts with
+/// `...EXTERNAL_READONLY_COMMANDS` (`:1434`), which Rust keeps in
+/// `utils/shell/read_only_command_validation.rs` and chains in front where
+/// `READONLY_COMMAND_REGEXES` is built.
 const READONLY_COMMANDS: &[&str] = &[
     // Time and date
     "cal", "uptime", // File content viewing
@@ -1171,6 +1148,75 @@ const READONLY_COMMANDS: &[&str] = &[
     "true", "false", // Misc. safe commands
     "sleep", "which", "type", "expr", "test", "getconf", "seq", "tsort", "pr",
 ];
+
+/// Maps to: CC `READONLY_COMMAND_REGEXES` (`readOnlyValidation.ts:1509-1570`),
+/// entries in CC's order, each tested on the command text by
+/// `isCommandReadOnly` (`:1719-1720`), so a character an entry refuses
+/// fails it quoted or escaped, and shell-quote's reading (a comment, an
+/// unterminated quote) plays no part. They are ECMAScript regexes
+/// (`regress`): `\s`/`\S` are JS whitespace (BOM, NBSP and LS are blanks,
+/// NEL is not), `\d`, `\w` and `\b` are ASCII, `.` stops at a line
+/// terminator, and the negative lookaheads are CC's. Without the `u` flag
+/// JS matches UTF-16 code units; every class here takes both halves of a
+/// surrogate pair or neither, and `\b` counts neither half nor the whole
+/// character as a word character, so matching characters gives JS's answer.
+static READONLY_COMMAND_REGEXES: LazyLock<Vec<regress::Regex>> = LazyLock::new(|| {
+    let regex = |source: &str| regress::Regex::new(source).expect("valid read-only regex");
+    // CC `:1511`, `READONLY_COMMANDS.map(makeRegexForSafeCommand)`.
+    let mut regexes = crate::utils::shell::read_only_command_validation::EXTERNAL_READONLY_COMMANDS
+        .iter()
+        .chain(READONLY_COMMANDS)
+        .map(|command| make_regex_for_safe_command(command))
+        .collect::<Vec<_>>();
+    regexes.extend([
+        // CC `:1513-1516`: echo that runs nothing and expands no variable;
+        // newlines only in single quotes, and an optional trailing 2>&1.
+        regex(r#"^echo(?:\s+(?:'[^']*'|"[^"$<>\n\r]*"|[^|;&`$(){}><#\\!"'\s]+))*(?:\s+2>&1)?\s*$"#),
+        // CC `:1518-1520`: Claude CLI help.
+        regex(r"^claude -h$"),
+        regex(r"^claude --help$"),
+        // CC `:1525`: flags only, no input or output file.
+        regex(r"^uniq(?:\s+(?:-[a-zA-Z]+|--[a-zA-Z-]+(?:=\S+)?|-[fsw]\s+\d+))*(?:\s|$)\s*$"),
+        // CC `:1527-1529`.
+        regex(r"^pwd$"),
+        regex(r"^whoami$"),
+        // CC `:1531-1540`: version checks, exact match only; `node -v --run
+        // <task>` runs a package.json script.
+        regex(r"^node -v$"),
+        regex(r"^node --version$"),
+        regex(r"^python --version$"),
+        regex(r"^python3 --version$"),
+        // CC `:1542-1546`: bare history or a count; alias alone; arch alone
+        // or with a help flag.
+        regex(r"^history(?:\s+\d+)?\s*$"),
+        regex(r"^alias$"),
+        regex(r"^arch(?:\s+(?:--help|-h))?\s*$"),
+        // CC `:1548-1550`: `ip addr` alone; `ifconfig` alone or with an
+        // interface name that starts with a letter.
+        regex(r"^ip addr$"),
+        regex(r"^ifconfig(?:\s+[a-zA-Z][a-zA-Z0-9_-]*)?\s*$"),
+        // CC `:1552-1558`: jq with inline filters and file arguments; the
+        // lookahead refuses -f/--from-file, --rawfile, --slurpfile,
+        // --run-tests, -L/--library-path, `env` and `$ENV`, and quoted
+        // filters take no backtick.
+        regex(
+            r#"^jq(?!\s+.*(?:-f\b|--from-file|--rawfile|--slurpfile|--run-tests|-L\b|--library-path|\benv\b|\$ENV\b))(?:\s+(?:-[a-zA-Z]+|--[a-zA-Z-]+(?:=\S+)?))*(?:\s+'[^'`]*'|\s+"[^"`]*"|\s+[^-\s'"][^\s]*)+\s*$"#,
+        ),
+        // CC `:1560-1562`: cd with one single-quoted, double-quoted or bare
+        // word; a backslash, a quote joined to a bare word and an
+        // unterminated quote fail it.
+        regex(r#"^cd(?:\s+(?:'[^']*'|"[^"]*"|[^\s;|&`$(){}><#\\]+))?$"#),
+        // CC `:1563-1564`: ls; an operator, substitution, brace or newline
+        // character anywhere fails it.
+        regex(r"^ls(?:\s+[^<>()$`|{}&;\n\r]*)?$"),
+        // CC `:1565-1569`: find with escaped parentheses, refusing a
+        // dangerous flag that starts at any position.
+        regex(
+            r"^find(?:\s+(?:\\[()]|(?!-delete\b|-exec\b|-execdir\b|-ok\b|-okdir\b|-fprint0?\b|-fls\b|-fprintf\b)[^<>()$`|{}&;\n\r\s]|\s)+)?$",
+        ),
+    ]);
+    regexes
+});
 
 /// Maps to CC `isCommandSafeViaFlagParsing(...)`'s shell-quote token
 /// projection (`readOnlyValidation.ts:1250-1268`, variables kept). Compound
@@ -1329,7 +1375,7 @@ fn validate_private_allowlist_command(raw: &str, words: &[String]) -> Option<boo
     if !valid {
         return Some(false);
     }
-    if name == "hostname" && !HOSTNAME_READ_ONLY_RE.is_match(raw) {
+    if name == "hostname" && HOSTNAME_READ_ONLY_RE.find(raw).is_none() {
         return Some(false);
     }
     Some(!private_command_is_dangerous(
@@ -1337,130 +1383,6 @@ fn validate_private_allowlist_command(raw: &str, words: &[String]) -> Option<boo
         raw,
         &words[command_tokens..],
     ))
-}
-
-fn raw_make_regex_safe(command: &str, expected_name: &str) -> bool {
-    let mut parts = command.splitn(2, char::is_whitespace);
-    if parts.next() != Some(expected_name) {
-        return false;
-    }
-    !command.chars().any(|character| {
-        matches!(
-            character,
-            '<' | '>' | '(' | ')' | '$' | '`' | '|' | '{' | '}' | '&' | ';' | '\n' | '\r'
-        )
-    })
-}
-
-fn uniq_regex_safe(args: &[&str]) -> bool {
-    let mut index = 0usize;
-    while index < args.len() {
-        let token = args[index];
-        let short_letters = token.starts_with('-')
-            && !token.starts_with("--")
-            && token.len() > 1
-            && token[1..].bytes().all(|byte| byte.is_ascii_alphabetic());
-        let long = token.starts_with("--")
-            && token.len() > 2
-            && token[2..].split_once('=').map_or(
-                token[2..]
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphabetic() || byte == b'-'),
-                |(flag, value)| {
-                    !value.is_empty()
-                        && flag
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
-                },
-            );
-        if !short_letters && !long {
-            return false;
-        }
-        if matches!(token, "-f" | "-s" | "-w")
-            && args.get(index + 1).is_some_and(|value| {
-                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        {
-            index += 2;
-        } else {
-            index += 1;
-        }
-    }
-    true
-}
-
-/// The `READONLY_COMMAND_REGEXES` entries (`readOnlyValidation.ts:1509-1570`)
-/// other than `cd`, `ls` and `find`, still decided on shell-quote words
-/// rather than CC's regex on the command text: a command whose words do not
-/// parse, or hold an operator or comment, matches none of them. The
-/// differences from CC are listed in `docs/BASH_LEGACY_GATE_T10.md`, in the
-/// read-only survey of the T10a-4 section.
-fn regex_allowlist_command(raw: &str) -> bool {
-    let Some(words) = parse_read_only_words(raw) else {
-        return false;
-    };
-    let Some((first, rest)) = words.split_first() else {
-        return false;
-    };
-    let first = first.as_str();
-    let rest = rest.iter().map(String::as_str).collect::<Vec<_>>();
-    let rest = rest.as_slice();
-    for external in ["docker ps", "docker images"] {
-        if (raw == external || raw.starts_with(&format!("{external} ")))
-            && !raw.chars().any(|character| {
-                matches!(
-                    character,
-                    '<' | '>' | '(' | ')' | '$' | '`' | '|' | '{' | '}' | '&' | ';' | '\n' | '\r'
-                )
-            })
-        {
-            return true;
-        }
-    }
-    if READONLY_COMMANDS.contains(&first) {
-        return raw_make_regex_safe(raw, first);
-    }
-    match first {
-        "echo" => ECHO_READ_ONLY_RE.is_match(raw),
-        "claude" => matches!(raw.trim(), "claude -h" | "claude --help"),
-        "uniq" => uniq_regex_safe(rest),
-        "pwd" | "whoami" | "alias" => rest.is_empty(),
-        "node" => matches!(rest, ["-v"] | ["--version"]),
-        "python" | "python3" => rest == ["--version"],
-        "history" => {
-            rest.is_empty()
-                || matches!(rest, [value] if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-        }
-        "arch" => rest.is_empty() || matches!(rest, ["-h"] | ["--help"]),
-        "ip" => rest == ["addr"],
-        "ifconfig" => {
-            rest.is_empty()
-                || matches!(rest, [name] if name.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic())
-                    && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
-        }
-        "jq" => {
-            !rest.is_empty()
-                && rest.iter().any(|argument| !argument.starts_with('-'))
-                && !rest.iter().any(|argument| {
-                    matches!(
-                        *argument,
-                        "-f" | "--from-file"
-                            | "--rawfile"
-                            | "--slurpfile"
-                            | "--run-tests"
-                            | "-L"
-                            | "--library-path"
-                            | "env"
-                    ) || argument.starts_with("--from-file=")
-                        || argument.starts_with("--rawfile=")
-                        || argument.starts_with("--slurpfile=")
-                        || argument.starts_with("--library-path=")
-                        || argument.contains("$ENV")
-                })
-                && !raw.contains('`')
-        }
-        _ => false,
-    }
 }
 
 /// Maps to: CC `isCommandSafeViaFlagParsing(command)`
@@ -1500,8 +1422,9 @@ fn is_command_safe_via_flag_parsing(command: &str) -> bool {
             }
         }
     };
-    // CC `:1386-1396`, for every map. Only `hostname` has a `regex`, which
-    // admits neither a backtick nor a newline.
+    // CC `:1386-1396` skips both checks for a map with a `regex`. Only
+    // `hostname` has one, and it admits no backtick, so the backtick check
+    // can run for every map; the newline check is for `rg` and `grep` only.
     valid
         && !command.contains('`')
         && !(matches!(name.as_str(), "rg" | "grep") && command.contains(['\n', '\r']))
@@ -1511,10 +1434,9 @@ fn is_command_safe_via_flag_parsing(command: &str) -> bool {
 /// as the loop of `isCommandReadOnly` tests it (`:1719-1720`): does any
 /// entry match the command text.
 fn matches_read_only_command_regexes(command: &str) -> bool {
-    CD_READ_ONLY_RE.find(command).is_some()
-        || LS_READ_ONLY_RE.find(command).is_some()
-        || FIND_READ_ONLY_RE.find(command).is_some()
-        || regex_allowlist_command(command)
+    READONLY_COMMAND_REGEXES
+        .iter()
+        .any(|regex| regex.find(command).is_some())
 }
 
 /// Maps to: CC `isCommandReadOnly(command)` (`readOnlyValidation.ts:1678-1752`).
@@ -1894,6 +1816,442 @@ mod tests {
         ];
         assert_eq!(
             cases.map(|(command, _)| (command, is_command_read_only(command))),
+            cases
+        );
+    }
+
+    /// `makeRegexForSafeCommand` (`readOnlyValidation.ts:1422-1425`) gives
+    /// each of `READONLY_COMMANDS` (`:1432-1503`, `docker ps` and
+    /// `docker images` from `EXTERNAL_READONLY_COMMANDS` included) the regex
+    /// `^<name>(?:\s|$)[^<>()$\`|{}&;\n\r]*$`, tested on the command text. The
+    /// name is followed by JS whitespace (NBSP, BOM, LS and a newline count,
+    /// NEL does not) or the end; the rest may hold anything but those
+    /// characters, quoted or not, so shell-quote's comment does not stop it
+    /// (`cat a#b`, `wc -l # c`), while a quote joined to the name does. Every
+    /// one of the 48 names has a row. Expected values are CC 2.1.88's
+    /// module-private `isCommandReadOnly` under Bun, exported at load time by
+    /// a Bun plugin.
+    #[test]
+    fn readonly_commands_regexes_match_official() {
+        let cases = [
+            ("cat", true),
+            ("cat a", true),
+            ("cat a#b", true),
+            ("cat a #b", true),
+            ("head \"a\\\"#c", true),
+            ("wc -l # c", true),
+            ("cat\u{a0}a", true),
+            ("cat\u{feff}a", true),
+            ("cat\u{85}a", false),
+            ("cat \u{85}", true),
+            ("cat\ta", true),
+            ("cat\na", true),
+            ("catx", false),
+            ("cat'' a", false),
+            ("c'a't x", false),
+            ("cat 'a;b'", false),
+            ("cat a\u{2028}b", true),
+            ("cat a|b", false),
+            ("cat {a}", false),
+            ("cat \\(", false),
+            ("cat a\rb", false),
+            ("true", true),
+            ("false x", true),
+            ("sleep 1", true),
+            ("readlink -f x", true),
+            ("pr -n", true),
+            ("tsort", true),
+            ("numfmt 1", true),
+            ("stat\u{2028}x", true),
+            ("nl\u{3000}x", true),
+            ("uname -a", true),
+            ("id -u", true),
+            ("diff a b", true),
+            ("expr 1 + 1", true),
+            ("test -f x", true),
+            ("which ls", true),
+            ("type ls", true),
+            ("getconf PATH", true),
+            ("seq 1 3", true),
+            ("cmp a b", true),
+            ("comm a b", true),
+            ("fmt x", true),
+            ("tac x", true),
+            ("rev x", true),
+            ("fold x", true),
+            ("expand x", true),
+            ("unexpand x", true),
+            ("column x", true),
+            ("paste a b", true),
+            ("tr a b", true),
+            ("cut -f1", true),
+            ("basename x", true),
+            ("dirname x", true),
+            ("realpath x", true),
+            ("du -sh", true),
+            ("df -h", true),
+            ("free", true),
+            ("locale", true),
+            ("groups", true),
+            ("nproc", true),
+            ("cal", true),
+            ("uptime", true),
+            ("tail -n 1 f", true),
+            ("strings f", true),
+            ("hexdump f", true),
+            ("od f", true),
+            ("cat \"a b\" #c", true),
+            ("cat 'x'#y", true),
+            ("cat x\\#y", true),
+            ("cat ~/x #c", true),
+            ("uptime#", false),
+            ("cat -n \"a\\\"", true),
+            ("docker ps", true),
+            ("docker ps -a", true),
+            ("docker ps\t-a", true),
+            ("docker ps #x", true),
+            ("docker  ps", false),
+            ("docker images", true),
+            ("docker images\u{a0}x", true),
+            ("docker ps --format '{{.ID}}'", false),
+            ("docker psx", false),
+            ("docker ps\u{85}", false),
+            ("docker images\u{feff}-a", true),
+            ("docker images a#b", true),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_command_read_only(command))),
+            cases
+        );
+    }
+
+    /// CC's `echo` entry (`readOnlyValidation.ts:1516`), tested on the command
+    /// text with JS `\s`: a BOM or NBSP separates words and NEL does not, so
+    /// `echo "a;b"<NEL>` fails (NEL is neither a separator nor allowed after a
+    /// quoted word) and `echo a<NEL>` passes (NEL is part of the bare word).
+    /// Expected values as for `readonly_commands_regexes_match_official`.
+    #[test]
+    fn echo_regex_matches_official() {
+        let cases = [
+            ("echo", true),
+            ("echo hi", true),
+            ("echo 'a b'", true),
+            ("echo \"a b\"", true),
+            ("echo \"a;b\"\u{85}", false),
+            ("echo\u{feff}a", true),
+            ("echo a\u{85}", true),
+            ("echo\u{a0}a", true),
+            ("echo a #b", false),
+            ("echo a#b", false),
+            ("echo 'a\nb'", true),
+            ("echo \"a\nb\"", false),
+            ("echo a\t2>&1", true),
+            ("echo !x", false),
+            ("echo a\\b", false),
+            ("echo \"a\"b", false),
+            ("echo \u{2028}a", true),
+            ("echo \"a\u{85}\"", true),
+            ("echo 'a'\u{feff}", true),
+            ("echo \"x\"\u{feff}'y'", true),
+            ("echo a\u{85}b", true),
+            ("echo \"a\"\u{85}b", false),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_command_read_only(command))),
+            cases
+        );
+    }
+
+    /// CC's `^claude -h$` and `^claude --help$` (`readOnlyValidation.ts:1519-1520`):
+    /// one literal space, and only the JS trim of `isCommandReadOnly` comes
+    /// off the ends, which leaves NEL and takes BOM. Expected values as for
+    /// `readonly_commands_regexes_match_official`.
+    #[test]
+    fn claude_help_regexes_match_official() {
+        let cases = [
+            ("claude -h", true),
+            ("claude --help", true),
+            ("claude -h\u{85}", false),
+            ("claude  -h", false),
+            ("claude -h\u{feff}", true),
+            ("claude -hx", false),
+            ("claude\t-h", false),
+            ("claude --help\u{85}", false),
+            ("'claude' -h", false),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_command_read_only(command))),
+            cases
+        );
+    }
+
+    /// CC's `uniq` entry (`readOnlyValidation.ts:1525`): flags only, on the
+    /// command text. A quote in a flag (`-'c'`, `"-c"`) or an unterminated
+    /// quote fails it, which shell-quote words would hide; `\S` and `\s` are
+    /// JS's. Expected values as for `readonly_commands_regexes_match_official`.
+    #[test]
+    fn uniq_regex_matches_official() {
+        let cases = [
+            ("uniq", true),
+            ("uniq -c", true),
+            ("uniq -f 1", true),
+            ("uniq -f\t1", true),
+            ("uniq --skip-fields=1", true),
+            ("uniq -c file", false),
+            ("uniq \"", false),
+            ("uniq -'c'", false),
+            ("uniq -c #x", false),
+            ("uniq -c\u{feff}", true),
+            ("uniq -c\u{85}", false),
+            ("uniq --a=b c", false),
+            ("uniq -s 2 -w 3", true),
+            ("uniq -f", true),
+            ("uniq -f a", false),
+            ("uniq\u{feff}-c", true),
+            ("uniq -f\u{85}1", false),
+            ("uniq --skip-chars=\u{85}", true),
+            ("uniq \"-c\"", false),
+            ("uniq -c \u{85}", false),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_command_read_only(command))),
+            cases
+        );
+    }
+
+    /// CC's `^pwd$`, `^whoami$` and `^alias$` (`readOnlyValidation.ts:1528-1529`,
+    /// `:1545`): the whole text, so a quoted name or a stray quote fails.
+    /// Expected values as for `readonly_commands_regexes_match_official`.
+    #[test]
+    fn pwd_whoami_alias_regexes_match_official() {
+        let cases = [
+            ("pwd", true),
+            ("pwd \"", false),
+            ("\"pwd\"", false),
+            ("p''wd", false),
+            ("pwd ''", false),
+            ("whoami", true),
+            ("whoami\u{85}", false),
+            ("'whoami'", false),
+            ("alias", true),
+            ("alias x", false),
+            ("alias '", false),
+            ("pwd #x", false),
+            ("whoami\\", false),
+            ("pwd\u{feff}", true),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_command_read_only(command))),
+            cases
+        );
+    }
+
+    /// CC's `^node -v$`, `^node --version$`, `^python --version$` and
+    /// `^python3 --version$` (`readOnlyValidation.ts:1537-1540`): one literal
+    /// space and nothing else. Expected values as for
+    /// `readonly_commands_regexes_match_official`.
+    #[test]
+    fn node_python_version_regexes_match_official() {
+        let cases = [
+            ("node -v", true),
+            ("node --version", true),
+            ("node -v --run x", false),
+            ("\"node\" -v", false),
+            ("node '-v'", false),
+            ("python --version", true),
+            ("python3 --version", true),
+            ("python3 --version '", false),
+            ("python -V", false),
+            ("node\t-v", false),
+            ("node\u{a0}-v", false),
+            ("python3  --version", false),
+            ("node -v\u{85}", false),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_command_read_only(command))),
+            cases
+        );
+    }
+
+    /// CC's `history`, `arch`, `ip addr` and `ifconfig` entries
+    /// (`readOnlyValidation.ts:1544`, `:1546`, `:1549-1550`), anchored on the
+    /// command text: `ip addr` takes one literal space, the others JS `\s`; a
+    /// quoted argument fails. Expected values as for
+    /// `readonly_commands_regexes_match_official`.
+    #[test]
+    fn history_arch_ip_ifconfig_regexes_match_official() {
+        let cases = [
+            ("history", true),
+            ("history 5", true),
+            ("history '5'", false),
+            ("history\t5", true),
+            ("history 5 6", false),
+            ("history -c", false),
+            ("history 5\u{85}", false),
+            ("history\u{feff}5", true),
+            ("arch", true),
+            ("arch -h", true),
+            ("arch --help", true),
+            ("arch '-h'", false),
+            ("arch\u{a0}-h", true),
+            ("arch -x", false),
+            ("arch -h\u{85}", false),
+            ("ip addr", true),
+            ("ip  addr", false),
+            ("ip addr '", false),
+            ("ip 'addr'", false),
+            ("ip\taddr", false),
+            ("ip addr show", false),
+            ("ip addr\u{85}", false),
+            ("ifconfig", true),
+            ("ifconfig en0", true),
+            ("ifconfig 'en0'", false),
+            ("ifconfig'", false),
+            ("ifconfig 0en", false),
+            ("ifconfig en0 up", false),
+            ("ifconfig en_0-1", true),
+            ("ifconfig\ten0", true),
+            ("ifconfig \"a\\\"b\"", false),
+            ("ifconfig en0\u{85}", false),
+            ("ifconfig\u{feff}en0", true),
+            ("ifconfig en0 #x", false),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_command_read_only(command))),
+            cases
+        );
+    }
+
+    /// CC's `jq` entry (`readOnlyValidation.ts:1558`) on the command text. The
+    /// negative lookahead refuses `-f`, `-L`, `env` and `$ENV` with `\b`
+    /// anywhere after the first blank, quoted or inside a word (`'.a -f'`,
+    /// `file-f`, `'.env'`), but its `.` stops at a line terminator, so a
+    /// `-f` after a newline, CR, LS or PS inside quotes passes. The bare-word
+    /// branch admits a backtick (``jq `x` ``), which the whole-command
+    /// validators refuse first. `\b` is ASCII and `\s`/`\S` are JS's.
+    /// Expected values as for `readonly_commands_regexes_match_official`.
+    #[test]
+    fn jq_regex_matches_official() {
+        let cases = [
+            ("jq . f", true),
+            ("jq '.a' f.json", true),
+            ("jq -r '.a' f", true),
+            ("jq -f x", false),
+            ("jq '.a -f'", false),
+            ("jq '.x | env'", false),
+            ("jq '.a' file-f", false),
+            ("jq -L x .", false),
+            ("jq --arg x y .", true),
+            ("jq \"a\\\"", true),
+            ("jq\"\" \"{a}\" 2", false),
+            ("jq -h '.foo | .bar'\u{85}", false),
+            ("jq .a #c", true),
+            ("jq . a#b", true),
+            ("jq '.a\u{2028}-f' x", true),
+            ("jq 'a\n-f' x", true),
+            ("jq '$ENV.x'", false),
+            ("jq -r", false),
+            ("jq `x`", true),
+            ("jq '.a`'", false),
+            ("jq --slurpfile a b .", false),
+            ("jq --rawfile=x .", false),
+            ("jq -nr env", false),
+            ("jq -n 'environment'", true),
+            ("jq -n '.env'", false),
+            ("jq\u{a0}.", true),
+            ("jq -e\u{85} .", false),
+            ("jq '.a'\u{85}", false),
+            ("jq . -", false),
+            ("jq --from-file=x .", false),
+            ("jq . --run-tests", false),
+            ("jq '.[] | .name' f", true),
+            ("jq \".\" f", true),
+            ("jq '.' 'f'", true),
+            ("jq -r '.a'f", false),
+            ("jq -Lx .", true),
+            ("jq '.a-L' f", false),
+            ("jq '.a' f\u{feff}", true),
+            ("jq \u{feff}.", true),
+            ("jq . -f x", false),
+            ("jq '.a\u{2029}-f' x", true),
+            ("jq '.a\r-f' x", true),
+            ("jq '.a' f\t-f", false),
+            ("jq -n \"\\$ENV\"", false),
+            ("jq '.a' f-L", false),
+            ("jq '.a' f --library-path", false),
+            ("jq .\u{2029}-f x", false),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_command_read_only(command))),
+            cases
+        );
+    }
+
+    /// The `hostname` map's `regex` (`readOnlyValidation.ts:827`), which
+    /// `isCommandSafeViaFlagParsing` tests on the command text after the
+    /// flags pass (`:1383`): JS `\s`, so a BOM, LS or NBSP is a blank and a
+    /// NEL is not, and a positional NEL word fails it. Expected values as for
+    /// `readonly_commands_regexes_match_official`.
+    #[test]
+    fn hostname_regex_matches_official() {
+        let cases = [
+            ("hostname", true),
+            ("hostname -f", true),
+            ("hostname\u{feff}-f", true),
+            ("hostname -f\u{feff}", true),
+            ("hostname -f \u{85}", false),
+            ("hostname -f\u{85}", false),
+            ("hostname foo", false),
+            ("hostname -fs", false),
+            ("hostname --fqdn", true),
+            ("hostname -f \u{2028}", true),
+            ("hostname -f\u{a0}-s", true),
+            ("hostname\t-i", true),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_command_read_only(command))),
+            cases
+        );
+    }
+
+    /// The same regexes under `checkReadOnlyConstraints`
+    /// (`readOnlyValidation.ts:1876-1990`), which runs the whole-command
+    /// validators and `splitCommand_DEPRECATED` first. `cat a#b` (mid-word
+    /// `#`), `cat<BOM>a` (Unicode whitespace) and ``jq `x` `` (backticks)
+    /// match their regexes but the validators ask; `cat a #b` and `wc -l # c`
+    /// split off the comment as a subcommand of its own, which no entry
+    /// matches. `claude  -h`, `ip  addr` and `node<TAB>-v` match nothing as
+    /// written, but the subcommand is rebuilt with one space. `head "a\"#c`
+    /// splits to `head "a""#c`, which the `head` regex matches; bash rejects
+    /// the unterminated quote and runs nothing. Expected values are CC
+    /// 2.1.88's `checkReadOnlyConstraints({ command }, commandHasAnyCd(command))`
+    /// under Bun (`allow` is `true`).
+    #[test]
+    fn read_only_regexes_through_check_read_only_constraints_match_official() {
+        let cases = [
+            ("head \"a\\\"#c", true),
+            ("wc \"a\\\"#c", true),
+            ("diff  ~/x \"a\\\"#c", true),
+            ("cat a#b", false),
+            ("cat a #b", false),
+            ("wc -l # c", false),
+            ("jq .a #c", false),
+            ("jq `x`", false),
+            ("docker ps\t-a", true),
+            ("claude  -h", true),
+            ("ip  addr", true),
+            ("echo a\\b", true),
+            ("node\t-v", true),
+            ("cat\u{feff}a", false),
+            ("echo \"a;b\"\u{85}", false),
+            ("uniq -'c'", false),
+            ("jq '.a -f'", false),
+            ("pwd \"", false),
+            ("hostname -f \u{85}", false),
+        ];
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            cases.map(|(command, _)| (command, check_read_only_constraints(command, &cwd))),
             cases
         );
     }
