@@ -62,6 +62,10 @@ pub enum ParseForSecurityResult {
     TooComplex {
         reason: String,
         node_type: Option<String>,
+        /// Rust-only: the walk stopped at [`MAX_WALK_DEPTH`], a bound CC does
+        /// not have. The permission check then also matches deny and ask
+        /// rules per legacy segment (`bash_permissions.rs#ast_security_result`).
+        walk_depth_exceeded: bool,
     },
 }
 
@@ -433,6 +437,78 @@ fn too_complex(node: Node<'_>, reason: impl Into<String>) -> ParseForSecurityRes
     ParseForSecurityResult::TooComplex {
         reason: reason.into(),
         node_type: Some(node.kind().to_string()),
+        walk_depth_exceeded: false,
+    }
+}
+
+/// Maps to CC `parseForSecurityFromAst`'s `PARSE_ABORTED` result
+/// (`ast.ts:444-457`); `walk_depth_exceeded` marks the one that ends a walk
+/// at [`MAX_WALK_DEPTH`].
+fn parse_aborted(walk_depth_exceeded: bool) -> ParseForSecurityResult {
+    ParseForSecurityResult::TooComplex {
+        reason: "Parser aborted (timeout or resource limit)".to_string(),
+        node_type: Some("PARSE_ABORT".to_string()),
+        walk_depth_exceeded,
+    }
+}
+
+/// DEVIATION: a bound on the depth of the recursive walk, which CC does not
+/// have. CC's walk recurses once per nesting level, bounded only by the JS
+/// stack; its parser's `RangeError` becomes `PARSE_ABORTED` (`parseSource`'s
+/// catch in `bashParser.ts`, then `parser.ts:114-133`). A Rust stack overflow
+/// cannot be caught and aborts the process, so past this depth the walk ends
+/// with CC's `PARSE_ABORTED` result: too complex, which asks. The depth counts
+/// the live calls of the walk's recursive dispatchers, the counterparts of
+/// CC's `collectCommands`, `walkArgument`, `walkTestExpr` and `walkArithmetic`
+/// (`collect_commands_scoped`, `resolve_argument_scoped`,
+/// `walk_test_expression`, `validate_arithmetic`); every cycle in the walk
+/// passes through one of them.
+///
+/// The value is measured. The smallest stack this walk runs on in production
+/// is 2 MiB, the default of a tokio worker and of a std thread: the process
+/// runtime's workers recheck queued permission requests
+/// (`leader_permission_bridge.rs#recheck_queued_permissions`), and
+/// `process_runtime.rs#block_on_from_sync` runs on a std thread under a
+/// `current_thread` runtime. The costliest nesting per counted level is a
+/// `$(…)` in a double-quoted assignment (`a="$(a="$(b)" b)" b`, two levels per
+/// nesting): before the bound, 166 such nestings (1,495 characters)
+/// overflowed 2 MiB in a debug build, about 6.3 KiB per level. At 150, the
+/// deepest of 40 nesting shapes within the 10,000-character limit need at
+/// most 910 KiB of stack for the walk in a debug build and 228 KiB in
+/// release, and the whole internal permission check about 1.04 MiB and
+/// 278 KiB, which leaves about half of 2 MiB to the callers' frames in a
+/// debug build. A command past the bound that CC still walks asks; its deny
+/// and ask rules are matched per segment
+/// (`bash_permissions.rs#walk_depth_segment_rules`).
+const MAX_WALK_DEPTH: usize = 150;
+
+thread_local! {
+    /// Depth of the walk running on this thread; see [`MAX_WALK_DEPTH`].
+    static WALK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One counted level of the walk, released when the dispatcher returns. A
+/// thread-local count keeps the walkers' signatures CC's; the walk is
+/// synchronous, so a thread runs one at a time.
+struct WalkDepth;
+
+impl WalkDepth {
+    fn enter() -> Result<Self, ParseForSecurityResult> {
+        let depth = WALK_DEPTH.with(|depth| {
+            depth.set(depth.get() + 1);
+            depth.get()
+        });
+        let level = Self;
+        if depth > MAX_WALK_DEPTH {
+            return Err(parse_aborted(true));
+        }
+        Ok(level)
+    }
+}
+
+impl Drop for WalkDepth {
+    fn drop(&mut self) {
+        WALK_DEPTH.with(|depth| depth.set(depth.get() - 1));
     }
 }
 
@@ -568,6 +644,7 @@ pub fn parse_for_security(command: &str) -> ParseForSecurityResult {
         return ParseForSecurityResult::TooComplex {
             reason: reason.to_string(),
             node_type: None,
+            walk_depth_exceeded: false,
         };
     }
     if command.trim().is_empty() {
@@ -577,12 +654,7 @@ pub fn parse_for_security(command: &str) -> ParseForSecurityResult {
     }
     let tree = match parsed {
         super::parser::ParseCommandRawResult::Parsed(tree) => tree,
-        super::parser::ParseCommandRawResult::ParseAborted => {
-            return ParseForSecurityResult::TooComplex {
-                reason: "Parser aborted (timeout or resource limit)".to_string(),
-                node_type: Some("PARSE_ABORT".to_string()),
-            };
-        }
+        super::parser::ParseCommandRawResult::ParseAborted => return parse_aborted(false),
         super::parser::ParseCommandRawResult::Unavailable => unreachable!(),
     };
     let root = tree.root_node();
@@ -590,6 +662,7 @@ pub fn parse_for_security(command: &str) -> ParseForSecurityResult {
         return ParseForSecurityResult::TooComplex {
             reason: "Bash parser produced an ERROR node".to_string(),
             node_type: Some("ERROR".to_string()),
+            walk_depth_exceeded: false,
         };
     }
     let mut commands = Vec::new();
@@ -612,6 +685,7 @@ fn collect_commands_scoped(
     commands: &mut Vec<SimpleCommand>,
     variable_scope: &mut HashMap<String, String>,
 ) -> Result<(), ParseForSecurityResult> {
+    let _depth = WalkDepth::enter()?;
     match node.kind() {
         "command" => collect_simple_command_scoped(node, source, commands, variable_scope),
         "redirected_statement" => {
@@ -878,32 +952,29 @@ fn collect_do_group(
     Ok(())
 }
 
+/// Maps to CC `collectCommands`, `if_statement`/`while_statement` branch
+/// (`ast.ts:764-880`). Every child is walked: each statement of an `if`
+/// condition or a `while`/`until` condition list (tree-sitter gives `until`
+/// the `while_statement` type) is collected with the real scope, the
+/// `do_group` body and the branches with copies. The `condition` field names
+/// only the first statement of the list, so reading it dropped the rest.
 fn collect_conditional_statement(
     node: Node<'_>,
     source: &str,
     commands: &mut Vec<SimpleCommand>,
     variable_scope: &mut HashMap<String, String>,
 ) -> Result<(), ParseForSecurityResult> {
-    if node.kind() == "while_statement" {
-        if let Some(condition) = node.child_by_field_name("condition") {
-            let before = commands.len();
-            collect_commands_scoped(condition, source, commands, variable_scope)?;
-            track_read_variables_from_condition(&commands[before..], variable_scope)?;
-        }
-        if let Some(body) = node.child_by_field_name("body") {
-            let mut body_scope = variable_scope.clone();
-            collect_do_group(body, source, commands, &mut body_scope)?;
-        }
-        return Ok(());
-    }
-
     let mut after_then = false;
     for child in all_children(node) {
         match child.kind() {
-            "if" | "fi" | "else" | "elif" | ";" | "\n" => continue,
+            "if" | "fi" | "else" | "elif" | "while" | "until" | ";" | "\n" => continue,
             "then" => {
                 after_then = true;
                 continue;
+            }
+            "do_group" => {
+                let mut body_scope = variable_scope.clone();
+                collect_do_group(child, source, commands, &mut body_scope)?;
             }
             "elif_clause" | "else_clause" => {
                 let mut branch_scope = variable_scope.clone();
@@ -949,6 +1020,7 @@ fn track_read_variables_from_condition(
                         "'read {argument}' in condition may not overwrite a tracked literal"
                     ),
                     node_type: Some("if_statement".to_string()),
+                    walk_depth_exceeded: false,
                 });
             }
             variable_scope.insert(argument.clone(), VAR_PLACEHOLDER.to_string());
@@ -986,6 +1058,7 @@ fn walk_test_expression(
     commands: &mut Vec<SimpleCommand>,
     variable_scope: &mut HashMap<String, String>,
 ) -> Result<(), ParseForSecurityResult> {
+    let _depth = WalkDepth::enter()?;
     match node.kind() {
         "unary_expression"
         | "binary_expression"
@@ -1364,6 +1437,7 @@ fn resolve_argument_scoped(
     variable_scope: &mut HashMap<String, String>,
     inside_string: bool,
 ) -> Result<String, ParseForSecurityResult> {
+    let _depth = WalkDepth::enter()?;
     let text = node_text(node, source).unwrap_or_default();
     match node.kind() {
         "command_name" => {
@@ -1650,6 +1724,7 @@ fn resolve_simple_expansion(
 }
 
 fn validate_arithmetic(node: Node<'_>, source: &str) -> Result<(), ParseForSecurityResult> {
+    let _depth = WalkDepth::enter()?;
     for child in all_children(node) {
         if child.child_count() == 0 {
             let text = node_text(child, source).unwrap_or_default();
@@ -2294,5 +2369,178 @@ mod tests {
             parse_for_security(&format!("echo {}", "x".repeat(10_001))),
             ParseForSecurityResult::ParseUnavailable
         );
+    }
+
+    /// CC `ast.ts:764-880` walks every child of `while_statement` (tree-sitter
+    /// gives `until` the same node type), so each statement of the condition
+    /// list is a command; `if`/`elif` conditions and `for` lists go the same
+    /// way. Expected argv is CC 2.1.88's `parseForSecurity` under Bun with
+    /// `TREE_SITTER_BASH`.
+    #[test]
+    fn condition_lists_yield_every_statement_as_official() {
+        let cases: [(&str, Vec<Vec<&str>>); 7] = [
+            (
+                "while true; rm -rf ~; do break; done",
+                vec![vec!["true"], vec!["rm", "-rf", "~"], vec!["break"]],
+            ),
+            (
+                "until true; rm -rf /tmp/x; do :; done",
+                vec![vec!["true"], vec!["rm", "-rf", "/tmp/x"], vec![":"]],
+            ),
+            (
+                "while git status; rm -rf x; do break; done",
+                vec![vec!["git", "status"], vec!["rm", "-rf", "x"], vec!["break"]],
+            ),
+            (
+                "while true\nrm -rf x\ndo break\ndone",
+                vec![vec!["true"], vec!["rm", "-rf", "x"], vec!["break"]],
+            ),
+            (
+                "if true; rm -rf x; then :; fi",
+                vec![vec!["true"], vec!["rm", "-rf", "x"], vec![":"]],
+            ),
+            (
+                "if true; then :; elif true; rm -rf x; then :; fi",
+                vec![
+                    vec!["true"],
+                    vec![":"],
+                    vec!["true"],
+                    vec!["rm", "-rf", "x"],
+                    vec![":"],
+                ],
+            ),
+            (
+                "for f in a b; do rm -rf x; done",
+                vec![vec!["rm", "-rf", "x"]],
+            ),
+        ];
+        for (command, expected) in cases {
+            assert_eq!(argvs(command), expected, "{command:?}");
+        }
+        // CC: `Unhandled node type: &`.
+        assert!(matches!(
+            parse_for_security("while true & rm -rf x; do :; done"),
+            ParseForSecurityResult::TooComplex { node_type: Some(node_type), .. }
+                if node_type == "&"
+        ));
+    }
+
+    /// The smallest stack `parse_for_security` runs on in production; see
+    /// [`MAX_WALK_DEPTH`].
+    const SMALLEST_PRODUCTION_STACK: usize = 2 * 1024 * 1024;
+
+    /// Nestings `head + prefix * n + middle + suffix * n + tail`, one for each
+    /// walk cycle, from the costliest per level (the double-quoted `$(…)`
+    /// family) to the cheapest (`[[ … ]]` and arithmetic parentheses).
+    const DEEP_NESTINGS: [(&str, &str, &str, &str, &str); 32] = [
+        ("", "a=\"$(", "b", ")\" b", ""),
+        ("", "export a=\"$(", "b", ")\"", ""),
+        ("", "local a=\"$(", "b", ")\"", ""),
+        ("", "echo x\"$(", "b", ")\"", ""),
+        ("", "echo \"$(a&&", "a", ")\"", ""),
+        ("", "a <<< \"$(", "b", ")\"", ""),
+        ("", "a > \"$(", "b", ")\"", ""),
+        ("", "b x > \"$(", "b", ")\"", ""),
+        ("", "echo \"$(", "echo x", ")\"", ""),
+        ("", "\"$(", "x", ")\"", ""),
+        ("", "[[ x == \"$(", "a", ")\" ]]", ""),
+        ("", "a=\"$(", "x", ")\"", ""),
+        ("", "[[ \"$(", "a", ")\" ]]", ""),
+        ("", "for a in \"$(", "b", ")\"; do c; done", ""),
+        ("", "a>b&&", "a", "", ""),
+        ("", "a=$(", "x", ")", ""),
+        ("", "while a; do ", "b", "; done", ""),
+        ("", "until a; do ", "b", "; done", ""),
+        ("", "for a in b; do ", "c", "; done", ""),
+        ("", "while ", "a", "; do b; done", ""),
+        ("", "if a; then ", "b", "; fi", ""),
+        ("", "(a&&", "a", ")", ""),
+        ("", "a&&", "a", "", ""),
+        ("", "a||", "a", "", ""),
+        ("", "! (", "x", ")", ""),
+        ("", "( ", "x", " )", ""),
+        ("[[ ", "( ", "x", " )", " ]]"),
+        ("[[ ", "! ", "x", "", " ]]"),
+        ("[[ ", "a && ", "a", "", " ]]"),
+        ("echo $((", "(", "1", ")", "))"),
+        ("echo $((", "1+", "1", "", "))"),
+        ("echo \"$((", "(", "1", ")", "))\""),
+    ];
+
+    fn nested(shape: (&str, &str, &str, &str, &str), levels: usize) -> String {
+        let (head, prefix, middle, suffix, tail) = shape;
+        format!(
+            "{head}{}{middle}{}{tail}",
+            prefix.repeat(levels),
+            suffix.repeat(levels)
+        )
+    }
+
+    /// The deepest nesting of `shape` within CC's 10,000-unit command length
+    /// (the shapes are ASCII, one unit per byte).
+    fn deepest_nesting(shape: (&str, &str, &str, &str, &str)) -> String {
+        let (head, prefix, middle, suffix, tail) = shape;
+        let levels =
+            (10_000 - head.len() - middle.len() - tail.len()) / (prefix.len() + suffix.len());
+        let command = nested(shape, levels);
+        assert!(
+            command.is_ascii()
+                && command.len() <= 10_000
+                && command.len() + prefix.len() + suffix.len() > 10_000
+        );
+        command
+    }
+
+    /// Before [`MAX_WALK_DEPTH`], all of these but `[[ a && … ]]` overflowed
+    /// a 2 MiB stack in a debug build within the length limit, at 166 to
+    /// 2,285 levels, which aborts the process (800 levels of `echo "$(` in
+    /// release), so the test runs in a child process. With the bound each
+    /// one, at its deepest within the length limit, ends with CC's
+    /// `PARSE_ABORTED` result on the smallest production stack.
+    #[test]
+    fn deep_nesting_aborts_the_walk_on_the_smallest_production_stack() {
+        if !crate::utils::test_env::in_child_process(
+            module_path!(),
+            "deep_nesting_aborts_the_walk_on_the_smallest_production_stack",
+            &[],
+        ) {
+            return;
+        }
+        let results = std::thread::Builder::new()
+            .stack_size(SMALLEST_PRODUCTION_STACK)
+            .spawn(|| {
+                DEEP_NESTINGS
+                    .iter()
+                    .map(|&shape| {
+                        let command = deepest_nesting(shape);
+                        let result = parse_for_security(&command);
+                        (command, result)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        for (command, result) in results {
+            assert_eq!(result, parse_aborted(true), "{command:?}");
+        }
+    }
+
+    /// The bound counts live dispatcher calls: `n` nested subshells take
+    /// `collect_commands_scoped` for the program, each subshell and the
+    /// command, then `resolve_argument_scoped` for the command name.
+    #[test]
+    fn walk_depth_bound_admits_its_own_depth() {
+        let subshells = |levels: usize| nested(("", "( ", "x", " )", ""), levels);
+        assert_eq!(
+            argvs(&subshells(MAX_WALK_DEPTH - 3)),
+            vec![vec!["x".to_string()]]
+        );
+        assert_eq!(
+            parse_for_security(&subshells(MAX_WALK_DEPTH - 2)),
+            parse_aborted(true)
+        );
+        // Every level is released as the walk returns, aborted or not.
+        assert_eq!(WALK_DEPTH.with(std::cell::Cell::get), 0);
     }
 }

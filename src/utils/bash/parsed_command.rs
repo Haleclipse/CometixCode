@@ -227,11 +227,56 @@ pub fn build_parsed_command_from_root(command: &str, root: Node<'_>) -> Box<dyn 
     })
 }
 
+/// DEVIATION: a bound on the tree depth that [`build_parsed_command_from_root`]
+/// walks. Its walks (`visit_nodes` here, and `collect_quote_spans`,
+/// `walk_compound`, `has_actual_operator_nodes`, `collect_dangerous_patterns`
+/// in `tree_sitter_analysis.rs`) recurse once per tree level, as CC's do. CC
+/// runs `buildParsedCommandFromRoot` inside `doParse`'s `try`, so a JS stack
+/// overflow there falls back to `RegexParsedCommand_DEPRECATED`
+/// (`ParsedCommand.ts:275-287`). A Rust stack overflow cannot be caught and
+/// aborts the process, so the depth is measured first, without recursion,
+/// and a deeper tree takes the same fallback.
+///
+/// The value is measured, on the 2 MiB stack that is the smallest one the
+/// Bash permission check runs on in production (see `ast.rs`
+/// `MAX_WALK_DEPTH`). The costliest walk per level is `walk_compound` on a
+/// redirected `&&` list (`a>b&&a>b&&…`), about 2 KiB per level in a debug
+/// build; before the bound, a 2,621-character one (524 levels, tree depth
+/// 1,052) overflowed 2 MiB inside the internal build's permission check,
+/// which parses the command here to match deny and ask rules on its text
+/// without redirections (`bash_permissions.rs`). With this bound, 40 nesting
+/// shapes and their `> out` variants, each at its deepest within the
+/// 10,000-character limit, run through that check on 2 MiB in all three modes
+/// with and without rules, in debug and release builds. The bound is above
+/// the depth of every tree `ast.rs` walks to a simple result (298), so those
+/// keep the tree-sitter implementation.
+const MAX_TREE_DEPTH: usize = 400;
+
+/// Whether `root`'s tree is deeper than [`MAX_TREE_DEPTH`] nodes, walked with
+/// a cursor rather than recursion.
+fn exceeds_tree_depth(root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    loop {
+        if cursor.depth() as usize >= MAX_TREE_DEPTH {
+            return true;
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+        }
+    }
+}
+
 /// Maps to the CC `ParsedCommand` singleton.
 pub struct ParsedCommand;
 
 impl ParsedCommand {
-    /// Maps to CC `ParsedCommand.parse(command)`.
+    /// Maps to CC `ParsedCommand.parse(command)` (`doParse`,
+    /// `ParsedCommand.ts:269-289`).
     pub fn parse(command: &str) -> Option<Box<dyn IParsedCommand>> {
         if command.is_empty() {
             return None;
@@ -240,7 +285,9 @@ impl ParsedCommand {
             if let super::parser::ParseCommandRawResult::Parsed(tree) =
                 super::parser::parse_command_raw(command)
             {
-                return Some(build_parsed_command_from_root(command, tree.root_node()));
+                if !exceeds_tree_depth(tree.root_node()) {
+                    return Some(build_parsed_command_from_root(command, tree.root_node()));
+                }
             }
         }
         Some(Box::new(RegexParsedCommandDeprecated::new(command)))

@@ -796,12 +796,15 @@ pub fn bash_tool_check_exact_match_permission(
     }
 }
 
-/// Maps to CC `checkEarlyExitDeny(...)` and `checkSemanticsDeny(...)`.
+/// Maps to CC `checkEarlyExitDeny(...)` and `checkSemanticsDeny(...)`, with
+/// the too-complex ask of `bashToolHasPermission` (`:1741-1768`).
+/// `walk_depth_exceeded` adds [`walk_depth_segment_rules`] before that ask.
 pub(super) fn ast_security_result(
     command: &str,
     tool_permission_context: &ToolPermissionContext,
     reason: &str,
     subcommands: &[crate::utils::bash::ast::SimpleCommand],
+    walk_depth_exceeded: bool,
 ) -> PermissionResult {
     let exact = bash_tool_check_exact_match_permission(command, tool_permission_context);
     if !matches!(exact, PermissionResult::Passthrough { .. }) {
@@ -833,6 +836,11 @@ pub(super) fn ast_security_result(
             tool_use_id: None,
         };
     }
+    if walk_depth_exceeded {
+        if let Some(result) = walk_depth_segment_rules(command, tool_permission_context) {
+            return result;
+        }
+    }
     let decision_reason = PermissionDecisionReason::Other {
         reason: reason.to_string(),
     };
@@ -846,6 +854,94 @@ pub(super) fn ast_security_result(
         is_bash_security_check_for_misparsing: false,
         pending_classifier_check: build_pending_classifier_check(command, tool_permission_context),
         content_blocks: Vec::new(),
+    }
+}
+
+/// DEVIATION(SECURITY): deny and ask rules matched per segment when the
+/// `ast.rs` walk stopped at its depth bound (`MAX_WALK_DEPTH`), which CC does
+/// not have. CC walks such a command to the end and checks every subcommand:
+/// `Bash(rm:*)` denies `true && … && rm -rf x` with 148 `&&` and
+/// `while true; do` nested 160 deep around `rm -rf x` in every mode (Bun,
+/// `deny:subcommandResults`). Stopped at the bound, the too-complex branch
+/// (`:1741-1768`) matches the whole command only, so the deny would no
+/// longer hold and bypassPermissions would allow. Here the command is split
+/// as on the legacy path (`splitCommand_DEPRECATED`), each segment without
+/// the reserved words that start it ([`strip_leading_reserved_words`]), and
+/// matched as a prefix: a deny rule denies, otherwise an ask rule asks;
+/// neither leaves CC's ask. Only for this abort: the parser's timeout and
+/// node budget give CC's result. Stricter than CC, which at these depths
+/// also asks or allows where no segment rule matches.
+fn walk_depth_segment_rules(
+    command: &str,
+    tool_permission_context: &ToolPermissionContext,
+) -> Option<PermissionResult> {
+    use crate::types::permissions::PermissionBehavior;
+    let deny_rules = get_rule_by_contents_for_tool_name(
+        tool_permission_context,
+        super::tool_name::BASH_TOOL_NAME,
+        PermissionBehavior::Deny,
+    );
+    let ask_rules = get_rule_by_contents_for_tool_name(
+        tool_permission_context,
+        super::tool_name::BASH_TOOL_NAME,
+        PermissionBehavior::Ask,
+    );
+    if deny_rules.is_empty() && ask_rules.is_empty() {
+        return None;
+    }
+    let segments = split_command_deprecated(command);
+    let first_match = |rules, behavior| {
+        segments.iter().find_map(|segment| {
+            filter_rules_by_contents_matching_input(
+                strip_leading_reserved_words(segment),
+                rules,
+                BashRuleMatchMode::Prefix,
+                true,
+                true,
+                behavior,
+            )
+            .into_iter()
+            .next()
+        })
+    };
+    if let Some(rule) = first_match(&deny_rules, PermissionBehavior::Deny) {
+        return Some(PermissionResult::Deny {
+            message: format!("Permission to use Bash with command {command} has been denied."),
+            decision_reason: PermissionDecisionReason::Rule { rule },
+            tool_use_id: None,
+        });
+    }
+    first_match(&ask_rules, PermissionBehavior::Ask).map(|rule| PermissionResult::Ask {
+        message: create_permission_request_message(None),
+        updated_input: None,
+        decision_reason: Some(PermissionDecisionReason::Rule { rule }),
+        suggestions: Vec::new(),
+        blocked_path: None,
+        metadata: None,
+        is_bash_security_check_for_misparsing: false,
+        pending_classifier_check: None,
+        content_blocks: Vec::new(),
+    })
+}
+
+/// A legacy segment without the reserved words bash reads before the command
+/// it runs: `splitCommand_DEPRECATED` keeps them, giving `do rm -rf x`,
+/// `then rm -rf x` or `{ rm -rf x`. Rust-only, for
+/// [`walk_depth_segment_rules`].
+fn strip_leading_reserved_words(segment: &str) -> &str {
+    const BLANKS: [char; 3] = [' ', '\t', '\n'];
+    let mut rest = segment.trim_start_matches(BLANKS);
+    loop {
+        let Some(end) = rest.find(BLANKS) else {
+            return rest;
+        };
+        if !matches!(
+            &rest[..end],
+            "!" | "{" | "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "time"
+        ) {
+            return rest;
+        }
+        rest = rest[end..].trim_start_matches(BLANKS);
     }
 }
 
@@ -1234,8 +1330,18 @@ pub fn bash_tool_has_permission(
     let mut ast_result = None;
     if crate::utils::build_profile::build_audience().is_internal() && !injection_check_disabled {
         match crate::utils::bash::ast::parse_for_security(command) {
-            crate::utils::bash::ast::ParseForSecurityResult::TooComplex { reason, .. } => {
-                return ast_security_result(command, tool_permission_context, &reason, &[]);
+            crate::utils::bash::ast::ParseForSecurityResult::TooComplex {
+                reason,
+                walk_depth_exceeded,
+                ..
+            } => {
+                return ast_security_result(
+                    command,
+                    tool_permission_context,
+                    &reason,
+                    &[],
+                    walk_depth_exceeded,
+                );
             }
             crate::utils::bash::ast::ParseForSecurityResult::Simple { commands } => {
                 if let crate::utils::bash::ast::SemanticCheckResult::Unsafe { reason } =
@@ -1246,6 +1352,7 @@ pub fn bash_tool_has_permission(
                         tool_permission_context,
                         &reason,
                         &commands,
+                        false,
                     );
                 }
                 ast_result = Some(commands);

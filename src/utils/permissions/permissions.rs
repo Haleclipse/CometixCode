@@ -6439,6 +6439,230 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// Every statement of a `while`/`until` condition list is a subcommand:
+    /// CC `ast.ts:764-880` walks all children of `while_statement` (which
+    /// tree-sitter also gives `until`). Expected values are CC 2.1.88's
+    /// `hasPermissionsToUseTool` under Bun, the same for the external build
+    /// and with `--feature=TREE_SITTER_BASH`, in bypassPermissions, default
+    /// and acceptEdits mode. With `Bash(rm:*)` denied, the internal build used
+    /// to see only the condition's first statement: bypassPermissions allowed
+    /// the `rm` and the other two modes asked. The `&` row is too complex in
+    /// CC (`&` is no node `collectCommands` handles); the first-statement walk
+    /// saw only `true` and `:` there.
+    #[test]
+    fn bash_while_until_condition_lists_match_official_across_permission_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let plain = bash_rules(&[]);
+        let rm_denied = bash_rules(&[("deny", "rm:*")]);
+        let modes = [
+            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+        ];
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut row = |command: &str, base: &ToolPermissionContext, outcomes: [&str; 3]| {
+            for (mode, outcome) in modes.iter().zip(outcomes) {
+                let context = ToolPermissionContext {
+                    mode: *mode,
+                    ..base.clone()
+                };
+                actual.push((command.to_string(), *mode, bash_decision(command, &context)));
+                expected.push((command.to_string(), *mode, outcome.to_string()));
+            }
+        };
+        let bypass_allow = "allow:mode:BypassPermissions";
+        let compound_asks = [
+            bypass_allow,
+            "ask:subcommandResults",
+            "ask:subcommandResults",
+        ];
+        let too_complex_asks = [bypass_allow, "ask:other", "ask:other"];
+        for command in [
+            "while true; rm -rf ~; do break; done",
+            "until true; rm -rf /tmp/x; do :; done",
+            "while git status; rm -rf x; do break; done",
+        ] {
+            row(command, &plain, compound_asks);
+            row(command, &rm_denied, [BASH_DENIED; 3]);
+        }
+        // Legacy path: until T10b the Rust gate answers the newline ask with
+        // `safetyCheck`, stricter than CC (PORTING.md Honest seams, Bash
+        // legacy security gate).
+        row(
+            "while true\nrm -rf x\ndo break\ndone",
+            &plain,
+            if cfg!(feature = "anthropic_internal") {
+                compound_asks
+            } else {
+                [BASH_SAFETY; 3]
+            },
+        );
+        row(
+            "while true\nrm -rf x\ndo break\ndone",
+            &rm_denied,
+            [BASH_DENIED; 3],
+        );
+        row(
+            "while true & rm -rf x; do :; done",
+            &plain,
+            too_complex_asks,
+        );
+        row(
+            "while true & rm -rf x; do :; done",
+            &rm_denied,
+            too_complex_asks,
+        );
+        assert_eq!(actual, expected);
+    }
+
+    /// Commands just within and just past `ast.rs` `MAX_WALK_DEPTH`: 147 and
+    /// 148 `true && ` before `rm -rf x`, and `while true; do` nested 147 and
+    /// 160 deep around it. Expected values are CC 2.1.88's
+    /// `hasPermissionsToUseTool` under Bun, in bypassPermissions, default and
+    /// acceptEdits mode, without rules, with `Bash(rm:*)` denied and with it
+    /// asked; CC's walk gives all four a simple result. Within the bound Rust
+    /// is CC's. Past it the walk ends with `PARSE_ABORTED`, and the per-segment
+    /// rules (`bash_permissions.rs#walk_depth_segment_rules`,
+    /// DEVIATION(SECURITY)) keep the deny and the ask in every mode, with a
+    /// `rule` reason where CC's is `subcommandResults`; without rules Rust
+    /// asks with `other` where CC asks without a reason (default) and allows
+    /// (acceptEdits). The external build takes the legacy path in both, which
+    /// asks with `other` for so many subcommands.
+    #[test]
+    fn deep_commands_past_the_walk_bound_keep_segment_rules() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let internal = cfg!(feature = "anthropic_internal");
+        let modes = [
+            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+        ];
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut row = |command: &str, base: &ToolPermissionContext, outcomes: [&str; 3]| {
+            for (mode, outcome) in modes.iter().zip(outcomes) {
+                let context = ToolPermissionContext {
+                    mode: *mode,
+                    ..base.clone()
+                };
+                actual.push((command.len(), *mode, bash_decision(command, &context)));
+                expected.push((command.len(), *mode, outcome.to_string()));
+            }
+        };
+        let plain = bash_rules(&[]);
+        let rm_denied = bash_rules(&[("deny", "rm:*")]);
+        let rm_asked = bash_rules(&[("ask", "rm:*")]);
+        let bypass_allow = "allow:mode:BypassPermissions";
+        let legacy_asks = [bypass_allow, "ask:other", "ask:other"];
+        let and_list = |levels: usize| format!("{}rm -rf x", "true && ".repeat(levels));
+        let while_nest = |levels: usize| {
+            format!(
+                "{}rm -rf x{}",
+                "while true; do ".repeat(levels),
+                "; done".repeat(levels)
+            )
+        };
+        for command in [and_list(147), while_nest(147)] {
+            if internal {
+                row(
+                    &command,
+                    &plain,
+                    [bypass_allow, "ask:None", "allow:subcommandResults"],
+                );
+                row(&command, &rm_denied, [BASH_DENIED; 3]);
+                row(&command, &rm_asked, ["ask:rule"; 3]);
+            } else {
+                for base in [&plain, &rm_denied, &rm_asked] {
+                    row(&command, base, legacy_asks);
+                }
+            }
+        }
+        for command in [and_list(148), while_nest(160)] {
+            if internal {
+                row(&command, &plain, legacy_asks);
+                row(&command, &rm_denied, ["deny:rule"; 3]);
+                row(&command, &rm_asked, ["ask:rule"; 3]);
+            } else {
+                for base in [&plain, &rm_denied, &rm_asked] {
+                    row(&command, base, legacy_asks);
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    /// Deep commands with a `>`. In the internal build, matching deny and ask
+    /// rules on the text without redirections parses the command
+    /// (`build_segment_without_redirections`), and the analysis walks recurse
+    /// once per tree level; before `parsed_command.rs` `MAX_TREE_DEPTH` these
+    /// overflowed a 2 MiB stack in a debug build, which aborts the process,
+    /// so the test runs in a child process, on the smallest production stack
+    /// (`ast.rs` `MAX_WALK_DEPTH`). Past that depth `ParsedCommand` falls back
+    /// to the regex implementation, as CC's `doParse` does when the walk
+    /// throws. Expected values are CC 2.1.88's `hasPermissionsToUseTool` under
+    /// Bun, the external build and with `--feature=TREE_SITTER_BASH`, in
+    /// bypassPermissions, default and acceptEdits mode, without rules and with
+    /// `Bash(rm:*)` denied and `Bash(git push:*)` asked, which is
+    /// `[allow, ask:other, ask:other]` throughout, with two exceptions:
+    /// - internal build: CC's walk gives the `&&` list a simple result
+    ///   (`ask:subcommandResults`), while past `MAX_WALK_DEPTH` Rust's ends
+    ///   with `PARSE_ABORTED` and asks with `other`;
+    /// - external build: until T10b the Rust legacy gate answers with
+    ///   `safetyCheck`, stricter than CC (PORTING.md Honest seams, Bash
+    ///   legacy security gate).
+    #[test]
+    fn deep_redirected_commands_fall_back_without_overflowing_the_smallest_stack() {
+        if !crate::utils::test_env::in_child_process(
+            module_path!(),
+            "deep_redirected_commands_fall_back_without_overflowing_the_smallest_stack",
+            &[],
+        ) {
+            return;
+        }
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let (actual, expected) = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let outcomes = if cfg!(feature = "anthropic_internal") {
+                    ["allow:mode:BypassPermissions", "ask:other", "ask:other"]
+                } else {
+                    [BASH_SAFETY; 3]
+                };
+                let modes = [
+                    PermissionMode::BypassPermissions,
+                    PermissionMode::Default,
+                    PermissionMode::AcceptEdits,
+                ];
+                let mut actual = Vec::new();
+                let mut expected = Vec::new();
+                for command in [
+                    format!("{}b{}", "a > \"$(".repeat(786), ")\"".repeat(786)),
+                    format!("{}b{}", "b x > \"$(".repeat(786), ")\"".repeat(786)),
+                    format!("{}a", "a>b&&".repeat(524)),
+                ] {
+                    for base in [
+                        bash_rules(&[]),
+                        bash_rules(&[("deny", "rm:*"), ("ask", "git push:*")]),
+                    ] {
+                        for (mode, outcome) in modes.iter().zip(outcomes) {
+                            let context = ToolPermissionContext {
+                                mode: *mode,
+                                ..base.clone()
+                            };
+                            actual.push((command.len(), *mode, bash_decision(&command, &context)));
+                            expected.push((command.len(), *mode, outcome.to_string()));
+                        }
+                    }
+                }
+                (actual, expected)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn bash_permission_integration_respects_deny_rules_and_security_checks() {
         let mut context = ToolPermissionContext::default();

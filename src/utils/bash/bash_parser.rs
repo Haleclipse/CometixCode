@@ -21,8 +21,13 @@ fn parser() -> Result<Parser, String> {
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
         .map_err(|error| format!("failed to initialize Bash parser: {error}"))?;
-    #[allow(deprecated)]
-    parser.set_timeout_micros(PARSE_TIMEOUT_MICROS);
+    // Production builds keep CC's deadline. Unit-test builds set none, as
+    // CC's tests parse with `parse(src, Infinity)`: a wall-clock bound would
+    // make a test's result depend on how loaded the machine is.
+    if !cfg!(test) {
+        #[allow(deprecated)]
+        parser.set_timeout_micros(PARSE_TIMEOUT_MICROS);
+    }
     Ok(parser)
 }
 
