@@ -6273,6 +6273,172 @@ mod tests {
             .collect()
     }
 
+    /// The rule set of the T10a-3 corpus comparison.
+    const CORPUS_RULES: [(&str, &str); 7] = [
+        ("deny", "rm:*"),
+        ("allow", "echo:*"),
+        ("allow", "ls:*"),
+        ("allow", "git status"),
+        ("ask", "git push:*"),
+        ("allow", "sed:*"),
+        ("allow", "cat:*"),
+    ];
+
+    /// The 26 commands of the T10a-4 input fixture
+    /// (`tests/fixtures/oracles/bash-commands-2.1.88/wider-than-official.json`
+    /// as of T10a-3), each without rules and under [`CORPUS_RULES`], in
+    /// bypassPermissions, default and acceptEdits mode. Before T10a-4 Rust
+    /// allowed 67 of these cells where CC asks:
+    /// - `cd` and `ls` read-only regexes run on the command text
+    ///   (`readOnlyValidation.ts:1561-1564`), so `cd \(`,
+    ///   `cd .claude/settings.json'a b'` and `ls \(` are not read-only;
+    /// - the `sed` extractor skips an empty argument
+    ///   (`pathValidation.ts:387`), so `-i ''` leaves the script to the
+    ///   next word and `.claude/settings.json` (or `1~2p`) is the path the
+    ///   bypass-immune `safetyCheck` sees, where Rust used to take `''` as
+    ///   the script and stopped at the script's own path ask;
+    /// - the path safety check sees the path as given
+    ///   (`filesystem.ts:627-628`), so `rm " 2>&1 x "`'s trailing space is a
+    ///   suspicious Windows path.
+    ///
+    /// Expected values are CC 2.1.88's `hasPermissionsToUseTool` under Bun,
+    /// the external build, and with `--feature=TREE_SITTER_BASH` for the
+    /// internal one, except the three commands marked below, where the
+    /// internal build asks and CC allows (the tree-sitter parse differs).
+    #[test]
+    fn bash_rows_wider_than_official_before_t10a4_match_official_across_permission_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let internal = cfg!(feature = "anthropic_internal");
+        let plain = bash_rules(&[]);
+        let corpus = bash_rules(&CORPUS_RULES);
+        let modes = [
+            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+        ];
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut row = |command: &str, base: &ToolPermissionContext, outcomes: [&str; 3]| {
+            for (mode, outcome) in modes.iter().zip(outcomes) {
+                let context = ToolPermissionContext {
+                    mode: *mode,
+                    ..base.clone()
+                };
+                actual.push((command.to_string(), *mode, bash_decision(command, &context)));
+                expected.push((command.to_string(), *mode, outcome.to_string()));
+            }
+        };
+        let windows = "ask:safetyCheck:approvable=false";
+        let safety = "ask:safetyCheck:approvable=true";
+        let bypass_allow = "allow:mode:BypassPermissions";
+        let read_only_asks = [bypass_allow, "ask:other", "ask:other"];
+        let compound_asks = [
+            bypass_allow,
+            "ask:subcommandResults",
+            "ask:subcommandResults",
+        ];
+        let ls_rule_allows = [
+            bypass_allow,
+            "allow:subcommandResults",
+            "allow:subcommandResults",
+        ];
+        let denied = ["deny:subcommandResults"; 3];
+        row("'rm' \" 2>&1 \u{1f600};;sed \" -n", &plain, [windows; 3]);
+        row("'rm' \" 2>&1 \u{1f600};;sed \" -n", &corpus, denied);
+        for command in [
+            "cd \" [a]",
+            "cd \" a..b",
+            "cd \"a b\"\"",
+            "cd ' \\ a",
+            "cd \\(",
+            "cd \\)",
+        ] {
+            row(command, &plain, read_only_asks);
+            row(command, &corpus, read_only_asks);
+        }
+        row("cd --help | ls a \\)", &plain, compound_asks);
+        row("cd --help | ls a \\)", &corpus, ls_rule_allows);
+        row(
+            "echo timeout; cd .claude/settings.json'a b'",
+            &plain,
+            compound_asks,
+        );
+        row(
+            "echo timeout; cd .claude/settings.json'a b'",
+            &corpus,
+            compound_asks,
+        );
+        // Internal builds: the Rust tree-sitter parse reports an ERROR node
+        // for these two where CC's parser gives simple commands, so the
+        // too-complex ask (`bashPermissions.ts:1741-1768`) answers before the
+        // allow rule; stricter than CC and untouched by T10a-4.
+        for command in ["ls \" 2> &1\"x\" y \"a b\"", "ls -\" 2> &1 \"a\\\"b\""] {
+            row(command, &plain, read_only_asks);
+            row(
+                command,
+                &corpus,
+                if internal {
+                    read_only_asks
+                } else {
+                    ls_rule_allows
+                },
+            );
+        }
+        for command in [
+            "ls 0 \\)",
+            "ls \\(",
+            "ls \\( \"a\\\"b\" a",
+            "ls \\( 1 \"a b\"",
+            "ls \\( ls 2",
+            "ls \\( \u{1f600}",
+            "ls \\)",
+            "ls a..b \\)",
+            "ls cat \\( cd",
+        ] {
+            row(command, &plain, read_only_asks);
+            row(command, &corpus, ls_rule_allows);
+        }
+        row("ls r\\m \\( \"#\" 'a b'", &plain, read_only_asks);
+        // On the legacy path `Bash(ls:*)` does not match: the allow-rule
+        // candidate re-splits as a compound (`bashPermissions.ts:861-868`,
+        // `:891-893`); with an AST command the check is skipped (`:1077-1080`).
+        row(
+            "ls r\\m \\( \"#\" 'a b'",
+            &corpus,
+            if internal {
+                ls_rule_allows
+            } else {
+                read_only_asks
+            },
+        );
+        for base in [&plain, &corpus] {
+            row("sed\t-i '' \"*.txt\" -ni '1~2p' --", base, [windows; 3]);
+            row(
+                "sed\t-i '' 's/a/b/gp' .claude/settings.json --quiet 'd'",
+                base,
+                [safety; 3],
+            );
+            row(
+                "sed -i '' s/a/b/I .claude/settings.json *.log --in-place",
+                base,
+                [safety; 3],
+            );
+        }
+        row("xargs | ls \\( a,b", &plain, compound_asks);
+        row("xargs | ls \\( a,b", &corpus, ls_rule_allows);
+        // Internal builds: the Rust tree-sitter parse rejects `;;` as an
+        // unsupported node, a too-complex ask; stricter than CC and untouched
+        // by T10a-4.
+        if internal {
+            row("xargs;;ls \\(", &plain, read_only_asks);
+            row("xargs;;ls \\(", &corpus, read_only_asks);
+        } else {
+            row("xargs;;ls \\(", &plain, compound_asks);
+            row("xargs;;ls \\(", &corpus, ls_rule_allows);
+        }
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn bash_permission_integration_respects_deny_rules_and_security_checks() {
         let mut context = ToolPermissionContext::default();

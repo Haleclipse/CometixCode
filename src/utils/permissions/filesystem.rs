@@ -48,8 +48,14 @@ static THREE_DOTS_COMPONENT_REGEX: LazyLock<Regex> =
 /// CC `filesystem.ts:556` `/~\d/`; JS `\d` is ASCII.
 static SHORT_NAME_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"~[0-9]").expect("valid short name regex"));
-static TRAILING_DOT_SPACE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[.\s]+$").expect("valid trailing regex"));
+/// CC `filesystem.ts:574` `/[.\s]+$/`; JS `\s` takes BOM and not NEL.
+static TRAILING_DOT_SPACE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        "[.{}]+$",
+        crate::utils::string_utils::JS_WHITESPACE_CLASS
+    ))
+    .expect("valid trailing regex")
+});
 
 /// Maps to CC `PathSafetyForAutoEdit` in `permissions/filesystem.ts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -546,10 +552,38 @@ pub fn check_path_safety_for_auto_edit(
     let paths = if let Some(paths) = precomputed_paths_to_check {
         paths
     } else {
-        // CC's checks below resolve a relative path against `getCwd()`
-        // (`isClaudeSettingsPath`, `pathInWorkingPath`,
-        // `isDangerousFilePathToAutoEdit`, each through `expandPath`).
-        owned_paths = paths_to_check(path, &crate::utils::cwd::get_cwd());
+        // CC `filesystem.ts:627-628` checks `getPathsForPermissionCheck(path)`, which
+        // always keeps the path as given, only `~` and `~/` expanded
+        // (`fsOperations.ts:291-302`). `hasSuspiciousWindowsPathPattern`
+        // reads that form, so the trailing space of `<cwd>/a ` is seen;
+        // `expandPath` would trim it. CC's other checks resolve a relative
+        // path against `getCwd()` themselves (`isClaudeSettingsPath`,
+        // `pathInWorkingPath`, `isDangerousFilePathToAutoEdit`, each through
+        // `expandPath`), which the forms expanded against it carry.
+        let home = || {
+            PathBuf::from(
+                crate::utils::node_os::homedir()
+                    .to_string_lossy()
+                    .nfc()
+                    .collect::<String>(),
+            )
+        };
+        let as_given = if path == "~" {
+            home().display().to_string()
+        } else if let Some(rest) = path.strip_prefix("~/") {
+            crate::utils::fs_operations::native::join_path(&home(), Path::new(rest))
+                .display()
+                .to_string()
+        } else {
+            path.to_string()
+        };
+        let mut forms = vec![as_given];
+        for form in paths_to_check(path, &crate::utils::cwd::get_cwd()) {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+        owned_paths = forms;
         &owned_paths
     };
     if paths
@@ -1633,6 +1667,60 @@ mod tests {
                     .to_string(),
                 classifier_approvable: true,
             }
+        );
+    }
+
+    /// CC `checkPathSafetyForAutoEdit` checks the path as given
+    /// (`filesystem.ts:627-628`: `getPathsForPermissionCheck(path)` always
+    /// keeps the original path, `fsOperations.ts:301-302`), so a trailing
+    /// space survives into `hasSuspiciousWindowsPathPattern`'s
+    /// `/[.\s]+$/` (`:574`), whose `\s` is JS whitespace: BOM and NBSP
+    /// count, NEL does not. A non-existent `<cwd>/ 2>&1 x ` is what
+    /// `rm " 2>&1 x "` resolves to. Expected values are CC 2.1.88's
+    /// `checkPathSafetyForAutoEdit(path)` under Bun.
+    #[test]
+    fn path_safety_checks_the_path_as_given_as_official() {
+        let root = "/t10a4-nonexistent-root";
+        let windows = |path: &str| PathSafetyForAutoEdit::Unsafe {
+            message: format!(
+                "Claude requested permissions to write to {path}, which contains a suspicious Windows path pattern that requires manual approval."
+            ),
+            classifier_approvable: false,
+        };
+        let cases = [
+            format!("{root}/ 2>&1 x "),
+            format!("{root}/a "),
+            format!("{root}/a\t"),
+            format!("{root}/a."),
+            format!("{root}/a\u{a0}"),
+            format!("{root}/a\u{feff}"),
+            format!("{root}/a\u{2028}"),
+            format!("{root}/a\u{85}"),
+            "a ".to_string(),
+            " a".to_string(),
+            ".claude/settings.json ".to_string(),
+            format!("{root}/b"),
+        ];
+        let expected = [
+            windows(&cases[0]),
+            windows(&cases[1]),
+            windows(&cases[2]),
+            windows(&cases[3]),
+            windows(&cases[4]),
+            windows(&cases[5]),
+            windows(&cases[6]),
+            PathSafetyForAutoEdit::Safe,
+            windows(&cases[8]),
+            PathSafetyForAutoEdit::Safe,
+            windows(&cases[10]),
+            PathSafetyForAutoEdit::Safe,
+        ];
+        assert_eq!(
+            cases
+                .iter()
+                .map(|path| check_path_safety_for_auto_edit(path, None))
+                .collect::<Vec<_>>(),
+            expected
         );
     }
 

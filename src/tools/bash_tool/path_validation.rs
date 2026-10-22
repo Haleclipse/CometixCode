@@ -376,6 +376,7 @@ fn non_empty_or_default(values: Vec<String>, default_value: &str) -> Vec<String>
     }
 }
 
+/// Maps to: CC `PATH_EXTRACTORS.find` (`pathValidation.ts:211-269`).
 fn extract_find_paths(args: &[String]) -> Vec<String> {
     let mut paths = Vec::new();
     let path_flags = [
@@ -396,6 +397,11 @@ fn extract_find_paths(args: &[String]) -> Vec<String> {
     let mut index = 0usize;
     while index < args.len() {
         let arg = &args[index];
+        // CC `pathValidation.ts:232` `if (!arg) continue`.
+        if arg.is_empty() {
+            index += 1;
+            continue;
+        }
         if after_double_dash {
             paths.push(arg.clone());
             index += 1;
@@ -413,7 +419,8 @@ fn extract_find_paths(args: &[String]) -> Vec<String> {
             }
             found_non_global_flag = true;
             if path_flags.contains(&arg.as_str()) || is_newer_variant(arg) {
-                if let Some(next) = args.get(index + 1) {
+                // CC `:254-258`: the value is taken only when non-empty.
+                if let Some(next) = args.get(index + 1).filter(|value| !value.is_empty()) {
                     paths.push(next.clone());
                     index += 2;
                     continue;
@@ -438,6 +445,16 @@ fn is_newer_variant(arg: &str) -> bool {
         && matches!(bytes[7] as char, 'a' | 'c' | 'm' | 'B' | 't')
 }
 
+/// Maps to: CC `PATH_EXTRACTORS.sed` (`pathValidation.ts:372-428`). An empty
+/// argument is skipped (`:387` `if (!arg) continue`), so in `sed -i '' s/a/b/
+/// f` the script is `s/a/b/`, not `''`; a `-f` value is taken only when it is
+/// non-empty (`:398-402`).
+///
+/// That is BSD sed's reading, where `-i ''` is an empty backup suffix. GNU
+/// sed takes the suffix only attached (`-i.bak`), so a separate `''` is its
+/// script and the word CC takes for the script is a file it edits in place:
+/// `sed -n -i '' .claude/settings.json` empties the file under GNU sed, and
+/// no path is checked here, as in CC.
 fn extract_sed_paths(args: &[String]) -> Vec<String> {
     let mut paths = Vec::new();
     let mut skip_next = false;
@@ -451,6 +468,10 @@ fn extract_sed_paths(args: &[String]) -> Vec<String> {
             continue;
         }
         let arg = &args[index];
+        if arg.is_empty() {
+            index += 1;
+            continue;
+        }
         if !after_double_dash && arg == "--" {
             after_double_dash = true;
             index += 1;
@@ -458,7 +479,7 @@ fn extract_sed_paths(args: &[String]) -> Vec<String> {
         }
         if !after_double_dash && arg.starts_with('-') {
             if matches!(arg.as_str(), "-f" | "--file") {
-                if let Some(script_file) = args.get(index + 1) {
+                if let Some(script_file) = args.get(index + 1).filter(|value| !value.is_empty()) {
                     paths.push(script_file.clone());
                     skip_next = true;
                 }
@@ -1287,6 +1308,62 @@ mod tests {
                 ],
             ),
             vec!["a".to_string(), "b".to_string()]
+        );
+    }
+
+    /// CC's `sed` and `find` extractors skip an empty argument
+    /// (`pathValidation.ts:387`, `:232`) and take a flag's value only when
+    /// it is non-empty (`:398-402`, `:254-258`). So in
+    /// `sed -i '' s/a/b/I .claude/settings.json` the script is `s/a/b/I`,
+    /// not `''`, and `.claude/settings.json` is the first path. Expected
+    /// values are CC 2.1.88's `PATH_EXTRACTORS.sed` / `.find` under Bun.
+    #[test]
+    fn sed_and_find_extractors_skip_empty_arguments_as_official() {
+        let owned = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        let sed_cases: [(&[&str], &[&str]); 12] = [
+            (
+                &[
+                    "-i",
+                    "",
+                    "s/a/b/I",
+                    ".claude/settings.json",
+                    "*.log",
+                    "--in-place",
+                ],
+                &[".claude/settings.json", "*.log"],
+            ),
+            (&["-i", "", "*.txt", "-ni", "1~2p", "--"], &["1~2p"]),
+            (&["", "s/a/b/", "f"], &["f"]),
+            (&["s/a/b/", "", "f"], &["f"]),
+            (&["-n", "", "f"], &[]),
+            (&["-e", "", "f"], &["f"]),
+            (&["-f", "", "f"], &["f"]),
+            (&["-f", "", "", "f"], &["f"]),
+            (&["--", "", "x", "y"], &["y"]),
+            (&["-i", "s/a/b/", "", "", "g"], &["g"]),
+            (&["", ""], &[]),
+            (&["--file", "", "s/a/b/", "f"], &["s/a/b/", "f"]),
+        ];
+        let find_cases: [(&[&str], &[&str]); 6] = [
+            (&["", "-name", "x"], &["."]),
+            (&["/etc", "", "-name", "x"], &["/etc"]),
+            (&["-newer", "", "x"], &["."]),
+            (&[".", "-newer", "", "-path", "p"], &[".", "p"]),
+            (&["--", "", "x"], &["x"]),
+            (&[""], &["."]),
+        ];
+        assert_eq!(
+            sed_cases.map(|(args, _)| extract_paths(PathCommand::Sed, &owned(args))),
+            sed_cases.map(|(_, paths)| owned(paths))
+        );
+        assert_eq!(
+            find_cases.map(|(args, _)| extract_paths(PathCommand::Find, &owned(args))),
+            find_cases.map(|(_, paths)| owned(paths))
         );
     }
 

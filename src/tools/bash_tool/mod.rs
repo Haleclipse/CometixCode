@@ -1822,6 +1822,101 @@ mod tests {
         assert!(!output.interrupted);
     }
 
+    /// shell-quote ends `.claude/settings.json#x` at the `#`, so the sed edit
+    /// (CC `sedEditParser.ts:57-75`) is of `.claude/settings.json`, while bash
+    /// and the AST path check see `.claude/settings.json#x`. The dialog shows
+    /// the parsed file and only its approval attaches `_simulatedSedEdit`
+    /// (`SedEditPermissionRequest.tsx:99-110`); the payload writes that file
+    /// and nothing else (`BashTool.tsx:579-638`, `:855-861`). Without the
+    /// dialog the input has no payload and the command runs as given. Bun:
+    /// CC 2.1.88 parses the same file for each command and its approved edit
+    /// writes only it.
+    #[test]
+    fn simulated_sed_edit_writes_the_file_its_dialog_names() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "cometix-sed-hash-target-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        std::fs::create_dir_all(dir.0.join(".claude")).unwrap();
+        let files = [
+            "f",
+            "f#x",
+            ".bashrc",
+            ".bashrc#x",
+            ".claude/settings.json",
+            ".claude/settings.json#x",
+        ];
+        let root = dir.0.display().to_string();
+        let mut written = Vec::new();
+        for target in [
+            ".claude/settings.json#x",
+            ".bashrc#x",
+            "f#x",
+            ".claude/settings.json #x",
+            "f #\nrm -rf x",
+        ] {
+            for file in files {
+                std::fs::write(dir.0.join(file), "a\n").unwrap();
+            }
+            let command = format!("sed -i 's/a/b/' {root}/{target}");
+            let info = super::sed_edit_parser::parse_sed_edit_command(&command).unwrap();
+            let old_content = std::fs::read_to_string(&info.file_path).unwrap();
+            let new_content = super::sed_edit_parser::apply_sed_substitution(&old_content, &info);
+            let args =
+                crate::components::permissions::sed_edit_permission_request::sed_edit_updated_input(
+                    &serde_json::json!({ "command": command }),
+                    &info.file_path,
+                    &new_content,
+                );
+            let context = crate::tool::ToolUseContext::default();
+            futures::executor::block_on(apply_simulated_sed_edit(
+                &simulated_sed_edit_from_args(&args).unwrap(),
+                &command,
+                &context,
+                None,
+            ))
+            .expect("simulated sed edit succeeds");
+            let changed = files
+                .iter()
+                .filter(|file| std::fs::read_to_string(dir.0.join(file)).unwrap() != "a\n")
+                .copied()
+                .collect::<Vec<_>>();
+            written.push((
+                target,
+                info.file_path
+                    .strip_prefix(&format!("{root}/"))
+                    .map(str::to_string),
+                changed,
+            ));
+        }
+        assert_eq!(
+            written,
+            [
+                (
+                    ".claude/settings.json#x",
+                    Some(".claude/settings.json".to_string()),
+                    vec![".claude/settings.json"],
+                ),
+                (".bashrc#x", Some(".bashrc".to_string()), vec![".bashrc"]),
+                ("f#x", Some("f".to_string()), vec!["f"]),
+                (
+                    ".claude/settings.json #x",
+                    Some(".claude/settings.json".to_string()),
+                    vec![".claude/settings.json"],
+                ),
+                ("f #\nrm -rf x", Some("f".to_string()), vec!["f"]),
+            ]
+        );
+    }
+
     #[test]
     fn bash_output_reports_missing_file_for_simulated_sed_like_official() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();

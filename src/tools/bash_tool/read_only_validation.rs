@@ -1,17 +1,14 @@
 //! Read-only constraint validation for Bash commands.
 //! Maps to: CC `tools/BashTool/readOnlyValidation.ts`.
 //!
-//! CC's `checkReadOnlyConstraints` (:1876) parses the command with
-//! shell-quote, rejects operator tokens and `$` expansion
-//! (`isCommandSafeViaFlagParsing` :1246), then validates every subcommand
-//! against per-flag configs: `COMMAND_ALLOWLIST` (:128),
-//! `READONLY_COMMANDS` (:1432), and `GIT_READ_ONLY_COMMANDS`
-//! (`utils/shell/readOnlyCommandValidation.ts`:107).
-//!
-//! The parser below mirrors the production legacy path: quoted operators stay
-//! in argv, while unquoted pipelines/compounds are split and every leaf must
-//! independently satisfy the complete private + shared flag maps. Unknown
-//! syntax fails closed.
+//! CC's `checkReadOnlyConstraints` (:1876) splits the command and asks
+//! `isCommandReadOnly` (:1678) of every subcommand: first
+//! `isCommandSafeViaFlagParsing` (:1246) on shell-quote words against the
+//! per-flag `COMMAND_ALLOWLIST` (:128, with the shared maps of
+//! `utils/shell/readOnlyCommandValidation.ts`), then the
+//! `READONLY_COMMAND_REGEXES` (:1509) on the command text. The `cd`, `ls`
+//! and `find` regexes are CC's; the other regex entries are still decided on
+//! shell-quote words (`regex_allowlist_command`).
 
 use crate::utils::string_utils::JsTrim;
 use regex::Regex;
@@ -1124,6 +1121,33 @@ static FIND_READ_ONLY_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
     )
     .expect("valid find read-only regex")
 });
+/// Maps to: CC `READONLY_COMMAND_REGEXES` `cd` entry
+/// (`readOnlyValidation.ts:1561-1562`): one single-quoted, double-quoted or
+/// bare word, tested on the command text. A backslash, a quote joined to a
+/// bare word and an unterminated quote all fail it. `regress`, so `\s` is JS
+/// whitespace; the classes take both halves of a surrogate pair or neither,
+/// so matching characters answers as JS's code units do.
+static CD_READ_ONLY_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+    regress::Regex::new(r#"^cd(?:\s+(?:'[^']*'|"[^"]*"|[^\s;|&`$(){}><#\\]+))?$"#)
+        .expect("valid cd read-only regex")
+});
+/// Maps to: CC `READONLY_COMMAND_REGEXES` `ls` entry
+/// (`readOnlyValidation.ts:1563-1564`), tested on the command text, so an
+/// operator, substitution, brace or newline character anywhere fails it,
+/// quoted or escaped. `regress` as for `cd`.
+static LS_READ_ONLY_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+    regress::Regex::new(r"^ls(?:\s+[^<>()$`|{}&;\n\r]*)?$").expect("valid ls read-only regex")
+});
+/// Maps to: CC `isCommandReadOnly`'s git flag checks
+/// (`readOnlyValidation.ts:1726`, `:1734`, `:1744`), JS `\s`.
+static GIT_INLINE_CONFIG_FLAG_RE: LazyLock<regress::Regex> =
+    LazyLock::new(|| regress::Regex::new(r"\s-c[\s=]").expect("valid git -c regex"));
+static GIT_EXEC_PATH_FLAG_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+    regress::Regex::new(r"\s--exec-path[\s=]").expect("valid git --exec-path regex")
+});
+static GIT_CONFIG_ENV_FLAG_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+    regress::Regex::new(r"\s--config-env[\s=]").expect("valid git --config-env regex")
+});
 static ECHO_READ_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?s)^echo(?:\s+(?:'[^']*'|"[^"$<>\n\r]*"|[^|;&`$(){}><#\\!"'\s]+))*(?:\s+2>&1)?\s*$"#,
@@ -1308,12 +1332,6 @@ fn validate_private_allowlist_command(raw: &str, words: &[String]) -> Option<boo
     if name == "hostname" && !HOSTNAME_READ_ONLY_RE.is_match(raw) {
         return Some(false);
     }
-    if raw.contains('`')
-        || (matches!(words.first().map(String::as_str), Some("grep" | "rg"))
-            && raw.contains(['\n', '\r']))
-    {
-        return Some(false);
-    }
     Some(!private_command_is_dangerous(
         name,
         raw,
@@ -1371,7 +1389,22 @@ fn uniq_regex_safe(args: &[&str]) -> bool {
     true
 }
 
-fn regex_allowlist_command(raw: &str, first: &str, rest: &[&str], unmatched_quote: bool) -> bool {
+/// The `READONLY_COMMAND_REGEXES` entries (`readOnlyValidation.ts:1509-1570`)
+/// other than `cd`, `ls` and `find`, still decided on shell-quote words
+/// rather than CC's regex on the command text: a command whose words do not
+/// parse, or hold an operator or comment, matches none of them. The
+/// differences from CC are listed in `docs/BASH_LEGACY_GATE_T10.md`, in the
+/// read-only survey of the T10a-4 section.
+fn regex_allowlist_command(raw: &str) -> bool {
+    let Some(words) = parse_read_only_words(raw) else {
+        return false;
+    };
+    let Some((first, rest)) = words.split_first() else {
+        return false;
+    };
+    let first = first.as_str();
+    let rest = rest.iter().map(String::as_str).collect::<Vec<_>>();
+    let rest = rest.as_slice();
     for external in ["docker ps", "docker images"] {
         if (raw == external || raw.starts_with(&format!("{external} ")))
             && !raw.chars().any(|character| {
@@ -1388,7 +1421,7 @@ fn regex_allowlist_command(raw: &str, first: &str, rest: &[&str], unmatched_quot
         return raw_make_regex_safe(raw, first);
     }
     match first {
-        "echo" => !unmatched_quote && ECHO_READ_ONLY_RE.is_match(raw),
+        "echo" => ECHO_READ_ONLY_RE.is_match(raw),
         "claude" => matches!(raw.trim(), "claude -h" | "claude --help"),
         "uniq" => uniq_regex_safe(rest),
         "pwd" | "whoami" | "alias" => rest.is_empty(),
@@ -1426,69 +1459,88 @@ fn regex_allowlist_command(raw: &str, first: &str, rest: &[&str], unmatched_quot
                 })
                 && !raw.contains('`')
         }
-        "cd" => rest.len() <= 1,
-        "ls" => true,
-        "find" => FIND_READ_ONLY_RE.find(raw).is_some(),
         _ => false,
     }
 }
 
-/// Maps to CC `isCommandReadOnly(command)`.
-fn command_is_read_only(raw: &str) -> bool {
-    // CC `readOnlyValidation.ts:1682` `command.trim()` (and `:1685`).
-    let mut effective_raw = raw.js_trim();
-    if crate::utils::shell::read_only_command_validation::contains_vulnerable_unc_path(
-        effective_raw,
-    ) || contains_unquoted_expansion(effective_raw)
+/// Maps to: CC `isCommandSafeViaFlagParsing(command)`
+/// (`readOnlyValidation.ts:1246-1408`): the `COMMAND_ALLOWLIST` half of the
+/// read-only check. Shell-quote words with variables kept and globs as their
+/// pattern (`:1250-1261`); any operator or comment fails it (`:1266-1269`),
+/// as does a command no map holds (`:1302-1304`). The shared Git/GH/Docker/
+/// rg/pyright maps (`utils/shell/readOnlyCommandValidation.ts`) and the
+/// private ones are looked up by their owners; each runs CC's `git
+/// ls-remote` and `$`/brace checks (`:1306-1369`), `validateFlags`
+/// (`:1372-1381`), the `hostname` regex and the callbacks (`:1383`,
+/// `:1397-1405`).
+fn is_command_safe_via_flag_parsing(command: &str) -> bool {
+    let Some(tokens) = parse_read_only_words(command) else {
+        return false;
+    };
+    let Some(name) = tokens.first() else {
+        return false;
+    };
+    let valid = match crate::utils::shell::read_only_command_validation::validate_shared_command(
+        command,
+        &tokens,
+        cfg!(feature = "anthropic_internal"),
+    ) {
+        Some(valid) => valid,
+        None => {
+            // CC `:1351-1369`; the private maps are all single-word.
+            if tokens.iter().skip(1).any(|token| {
+                token.contains('$')
+                    || (token.contains('{') && (token.contains(',') || token.contains("..")))
+            }) {
+                return false;
+            }
+            match validate_private_allowlist_command(command, &tokens) {
+                Some(valid) => valid,
+                None => return false,
+            }
+        }
+    };
+    // CC `:1386-1396`, for every map. Only `hostname` has a `regex`, which
+    // admits neither a backtick nor a newline.
+    valid
+        && !command.contains('`')
+        && !(matches!(name.as_str(), "rg" | "grep") && command.contains(['\n', '\r']))
+}
+
+/// Maps to: CC `READONLY_COMMAND_REGEXES` (`readOnlyValidation.ts:1509-1570`)
+/// as the loop of `isCommandReadOnly` tests it (`:1719-1720`): does any
+/// entry match the command text.
+fn matches_read_only_command_regexes(command: &str) -> bool {
+    CD_READ_ONLY_RE.find(command).is_some()
+        || LS_READ_ONLY_RE.find(command).is_some()
+        || FIND_READ_ONLY_RE.find(command).is_some()
+        || regex_allowlist_command(command)
+}
+
+/// Maps to: CC `isCommandReadOnly(command)` (`readOnlyValidation.ts:1678-1752`).
+fn is_command_read_only(command: &str) -> bool {
+    // CC `:1682-1686`: JS trim, then a trailing ` 2>&1` comes off the text.
+    let mut test_command = command.js_trim();
+    if let Some(stripped) = test_command.strip_suffix(" 2>&1") {
+        test_command = stripped.js_trim();
+    }
+    // CC `:1690-1708`.
+    if crate::utils::shell::read_only_command_validation::contains_vulnerable_unc_path(test_command)
+        || contains_unquoted_expansion(test_command)
     {
         return false;
     }
-    let Some(mut effective_words) = parse_read_only_words(effective_raw) else {
-        return false;
-    };
-    if effective_words.iter().any(|word| word == "2>&1") {
-        if effective_words.last().is_some_and(|word| word == "2>&1")
-            && effective_raw.ends_with(" 2>&1")
-        {
-            effective_words.pop();
-            effective_raw = effective_raw
-                .strip_suffix(" 2>&1")
-                .unwrap_or(effective_raw)
-                .js_trim();
-        } else {
-            return false;
-        }
+    // CC `:1715-1717`.
+    if is_command_safe_via_flag_parsing(test_command) {
+        return true;
     }
-    let Some((first, rest)) = effective_words.split_first() else {
-        return false;
-    };
-    let first = first.as_str();
-    let rest = rest.iter().map(String::as_str).collect::<Vec<_>>();
-
-    // Maps to the shared Git/GH/Docker/rg/pyright maps. Shared callbacks and
-    // double-dash semantics remain in their source owner.
-    if let Some(valid) = crate::utils::shell::read_only_command_validation::validate_shared_command(
-        effective_raw,
-        &effective_words,
-        cfg!(feature = "anthropic_internal"),
-    ) {
-        return valid;
-    }
-
-    // Maps to BashTool's private COMMAND_ALLOWLIST (51 entries total after
-    // shared spreads, plus ant-only `aki`).
-    if effective_words.iter().skip(1).any(|word| {
-        word.contains('$') || (word.contains('{') && (word.contains(',') || word.contains("..")))
-    }) {
-        // Regex fallback still gets a chance for literal `$` in echo's
-        // single-quoted arguments, exactly like CC's containsUnquotedExpansion.
-        return regex_allowlist_command(effective_raw, first, &rest, false);
-    }
-    if let Some(valid) = validate_private_allowlist_command(effective_raw, &effective_words) {
-        return valid;
-    }
-
-    regex_allowlist_command(effective_raw, first, &rest, false)
+    // CC `:1719-1750`: a regex-matched command naming `git` is refused with
+    // a `-c`, `--exec-path` or `--config-env` flag, whatever the command.
+    matches_read_only_command_regexes(test_command)
+        && !(test_command.contains("git")
+            && (GIT_INLINE_CONFIG_FLAG_RE.find(test_command).is_some()
+                || GIT_EXEC_PATH_FLAG_RE.find(test_command).is_some()
+                || GIT_CONFIG_ENV_FLAG_RE.find(test_command).is_some()))
 }
 
 /// Maps to CC `commandHasAnyGit(command)`.
@@ -1625,7 +1677,7 @@ pub(crate) fn check_read_only_constraints(command: &str, cwd: &std::path::Path) 
             matches!(
                 super::bash_security::bash_command_is_safe_deprecated(subcommand),
                 crate::utils::permissions::permission_result::PermissionResult::Passthrough { .. }
-            ) && command_is_read_only(subcommand)
+            ) && is_command_read_only(subcommand)
         })
 }
 
@@ -1702,6 +1754,146 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(
             cases.map(|(command, _)| (command, check_read_only_constraints(command, &cwd))),
+            cases
+        );
+    }
+
+    /// `isCommandReadOnly` (`readOnlyValidation.ts:1678-1752`) tests CC's
+    /// `cd` and `ls` regexes (`:1561-1564`) on the command text: `cd` takes
+    /// one quoted or bare word, an escape or a quote joined to a word fails
+    /// it, and `ls` fails on an operator, substitution or brace character
+    /// anywhere, quoted or escaped. A command those regexes (or any other
+    /// entry) match is still refused when it names `git` and has a `-c`,
+    /// `--exec-path` or `--config-env` flag (`:1726-1747`), whatever the
+    /// command. `isCommandSafeViaFlagParsing` refuses a newline in an `rg`
+    /// or `grep` command (`:1390-1396`), the shared `rg` map included.
+    /// Expected values are CC 2.1.88's `checkReadOnlyConstraints({ command },
+    /// commandHasAnyCd(command))` under Bun (`allow` is `true`).
+    #[test]
+    fn cd_ls_regexes_and_git_flag_checks_match_official() {
+        let cases = [
+            ("cd", true),
+            ("cd a", true),
+            ("cd 'a b'", true),
+            ("cd \"a b\"", true),
+            ("cd \"\"", true),
+            ("cd ''", true),
+            ("cd \\(", false),
+            ("cd \\)", false),
+            ("cd a\\ b", false),
+            ("cd ''x", true),
+            ("cd a'b c'", false),
+            ("cd 'a'\"b\"", true),
+            ("cd \" [a]", false),
+            ("cd \" a..b", false),
+            ("cd \"a b\"\"", false),
+            ("cd ' \\ a", false),
+            ("cd .claude/settings.json'a b'", false),
+            ("cd a b", false),
+            ("cd 'a b' c", false),
+            ("cd \"a;b\"", true),
+            ("cd 'a|b'", true),
+            ("cd \"a#b\"", true),
+            ("cd a#b", false),
+            ("cd #x", false),
+            ("cd a 2>&1", true),
+            ("cd\ta", true),
+            ("cd\u{a0}a", false),
+            ("cd\u{feff}a", false),
+            ("cd\u{85}a", false),
+            ("cd a\u{85}", true),
+            ("cd -", true),
+            ("cd ~", true),
+            ("cd ..", true),
+            ("cd /tmp", true),
+            ("ls", true),
+            ("ls -la", true),
+            ("ls \\(", false),
+            ("ls \\)", false),
+            ("ls 0 \\)", false),
+            ("ls a..b \\)", false),
+            ("ls cat \\( cd", false),
+            ("ls \\( \"a\\\"b\" a", false),
+            ("ls \\( 1 \"a b\"", false),
+            ("ls \\( \u{1f600}", false),
+            ("ls \" 2> &1\"x\" y \"a b\"", false),
+            ("ls -\" 2> &1 \"a\\\"b\"", false),
+            ("ls 'a;b'", false),
+            ("ls \"a|b\"", false),
+            ("ls a\\;b", false),
+            ("ls \"{a}\"", false),
+            ("ls '(x)'", false),
+            ("ls a\\ b", false),
+            ("ls 'a b'", true),
+            ("ls a#b", false),
+            ("ls #x", false),
+            ("ls a #b", false),
+            ("ls \"a\" #c", false),
+            ("ls a 2>&1", true),
+            ("ls -la 2>&1", true),
+            ("ls\tfoo", true),
+            ("ls\u{85}x", false),
+            ("ls\u{feff}x", false),
+            ("ls a\u{85}", true),
+            ("ls ~", true),
+            ("ls ..", true),
+            ("ls 'a\nb'", false),
+            ("find . #x", false),
+            ("find . -name a#b", false),
+            ("find . 2>&1", true),
+            ("diff -c - .git", false),
+            ("cat git -c x", false),
+            ("cat -c=x .gitignore", false),
+            ("cat x --exec-path=y git", false),
+            ("cat x --config-env=a git", false),
+            ("cat --exec-path git", false),
+            ("ls --config-env git", false),
+            ("ls -c git", false),
+            ("cat x -c", true),
+            ("head -c 10 .gitignore", false),
+            ("rg 'a\nb' '#'", false),
+            ("rg : ~/x'a\nb'", false),
+            ("grep 'a\nb' f", false),
+            ("rg a", true),
+            ("git log 'a\nb'", true),
+        ];
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            cases.map(|(command, _)| (command, check_read_only_constraints(command, &cwd))),
+            cases
+        );
+    }
+
+    /// `isCommandReadOnly` on one subcommand (`readOnlyValidation.ts:1678-1752`).
+    /// A trailing ` 2>&1` comes off the text first (`:1683-1686`), which
+    /// `checkReadOnlyConstraints` never shows because `splitCommand` drops the
+    /// redirection; the regexes run whatever shell-quote makes of the text,
+    /// so `ls #x` matches although its parse holds a comment. Expected values
+    /// are CC 2.1.88's module-private `isCommandReadOnly` under Bun, exported
+    /// at load time by a Bun plugin.
+    #[test]
+    fn is_command_read_only_matches_official() {
+        let cases = [
+            ("cat a 2>&1", true),
+            ("ls a 2>&1", true),
+            ("cd a 2>&1", true),
+            ("ls a  2>&1", true),
+            ("ls a 2>&1 ", true),
+            ("ls a\t2>&1", false),
+            ("echo hi 2>&1", true),
+            ("rg x 2>&1", true),
+            ("cat a 2>&1 2>&1", false),
+            (" 2>&1", false),
+            ("ls 2>&1", true),
+            ("git status 2>&1", true),
+            ("cd \\( 2>&1", false),
+            ("ls #x", true),
+            ("ls a#b", true),
+            ("find . #x", true),
+            ("cd a#b", false),
+        ];
+        assert_eq!(
+            cases.map(|(command, _)| (command, is_command_read_only(command))),
             cases
         );
     }
