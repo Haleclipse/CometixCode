@@ -3,7 +3,9 @@
 //! Operator/pipe permission helpers. Parsing and redirection stripping delegate
 //! to `utils/bash/ParsedCommand.ts`'s Rust owner, matching the CC boundary.
 
+use crate::utils::bash::parser::Node;
 use crate::utils::permissions::permission_result::{PermissionDecisionReason, PermissionResult};
+use crate::utils::string_utils::JsTrim;
 
 #[derive(Clone, Copy)]
 pub struct CommandIdentityCheckers {
@@ -32,7 +34,7 @@ where
 {
     let cd_commands = segments
         .iter()
-        .filter(|segment| (checkers.is_normalized_cd_command)(segment.trim()))
+        .filter(|segment| (checkers.is_normalized_cd_command)(segment.js_trim()))
         .count();
     if cd_commands > 1 {
         let reason = PermissionDecisionReason::Other {
@@ -59,7 +61,7 @@ where
     let mut has_git = false;
     for segment in segments {
         for subcommand in crate::utils::bash::commands::split_command_deprecated(segment) {
-            let trimmed = subcommand.trim();
+            let trimmed = subcommand.js_trim();
             if (checkers.is_normalized_cd_command)(trimmed) {
                 has_cd = true;
             }
@@ -93,7 +95,7 @@ where
     let mut segment_results: indexmap::IndexMap<String, Box<PermissionResult>> =
         indexmap::IndexMap::new();
     for segment in segments {
-        let trimmed = segment.trim();
+        let trimmed = segment.js_trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -175,35 +177,32 @@ pub fn build_segment_without_redirections(segment_command: &str) -> String {
         .unwrap_or_else(|| segment_command.to_string())
 }
 
-/// Maps to CC `checkCommandOperatorPermissions(...)`. `ParsedCommand` selects
-/// the tree-sitter implementation for internal builds and the official-shaped
-/// regex fallback otherwise.
+/// Maps to: CC `bashCommandHelpers.ts:176-201` `checkCommandOperatorPermissions`.
+/// `ast_root` is CC's `astRoot` (`bashPermissions.ts:1981`): the tree the AST
+/// path walked to a simple result, which gives the parsed command without a
+/// second parse, or `None` for CC's `null` (no tree: the legacy path, the
+/// external build, or the injection check switched off), where
+/// `ParsedCommand` parses. CC's `PARSE_ABORTED` never gets here, as its
+/// too-complex result returns first.
 pub fn check_command_operator_permissions<F>(
     input_command: &str,
     bash_tool_has_permission_fn: F,
     checkers: CommandIdentityCheckers,
+    ast_root: Option<&Node<'_>>,
 ) -> PermissionResult
 where
     F: FnMut(&str) -> PermissionResult,
 {
-    bash_tool_check_command_operator_permissions(
-        input_command,
-        bash_tool_has_permission_fn,
-        checkers,
-    )
-}
-
-/// Maps to CC local `bashToolCheckCommandOperatorPermissions(...)`.
-pub fn bash_tool_check_command_operator_permissions<F>(
-    input_command: &str,
-    bash_tool_has_permission_fn: F,
-    checkers: CommandIdentityCheckers,
-) -> PermissionResult
-where
-    F: FnMut(&str) -> PermissionResult,
-{
-    let Some(parsed) = crate::utils::bash::parsed_command::ParsedCommand::parse(input_command)
-    else {
+    let parsed = match ast_root {
+        Some(ast_root) => Some(
+            crate::utils::bash::parsed_command::build_parsed_command_from_root(
+                input_command,
+                ast_root,
+            ),
+        ),
+        None => crate::utils::bash::parsed_command::ParsedCommand::parse(input_command),
+    };
+    let Some(parsed) = parsed else {
         return PermissionResult::Passthrough {
             message: "Failed to parse command".to_string(),
             decision_reason: None,
@@ -212,11 +211,37 @@ where
             pending_classifier_check: None,
         };
     };
-    let is_unsafe_compound = parsed.get_tree_sitter_analysis().is_some_and(|analysis| {
-        analysis.compound_structure.has_subshell || analysis.compound_structure.has_command_group
-    }) || (parsed.get_tree_sitter_analysis().is_none()
-        && crate::utils::bash::commands::is_unsafe_compound_command_deprecated(input_command));
+    bash_tool_check_command_operator_permissions(
+        input_command,
+        bash_tool_has_permission_fn,
+        checkers,
+        parsed.as_ref(),
+    )
+}
+
+/// Maps to: CC `bashCommandHelpers.ts:203-268`
+/// `bashToolCheckCommandOperatorPermissions`.
+fn bash_tool_check_command_operator_permissions<F>(
+    input_command: &str,
+    bash_tool_has_permission_fn: F,
+    checkers: CommandIdentityCheckers,
+    parsed: &dyn crate::utils::bash::parsed_command::IParsedCommand,
+) -> PermissionResult
+where
+    F: FnMut(&str) -> PermissionResult,
+{
+    let ts_analysis = parsed.get_tree_sitter_analysis();
+    let is_unsafe_compound = match ts_analysis {
+        Some(ts_analysis) => {
+            ts_analysis.compound_structure.has_subshell
+                || ts_analysis.compound_structure.has_command_group
+        }
+        None => crate::utils::bash::commands::is_unsafe_compound_command_deprecated(input_command),
+    };
     if is_unsafe_compound {
+        // CC calls `bashCommandIsSafeAsync_DEPRECATED`, whose validators read
+        // the parsed command's quote context where it has one; the regex
+        // version only changes which message this ask carries.
         let safety_result = super::bash_security::bash_command_is_safe_deprecated(input_command);
         let reason = PermissionDecisionReason::Other {
             reason: match safety_result {
@@ -408,6 +433,7 @@ mod tests {
                 }
             },
             CommandIdentityCheckers::default(),
+            None,
         );
         assert!(matches!(
             result,
@@ -422,7 +448,8 @@ mod tests {
             check_command_operator_permissions(
                 "echo hi",
                 |_| allow_result(),
-                CommandIdentityCheckers::default()
+                CommandIdentityCheckers::default(),
+                None,
             ),
             PermissionResult::Passthrough { ref message, .. } if message == "No pipes found in command"
         ));
@@ -430,7 +457,8 @@ mod tests {
             check_command_operator_permissions(
                 "(echo hi)",
                 |_| allow_result(),
-                CommandIdentityCheckers::default()
+                CommandIdentityCheckers::default(),
+                None,
             ),
             PermissionResult::Ask { ref message, .. }
                 if message == "This command uses shell operators that require approval for safety"

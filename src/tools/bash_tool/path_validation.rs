@@ -4,7 +4,7 @@
 //! safety rules remain in `utils/permissions/path_validation.rs`, matching the
 //! official split between Bash command parsing and generic path policy.
 //!
-//! Internal tree-sitter builds consume AST-derived `Redirect[]` /
+//! Internal builds (CC's `TREE_SITTER_BASH`) consume AST-derived `Redirect[]` /
 //! `SimpleCommand[]` inputs directly; parser-unavailable external builds retain
 //! the official legacy `splitCommand_DEPRECATED` fallback.
 

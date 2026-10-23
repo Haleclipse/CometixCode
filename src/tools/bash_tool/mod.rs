@@ -303,7 +303,7 @@ fn is_auto_backgrounding_allowed(command: &str) -> bool {
 
 /// Prepare Bash hook `if` matching once per invocation. Maps to CC
 /// `BashTool.preparePermissionMatcher` (`BashTool.tsx:663-681`). External CC
-/// builds have no tree-sitter Bash parser, so `parse-unavailable` deliberately
+/// builds parse no Bash AST (`TREE_SITTER_BASH` is off), so `parse-unavailable` deliberately
 /// fails safe by running every Bash-content hook. The internal projection uses
 /// the statically recoverable argv subset and likewise fails safe for any shell
 /// construct it cannot prove simple.

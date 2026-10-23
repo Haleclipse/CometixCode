@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(
             list.len(),
             usize::from(crate::utils::build_profile::build_audience().is_external()),
-            "external CC runs the hook when tree-sitter is parse-unavailable"
+            "external CC runs the hook when the AST parse is unavailable"
         );
 
         let wrong_tool = conditional_hook("Read(**)");

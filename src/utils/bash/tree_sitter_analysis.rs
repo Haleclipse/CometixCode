@@ -1,11 +1,18 @@
-//! Tree-sitter Bash analysis helpers.
+//! Bash syntax-tree analysis for the security validators.
 //!
-//! Maps to: CC `utils/bash/treeSitterAnalysis.ts`.
-//! This module owns quote context, compound structure, actual-operator, and
-//! dangerous-pattern projections. Security policy remains with its consumers.
+//! Maps to: CC `utils/bash/treeSitterAnalysis.ts:1-507`. CC kept the name
+//! from the tree-sitter grammar its parser's trees are shaped after; the trees
+//! here are those of CC's own parser (`bash_parser.rs`). Security policy
+//! remains with the consumers.
+//!
+//! The trees' offsets are UTF-8 bytes, while CC indexes the command with them
+//! as a JS string, by UTF-16 code unit (`command[i]`, `String#slice`). The
+//! quote context keeps that: it works on the command's UTF-16 code units and
+//! returns them as a string, a lone surrogate becoming U+FFFD.
 
-use tree_sitter::Node;
+use super::parser::Node;
 
+/// Maps to: CC `treeSitterAnalysis.ts:21-28` `QuoteContext`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuoteContext {
     pub with_double_quotes: String,
@@ -13,6 +20,7 @@ pub struct QuoteContext {
     pub unquoted_keep_quote_chars: String,
 }
 
+/// Maps to: CC `treeSitterAnalysis.ts:30-43` `CompoundStructure`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompoundStructure {
     pub has_compound_operators: bool,
@@ -23,6 +31,7 @@ pub struct CompoundStructure {
     pub segments: Vec<String>,
 }
 
+/// Maps to: CC `treeSitterAnalysis.ts:45-56` `DangerousPatterns`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DangerousPatterns {
     pub has_command_substitution: bool,
@@ -32,6 +41,7 @@ pub struct DangerousPatterns {
     pub has_comment: bool,
 }
 
+/// Maps to: CC `treeSitterAnalysis.ts:58-64` `TreeSitterAnalysis`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TreeSitterAnalysis {
     pub quote_context: QuoteContext,
@@ -42,80 +52,106 @@ pub struct TreeSitterAnalysis {
 
 type Span = (usize, usize);
 
+/// Maps to: CC `treeSitterAnalysis.ts:66-71` `QuoteSpans`.
 #[derive(Default)]
 struct QuoteSpans {
-    raw: Vec<Span>,
-    ansi_c: Vec<Span>,
-    double: Vec<Span>,
-    heredoc: Vec<Span>,
+    raw: Vec<Span>,     // raw_string (single-quoted)
+    ansi_c: Vec<Span>,  // ansi_c_string ($'...')
+    double: Vec<Span>,  // string (double-quoted)
+    heredoc: Vec<Span>, // quoted heredoc_redirect
 }
 
-fn children(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
-    node.children(&mut cursor).collect()
-}
-
-fn node_text<'a>(node: Node<'_>, command: &'a str) -> &'a str {
-    command
-        .get(node.start_byte()..node.end_byte())
-        .unwrap_or_default()
-}
-
-fn quoted_heredoc(node: Node<'_>, command: &str) -> bool {
-    children(node).into_iter().any(|child| {
-        child.kind() == "heredoc_start"
-            && node_text(child, command)
-                .chars()
-                .next()
-                .is_some_and(|first| matches!(first, '\'' | '"' | '\\'))
-    })
-}
-
-fn collect_quote_spans(node: Node<'_>, command: &str, spans: &mut QuoteSpans, in_double: bool) {
-    match node.kind() {
+/// Maps to: CC `treeSitterAnalysis.ts:73-137` `collectQuoteSpans`.
+fn collect_quote_spans(node: &Node<'_>, out: &mut QuoteSpans, in_double: bool) {
+    match node.r#type {
         "raw_string" => {
-            spans.raw.push((node.start_byte(), node.end_byte()));
-            return;
+            out.raw.push((node.start_index, node.end_index));
+            return; // literal body, no nested quotes possible
         }
         "ansi_c_string" => {
-            spans.ansi_c.push((node.start_byte(), node.end_byte()));
-            return;
+            out.ansi_c.push((node.start_index, node.end_index));
+            return; // literal body
         }
         "string" => {
+            // Only collect the outermost string (matches old per-type walk
+            // which stops at first match). Recurse regardless — a nested
+            // $(cmd 'x') inside "..." has a real inner raw_string.
             if !in_double {
-                spans.double.push((node.start_byte(), node.end_byte()));
+                out.double.push((node.start_index, node.end_index));
             }
-            for child in children(node) {
-                collect_quote_spans(child, command, spans, true);
+            for child in &node.children {
+                collect_quote_spans(child, out, true);
             }
             return;
         }
-        "heredoc_redirect" if quoted_heredoc(node, command) => {
-            spans.heredoc.push((node.start_byte(), node.end_byte()));
-            return;
+        "heredoc_redirect" => {
+            // Quoted heredocs (<<'EOF', <<"EOF", <<\EOF): literal body.
+            // Unquoted (<<EOF) expands $()/${} — the body can contain
+            // $(cmd 'x') whose inner '...' IS a real raw_string node.
+            // Detection: heredoc_start text starts with '/"/\\
+            // `child.text[0]` is the first UTF-16 code unit, compared with
+            // ASCII characters, as the first byte is here.
+            let mut is_quoted = false;
+            for child in &node.children {
+                if child.r#type == "heredoc_start" {
+                    let first = child.text.as_bytes().first();
+                    is_quoted = matches!(first, Some(b'\'' | b'"' | b'\\'));
+                    break;
+                }
+            }
+            if is_quoted {
+                out.heredoc.push((node.start_index, node.end_index));
+                return; // literal body, no nested quote nodes
+            }
+            // Unquoted: recurse into heredoc_body → command_substitution →
+            // inner quote nodes.
         }
         _ => {}
     }
-    for child in children(node) {
-        collect_quote_spans(child, command, spans, in_double);
+
+    for child in &node.children {
+        collect_quote_spans(child, out, in_double);
     }
 }
 
-fn outermost_spans(spans: &[Span]) -> Vec<Span> {
+/// Maps to: CC `treeSitterAnalysis.ts:139-150` `buildPositionSet`, as a
+/// table over the command's `length` UTF-16 code units, the only positions
+/// CC looks up.
+fn build_position_set(spans: &[Span], length: usize) -> Vec<bool> {
+    let mut set = vec![false; length];
+    for &(start, end) in spans {
+        for position in start..end.min(length) {
+            set[position] = true;
+        }
+    }
+    set
+}
+
+/// Maps to: CC `treeSitterAnalysis.ts:152-172` `dropContainedSpans`.
+fn drop_contained_spans<T: Copy>(spans: &[T], span: impl Fn(&T) -> Span) -> Vec<T> {
     spans
         .iter()
-        .copied()
         .enumerate()
-        .filter_map(|(index, span)| {
-            (!spans.iter().enumerate().any(|(other_index, other)| {
-                index != other_index
-                    && other.0 <= span.0
-                    && other.1 >= span.1
-                    && (other.0 < span.0 || other.1 > span.1)
-            }))
-            .then_some(span)
+        .filter(|(i, s)| {
+            let s = span(s);
+            !spans.iter().enumerate().any(|(j, other)| {
+                let other = span(other);
+                j != *i && other.0 <= s.0 && other.1 >= s.1 && (other.0 < s.0 || other.1 > s.1)
+            })
         })
+        .map(|(_, s)| *s)
         .collect()
+}
+
+/// JS `String#slice(start, end)` on UTF-16 code units: indices clamped to the
+/// string, empty when the end is at or before the start.
+fn js_slice(units: &[u16], start: usize, end: usize) -> &[u16] {
+    let (start, end) = (start.min(units.len()), end.min(units.len()));
+    if end <= start {
+        &[]
+    } else {
+        &units[start..end]
+    }
 }
 
 fn from_utf16_lossy(units: &[u16]) -> String {
@@ -124,278 +160,315 @@ fn from_utf16_lossy(units: &[u16]) -> String {
         .collect()
 }
 
-// `bashParser.ts` exposes UTF-8 byte offsets while these CC helpers use JS
-// `String.slice()`/indexing (UTF-16 code units). Preserve that observable
-// behavior, including its non-ASCII offset semantics.
-fn remove_spans(command: &str, spans: &[Span]) -> String {
-    let mut sorted = outermost_spans(spans);
-    sorted.sort_unstable_by(|left, right| right.0.cmp(&left.0));
-    let mut result = command.encode_utf16().collect::<Vec<_>>();
+/// Maps to: CC `treeSitterAnalysis.ts:174-189` `removeSpans`, on the
+/// command's UTF-16 code units.
+fn remove_spans(command: &[u16], spans: &[Span]) -> Vec<u16> {
+    if spans.is_empty() {
+        return command.to_vec();
+    }
+
+    // Drop inner spans that are fully contained in an outer one, then sort by
+    // start index descending so we can splice without offset shifts. JS
+    // `Array#sort` is stable, as `sort_by` is.
+    let mut sorted = drop_contained_spans(spans, |s| *s);
+    sorted.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut result = command.to_vec();
     for (start, end) in sorted {
-        let start = start.min(result.len());
-        let end = end.min(result.len());
-        if start <= end {
-            result.drain(start..end);
-        }
+        result = [
+            js_slice(&result, 0, start),
+            js_slice(&result, end, usize::MAX),
+        ]
+        .concat();
     }
-    from_utf16_lossy(&result)
+    result
 }
 
-fn replace_spans_keep_quotes(
-    command: &str,
-    spans: &[(usize, usize, &'static str, &'static str)],
-) -> String {
-    let plain = spans
-        .iter()
-        .map(|(start, end, _, _)| (*start, *end))
-        .collect::<Vec<_>>();
-    let outer = outermost_spans(&plain);
-    let mut filtered = spans
-        .iter()
-        .copied()
-        .filter(|(start, end, _, _)| outer.contains(&(*start, *end)))
-        .collect::<Vec<_>>();
-    filtered.sort_unstable_by(|left, right| right.0.cmp(&left.0));
-    let mut result = command.encode_utf16().collect::<Vec<_>>();
-    for (start, end, open, close) in filtered {
-        let start = start.min(result.len());
-        let end = end.min(result.len());
-        if start <= end {
-            result.splice(start..end, open.encode_utf16().chain(close.encode_utf16()));
-        }
+/// Maps to: CC `treeSitterAnalysis.ts:191-207` `replaceSpansKeepQuotes`, on
+/// the command's UTF-16 code units.
+fn replace_spans_keep_quotes(command: &[u16], spans: &[(usize, usize, &str, &str)]) -> Vec<u16> {
+    if spans.is_empty() {
+        return command.to_vec();
     }
-    from_utf16_lossy(&result)
+
+    let mut sorted = drop_contained_spans(spans, |s| (s.0, s.1));
+    sorted.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut result = command.to_vec();
+    for (start, end, open, close) in sorted {
+        // Replace content but keep the quote delimiters
+        let mut next = js_slice(&result, 0, start).to_vec();
+        next.extend(open.encode_utf16());
+        next.extend(close.encode_utf16());
+        next.extend_from_slice(js_slice(&result, end, usize::MAX));
+        result = next;
+    }
+    result
 }
 
-/// Maps to CC `extractQuoteContext(rootNode, command)`.
-pub fn extract_quote_context(root: Node<'_>, command: &str) -> QuoteContext {
+/// Maps to: CC `treeSitterAnalysis.ts:209-290` `extractQuoteContext`.
+pub fn extract_quote_context(root_node: &Node<'_>, command: &str) -> QuoteContext {
+    // Single walk collects all quote span types at once.
     let mut spans = QuoteSpans::default();
-    collect_quote_spans(root, command, &mut spans, false);
+    collect_quote_spans(root_node, &mut spans, false);
+    let single_quote_spans = &spans.raw;
+    let ansi_c_spans = &spans.ansi_c;
+    let double_quote_spans = &spans.double;
+    let quoted_heredoc_spans = &spans.heredoc;
+    let all_quote_spans = [
+        single_quote_spans.as_slice(),
+        ansi_c_spans,
+        double_quote_spans,
+        quoted_heredoc_spans,
+    ]
+    .concat();
 
-    let literal_spans = spans
-        .raw
-        .iter()
-        .chain(&spans.ansi_c)
-        .chain(&spans.heredoc)
-        .copied()
-        .collect::<Vec<_>>();
     let command_units = command.encode_utf16().collect::<Vec<_>>();
-    let mut excluded = vec![false; command_units.len()];
-    for (start, end) in &literal_spans {
-        for position in *start..(*end).min(excluded.len()) {
-            excluded[position] = true;
+
+    // Build a set of positions that should be excluded for each output variant.
+    // For withDoubleQuotes: remove single-quoted spans entirely, plus the
+    // opening/closing `"` delimiters of double-quoted spans (but keep the
+    // content between them).
+    let single_quote_set = build_position_set(
+        &[
+            single_quote_spans.as_slice(),
+            ansi_c_spans,
+            quoted_heredoc_spans,
+        ]
+        .concat(),
+        command_units.len(),
+    );
+    let mut double_quote_delim_set = vec![false; command_units.len()];
+    for &(start, end) in double_quote_spans {
+        // opening "
+        if let Some(position) = double_quote_delim_set.get_mut(start) {
+            *position = true;
+        }
+        // closing "
+        if let Some(position) = end
+            .checked_sub(1)
+            .and_then(|end| double_quote_delim_set.get_mut(end))
+        {
+            *position = true;
         }
     }
-    for (start, end) in &spans.double {
-        if *start < excluded.len() {
-            excluded[*start] = true;
+    let mut with_double_quotes = Vec::with_capacity(command_units.len());
+    for (i, &unit) in command_units.iter().enumerate() {
+        if single_quote_set[i] {
+            continue;
         }
-        if *end > 0 && *end - 1 < excluded.len() {
-            excluded[*end - 1] = true;
+        if double_quote_delim_set[i] {
+            continue;
         }
+        with_double_quotes.push(unit);
     }
-    let with_double_quotes = from_utf16_lossy(
-        &command_units
-            .iter()
-            .enumerate()
-            .filter_map(|(position, unit)| (!excluded[position]).then_some(*unit))
-            .collect::<Vec<_>>(),
-    );
 
-    let all_spans = spans
-        .raw
-        .iter()
-        .chain(&spans.ansi_c)
-        .chain(&spans.double)
-        .chain(&spans.heredoc)
-        .copied()
-        .collect::<Vec<_>>();
-    let fully_unquoted = remove_spans(command, &all_spans);
+    // fullyUnquoted: remove all quoted content
+    let fully_unquoted = remove_spans(&command_units, &all_quote_spans);
 
-    let mut with_delimiters = Vec::new();
-    with_delimiters.extend(
-        spans
-            .raw
-            .iter()
-            .map(|(start, end)| (*start, *end, "'", "'")),
-    );
-    with_delimiters.extend(
-        spans
-            .ansi_c
-            .iter()
-            .map(|(start, end)| (*start, *end, "$'", "'")),
-    );
-    with_delimiters.extend(
-        spans
-            .double
-            .iter()
-            .map(|(start, end)| (*start, *end, "\"", "\"")),
-    );
-    with_delimiters.extend(
-        spans
-            .heredoc
-            .iter()
-            .map(|(start, end)| (*start, *end, "", "")),
-    );
-    let unquoted_keep_quote_chars = replace_spans_keep_quotes(command, &with_delimiters);
+    // unquotedKeepQuoteChars: remove content but keep delimiter chars
+    let mut spans_with_quote_chars = Vec::new();
+    for &(start, end) in single_quote_spans {
+        spans_with_quote_chars.push((start, end, "'", "'"));
+    }
+    for &(start, end) in ansi_c_spans {
+        // ansi_c_string spans include the leading $; preserve it so this
+        // matches the regex path, which treats $ as unquoted preceding '.
+        spans_with_quote_chars.push((start, end, "$'", "'"));
+    }
+    for &(start, end) in double_quote_spans {
+        spans_with_quote_chars.push((start, end, "\"", "\""));
+    }
+    for &(start, end) in quoted_heredoc_spans {
+        // Heredoc redirect spans have no inline quote delimiters — strip entirely.
+        spans_with_quote_chars.push((start, end, "", ""));
+    }
+    let unquoted_keep_quote_chars =
+        replace_spans_keep_quotes(&command_units, &spans_with_quote_chars);
 
     QuoteContext {
-        with_double_quotes,
-        fully_unquoted,
-        unquoted_keep_quote_chars,
+        with_double_quotes: from_utf16_lossy(&with_double_quotes),
+        fully_unquoted: from_utf16_lossy(&fully_unquoted),
+        unquoted_keep_quote_chars: from_utf16_lossy(&unquoted_keep_quote_chars),
     }
 }
 
-struct CompoundAccumulator {
+/// The variables `extractCompoundStructure`'s nested `walkTopLevel` closes
+/// over (`treeSitterAnalysis.ts:301-305`).
+#[derive(Default)]
+struct WalkTopLevel {
     operators: Vec<String>,
     segments: Vec<String>,
-    has_pipeline: bool,
     has_subshell: bool,
     has_command_group: bool,
+    has_pipeline: bool,
 }
 
-fn command_segment_text(node: Node<'_>, command: &str) -> String {
-    let redirect_start = children(node)
-        .into_iter()
-        .filter(|child| {
-            matches!(
-                child.kind(),
-                "file_redirect" | "heredoc_redirect" | "herestring_redirect"
-            )
-        })
-        .map(|child| child.start_byte())
-        .min()
-        .unwrap_or(node.end_byte());
-    command
-        .get(node.start_byte()..redirect_start)
-        .unwrap_or_else(|| node_text(node, command))
-        .trim()
-        .to_string()
-}
-
-fn walk_compound(node: Node<'_>, command: &str, output: &mut CompoundAccumulator) {
-    match node.kind() {
-        "program" => {
-            for child in children(node) {
-                walk_compound(child, command, output);
-            }
-        }
-        "list" => {
-            for child in children(node) {
-                match child.kind() {
-                    "&&" | "||" => output.operators.push(child.kind().to_string()),
-                    _ => walk_compound(child, command, output),
+impl WalkTopLevel {
+    /// Maps to: CC `treeSitterAnalysis.ts:307-394` `walkTopLevel(node)`,
+    /// which walks `node.children`. CC calls it on a copy of a node with one
+    /// child (`{ ...node, children: [listChild] }`), which is
+    /// `std::slice::from_ref(list_child)` here.
+    fn walk_top_level(&mut self, children: &[Node<'_>]) {
+        for child in children {
+            if child.r#type == "list" {
+                // list nodes contain && and || operators
+                for list_child in &child.children {
+                    if list_child.r#type == "&&" || list_child.r#type == "||" {
+                        self.operators.push(list_child.r#type.to_string());
+                    } else if list_child.r#type == "list"
+                        || list_child.r#type == "redirected_statement"
+                    {
+                        // Nested list, or redirected_statement wrapping a list/pipeline —
+                        // recurse so inner operators/pipelines are detected. For
+                        // `cmd1 && cmd2 2>/dev/null && cmd3`, the redirected_statement
+                        // wraps `list(cmd1 && cmd2)` — the inner `&&` would be missed
+                        // without recursion.
+                        self.walk_top_level(std::slice::from_ref(list_child));
+                    } else if list_child.r#type == "pipeline" {
+                        self.has_pipeline = true;
+                        self.segments.push(list_child.text.to_string());
+                    } else if list_child.r#type == "subshell" {
+                        self.has_subshell = true;
+                        self.segments.push(list_child.text.to_string());
+                    } else if list_child.r#type == "compound_statement" {
+                        self.has_command_group = true;
+                        self.segments.push(list_child.text.to_string());
+                    } else {
+                        self.segments.push(list_child.text.to_string());
+                    }
                 }
-            }
-        }
-        ";" => output.operators.push(";".to_string()),
-        "pipeline" => {
-            output.has_pipeline = true;
-            output.segments.push(node_text(node, command).to_string());
-        }
-        "subshell" => {
-            output.has_subshell = true;
-            output.segments.push(node_text(node, command).to_string());
-        }
-        "compound_statement" => {
-            output.has_command_group = true;
-            output.segments.push(node_text(node, command).to_string());
-        }
-        "command" | "declaration_command" | "variable_assignment" => {
-            output.segments.push(command_segment_text(node, command));
-        }
-        "redirected_statement" => {
-            let inner = children(node)
-                .into_iter()
-                .filter(|inner| inner.kind() != "file_redirect")
-                .collect::<Vec<_>>();
-            if inner.is_empty() {
-                output.segments.push(node_text(node, command).to_string());
-            } else {
-                for inner in inner {
-                    walk_compound(inner, command, output);
+            } else if child.r#type == ";" {
+                self.operators.push(";".to_string());
+            } else if child.r#type == "pipeline" {
+                self.has_pipeline = true;
+                self.segments.push(child.text.to_string());
+            } else if child.r#type == "subshell" {
+                self.has_subshell = true;
+                self.segments.push(child.text.to_string());
+            } else if child.r#type == "compound_statement" {
+                self.has_command_group = true;
+                self.segments.push(child.text.to_string());
+            } else if child.r#type == "command"
+                || child.r#type == "declaration_command"
+                || child.r#type == "variable_assignment"
+            {
+                self.segments.push(child.text.to_string());
+            } else if child.r#type == "redirected_statement" {
+                // `cd ~/src && find path 2>/dev/null` — the parser wraps the ENTIRE
+                // compound in a redirected_statement: program → redirected_statement →
+                // (list → cmd1, &&, cmd2) + file_redirect. Same for `cmd1 | cmd2 > out`
+                // (wraps pipeline) and `(cmd) > out` (wraps subshell). Recurse to
+                // detect the inner structure; skip file_redirect children (redirects
+                // don't affect compound/pipeline classification).
+                let mut found_inner = false;
+                for inner in &child.children {
+                    if inner.r#type == "file_redirect" {
+                        continue;
+                    }
+                    found_inner = true;
+                    self.walk_top_level(std::slice::from_ref(inner));
                 }
+                if !found_inner {
+                    // Standalone redirect with no body (shouldn't happen, but fail-safe)
+                    self.segments.push(child.text.to_string());
+                }
+            } else if child.r#type == "negated_command" {
+                // `! cmd` — recurse into the inner command so its structure is
+                // classified (pipeline/subshell/etc.), but also record the full
+                // negated text as a segment so segments.length stays meaningful.
+                self.segments.push(child.text.to_string());
+                self.walk_top_level(&child.children);
+            } else if child.r#type == "if_statement"
+                || child.r#type == "while_statement"
+                || child.r#type == "for_statement"
+                || child.r#type == "case_statement"
+                || child.r#type == "function_definition"
+            {
+                // Control-flow constructs: the construct itself is one segment,
+                // but recurse so inner pipelines/subshells/operators are detected.
+                self.segments.push(child.text.to_string());
+                self.walk_top_level(&child.children);
             }
         }
-        "negated_command" => {
-            output.segments.push(node_text(node, command).to_string());
-            for child in children(node) {
-                walk_compound(child, command, output);
-            }
-        }
-        "if_statement"
-        | "while_statement"
-        | "for_statement"
-        | "case_statement"
-        | "function_definition" => {
-            output.segments.push(node_text(node, command).to_string());
-            for child in children(node) {
-                walk_compound(child, command, output);
-            }
-        }
-        _ => {}
     }
 }
 
-/// Maps to CC `extractCompoundStructure(rootNode, command)`.
-pub fn extract_compound_structure(root: Node<'_>, command: &str) -> CompoundStructure {
-    let mut output = CompoundAccumulator {
-        operators: Vec::new(),
-        segments: Vec::new(),
-        has_pipeline: false,
-        has_subshell: false,
-        has_command_group: false,
-    };
-    walk_compound(root, command, &mut output);
-    if output.segments.is_empty() {
-        output.segments.push(command.to_string());
+/// Maps to: CC `treeSitterAnalysis.ts:292-411` `extractCompoundStructure`.
+pub fn extract_compound_structure(root_node: &Node<'_>, command: &str) -> CompoundStructure {
+    let mut walk = WalkTopLevel::default();
+    walk.walk_top_level(&root_node.children);
+
+    // If no segments found, the whole command is one segment
+    if walk.segments.is_empty() {
+        walk.segments.push(command.to_string());
     }
+
     CompoundStructure {
-        has_compound_operators: !output.operators.is_empty(),
-        has_pipeline: output.has_pipeline,
-        has_subshell: output.has_subshell,
-        has_command_group: output.has_command_group,
-        operators: output.operators,
-        segments: output.segments,
+        has_compound_operators: !walk.operators.is_empty(),
+        has_pipeline: walk.has_pipeline,
+        has_subshell: walk.has_subshell,
+        has_command_group: walk.has_command_group,
+        operators: walk.operators,
+        segments: walk.segments,
     }
 }
 
-/// Maps to CC `hasActualOperatorNodes(rootNode)`.
-pub fn has_actual_operator_nodes(root: Node<'_>) -> bool {
-    if matches!(root.kind(), ";" | "&&" | "||" | "list") {
-        return true;
+/// Maps to: CC `treeSitterAnalysis.ts:413-443` `hasActualOperatorNodes`.
+///
+/// The parser reads `\;` as part of a `word` node (an argument to find), not
+/// as a `;` operator, so without actual `;` operator nodes there are no
+/// compound operators and `hasBackslashEscapedOperator()` can be skipped.
+pub fn has_actual_operator_nodes(root_node: &Node<'_>) -> bool {
+    fn walk(node: &Node<'_>) -> bool {
+        // Check for operator types that indicate compound commands
+        if node.r#type == ";" || node.r#type == "&&" || node.r#type == "||" {
+            return true;
+        }
+
+        if node.r#type == "list" {
+            // A list node means there are compound operators
+            return true;
+        }
+
+        for child in &node.children {
+            if walk(child) {
+                return true;
+            }
+        }
+        false
     }
-    children(root).into_iter().any(has_actual_operator_nodes)
+
+    walk(root_node)
 }
 
-fn collect_dangerous_patterns(node: Node<'_>, patterns: &mut DangerousPatterns) {
-    match node.kind() {
-        "command_substitution" => patterns.has_command_substitution = true,
-        "process_substitution" => patterns.has_process_substitution = true,
-        "expansion" => patterns.has_parameter_expansion = true,
-        "heredoc_redirect" => patterns.has_heredoc = true,
-        "comment" => patterns.has_comment = true,
-        _ => {}
-    }
-    for child in children(node) {
-        collect_dangerous_patterns(child, patterns);
-    }
-}
+/// Maps to: CC `treeSitterAnalysis.ts:445-489` `extractDangerousPatterns`.
+pub fn extract_dangerous_patterns(root_node: &Node<'_>) -> DangerousPatterns {
+    fn walk(node: &Node<'_>, patterns: &mut DangerousPatterns) {
+        match node.r#type {
+            "command_substitution" => patterns.has_command_substitution = true,
+            "process_substitution" => patterns.has_process_substitution = true,
+            "expansion" => patterns.has_parameter_expansion = true,
+            "heredoc_redirect" => patterns.has_heredoc = true,
+            "comment" => patterns.has_comment = true,
+            _ => {}
+        }
 
-/// Maps to CC `extractDangerousPatterns(rootNode)`.
-pub fn extract_dangerous_patterns(root: Node<'_>) -> DangerousPatterns {
+        for child in &node.children {
+            walk(child, patterns);
+        }
+    }
+
     let mut patterns = DangerousPatterns::default();
-    collect_dangerous_patterns(root, &mut patterns);
+    walk(root_node, &mut patterns);
     patterns
 }
 
-/// Maps to CC `analyzeCommand(rootNode, command)`.
-pub fn analyze_command(root: Node<'_>, command: &str) -> TreeSitterAnalysis {
+/// Maps to: CC `treeSitterAnalysis.ts:491-506` `analyzeCommand`.
+pub fn analyze_command(root_node: &Node<'_>, command: &str) -> TreeSitterAnalysis {
     TreeSitterAnalysis {
-        quote_context: extract_quote_context(root, command),
-        compound_structure: extract_compound_structure(root, command),
-        has_actual_operator_nodes: has_actual_operator_nodes(root),
-        dangerous_patterns: extract_dangerous_patterns(root),
+        quote_context: extract_quote_context(root_node, command),
+        compound_structure: extract_compound_structure(root_node, command),
+        has_actual_operator_nodes: has_actual_operator_nodes(root_node),
+        dangerous_patterns: extract_dangerous_patterns(root_node),
     }
 }
 
@@ -403,11 +476,10 @@ pub fn analyze_command(root: Node<'_>, command: &str) -> TreeSitterAnalysis {
 mod tests {
     use super::*;
 
-    fn with_tree<R>(command: &str, check: impl FnOnce(Node<'_>) -> R) -> R {
-        let tree = crate::utils::bash::bash_parser::parse(command)
-            .expect("parser")
-            .expect("tree");
-        check(tree.root_node())
+    fn with_tree<R>(command: &str, check: impl FnOnce(&Node<'_>) -> R) -> R {
+        let module = crate::utils::bash::bash_parser::get_parser_module().expect("parser");
+        let root = (module.parse)(command, None).expect("tree");
+        check(&root)
     }
 
     #[test]
@@ -459,5 +531,112 @@ mod tests {
     fn escaped_find_semicolon_is_not_an_actual_operator() {
         let command = "find . -exec echo {} \\;";
         assert!(!with_tree(command, has_actual_operator_nodes));
+    }
+
+    /// CC's `walkTopLevel` (`treeSitterAnalysis.ts:307-394`) takes a node's
+    /// whole `text`, redirects included, recurses into a `list` member only
+    /// when it is a `list` or `redirected_statement`, and records `;` as an
+    /// operator only at the top. Expected values are CC 2.1.88's under Node
+    /// 24.12 and Bun 1.4.2.
+    #[test]
+    fn compound_structure_follows_official_walk() {
+        let compound = |command: &str| {
+            let c = with_tree(command, |root| extract_compound_structure(root, command));
+            (
+                c.operators,
+                c.segments,
+                c.has_compound_operators,
+                c.has_pipeline,
+            )
+        };
+        let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            compound("a > x && b > y"),
+            (owned(&["&&"]), owned(&["a", "b"]), true, false)
+        );
+        assert_eq!(
+            compound("a; b; c"),
+            (owned(&[";", ";"]), owned(&["a", "b", "c"]), true, false)
+        );
+        assert_eq!(
+            compound("cd ~/src && find path 2>/dev/null"),
+            (
+                owned(&["&&"]),
+                owned(&["cd ~/src", "find path"]),
+                true,
+                false
+            )
+        );
+        assert_eq!(
+            compound("a && if b; then c; fi"),
+            (
+                owned(&["&&"]),
+                owned(&["a", "if b; then c; fi"]),
+                true,
+                false
+            )
+        );
+        assert_eq!(
+            compound("a && ! b"),
+            (owned(&["&&"]), owned(&["a", "! b"]), true, false)
+        );
+        assert_eq!(
+            compound("export a=b && local c"),
+            (
+                owned(&["&&"]),
+                owned(&["export a=b", "local c"]),
+                true,
+                false
+            )
+        );
+        assert_eq!(
+            compound("a | b && c | d"),
+            (owned(&["&&"]), owned(&["a | b", "c | d"]), true, true)
+        );
+        assert_eq!(
+            compound("echo a | | rm x"),
+            (owned(&[]), owned(&["echo a |", "rm x"]), false, true)
+        );
+        assert_eq!(
+            compound("cmd 2> err > out"),
+            (owned(&[]), owned(&["cmd"]), false, false)
+        );
+        assert_eq!(
+            compound("cmd\u{feff}> out"),
+            (owned(&[]), owned(&["cmd\u{feff}"]), false, false)
+        );
+        assert_eq!(
+            compound("! a | b"),
+            (owned(&[]), owned(&["! a | b"]), false, true)
+        );
+    }
+
+    /// CC indexes the command by UTF-16 code unit with the parser's UTF-8
+    /// byte offsets (`treeSitterAnalysis.ts:258-262`, `String#slice`), so a
+    /// span after a non-ASCII character lands early; a lone surrogate it
+    /// leaves is U+FFFD here. Expected values are CC 2.1.88's.
+    #[test]
+    fn quote_context_follows_official_offsets() {
+        let quotes = |command: &str| {
+            let q = with_tree(command, |root| extract_quote_context(root, command));
+            [
+                q.with_double_quotes,
+                q.fully_unquoted,
+                q.unquoted_keep_quote_chars,
+            ]
+        };
+        assert_eq!(
+            quotes("A=1 B=2 cmd x 'y' \"z\" 3"),
+            [
+                "A=1 B=2 cmd x  z 3",
+                "A=1 B=2 cmd x   3",
+                "A=1 B=2 cmd x '' \"\" 3"
+            ]
+        );
+        assert_eq!(
+            quotes("echo '\u{1f600}' x '\u{1f600}'"),
+            ["echo  '\u{fffd}", "echo  '\u{fffd}", "echo '' '\u{fffd}''"]
+        );
+        assert_eq!(quotes("cmd \"a\" 'b"), ["cmd a ", "cmd  ", "cmd \"\" ''"]);
     }
 }

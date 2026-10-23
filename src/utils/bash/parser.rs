@@ -1,16 +1,40 @@
-//! Maps to: CC `utils/bash/parser.ts:1-230`, the parts the permission AST
-//! path uses: `Node`, `MAX_COMMAND_LENGTH`, `PARSE_ABORTED` and
-//! `parseCommandRaw`. `parseCommand` and its tree helpers serve
-//! `ParsedCommand`, which still parses with tree-sitter until T10a-6b-2
-//! ([`parse_command_raw_tree_sitter`]).
+//! Maps to: CC `utils/bash/parser.ts:1-230`. CC's `feature('TREE_SITTER_BASH')`
+//! checks inside `parseCommand` and `parseCommandRaw` are left to the
+//! callers, which decide by the build audience (`bash_permissions.rs`,
+//! `parsed_command.rs`, `bash_tool/mod.rs`).
 
-use super::bash_parser::{ParseAbort, TsNode, get_parser_module};
+use super::bash_parser::{ParseAbort, TsNode, ensure_parser_initialized, get_parser_module};
 
 /// Maps to: CC `parser.ts:10` `Node`.
 pub type Node<'a> = TsNode<'a>;
 
+/// Maps to: CC `parser.ts:12-17` `ParsedCommandData`. CC's `commandNode` is
+/// a reference into `rootNode`; here it is a copy of that subtree, which reads
+/// the same because nothing changes a tree after the parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCommandData<'a> {
+    pub root_node: Node<'a>,
+    pub env_vars: Vec<&'a str>,
+    pub command_node: Option<Node<'a>>,
+    pub original_command: &'a str,
+}
+
 /// Maps to: CC `parser.ts:19` `MAX_COMMAND_LENGTH`, in UTF-16 code units.
 const MAX_COMMAND_LENGTH: usize = 10_000;
+
+/// Maps to: CC `parser.ts:20-28` `DECLARATION_COMMANDS`.
+const DECLARATION_COMMANDS: [&str; 7] = [
+    "export", "declare", "typeset", "readonly", "local", "unset", "unsetenv",
+];
+
+/// Maps to: CC `parser.ts:29` `ARGUMENT_TYPES`.
+const ARGUMENT_TYPES: [&str; 4] = ["word", "string", "raw_string", "number"];
+
+/// Maps to: CC `parser.ts:30-33` `SUBSTITUTION_TYPES`.
+const SUBSTITUTION_TYPES: [&str; 2] = ["command_substitution", "process_substitution"];
+
+/// Maps to: CC `parser.ts:34` `COMMAND_TYPES`.
+const COMMAND_TYPES: [&str; 2] = ["command", "declaration_command"];
 
 /// Maps to: CC `parseCommandRaw`'s `Node | null | typeof PARSE_ABORTED`
 /// (`parser.ts:114`). `ParseAborted` is CC's `PARSE_ABORTED` sentinel
@@ -37,6 +61,43 @@ fn log_load_once(success: bool) {
             serde_json::json!({ "success": success }),
         );
     });
+}
+
+/// Maps to: CC `parser.ts:46-54` `ensureInitialized`. The parser needs no
+/// initialization ([`ensure_parser_initialized`]); CC's feature check is the
+/// caller's.
+pub async fn ensure_initialized() {
+    ensure_parser_initialized().await;
+}
+
+/// Maps to: CC `parser.ts:56-84` `parseCommand`. CC's
+/// `await ensureParserInitialized()` resolves at once and has no
+/// counterpart in this synchronous function.
+///
+/// CC's `catch` returns `null` when `findCommandNode`, which recurses once
+/// per tree level, throws a JS stack overflow. A Rust stack overflow cannot
+/// be caught and aborts the process, so a tree deeper than
+/// `parsed_command.rs#MAX_TREE_DEPTH` returns `None` before the walk
+/// (DEVIATION, measured there).
+pub fn parse_command(command: &str) -> Option<ParsedCommandData<'_>> {
+    if command.is_empty() || command.encode_utf16().count() > MAX_COMMAND_LENGTH {
+        return None;
+    }
+    let module = get_parser_module();
+    log_load_once(module.is_some());
+    let module = module?;
+    let root_node = (module.parse)(command, None).ok()?;
+    if super::parsed_command::exceeds_tree_depth(&root_node) {
+        return None;
+    }
+    let command_node = find_command_node(&root_node, None).cloned();
+    let env_vars = extract_env_vars(command_node.as_ref());
+    Some(ParsedCommandData {
+        root_node,
+        env_vars,
+        command_node,
+        original_command: command,
+    })
 }
 
 /// Maps to: CC `parser.ts:107-148` `parseCommandRaw`. CC also returns `null`
@@ -71,28 +132,120 @@ pub fn parse_command_raw(command: &str) -> ParseCommandRawResult<'_> {
     }
 }
 
-// ───────── tree-sitter, for `ParsedCommand` only (removed in T10a-6b-2) ─────────
+/// Maps to: CC `parser.ts:138-173` `findCommandNode`.
+fn find_command_node<'n, 'a>(
+    node: &'n Node<'a>,
+    parent: Option<&'n Node<'a>>,
+) -> Option<&'n Node<'a>> {
+    if COMMAND_TYPES.contains(&node.r#type) {
+        return Some(node);
+    }
 
-/// Transitional, not CC's: the tree-sitter result `parsed_command.rs` still
-/// takes until T10a-6b-2 moves it to [`parse_command_raw`]. Removed then.
-#[derive(Debug)]
-pub enum TreeSitterParseResult {
-    Parsed(tree_sitter::Tree),
-    Unavailable,
-    ParseAborted,
+    // Variable assignment followed by command
+    if node.r#type == "variable_assignment"
+        && let Some(parent) = parent
+    {
+        return parent.children.iter().find(|child| {
+            COMMAND_TYPES.contains(&child.r#type) && child.start_index > node.start_index
+        });
+    }
+
+    // Pipeline: recurse into first child (which may be a redirected_statement)
+    if node.r#type == "pipeline" {
+        for child in &node.children {
+            if let Some(result) = find_command_node(child, Some(node)) {
+                return Some(result);
+            }
+        }
+        return None;
+    }
+
+    // Redirected statement: find the command inside
+    if node.r#type == "redirected_statement" {
+        return node
+            .children
+            .iter()
+            .find(|child| COMMAND_TYPES.contains(&child.r#type));
+    }
+
+    // Recursive search
+    for child in &node.children {
+        if let Some(result) = find_command_node(child, Some(node)) {
+            return Some(result);
+        }
+    }
+
+    None
 }
 
-/// Transitional, not CC's: the tree-sitter parse behind
-/// `ParsedCommand::parse` until T10a-6b-2, with [`parse_command_raw`]'s
-/// length check. Removed then.
-pub fn parse_command_raw_tree_sitter(command: &str) -> TreeSitterParseResult {
-    if command.is_empty() || command.encode_utf16().count() > MAX_COMMAND_LENGTH {
-        return TreeSitterParseResult::Unavailable;
+/// Maps to: CC `parser.ts:175-187` `extractEnvVars`.
+fn extract_env_vars<'a>(command_node: Option<&Node<'a>>) -> Vec<&'a str> {
+    let Some(command_node) = command_node.filter(|node| node.r#type == "command") else {
+        return Vec::new();
+    };
+
+    let mut env_vars = Vec::new();
+    for child in &command_node.children {
+        if child.r#type == "variable_assignment" {
+            env_vars.push(child.text);
+        } else if child.r#type == "command_name" || child.r#type == "word" {
+            break;
+        }
     }
-    match super::bash_parser::parse(command) {
-        Ok(Some(tree)) => TreeSitterParseResult::Parsed(tree),
-        Ok(None) => TreeSitterParseResult::ParseAborted,
-        Err(_) => TreeSitterParseResult::Unavailable,
+    env_vars
+}
+
+/// Maps to: CC `parser.ts:189-222` `extractCommandArguments`. CC's caller
+/// (`prefix.ts`, `getCommandPrefixStatic`) is not ported yet.
+pub fn extract_command_arguments<'a>(command_node: &Node<'a>) -> Vec<&'a str> {
+    // Declaration commands
+    if command_node.r#type == "declaration_command" {
+        return match command_node.children.first() {
+            Some(first_child) if DECLARATION_COMMANDS.contains(&first_child.text) => {
+                vec![first_child.text]
+            }
+            _ => Vec::new(),
+        };
+    }
+
+    let mut args = Vec::new();
+    let mut found_command_name = false;
+
+    for child in &command_node.children {
+        if child.r#type == "variable_assignment" {
+            continue;
+        }
+
+        // Command name
+        if child.r#type == "command_name" || (!found_command_name && child.r#type == "word") {
+            found_command_name = true;
+            args.push(child.text);
+            continue;
+        }
+
+        // Arguments
+        if ARGUMENT_TYPES.contains(&child.r#type) {
+            args.push(strip_quotes(child.text));
+        } else if SUBSTITUTION_TYPES.contains(&child.r#type) {
+            break;
+        }
+    }
+    args
+}
+
+/// Maps to: CC `parser.ts:224-230` `stripQuotes`. CC compares the first and
+/// last UTF-16 code units with ASCII quotes, which holds exactly when the
+/// first and last bytes are those quotes; `slice(1, -1)` then drops one byte
+/// at each end.
+fn strip_quotes(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &text[1..text.len() - 1]
+    } else {
+        text
     }
 }
 

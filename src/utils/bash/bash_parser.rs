@@ -1,79 +1,16 @@
-//! Bash parser: CC's pure-TypeScript `bashParser.ts`, ported, plus the
-//! tree-sitter loader `ParsedCommand` still uses until T10a-6b-2.
+//! Bash parser: CC's pure-TypeScript `bashParser.ts`, ported.
 //!
-//! Maps to: CC `utils/bash/bashParser.ts:1-4436`, from [`TsNode`] down. CC
-//! 2.1.88 loads no native module: `parser.ts` takes this file's
+//! Maps to: CC `utils/bash/bashParser.ts:1-4436`. CC 2.1.88 loads no native
+//! module and links no tree-sitter: `parser.ts` takes this file's
 //! `getParserModule()`, a recursive-descent parser that builds trees shaped
-//! like tree-sitter-bash's, with UTF-8 byte offsets.
-//!
-//! The tree-sitter section right below is not CC's. `parsed_command.rs`,
-//! `tree_sitter_analysis.rs` and `parser.rs#parse_command_raw_tree_sitter`
-//! still call it; it goes in T10a-6b-2 with the `tree-sitter` and
-//! `tree-sitter-bash` crates, when they move to [`get_parser_module`].
+//! like tree-sitter-bash's (the grammar it was checked against), with UTF-8
+//! byte offsets. `parser.rs`, `ast.rs`, `parsed_command.rs` and
+//! `tree_sitter_analysis.rs` read these trees.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use tree_sitter::{Node, Parser, Tree};
-
-// ───────────── tree-sitter loader (removed in T10a-6b-2) ─────────────
-
-/// The tree-sitter loader's deadline; the port uses `PARSE_TIMEOUT_MS`.
-/// Removed in T10a-6b-2.
-pub const PARSE_TIMEOUT_MICROS: u64 = 50_000;
-
-/// Maps to: CC `bashParser.ts:31-32` `MAX_NODES`. The port counts it the way
-/// CC does, once per `mk` call ([`check_budget`]); the tree-sitter loader
-/// counts the final tree's nodes ([`exceeds_node_budget`]).
-pub const MAX_NODES: usize = 50_000;
-
-/// Removed in T10a-6b-2.
-fn parser() -> Result<Parser, String> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .map_err(|error| format!("failed to initialize Bash parser: {error}"))?;
-    // Production builds keep CC's deadline. Unit-test builds set none, as
-    // CC's tests parse with `parse(src, Infinity)`: a wall-clock bound would
-    // make a test's result depend on how loaded the machine is.
-    if !cfg!(test) {
-        #[allow(deprecated)]
-        parser.set_timeout_micros(PARSE_TIMEOUT_MICROS);
-    }
-    Ok(parser)
-}
-
-/// Removed in T10a-6b-2.
-fn exceeds_node_budget(root: Node<'_>) -> bool {
-    let mut stack = vec![root];
-    let mut count = 0usize;
-    while let Some(node) = stack.pop() {
-        count += 1;
-        if count > MAX_NODES {
-            return true;
-        }
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
-    }
-    false
-}
-
-/// Parses with tree-sitter-bash. Removed in T10a-6b-2, when the callers move
-/// to [`get_parser_module`].
-pub fn parse(command: &str) -> Result<Option<Tree>, String> {
-    let mut parser = parser()?;
-    let Some(tree) = parser.parse(command, None) else {
-        return Ok(None);
-    };
-    if exceeds_node_budget(tree.root_node()) {
-        return Ok(None);
-    }
-    Ok(Some(tree))
-}
-
-// ───────────────────── CC bashParser.ts, ported ─────────────────────
-//
 // Function for function as CC, in CC's order, under CC's names in
 // snake_case. Three forms differ from TypeScript throughout:
 //
@@ -142,6 +79,10 @@ pub struct ParserModule {
 
 /// Maps to: CC `bashParser.ts:24-29` `PARSE_TIMEOUT_MS`.
 const PARSE_TIMEOUT_MS: f64 = 50.0;
+
+/// Maps to: CC `bashParser.ts:31-32` `MAX_NODES`, counted as CC does, once
+/// per `mk` call ([`check_budget`]).
+const MAX_NODES: usize = 50_000;
 
 /// Maps to: CC `bashParser.ts:34` `MODULE`.
 static MODULE: ParserModule = ParserModule {

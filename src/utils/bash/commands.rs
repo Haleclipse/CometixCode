@@ -188,7 +188,7 @@ fn is_static_redirect_target(target: &str) -> bool {
 }
 
 /// Maps to CC `splitCommand_DEPRECATED(command)` for the legacy consumers that
-/// remain active when the internal tree-sitter feature is unavailable.
+/// remain active when the internal AST path (CC's `TREE_SITTER_BASH`) is unavailable.
 pub fn split_command_deprecated(command: &str) -> Vec<String> {
     const FILE_DESCRIPTORS: &[&str] = &["0", "1", "2"];
     let mut parts = split_command_with_operators(command)

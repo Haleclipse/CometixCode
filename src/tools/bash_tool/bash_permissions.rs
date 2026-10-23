@@ -2,8 +2,7 @@
 //!
 //! This module owns Bash permission rule normalization, command permission
 //! checks, and the safe-disabled classifier seams used by `useCanUseTool`.
-//! Full tree-sitter parsing and credentialed classifier RPCs remain in broader
-//! integration slices.
+//! Credentialed classifier RPCs remain in broader integration slices.
 
 use regex::Regex;
 use std::collections::HashMap;
@@ -1166,7 +1165,7 @@ pub fn check_sandbox_auto_allow(
     check_sandbox_auto_allow_with_subcommands(command, tool_permission_context, None)
 }
 
-/// The same CC `checkSandboxAutoAllow`, called where the tree-sitter parse
+/// The same CC `checkSandboxAutoAllow`, called where the AST parse
 /// succeeded (CC calls it with the input alone, `:1836-1839`). The rules are
 /// matched on CC's `splitCommand` subcommands first, then on every AST
 /// command span.
@@ -1315,7 +1314,8 @@ fn filter_cd_cwd_subcommands<'a>(
 /// all of `BashTool.checkPermissions` (`BashTool.tsx:755-757`). `command` is
 /// `input.command` as the tool received it: CC trims nowhere on the way in, so
 /// the security validators see the leading and trailing characters too. The
-/// tree-sitter parse runs in internal builds only (CC `TREE_SITTER_BASH`);
+/// AST parse (CC's `bashParser.ts`, `utils/bash/bash_parser.rs`) runs in
+/// internal builds only (CC `TREE_SITTER_BASH`);
 /// external builds take the legacy path. The Bash prompt-rule classifiers
 /// (`:1859-1971`) are disabled in both.
 pub fn bash_tool_has_permission(
@@ -1330,11 +1330,18 @@ pub fn bash_tool_has_permission(
 
     // CC `:1670-1806`: parse once (`parseCommandRaw`), then
     // `parseForSecurityFromAst`; no tree (an empty or over-long command) is
-    // `parse-unavailable`, the legacy path.
+    // `parse-unavailable`, the legacy path. The tree also feeds the operator
+    // check below (`astRoot`, `:1981`).
+    use crate::utils::bash::parser::{ParseCommandRawResult, parse_command_raw};
+    let ast_root = if crate::utils::build_profile::build_audience().is_internal()
+        && !injection_check_disabled
+    {
+        parse_command_raw(command)
+    } else {
+        ParseCommandRawResult::Unavailable
+    };
     let mut ast_result = None;
-    if crate::utils::build_profile::build_audience().is_internal() && !injection_check_disabled {
-        use crate::utils::bash::parser::{ParseCommandRawResult, parse_command_raw};
-        let ast_root = parse_command_raw(command);
+    if !matches!(ast_root, ParseCommandRawResult::Unavailable) {
         let parsed = match &ast_root {
             ParseCommandRawResult::Parsed(root) => {
                 crate::utils::bash::ast::parse_for_security_from_ast(command, Ok(root))
@@ -1450,7 +1457,8 @@ pub fn bash_tool_has_permission(
     let cwd_string = cwd.display().to_string();
     let result = 'checks: {
         // CC `:1976-2076`: operators first, every pipe segment going through
-        // this whole function.
+        // this whole function. A parsed tree here is one the walk took to a
+        // simple result: the other results returned above.
         let mut command_operator_result =
             super::bash_command_helpers::check_command_operator_permissions(
                 command,
@@ -1463,6 +1471,10 @@ pub fn bash_tool_has_permission(
                     )
                 },
                 super::bash_command_helpers::CommandIdentityCheckers::default(),
+                match &ast_root {
+                    ParseCommandRawResult::Parsed(root) => Some(root),
+                    _ => None,
+                },
             );
         if !matches!(
             command_operator_result,
@@ -2696,7 +2708,7 @@ mod tests {
     /// The AST path checks each extracted command: CC 2.1.88 with
     /// `TREE_SITTER_BASH` under Bun allows `if true; then echo hi; fi`, asks
     /// for `cat "$P"` with the blocked path, and denies with `Bash(echo:*)`.
-    /// Internal build only, where the tree-sitter parse runs.
+    /// Internal build only, where the AST parse runs.
     #[cfg(feature = "anthropic_internal")]
     #[test]
     fn ast_permission_path_checks_extracted_control_flow_without_legacy_resplit() {

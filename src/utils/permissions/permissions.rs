@@ -5033,7 +5033,7 @@ mod tests {
     /// Default mode asks; auto mode hands the ask to the classifier (forced
     /// to block here).
     ///
-    /// External build only: internal builds parse with tree-sitter first and
+    /// External build only: internal builds parse with CC's parser first and
     /// take the AST path, where a too-complex parse is CC's `other` ask
     /// (`bashPermissions.ts:1740-1750`), not this gate.
     /// `bash_permissions::tests::legacy_gate_asks_keep_safety_check_until_t10`
@@ -5579,7 +5579,7 @@ mod tests {
     /// substitution and heredoc look-alike rows are the parser's own `other`
     /// asks.
     ///
-    /// Internal build only, where the tree-sitter parse runs.
+    /// Internal build only, where the AST parse runs.
     #[cfg(feature = "anthropic_internal")]
     #[test]
     fn bash_ast_path_asks_match_official_across_permission_modes() {
@@ -5734,7 +5734,7 @@ mod tests {
             ));
         }
         {
-            // The injection-check switch skips the tree-sitter parse
+            // The injection-check switch skips the AST parse
             // (`:1688-1692`), so the legacy shell-quote pre-check answers.
             let _injection_check =
                 EnvVarGuard::set("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK", "1");
@@ -6117,7 +6117,7 @@ mod tests {
     /// Flags hidden with quotes. CC 2.1.88 under Bun asks for each in default
     /// mode with both builds; on the legacy path the reason is
     /// `validateObfuscatedFlags` ("Command contains quoted characters in flag
-    /// names" and its siblings), on the tree-sitter path the read-only check.
+    /// names" and its siblings), on the AST path the read-only check.
     const OBFUSCATED_FLAG_COMMANDS: [&str; 19] = [
         "find . -dele\"\"te",
         "find . -fpr\"\"int out",
@@ -6425,7 +6425,7 @@ mod tests {
 
     /// Every statement of a `while`/`until` condition list is a subcommand:
     /// CC `ast.ts:764-880` walks all children of `while_statement` (which
-    /// tree-sitter also gives `until`). Expected values are CC 2.1.88's
+    /// CC's parser also gives `until`). Expected values are CC 2.1.88's
     /// `hasPermissionsToUseTool` under Bun, the same for the external build
     /// and with `--feature=TREE_SITTER_BASH`, in bypassPermissions, default
     /// and acceptEdits mode. With `Bash(rm:*)` denied, the internal build used
@@ -6675,6 +6675,139 @@ mod tests {
         // T10b (PORTING.md Honest seams, Bash legacy security gate).
         for base in all {
             row("", base, other_asks);
+        }
+        assert_eq!(actual, expected);
+    }
+
+    /// The pipe re-check (`bashCommandHelpers.ts:176-268`) on the tree the AST
+    /// path parsed (`astRoot`, `bashPermissions.ts:1981`), its segments
+    /// trimmed with JS `trim()` (T10a-6b-2). Expected values are CC 2.1.88's
+    /// `hasPermissionsToUseTool` under Node 24.12 and Bun 1.4.2 (the same),
+    /// the external build and with `--feature=TREE_SITTER_BASH` for the
+    /// internal one, in bypassPermissions, default and acceptEdits mode,
+    /// without rules, with `Bash(rm:*)` denied, `Bash(git push:*)` asked and
+    /// `Bash(echo:*)` allowed.
+    /// - The first command was T10a-6b-1's last internal row wider than CC:
+    ///   CC's second segment keeps the NEL and its re-check denies the
+    ///   `xargs rm`; the tree-sitter segment lost it.
+    /// - `[a] … | …`: CC's parser takes the `|` and what follows into the
+    ///   `[` test expression (see `docs/BASH_PARSER_DIVERGENCE.md` §10.11),
+    ///   so there is no pipeline to re-check; bash runs the right side.
+    /// - A segment starting with NEL keeps it, and its first word is no `rm`.
+    /// - The text without redirections that the deny and ask rules are also
+    ///   matched on (`build_segment_without_redirections`, DEVIATION(SECURITY))
+    ///   keeps NEL as CC's `\s` does, and the redirects are CC's tree's.
+    /// External build: until T10b the Rust legacy gate answers the misparsing
+    /// asks with `safetyCheck`, stricter than CC (PORTING.md Honest seams,
+    /// Bash legacy security gate).
+    #[test]
+    fn bash_pipe_segments_follow_officials_tree_across_permission_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let internal = cfg!(feature = "anthropic_internal");
+        let modes = [
+            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+        ];
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut row = |command: &str, base: &ToolPermissionContext, outcomes: [&str; 3]| {
+            for (mode, outcome) in modes.iter().zip(outcomes) {
+                let context = ToolPermissionContext {
+                    mode: *mode,
+                    ..base.clone()
+                };
+                actual.push((command.to_string(), *mode, bash_decision(command, &context)));
+                expected.push((command.to_string(), *mode, outcome.to_string()));
+            }
+        };
+        let plain = bash_rules(&[]);
+        let rm_denied = bash_rules(&[("deny", "rm:*")]);
+        let push_asked = bash_rules(&[("ask", "git push:*")]);
+        let echo_allowed = bash_rules(&[("allow", "echo:*")]);
+        let all = [&plain, &rm_denied, &push_asked, &echo_allowed];
+        let not_denied = [&plain, &push_asked, &echo_allowed];
+        let compound_asks = [
+            BASH_BYPASS_ALLOW,
+            "ask:subcommandResults",
+            "ask:subcommandResults",
+        ];
+        let other_asks = [BASH_BYPASS_ALLOW, "ask:other", "ask:other"];
+        let legacy = [BASH_SAFETY; 3];
+
+        let nel_tail = "find|git status /tmp/x 'a b'||xargs rm >& \u{85}";
+        row(
+            nel_tail,
+            &rm_denied,
+            if internal { [BASH_DENIED; 3] } else { legacy },
+        );
+        for base in not_denied {
+            row(
+                nel_tail,
+                base,
+                if internal { compound_asks } else { legacy },
+            );
+        }
+
+        let test_swallows_pipe = "[a] \"a\\\"b\"|sed <<<a,b&timeout 5 rm -";
+        for base in all {
+            row(
+                test_swallows_pipe,
+                base,
+                if internal { compound_asks } else { legacy },
+            );
+        }
+        let test_swallows_pipe = "[a] \"a b\" /etc/hosts [a]|rm -n ? -i";
+        for base in not_denied {
+            row(test_swallows_pipe, base, compound_asks);
+        }
+        row(
+            test_swallows_pipe,
+            &rm_denied,
+            if internal {
+                compound_asks
+            } else {
+                [BASH_DENIED; 3]
+            },
+        );
+
+        let nel_segment = "r\\m a#b >>\u{85}|echo .claude/settings.json \"a b\" <\"a b\"";
+        row(
+            nel_segment,
+            &rm_denied,
+            if internal { [BASH_DENIED; 3] } else { legacy },
+        );
+        for base in not_denied {
+            row(
+                nel_segment,
+                base,
+                if internal {
+                    [
+                        BASH_BYPASS_ALLOW,
+                        "ask:subcommandResults",
+                        "allow:subcommandResults",
+                    ]
+                } else {
+                    legacy
+                },
+            );
+        }
+        let nel_first_word = "\u{85} timeout 5 rm ''|FOO=1 < \"#\"";
+        for base in all {
+            row(
+                nel_first_word,
+                base,
+                if internal { compound_asks } else { legacy },
+            );
+        }
+
+        for base in all {
+            row("\u{85} nohup rm 2> &1 /tmp/x", base, other_asks);
+            row(
+                "git push 2> &1/etc/hosts",
+                base,
+                if internal { other_asks } else { legacy },
+            );
         }
         assert_eq!(actual, expected);
     }
