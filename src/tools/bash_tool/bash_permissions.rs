@@ -798,13 +798,13 @@ pub fn bash_tool_check_exact_match_permission(
 
 /// Maps to CC `checkEarlyExitDeny(...)` and `checkSemanticsDeny(...)`, with
 /// the too-complex ask of `bashToolHasPermission` (`:1741-1768`).
-/// `walk_depth_exceeded` adds [`walk_depth_segment_rules`] before that ask.
+/// `depth_exceeded` adds [`depth_exceeded_segment_rules`] before that ask.
 pub(super) fn ast_security_result(
     command: &str,
     tool_permission_context: &ToolPermissionContext,
     reason: &str,
     subcommands: &[crate::utils::bash::ast::SimpleCommand],
-    walk_depth_exceeded: bool,
+    depth_exceeded: bool,
 ) -> PermissionResult {
     let exact = bash_tool_check_exact_match_permission(command, tool_permission_context);
     if !matches!(exact, PermissionResult::Passthrough { .. }) {
@@ -836,8 +836,8 @@ pub(super) fn ast_security_result(
             tool_use_id: None,
         };
     }
-    if walk_depth_exceeded {
-        if let Some(result) = walk_depth_segment_rules(command, tool_permission_context) {
+    if depth_exceeded {
+        if let Some(result) = depth_exceeded_segment_rules(command, tool_permission_context) {
             return result;
         }
     }
@@ -857,21 +857,23 @@ pub(super) fn ast_security_result(
     }
 }
 
-/// DEVIATION(SECURITY): deny and ask rules matched per segment when the
-/// `ast.rs` walk stopped at its depth bound (`MAX_WALK_DEPTH`), which CC does
-/// not have. CC walks such a command to the end and checks every subcommand:
-/// `Bash(rm:*)` denies `true && … && rm -rf x` with 148 `&&` and
-/// `while true; do` nested 160 deep around `rm -rf x` in every mode (Bun,
-/// `deny:subcommandResults`). Stopped at the bound, the too-complex branch
-/// (`:1741-1768`) matches the whole command only, so the deny would no
+/// DEVIATION(SECURITY): deny and ask rules matched per segment when one of
+/// the two depth bounds CC does not have stopped the analysis: the parser's
+/// (`bash_parser.rs` `MAX_PARSE_DEPTH`, `ParseAbort::Depth`) or the
+/// `ast.rs` walk's (`MAX_WALK_DEPTH`). CC parses and walks such a command to
+/// the end and checks every subcommand: `Bash(rm:*)` denies
+/// `while true; do` nested 20 deep around `rm -rf x` (past the parser's
+/// bound) and `true && … && rm -rf x` with 148 `&&` (past the walk's), in
+/// every mode (`deny:subcommandResults`). Stopped at a bound, the too-complex
+/// branch (`:1741-1768`) matches the whole command only, so the deny would no
 /// longer hold and bypassPermissions would allow. Here the command is split
 /// as on the legacy path (`splitCommand_DEPRECATED`), each segment without
 /// the reserved words that start it ([`strip_leading_reserved_words`]), and
 /// matched as a prefix: a deny rule denies, otherwise an ask rule asks;
-/// neither leaves CC's ask. Only for this abort: the parser's timeout and
+/// neither leaves CC's ask. Only for these aborts: the parser's timeout and
 /// node budget give CC's result. Stricter than CC, which at these depths
 /// also asks or allows where no segment rule matches.
-fn walk_depth_segment_rules(
+fn depth_exceeded_segment_rules(
     command: &str,
     tool_permission_context: &ToolPermissionContext,
 ) -> Option<PermissionResult> {
@@ -927,7 +929,7 @@ fn walk_depth_segment_rules(
 /// A legacy segment without the reserved words bash reads before the command
 /// it runs: `splitCommand_DEPRECATED` keeps them, giving `do rm -rf x`,
 /// `then rm -rf x` or `{ rm -rf x`. Rust-only, for
-/// [`walk_depth_segment_rules`].
+/// [`depth_exceeded_segment_rules`].
 fn strip_leading_reserved_words(segment: &str) -> &str {
     const BLANKS: [char; 3] = [' ', '\t', '\n'];
     let mut rest = segment.trim_start_matches(BLANKS);
@@ -1326,13 +1328,28 @@ pub fn bash_tool_has_permission(
         crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK").as_deref(),
     );
 
-    // CC `:1670-1806`.
+    // CC `:1670-1806`: parse once (`parseCommandRaw`), then
+    // `parseForSecurityFromAst`; no tree (an empty or over-long command) is
+    // `parse-unavailable`, the legacy path.
     let mut ast_result = None;
     if crate::utils::build_profile::build_audience().is_internal() && !injection_check_disabled {
-        match crate::utils::bash::ast::parse_for_security(command) {
+        use crate::utils::bash::parser::{ParseCommandRawResult, parse_command_raw};
+        let ast_root = parse_command_raw(command);
+        let parsed = match &ast_root {
+            ParseCommandRawResult::Parsed(root) => {
+                crate::utils::bash::ast::parse_for_security_from_ast(command, Ok(root))
+            }
+            ParseCommandRawResult::ParseAborted(abort) => {
+                crate::utils::bash::ast::parse_for_security_from_ast(command, Err(*abort))
+            }
+            ParseCommandRawResult::Unavailable => {
+                crate::utils::bash::ast::ParseForSecurityResult::ParseUnavailable
+            }
+        };
+        match parsed {
             crate::utils::bash::ast::ParseForSecurityResult::TooComplex {
                 reason,
-                walk_depth_exceeded,
+                depth_exceeded,
                 ..
             } => {
                 return ast_security_result(
@@ -1340,7 +1357,7 @@ pub fn bash_tool_has_permission(
                     tool_permission_context,
                     &reason,
                     &[],
-                    walk_depth_exceeded,
+                    depth_exceeded,
                 );
             }
             crate::utils::bash::ast::ParseForSecurityResult::Simple { commands } => {

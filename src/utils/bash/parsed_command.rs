@@ -282,8 +282,8 @@ impl ParsedCommand {
             return None;
         }
         if crate::utils::build_profile::build_audience().is_internal() {
-            if let super::parser::ParseCommandRawResult::Parsed(tree) =
-                super::parser::parse_command_raw(command)
+            if let super::parser::TreeSitterParseResult::Parsed(tree) =
+                super::parser::parse_command_raw_tree_sitter(command)
             {
                 if !exceeds_tree_depth(tree.root_node()) {
                     return Some(build_parsed_command_from_root(command, tree.root_node()));

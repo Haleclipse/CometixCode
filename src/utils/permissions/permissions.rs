@@ -6303,8 +6303,7 @@ mod tests {
     ///
     /// Expected values are CC 2.1.88's `hasPermissionsToUseTool` under Bun,
     /// the external build, and with `--feature=TREE_SITTER_BASH` for the
-    /// internal one, except the three commands marked below, where the
-    /// internal build asks and CC allows (the tree-sitter parse differs).
+    /// internal one.
     #[test]
     fn bash_rows_wider_than_official_before_t10a4_match_official_across_permission_modes() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
@@ -6368,21 +6367,12 @@ mod tests {
             &corpus,
             compound_asks,
         );
-        // Internal builds: the Rust tree-sitter parse reports an ERROR node
-        // for these two where CC's parser gives simple commands, so the
-        // too-complex ask (`bashPermissions.ts:1741-1768`) answers before the
-        // allow rule; stricter than CC and untouched by T10a-4.
+        // Internal builds parse these two, with their unclosed quotes, the way
+        // CC's parser does since T10a-6b-1 (the tree-sitter parse reported an
+        // ERROR node, which asked).
         for command in ["ls \" 2> &1\"x\" y \"a b\"", "ls -\" 2> &1 \"a\\\"b\""] {
             row(command, &plain, read_only_asks);
-            row(
-                command,
-                &corpus,
-                if internal {
-                    read_only_asks
-                } else {
-                    ls_rule_allows
-                },
-            );
+            row(command, &corpus, ls_rule_allows);
         }
         for command in [
             "ls 0 \\)",
@@ -6426,16 +6416,10 @@ mod tests {
         }
         row("xargs | ls \\( a,b", &plain, compound_asks);
         row("xargs | ls \\( a,b", &corpus, ls_rule_allows);
-        // Internal builds: the Rust tree-sitter parse rejects `;;` as an
-        // unsupported node, a too-complex ask; stricter than CC and untouched
-        // by T10a-4.
-        if internal {
-            row("xargs;;ls \\(", &plain, read_only_asks);
-            row("xargs;;ls \\(", &corpus, read_only_asks);
-        } else {
-            row("xargs;;ls \\(", &plain, compound_asks);
-            row("xargs;;ls \\(", &corpus, ls_rule_allows);
-        }
+        // Internal builds drop the stray `;;` as CC's parser does since
+        // T10a-6b-1 (the tree-sitter parse kept it as a node the walk rejects).
+        row("xargs;;ls \\(", &plain, compound_asks);
+        row("xargs;;ls \\(", &corpus, ls_rule_allows);
         assert_eq!(actual, expected);
     }
 
@@ -6516,21 +6500,202 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    /// Commands just within and just past `ast.rs` `MAX_WALK_DEPTH`: 147 and
-    /// 148 `true && ` before `rm -rf x`, and `while true; do` nested 147 and
-    /// 160 deep around it. Expected values are CC 2.1.88's
-    /// `hasPermissionsToUseTool` under Bun, in bypassPermissions, default and
-    /// acceptEdits mode, without rules, with `Bash(rm:*)` denied and with it
-    /// asked; CC's walk gives all four a simple result. Within the bound Rust
-    /// is CC's. Past it the walk ends with `PARSE_ABORTED`, and the per-segment
-    /// rules (`bash_permissions.rs#walk_depth_segment_rules`,
+    /// The internal AST path on CC's parser and walk (T10a-6b-1): no
+    /// `has_error` gate (unclosed quotes and parentheses, a stray `;;`, a
+    /// redirect without target), the anonymous `$`, whitespace-only strings,
+    /// `time` and `coproc`, which are no keywords, the parser's depth bound and
+    /// the empty command, which has no tree and takes the legacy path. Expected
+    /// values are CC 2.1.88's `hasPermissionsToUseTool` under Node 24.12 and
+    /// Bun 1.4.2 (the same), the external build and with
+    /// `--feature=TREE_SITTER_BASH` for the internal one, in bypassPermissions,
+    /// default and acceptEdits mode, without rules, with `Bash(rm:*)` denied,
+    /// with `Bash(git push:*)` asked and with `Bash(echo:*)` allowed. Three
+    /// groups of cells are stricter than CC, each marked below: 15 and 20
+    /// nested subshells pass the parser's depth bound, and the per-segment
+    /// rules (`bash_permissions.rs#depth_exceeded_segment_rules`,
+    /// DEVIATION(SECURITY)) deny the `rm` that CC asks about; the empty
+    /// command and the external `ls 2>` are the legacy path's T10b seams.
+    #[test]
+    fn bash_ast_path_follows_official_parse_across_permission_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let internal = cfg!(feature = "anthropic_internal");
+        let modes = [
+            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+        ];
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut row = |command: &str, base: &ToolPermissionContext, outcomes: [&str; 3]| {
+            for (mode, outcome) in modes.iter().zip(outcomes) {
+                let context = ToolPermissionContext {
+                    mode: *mode,
+                    ..base.clone()
+                };
+                actual.push((command.to_string(), *mode, bash_decision(command, &context)));
+                expected.push((command.to_string(), *mode, outcome.to_string()));
+            }
+        };
+        let plain = bash_rules(&[]);
+        let rm_denied = bash_rules(&[("deny", "rm:*")]);
+        let push_asked = bash_rules(&[("ask", "git push:*")]);
+        let echo_allowed = bash_rules(&[("allow", "echo:*")]);
+        let all = [&plain, &rm_denied, &push_asked, &echo_allowed];
+        let other_asks = [BASH_BYPASS_ALLOW, "ask:other", "ask:other"];
+        let compound_asks = [
+            BASH_BYPASS_ALLOW,
+            "ask:subcommandResults",
+            "ask:subcommandResults",
+        ];
+        let allows = [
+            BASH_BYPASS_ALLOW,
+            "allow:subcommandResults",
+            "allow:subcommandResults",
+        ];
+        let no_reason_asks = [BASH_BYPASS_ALLOW, "ask:None", "allow:subcommandResults"];
+
+        // No `has_error` gate.
+        row("git push -i \"", &push_asked, ["ask:rule"; 3]);
+        for base in [&plain, &rm_denied, &echo_allowed] {
+            row("git push -i \"", base, other_asks);
+        }
+        for base in all {
+            row("(echo a", base, other_asks);
+        }
+        for command in ["echo \"abc", "echo 'abc"] {
+            for base in [&plain, &rm_denied, &push_asked] {
+                row(command, base, other_asks);
+            }
+            row(command, &echo_allowed, allows);
+        }
+        for base in [&plain, &push_asked, &echo_allowed] {
+            row("cat;;rm -rf x", base, no_reason_asks);
+            row("sed;;'rm' \"a b\"", base, compound_asks);
+        }
+        row("cat;;rm -rf x", &rm_denied, [BASH_DENIED; 3]);
+        row("sed;;'rm' \"a b\"", &rm_denied, [BASH_DENIED; 3]);
+        // External: until T10b the Rust legacy gate answers the misparsing ask
+        // with `safetyCheck` (PORTING.md Honest seams, Bash legacy security
+        // gate), where CC allows.
+        for base in all {
+            row(
+                "ls 2>",
+                base,
+                if internal {
+                    other_asks
+                } else {
+                    [BASH_SAFETY; 3]
+                },
+            );
+        }
+        row("rm\t'", &rm_denied, ["deny:rule"; 3]);
+        for base in [&plain, &push_asked, &echo_allowed] {
+            row(
+                "rm\t'",
+                base,
+                if internal {
+                    no_reason_asks
+                } else {
+                    [BASH_BYPASS_ALLOW, "ask:other", "allow:subcommandResults"]
+                },
+            );
+        }
+        // The anonymous `$`.
+        row(
+            "rm $",
+            &rm_denied,
+            if internal {
+                ["deny:rule"; 3]
+            } else {
+                [BASH_DENIED; 3]
+            },
+        );
+        for base in [&plain, &push_asked, &echo_allowed] {
+            row("rm $", base, other_asks);
+        }
+        for base in [&plain, &rm_denied, &push_asked] {
+            row("echo $\"x\"", base, other_asks);
+            row(
+                "echo || echo $",
+                base,
+                if internal { other_asks } else { compound_asks },
+            );
+        }
+        row(
+            "echo $\"x\"",
+            &echo_allowed,
+            if internal { other_asks } else { allows },
+        );
+        row(
+            "echo || echo $",
+            &echo_allowed,
+            if internal { other_asks } else { allows },
+        );
+        // Whitespace-only strings.
+        for command in ["ls \"\t\"", "ls \" \"", "echo \" \""] {
+            for base in all {
+                row(command, base, if internal { other_asks } else { allows });
+            }
+        }
+        // `time` is a wrapper and `coproc` an eval-like builtin, no keywords.
+        row("time rm -rf x", &rm_denied, [BASH_DENIED; 3]);
+        for base in [&plain, &push_asked, &echo_allowed] {
+            row(
+                "time rm -rf x",
+                base,
+                [BASH_BYPASS_ALLOW, "ask:None", "ask:other"],
+            );
+        }
+        for command in ["coproc rm -rf x", "time ls", "coproc ls", "time"] {
+            for base in all {
+                row(command, base, other_asks);
+            }
+        }
+        // The parser's depth bound: 14 nested subshells parse, 15 and 20 pass
+        // the bound, where CC parses on.
+        let subshells =
+            |levels: usize| format!("{}rm -rf x{}", "( ".repeat(levels), " )".repeat(levels));
+        for levels in [14, 15, 20] {
+            let command = subshells(levels);
+            for base in [&plain, &push_asked, &echo_allowed] {
+                row(&command, base, other_asks);
+            }
+            row(
+                &command,
+                &rm_denied,
+                if internal && levels > 14 {
+                    ["deny:rule"; 3]
+                } else {
+                    other_asks
+                },
+            );
+        }
+        // No tree: the legacy path, also in the internal build. CC allows a
+        // command with no subcommands; Rust checks it as itself and asks until
+        // T10b (PORTING.md Honest seams, Bash legacy security gate).
+        for base in all {
+            row("", base, other_asks);
+        }
+        assert_eq!(actual, expected);
+    }
+
+    /// Commands just within and just past the two depth bounds: 77 and 78
+    /// `true && ` before `rm -rf x` (`ast.rs` `MAX_WALK_DEPTH`), and
+    /// `while true; do` nested 14, 15 and 160 deep around it
+    /// (`bash_parser.rs` `MAX_PARSE_DEPTH`). Expected values are CC 2.1.88's
+    /// `hasPermissionsToUseTool` under Node 24.12 and Bun 1.4.2, in
+    /// bypassPermissions, default and acceptEdits mode, without rules, with
+    /// `Bash(rm:*)` denied and with it asked; CC parses and walks all five to
+    /// a simple result. Within the bounds Rust is CC's. Past one, the result
+    /// is `PARSE_ABORTED`, and the per-segment rules
+    /// (`bash_permissions.rs#depth_exceeded_segment_rules`,
     /// DEVIATION(SECURITY)) keep the deny and the ask in every mode, with a
     /// `rule` reason where CC's is `subcommandResults`; without rules Rust
     /// asks with `other` where CC asks without a reason (default) and allows
-    /// (acceptEdits). The external build takes the legacy path in both, which
-    /// asks with `other` for so many subcommands.
+    /// (acceptEdits). The external build takes the legacy path in all of
+    /// them.
     #[test]
-    fn deep_commands_past_the_walk_bound_keep_segment_rules() {
+    fn deep_commands_past_the_depth_bounds_keep_segment_rules() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let internal = cfg!(feature = "anthropic_internal");
         let modes = [
@@ -6563,7 +6728,13 @@ mod tests {
                 "; done".repeat(levels)
             )
         };
-        for command in [and_list(147), while_nest(147)] {
+        // CC on the legacy path: `do rm -rf x` is no `rm` segment.
+        let legacy_compound_asks = [
+            bypass_allow,
+            "ask:subcommandResults",
+            "ask:subcommandResults",
+        ];
+        for command in [and_list(77), while_nest(14)] {
             if internal {
                 row(
                     &command,
@@ -6574,18 +6745,34 @@ mod tests {
                 row(&command, &rm_asked, ["ask:rule"; 3]);
             } else {
                 for base in [&plain, &rm_denied, &rm_asked] {
-                    row(&command, base, legacy_asks);
+                    row(
+                        &command,
+                        base,
+                        if command.starts_with("while") {
+                            legacy_compound_asks
+                        } else {
+                            legacy_asks
+                        },
+                    );
                 }
             }
         }
-        for command in [and_list(148), while_nest(160)] {
+        for command in [and_list(78), and_list(148), while_nest(15), while_nest(160)] {
             if internal {
                 row(&command, &plain, legacy_asks);
                 row(&command, &rm_denied, ["deny:rule"; 3]);
                 row(&command, &rm_asked, ["ask:rule"; 3]);
             } else {
                 for base in [&plain, &rm_denied, &rm_asked] {
-                    row(&command, base, legacy_asks);
+                    row(
+                        &command,
+                        base,
+                        if command == while_nest(15) {
+                            legacy_compound_asks
+                        } else {
+                            legacy_asks
+                        },
+                    );
                 }
             }
         }

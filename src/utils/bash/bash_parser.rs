@@ -1,15 +1,15 @@
 //! Bash parser: CC's pure-TypeScript `bashParser.ts`, ported, plus the
-//! tree-sitter loader the callers still use until T10a-6b-2.
+//! tree-sitter loader `ParsedCommand` still uses until T10a-6b-2.
 //!
 //! Maps to: CC `utils/bash/bashParser.ts:1-4436`, from [`TsNode`] down. CC
 //! 2.1.88 loads no native module: `parser.ts` takes this file's
 //! `getParserModule()`, a recursive-descent parser that builds trees shaped
 //! like tree-sitter-bash's, with UTF-8 byte offsets.
 //!
-//! The tree-sitter section right below is not CC's. `ast.rs`,
-//! `parsed_command.rs`, `tree_sitter_analysis.rs` and `parser.rs` still call
-//! it; it goes in T10a-6b-2 with the `tree-sitter` and `tree-sitter-bash`
-//! crates, when they move to [`get_parser_module`].
+//! The tree-sitter section right below is not CC's. `parsed_command.rs`,
+//! `tree_sitter_analysis.rs` and `parser.rs#parse_command_raw_tree_sitter`
+//! still call it; it goes in T10a-6b-2 with the `tree-sitter` and
+//! `tree-sitter-bash` crates, when they move to [`get_parser_module`].
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -27,16 +27,6 @@ pub const PARSE_TIMEOUT_MICROS: u64 = 50_000;
 /// CC does, once per `mk` call ([`check_budget`]); the tree-sitter loader
 /// counts the final tree's nodes ([`exceeds_node_budget`]).
 pub const MAX_NODES: usize = 50_000;
-
-/// The tree-sitter loader's keyword list, which `ast.rs` still reads. It is
-/// not CC's: CC's `SHELL_KEYWORDS` (`bashParser.ts:87-103`) has 15 words,
-/// without `time` and `coproc`; the port keeps that value next to its one use
-/// in [`parse_simple_command`], and T10a-6b-1 moves it here when `ast.rs` is
-/// ported.
-pub const SHELL_KEYWORDS: &[&str] = &[
-    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
-    "function", "select", "in", "time", "coproc",
-];
 
 /// Removed in T10a-6b-2.
 fn parser() -> Result<Parser, String> {
@@ -215,6 +205,13 @@ const SPECIAL_VARS: [u8; 8] = [b'?', b'$', b'@', b'*', b'#', b'-', b'!', b'_'];
 
 /// Maps to: CC `bashParser.ts:79-85` `DECL_KEYWORDS`.
 const DECL_KEYWORDS: [&str; 5] = ["export", "declare", "typeset", "readonly", "local"];
+
+/// Maps to: CC `bashParser.ts:87-103` `SHELL_KEYWORDS`, which
+/// [`parse_simple_command`] and `ast.rs#check_semantics` read.
+pub const SHELL_KEYWORDS: [&str; 15] = [
+    "if", "then", "elif", "else", "fi", "while", "until", "for", "in", "do", "done", "case",
+    "esac", "function", "select",
+];
 
 /// What `peek` and `L.src[k]` give past the end: JS `''` or `undefined`,
 /// unequal to every character the parser compares with.
@@ -1532,12 +1529,6 @@ fn parse_command<'a>(p: &mut ParseState<'a>) -> PResult<Option<TsNode<'a>>> {
 /// Parse a simple command: [assignment]* word [arg|redirect]*
 /// Returns variable_assignment if only one assignment and no command.
 fn parse_simple_command<'a>(p: &mut ParseState<'a>) -> PResult<Option<TsNode<'a>>> {
-    // CC's module-level `SHELL_KEYWORDS` (`:87-103`). This file's module-level
-    // constant still holds the tree-sitter loader's 17 words for `ast.rs`.
-    const SHELL_KEYWORDS: [&str; 15] = [
-        "if", "then", "elif", "else", "fi", "while", "until", "for", "in", "do", "done", "case",
-        "esac", "function", "select",
-    ];
     let start = p.l.b;
     let mut assignments = Vec::new();
     let mut pre_redirects = Vec::new();

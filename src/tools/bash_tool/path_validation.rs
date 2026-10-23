@@ -1016,7 +1016,12 @@ pub fn check_path_constraints_from_ast(
                 target: redirect.target.clone(),
                 operator: ">>".to_string(),
             }),
-            ">&" if !redirect.target.chars().all(|ch| ch.is_ascii_digit()) => {
+            // CC `astRedirectsToOutputRedirections` (`pathValidation.ts:1134`):
+            // `>&N` with `/^\d+$/` is an fd duplication; any other target,
+            // the empty one of `>&''` included, is a file write.
+            ">&" if redirect.target.is_empty()
+                || !redirect.target.chars().all(|ch| ch.is_ascii_digit()) =>
+            {
                 Some(OutputRedirection {
                     target: redirect.target.clone(),
                     operator: ">".to_string(),

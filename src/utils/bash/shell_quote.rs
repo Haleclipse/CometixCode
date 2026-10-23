@@ -147,6 +147,13 @@ fn object_prototype_property(key: &str) -> EnvValue {
     }
 }
 
+/// Whether `key` is one of the names a plain JS object inherits from
+/// `Object.prototype`, so `obj[key]` on CC's lookup tables is defined even
+/// though the table has no such entry.
+pub(crate) fn is_object_prototype_key(key: &str) -> bool {
+    !matches!(object_prototype_property(key), EnvValue::Undefined)
+}
+
 /// Maps to: `parse.js:52-64` `getVar`. A missing value is `''`, or `$` for
 /// the empty name; an object is wrapped in `TOKEN`s.
 fn get_var(env: Option<&dyn Fn(&str) -> Option<String>>, pre: &str, key: &str) -> String {
