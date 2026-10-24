@@ -547,9 +547,9 @@ pub struct MatchingBashRules {
 
 /// Maps to: CC `filterRulesByContentsMatchingInput(...)` (`bashPermissions.ts:778-935`).
 /// `behavior` is Rust-only: the behavior of `rules`, for the two
-/// DEVIATION(SECURITY) changes to the candidates below. One only takes a
-/// match away from allow rules, the other only adds matches for deny and ask
-/// rules.
+/// DEVIATION(SECURITY) changes to the candidates ([`commands_to_try`]). One
+/// only takes a match away from allow rules, the other only adds matches for
+/// deny and ask rules.
 pub fn filter_rules_by_contents_matching_input(
     command: &str,
     rules: &indexmap::IndexMap<String, PermissionRule>,
@@ -558,6 +558,36 @@ pub fn filter_rules_by_contents_matching_input(
     skip_compound_check: bool,
     behavior: crate::types::permissions::PermissionBehavior,
 ) -> Vec<PermissionRule> {
+    let commands_to_try = commands_to_try(command, match_mode, strip_all_env_vars, behavior);
+    rules
+        .iter()
+        .filter_map(|(rule_content, rule)| {
+            let bash_rule = bash_permission_rule(rule_content);
+            let matched = commands_to_try.iter().any(|candidate| {
+                bash_rule_matches_candidate(&bash_rule, candidate, match_mode, skip_compound_check)
+            });
+            matched.then(|| rule.clone())
+        })
+        .collect()
+}
+
+/// Maps to: CC `bashPermissions.ts:787-853`, the commands
+/// `filterRulesByContentsMatchingInput` matches its rules against
+/// (`commandsToTry`): the trimmed command rebuilt without output redirections
+/// (`:787-793`), with the trimmed command first in exact mode (`:798-801`),
+/// each with its safe wrappers stripped (`:806-809`), and with
+/// `stripAllEnvVars` the fixed point of stripping every leading env
+/// assignment and the safe wrappers (`:826-853`). `behavior` is Rust-only,
+/// for the two DEVIATION(SECURITY) changes below: allow rules in exact mode
+/// match only the original text where shell-quote's comment is no comment in
+/// bash or runs past a newline, and deny and ask rules also match the
+/// original text without its redirections.
+fn commands_to_try(
+    command: &str,
+    match_mode: BashRuleMatchMode,
+    strip_all_env_vars: bool,
+    behavior: crate::types::permissions::PermissionBehavior,
+) -> Vec<String> {
     use crate::types::permissions::PermissionBehavior;
     // CC `:787` `input.command.trim()`.
     let command = command.js_trim();
@@ -647,17 +677,7 @@ pub fn filter_rules_by_contents_matching_input(
             start_index = end;
         }
     }
-
-    rules
-        .iter()
-        .filter_map(|(rule_content, rule)| {
-            let bash_rule = bash_permission_rule(rule_content);
-            let matched = commands_to_try.iter().any(|candidate| {
-                bash_rule_matches_candidate(&bash_rule, candidate, match_mode, skip_compound_check)
-            });
-            matched.then(|| rule.clone())
-        })
-        .collect()
+    commands_to_try
 }
 
 fn bash_rule_matches_candidate(
@@ -796,14 +816,13 @@ pub fn bash_tool_check_exact_match_permission(
 }
 
 /// Maps to CC `checkEarlyExitDeny(...)` and `checkSemanticsDeny(...)`, with
-/// the too-complex ask of `bashToolHasPermission` (`:1741-1768`).
-/// `depth_exceeded` adds [`depth_exceeded_segment_rules`] before that ask.
+/// the too-complex ask of `bashToolHasPermission` (`:1741-1768`). The caller
+/// passes the answer through [`with_segment_rules`].
 pub(super) fn ast_security_result(
     command: &str,
     tool_permission_context: &ToolPermissionContext,
     reason: &str,
     subcommands: &[crate::utils::bash::ast::SimpleCommand],
-    depth_exceeded: bool,
 ) -> PermissionResult {
     let exact = bash_tool_check_exact_match_permission(command, tool_permission_context);
     if !matches!(exact, PermissionResult::Passthrough { .. }) {
@@ -835,11 +854,6 @@ pub(super) fn ast_security_result(
             tool_use_id: None,
         };
     }
-    if depth_exceeded {
-        if let Some(result) = depth_exceeded_segment_rules(command, tool_permission_context) {
-            return result;
-        }
-    }
     let decision_reason = PermissionDecisionReason::Other {
         reason: reason.to_string(),
     };
@@ -856,27 +870,151 @@ pub(super) fn ast_security_result(
     }
 }
 
-/// DEVIATION(SECURITY): deny and ask rules matched per segment when one of
-/// the two depth bounds CC does not have stopped the analysis: the parser's
-/// (`bash_parser.rs` `MAX_PARSE_DEPTH`, `ParseAbort::Depth`) or the
-/// `ast.rs` walk's (`MAX_WALK_DEPTH`). CC parses and walks such a command to
-/// the end and checks every subcommand: `Bash(rm:*)` denies
-/// `while true; do` nested 20 deep around `rm -rf x` (past the parser's
-/// bound) and `true && … && rm -rf x` with 148 `&&` (past the walk's), in
-/// every mode (`deny:subcommandResults`). Stopped at a bound, the too-complex
-/// branch (`:1741-1768`) matches the whole command only, so the deny would no
-/// longer hold and bypassPermissions would allow. Here the command is split
-/// as on the legacy path (`splitCommand_DEPRECATED`), each segment without
-/// the reserved words that start it ([`strip_leading_reserved_words`]), and
-/// matched as a prefix: a deny rule denies, otherwise an ask rule asks;
-/// neither leaves CC's ask. Only for these aborts: the parser's timeout and
-/// node budget give CC's result. Stricter than CC, which at these depths
-/// also asks or allows where no segment rule matches.
-fn depth_exceeded_segment_rules(
+/// DEVIATION(SECURITY), Rust-only (CC has no such check): the deny and ask
+/// rules of every subcommand, applied to the answer of
+/// `bash_tool_has_permission` at each of its returns. The permissions
+/// documentation (<https://code.claude.com/docs/en/permissions.md>) says
+/// "Deny and ask rules apply when any subcommand matches them, including a
+/// command nested inside a subshell, a command substitution, or a
+/// control-flow body such as a `for` loop", "Deny rules block in every mode,
+/// including `bypassPermissions`" and "An allow rule can't carve an exception
+/// out of a deny rule"; the permission modes page
+/// (<https://code.claude.com/docs/en/permission-modes.md>) lists "Tools
+/// matched by an explicit ask rule" among what no mode auto-approves. CC
+/// answers before its per-subcommand rules in several places, and each one
+/// loses them (`hasPermissionsToUseTool` under Node 24.12 and Bun 1.4.2, with
+/// `Bash(rm:*)` denied or `Bash(git push:*)` asked):
+/// - the AST too-complex and `checkSemantics` answers (`:1741-1794`) match
+///   the whole command's rules, and only each command's deny for
+///   `checkSemantics`; an exact allow comes first (`echo $ && rm -rf x`,
+///   `eval echo hi && git push origin`);
+/// - the shell-quote pre-check (`:1811-1827`): `echo ${x:-a b}; rm -rf x`;
+/// - the sandbox auto-allow (`:1829-1843`), whose `splitCommand` parts keep
+///   the keyword: `if true; then rm -rf x; fi`;
+/// - the operator check (`bashCommandHelpers.ts:216-240`):
+///   `(echo hi) && rm -rf x`;
+/// - the subcommand cap and the cd checks (`:2162-2225`):
+///   `cd a && cd b && rm -rf x`;
+/// - the legacy misparsing gate (`:2085-2141`): `rm -rf /tmp/x {a,b}`;
+/// - the merged answer (`:2543-2556`), whose `subcommandResults` reason
+///   `permissions.ts:1244-1250` does not take for an ask rule, so
+///   bypassPermissions allows `git push origin && cargo build`;
+/// - CC's parser reading `[a]||rm -rf x` as one `[` test, and on the legacy
+///   path `splitCommand_DEPRECATED` keeping the keyword of a control-flow
+///   body (`then rm -rf x`).
+///
+/// A deny in `result` stands. Otherwise a deny rule matching a segment
+/// ([`rule_segments`]) denies; failing that, an ask rule matching one asks
+/// with that rule as the reason, unless `result` already asks for an ask rule
+/// or a safety check: bypassPermissions prompts for both
+/// (`permissions.ts:1244-1260`), and auto mode keeps a safety check the
+/// classifier may not approve from it (`:532-548`). An ask or passthrough
+/// keeps its message and suggestions. With no match `result` stands, so the
+/// check only ever turns an answer into a deny or an ask.
+pub(super) fn with_segment_rules(
+    result: PermissionResult,
     command: &str,
+    ast_root: &crate::utils::bash::parser::ParseCommandRawResult<'_>,
+    ast_commands: Option<&[crate::utils::bash::ast::SimpleCommand]>,
     tool_permission_context: &ToolPermissionContext,
-) -> Option<PermissionResult> {
+) -> PermissionResult {
     use crate::types::permissions::PermissionBehavior;
+    if matches!(result, PermissionResult::Deny { .. }) {
+        return result;
+    }
+    let Some((behavior, rule)) =
+        segment_rules(command, ast_root, ast_commands, tool_permission_context)
+    else {
+        return result;
+    };
+    if behavior == PermissionBehavior::Deny {
+        return PermissionResult::Deny {
+            message: format!("Permission to use Bash with command {command} has been denied."),
+            decision_reason: PermissionDecisionReason::Rule { rule },
+            tool_use_id: None,
+        };
+    }
+    // The ask keeps the answer's message and suggestions (the merged answer
+    // suggests rules for its other subcommands); only the reason becomes the
+    // ask rule, which is what bypassPermissions reads.
+    let decision_reason = Some(PermissionDecisionReason::Rule { rule });
+    match result {
+        PermissionResult::Ask {
+            decision_reason:
+                Some(
+                    PermissionDecisionReason::Rule { .. }
+                    | PermissionDecisionReason::SafetyCheck { .. },
+                ),
+            ..
+        } => result,
+        PermissionResult::Ask {
+            message,
+            updated_input,
+            suggestions,
+            blocked_path,
+            metadata,
+            is_bash_security_check_for_misparsing,
+            pending_classifier_check,
+            content_blocks,
+            ..
+        } => PermissionResult::Ask {
+            message,
+            updated_input,
+            decision_reason,
+            suggestions,
+            blocked_path,
+            metadata,
+            is_bash_security_check_for_misparsing,
+            pending_classifier_check,
+            content_blocks,
+        },
+        PermissionResult::Passthrough {
+            message,
+            suggestions,
+            blocked_path,
+            pending_classifier_check,
+            ..
+        } => PermissionResult::Ask {
+            message,
+            updated_input: None,
+            decision_reason,
+            suggestions,
+            blocked_path,
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check,
+            content_blocks: Vec::new(),
+        },
+        PermissionResult::Allow { .. } | PermissionResult::Deny { .. } => PermissionResult::Ask {
+            message: create_permission_request_message(None),
+            updated_input: None,
+            decision_reason,
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check: None,
+            content_blocks: Vec::new(),
+        },
+    }
+}
+
+/// The rule [`with_segment_rules`] applies: the first deny rule that matches
+/// a segment of [`rule_segments`], otherwise the first ask rule. A segment is
+/// matched as a subcommand is (`bashToolCheckPermission`, `:1072-1080`):
+/// prefix mode, leading env assignments and safe wrappers stripped, no
+/// compound re-split. Without deny and ask rules nothing is split or parsed.
+fn segment_rules(
+    command: &str,
+    ast_root: &crate::utils::bash::parser::ParseCommandRawResult<'_>,
+    ast_commands: Option<&[crate::utils::bash::ast::SimpleCommand]>,
+    tool_permission_context: &ToolPermissionContext,
+) -> Option<(
+    crate::types::permissions::PermissionBehavior,
+    PermissionRule,
+)> {
+    use crate::types::permissions::PermissionBehavior;
+    use crate::utils::bash::parser::ParseCommandRawResult;
     let deny_rules = get_rule_by_contents_for_tool_name(
         tool_permission_context,
         super::tool_name::BASH_TOOL_NAME,
@@ -890,11 +1028,27 @@ fn depth_exceeded_segment_rules(
     if deny_rules.is_empty() && ask_rules.is_empty() {
         return None;
     }
-    let segments = split_command_deprecated(command);
+    // The AST path's tree, or a parse of the command where that path did not
+    // parse (external builds, the injection check switched off). A command
+    // over `MAX_COMMAND_LENGTH`, and one the parser stopped on, have no tree.
+    let parsed_here;
+    let tree = match ast_root {
+        ParseCommandRawResult::Parsed(root) => Some(root),
+        ParseCommandRawResult::ParseAborted(_) => None,
+        ParseCommandRawResult::Unavailable => {
+            parsed_here = (command.encode_utf16().count()
+                <= crate::utils::bash::parser::MAX_COMMAND_LENGTH)
+                .then(crate::utils::bash::bash_parser::get_parser_module)
+                .flatten()
+                .and_then(|module| (module.parse)(command, None).ok());
+            parsed_here.as_ref()
+        }
+    };
+    let segments = rule_segments(command, tree, ast_commands);
     let first_match = |rules, behavior| {
         segments.iter().find_map(|segment| {
             filter_rules_by_contents_matching_input(
-                strip_leading_reserved_words(segment),
+                segment,
                 rules,
                 BashRuleMatchMode::Prefix,
                 true,
@@ -905,30 +1059,276 @@ fn depth_exceeded_segment_rules(
             .next()
         })
     };
-    if let Some(rule) = first_match(&deny_rules, PermissionBehavior::Deny) {
-        return Some(PermissionResult::Deny {
-            message: format!("Permission to use Bash with command {command} has been denied."),
-            decision_reason: PermissionDecisionReason::Rule { rule },
-            tool_use_id: None,
-        });
-    }
-    first_match(&ask_rules, PermissionBehavior::Ask).map(|rule| PermissionResult::Ask {
-        message: create_permission_request_message(None),
-        updated_input: None,
-        decision_reason: Some(PermissionDecisionReason::Rule { rule }),
-        suggestions: Vec::new(),
-        blocked_path: None,
-        metadata: None,
-        is_bash_security_check_for_misparsing: false,
-        pending_classifier_check: None,
-        content_blocks: Vec::new(),
-    })
+    first_match(&deny_rules, PermissionBehavior::Deny)
+        .map(|rule| (PermissionBehavior::Deny, rule))
+        .or_else(|| {
+            first_match(&ask_rules, PermissionBehavior::Ask)
+                .map(|rule| (PermissionBehavior::Ask, rule))
+        })
 }
 
-/// A legacy segment without the reserved words bash reads before the command
-/// it runs: `splitCommand_DEPRECATED` keeps them, giving `do rm -rf x`,
-/// `then rm -rf x` or `{ rm -rf x`. Rust-only, for
-/// [`depth_exceeded_segment_rules`].
+/// The segments [`segment_rules`] matches, without duplicates. Rust-only;
+/// each source finds subcommands bash runs that another misses:
+/// 1. `splitCommand_DEPRECATED`'s parts, each without the reserved words
+///    that start it ([`strip_leading_reserved_words`]). They split what CC's
+///    parser reads as one `[` test (`[a]||rm -rf x`, `[a] x|rm`). A part
+///    that starts with the newline placeholder of `splitCommandWithOperators`
+///    also goes in without it ([`after_new_line_placeholder`]).
+/// 2. The text of every `command`, `declaration_command` and `unset_command`
+///    node of `tree`, nested ones included (subshells, substitutions,
+///    control-flow bodies), walked with an explicit stack, also without
+///    leading reserved words (`coproc rm -rf x`). They hold what
+///    shell-quote cuts off: it takes a mid-word `#` for a comment to the end
+///    of the string (`sed $ a#b;\rm x`), and it cannot parse `${x:-a b}`,
+///    which bash expands before it runs the `rm` of
+///    `echo ${x:-a b}; rm -rf x`.
+/// 3. Where shell-quote's comment is no comment in bash
+///    ([`shell_quote_comment_is_bash_comment`] on the whole command), the
+///    parts of the text from that comment up to the next comment shell-quote
+///    finds in it, and so on along the comments; after a comment bash ends
+///    at a newline, from the newline on; at the last step, the parts of the
+///    whole rest. This covers a command without a tree (over
+///    `MAX_COMMAND_LENGTH`, or a parse the parser stopped), and a `#` inside
+///    a `[` test. [`shell_quote_comment_chain`] finds every step's comment in
+///    one pass, and each character is split once: a step leaves out the part
+///    shell-quote makes of its own comment, a `#` and the whole rest of the
+///    command, which as one segment per step grew with the square of the
+///    number of `#`s. Two things stand in for what that part matched:
+///    - A step's text loses its leading newlines before it is split; a
+///      part a newline starts would otherwise keep the newline placeholder
+///      (`__NEW_LINE_…__ rm -rf x`), as after a `#` alone on its line.
+///    - [`add_lines_after_comments`]: the lines rule matching took from that
+///      part, which drops its comment lines (`strip_comment_lines`), so that
+///      its text starts at the first other line after the comment.
+/// 4. The AST path's commands (`SimpleCommand.text`).
+///
+/// [`shell_quote_comment_is_bash_comment`]: crate::utils::bash::shell_quote::shell_quote_comment_is_bash_comment
+/// [`shell_quote_comment_chain`]: crate::utils::bash::shell_quote::shell_quote_comment_chain
+fn rule_segments(
+    command: &str,
+    tree: Option<&crate::utils::bash::parser::Node<'_>>,
+    ast_commands: Option<&[crate::utils::bash::ast::SimpleCommand]>,
+) -> indexmap::IndexSet<String> {
+    use crate::utils::bash::shell_quote::{bash_comment_starts, shell_quote_comment_chain};
+    let mut segments = indexmap::IndexSet::new();
+    let add_parts = |segments: &mut indexmap::IndexSet<String>, text: &str| {
+        for part in split_command_deprecated(text) {
+            let segment = strip_leading_reserved_words(&part);
+            insert_segment(segments, segment);
+            if let Some(rest) = after_new_line_placeholder(segment) {
+                insert_segment(segments, strip_leading_reserved_words(rest));
+            }
+        }
+    };
+    add_parts(&mut segments, command);
+
+    if let Some(tree) = tree {
+        let mut stack = vec![tree];
+        while let Some(node) = stack.pop() {
+            if matches!(
+                node.r#type,
+                "command" | "declaration_command" | "unset_command"
+            ) {
+                let segment = strip_leading_reserved_words(node.text);
+                if !segment.is_empty() && !segments.contains(segment) {
+                    segments.insert(segment.to_string());
+                }
+            }
+            stack.extend(node.children.iter().rev());
+        }
+    }
+
+    // A step starts after the `#` of the comment before it (or after the
+    // newline that ends a bash comment), and its text runs to the `#` of the
+    // comment shell-quote finds in it, or at the last step to the end.
+    if command.contains('#') {
+        let mut bash_comments = bash_comment_starts(command).into_iter().peekable();
+        let mut first_comment = None;
+        let mut step = None;
+        shell_quote_comment_chain(command, |hash| {
+            first_comment.get_or_insert(hash);
+            while bash_comments.next_if(|&start| start < hash).is_some() {}
+            let next = if bash_comments.peek() == Some(&hash) {
+                hash + command[hash..].find('\n')? + 1
+            } else {
+                hash + 1
+            };
+            if let Some(step) = step {
+                add_parts(&mut segments, command[step..hash].trim_start_matches('\n'));
+            }
+            step = Some(next);
+            Some(next)
+        });
+        if let (Some(step), Some(first_comment)) = (step, first_comment) {
+            add_parts(&mut segments, command[step..].trim_start_matches('\n'));
+            add_lines_after_comments(&mut segments, command, first_comment);
+        }
+    }
+
+    for ast_command in ast_commands.unwrap_or_default() {
+        if !segments.contains(ast_command.text.as_str()) {
+            segments.insert(ast_command.text.clone());
+        }
+    }
+    segments
+}
+
+/// Adds `segment` to [`rule_segments`]' set unless it is empty or there.
+fn insert_segment(segments: &mut indexmap::IndexSet<String>, segment: &str) {
+    if !segment.is_empty() && !segments.contains(segment) {
+        segments.insert(segment.to_string());
+    }
+}
+
+/// DEVIATION(SECURITY), Rust-only, for [`rule_segments`]: the rest of a
+/// `splitCommand_DEPRECATED` part after the newline placeholder at its start,
+/// blanks after it dropped. `splitCommandWithOperators` (`commands.ts:146-236`)
+/// writes each newline as `\n<placeholder>\n` and maps back only that form;
+/// the placeholder starts a part where no word comes before it, at the start
+/// of the text or after an operator, and the next word joins it there with a
+/// space. So `echo a &&\nrm -rf x` gives `__NEW_LINE_<salt>__ rm -rf x`,
+/// which no rule matches, while bash runs the `rm`. Both go in, the part as
+/// it is and without the placeholder.
+fn after_new_line_placeholder(segment: &str) -> Option<&str> {
+    let mut rest = segment;
+    let mut found = false;
+    while let Some(after) = rest.strip_prefix("__NEW_LINE_") {
+        let Some((salt, after)) = after.split_at_checked(16) else {
+            break;
+        };
+        let Some(after) = after.strip_prefix("__") else {
+            break;
+        };
+        if !salt.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            break;
+        }
+        rest = after.trim_start_matches(crate::utils::string_utils::is_js_whitespace);
+        found = true;
+    }
+    found.then_some(rest)
+}
+
+/// Source 3's lines, Rust-only, for [`rule_segments`]: what rule matching
+/// took from the `#…` part shell-quote made of each step's comment. That
+/// part runs to the end of the command, and the matching
+/// (`filter_rules_by_contents_matching_input`) drops its comment lines, the
+/// first among them (`strip_comment_lines`, which the env-var and wrapper
+/// stripping run), so its text starts at the first other line after the
+/// comment and goes on to the end. A prefix rule matches on that start; an
+/// exact rule, and a wildcard whose match stays on one line, only where the
+/// text is that one line. Each such line goes in once: for every `#` from
+/// the chain's first comment on (the legacy split's comment can be another
+/// `#` than the scan's, where it extracts a heredoc), the first line after
+/// its line that is no comment line, and, while a line is all leading env
+/// assignments and safe wrappers (with a comment after them) that the
+/// stripping removes, the line after it. The lines are those of the command
+/// and, where they differ, of the command with its continuation lines
+/// joined, which is the text the legacy split reads.
+///
+/// Not covered: a rule whose match needs several of those lines at once (an
+/// exact rule with a newline in it, a wildcard whose `*` takes a newline);
+/// that needs the whole text after each comment, which is what grew with the
+/// square of the number of `#`s.
+fn add_lines_after_comments(
+    segments: &mut indexmap::IndexSet<String>,
+    command: &str,
+    first_comment: usize,
+) {
+    add_first_lines_after_hashes(segments, command, first_comment);
+    let joined = crate::utils::bash::commands::join_continuation_lines(command);
+    if joined != command {
+        // A `#` ends no continuation, so the prefix before it joins alone.
+        let from =
+            crate::utils::bash::commands::join_continuation_lines(&command[..first_comment]).len();
+        add_first_lines_after_hashes(segments, &joined, from);
+    }
+}
+
+/// [`add_lines_after_comments`] on one text, over the `#`s from `from` on,
+/// each line looked at once.
+fn add_first_lines_after_hashes(
+    segments: &mut indexmap::IndexSet<String>,
+    text: &str,
+    from: usize,
+) {
+    let mut ends = text
+        .match_indices('\n')
+        .map(|(end, _)| end)
+        .collect::<Vec<_>>();
+    ends.push(text.len());
+    // A line as `str::lines` gives it, which is what `strip_comment_lines`
+    // keeps.
+    let line = |index: usize| {
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |previous| ends[previous] + 1);
+        let line = &text[start..ends[index]];
+        line.strip_suffix('\r').unwrap_or(line)
+    };
+    let mut hash_line = 0;
+    // The last line taken, and the first line not looked at: the lines
+    // between them are comment lines.
+    let mut last_taken = None;
+    let mut next = 0;
+    for (hash, _) in text[from..].match_indices('#') {
+        let hash = from + hash;
+        while ends[hash_line] < hash {
+            hash_line += 1;
+        }
+        // Before the last line taken, the first other line after this `#`
+        // is a line taken, and so are the lines its run goes on to.
+        if last_taken.is_some_and(|last| hash_line < last) {
+            continue;
+        }
+        next = next.max(hash_line + 1);
+        let mut previous = None;
+        while next < ends.len() {
+            let candidate = line(next);
+            let trimmed = candidate.js_trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                next += 1;
+                continue;
+            }
+            if previous.is_some_and(|previous| !stripped_away_before(previous, candidate)) {
+                break;
+            }
+            insert_segment(segments, candidate);
+            insert_segment(segments, strip_leading_reserved_words(candidate));
+            last_taken = Some(next);
+            previous = Some(candidate);
+            next += 1;
+        }
+    }
+}
+
+/// Whether rule matching keeps nothing of `line` when `next` follows it, as
+/// with leading env assignments and safe wrappers and nothing else on the
+/// line: among the candidates it matches a deny or ask rule against
+/// ([`commands_to_try`], as [`segment_rules`] matches), one is a candidate
+/// of `next` on its own, or the end of `next`'s text.
+fn stripped_away_before(line: &str, next: &str) -> bool {
+    use crate::types::permissions::PermissionBehavior;
+    let candidates = |text: &str| {
+        commands_to_try(
+            text,
+            BashRuleMatchMode::Prefix,
+            true,
+            PermissionBehavior::Deny,
+        )
+    };
+    let next_text = next.js_trim();
+    let own = candidates(next);
+    candidates(&format!("{line}\n{next}"))
+        .iter()
+        .filter(|candidate| !candidate.is_empty())
+        .any(|candidate| own.contains(candidate) || next_text.ends_with(candidate.as_str()))
+}
+
+/// A segment without the reserved words bash reads before the command it
+/// runs: `splitCommand_DEPRECATED` keeps them, giving `do rm -rf x`,
+/// `then rm -rf x` or `{ rm -rf x`, and CC's parser reads `coproc` as a
+/// command name, so `coproc rm -rf x` is a `command` node (bash 5.3.20 runs
+/// the `rm` as a coprocess). Rust-only, for [`rule_segments`].
 fn strip_leading_reserved_words(segment: &str) -> &str {
     const BLANKS: [char; 3] = [' ', '\t', '\n'];
     let mut rest = segment.trim_start_matches(BLANKS);
@@ -938,7 +1338,16 @@ fn strip_leading_reserved_words(segment: &str) -> &str {
         };
         if !matches!(
             &rest[..end],
-            "!" | "{" | "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "time"
+            "!" | "{"
+                | "do"
+                | "then"
+                | "else"
+                | "elif"
+                | "if"
+                | "while"
+                | "until"
+                | "time"
+                | "coproc"
         ) {
             return rest;
         }
@@ -1354,29 +1763,25 @@ pub fn bash_tool_has_permission(
             }
         };
         match parsed {
-            crate::utils::bash::ast::ParseForSecurityResult::TooComplex {
-                reason,
-                depth_exceeded,
-                ..
-            } => {
-                return ast_security_result(
+            crate::utils::bash::ast::ParseForSecurityResult::TooComplex { reason, .. } => {
+                return with_segment_rules(
+                    ast_security_result(command, tool_permission_context, &reason, &[]),
                     command,
+                    &ast_root,
+                    None,
                     tool_permission_context,
-                    &reason,
-                    &[],
-                    depth_exceeded,
                 );
             }
             crate::utils::bash::ast::ParseForSecurityResult::Simple { commands } => {
                 if let crate::utils::bash::ast::SemanticCheckResult::Unsafe { reason } =
                     crate::utils::bash::ast::check_semantics(&commands)
                 {
-                    return ast_security_result(
+                    return with_segment_rules(
+                        ast_security_result(command, tool_permission_context, &reason, &commands),
                         command,
+                        &ast_root,
+                        Some(&commands),
                         tool_permission_context,
-                        &reason,
-                        &commands,
-                        false,
                     );
                 }
                 ast_result = Some(commands);
@@ -1385,6 +1790,17 @@ pub fn bash_tool_has_permission(
         }
     }
     let ast_commands = ast_result.as_deref();
+    // Every answer below goes through the segment rules before it returns,
+    // except an exact deny, which already denies.
+    let answer = |result| {
+        with_segment_rules(
+            result,
+            command,
+            &ast_root,
+            ast_commands,
+            tool_permission_context,
+        )
+    };
 
     // CC `:1811-1827`: the shell-quote pre-check of the legacy path, which the
     // injection-check switch does not skip.
@@ -1394,7 +1810,7 @@ pub fn bash_tool_has_permission(
         let decision_reason = PermissionDecisionReason::Other {
             reason: format!("Command contains malformed syntax that cannot be parsed: {error}"),
         };
-        return PermissionResult::Ask {
+        return answer(PermissionResult::Ask {
             message: create_permission_request_message(Some(&decision_reason)),
             updated_input: None,
             decision_reason: Some(decision_reason),
@@ -1404,7 +1820,7 @@ pub fn bash_tool_has_permission(
             is_bash_security_check_for_misparsing: false,
             pending_classifier_check: None,
             content_blocks: Vec::new(),
-        };
+        });
     }
 
     // CC `:1829-1843`.
@@ -1426,7 +1842,7 @@ pub fn bash_tool_has_permission(
         if !(matches!(sandbox_auto_allow_result, PermissionResult::Allow { .. })
             && has_obscured_command_names(command))
         {
-            return sandbox_auto_allow_result;
+            return answer(sandbox_auto_allow_result);
         }
     }
 
@@ -1892,7 +2308,7 @@ pub fn bash_tool_has_permission(
     };
 
     let Some((gate_message, gate_ask_is_misparsing)) = legacy_gate_ask else {
-        return result;
+        return answer(result);
     };
     // Deviation until audit T10; this whole block goes when the gate follows
     // CC. CC's gate runs after the operator check, so a pipeline never reaches
@@ -1921,10 +2337,10 @@ pub fn bash_tool_has_permission(
     //   sessions deny (`permissions.ts:532-548`) instead of asking the
     //   classifier.
     if matches!(exact_match_result, PermissionResult::Allow { .. }) {
-        return result;
+        return answer(result);
     }
     match &result {
-        PermissionResult::Deny { .. } => return result,
+        PermissionResult::Deny { .. } => return answer(result),
         PermissionResult::Ask {
             decision_reason:
                 Some(PermissionDecisionReason::SafetyCheck {
@@ -1932,14 +2348,14 @@ pub fn bash_tool_has_permission(
                     ..
                 }),
             ..
-        } if !gate_ask_is_misparsing || !*classifier_approvable => return result,
+        } if !gate_ask_is_misparsing || !*classifier_approvable => return answer(result),
         _ => {}
     }
     let decision_reason = PermissionDecisionReason::SafetyCheck {
         reason: gate_message,
         classifier_approvable: true,
     };
-    PermissionResult::Ask {
+    answer(PermissionResult::Ask {
         message: create_permission_request_message(Some(&decision_reason)),
         updated_input: None,
         decision_reason: Some(decision_reason),
@@ -1949,7 +2365,7 @@ pub fn bash_tool_has_permission(
         is_bash_security_check_for_misparsing: false,
         pending_classifier_check: None,
         content_blocks: Vec::new(),
-    }
+    })
 }
 
 /// Maps to CC `peekSpeculativeClassifierCheck(command)`.
@@ -2952,11 +3368,27 @@ mod tests {
                         add_rules(&[("Read", "//usr/share/**"), ("Bash", "npm test:*")])
                     )
                 ),
+                // CC's reason is `subcommandResults`, which bypassPermissions
+                // allows; the segment rules make it the ask rule
+                // (`with_segment_rules`, DEVIATION(SECURITY)) and keep CC's
+                // suggestions.
                 (
                     "npm publish && cargo test",
                     (
                         "ask",
-                        "subcommandResults".to_string(),
+                        format!(
+                            "{:?}",
+                            Some(PermissionDecisionReason::Rule {
+                                rule: crate::types::permissions::PermissionRule {
+                                    source: PermissionRuleSource::Session,
+                                    rule_behavior: PermissionBehavior::Ask,
+                                    rule_value: PermissionRuleValue::new(
+                                        "Bash",
+                                        Some("npm publish:*".to_string())
+                                    ),
+                                }
+                            })
+                        ),
                         add_rules(&[("Bash", "cargo test:*")])
                     )
                 ),
@@ -3046,5 +3478,448 @@ mod tests {
             PermissionResult::Ask { ref message, ref suggestions, .. }
                 if message == "Command contains $() command substitution" && suggestions.is_empty()
         ));
+    }
+
+    /// What [`with_segment_rules`] does to each kind of answer: a deny
+    /// stands; a segment's deny rule denies over anything else; a segment's
+    /// ask rule asks over an allow, a passthrough and an `other` ask, and
+    /// leaves an ask for a rule or a safety check (which bypassPermissions
+    /// also prompts for, and which auto mode may keep from the classifier).
+    #[test]
+    fn segment_rules_only_turn_answers_into_denies_and_asks() {
+        use crate::types::permissions::PermissionMode;
+        use crate::utils::bash::parser::ParseCommandRawResult;
+        let rules = |pairs: &[(PermissionBehavior, &str)]| {
+            let mut context = ToolPermissionContext {
+                mode: PermissionMode::BypassPermissions,
+                ..ToolPermissionContext::default()
+            };
+            for (behavior, content) in pairs {
+                let rule = PermissionRuleValue::new("Bash", Some(content.to_string()));
+                let target = match behavior {
+                    PermissionBehavior::Allow => &mut context.always_allow_rules,
+                    PermissionBehavior::Ask => &mut context.always_ask_rules,
+                    PermissionBehavior::Deny => &mut context.always_deny_rules,
+                };
+                target
+                    .entry(PermissionRuleSource::Session)
+                    .or_default()
+                    .push(rule);
+            }
+            context
+        };
+        let ask = |reason: PermissionDecisionReason| PermissionResult::Ask {
+            message: String::new(),
+            updated_input: None,
+            decision_reason: Some(reason),
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check: None,
+            content_blocks: Vec::new(),
+        };
+        let safety = ask(PermissionDecisionReason::SafetyCheck {
+            reason: "s".to_string(),
+            classifier_approvable: false,
+        });
+        let other = ask(PermissionDecisionReason::Other {
+            reason: "o".to_string(),
+        });
+        let allow = PermissionResult::Allow {
+            updated_input: None,
+            user_modified: None,
+            decision_reason: None,
+            tool_use_id: None,
+            accept_feedback: None,
+            content_blocks: Vec::new(),
+        };
+        let passthrough = PermissionResult::Passthrough {
+            message: String::new(),
+            decision_reason: None,
+            suggestions: Vec::new(),
+            blocked_path: None,
+            pending_classifier_check: None,
+        };
+        let deny = PermissionResult::Deny {
+            message: "d".to_string(),
+            decision_reason: PermissionDecisionReason::Other {
+                reason: "d".to_string(),
+            },
+            tool_use_id: None,
+        };
+        let shape = |result: &PermissionResult| match result {
+            PermissionResult::Deny {
+                decision_reason: PermissionDecisionReason::Rule { .. },
+                ..
+            } => "deny:rule",
+            PermissionResult::Deny { .. } => "deny:kept",
+            PermissionResult::Ask {
+                decision_reason: Some(PermissionDecisionReason::Rule { .. }),
+                ..
+            } => "ask:rule",
+            PermissionResult::Ask {
+                decision_reason: Some(PermissionDecisionReason::SafetyCheck { .. }),
+                ..
+            } => "ask:safetyCheck",
+            PermissionResult::Ask { .. } => "ask:other",
+            PermissionResult::Allow { .. } => "allow",
+            PermissionResult::Passthrough { .. } => "passthrough",
+        };
+        let command = "echo a && rm -rf x && git push origin";
+        let check = |result: &PermissionResult, context: &ToolPermissionContext| {
+            shape(&with_segment_rules(
+                result.clone(),
+                command,
+                &ParseCommandRawResult::Unavailable,
+                None,
+                context,
+            ))
+        };
+        let rm_denied = rules(&[(PermissionBehavior::Deny, "rm:*")]);
+        let push_asked = rules(&[(PermissionBehavior::Ask, "git push:*")]);
+        let unrelated = rules(&[(PermissionBehavior::Deny, "curl:*")]);
+        let answers = [&deny, &safety, &other, &allow, &passthrough];
+        assert_eq!(
+            answers.map(|answer| check(answer, &rm_denied)),
+            [
+                "deny:kept",
+                "deny:rule",
+                "deny:rule",
+                "deny:rule",
+                "deny:rule"
+            ]
+        );
+        assert_eq!(
+            answers.map(|answer| check(answer, &push_asked)),
+            [
+                "deny:kept",
+                "ask:safetyCheck",
+                "ask:rule",
+                "ask:rule",
+                "ask:rule"
+            ]
+        );
+        assert_eq!(
+            answers.map(|answer| check(answer, &unrelated)),
+            [
+                "deny:kept",
+                "ask:safetyCheck",
+                "ask:other",
+                "allow",
+                "passthrough"
+            ]
+        );
+    }
+
+    /// The segments the per-segment deny and ask rules see
+    /// ([`rule_segments`], DEVIATION(SECURITY)), one source at a time. Each
+    /// row is a command whose last part bash runs (bash 5.3.20 and 3.2.57,
+    /// `echo RAN` in place of the command: `echo a#b; echo RAN`,
+    /// `[a]||echo RAN`, `echo ${x:-a b}; echo RAN` and `echo a##c; echo RAN`
+    /// print `RAN`; `FOO=1|&sed $ a#b 0 2>"a b";\echo RAN $` prints `RAN $`
+    /// under bash 5.3.20, which has `|&`), or does not (`echo a # x; echo
+    /// RAN` prints only `a`).
+    #[test]
+    fn rule_segments_reach_what_bash_runs() {
+        use crate::utils::bash::bash_parser::get_parser_module;
+        let parse =
+            |command: &'static str| (get_parser_module().unwrap().parse)(command, None).unwrap();
+        let has =
+            |command: &str, tree: Option<&crate::utils::bash::parser::Node<'_>>, segment: &str| {
+                rule_segments(command, tree, None).contains(segment)
+            };
+        // 1. The legacy split, without the reserved words.
+        assert!(has("[a]||rm -rf x", None, "rm -rf x"));
+        assert!(has("if true; then rm -rf x; fi", None, "rm -rf x"));
+        assert!(has("for f in a; do rm -rf x; done", None, "rm -rf x"));
+        assert!(has("{ rm -rf x; }", None, "rm -rf x"));
+        // 2. Tree commands, nested ones included, where shell-quote stops
+        // at a mid-word `#` or cannot parse.
+        let command = "FOO=1|&sed $ a#b 0 2>\"a b\";\\rm x $";
+        assert!(!has(command, None, "\\rm x $"));
+        assert!(has(command, Some(&parse(command)), "\\rm x $"));
+        let command = "echo ${x:-a b}; rm -rf x";
+        assert!(!has(command, None, "rm -rf x"));
+        assert!(has(command, Some(&parse(command)), "rm -rf x"));
+        let command = "echo \"$(rm -rf x)\"";
+        assert!(has(command, Some(&parse(command)), "rm -rf x"));
+        let command = "echo a && coproc rm -rf x";
+        assert!(has(command, Some(&parse(command)), "rm -rf x"));
+        // 3. The comment chain, without a tree: a mid-word `#`, two in a row,
+        // a bash comment that ends at a newline, and one that does not.
+        assert!(has("echo a#b; rm -rf x", None, "rm -rf x"));
+        assert!(has("echo a##c; rm -rf x", None, "rm -rf x"));
+        assert!(has("echo a # x\nrm -rf y", None, "rm -rf y"));
+        assert!(!has("echo a # x; rm -rf y", None, "rm -rf y"));
+        // 4. The AST path's commands.
+        let ast = crate::utils::bash::ast::SimpleCommand {
+            argv: vec!["rm".to_string()],
+            env_vars: Vec::new(),
+            redirects: Vec::new(),
+            text: "rm -rf z".to_string(),
+        };
+        assert!(rule_segments("true", None, Some(std::slice::from_ref(&ast))).contains("rm -rf z"));
+    }
+
+    /// What stands in for the `#…` parts the comment chain no longer takes,
+    /// and the parts without the newline placeholder of
+    /// `splitCommandWithOperators`, each without a tree. Bash 5.3.20 runs
+    /// the `rm` of every command here but the two with `${` (in the first of
+    /// those the `#${` line is a comment and the `rm -rf y` runs; the second
+    /// fails on the unclosed `${`), and the `rm` and `git push` after each
+    /// operator and newline (`x ||` where `x` fails). Over
+    /// `MAX_COMMAND_LENGTH` each command's deny or ask rule holds in the
+    /// three modes.
+    #[test]
+    fn segments_stand_in_for_the_comment_parts_and_the_newline_placeholder() {
+        use crate::types::permissions::PermissionMode;
+        let segments = |command: &str| {
+            rule_segments(command, None, None)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        // A step's text that a newline starts is split without it.
+        assert_eq!(segments("x#\nrm -rf y"), ["x", "#\nrm -rf y", "rm -rf y"]);
+        // The line after a comment line, where the step's text does not parse.
+        let after_comment = segments("echo $(x) #c\n#${\nrm -rf y");
+        assert_eq!(
+            after_comment[after_comment.len() - 3..],
+            ["c", "${\nrm -rf y", "rm -rf y"]
+        );
+        // A line the matching strips away (`FOO=1 `) and the line after it.
+        let stripped_away = segments("echo $(x) #c\nFOO=1 \nrm -rf y ${");
+        assert_eq!(
+            stripped_away[stripped_away.len() - 3..],
+            ["c\nFOO=1 \nrm -rf y ${", "FOO=1 ", "rm -rf y ${"]
+        );
+        // A `#` on the last line taken for an earlier `#` (`<<E#${`, which
+        // the matching keeps), and the line after it past a blank line.
+        let after_last_taken = segments("#\n<<E#${\n\ngit push");
+        assert_eq!(
+            after_last_taken[after_last_taken.len() - 2..],
+            ["<<E#${", "git push"]
+        );
+        // A line that is all output redirection, which the matching drops,
+        // and the line after it as the matching rebuilds it (`rm -rf y`).
+        let redirected = segments("echo $(x) #c\n> out\nrm -rf y > f");
+        assert_eq!(
+            ["> out", "rm -rf y > f"].map(|line| redirected.iter().any(|segment| segment == line)),
+            [true, true]
+        );
+        // A part the newline placeholder starts, and the part without it.
+        let placeholder_parts = |command: &str| {
+            segments(command)
+                .into_iter()
+                .filter(|segment| segment.starts_with("__NEW_LINE_") || segment == "rm -rf x")
+                .map(|segment| match segment.split_once("__ ") {
+                    Some((placeholder, rest)) if placeholder.len() == 27 => format!("<NL> {rest}"),
+                    _ => segment,
+                })
+                .collect::<Vec<_>>()
+        };
+        let operators = ["&&", "||", "|", ";", "&", "|&"];
+        assert_eq!(
+            operators.map(|operator| placeholder_parts(&format!("x {operator}\nrm -rf x"))),
+            operators.map(|_| vec!["<NL> rm -rf x".to_string(), "rm -rf x".to_string()])
+        );
+        assert_eq!(
+            placeholder_parts("\nrm -rf x"),
+            ["<NL> rm -rf x", "rm -rf x"]
+        );
+
+        let padding = "echo a; ".repeat(1300);
+        let mut denied = vec![
+            format!("{padding}x#\nrm -rf y"),
+            format!("{padding}echo $(x) #c\n#${{\nrm -rf y"),
+            format!("\nrm -rf x; {padding}"),
+        ];
+        denied.extend(operators.map(|operator| format!("{padding}x {operator}\nrm -rf x")));
+        let asked = operators.map(|operator| format!("{padding}x {operator}\ngit push origin"));
+        let context = |mode, behavior: PermissionBehavior, content: &str| {
+            let mut context = ToolPermissionContext {
+                mode,
+                ..ToolPermissionContext::default()
+            };
+            let target = match behavior {
+                PermissionBehavior::Ask => &mut context.always_ask_rules,
+                _ => &mut context.always_deny_rules,
+            };
+            target
+                .entry(PermissionRuleSource::Session)
+                .or_default()
+                .push(PermissionRuleValue::new("Bash", Some(content.to_string())));
+            context
+        };
+        let cwd = std::env::current_dir().unwrap();
+        // A deny may come from the subcommand's own check (`x ||` splits), as
+        // `subcommandResults` around the rule.
+        let shape = |result: PermissionResult| match result {
+            PermissionResult::Deny { .. } => "deny".to_string(),
+            PermissionResult::Ask {
+                decision_reason:
+                    Some(
+                        PermissionDecisionReason::Rule { .. }
+                        | PermissionDecisionReason::SafetyCheck { .. },
+                    ),
+                ..
+            } => "ask".to_string(),
+            other => format!("{other:?}"),
+        };
+        for mode in [
+            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+        ] {
+            let deny = context(mode, PermissionBehavior::Deny, "rm:*");
+            let ask = context(mode, PermissionBehavior::Ask, "git push:*");
+            assert!(denied.iter().chain(&asked).all(|command| {
+                command.encode_utf16().count() > crate::utils::bash::parser::MAX_COMMAND_LENGTH
+            }));
+            assert_eq!(
+                denied
+                    .iter()
+                    .map(|command| shape(bash_tool_has_permission(command, false, &deny, &cwd)))
+                    .chain(
+                        asked.iter().map(|command| shape(bash_tool_has_permission(
+                            command, false, &ask, &cwd
+                        )))
+                    )
+                    .collect::<Vec<_>>(),
+                denied
+                    .iter()
+                    .map(|_| "deny".to_string())
+                    .chain(asked.iter().map(|_| "ask".to_string()))
+                    .collect::<Vec<_>>(),
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// The comment chain ([`rule_segments`] source 3) over 800 commands
+    /// with a mid-word `#` (`echo x0#0; `, run by bash 5.3.20 with the
+    /// argument `x0#0`), every tenth ending in a bash comment and a newline
+    /// instead (`echo x9 # note 9`), then `rm -rf y`, which bash runs: over
+    /// `MAX_COMMAND_LENGTH`, so there is no tree. Each step adds the parts of
+    /// its text up to the next `#`, a step after a bash comment starts after
+    /// its newline, and the last adds the whole rest; the only `#…` part is
+    /// the legacy split's own. The deny rule of `rm -rf y` holds in the three
+    /// modes. So does the ask rule of a `git push origin` after 800 lines
+    /// that end in a bash comment, which only the chain reaches: the answer
+    /// is the rule's ask, or the safety-check ask the newlines already get
+    /// and an ask rule leaves as it is, which bypassPermissions also prompts
+    /// for.
+    #[test]
+    fn comment_chain_splits_each_step_up_to_the_next_comment() {
+        use crate::types::permissions::PermissionMode;
+        const STEPS: usize = 800;
+        let comment_line = |step: usize| step % 10 == 9;
+        let body = (0..STEPS)
+            .map(|step| {
+                if comment_line(step) {
+                    format!("echo x{step} # note {step}\n")
+                } else {
+                    format!("echo x{step}#{step}; ")
+                }
+            })
+            .collect::<String>();
+        let command = format!("{body}rm -rf y");
+        assert!(command.encode_utf16().count() > crate::utils::bash::parser::MAX_COMMAND_LENGTH);
+        let first_hash = command.find('#').unwrap();
+        let mut expected = vec!["echo x0".to_string(), command[first_hash..].to_string()];
+        for step in 1..=STEPS {
+            if !comment_line(step - 1) {
+                expected.push(format!("{}", step - 1));
+            }
+            if step < STEPS {
+                expected.push(format!("echo x{step}"));
+            }
+        }
+        expected.push("rm -rf y".to_string());
+        // The lines after each comment's line, which the legacy split's `#…`
+        // part of each step matched once its comment lines were dropped.
+        expected.extend(
+            command
+                .lines()
+                .skip(1)
+                .filter(|line| *line != "rm -rf y")
+                .map(str::to_string),
+        );
+        assert_eq!(
+            rule_segments(&command, None, None)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        let context = |mode, behavior, content: &str| {
+            let mut context = ToolPermissionContext {
+                mode,
+                ..ToolPermissionContext::default()
+            };
+            let target = match behavior {
+                PermissionBehavior::Ask => &mut context.always_ask_rules,
+                _ => &mut context.always_deny_rules,
+            };
+            target
+                .entry(PermissionRuleSource::Session)
+                .or_default()
+                .push(PermissionRuleValue::new("Bash", Some(content.to_string())));
+            context
+        };
+        let pushed = (0..STEPS)
+            .map(|step| format!("echo x{step} # note {step}\n"))
+            .chain(["git push origin".to_string()])
+            .collect::<String>();
+        let cwd = std::env::current_dir().unwrap();
+        let shape = |result: PermissionResult| match result {
+            PermissionResult::Deny {
+                decision_reason: PermissionDecisionReason::Rule { rule },
+                ..
+            } => format!("deny:{}", rule.rule_value.rule_content.unwrap_or_default()),
+            PermissionResult::Ask {
+                decision_reason:
+                    Some(
+                        PermissionDecisionReason::Rule { .. }
+                        | PermissionDecisionReason::SafetyCheck { .. },
+                    ),
+                ..
+            } => "ask".to_string(),
+            other => format!("{other:?}"),
+        };
+        let modes = [
+            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+        ];
+        assert_eq!(
+            modes.map(|mode| {
+                let asked = context(mode, PermissionBehavior::Ask, "git push:*");
+                [
+                    shape(bash_tool_has_permission(
+                        &command,
+                        false,
+                        &context(mode, PermissionBehavior::Deny, "rm:*"),
+                        &cwd,
+                    )),
+                    format!(
+                        "{:?}",
+                        segment_rules(
+                            &pushed,
+                            &crate::utils::bash::parser::ParseCommandRawResult::Unavailable,
+                            None,
+                            &asked
+                        )
+                        .map(|(behavior, rule)| (behavior, rule.rule_value.rule_content))
+                    ),
+                    shape(bash_tool_has_permission(&pushed, false, &asked, &cwd)),
+                ]
+            }),
+            modes.map(|_| [
+                "deny:rm:*".to_string(),
+                format!("{:?}", Some((PermissionBehavior::Ask, Some("git push:*")))),
+                "ask".to_string()
+            ])
+        );
     }
 }

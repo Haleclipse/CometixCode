@@ -6019,12 +6019,13 @@ mod tests {
             expected.extend(bash_wanted(command, *outcomes));
         }
         // Rows where Rust is stricter than CC, each a DEVIATION(SECURITY).
-        // `check_sandbox_auto_allow_from_ast`: CC keeps the keyword in the
-        // `splitCommand` part (`then rm -rf x`, `do rm -rf x`) and auto-allows
-        // both under the deny (Bun, with `TREE_SITTER_BASH`:
-        // `allow:mode:bypassPermissions`, `allow:other`, `allow:other`); the
-        // AST spans still hit the rule.
-        #[cfg(feature = "anthropic_internal")]
+        // CC keeps the keyword in the `splitCommand` part (`then rm -rf x`,
+        // `do rm -rf x`) and auto-allows these under the rule (Node 24.12 and
+        // Bun 1.4.2, both builds: `allow:mode:bypassPermissions`,
+        // `allow:other`, `allow:other` in bypassPermissions, default and
+        // acceptEdits mode). In the internal build the AST spans of
+        // `check_sandbox_auto_allow_from_ast` hit the rule; in both builds the
+        // segment rules after the sandbox answer (`with_segment_rules`) do.
         for command in [
             "if true; then rm -rf x; fi",
             "for f in a; do rm -rf x; done",
@@ -6032,6 +6033,15 @@ mod tests {
             actual.extend(bash_decisions_in_modes(command, &rm_denied));
             expected.extend(bash_wanted(command, rule_denied));
         }
+        let command = "while true; do git push origin; done";
+        actual.extend(bash_decisions_in_modes(
+            command,
+            &bash_rules(&[("ask", "git push:*")]),
+        ));
+        expected.extend(bash_wanted(
+            command,
+            ["ask:rule", "ask:rule", BASH_CLASSIFIER],
+        ));
         // `has_obscured_command_names`: for a quoted command name the sandbox
         // auto-allow's allow is not taken and the regular checks answer, here
         // as CC's own do without sandboxing (Bun). With sandboxing CC
@@ -6431,8 +6441,10 @@ mod tests {
     /// and acceptEdits mode. With `Bash(rm:*)` denied, the internal build used
     /// to see only the condition's first statement: bypassPermissions allowed
     /// the `rm` and the other two modes asked. The `&` row is too complex in
-    /// CC (`&` is no node `collectCommands` handles); the first-statement walk
-    /// saw only `true` and `:` there.
+    /// CC (`&` is no node `collectCommands` handles), so CC asks for it under
+    /// the deny as well; the first-statement walk saw only `true` and `:`
+    /// there. The segment rules (`bash_permissions.rs#with_segment_rules`,
+    /// DEVIATION(SECURITY)) deny its `rm`, which bash runs, in every mode.
     #[test]
     fn bash_while_until_condition_lists_match_official_across_permission_modes() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
@@ -6495,7 +6507,7 @@ mod tests {
         row(
             "while true & rm -rf x; do :; done",
             &rm_denied,
-            too_complex_asks,
+            ["deny:rule"; 3],
         );
         assert_eq!(actual, expected);
     }
@@ -6510,10 +6522,10 @@ mod tests {
     /// `--feature=TREE_SITTER_BASH` for the internal one, in bypassPermissions,
     /// default and acceptEdits mode, without rules, with `Bash(rm:*)` denied,
     /// with `Bash(git push:*)` asked and with `Bash(echo:*)` allowed. Three
-    /// groups of cells are stricter than CC, each marked below: 15 and 20
-    /// nested subshells pass the parser's depth bound, and the per-segment
-    /// rules (`bash_permissions.rs#depth_exceeded_segment_rules`,
-    /// DEVIATION(SECURITY)) deny the `rm` that CC asks about; the empty
+    /// groups of cells are stricter than CC, each marked below: the
+    /// per-segment rules (`bash_permissions.rs#with_segment_rules`,
+    /// DEVIATION(SECURITY)) deny the `rm` that CC asks about, as for the 15
+    /// and 20 nested subshells past the parser's depth bound; the empty
     /// command and the external `ls 2>` are the legacy path's T10b seams.
     #[test]
     fn bash_ast_path_follows_official_parse_across_permission_modes() {
@@ -6647,12 +6659,19 @@ mod tests {
             );
         }
         for command in ["coproc rm -rf x", "time ls", "coproc ls", "time"] {
-            for base in all {
+            for base in [&plain, &push_asked, &echo_allowed] {
                 row(command, base, other_asks);
             }
         }
+        // Stricter than CC: bash runs the `rm` of `coproc rm -rf x` as a
+        // coprocess, and the segment rules strip the `coproc`.
+        row("coproc rm -rf x", &rm_denied, ["deny:rule"; 3]);
+        for command in ["time ls", "coproc ls", "time"] {
+            row(command, &rm_denied, other_asks);
+        }
         // The parser's depth bound: 14 nested subshells parse, 15 and 20 pass
-        // the bound, where CC parses on.
+        // the bound, where CC parses on. CC asks for all three under the deny
+        // (the operator check's subshell ask); the segment rules deny.
         let subshells =
             |levels: usize| format!("{}rm -rf x{}", "( ".repeat(levels), " )".repeat(levels));
         for levels in [14, 15, 20] {
@@ -6660,15 +6679,7 @@ mod tests {
             for base in [&plain, &push_asked, &echo_allowed] {
                 row(&command, base, other_asks);
             }
-            row(
-                &command,
-                &rm_denied,
-                if internal && levels > 14 {
-                    ["deny:rule"; 3]
-                } else {
-                    other_asks
-                },
-            );
+            row(&command, &rm_denied, ["deny:rule"; 3]);
         }
         // No tree: the legacy path, also in the internal build. CC allows a
         // command with no subcommands; Rust checks it as itself and asks until
@@ -6692,7 +6703,10 @@ mod tests {
     ///   `xargs rm`; the tree-sitter segment lost it.
     /// - `[a] … | …`: CC's parser takes the `|` and what follows into the
     ///   `[` test expression (see `docs/BASH_PARSER_DIVERGENCE.md` §10.11),
-    ///   so there is no pipeline to re-check; bash runs the right side.
+    ///   so there is no pipeline to re-check; bash runs the right side. The
+    ///   segment rules (`bash_permissions.rs#with_segment_rules`,
+    ///   DEVIATION(SECURITY)) deny its `rm` in every mode, where CC gives
+    ///   these rows' other answers.
     /// - A segment starting with NEL keeps it, and its first word is no `rm`.
     /// - The text without redirections that the deny and ask rules are also
     ///   matched on (`build_segment_without_redirections`, DEVIATION(SECURITY))
@@ -6735,11 +6749,17 @@ mod tests {
         let other_asks = [BASH_BYPASS_ALLOW, "ask:other", "ask:other"];
         let legacy = [BASH_SAFETY; 3];
 
+        // External: the segment rules deny where the Rust legacy gate asked
+        // before (CC: `allow:mode`, `ask:other`, `ask:other`).
         let nel_tail = "find|git status /tmp/x 'a b'||xargs rm >& \u{85}";
         row(
             nel_tail,
             &rm_denied,
-            if internal { [BASH_DENIED; 3] } else { legacy },
+            if internal {
+                [BASH_DENIED; 3]
+            } else {
+                ["deny:rule"; 3]
+            },
         );
         for base in not_denied {
             row(
@@ -6750,13 +6770,14 @@ mod tests {
         }
 
         let test_swallows_pipe = "[a] \"a\\\"b\"|sed <<<a,b&timeout 5 rm -";
-        for base in all {
+        for base in not_denied {
             row(
                 test_swallows_pipe,
                 base,
                 if internal { compound_asks } else { legacy },
             );
         }
+        row(test_swallows_pipe, &rm_denied, ["deny:rule"; 3]);
         let test_swallows_pipe = "[a] \"a b\" /etc/hosts [a]|rm -n ? -i";
         for base in not_denied {
             row(test_swallows_pipe, base, compound_asks);
@@ -6765,7 +6786,7 @@ mod tests {
             test_swallows_pipe,
             &rm_denied,
             if internal {
-                compound_asks
+                ["deny:rule"; 3]
             } else {
                 [BASH_DENIED; 3]
             },
@@ -6775,7 +6796,11 @@ mod tests {
         row(
             nel_segment,
             &rm_denied,
-            if internal { [BASH_DENIED; 3] } else { legacy },
+            if internal {
+                [BASH_DENIED; 3]
+            } else {
+                ["deny:rule"; 3]
+            },
         );
         for base in not_denied {
             row(
@@ -6801,13 +6826,253 @@ mod tests {
             );
         }
 
+        // Under the ask rule, the segment rules ask in every mode for the
+        // `git push` segment, which bash rejects as a syntax error (`2> &1`);
+        // CC: `allow:mode`, `ask:other`, `ask:other`.
         for base in all {
             row("\u{85} nohup rm 2> &1 /tmp/x", base, other_asks);
             row(
                 "git push 2> &1/etc/hosts",
                 base,
-                if internal { other_asks } else { legacy },
+                if !internal {
+                    legacy
+                } else if std::ptr::eq(base, &push_asked) {
+                    ["ask:rule"; 3]
+                } else {
+                    other_asks
+                },
             );
+        }
+        assert_eq!(actual, expected);
+    }
+
+    /// Deny and ask rules hold for every subcommand at every answer of the
+    /// Bash permission check (`bash_permissions.rs#with_segment_rules`,
+    /// DEVIATION(SECURITY)). The permissions documentation says "Deny and ask
+    /// rules apply when any subcommand matches them … in every mode, including
+    /// bypassPermissions" and "An allow rule can't carve an exception out of a
+    /// deny rule"; the permission modes page lists explicit ask rules among
+    /// what no mode auto-approves. So every row is a deny in bypassPermissions,
+    /// default and acceptEdits mode where a part bash runs matches
+    /// `Bash(rm:*)`, and an ask where one matches `Bash(git push:*)`.
+    ///
+    /// CC 2.1.88 (`hasPermissionsToUseTool` under Node 24.12 and Bun 1.4.2,
+    /// which agree on every cell; "ext" is the default build, "int" adds
+    /// `--feature=TREE_SITTER_BASH`) answers each of these before its
+    /// per-subcommand rules. Its three cells are given as `allow,other,other`
+    /// for `[allow:mode, ask:other, ask:other]`, `allow,sub,sub` for
+    /// `[allow:mode, ask:subcommandResults, ask:subcommandResults]`, and
+    /// `allow,rule,rule` for `[allow:mode, allow:rule, allow:rule]`; a deny in
+    /// all three is `deny`.
+    #[test]
+    fn bash_subcommand_rules_hold_at_every_exit_across_permission_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let modes = [
+            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+        ];
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut row = |command: &str, base: &ToolPermissionContext, behavior: &str| {
+            for mode in modes {
+                let context = ToolPermissionContext {
+                    mode,
+                    ..base.clone()
+                };
+                let decision = bash_decision(command, &context);
+                let got = decision.split(':').next().unwrap_or_default().to_string();
+                actual.push((command.to_string(), mode, got));
+                expected.push((command.to_string(), mode, behavior.to_string()));
+            }
+        };
+        let rm_denied = bash_rules(&[("deny", "rm:*")]);
+        let push_asked = bash_rules(&[("ask", "git push:*")]);
+        let corpus = bash_rules(&CORPUS_RULES);
+
+        // The AST path's too-complex answer (`bashPermissions.ts:1741-1768`),
+        // which matches the whole command only and puts an exact allow
+        // first. CC int: `allow,other,other` (ext: `deny`, `allow,sub,sub`);
+        // with the exact allow, `allow,rule,rule`; `case` and the mid-word
+        // `#` row (6b-1 class B, a lone `$` word) also ext `allow,other,other`.
+        row("echo $ && rm -rf x", &rm_denied, "deny");
+        row("echo $ && git push origin", &push_asked, "ask");
+        row(
+            "echo $ && rm -rf x",
+            &bash_rules(&[("deny", "rm:*"), ("allow", "echo $ && rm -rf x")]),
+            "deny",
+        );
+        row("case x in a) rm -rf x;; esac", &rm_denied, "deny");
+        row("FOO=1|&sed $ a#b 0 2>\"a b\";\\rm x $", &rm_denied, "deny");
+        // `checkSemantics` (`:1771-1794`): each command's deny but no ask, and
+        // the exact allow first. CC int: `allow,other,other`; with the exact
+        // allow `allow,rule,rule` (ext: `allow,sub,sub`, `deny`).
+        row("eval echo hi && git push origin", &push_asked, "ask");
+        row(
+            "eval echo hi && rm -rf x",
+            &bash_rules(&[("deny", "rm:*"), ("allow", "eval echo hi && rm -rf x")]),
+            "deny",
+        );
+        // The shell-quote pre-check (`:1811-1827`), which shell-quote fails
+        // on `${x:-a b}` and `${a b}`; bash runs the `rm` after the first.
+        // CC ext and int: `allow,other,other` (int for the last: `deny`).
+        row("echo ${x:-a b}; rm -rf x", &rm_denied, "deny");
+        row("echo ${x:-a b}; git push origin", &push_asked, "ask");
+        row("rm -rf x; echo ${a b}", &rm_denied, "deny");
+        // The operator check (`bashCommandHelpers.ts:216-240`) and the pipe
+        // segments' merged answer (`:150-155`). CC ext and int:
+        // `allow,other,other`; the pipe `allow,sub,sub`.
+        row("(echo hi) && rm -rf x", &rm_denied, "deny");
+        row("(echo hi) && git push origin", &push_asked, "ask");
+        row("{ echo hi; } && rm -rf x", &rm_denied, "deny");
+        row("git push origin | cat", &push_asked, "ask");
+        // The subcommand cap and the cd checks (`:2162-2225`). CC ext and
+        // int: `allow,other,other` (int for the cap: `deny`).
+        row("cd a && cd b && rm -rf x", &rm_denied, "deny");
+        row("cd a && git status && rm -rf x", &rm_denied, "deny");
+        row("cd a && cd b && git push origin", &push_asked, "ask");
+        row(
+            &format!("{}rm -rf x", "true; ".repeat(51)),
+            &rm_denied,
+            "deny",
+        );
+        row("cd a | cd b | rm -rf x", &rm_denied, "deny");
+        // The merged answer (`:2543-2556`): `subcommandResults` is no ask
+        // rule to `permissions.ts:1244-1250`. CC ext and int: `allow,sub,sub`.
+        row("git push origin && cargo build", &push_asked, "ask");
+        row(
+            "git push origin && npm test && cargo build",
+            &push_asked,
+            "ask",
+        );
+        row("git push origin | cargo build", &push_asked, "ask");
+        // The legacy misparsing gate (`:2085-2141`) and the T10a-3 classes
+        // (an operator or misparsing check first, an unclosed quote). CC ext:
+        // `allow,other,other`; int: `deny` for the first three, then
+        // `allow,other,other`.
+        row("rm -rf /tmp/x {a,b}", &rm_denied, "deny");
+        row("'rm' & r\\m |& cd [a] <<< 2", &rm_denied, "deny");
+        row("'rm' ' 2>&1\"a\\\"b\"", &rm_denied, "deny");
+        row("echo {a,b} && rm -rf x", &rm_denied, "deny");
+        row("echo {a,b} && git push origin", &push_asked, "ask");
+        // CC's parser reads `[a]||rm` as one `[` test (6b-1 class E). CC int:
+        // `allow,other,other` (ext: `deny`).
+        row("[a]||rm -rf x", &rm_denied, "deny");
+        row("[a] || rm -rf x", &rm_denied, "deny");
+        row("[x]&&rm -rf x", &rm_denied, "deny");
+        // ... and with a pipe after it (6b-2 class A,
+        // `docs/BASH_PARSER_DIVERGENCE.md` §11.7), under `Bash(rm:*)` and the
+        // T10a-3 corpus rules. CC int: `allow,sub,sub` or `allow,other,other`;
+        // ext: `allow,other,other`, `deny` or `allow,sub,sub`.
+        for command in [
+            "[a] \"a\\\"b\"|sed <<<a,b&timeout 5 rm -",
+            "[a] \"a b\" /etc/hosts [a]|rm -n ? -i",
+            "[a] \"#\" \"a b\" .claude/settings.json;;FOO=1 rm --help \" 2> &1\" x|timeout 5 rm",
+            "[a] \"a\\\"b\" 0|git push a b *\nxargs rm",
+            "[a] \"#\"|timeout 5 rm ''",
+            "find \u{1F600} x&[a] \"a\\\"b\"|'rm'",
+            "[a]||rm a#b \\)|\\rm # 1 ~/x",
+        ] {
+            row(command, &rm_denied, "deny");
+            row(command, &corpus, "deny");
+        }
+        // A control-flow body on the legacy path: `splitCommand_DEPRECATED`
+        // keeps the keyword (`then rm -rf x`). CC ext: `allow,sub,sub` (int:
+        // `deny`, and `ask:rule` for the `while`).
+        row("if true; then rm -rf x; fi", &rm_denied, "deny");
+        row("for f in a; do rm -rf x; done", &rm_denied, "deny");
+        row("while true; do git push origin; done", &push_asked, "ask");
+        // `coproc`, which CC's parser takes for a command name; bash runs
+        // the `rm`. CC ext `allow,sub,sub` / `allow,other,other`, int
+        // `allow,other,other`.
+        row("echo a && coproc rm -rf x", &rm_denied, "deny");
+        row("coproc git push origin", &push_asked, "ask");
+        // A mid-word `#` that shell-quote reads as a comment to the end, with
+        // no tree (over `MAX_COMMAND_LENGTH`) and inside a `[` test. CC ext
+        // and int: `allow,other,other`.
+        let long_echo = format!("echo {}", "x".repeat(10_000));
+        row(&format!("{long_echo} a#b; rm -rf y"), &rm_denied, "deny");
+        row(
+            &format!("{long_echo} a#b; git push origin"),
+            &push_asked,
+            "ask",
+        );
+        row("[a] a#b || rm -rf x", &rm_denied, "deny");
+        assert_eq!(actual, expected);
+    }
+
+    /// sed's files under GNU sed's reading of `-i ''` are checked too
+    /// (`path_validation.rs#gnu_sed_file_operands`, DEVIATION(SECURITY)):
+    /// GNU sed takes the `''` for its script, so the word CC takes for the
+    /// script is a file it edits in place (`sed -n -i '' .claude/settings.json`
+    /// empties it). The permission modes documentation has default and
+    /// acceptEdits prompt for writes to protected paths and bypassPermissions
+    /// allow them, so those asks are `other`. Rows under `Bash(sed:*)` and
+    /// without rules, both builds alike. CC 2.1.88 (`hasPermissionsToUseTool`,
+    /// Node 24.12 and Bun 1.4.2, both builds) has no path for the GNU files:
+    /// under `Bash(sed:*)` it gives `[allow:mode, allow:subcommandResults,
+    /// allow:subcommandResults]` for each row the comments mark, and
+    /// `[allow:mode, ask:None, allow:subcommandResults]` for the
+    /// `s/a/b/gp` row; without rules it asks with `other` in default and
+    /// acceptEdits. A path CC sees itself keeps CC's bypass-immune safety check.
+    #[test]
+    fn gnu_sed_files_are_path_checked_across_permission_modes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let modes = [
+            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+        ];
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut row = |command: &str, base: &ToolPermissionContext, outcomes: [&str; 3]| {
+            for (mode, outcome) in modes.iter().zip(outcomes) {
+                let context = ToolPermissionContext {
+                    mode: *mode,
+                    ..base.clone()
+                };
+                actual.push((command.to_string(), *mode, bash_decision(command, &context)));
+                expected.push((command.to_string(), *mode, outcome.to_string()));
+            }
+        };
+        let plain = bash_rules(&[]);
+        let sed_allowed = bash_rules(&[("allow", "sed:*")]);
+        let protected_asks = [BASH_BYPASS_ALLOW, "ask:other", "ask:other"];
+        // Protected files GNU sed rewrites: CC allows them under the rule.
+        for command in [
+            "sed -n -i '' .claude/settings.json",
+            "sed -i '' .claude/settings.json",
+            "sed -n -i '' .bashrc",
+            "sed -n -i '' .git/config",
+            "sed -i -n '' .bashrc",
+            "sed -n -i '' '' .claude/settings.json",
+        ] {
+            row(command, &sed_allowed, protected_asks);
+            row(command, &plain, protected_asks);
+        }
+        // GNU sed reads `/etc/hosts`, outside the working directory (CC
+        // allows under the rule), writes `a.txt` or `f` inside it (CC allows
+        // under the rule in default mode too), and writes
+        // `.claude/settings.json` along with `s/a/b/gp` (CC allows in
+        // acceptEdits).
+        let outside_reads = [BASH_BYPASS_ALLOW, "ask:None", "ask:None"];
+        row("sed '' /etc/hosts", &sed_allowed, outside_reads);
+        row("sed -n '' /etc/hosts", &sed_allowed, outside_reads);
+        let workdir_writes = [BASH_BYPASS_ALLOW, "ask:None", "allow:subcommandResults"];
+        row("sed -i '' a.txt", &sed_allowed, workdir_writes);
+        row("sed -n -i '' f", &sed_allowed, workdir_writes);
+        row(
+            "sed -i '' .claude/settings.json 's/a/b/gp'",
+            &sed_allowed,
+            [BASH_BYPASS_ALLOW, "ask:None", "ask:other"],
+        );
+        // Paths CC's own reading has keep CC's safety check in every mode.
+        for command in [
+            "sed -i '' s/a/b/ .claude/settings.json",
+            "sed -i.bak s/a/b/ .claude/settings.json",
+            "sed -e p -i '' .claude/settings.json",
+        ] {
+            row(command, &sed_allowed, [BASH_SAFETY; 3]);
         }
         assert_eq!(actual, expected);
     }
@@ -6821,12 +7086,15 @@ mod tests {
     /// `Bash(rm:*)` denied and with it asked; CC parses and walks all five to
     /// a simple result. Within the bounds Rust is CC's. Past one, the result
     /// is `PARSE_ABORTED`, and the per-segment rules
-    /// (`bash_permissions.rs#depth_exceeded_segment_rules`,
-    /// DEVIATION(SECURITY)) keep the deny and the ask in every mode, with a
-    /// `rule` reason where CC's is `subcommandResults`; without rules Rust
-    /// asks with `other` where CC asks without a reason (default) and allows
-    /// (acceptEdits). The external build takes the legacy path in all of
-    /// them.
+    /// (`bash_permissions.rs#with_segment_rules`, DEVIATION(SECURITY)) keep
+    /// the deny and the ask in every mode, with a `rule` reason where CC's is
+    /// `subcommandResults`; without rules Rust asks with `other` where CC
+    /// asks without a reason (default) and allows (acceptEdits). The
+    /// external build takes the legacy path in all of them, where CC asks
+    /// with `other` at the subcommand cap (`bashPermissions.ts:2162-2179`)
+    /// for the `&&` lists and with `subcommandResults` for the `while`
+    /// nests (`do rm -rf x` is no `rm` subcommand), and bypassPermissions
+    /// allows both; the segment rules deny and ask there too.
     #[test]
     fn deep_commands_past_the_depth_bounds_keep_segment_rules() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
@@ -6877,37 +7145,35 @@ mod tests {
                 row(&command, &rm_denied, [BASH_DENIED; 3]);
                 row(&command, &rm_asked, ["ask:rule"; 3]);
             } else {
-                for base in [&plain, &rm_denied, &rm_asked] {
-                    row(
-                        &command,
-                        base,
-                        if command.starts_with("while") {
-                            legacy_compound_asks
-                        } else {
-                            legacy_asks
-                        },
-                    );
-                }
+                row(
+                    &command,
+                    &plain,
+                    if command.starts_with("while") {
+                        legacy_compound_asks
+                    } else {
+                        legacy_asks
+                    },
+                );
+                row(&command, &rm_denied, ["deny:rule"; 3]);
+                row(&command, &rm_asked, ["ask:rule"; 3]);
             }
         }
         for command in [and_list(78), and_list(148), while_nest(15), while_nest(160)] {
             if internal {
                 row(&command, &plain, legacy_asks);
-                row(&command, &rm_denied, ["deny:rule"; 3]);
-                row(&command, &rm_asked, ["ask:rule"; 3]);
             } else {
-                for base in [&plain, &rm_denied, &rm_asked] {
-                    row(
-                        &command,
-                        base,
-                        if command == while_nest(15) {
-                            legacy_compound_asks
-                        } else {
-                            legacy_asks
-                        },
-                    );
-                }
+                row(
+                    &command,
+                    &plain,
+                    if command == while_nest(15) {
+                        legacy_compound_asks
+                    } else {
+                        legacy_asks
+                    },
+                );
             }
+            row(&command, &rm_denied, ["deny:rule"; 3]);
+            row(&command, &rm_asked, ["ask:rule"; 3]);
         }
         assert_eq!(actual, expected);
     }

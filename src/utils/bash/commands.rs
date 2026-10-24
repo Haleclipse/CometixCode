@@ -146,7 +146,7 @@ pub fn split_command_with_operators(command: &str) -> Vec<String> {
 /// The `/\\+\n/g` replacement of `commands.ts:106-121`, `:133-139` and
 /// `:677-684`: an odd run of backslashes before a newline loses its last
 /// backslash and the newline; an even run is kept with its newline.
-fn join_continuation_lines(command: &str) -> String {
+pub(crate) fn join_continuation_lines(command: &str) -> String {
     let bytes = command.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0usize;

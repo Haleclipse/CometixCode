@@ -20,7 +20,9 @@ pub struct ParsedCommandData<'a> {
 }
 
 /// Maps to: CC `parser.ts:19` `MAX_COMMAND_LENGTH`, in UTF-16 code units.
-const MAX_COMMAND_LENGTH: usize = 10_000;
+/// Crate-visible for the Bash permission check's own parse
+/// (`bash_permissions.rs#segment_rules`), which keeps CC's bound.
+pub(crate) const MAX_COMMAND_LENGTH: usize = 10_000;
 
 /// Maps to: CC `parser.ts:20-28` `DECLARATION_COMMANDS`.
 const DECLARATION_COMMANDS: [&str; 7] = [

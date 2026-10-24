@@ -83,8 +83,9 @@ pub enum ParseForSecurityResult {
         /// two depth bounds, the parser's (`ParseAbort::Depth`,
         /// `bash_parser.rs` `MAX_PARSE_DEPTH`) or the walk's
         /// ([`MAX_WALK_DEPTH`]), which CC does not have. The permission check
-        /// then also matches deny and ask rules per legacy segment
-        /// (`bash_permissions.rs#depth_exceeded_segment_rules`).
+        /// does not read it: it matches deny and ask rules per segment for
+        /// every too-complex result (`bash_permissions.rs#with_segment_rules`);
+        /// the tests read it to tell these aborts from CC's own.
         depth_exceeded: bool,
     },
     ParseUnavailable,
@@ -376,7 +377,7 @@ fn parse_aborted(depth_exceeded: bool) -> ParseForSecurityResult {
 /// the parser), at 150 it took 1.62 MB. The same constant holds for a release
 /// build, whose margin is not used to raise it. A command past the bound
 /// that CC still walks asks; its deny and ask rules are matched per segment
-/// (`bash_permissions.rs#depth_exceeded_segment_rules`).
+/// (`bash_permissions.rs#with_segment_rules`).
 const MAX_WALK_DEPTH: usize = 80;
 
 thread_local! {

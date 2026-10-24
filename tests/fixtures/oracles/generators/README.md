@@ -1,0 +1,115 @@
+# Bash permission oracle: corpus generators and CC harness
+
+Generators for the corpora the T10a batches compare against CC 2.1.88
+(`docs/BASH_LEGACY_GATE_T10.md`, `docs/BASH_PARSER_DIVERGENCE.md`), and the
+harness that runs CC's own `hasPermissionsToUseTool(BashTool, { command })` on
+them. Only the generators are kept here; the corpora are rebuilt on demand.
+
+## Prerequisites
+
+- `../rebuild` next to this checkout: the CC 2.1.88 source tree (`src/`) with
+  its `node_modules` (TypeScript 5.9.3 for the `.tsx` transpile, shell-quote
+  1.8.3). Another location can be given with `CC_REBUILD_ROOT`.
+- Node 24.12 and Bun 1.4.2. Expected values are taken under both; they have
+  agreed on every cell so far (see the documents above for the known
+  exceptions on deep nesting, where Node's stack runs out first).
+- Python 3.
+
+## Corpora
+
+| File | Command | Count | Check |
+|---|---|---|---|
+| T10a-3 permission corpus | `node t10a3_permission_corpus.js <out.jsonl>` | 42,530 | SHA-256 `39c4229d92c63a83841db974291c3b2b0c329d530a238403a11fc269bf3d60f2` |
+| (a) hand-written | `python3 -I t10a6_corpus.py <dir>` writes `a.jsonl` | 491 | SHA-256 `1ea29f34bfc7a39cb2c04031b1d9f181e02079e2e5eab4187774c8e22da2eb02` |
+| (c) abort shapes | same run, `c.jsonl` | 957 | SHA-256 `ddc2e9d0dde3c17eb3fc4330af442cb9c3cc23860278548c54e99d57a9d9ec49` |
+| 40,000 (seed 0x844) | same run, `k40.jsonl` | 40,000 | SHA-256 `86e1d823ba9d7e15ed7327a440b9b50d1cddd2e5db507c37db4babee3c6c857a` |
+| (b) 1,000,000 (seed 0xB4516A) | add `--with-b`, `b.jsonl` | 1,000,000 | 6a fixture rows (below) |
+| T10a-7 many-`#` corpus | `python3 -I t10a7_hash_corpus.py <out.jsonl>` | 201,000 | SHA-256 `01ddb4cb52f84c440610a22e952fd1ac298af43a1e98f513b3165639765eaa3f` |
+
+- `t10a3_permission_corpus.js` is the T10a-3 generator: the 294 hand-written
+  inputs of `handwritten.js`, then mulberry32 streams seeded 0xc0de5 (30,000
+  `commands.ts`-shaped commands), 0x5ed (10,000 sed commands) and 0x7104a3
+  (10,000 random strings), deduplicated in that order. Output lines are
+  `{"s": command}`.
+- `t10a6_corpus.py` executes the three python blocks of
+  `docs/BASH_PARSER_DIVERGENCE.md` (`gen_c40k`, `gen_b`, `SHAPES`) as written
+  there. (a) is the first 485 rows of
+  `../bash-parser-2.1.88/trees.jsonl` with the six D1 inputs inserted at
+  indices 454, 455, 456, 458, 459 and 460. Output lines are JSON strings.
+- Cross-checks against the fixtures: the 40,000 set holds 255 of the 2,590
+  rows of `../bash-ast-2.1.88/parse-for-security.jsonl` (its every-200th
+  sample plus covering rows), (a) all 491; per `BASH_PARSER_DIVERGENCE.md`
+  §10.4, (b) and (c) hold 2,622 of the 2,625 rows of
+  `../bash-parser-2.1.88/trees.jsonl` after (a). The T10a-3/T10a-4 sample
+  commands quoted in `docs/BASH_LEGACY_GATE_T10.md` (for example
+  `'rm' & r\m |& cd [a] <<< 2`, `sed;;find "a\"b" ' & 'rm'`,
+  `xargs;;ls \(`) are in the 42,530.
+- The T10a-7 run used the union of the 42,530, (a) and the 40,000 set:
+  82,675 commands (331 shared), in that order.
+- `t10a7_hash_corpus.py` is the corpus of the linear comment chain (T10a-7):
+  eight classes, each from its own mulberry32 stream (seeds 0x7a7c1 to
+  0x7a7c8, listed in its docstring), drawn until the class has its count of
+  commands not seen before. Every class is dense in `#`: random tokens
+  (quotes, `$`, parentheses, operators, newlines, backslashes, backticks,
+  heredoc pieces), commands with `#` mid-word, at a word start, quoted and
+  after `$`, heredoc bodies with `#` comment lines, `#` in quotes, `$'…'`,
+  newlines mixed with `#`, the `[a] a#b ||` class, and 400 commands over
+  `MAX_COMMAND_LENGTH` (no tree). Output lines are JSON strings
+  (`ensure_ascii=False`). The comparison ran on the 82,675 above followed by
+  this corpus, deduplicated in that order: 283,384 commands (291 shared).
+
+## Harness
+
+`harness/` loads `../rebuild/src` under Node with module hooks and under Bun
+with a preload plugin, as `docs/BASH_PARSER_DIVERGENCE.md` §9.4 and §10.4
+describe: `src/…` resolved from the root, `.js` imports to `.ts`/`.tsx`,
+`bun:bundle`'s `feature()` from `CC_FEATURES` (Node; Bun takes `--feature`),
+`.tsx` through TypeScript's `transpileModule`, the parser's 50 ms deadline set
+to `Infinity`, and a lazy `isReplBridgeActive` export for `bootstrap/state.ts`.
+`CC_PATCH=dev` applies the Rust port's deviations (D1, D3, `MAX_TREE_DEPTH`) for
+the parser and walk oracles.
+
+- `run_perm.sh <node|bun> <ext|int> <in.jsonl> <out.jsonl> [jobs]`: the full
+  flow, 15 cells per command: rule sets none, deny `rm:*`, ask `git push:*`,
+  allow `echo:*`, and the seven T10a-3 corpus rules, each in
+  bypassPermissions, default and acceptEdits mode. Input lines are JSON
+  strings; for the 42,530 file, `python3 -I -c 'import json,sys;[print(json.dumps(json.loads(l)["s"])) for l in sys.stdin]'`
+  converts its `{"s": …}` lines. `int` turns on
+  `TREE_SITTER_BASH` and sets `USER_TYPE=ant` after import; `SANDBOX=1`
+  enables sandboxing with `autoAllowBashIfSandboxed` (it uses the system
+  `rg` through `USE_BUILTIN_RIPGREP=0`). The working and home directories
+  are temporary and removed at exit.
+- `cases_driver.mjs <in.jsonl> <out.jsonl>`: one case per line,
+  `{"c": command, "r": [[behavior, rule content], ...]}`, three modes each.
+  Run it as `perm_driver.mjs` is run in `run_perm.sh`, from a project
+  directory with a `.claude/settings.json`.
+- Labels are `behavior:decisionReason.type`, with `:mode` for mode reasons and
+  `:approvable=<classifierApprovable>` for safety checks; the Rust probes
+  print the same labels.
+
+## Bash execution audit
+
+`audit_bash_exec.py <in.jsonl> <out.jsonl> [--bash PATH] [--jobs N] [--timeout S]`
+runs each command (JSON string lines) in bash against logging stubs, to see
+which commands bash would actually start. macOS only: every run is wrapped in
+`sandbox-exec` with a profile that refuses file writes outside the run
+directory and refuses to exec anything but bash and the stubs.
+
+- PATH holds only stubs, one per external command name the corpora use; each
+  appends its argv to a log in one write and exits with the run's status.
+  Builtins run as usual, inside a new directory per run (cwd, HOME, TMPDIR),
+  removed afterwards.
+- Every command runs twice: stubs and unknown commands
+  (`command_not_found_handle`, through `BASH_ENV`) succeed in the first run
+  and fail in the second, so both branches of `&&` and `||` are seen. A
+  wall-clock limit kills loops (`while true`); this is an audit tool, not a
+  test. `bash -n` is also recorded.
+- `rm` and `git_push` in the output say whether a logged call resolves to
+  that command, after the wrappers timeout, nohup, nice, stdbuf, env, sudo
+  and xargs. Background jobs that close or redirect their output can still
+  be running when the log is read, so a second run of the same input can
+  see a few more calls.
+- Requires bash at `/usr/local/bin/bash` (bash 5.3.20 for T10a-7) unless
+  `--bash` says otherwise. T10a-7 ran it over the 23,147 commands its
+  segment rules made stricter; the results are in
+  `docs/BASH_LEGACY_GATE_T10.md` ("已在 T10a-7 修复").

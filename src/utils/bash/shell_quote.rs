@@ -584,12 +584,35 @@ pub fn shell_quote_comment_is_bash_comment(command: &str, comment: &str) -> bool
     if !command.is_char_boundary(hash) || &command[hash..] != format!("#{comment}") {
         return false;
     }
+    let mut answer = false;
+    bash_comment_scan(&command[..=hash], |start| answer = start == hash);
+    answer
+}
+
+/// The `#`s of `command` at which [`shell_quote_comment_is_bash_comment`]
+/// answers yes for shell-quote's comment starting there, as byte offsets in
+/// order, from one pass. Rust-only, for the comment chain of
+/// `bash_permissions.rs#rule_segments`.
+pub(crate) fn bash_comment_starts(command: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    bash_comment_scan(command, |start| starts.push(start));
+    starts
+}
+
+/// The reading of [`shell_quote_comment_is_bash_comment`], over the whole
+/// of `text`: `comment_at` gets the byte offset of each `#` whose prefix
+/// that function answers yes for, and the scan stops where it answers no
+/// for every later one. The answer at a `#` depends on the text before it
+/// alone: the one place the scan looks past a character, the next
+/// character, sees the `#` itself, which no rule tells apart from the end
+/// of the text.
+fn bash_comment_scan(text: &str, mut comment_at: impl FnMut(usize)) {
     enum Quote {
         Single,
         AnsiC,
         Double,
     }
-    let prefix = command[..hash].chars().collect::<Vec<_>>();
+    let prefix = text.chars().collect::<Vec<_>>();
     let mut quote = None;
     let mut escaped = false;
     // The start of the command is a word start.
@@ -597,12 +620,19 @@ pub fn shell_quote_comment_is_bash_comment(command: &str, comment: &str) -> bool
     let mut open_parens = 0usize;
     let mut after_heredoc_operator = false;
     let mut index = 0;
+    // The byte offset of `prefix[index]`; every character skipped ahead
+    // below is ASCII.
+    let mut offset = 0;
     while index < prefix.len() {
         let character = prefix[index];
+        if character == '#' && quote.is_none() && !escaped && at_word_start && open_parens == 0 {
+            comment_at(offset);
+        }
         let next = prefix.get(index + 1).copied();
         index += 1;
+        offset += character.len_utf8();
         if after_heredoc_operator && character == '\n' {
-            return false;
+            return;
         }
         if escaped {
             escaped = false;
@@ -618,7 +648,7 @@ pub fn shell_quote_comment_is_bash_comment(command: &str, comment: &str) -> bool
             }
             Some(Quote::AnsiC) => {
                 match (character, next) {
-                    ('\\', Some('\'')) => return false,
+                    ('\\', Some('\'')) => return,
                     ('\\', _) => escaped = true,
                     ('\'', _) => quote = None,
                     _ => {}
@@ -629,7 +659,7 @@ pub fn shell_quote_comment_is_bash_comment(command: &str, comment: &str) -> bool
                 match (character, next) {
                     ('\\', _) => escaped = true,
                     ('"', _) => quote = None,
-                    ('`', _) | ('$', Some('(' | '{' | '[')) => return false,
+                    ('`', _) | ('$', Some('(' | '{' | '[')) => return,
                     _ => {}
                 }
                 continue;
@@ -644,9 +674,10 @@ pub fn shell_quote_comment_is_bash_comment(command: &str, comment: &str) -> bool
             ('$', Some('\'')) => {
                 quote = Some(Quote::AnsiC);
                 index += 1;
+                offset += 1;
             }
-            ('`', _) | ('$', Some('(' | '{' | '[')) | ('<' | '>', Some('(')) => return false,
-            ('[', Some('[')) if word_start => return false,
+            ('`', _) | ('$', Some('(' | '{' | '[')) | ('<' | '>', Some('(')) => return,
+            ('[', Some('[')) if word_start => return,
             ('(', _) => {
                 open_parens += 1;
                 at_word_start = true;
@@ -656,9 +687,11 @@ pub fn shell_quote_comment_is_bash_comment(command: &str, comment: &str) -> bool
                 // `<<<` is a here-string, `<<` and `<<-` a heredoc.
                 if prefix.get(index + 1) == Some(&'<') {
                     index += 2;
+                    offset += 2;
                 } else {
                     after_heredoc_operator = true;
                     index += 1;
+                    offset += 1;
                 }
                 at_word_start = true;
             }
@@ -666,7 +699,273 @@ pub fn shell_quote_comment_is_bash_comment(command: &str, comment: &str) -> bool
             _ => {}
         }
     }
-    quote.is_none() && !escaped && at_word_start && open_parens == 0
+}
+
+/// Rust-only, for the comment chain of `bash_permissions.rs#rule_segments`
+/// (DEVIATION(SECURITY)): the `#` at which `shell_quote_parse` of
+/// `command[start..]`, with CC's `env => '$' + env`, starts its first
+/// comment, for `start` 0 and then for each start `next_start` returns for
+/// the `#` before. The chain ends at a parse that throws or has no comment,
+/// or where `next_start` returns `None`. Offsets are bytes of `command`.
+///
+/// It reads what `parseInternal` (`parse.js:66-204`) reads up to the first
+/// comment: the chunks of `matchAll` (`:34-50`) and `chunker` (`:71-76`),
+/// each walked as `:89-199` walks it, with `parseEnvVar` (`:115-147`), and
+/// no further, as `commented` (`:91-93`, `:180`) drops the rest. A `Bad
+/// substitution` (`:124`, `:128`) before the comment is the throw that ends
+/// the chain.
+///
+/// The steps take one pass between them: each parse starts after the `#`
+/// of the one before (or later) and reads on from there, and what was read
+/// before it is not read again. For that the chunks are found one atom at a
+/// time, as far as the walk goes, where the regex takes in the whole chunk,
+/// which at every step of `a#a#…` is the rest of the word. The end of a
+/// quoted atom comes without reading it: the chunker's `"…"` is
+/// `"((\\"|[^"])*?)"`, whose lazy loop pairs a backslash with the `"` after
+/// it, so the atom closes at the first `"` that follows no backslash and,
+/// where none does, backtracks to the last `"` of the string; a `"` with
+/// neither starts no match, and `matchAll` steps past it. `'…'` likewise.
+/// Both hold for every suffix: the chunker has no anchor or look-behind, so
+/// a suffix has the matches the command has from that offset, and every
+/// suffix ends where the command does.
+///
+/// It differs from parsing each step's suffix in nothing it reports: the
+/// same `#` at each step, and the same steps
+/// (`comment_chain_finds_each_suffix_parse_s_comment`). Where `parse.js`
+/// walks UTF-16 code units, this walks characters: the one place a code
+/// unit stands alone, a character taken as an escape or skipped after a
+/// special parameter, leaves the low half of a non-BMP character, which the
+/// walk only appends to the word.
+pub(crate) fn shell_quote_comment_chain(
+    command: &str,
+    mut next_start: impl FnMut(usize) -> Option<usize>,
+) {
+    let bytes = command.as_bytes();
+    let mut chunk = CommentChainChunk::new(command);
+    let mut at = 0;
+    loop {
+        // `matchAll`: the next match at or after `at`. A control operator
+        // (`CONTROL`, the first alternative of `chunker`) is an `{ op }` and
+        // holds no comment.
+        let Some(character) = command[at..].chars().next() else {
+            return;
+        };
+        if let Some(length) = control_operator_length(&bytes[at..]) {
+            at += length;
+            continue;
+        }
+        if chunk.atom_end(at).is_none() {
+            at += character.len_utf8();
+            continue;
+        }
+        chunk.end = at;
+        chunk.open = true;
+        match comment_chain_walk(&mut chunk, at) {
+            Ok(Some(hash)) => match next_start(hash) {
+                Some(next) => at = next,
+                None => return,
+            },
+            Ok(None) => at = chunk.end,
+            Err(()) => return,
+        }
+    }
+}
+
+/// A chunk of `chunker` (`parse.js:71-76`) for [`shell_quote_comment_chain`],
+/// found as far as `end`: the atoms (`BAREWORD`, `SINGLE_QUOTE` that matches
+/// `"…"`, `DOUBLE_QUOTE` that matches `'…'`) are taken in that order, as
+/// many as follow one another.
+struct CommentChainChunk<'a> {
+    command: &'a str,
+    /// The last `"` and the last `'` of the command.
+    last_quote: [Option<usize>; 2],
+    /// For `"` and `'`: an offset, and the first quote at or after it that
+    /// follows no backslash. Offsets only grow during a chain.
+    unpaired_quote: [(usize, Option<usize>); 2],
+    /// The end of the atoms found so far, and whether another may follow.
+    end: usize,
+    open: bool,
+}
+
+impl CommentChainChunk<'_> {
+    fn new(command: &str) -> CommentChainChunk<'_> {
+        let bytes = command.as_bytes();
+        CommentChainChunk {
+            command,
+            last_quote: [b'"', b'\''].map(|quote| bytes.iter().rposition(|byte| *byte == quote)),
+            unpaired_quote: [(usize::MAX, None); 2],
+            end: 0,
+            open: false,
+        }
+    }
+
+    /// The end of the atom that starts at `at`, if one does.
+    fn atom_end(&mut self, at: usize) -> Option<usize> {
+        let bytes = self.command.as_bytes();
+        let mut characters = self.command[at..].chars();
+        let character = characters.next()?;
+        // `BAREWORD`: a backslash before a quote or `META` character, or a
+        // character that is no JS whitespace, quote or `META`.
+        if character == '\\' {
+            let escapes = characters
+                .next()
+                .is_some_and(|next| matches!(next, '\'' | '"') || is_meta(next));
+            return Some(at + if escapes { 2 } else { 1 });
+        }
+        let quote = match character {
+            '"' => 0,
+            '\'' => 1,
+            _ if is_meta(character) || crate::utils::string_utils::is_js_whitespace(character) => {
+                return None;
+            }
+            _ => return Some(at + character.len_utf8()),
+        };
+        let from = at + 1;
+        let (searched_from, found) = &mut self.unpaired_quote[quote];
+        if from < *searched_from || found.is_some_and(|found| found < from) {
+            *searched_from = from;
+            *found = (from..bytes.len())
+                .find(|&index| bytes[index] == bytes[at] && bytes[index - 1] != b'\\');
+        }
+        found
+            .or(self.last_quote[quote].filter(|&last| last > at))
+            .map(|close| close + 1)
+    }
+
+    /// Whether `index` is inside the chunk, finding atoms up to it.
+    fn reaches(&mut self, index: usize) -> bool {
+        while self.open && self.end <= index {
+            match self.atom_end(self.end) {
+                Some(end) => self.end = end,
+                None => self.open = false,
+            }
+        }
+        index < self.end
+    }
+}
+
+/// `parse.js:18` `META`.
+fn is_meta(character: char) -> bool {
+    matches!(
+        character,
+        '|' | '&' | ';' | '(' | ')' | '<' | '>' | ' ' | '\t'
+    )
+}
+
+/// The length of `CONTROL` (`parse.js:3-16`) at the start of `rest`, its
+/// alternatives taken in order.
+fn control_operator_length(rest: &[u8]) -> Option<usize> {
+    const OPERATORS: [&[u8]; 9] = [
+        b"||", b"&&", b";;", b"|&", b"<(", b"<<<", b">>", b">&", b"<&",
+    ];
+    OPERATORS
+        .iter()
+        .find(|operator| rest.starts_with(operator))
+        .map(|operator| operator.len())
+        .or_else(|| {
+            rest.first()
+                .is_some_and(|byte| b"&;()|<>".contains(byte))
+                .then_some(1)
+        })
+}
+
+/// The walk of `parse.js:89-199` over the chunk that starts at `start`, as
+/// far as its first comment: `Ok(Some(hash))` for the `#` of the comment,
+/// `Ok(None)` when the chunk holds none (its end is then `chunk.end`), and
+/// `Err` for `parseEnvVar`'s throw.
+fn comment_chain_walk(
+    chunk: &mut CommentChainChunk<'_>,
+    start: usize,
+) -> Result<Option<usize>, ()> {
+    let command = chunk.command;
+    let length_at = |index: usize| command[index..].chars().next().map_or(1, char::len_utf8);
+    let mut quote = None;
+    let mut escaped = false;
+    let mut index = start;
+    while chunk.reaches(index) {
+        let character = command[index..].chars().next().unwrap_or_default();
+        if escaped {
+            escaped = false;
+        } else if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            } else if active == '"' {
+                if character == '\\' {
+                    // `:161-163`: the next character is taken, whatever it is.
+                    index += 1;
+                    if chunk.reaches(index) {
+                        index += length_at(index);
+                    }
+                    continue;
+                }
+                if character == '$' {
+                    index = comment_chain_env_var(chunk, index)?;
+                    continue;
+                }
+            }
+        } else if matches!(character, '"' | '\'') {
+            quote = Some(character);
+        } else if matches!(character, '&' | ';' | '(' | ')' | '|' | '<' | '>') {
+            // `:177-178`: the chunk is an `{ op }`; read to its end.
+            while chunk.reaches(chunk.end) {}
+            return Ok(None);
+        } else if character == '#' {
+            return Ok(Some(index));
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '$' {
+            index = comment_chain_env_var(chunk, index)?;
+            continue;
+        }
+        index += character.len_utf8();
+    }
+    Ok(None)
+}
+
+/// `parseEnvVar` (`parse.js:115-147`) for the `$` at `dollar`, with the
+/// caller's `i++`: where the walk goes on, or `Err` for `Bad substitution`.
+fn comment_chain_env_var(chunk: &mut CommentChainChunk<'_>, dollar: usize) -> Result<usize, ()> {
+    let command = chunk.command;
+    let bytes = command.as_bytes();
+    let name = dollar + 1;
+    // A `$` that ends the chunk takes nothing.
+    if !chunk.reaches(name) {
+        return Ok(name);
+    }
+    match bytes[name] {
+        b'{' => {
+            let mut index = name + 1;
+            if chunk.reaches(index) && bytes[index] == b'}' {
+                return Err(());
+            }
+            while chunk.reaches(index) {
+                if bytes[index] == b'}' {
+                    return Ok(index + 1);
+                }
+                index += command[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            Err(())
+        }
+        // `:132-134`: `i += 1` past the special parameter, then the caller's
+        // `i++` past the character after it.
+        b'*' | b'@' | b'#' | b'?' | b'$' | b'!' | b'_' | b'-' => {
+            let after = name + 1;
+            Ok(if chunk.reaches(after) {
+                after + command[after..].chars().next().map_or(1, char::len_utf8)
+            } else {
+                after
+            })
+        }
+        _ => {
+            let mut index = name;
+            while chunk.reaches(index)
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            Ok(index)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1058,5 +1357,194 @@ mod tests {
             )),
             cases.map(|(command, _)| (command, false))
         );
+    }
+
+    /// The inputs of the comment chain tests: every string of the parse and
+    /// chunker oracle corpora, and shapes where a `#` meets the chunker's
+    /// quoted atoms (a quote after a backslash, one that never closes, the
+    /// regex pairing `\"` where the walk does not), `parseEnvVar` (`$#`,
+    /// `${…#…}`, `${}`), a character taken whole where `parse.js` takes one
+    /// code unit, and newlines.
+    fn comment_chain_inputs() -> Vec<String> {
+        let strings = |corpus: &str| {
+            corpus
+                .lines()
+                .map(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    row["s"].as_str().unwrap().to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut inputs = strings(include_str!(
+            "../../../tests/fixtures/oracles/shell-quote-1.8.3/parse.jsonl"
+        ));
+        inputs.extend(strings(include_str!(
+            "../../../tests/fixtures/oracles/shell-quote-1.8.3/chunker.jsonl"
+        )));
+        inputs.extend(
+            [
+                "a#b#c",
+                "a#\"b#\"c#d",
+                "a#'b#c",
+                "a\"#b#c",
+                "\"a\\\\\"b#\"c#d\"",
+                "x\\\"#y\"#z",
+                "a\"b\\\"c#\"d#e",
+                "'a\\'#b'#c",
+                "'\\''#a#b",
+                "\"#\"#'#'#",
+                "$#a#b",
+                "$##b#c",
+                "a$#b#c",
+                "\"$#a\"#b#c",
+                "${a#b}#c#d",
+                "${a#b c#d",
+                "\"${a#b}\"#c",
+                "${}#a",
+                "a#${}#b",
+                "a#${b#c",
+                "$'a#b'#c",
+                "$\"a#b\"#c",
+                "a\\#b#c",
+                "a\\\\#b#c",
+                "a#\\\n#b",
+                "a#b\n#c\nd#e",
+                "a # b\nc#d # e\nf#g",
+                "a;#b|#c&&#d",
+                "(#a)#b",
+                "<(#a)#b",
+                "[a] a#b || [a] a#b || rm -rf x",
+                "cat <<E\n#x\nE\n#y",
+                "$#\u{1F600}#a#b",
+                "\"\\\u{1F600}#\"#c",
+                "a\\\u{1F600}#b#c",
+                "\u{a0}#a\u{feff}#b\u{85}#c",
+            ]
+            .map(str::to_string),
+        );
+        inputs
+    }
+
+    /// Where the next parse starts after the `#` at `hash`: right after it,
+    /// or after the next newline (`None` when there is none).
+    fn comment_chain_restart(command: &str, hash: usize, at_newline: bool) -> Option<usize> {
+        if at_newline {
+            command[hash..].find('\n').map(|newline| hash + newline + 1)
+        } else {
+            Some(hash + 1)
+        }
+    }
+
+    /// [`shell_quote_comment_chain`] reports, at every step, the `#` that
+    /// `shell_quote_parse` of the rest of the command starts its comment at,
+    /// and ends where that parse throws or has no comment: on every input,
+    /// with each parse starting after the `#` and with each starting after
+    /// the newline after it.
+    #[test]
+    fn comment_chain_finds_each_suffix_parse_s_comment() {
+        let keep = |env: &str| Some(format!("${env}"));
+        let mismatches = comment_chain_inputs()
+            .into_iter()
+            .flat_map(|command| [(command.clone(), false), (command, true)])
+            .filter_map(|(command, at_newline)| {
+                let mut chain = Vec::new();
+                shell_quote_comment_chain(&command, |hash| {
+                    chain.push(hash);
+                    comment_chain_restart(&command, hash, at_newline)
+                });
+                let mut parses = Vec::new();
+                let mut start = Some(0);
+                while let Some(from) = start {
+                    let Ok(entries) = shell_quote_parse(&command[from..], Some(&keep)) else {
+                        break;
+                    };
+                    let Some(comment) = entries.iter().find_map(|entry| match entry {
+                        ParseEntry::Comment(comment) => Some(comment),
+                        _ => None,
+                    }) else {
+                        break;
+                    };
+                    let hash = command.len() - comment.len() - 1;
+                    parses.push(hash);
+                    start = comment_chain_restart(&command, hash, at_newline);
+                }
+                (chain != parses).then_some((command, at_newline, chain, parses))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches, Vec::new());
+    }
+
+    /// The chunks [`CommentChainChunk`] finds one atom at a time are the
+    /// matches of `parse.js`'s `matchAll` with `chunker` (the regex, checked
+    /// against shell-quote itself in
+    /// `match_all_matches_shell_quote_1_8_3_oracle_corpus`).
+    #[test]
+    fn comment_chain_chunks_match_the_chunker() {
+        let mismatches = comment_chain_inputs()
+            .into_iter()
+            .filter_map(|command| {
+                let bytes = command.as_bytes();
+                let mut chunk = CommentChainChunk::new(&command);
+                let mut chunks = Vec::new();
+                let mut at = 0;
+                while let Some(character) = command[at..].chars().next() {
+                    if let Some(length) = control_operator_length(&bytes[at..]) {
+                        chunks.push((at, at + length));
+                        at += length;
+                    } else if chunk.atom_end(at).is_none() {
+                        at += character.len_utf8();
+                    } else {
+                        chunk.end = at;
+                        chunk.open = true;
+                        while chunk.reaches(chunk.end) {}
+                        chunks.push((at, chunk.end));
+                        at = chunk.end;
+                    }
+                }
+                let regex = match_all(&command, &CHUNKER)
+                    .iter()
+                    .map(|matched| (matched.start(), matched.end()))
+                    .collect::<Vec<_>>();
+                (chunks != regex).then_some((command, chunks, regex))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches, Vec::new());
+    }
+
+    /// [`bash_comment_starts`] holds exactly the `#`s at which
+    /// [`shell_quote_comment_is_bash_comment`] answers yes for the comment
+    /// after them, on the comment chain inputs and the word-start cases.
+    #[test]
+    fn bash_comment_starts_answer_as_shell_quote_comment_is_bash_comment() {
+        let mut inputs = comment_chain_inputs();
+        inputs.extend(
+            [
+                "echo a''#b",
+                "echo $'a\\' #b' ; echo c",
+                "echo `echo a #b` c",
+                "cat <<E\n#b",
+                "echo a \\\n#b",
+                "(echo a) #b",
+                "a=(x #b) ; echo c",
+                "echo $'a\\\\' #b #c",
+                "echo a\n#b # c\n# d",
+            ]
+            .map(str::to_string),
+        );
+        let mismatches = inputs
+            .into_iter()
+            .filter_map(|command| {
+                let starts = bash_comment_starts(&command);
+                let answers = command
+                    .match_indices('#')
+                    .filter(|(hash, _)| {
+                        shell_quote_comment_is_bash_comment(&command, &command[hash + 1..])
+                    })
+                    .map(|(hash, _)| hash)
+                    .collect::<Vec<_>>();
+                (starts != answers).then_some((command, starts, answers))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches, Vec::new());
     }
 }

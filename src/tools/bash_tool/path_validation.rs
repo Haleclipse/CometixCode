@@ -454,7 +454,8 @@ fn is_newer_variant(arg: &str) -> bool {
 /// sed takes the suffix only attached (`-i.bak`), so a separate `''` is its
 /// script and the word CC takes for the script is a file it edits in place:
 /// `sed -n -i '' .claude/settings.json` empties the file under GNU sed, and
-/// no path is checked here, as in CC.
+/// no path is checked here, as in CC. [`validate_command_paths`] also checks
+/// the files of GNU sed's reading ([`gnu_sed_file_operands`]).
 fn extract_sed_paths(args: &[String]) -> Vec<String> {
     let mut paths = Vec::new();
     let mut skip_next = false;
@@ -469,6 +470,69 @@ fn extract_sed_paths(args: &[String]) -> Vec<String> {
         }
         let arg = &args[index];
         if arg.is_empty() {
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            if matches!(arg.as_str(), "-f" | "--file") {
+                if let Some(script_file) = args.get(index + 1).filter(|value| !value.is_empty()) {
+                    paths.push(script_file.clone());
+                    skip_next = true;
+                }
+                script_found = true;
+            } else if matches!(arg.as_str(), "-e" | "--expression") {
+                skip_next = true;
+                script_found = true;
+            } else if arg.contains('e') || arg.contains('f') {
+                script_found = true;
+            }
+            index += 1;
+            continue;
+        }
+        if !script_found {
+            script_found = true;
+        } else {
+            paths.push(arg.clone());
+        }
+        index += 1;
+    }
+    paths
+}
+
+/// DEVIATION(SECURITY), Rust-only: the files GNU sed reads or edits in place
+/// for these arguments, where [`extract_sed_paths`] (CC's
+/// `PATH_EXTRACTORS.sed`) reads them as BSD sed does. The two differ only for
+/// an empty argument: BSD sed takes the `''` of `-i ''` for an empty backup
+/// suffix and the next word for the script, GNU sed takes the suffix only
+/// attached (`-i.bak`), so a `''` where the script goes is the script and the
+/// next word is a file. An empty argument is never a file. So with
+/// `Bash(sed:*)` allowed, `sed -n -i '' .claude/settings.json` has no path in
+/// CC, which allows it in default and acceptEdits mode, while GNU sed (Linux)
+/// empties `.claude/settings.json`; `sed '' /etc/hosts` reads a file outside
+/// the working directories. The permission modes documentation
+/// (<https://code.claude.com/docs/en/permission-modes.md>) has `default` and
+/// `acceptEdits` prompt for writes to protected paths. Otherwise the same
+/// walk as [`extract_sed_paths`].
+fn gnu_sed_file_operands(args: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut skip_next = false;
+    let mut script_found = false;
+    let mut after_double_dash = false;
+    let mut index = 0usize;
+    while index < args.len() {
+        if skip_next {
+            skip_next = false;
+            index += 1;
+            continue;
+        }
+        let arg = &args[index];
+        if arg.is_empty() {
+            script_found = true;
             index += 1;
             continue;
         }
@@ -663,43 +727,72 @@ pub fn validate_command_paths(
         };
     }
 
-    for path in extract_paths(command, args) {
-        let result = validate_path(&path, cwd, tool_permission_context, operation_type);
-        if !result.allowed {
-            let working_dirs = all_working_directories(tool_permission_context);
-            let dir_list = format_directory_list(&working_dirs);
-            let message = match &result.decision_reason {
-                Some(PermissionDecisionReason::Other { reason })
-                | Some(PermissionDecisionReason::SafetyCheck { reason, .. }) => reason.clone(),
-                _ => format!(
-                    "{} in '{}' was blocked. For security, Claude Code may only {} the allowed working directories for this session: {}.",
-                    command.as_str(),
-                    result.resolved_path,
-                    action_verb(command),
-                    dir_list
-                ),
-            };
-            if matches!(
-                result.decision_reason,
-                Some(PermissionDecisionReason::Rule { .. })
-            ) {
-                return PermissionResult::Deny {
-                    message,
-                    decision_reason: result.decision_reason.unwrap(),
-                    tool_use_id: None,
-                };
-            }
-            return PermissionResult::Ask {
+    let blocked = |result: crate::utils::permissions::path_validation::ResolvedPathCheckResult| {
+        let working_dirs = all_working_directories(tool_permission_context);
+        let dir_list = format_directory_list(&working_dirs);
+        let message = match &result.decision_reason {
+            Some(PermissionDecisionReason::Other { reason })
+            | Some(PermissionDecisionReason::SafetyCheck { reason, .. }) => reason.clone(),
+            _ => format!(
+                "{} in '{}' was blocked. For security, Claude Code may only {} the allowed working directories for this session: {}.",
+                command.as_str(),
+                result.resolved_path,
+                action_verb(command),
+                dir_list
+            ),
+        };
+        if matches!(
+            result.decision_reason,
+            Some(PermissionDecisionReason::Rule { .. })
+        ) {
+            return PermissionResult::Deny {
                 message,
-                updated_input: None,
-                decision_reason: result.decision_reason,
-                suggestions: Vec::new(),
-                blocked_path: Some(result.resolved_path),
-                metadata: None,
-                is_bash_security_check_for_misparsing: false,
-                pending_classifier_check: None,
-                content_blocks: Vec::new(),
+                decision_reason: result.decision_reason.unwrap(),
+                tool_use_id: None,
             };
+        }
+        PermissionResult::Ask {
+            message,
+            updated_input: None,
+            decision_reason: result.decision_reason,
+            suggestions: Vec::new(),
+            blocked_path: Some(result.resolved_path),
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check: None,
+            content_blocks: Vec::new(),
+        }
+    };
+    let paths = extract_paths(command, args);
+    for path in &paths {
+        let result = validate_path(path, cwd, tool_permission_context, operation_type);
+        if !result.allowed {
+            return blocked(result);
+        }
+    }
+
+    // DEVIATION(SECURITY): after CC's (BSD) reading of sed's arguments, the
+    // files only GNU sed's reading has ([`gnu_sed_file_operands`]). Their
+    // safety-check asks become `other` asks: the permission modes
+    // documentation has bypassPermissions allow writes to protected paths,
+    // and CC has no path to check there, so bypassPermissions keeps CC's
+    // answer while default and acceptEdits ask.
+    if command == PathCommand::Sed {
+        for path in gnu_sed_file_operands(args) {
+            if paths.contains(&path) {
+                continue;
+            }
+            let mut result = validate_path(&path, cwd, tool_permission_context, operation_type);
+            if !result.allowed {
+                if let Some(PermissionDecisionReason::SafetyCheck { reason, .. }) =
+                    &result.decision_reason
+                {
+                    result.decision_reason = Some(PermissionDecisionReason::Other {
+                        reason: reason.clone(),
+                    });
+                }
+                return blocked(result);
+            }
         }
     }
 
@@ -1313,6 +1406,49 @@ mod tests {
                 ],
             ),
             vec!["a".to_string(), "b".to_string()]
+        );
+    }
+
+    /// GNU sed's reading of the arguments ([`gnu_sed_file_operands`],
+    /// DEVIATION(SECURITY)) next to CC's BSD one ([`extract_sed_paths`]): an
+    /// empty argument where the script goes is GNU sed's script, so the words
+    /// after it are files, and an empty argument is never a file. GNU sed
+    /// takes an in-place suffix only attached (`-i[SUFFIX]`,
+    /// `--in-place[=SUFFIX]`); BSD sed takes the next argument.
+    #[test]
+    fn gnu_sed_reading_takes_an_empty_argument_for_the_script() {
+        let owned = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        // (arguments, CC's paths, GNU sed's files)
+        let cases: [(&[&str], &[&str], &[&str]); 9] = [
+            (
+                &["-n", "-i", "", ".claude/settings.json"],
+                &[],
+                &[".claude/settings.json"],
+            ),
+            (
+                &["-i", "", ".claude/settings.json", "s/a/b/gp"],
+                &["s/a/b/gp"],
+                &[".claude/settings.json", "s/a/b/gp"],
+            ),
+            (&["", "/etc/hosts"], &[], &["/etc/hosts"]),
+            (&["-i", "", "s/a/b/", "f"], &["f"], &["s/a/b/", "f"]),
+            (&["-n", "-i", "", "", "f"], &[], &["f"]),
+            (&["--", "", "x", "y"], &["y"], &["x", "y"]),
+            (&["-e", "p", "-i", "", "f"], &["f"], &["f"]),
+            (&["-f", "", "x"], &["x"], &["x"]),
+            (&["-i.bak", "s/a/b/", "f"], &["f"], &["f"]),
+        ];
+        assert_eq!(
+            cases.map(|(args, _, _)| (
+                extract_sed_paths(&owned(args)),
+                gnu_sed_file_operands(&owned(args))
+            )),
+            cases.map(|(_, cc, gnu)| (owned(cc), owned(gnu)))
         );
     }
 
