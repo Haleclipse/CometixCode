@@ -25,6 +25,7 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
 | 40,000 (seed 0x844) | same run, `k40.jsonl` | 40,000 | SHA-256 `86e1d823ba9d7e15ed7327a440b9b50d1cddd2e5db507c37db4babee3c6c857a` |
 | (b) 1,000,000 (seed 0xB4516A) | add `--with-b`, `b.jsonl` | 1,000,000 | 6a fixture rows (below) |
 | T10a-7 many-`#` corpus | `python3 -I t10a7_hash_corpus.py <out.jsonl>` | 201,000 | SHA-256 `01ddb4cb52f84c440610a22e952fd1ac298af43a1e98f513b3165639765eaa3f` |
+| T10b-1 heredoc corpus | `python3 -I t10b1_heredoc_corpus.py <out.jsonl>` | 200,000 | SHA-256 `4a7ffe79dcdd7dccc08eb5f914bd6a7c96ee1fb5189a6820f1d5aeede01c91e9` |
 
 - `t10a3_permission_corpus.js` is the T10a-3 generator: the 294 hand-written
   inputs of `handwritten.js`, then mulberry32 streams seeded 0xc0de5 (30,000
@@ -57,6 +58,15 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   `MAX_COMMAND_LENGTH` (no tree). Output lines are JSON strings
   (`ensure_ascii=False`). The comparison ran on the 82,675 above followed by
   this corpus, deduplicated in that order: 283,384 commands (291 shared).
+- `t10b1_heredoc_corpus.py` is the corpus of the `heredoc.ts` port (T10b-1):
+  three classes from `random.Random` seeds 0xb1001 to 0xb1003 (structured
+  heredoc commands, token soup, large bodies), listed in its docstring.
+  Output lines are JSON strings (`ensure_ascii=False`; NEL is written raw, so
+  split such files on `\n` only, not with `str.splitlines`). The heredoc
+  oracle ran on every `<<` command of the 42,530, (a), the 40,000, (c), (b)
+  and the T10a-7 corpus (236,820), followed by this corpus, deduplicated in
+  that order: 436,394 commands. The permission comparison ran on the 82,675
+  followed by those: 512,672 commands.
 
 ## Harness
 
@@ -83,6 +93,13 @@ the parser and walk oracles.
   `{"c": command, "r": [[behavior, rule content], ...]}`, three modes each.
   Run it as `perm_driver.mjs` is run in `run_perm.sh`, from a project
   directory with a `.claude/settings.json`.
+- `heredoc_driver.mjs <in.jsonl> <out.jsonl>`: per command (JSON string
+  lines), `extractHeredocs` in both modes, `containsHeredoc`, and the
+  `consumers.jsonl` fields of its `commands.ts` callers, salts written as
+  `<salt>`. Run it as `node --import ./register.mjs
+  --experimental-transform-types heredoc_driver.mjs …` or `bun --preload
+  ./bun_preload.ts heredoc_driver.mjs …`; it needs no project directory.
+  `../heredoc-2.1.88/extract.jsonl` is a pick of its rows.
 - Labels are `behavior:decisionReason.type`, with `:mode` for mode reasons and
   `:approvable=<classifierApprovable>` for safety checks; the Rust probes
   print the same labels.

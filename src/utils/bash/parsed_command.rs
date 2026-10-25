@@ -483,10 +483,10 @@ mod tests {
     /// (`bash_parser.rs`), and [`MAX_TREE_DEPTH`]. A row's `"d"` names the
     /// deviations it shows, `"cc"` holds CC's own values where they differ,
     /// `"bun"` Bun's where it differs from Node (Node's stack runs out
-    /// first). Rows marked `"gap": "regex-heredoc"` keep CC's regex-fallback
-    /// values (`"r_cc"`, `"pc_cc"`) unchecked: `commands.rs`, by way of
-    /// `heredoc.rs#extract_heredocs`, splits a heredoc command where CC does
-    /// not, the same before and after T10a-6b-2. The rows are the
+    /// first). 13 rows are heredoc commands whose regex-fallback values
+    /// differed from CC's until `heredoc.rs` followed `heredoc.ts` (T10b-1),
+    /// such as `cat <<A <<B` (two bodies, not extracted) and `cat <<"EO"x`
+    /// (a delimiter the word goes on past). The rows are the
     /// hand-written commands, the two shortest of a 1,000,000-input random
     /// run for each output feature, samples of that run and of the 40,000
     /// 844-class inputs, the shortest of each deviation, and commands written

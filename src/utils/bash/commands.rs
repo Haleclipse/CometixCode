@@ -40,13 +40,20 @@ fn generate_placeholders() -> Placeholders {
 /// replaced by one, collapsed into one string per command between
 /// operators, then mapped back.
 pub fn split_command_with_operators(command: &str) -> Vec<String> {
+    // Extract heredocs before parsing - shell-quote parses << incorrectly
+    split_with_operators_after(command, super::heredoc::extract_heredocs(command, false))
+}
+
+/// [`split_command_with_operators`] past its heredoc extraction (`:94`), on
+/// the `extraction` given.
+fn split_with_operators_after(
+    command: &str,
+    extraction: super::heredoc::HeredocExtractionResult,
+) -> Vec<String> {
     let mut parts: Vec<Option<ParseEntry>> = Vec::new();
 
     // Generate unique placeholders for this parse to prevent injection attacks
     let placeholders = generate_placeholders();
-
-    // Extract heredocs before parsing - shell-quote parses << incorrectly
-    let extraction = super::heredoc::extract_heredocs(command, false);
 
     // `:96-121`: an odd number of backslashes before a newline is a line
     // continuation; both go, the other backslashes stay.
@@ -190,11 +197,25 @@ fn is_static_redirect_target(target: &str) -> bool {
 /// Maps to CC `splitCommand_DEPRECATED(command)` for the legacy consumers that
 /// remain active when the internal AST path (CC's `TREE_SITTER_BASH`) is unavailable.
 pub fn split_command_deprecated(command: &str) -> Vec<String> {
+    deprecated_parts_of(split_command_with_operators(command))
+}
+
+/// DEVIATION(SECURITY), Rust-only, for `bash_permissions.rs#rule_segments`:
+/// [`split_command_deprecated`] with the heredocs where
+/// [`line_scan_heredoc_extraction`](super::heredoc::line_scan_heredoc_extraction)
+/// reads them instead of `heredoc.ts`.
+pub(crate) fn split_with_line_scan_heredocs(command: &str) -> Vec<String> {
+    deprecated_parts_of(split_with_operators_after(
+        command,
+        super::heredoc::line_scan_heredoc_extraction(command),
+    ))
+}
+
+/// [`split_command_deprecated`] past its `splitCommandWithOperators` call
+/// (`:266`): the redirections stripped, then the control operators.
+fn deprecated_parts_of(parts: Vec<String>) -> Vec<String> {
     const FILE_DESCRIPTORS: &[&str] = &["0", "1", "2"];
-    let mut parts = split_command_with_operators(command)
-        .into_iter()
-        .map(Some)
-        .collect::<Vec<_>>();
+    let mut parts = parts.into_iter().map(Some).collect::<Vec<_>>();
     for index in 0..parts.len() {
         let Some(operator) = parts[index].as_deref() else {
             continue;
@@ -1231,10 +1252,11 @@ mod tests {
     /// `extractOutputRedirections` run under Bun, on a pick of every shape
     /// (comments, placeholders shell-quote left behind, `\(`, continuations,
     /// single heredocs, redirections, special parameters, unmatched quotes)
-    /// from a seeded random run of 500,000 commands. The random salts of
+    /// from a seeded random run of 500,000 commands, and on the heredoc rows
+    /// of `heredoc.rs`'s oracle (`heredoc-2.1.88/extract.jsonl`, under Node
+    /// and Bun, several heredocs per command included). The random salts of
     /// `generatePlaceholders` and heredoc placeholders that CC leaves in a
-    /// part are written as `<salt>`. Commands with several heredocs, where
-    /// `extract_heredocs` is not yet CC's, are not in the file.
+    /// part are written as `<salt>`.
     #[test]
     fn shell_quote_consumers_match_official_oracle_corpus() {
         let salt = regex::Regex::new(
@@ -1242,12 +1264,22 @@ mod tests {
         )
         .unwrap();
         let norm = |s: &str| salt.replace_all(s, "${1}_<salt>__").into_owned();
-        let corpus =
-            include_str!("../../../tests/fixtures/oracles/bash-commands-2.1.88/consumers.jsonl");
+        let corpus = [
+            include_str!("../../../tests/fixtures/oracles/bash-commands-2.1.88/consumers.jsonl"),
+            include_str!("../../../tests/fixtures/oracles/heredoc-2.1.88/extract.jsonl"),
+        ];
         let mismatches = corpus
-            .lines()
+            .iter()
+            .flat_map(|file| file.lines())
             .filter_map(|line| {
-                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                let full: serde_json::Value = serde_json::from_str(line).unwrap();
+                let row = serde_json::json!({
+                    "s": full["s"],
+                    "split": full["split"],
+                    "dep": full["dep"],
+                    "unsafe": full["unsafe"],
+                    "redir": full["redir"],
+                });
                 let s = row["s"].as_str().unwrap();
                 let redir = extract_output_redirections(s);
                 let actual = serde_json::json!({

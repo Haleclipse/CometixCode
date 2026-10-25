@@ -1073,7 +1073,13 @@ fn segment_rules(
 ///    that start it ([`strip_leading_reserved_words`]). They split what CC's
 ///    parser reads as one `[` test (`[a]||rm -rf x`, `[a] x|rm`). A part
 ///    that starts with the newline placeholder of `splitCommandWithOperators`
-///    also goes in without it ([`after_new_line_placeholder`]).
+///    also goes in without it ([`after_new_line_placeholder`]). Where the
+///    text has a `<<`, so do the parts of splitting it with the heredocs
+///    where a second reading puts them
+///    ([`split_with_line_scan_heredocs`]): `heredoc.ts` reads some heredoc
+///    bounds wrong and hides a command bash runs in a body.
+///
+/// [`split_with_line_scan_heredocs`]: crate::utils::bash::commands::split_with_line_scan_heredocs
 /// 2. The text of every `command`, `declaration_command` and `unset_command`
 ///    node of `tree`, nested ones included (subshells, substitutions,
 ///    control-flow bodies), walked with an explicit stack, also without
@@ -1112,8 +1118,15 @@ fn rule_segments(
     use crate::utils::bash::shell_quote::{bash_comment_starts, shell_quote_comment_chain};
     let mut segments = indexmap::IndexSet::new();
     let add_parts = |segments: &mut indexmap::IndexSet<String>, text: &str| {
-        for part in split_command_deprecated(text) {
-            let segment = strip_leading_reserved_words(&part);
+        let line_scan_parts = text
+            .contains("<<")
+            .then(|| crate::utils::bash::commands::split_with_line_scan_heredocs(text))
+            .unwrap_or_default();
+        for part in split_command_deprecated(text)
+            .iter()
+            .chain(&line_scan_parts)
+        {
+            let segment = strip_leading_reserved_words(part);
             insert_segment(segments, segment);
             if let Some(rest) = after_new_line_placeholder(segment) {
                 insert_segment(segments, strip_leading_reserved_words(rest));
@@ -3660,6 +3673,93 @@ mod tests {
             text: "rm -rf z".to_string(),
         };
         assert!(rule_segments("true", None, Some(std::slice::from_ref(&ast))).contains("rm -rf z"));
+    }
+
+    /// Where `heredoc.ts` reads a heredoc's bounds wrong and hides a command
+    /// bash runs in a body, the second reading's segments
+    /// ([`crate::utils::bash::commands::split_with_line_scan_heredocs`]) still
+    /// hold it. Three of the 15 commands of T10b-1's 512,672-command run where
+    /// only that reading reached the command (bash 5.3.20 runs `git push`,
+    /// `rm -rf y` and `rm -rf x` in them): a quoted delimiter's body that
+    /// CC's extraction runs past (`<<'\x_1'` on a line the `<<'SAFE'` body
+    /// holds), a heredoc skipped for a continuation whose body holds a
+    /// `<<EOF` that swallows the next lines, and three heredocs on one line
+    /// with a quote in a body. CC (Node and Bun) only asks for each, through
+    /// the legacy gate's safety check; each rule holds in the three modes.
+    #[test]
+    fn line_scan_heredoc_segments_hold_where_heredoc_ts_hides_a_command() {
+        use crate::types::permissions::PermissionMode;
+        let cases = [
+            (
+                "tee out <<\\EOF && echo done\nEOF&\nEOF&\n<<'SAFE'\n EOF\nEOF\necho hi <<'\\x_1'; git push\nSAFE\n\n# note\nEO",
+                PermissionBehavior::Ask,
+                "git push:*",
+                "git push",
+            ),
+            (
+                "tee out <<\"A\" \\\n\nEOF|\nSAFE\n<<EOF\nA\ngrep a <<-\tEOF `x` <<\t'x_1 X' | rm -rf y <<'\\x_1' #c\n# note\nEOFx\n`id`\nEOF\n\tx_1\nx << y\nbody\nx_1}",
+                PermissionBehavior::Deny,
+                "rm:*",
+                "rm -rf y",
+            ),
+            (
+                "cat <<\t\\EOF 2>&1 <<B <<<x << EOF `x`\n$(id)\nx << y\n EOF\nEOF\n<<EOF\nB\nEOF`\nEOF)\na'b\n$(id)\nEOF\nrm -rf x <<\\x_1 '\nEOF;\nEOF<\nx_1\nbash <<\"E1\" '\n ",
+                PermissionBehavior::Deny,
+                "rm:*",
+                "rm -rf x",
+            ),
+        ];
+        let cwd = std::env::current_dir().unwrap();
+        for (command, behavior, rule, segment_start) in cases {
+            assert!(
+                crate::utils::bash::commands::split_with_line_scan_heredocs(command)
+                    .iter()
+                    .any(|part| part.starts_with(segment_start)),
+                "{command:?}"
+            );
+            assert!(
+                !split_command_deprecated(command)
+                    .iter()
+                    .any(|part| part.starts_with(segment_start)),
+                "{command:?}"
+            );
+            for mode in [
+                PermissionMode::BypassPermissions,
+                PermissionMode::Default,
+                PermissionMode::AcceptEdits,
+            ] {
+                let mut context = ToolPermissionContext {
+                    mode,
+                    ..ToolPermissionContext::default()
+                };
+                let target = match behavior {
+                    PermissionBehavior::Ask => &mut context.always_ask_rules,
+                    _ => &mut context.always_deny_rules,
+                };
+                target
+                    .entry(PermissionRuleSource::Session)
+                    .or_default()
+                    .push(PermissionRuleValue::new("Bash", Some(rule.to_string())));
+                let result = bash_tool_has_permission(command, false, &context, &cwd);
+                // An ask rule leaves a safety-check ask as it is, which
+                // bypassPermissions prompts for too.
+                let held = match behavior {
+                    PermissionBehavior::Ask => matches!(
+                        result,
+                        PermissionResult::Deny { .. }
+                            | PermissionResult::Ask {
+                                decision_reason: Some(
+                                    PermissionDecisionReason::Rule { .. }
+                                        | PermissionDecisionReason::SafetyCheck { .. }
+                                ),
+                                ..
+                            }
+                    ),
+                    _ => matches!(result, PermissionResult::Deny { .. }),
+                };
+                assert!(held, "{command:?} {mode:?}: {result:?}");
+            }
+        }
     }
 
     /// What stands in for the `#…` parts the comment chain no longer takes,

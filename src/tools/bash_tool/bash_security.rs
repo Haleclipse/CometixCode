@@ -346,7 +346,10 @@ pub fn bash_command_is_safe_deprecated(command: &str) -> PermissionResult {
             "Command contains single-quoted backslash pattern that could bypass security checks",
         ));
     }
-    let processed_command = strip_quoted_heredoc_bodies(command);
+    // CC `:2286-2293`: only quoted or escaped heredocs, whose bodies bash does
+    // not expand, are hidden from the validators.
+    let processed_command =
+        crate::utils::bash::heredoc::extract_heredocs(command, true).processed_command;
     let base_command = command.split(' ').next().unwrap_or_default().to_string();
     let quote = extract_quoted_content(&processed_command, base_command == "jq");
     let context = ValidationContext {
@@ -1336,10 +1339,6 @@ fn is_non_misparsing_validator(validator: fn(&ValidationContext) -> PermissionRe
     )
 }
 
-fn strip_quoted_heredoc_bodies(command: &str) -> String {
-    crate::utils::bash::heredoc::strip_quoted_heredoc_bodies(command)
-}
-
 /// The validators' `{ behavior: 'ask', message }` (e.g.
 /// `bashSecurity.ts:1910-1914`): CC attaches no `decisionReason` here. Each
 /// caller builds its own: CC uses `{ type: 'other', reason: message }`
@@ -2192,7 +2191,8 @@ mod tests {
         command: &str,
         analysis: Option<TreeSitterAnalysis>,
     ) -> ValidationContext {
-        let processed = strip_quoted_heredoc_bodies(command);
+        let processed =
+            crate::utils::bash::heredoc::extract_heredocs(command, true).processed_command;
         let base_command = command.split(' ').next().unwrap_or_default().to_string();
         let quote = extract_quoted_content(&processed, base_command == "jq");
         ValidationContext {
