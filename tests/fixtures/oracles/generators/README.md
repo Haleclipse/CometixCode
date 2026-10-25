@@ -26,6 +26,7 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
 | (b) 1,000,000 (seed 0xB4516A) | add `--with-b`, `b.jsonl` | 1,000,000 | 6a fixture rows (below) |
 | T10a-7 many-`#` corpus | `python3 -I t10a7_hash_corpus.py <out.jsonl>` | 201,000 | SHA-256 `01ddb4cb52f84c440610a22e952fd1ac298af43a1e98f513b3165639765eaa3f` |
 | T10b-1 heredoc corpus | `python3 -I t10b1_heredoc_corpus.py <out.jsonl>` | 200,000 | SHA-256 `4a7ffe79dcdd7dccc08eb5f914bd6a7c96ee1fb5189a6820f1d5aeede01c91e9` |
+| T10b-2 security corpus | `python3 -I t10b2_security_corpus.py <out.jsonl>` | 333,724 | SHA-256 `fb5744f8b7ba845ec87b6e7cc7e10e33811143554171b1454e5bd3269bdf1421` |
 
 - `t10a3_permission_corpus.js` is the T10a-3 generator: the 294 hand-written
   inputs of `handwritten.js`, then mulberry32 streams seeded 0xc0de5 (30,000
@@ -67,6 +68,13 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   and the T10a-7 corpus (236,820), followed by this corpus, deduplicated in
   that order: 436,394 commands. The permission comparison ran on the 82,675
   followed by those: 512,672 commands.
+- `t10b2_security_corpus.py` is the corpus of the `bashSecurity.ts` port
+  (T10b-2): one class per validator family, seeds 0xb2000 plus the class's
+  index, listed in its docstring; classes that run out of new commands stop
+  short of their count (333,724 in all). The validator oracle ran on the
+  82,675 followed by this corpus, (c), the T10a-7 corpus, the T10b-1 corpus
+  and (b), deduplicated in that order: 1,814,615 commands. The permission
+  comparison ran on the 82,675 followed by this corpus: 416,146 commands.
 
 ## Harness
 
@@ -100,6 +108,14 @@ the parser and walk oracles.
   --experimental-transform-types heredoc_driver.mjs …` or `bun --preload
   ./bun_preload.ts heredoc_driver.mjs …`; it needs no project directory.
   `../heredoc-2.1.88/extract.jsonl` is a pick of its rows.
+- `security_driver.mjs <in.jsonl> <out.jsonl> [start] [end]`: per command,
+  `[sync, async]` of `bashCommandIsSafe_DEPRECATED` and
+  `bashCommandIsSafeAsync_DEPRECATED`, each `[behavior, message,
+  isBashSecurityCheckForMisparsing]`. The async one takes CC's parser only
+  with `TREE_SITTER_BASH` (`CC_FEATURES` for Node, `--feature` for Bun);
+  `CC_PATCH=dev` applies the Rust parser deviations, as the internal build's
+  expected values need. `../bash-security-2.1.88/security.jsonl` is a pick of
+  its rows.
 - Labels are `behavior:decisionReason.type`, with `:mode` for mode reasons and
   `:approvable=<classifierApprovable>` for safety checks; the Rust probes
   print the same labels.

@@ -239,10 +239,9 @@ where
         None => crate::utils::bash::commands::is_unsafe_compound_command_deprecated(input_command),
     };
     if is_unsafe_compound {
-        // CC calls `bashCommandIsSafeAsync_DEPRECATED`, whose validators read
-        // the parsed command's quote context where it has one; the regex
-        // version only changes which message this ask carries.
-        let safety_result = super::bash_security::bash_command_is_safe_deprecated(input_command);
+        // CC `:225`: only the ask's message comes from it.
+        let safety_result =
+            super::bash_security::bash_command_is_safe_async_deprecated(input_command);
         let reason = PermissionDecisionReason::Other {
             reason: match safety_result {
                 PermissionResult::Ask { message, .. } if !message.is_empty() => message,

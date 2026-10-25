@@ -6828,9 +6828,16 @@ mod tests {
 
         // Under the ask rule, the segment rules ask in every mode for the
         // `git push` segment, which bash rejects as a syntax error (`2> &1`);
-        // CC: `allow:mode`, `ask:other`, `ask:other`.
+        // CC: `allow:mode`, `ask:other`, `ask:other`. External: CC's
+        // `stripSafeRedirections` (`bashSecurity.ts:185`) needs `>&` together,
+        // so `2> &1` stays and `validateRedirections` asks; the Rust legacy gate
+        // stops on that ask too until T10b-3.
         for base in all {
-            row("\u{85} nohup rm 2> &1 /tmp/x", base, other_asks);
+            row(
+                "\u{85} nohup rm 2> &1 /tmp/x",
+                base,
+                if internal { other_asks } else { legacy },
+            );
             row(
                 "git push 2> &1/etc/hosts",
                 base,

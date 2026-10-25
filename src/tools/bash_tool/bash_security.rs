@@ -56,79 +56,93 @@ struct ValidationContext {
 static CONTROL_CHAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]").expect("valid control char regex")
 });
-static INCOMPLETE_OPERATOR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*(&&|\|\||;|>>?|<)").expect("valid operator regex"));
+/// A regex literal of `bashSecurity.ts`, compiled as JS compiles it
+/// (`regress`, no `u` flag): `\s` is the JS whitespace set (NBSP, BOM and the
+/// line separators in, NEL out), `\w`, `\d` and `\b` are ASCII, and `.` stops
+/// at the four JS line terminators.
+fn js_regex(pattern: &str) -> regress::Regex {
+    regress::Regex::new(pattern).expect("valid bashSecurity.ts regex")
+}
+
+/// JS `regex.test(text)`.
+fn js_test(regex: &regress::Regex, text: &str) -> bool {
+    regex.find(text).is_some()
+}
+
+/// JS `text.replace(regex, '')` for a global `regex`.
+fn js_remove_all(regex: &regress::Regex, text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut last = 0;
+    for found in regex.find_iter(text) {
+        output.push_str(&text[last..found.start()]);
+        last = found.end();
+    }
+    output.push_str(&text[last..]);
+    output
+}
+
+/// CC `/^\s*\t/` and `/^\s*(&&|\|\||;|>>?|<)/` (`bashSecurity.ts:250`,
+/// `:273`).
+static INCOMPLETE_TAB_RE: LazyLock<regress::Regex> = LazyLock::new(|| js_regex(r"^\s*\t"));
+static INCOMPLETE_OPERATOR_RE: LazyLock<regress::Regex> =
+    LazyLock::new(|| js_regex(r"^\s*(&&|\|\||;|>>?|<)"));
 /// Maps to CC `COMMAND_SUBSTITUTION_PATTERNS`
 /// (`tools/BashTool/bashSecurity.ts:16-41`). Order is load-bearing: the first
 /// match wins, so it decides which message the user sees.
-static COMMAND_SUBSTITUTION_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+static COMMAND_SUBSTITUTION_PATTERNS: LazyLock<Vec<(regress::Regex, &'static str)>> =
+    LazyLock::new(|| {
+        [
+            (r"<\(", "process substitution <()"),
+            (r">\(", "process substitution >()"),
+            (r"=\(", "Zsh process substitution =()"),
+            (r"(?:^|[\s;&|])=[a-zA-Z_]", "Zsh equals expansion (=cmd)"),
+            (r"\$\(", "$() command substitution"),
+            (r"\$\{", "${} parameter substitution"),
+            (r"\$\[", "$[] legacy arithmetic expansion"),
+            (r"~\[", "Zsh-style parameter expansion"),
+            (r"\(e:", "Zsh-style glob qualifiers"),
+            (r"\(\+", "Zsh glob qualifier with command execution"),
+            (
+                r"\}\s*always\s*\{",
+                "Zsh always block (try/always construct)",
+            ),
+            (r"<#", "PowerShell comment syntax"),
+        ]
+        .into_iter()
+        .map(|(pattern, message)| (js_regex(pattern), message))
+        .collect()
+    });
+/// CC `bashSecurity.ts:829-830`.
+static DANGEROUS_VARIABLE_RES: LazyLock<[regress::Regex; 2]> = LazyLock::new(|| {
     [
-        (r"<\(", "process substitution <()"),
-        (r">\(", "process substitution >()"),
-        (r"=\(", "Zsh process substitution =()"),
-        (r"(?:^|[\s;&|])=[a-zA-Z_]", "Zsh equals expansion (=cmd)"),
-        (r"\$\(", "$() command substitution"),
-        (r"\$\{", "${} parameter substitution"),
-        (r"\$\[", "$[] legacy arithmetic expansion"),
-        (r"~\[", "Zsh-style parameter expansion"),
-        (r"\(e:", "Zsh-style glob qualifiers"),
-        (r"\(\+", "Zsh glob qualifier with command execution"),
-        (
-            r"\}\s*always\s*\{",
-            "Zsh always block (try/always construct)",
-        ),
-        (r"<#", "PowerShell comment syntax"),
+        js_regex(r"[<>|]\s*\$[A-Za-z_]"),
+        js_regex(r"\$[A-Za-z_][A-Za-z0-9_]*\s*[|<>]"),
     ]
-    .into_iter()
-    .map(|(pattern, message)| {
-        (
-            Regex::new(pattern).expect("valid command substitution regex"),
-            message,
-        )
-    })
-    .collect()
 });
-static DANGEROUS_VARIABLE_1_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[<>|]\s*\$[A-Za-z_]").expect("valid dangerous variable regex"));
-static DANGEROUS_VARIABLE_2_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\$[A-Za-z_][A-Za-z0-9_]*\s*[|<>]").expect("valid dangerous variable regex")
-});
-static QUOTED_SHELL_META_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(^|\s)["'][^"']*[;&][^"']*["'](\s|$)"#).expect("valid quoted shell meta regex")
-});
-static GLOB_META_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+/// CC `bashSecurity.ts:790`, `:799-801`, `:812`.
+static QUOTED_SHELL_META_RE: LazyLock<regress::Regex> =
+    LazyLock::new(|| js_regex(r#"(?:^|\s)["'][^"']*[;&][^"']*["'](?:\s|$)"#));
+static GLOB_META_RES: LazyLock<[regress::Regex; 3]> = LazyLock::new(|| {
     [
-        r#"-name\s+["'][^"']*[;|&][^"']*["']"#,
-        r#"-path\s+["'][^"']*[;|&][^"']*["']"#,
-        r#"-iname\s+["'][^"']*[;|&][^"']*["']"#,
-        r#"-regex\s+["'][^"']*[;&][^"']*["']"#,
+        js_regex(r#"-name\s+["'][^"']*[;|&][^"']*["']"#),
+        js_regex(r#"-path\s+["'][^"']*[;|&][^"']*["']"#),
+        js_regex(r#"-iname\s+["'][^"']*[;|&][^"']*["']"#),
     ]
-    .into_iter()
-    .map(|pattern| Regex::new(pattern).expect("valid glob meta regex"))
-    .collect()
 });
-// CC `bashSecurity.ts:749`, `:765`: JS `\b` is an ASCII word boundary;
-// Rust's is Unicode, hence `(?-u:\b)`.
-static JQ_SYSTEM_FUNCTION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?-u:\b)system\s*\(").expect("valid jq system regex"));
-static JQ_FILE_ARGUMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?:^|\s)(?:-f(?-u:\b)|--from-file|--rawfile|--slurpfile|-L(?-u:\b)|--library-path)",
-    )
-    .expect("valid jq file argument regex")
+static REGEX_META_RE: LazyLock<regress::Regex> =
+    LazyLock::new(|| js_regex(r#"-regex\s+["'][^"']*[;&][^"']*["']"#));
+/// CC `bashSecurity.ts:749`, `:765`.
+static JQ_SYSTEM_FUNCTION_RE: LazyLock<regress::Regex> =
+    LazyLock::new(|| js_regex(r"\bsystem\s*\("));
+static JQ_FILE_ARGUMENT_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+    js_regex(r"(?:^|\s)(?:-f\b|--from-file|--rawfile|--slurpfile|-L\b|--library-path)")
 });
-static IFS_INJECTION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$IFS|\$\{[^}]*IFS").expect("valid IFS injection regex"));
-/// DEVIATION(SECURITY): CC `validateIFSInjection` only flags `$IFS` reads. This
-/// keeps the pre-existing stricter assignment check so `IFS=,` still prompts.
-static IFS_ASSIGNMENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bIFS\s*=").expect("valid IFS assignment regex"));
-static PROC_ENVIRON_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/proc/.*/environ").expect("valid proc environ regex"));
-static BACKSLASH_ESCAPED_WHITESPACE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\[ \t]").expect("valid escaped whitespace regex"));
-static BACKSLASH_ESCAPED_OPERATOR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\[;&|<>]").expect("valid escaped operator regex"));
+/// CC `bashSecurity.ts:1023`.
+static IFS_INJECTION_RE: LazyLock<regress::Regex> =
+    LazyLock::new(|| js_regex(r"\$IFS|\$\{[^}]*IFS"));
+/// CC `bashSecurity.ts:1051`.
+static PROC_ENVIRON_RE: LazyLock<regress::Regex> =
+    LazyLock::new(|| js_regex(r"\/proc\/.*\/environ"));
 /// Maps to CC `UNICODE_WS_RE` (`tools/BashTool/bashSecurity.ts:1899-1900`),
 /// character for character: Unicode whitespace that shell-quote splits words
 /// on but bash keeps as word content. TAB, VT, FF, NEL and the ASCII line
@@ -139,10 +153,8 @@ static UNICODE_WS_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid unicode whitespace regex")
 });
-static MID_WORD_HASH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\S#").expect("valid mid-word hash regex"));
-static BRACE_EXPANSION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{[^}\n]*[,\.][^}\n]*\}").expect("valid brace expansion regex"));
+/// CC `/\S(?<!\$\{)#/` (`bashSecurity.ts:1948`, `:1950`).
+static MID_WORD_HASH_RE: LazyLock<regress::Regex> = LazyLock::new(|| js_regex(r"\S(?<!\$\{)#"));
 /// CC `/^[A-Za-z_]\w*=/` (`bashSecurity.ts:2205`), with JS's ASCII `\w`.
 static ENV_ASSIGNMENT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").expect("valid env assignment regex"));
@@ -212,19 +224,21 @@ pub fn extract_quoted_content(command: &str, is_jq: bool) -> QuoteExtraction {
     }
 }
 
-/// Maps to CC local `stripSafeRedirections(content)`.
+/// Maps to CC local `stripSafeRedirections(content)` (`bashSecurity.ts:176-188`):
+/// `2>&1` and `/dev/null` redirections removed, each only where a JS
+/// whitespace character or the end follows (a look-ahead, so that character
+/// stays).
 pub fn strip_safe_redirections(content: &str) -> String {
-    static STDERR_TO_STDOUT_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\s+2\s*>\s*&\s*1(\s|$)").expect("valid fd redirection regex")
+    static STRIPPED: LazyLock<[regress::Regex; 3]> = LazyLock::new(|| {
+        [
+            js_regex(r"\s+2\s*>&\s*1(?=\s|$)"),
+            js_regex(r"[012]?\s*>\s*\/dev\/null(?=\s|$)"),
+            js_regex(r"\s*<\s*\/dev\/null(?=\s|$)"),
+        ]
     });
-    static DEVNULL_OUT_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"[012]?\s*>\s*/dev/null(\s|$)").expect("valid /dev/null out regex")
-    });
-    static DEVNULL_IN_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\s*<\s*/dev/null(\s|$)").expect("valid /dev/null in regex"));
-    let value = STDERR_TO_STDOUT_RE.replace_all(content, "$1");
-    let value = DEVNULL_OUT_RE.replace_all(&value, "$1");
-    DEVNULL_IN_RE.replace_all(&value, "$1").to_string()
+    STRIPPED.iter().fold(content.to_string(), |value, regex| {
+        js_remove_all(regex, &value)
+    })
 }
 
 /// Maps to CC local `hasUnescapedChar(content, char)`.
@@ -366,9 +380,13 @@ pub fn bash_command_is_safe_deprecated(command: &str) -> PermissionResult {
 }
 
 /// Maps to CC `bashCommandIsSafeAsync_DEPRECATED(command)`
-/// (`tools/BashTool/bashSecurity.ts:2426-2592`). Tree-sitter quote-context
-/// divergence telemetry is intentionally omitted by project policy.
-pub async fn bash_command_is_safe_async_deprecated(command: &str) -> PermissionResult {
+/// (`tools/BashTool/bashSecurity.ts:2426-2592`): with a tree from
+/// `ParsedCommand.parse` (the internal build only), the validators run on the
+/// tree's quote context; otherwise this is [`bash_command_is_safe_deprecated`].
+/// CC awaits only `ParsedCommand.parse`, which is synchronous here, so this
+/// is too. The quote-context divergence telemetry is omitted (analytics is
+/// out of scope).
+pub fn bash_command_is_safe_async_deprecated(command: &str) -> PermissionResult {
     let parsed = crate::utils::bash::parsed_command::ParsedCommand::parse(command);
     let Some(analysis) = parsed
         .as_ref()
@@ -426,33 +444,37 @@ fn run_security_validators(context: &ValidationContext) -> PermissionResult {
         }
     }
 
-    let validators: &[fn(&ValidationContext) -> PermissionResult] = &[
-        validate_jq_command,
-        validate_obfuscated_flags,
-        validate_shell_metacharacters,
-        validate_dangerous_variables,
-        validate_comment_quote_desync,
-        validate_quoted_newline,
-        validate_carriage_return,
-        validate_newlines,
-        validate_ifs_injection,
-        validate_proc_environ_access,
-        validate_dangerous_patterns,
-        validate_redirections,
-        validate_backslash_escaped_whitespace,
-        validate_backslash_escaped_operators,
-        validate_unicode_whitespace,
-        validate_mid_word_hash,
-        validate_brace_expansion,
-        validate_zsh_dangerous_commands,
-        validate_malformed_token_injection,
+    // CC `:2343-2378`: the validators in order, each with whether it is in
+    // `nonMisparsingValidators` (newlines and redirections, whose asks are
+    // deferred and carry no misparsing flag).
+    type Validator = fn(&ValidationContext) -> PermissionResult;
+    let validators: [(Validator, bool); 19] = [
+        (validate_jq_command, false),
+        (validate_obfuscated_flags, false),
+        (validate_shell_metacharacters, false),
+        (validate_dangerous_variables, false),
+        (validate_comment_quote_desync, false),
+        (validate_quoted_newline, false),
+        (validate_carriage_return, false),
+        (validate_newlines, true),
+        (validate_ifs_injection, false),
+        (validate_proc_environ_access, false),
+        (validate_dangerous_patterns, false),
+        (validate_redirections, true),
+        (validate_backslash_escaped_whitespace, false),
+        (validate_backslash_escaped_operators, false),
+        (validate_unicode_whitespace, false),
+        (validate_mid_word_hash, false),
+        (validate_brace_expansion, false),
+        (validate_zsh_dangerous_commands, false),
+        (validate_malformed_token_injection, false),
     ];
 
     let mut deferred_non_misparsing = None;
-    for validator in validators {
+    for (validator, non_misparsing) in validators {
         let result = validator(context);
         if matches!(result, PermissionResult::Ask { .. }) {
-            if is_non_misparsing_validator(*validator) {
+            if non_misparsing {
                 if deferred_non_misparsing.is_none() {
                     deferred_non_misparsing = Some(result);
                 }
@@ -465,8 +487,9 @@ fn run_security_validators(context: &ValidationContext) -> PermissionResult {
         .unwrap_or_else(|| passthrough("Command passed all security checks".to_string()))
 }
 
+/// Maps to CC `validateEmpty` (`bashSecurity.ts:233-242`), JS `trim`.
 fn validate_empty(context: &ValidationContext) -> PermissionResult {
-    if context.original_command.trim().is_empty() {
+    if context.original_command.js_trim().is_empty() {
         return PermissionResult::Allow {
             updated_input: Some(serde_json::json!({"command": context.original_command})),
             user_modified: None,
@@ -481,15 +504,16 @@ fn validate_empty(context: &ValidationContext) -> PermissionResult {
     passthrough("Command is not empty".to_string())
 }
 
+/// Maps to CC `validateIncompleteCommands` (`bashSecurity.ts:244-286`).
 fn validate_incomplete_commands(context: &ValidationContext) -> PermissionResult {
-    let trimmed = context.original_command.trim();
-    if context.original_command.starts_with("\t") || context.original_command.starts_with(" \t") {
+    let trimmed = context.original_command.js_trim();
+    if js_test(&INCOMPLETE_TAB_RE, &context.original_command) {
         return ask("Command appears to be an incomplete fragment (starts with tab)");
     }
     if trimmed.starts_with('-') {
         return ask("Command appears to be an incomplete fragment (starts with flags)");
     }
-    if INCOMPLETE_OPERATOR_RE.is_match(&context.original_command) {
+    if js_test(&INCOMPLETE_OPERATOR_RE, &context.original_command) {
         return ask("Command appears to be a continuation line (starts with operator)");
     }
     passthrough("Command appears complete".to_string())
@@ -665,32 +689,98 @@ fn validate_safe_command_substitution(context: &ValidationContext) -> Permission
     passthrough("Command substitution needs validation".to_string())
 }
 
+/// Maps to CC `validateGitCommit` (`bashSecurity.ts:612-740`), an early
+/// validator: a `git commit` whose `-m` message is a plain quoted string, with
+/// no shell operator or unquoted redirection after it, allows (and so skips
+/// every later validator); command substitution in a double-quoted message,
+/// or a message that starts with `-`, asks.
 fn validate_git_commit(context: &ValidationContext) -> PermissionResult {
-    if context.base_command == "git"
-        && context.original_command.starts_with("git commit ")
-        && (context.original_command.contains("$({")
-            || context.original_command.contains("$(")
-            || has_unescaped_char(&context.original_command, '`'))
-    {
+    static GIT_COMMIT_RE: LazyLock<regress::Regex> =
+        LazyLock::new(|| js_regex(r"^git\s+commit\s+"));
+    static MESSAGE_RE: LazyLock<regress::Regex> = LazyLock::new(|| {
+        js_regex(r#"^git[ \t]+commit[ \t]+[^;&|`$<>()\n\r]*?-m[ \t]+(["'])([\s\S]*?)\1(.*)$"#)
+    });
+    static SUBSTITUTION_RE: LazyLock<regress::Regex> = LazyLock::new(|| js_regex(r"\$\(|`|\$\{"));
+    static REMAINDER_META_RE: LazyLock<regress::Regex> =
+        LazyLock::new(|| js_regex(r"[;|&()`]|\$\(|\$\{"));
+
+    let command = &context.original_command;
+    if context.base_command != "git" || !js_test(&GIT_COMMIT_RE, command) {
+        return passthrough("Not a git commit");
+    }
+    if command.contains('\\') {
+        return passthrough("Git commit contains backslash, needs full validation");
+    }
+    let Some(found) = MESSAGE_RE.find(command) else {
+        return passthrough("Git commit needs validation");
+    };
+    let group = |index| {
+        found
+            .group(index)
+            .map(|range| &command[range])
+            .unwrap_or_default()
+    };
+    let (quote, message_content, remainder) = (group(1), group(2), group(3));
+
+    if quote == "\"" && !message_content.is_empty() && js_test(&SUBSTITUTION_RE, message_content) {
         return ask("Git commit message contains command substitution patterns");
     }
-    passthrough("Not a git commit".to_string())
+    if !remainder.is_empty() && js_test(&REMAINDER_META_RE, remainder) {
+        return passthrough("Git commit remainder contains shell metacharacters");
+    }
+    if !remainder.is_empty() {
+        // `:693-707`: quotes toggled without backslash handling; the command
+        // has no backslash by now.
+        let mut unquoted = String::new();
+        let mut in_single_quote = false;
+        let mut in_double_quote = false;
+        for character in remainder.chars() {
+            if character == '\'' && !in_double_quote {
+                in_single_quote = !in_single_quote;
+                continue;
+            }
+            if character == '"' && !in_single_quote {
+                in_double_quote = !in_double_quote;
+                continue;
+            }
+            if !in_single_quote && !in_double_quote {
+                unquoted.push(character);
+            }
+        }
+        if unquoted.contains(['<', '>']) {
+            return passthrough("Git commit remainder contains unquoted redirect operator");
+        }
+    }
+    if message_content.starts_with('-') {
+        return ask("Command contains quoted characters in flag names");
+    }
+    PermissionResult::Allow {
+        updated_input: Some(serde_json::json!({ "command": command })),
+        user_modified: None,
+        decision_reason: Some(PermissionDecisionReason::Other {
+            reason: "Git commit with simple quoted message is allowed".to_string(),
+        }),
+        tool_use_id: None,
+        accept_feedback: None,
+        content_blocks: Vec::new(),
+    }
 }
 
+/// Maps to CC `validateJqCommand` (`bashSecurity.ts:742-781`). The base
+/// command is `jq`, so `substring(3)` drops `jq ` (ASCII).
 fn validate_jq_command(context: &ValidationContext) -> PermissionResult {
     if context.base_command != "jq" {
         return passthrough("Not jq".to_string());
     }
-    if JQ_SYSTEM_FUNCTION_RE.is_match(&context.original_command) {
+    if js_test(&JQ_SYSTEM_FUNCTION_RE, &context.original_command) {
         return ask("jq command contains system() function which executes arbitrary commands");
     }
     let after_jq = context
         .original_command
         .get(3..)
         .unwrap_or_default()
-        .trim()
-        .to_string();
-    if JQ_FILE_ARGUMENT_RE.is_match(&after_jq) {
+        .js_trim();
+    if js_test(&JQ_FILE_ARGUMENT_RE, after_jq) {
         return ask(
             "jq command contains dangerous flags that could execute code or read arbitrary files",
         );
@@ -967,34 +1057,38 @@ fn validate_obfuscated_flags(context: &ValidationContext) -> PermissionResult {
     passthrough("No obfuscated flags detected")
 }
 
+/// Maps to CC `validateShellMetacharacters` (`bashSecurity.ts:783-821`).
 fn validate_shell_metacharacters(context: &ValidationContext) -> PermissionResult {
     let message = "Command contains shell metacharacters (;, |, or &) in arguments";
-    if QUOTED_SHELL_META_RE.is_match(&context.unquoted_content)
-        || GLOB_META_RES
-            .iter()
-            .any(|regex| regex.is_match(&context.unquoted_content))
+    let content = &context.unquoted_content;
+    if js_test(&QUOTED_SHELL_META_RE, content)
+        || GLOB_META_RES.iter().any(|regex| js_test(regex, content))
+        || js_test(&REGEX_META_RE, content)
     {
         return ask(message);
     }
     passthrough("No metacharacters".to_string())
 }
 
+/// Maps to CC `validateDangerousVariables` (`bashSecurity.ts:823-844`).
 fn validate_dangerous_variables(context: &ValidationContext) -> PermissionResult {
-    if DANGEROUS_VARIABLE_1_RE.is_match(&context.fully_unquoted_content)
-        || DANGEROUS_VARIABLE_2_RE.is_match(&context.fully_unquoted_content)
+    if DANGEROUS_VARIABLE_RES
+        .iter()
+        .any(|regex| js_test(regex, &context.fully_unquoted_content))
     {
         return ask("Command contains variables in dangerous contexts (redirections or pipes)");
     }
     passthrough("No dangerous variables".to_string())
 }
 
+/// Maps to CC `validateDangerousPatterns` (`bashSecurity.ts:846-873`).
 fn validate_dangerous_patterns(context: &ValidationContext) -> PermissionResult {
     let unquoted = &context.unquoted_content;
     if has_unescaped_char(unquoted, '`') {
         return ask("Command contains backticks (`) for command substitution");
     }
     for (pattern, message) in COMMAND_SUBSTITUTION_PATTERNS.iter() {
-        if pattern.is_match(unquoted) {
+        if js_test(pattern, unquoted) {
             return ask(format!("Command contains {message}"));
         }
     }
@@ -1073,17 +1167,20 @@ fn validate_carriage_return(context: &ValidationContext) -> PermissionResult {
     passthrough("CR only inside double quotes".to_string())
 }
 
+/// Maps to CC `validateIFSInjection` (`bashSecurity.ts:1017-1036`): a read of
+/// `$IFS` or a `${…}` naming it. An assignment (`IFS=,`) goes through the
+/// other checks, as in CC.
 fn validate_ifs_injection(context: &ValidationContext) -> PermissionResult {
-    if IFS_INJECTION_RE.is_match(&context.original_command)
-        || IFS_ASSIGNMENT_RE.is_match(&context.fully_unquoted_content)
-    {
+    if js_test(&IFS_INJECTION_RE, &context.original_command) {
         return ask("Command contains IFS variable usage which could bypass security validation");
     }
     passthrough("No IFS injection detected".to_string())
 }
 
+/// Maps to CC `validateProcEnvironAccess` (`bashSecurity.ts:1041-1067`); the
+/// `.*` stops at a JS line terminator.
 fn validate_proc_environ_access(context: &ValidationContext) -> PermissionResult {
-    if PROC_ENVIRON_RE.is_match(&context.original_command) {
+    if js_test(&PROC_ENVIRON_RE, &context.original_command) {
         return ask(
             "Command accesses /proc/*/environ which could expose sensitive environment variables",
         );
@@ -1091,8 +1188,38 @@ fn validate_proc_environ_access(context: &ValidationContext) -> PermissionResult
     passthrough("No /proc/environ access detected".to_string())
 }
 
+/// Maps to CC `hasBackslashEscapedWhitespace(command)` (`bashSecurity.ts:1549-1581`):
+/// a backslash outside quotes before a space or a tab. A backslash outside
+/// single quotes skips the character after it, inside double quotes too.
+/// CC steps over one UTF-16 code unit where this steps over a character; the
+/// low half of a pair it leaves is no character it tests.
+fn has_backslash_escaped_whitespace(command: &str) -> bool {
+    let characters = command.chars().collect::<Vec<_>>();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character == '\\' && !in_single_quote {
+            if !in_double_quote && matches!(characters.get(index + 1), Some(' ' | '\t')) {
+                return true;
+            }
+            index += 2;
+            continue;
+        }
+        if character == '"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+        } else if character == '\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Maps to CC `validateBackslashEscapedWhitespace` (`bashSecurity.ts:1583-1601`).
 fn validate_backslash_escaped_whitespace(context: &ValidationContext) -> PermissionResult {
-    if BACKSLASH_ESCAPED_WHITESPACE_RE.is_match(&context.fully_unquoted_pre_strip) {
+    if has_backslash_escaped_whitespace(&context.original_command) {
         return ask(
             "Command contains backslash-escaped whitespace that could alter command parsing",
         );
@@ -1100,6 +1227,36 @@ fn validate_backslash_escaped_whitespace(context: &ValidationContext) -> Permiss
     passthrough("No backslash-escaped whitespace".to_string())
 }
 
+/// Maps to CC `hasBackslashEscapedOperator(command)` (`bashSecurity.ts:1629-1694`):
+/// a backslash outside quotes before `;`, `|`, `&`, `<` or `>`, the backslash
+/// handled before the quote toggles.
+fn has_backslash_escaped_operator(command: &str) -> bool {
+    let characters = command.chars().collect::<Vec<_>>();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character == '\\' && !in_single_quote {
+            if !in_double_quote
+                && matches!(characters.get(index + 1), Some(';' | '|' | '&' | '<' | '>'))
+            {
+                return true;
+            }
+            index += 2;
+            continue;
+        }
+        if character == '\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+        } else if character == '"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Maps to CC `validateBackslashEscapedOperators` (`bashSecurity.ts:1696-1721`).
 fn validate_backslash_escaped_operators(context: &ValidationContext) -> PermissionResult {
     if context
         .tree_sitter
@@ -1109,7 +1266,7 @@ fn validate_backslash_escaped_operators(context: &ValidationContext) -> Permissi
         return passthrough("No operator nodes in AST".to_string());
     }
 
-    if BACKSLASH_ESCAPED_OPERATOR_RE.is_match(&context.fully_unquoted_pre_strip) {
+    if has_backslash_escaped_operator(&context.original_command) {
         return ask(
             "Command contains a backslash before a shell operator (;, |, &, <, >) which can hide command structure",
         );
@@ -1129,8 +1286,19 @@ fn validate_unicode_whitespace(context: &ValidationContext) -> PermissionResult 
     passthrough("No Unicode whitespace".to_string())
 }
 
+/// Maps to CC `validateMidWordHash` (`bashSecurity.ts:1919-1962`): a `#` after
+/// a JS non-whitespace character that is not `${`, in the quote-keeping
+/// content or in it with its line continuations joined
+/// (`.replace(/\\+\n/g, …)`: an odd run of backslashes before a newline loses
+/// one backslash and the newline).
 fn validate_mid_word_hash(context: &ValidationContext) -> PermissionResult {
-    if MID_WORD_HASH_RE.is_match(&context.unquoted_keep_quote_chars) {
+    let content = &context.unquoted_keep_quote_chars;
+    if js_test(&MID_WORD_HASH_RE, content)
+        || js_test(
+            &MID_WORD_HASH_RE,
+            &crate::utils::bash::commands::join_continuation_lines(content),
+        )
+    {
         return ask(
             "Command contains mid-word # which is parsed differently by shell-quote vs bash",
         );
@@ -1138,11 +1306,91 @@ fn validate_mid_word_hash(context: &ValidationContext) -> PermissionResult {
     passthrough("No mid-word hash".to_string())
 }
 
+/// Maps to CC `isEscapedAtPosition(content, pos)` (`bashSecurity.ts:1727-1735`):
+/// an odd run of backslashes right before `pos`.
+fn is_escaped_at_position(content: &[char], position: usize) -> bool {
+    content[..position]
+        .iter()
+        .rev()
+        .take_while(|&&character| character == '\\')
+        .count()
+        % 2
+        == 1
+}
+
+/// Maps to CC `validateBraceExpansion` (`bashSecurity.ts:1751-1892`) on the
+/// content before `stripSafeRedirections`: more unescaped `}` than `{`, a
+/// quoted single brace in the original command with an unescaped `{`, or an
+/// unescaped `{…}` pair with a `,` or `..` at its own nesting level asks. CC
+/// indexes UTF-16 code units; every character it tests is ASCII, so indexing
+/// characters gives the same answers.
 fn validate_brace_expansion(context: &ValidationContext) -> PermissionResult {
-    if BRACE_EXPANSION_RE.is_match(&context.fully_unquoted_pre_strip) {
-        return ask("Command contains brace expansion that could alter command parsing");
+    static QUOTED_BRACE_RE: LazyLock<regress::Regex> =
+        LazyLock::new(|| js_regex(r#"['"][{}]['"]"#));
+    let content = context.fully_unquoted_pre_strip.chars().collect::<Vec<_>>();
+
+    let mut unescaped_open_braces = 0usize;
+    let mut unescaped_close_braces = 0usize;
+    for (index, &character) in content.iter().enumerate() {
+        if character == '{' && !is_escaped_at_position(&content, index) {
+            unescaped_open_braces += 1;
+        } else if character == '}' && !is_escaped_at_position(&content, index) {
+            unescaped_close_braces += 1;
+        }
     }
-    passthrough("No brace expansion".to_string())
+    if unescaped_open_braces > 0 && unescaped_close_braces > unescaped_open_braces {
+        return ask(
+            "Command has excess closing braces after quote stripping, indicating possible brace expansion obfuscation",
+        );
+    }
+
+    if unescaped_open_braces > 0 && js_test(&QUOTED_BRACE_RE, &context.original_command) {
+        return ask(
+            "Command contains quoted brace character inside brace context (potential brace expansion obfuscation)",
+        );
+    }
+
+    for open in 0..content.len() {
+        if content[open] != '{' || is_escaped_at_position(&content, open) {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut matching_close = None;
+        for (index, &character) in content.iter().enumerate().skip(open + 1) {
+            if character == '{' && !is_escaped_at_position(&content, index) {
+                depth += 1;
+            } else if character == '}' && !is_escaped_at_position(&content, index) {
+                depth -= 1;
+                if depth == 0 {
+                    matching_close = Some(index);
+                    break;
+                }
+            }
+        }
+        let Some(matching_close) = matching_close else {
+            continue;
+        };
+
+        // CC's `innerDepth` can go below 0 on an unbalanced inner `}`.
+        let mut inner_depth = 0isize;
+        for index in open + 1..matching_close {
+            let character = content[index];
+            if character == '{' && !is_escaped_at_position(&content, index) {
+                inner_depth += 1;
+            } else if character == '}' && !is_escaped_at_position(&content, index) {
+                inner_depth -= 1;
+            } else if inner_depth == 0
+                && (character == ','
+                    || (character == '.'
+                        && index + 1 < matching_close
+                        && content[index + 1] == '.'))
+            {
+                return ask("Command contains brace expansion that could alter command parsing");
+            }
+        }
+    }
+
+    passthrough("No brace expansion detected".to_string())
 }
 
 /// Maps to CC `validateZshDangerousCommands` (`bashSecurity.ts:2186-2241`):
@@ -1285,7 +1533,7 @@ fn validate_quoted_newline(context: &ValidationContext) -> PermissionResult {
                 .copied()
                 .take_while(|character| *character != '\n')
                 .collect::<String>();
-            if next.trim().starts_with('#') {
+            if next.js_trim().starts_with('#') {
                 return ask(
                     "Command contains a quoted newline followed by a #-prefixed line, which can hide arguments from line-based permission checks",
                 );
@@ -1327,16 +1575,6 @@ fn validate_malformed_token_injection(context: &ValidationContext) -> Permission
     }
 
     passthrough("No malformed token injection detected".to_string())
-}
-
-fn is_non_misparsing_validator(validator: fn(&ValidationContext) -> PermissionResult) -> bool {
-    std::ptr::fn_addr_eq(
-        validator,
-        validate_newlines as fn(&ValidationContext) -> PermissionResult,
-    ) || std::ptr::fn_addr_eq(
-        validator,
-        validate_redirections as fn(&ValidationContext) -> PermissionResult,
-    )
 }
 
 /// The validators' `{ behavior: 'ask', message }` (e.g.
@@ -1979,7 +2217,7 @@ mod tests {
                 "Command contains Unicode whitespace characters that could cause parsing inconsistencies",
             ),
             (
-                "IFS=x echo hi",
+                "echo a$IFS",
                 "Command contains IFS variable usage which could bypass security validation",
             ),
             (
@@ -2552,21 +2790,74 @@ mod tests {
         ));
     }
 
+    /// Expected values are CC 2.1.88's `bashCommandIsSafe_DEPRECATED` and
+    /// `bashCommandIsSafeAsync_DEPRECATED` (behavior, message and
+    /// `isBashSecurityCheckForMisparsing`) under Node 24.12 and Bun 1.4.2,
+    /// which agree on every row; the async one with `TREE_SITTER_BASH` and the
+    /// parser deviations applied (`CC_PATCH=dev`), as the internal build runs
+    /// it; without the parser it is the sync one. The rows are a pick of
+    /// 1,814,615 commands (the T10b-2 security corpus,
+    /// `tests/fixtures/oracles/generators/t10b2_security_corpus.py`, and the
+    /// earlier corpora): every 600th, and the three shortest of each pair of
+    /// answers; then 114 written for the branches of the validators rewritten
+    /// in T10b-2 (`validateGitCommit`, `validateBraceExpansion`, the two
+    /// backslash scanners, `validateMidWordHash`, `stripSafeRedirections`,
+    /// JS `trim` and `\s`, IFS, `/proc`, jq, metacharacters, variables, quoted
+    /// newlines). Left out are the commands whose answer differs only by the
+    /// backslash-newline continuation `validateNewlines` lets through
+    /// (`bashSecurity.ts:924`), which Rust still asks for until T10b-3.
+    #[test]
+    fn legacy_security_matches_cc_2_1_88_oracle_corpus() {
+        let cell = |result: PermissionResult| match result {
+            PermissionResult::Passthrough { message, .. } => {
+                serde_json::json!(["passthrough", message, false])
+            }
+            PermissionResult::Ask {
+                message,
+                is_bash_security_check_for_misparsing,
+                ..
+            } => serde_json::json!(["ask", message, is_bash_security_check_for_misparsing]),
+            other => serde_json::json!([format!("{other:?}")]),
+        };
+        let internal = crate::utils::build_profile::build_audience().is_internal();
+        let corpus =
+            include_str!("../../../tests/fixtures/oracles/bash-security-2.1.88/security.jsonl");
+        let mut rows = 0;
+        let mismatches = corpus
+            .lines()
+            .filter_map(|line| {
+                rows += 1;
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                let command = row["s"].as_str().unwrap();
+                let actual = (
+                    cell(bash_command_is_safe_deprecated(command)),
+                    cell(bash_command_is_safe_async_deprecated(command)),
+                );
+                let expected = (
+                    row["sync"].clone(),
+                    if internal {
+                        row["async_int"].clone()
+                    } else {
+                        row["sync"].clone()
+                    },
+                );
+                (actual != expected).then(|| (command.to_string(), expected, actual))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mismatches, Vec::new());
+        assert_eq!(rows, 4362);
+    }
+
     #[test]
     fn async_path_lets_tree_sitter_clear_regex_only_false_positives() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("runtime");
-
         // Regex-only path asks on the escaped `;` of an `-exec` clause.
         assert!(matches!(
             bash_command_is_safe_deprecated("find . -name '*.rs' -exec cat {} \\;"),
             PermissionResult::Ask { .. }
         ));
 
-        let with_ast = runtime.block_on(bash_command_is_safe_async_deprecated(
-            "find . -name '*.rs' -exec cat {} \\;",
-        ));
+        let with_ast =
+            bash_command_is_safe_async_deprecated("find . -name '*.rs' -exec cat {} \\;");
         if crate::utils::bash::parsed_command::ParsedCommand::parse(
             "find . -name '*.rs' -exec cat {} \\;",
         )

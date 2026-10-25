@@ -1529,7 +1529,7 @@ fn check_command_and_suggest_rules(
     {
         // CC `bashPermissions.ts:1221-1236`: an `'other'` reason carrying the
         // validator's message.
-        let safety_result = super::bash_security::bash_command_is_safe_deprecated(command);
+        let safety_result = super::bash_security::bash_command_is_safe_async_deprecated(command);
         if !matches!(safety_result, PermissionResult::Passthrough { .. }) {
             let reason = PermissionDecisionReason::Other {
                 reason: match safety_result {
@@ -1870,7 +1870,7 @@ pub fn bash_tool_has_permission(
     // CC `:2085-2142` legacy gate, skipped when the AST parse succeeded; how
     // its ask is answered is below `checks`.
     let legacy_gate_ask = if ast_commands.is_none() && injection_check_enabled {
-        match super::bash_security::bash_command_is_safe_deprecated(command) {
+        match super::bash_security::bash_command_is_safe_async_deprecated(command) {
             PermissionResult::Ask {
                 message,
                 is_bash_security_check_for_misparsing,
@@ -1915,7 +1915,7 @@ pub fn bash_tool_has_permission(
                 // on the legacy path only.
                 if ast_commands.is_none()
                     && let PermissionResult::Ask { message, .. } =
-                        super::bash_security::bash_command_is_safe_deprecated(command)
+                        super::bash_security::bash_command_is_safe_async_deprecated(command)
                 {
                     let reason = PermissionDecisionReason::Other { reason: message };
                     break 'checks PermissionResult::Ask {
@@ -2129,7 +2129,7 @@ pub fn bash_tool_has_permission(
             && injection_check_enabled
             && subcommands.iter().any(|subcommand| {
                 !matches!(
-                    super::bash_security::bash_command_is_safe_deprecated(subcommand),
+                    super::bash_security::bash_command_is_safe_async_deprecated(subcommand),
                     PermissionResult::Passthrough { .. }
                 )
             });
