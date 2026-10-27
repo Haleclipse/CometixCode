@@ -1756,13 +1756,18 @@ pub fn get_max_output_tokens_for_model(model: &str) -> u32 {
 /// Per-attempt timeout for non-streaming fallback requests, in milliseconds.
 /// Reads API_TIMEOUT_MS when set. Remote sessions default to 120s.
 /// Otherwise defaults to 300s.
+///
+/// CC `parseInt(process.env.API_TIMEOUT_MS || '', 10)`, used when truthy. A
+/// negative value then fails the SDK's `validatePositiveInteger`, and one
+/// above 2^31-1 is a 1 ms `setTimeout`; as in `client.rs`, those take the
+/// default here instead (deviation, `ENV_REDESIGN` D9 and §9.2).
 pub fn get_nonstreaming_fallback_timeout_ms() -> u64 {
-    if let Some(override_str) = crate::utils::process_env::var("API_TIMEOUT_MS") {
-        if let Ok(ms) = override_str.parse::<u64>() {
-            if ms > 0 {
-                return ms;
-            }
-        }
+    let override_ms = crate::utils::string_utils::js_parse_int(
+        &crate::utils::process_env::var("API_TIMEOUT_MS").unwrap_or_default(),
+        Some(10),
+    );
+    if (1.0..=f64::from(i32::MAX)).contains(&override_ms) {
+        return override_ms as u64;
     }
     if crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_REMOTE").as_deref(),
@@ -3688,12 +3693,20 @@ fn stream_watchdog_enabled() -> bool {
     )
 }
 
-/// Maps to CC `STREAM_IDLE_TIMEOUT_MS` (`CLAUDE_STREAM_IDLE_TIMEOUT_MS` or 90s).
+/// Maps to CC `STREAM_IDLE_TIMEOUT_MS` (`claude.ts:1877-1878`):
+/// `parseInt(process.env.CLAUDE_STREAM_IDLE_TIMEOUT_MS || '', 10) || 90_000`.
+/// A negative value, or one above 2^31-1, would make CC's `setTimeout` fire
+/// after 1 ms; those take the default here (deviation, `ENV_REDESIGN` D9).
 fn stream_idle_timeout_ms() -> u64 {
-    crate::utils::process_env::var("CLAUDE_STREAM_IDLE_TIMEOUT_MS")
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
-        .unwrap_or(90_000)
+    let parsed = crate::utils::string_utils::js_parse_int(
+        &crate::utils::process_env::var("CLAUDE_STREAM_IDLE_TIMEOUT_MS").unwrap_or_default(),
+        Some(10),
+    );
+    if (1.0..=f64::from(i32::MAX)).contains(&parsed) {
+        parsed as u64
+    } else {
+        90_000
+    }
 }
 
 /// Maps to CC `STALL_THRESHOLD_MS` (30s gap between stream events).
@@ -9014,9 +9027,22 @@ mod tests {
     #[test]
     fn nonstreaming_timeout_override() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("API_TIMEOUT_MS", "60000");
-        assert_eq!(get_nonstreaming_fallback_timeout_ms(), 60_000);
-        crate::utils::process_env::remove("API_TIMEOUT_MS");
+        let _remote = EnvVarGuard::unset("CLAUDE_CODE_REMOTE");
+        // `parseInt` takes the prefix; values CC would fail on (negative) or
+        // time out on at once (above 2^31-1) take the default.
+        for (value, expected) in [
+            ("60000", 60_000),
+            (" 45000ms", 45_000),
+            ("-5", 300_000),
+            ("2147483648", 300_000),
+        ] {
+            let _timeout = EnvVarGuard::set("API_TIMEOUT_MS", value);
+            assert_eq!(
+                get_nonstreaming_fallback_timeout_ms(),
+                expected,
+                "{value:?}"
+            );
+        }
     }
 
     // -- build_system_prompt_blocks --
@@ -9345,15 +9371,18 @@ mod tests {
     #[test]
     fn stream_idle_timeout_defaults_to_90s_like_official() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_STREAM_IDLE_TIMEOUT_MS");
+        let _unset = EnvVarGuard::unset("CLAUDE_STREAM_IDLE_TIMEOUT_MS");
         assert_eq!(stream_idle_timeout_ms(), 90_000);
-        crate::utils::process_env::set("CLAUDE_STREAM_IDLE_TIMEOUT_MS", "45000");
-        assert_eq!(stream_idle_timeout_ms(), 45_000);
-        crate::utils::process_env::set("CLAUDE_STREAM_IDLE_TIMEOUT_MS", "0");
-        assert_eq!(stream_idle_timeout_ms(), 90_000);
-        crate::utils::process_env::set("CLAUDE_STREAM_IDLE_TIMEOUT_MS", "not-a-number");
-        assert_eq!(stream_idle_timeout_ms(), 90_000);
-        crate::utils::process_env::remove("CLAUDE_STREAM_IDLE_TIMEOUT_MS");
+        for (value, expected) in [
+            ("45000", 45_000),
+            ("0", 90_000),
+            ("not-a-number", 90_000),
+            ("\u{feff}45000ms", 45_000),
+            ("-5", 90_000),
+        ] {
+            let _idle = EnvVarGuard::set("CLAUDE_STREAM_IDLE_TIMEOUT_MS", value);
+            assert_eq!(stream_idle_timeout_ms(), expected, "{value:?}");
+        }
     }
 
     #[test]

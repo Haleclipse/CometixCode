@@ -40,12 +40,21 @@ pub use crate::services::mcp::use_manage_mcp_connections::drain_mcp_connection_c
 /// Maps to: CC `DEFAULT_MCP_TOOL_TIMEOUT_MS`.
 pub const DEFAULT_MCP_TOOL_TIMEOUT_MS: u64 = 100_000_000;
 
-/// Maps to: CC `getMcpToolTimeoutMs()`.
-pub fn get_mcp_tool_timeout_ms_from_env(get_env: impl Fn(&str) -> Option<String>) -> u64 {
-    get_env("MCP_TOOL_TIMEOUT")
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_MCP_TOOL_TIMEOUT_MS)
+/// Maps to: CC `client.ts:224-229` `getMcpToolTimeoutMs()`:
+/// `parseInt(process.env.MCP_TOOL_TIMEOUT || '', 10) ||
+/// DEFAULT_MCP_TOOL_TIMEOUT_MS`. A negative value, or one above 2^31-1,
+/// would make CC's `setTimeout` time the call out after 1 ms; those take the
+/// default here (deviation, `ENV_REDESIGN` D9).
+pub fn get_mcp_tool_timeout_ms() -> u64 {
+    let parsed = crate::utils::string_utils::js_parse_int(
+        &crate::utils::process_env::var("MCP_TOOL_TIMEOUT").unwrap_or_default(),
+        Some(10),
+    );
+    if (1.0..=f64::from(i32::MAX)).contains(&parsed) {
+        parsed as u64
+    } else {
+        DEFAULT_MCP_TOOL_TIMEOUT_MS
+    }
 }
 
 /// Maps to: CC `services/mcp/client.ts#areMcpConfigsEqual`.
@@ -1763,29 +1772,56 @@ mod runtime {
         })
     }
 
+    /// Maps to: CC `services/mcp/client.ts:456-458` `getConnectionTimeoutMs`:
+    /// `parseInt(process.env.MCP_TIMEOUT || '', 10) || 30000`. A negative
+    /// value, or one above 2^31-1, would make CC's `setTimeout` fail the
+    /// connection after 1 ms; those take the default here (deviation,
+    /// `ENV_REDESIGN` D9).
     fn connection_timeout_ms() -> u64 {
-        crate::utils::process_env::var("MCP_TIMEOUT")
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(DEFAULT_MCP_CONNECTION_TIMEOUT_MS)
+        let parsed = crate::utils::string_utils::js_parse_int(
+            &crate::utils::process_env::var("MCP_TIMEOUT").unwrap_or_default(),
+            Some(10),
+        );
+        if (1.0..=f64::from(i32::MAX)).contains(&parsed) {
+            parsed as u64
+        } else {
+            DEFAULT_MCP_CONNECTION_TIMEOUT_MS
+        }
     }
 
     /// Maps to: CC `services/mcp/client.ts:552-554`
-    /// `getMcpServerConnectionBatchSize`.
+    /// `getMcpServerConnectionBatchSize`: `parseInt(… || '', 10) || 3`. The
+    /// size goes to `pMap`'s `concurrency` (`client.ts:2218-2224`), which
+    /// throws for anything but an integer from 1 to `Number.MAX_SAFE_INTEGER`
+    /// or `Infinity`, failing the whole batch's connections; a negative or
+    /// unsafe value takes the default here (deviation, `ENV_REDESIGN` D9).
+    /// `Infinity` (a 309-digit value) is unbounded, as in CC.
     pub(super) fn get_mcp_server_connection_batch_size() -> usize {
-        crate::utils::process_env::var("MCP_SERVER_CONNECTION_BATCH_SIZE")
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(3)
+        let parsed = crate::utils::string_utils::js_parse_int(
+            &crate::utils::process_env::var("MCP_SERVER_CONNECTION_BATCH_SIZE").unwrap_or_default(),
+            Some(10),
+        );
+        if (1.0..=9_007_199_254_740_991.0).contains(&parsed) || parsed == f64::INFINITY {
+            parsed as usize
+        } else {
+            3
+        }
     }
 
     /// Maps to: CC `services/mcp/client.ts:556-561`
-    /// `getRemoteMcpServerConnectionBatchSize`.
+    /// `getRemoteMcpServerConnectionBatchSize`: `parseInt(… || '', 10) || 20`,
+    /// with the `pMap` deviation of the local batch size above.
     pub(super) fn get_remote_mcp_server_connection_batch_size() -> usize {
-        crate::utils::process_env::var("MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE")
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(20)
+        let parsed = crate::utils::string_utils::js_parse_int(
+            &crate::utils::process_env::var("MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE")
+                .unwrap_or_default(),
+            Some(10),
+        );
+        if (1.0..=9_007_199_254_740_991.0).contains(&parsed) || parsed == f64::INFINITY {
+            parsed as usize
+        } else {
+            20
+        }
     }
 
     fn is_local_mcp_server(config: &ScopedMcpServerConfig) -> bool {
@@ -3629,9 +3665,7 @@ mod runtime {
         args: Map<String, Value>,
         meta: Option<Map<String, Value>>,
     ) -> anyhow::Result<Value> {
-        let timeout = Duration::from_millis(super::get_mcp_tool_timeout_ms_from_env(|key| {
-            crate::utils::process_env::var(key)
-        }));
+        let timeout = Duration::from_millis(super::get_mcp_tool_timeout_ms());
         let params = call_tool_request_params(tool_name, args, meta);
         let call_result = tokio::time::timeout(timeout, client.peer()?.call_tool(params)).await;
         let result = match call_result {
@@ -4843,26 +4877,42 @@ rl.on('line', line => {
         crate::utils::process_env::set("MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE", "bad");
         assert_eq!(runtime::get_mcp_server_connection_batch_size(), 3);
         assert_eq!(runtime::get_remote_mcp_server_connection_batch_size(), 20);
+
+        // `parseInt` takes the prefix; `pMap` would throw on a negative size.
+        crate::utils::process_env::set("MCP_SERVER_CONNECTION_BATCH_SIZE", " 7 servers");
+        crate::utils::process_env::set("MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE", "-2");
+        assert_eq!(runtime::get_mcp_server_connection_batch_size(), 7);
+        assert_eq!(runtime::get_remote_mcp_server_connection_batch_size(), 20);
+
+        // `pMap` takes `Infinity` but throws on an unsafe finite size.
+        crate::utils::process_env::set("MCP_SERVER_CONNECTION_BATCH_SIZE", "9".repeat(400));
+        crate::utils::process_env::set("MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE", "1e20");
+        assert_eq!(runtime::get_mcp_server_connection_batch_size(), usize::MAX);
+        assert_eq!(runtime::get_remote_mcp_server_connection_batch_size(), 1);
+        crate::utils::process_env::set(
+            "MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE",
+            "100000000000000000000",
+        );
+        assert_eq!(runtime::get_remote_mcp_server_connection_batch_size(), 20);
     }
 
     #[test]
     fn mcp_tool_timeout_env_falls_back_to_official_default() {
-        assert_eq!(
-            get_mcp_tool_timeout_ms_from_env(|_| None),
-            DEFAULT_MCP_TOOL_TIMEOUT_MS
-        );
-        assert_eq!(
-            get_mcp_tool_timeout_ms_from_env(
-                |key| (key == "MCP_TOOL_TIMEOUT").then(|| "42".to_string())
-            ),
-            42
-        );
-        assert_eq!(
-            get_mcp_tool_timeout_ms_from_env(
-                |key| (key == "MCP_TOOL_TIMEOUT").then(|| "0".to_string())
-            ),
-            DEFAULT_MCP_TOOL_TIMEOUT_MS
-        );
+        let _env = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _unset = EnvVarGuard::unset("MCP_TOOL_TIMEOUT");
+        assert_eq!(get_mcp_tool_timeout_ms(), DEFAULT_MCP_TOOL_TIMEOUT_MS);
+        for (value, expected) in [
+            ("42", 42),
+            ("0", DEFAULT_MCP_TOOL_TIMEOUT_MS),
+            ("\u{feff}42ms", 42),
+            ("-42", DEFAULT_MCP_TOOL_TIMEOUT_MS),
+            ("2147483648", DEFAULT_MCP_TOOL_TIMEOUT_MS),
+        ] {
+            let _timeout = EnvVarGuard::set("MCP_TOOL_TIMEOUT", value);
+            assert_eq!(get_mcp_tool_timeout_ms(), expected, "{value:?}");
+        }
     }
 
     #[test]

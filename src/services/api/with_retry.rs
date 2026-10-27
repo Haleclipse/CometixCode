@@ -11,6 +11,7 @@ use crate::utils::fast_mode::{is_fast_mode_cooldown, is_fast_mode_enabled};
 use crate::utils::messages::create_system_api_error_message;
 use crate::utils::model::model::is_non_custom_opus_model;
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::{js_parse_int, js_string_to_number};
 use crate::utils::thinking::ThinkingConfig;
 use std::collections::HashSet;
 use std::fmt;
@@ -565,11 +566,15 @@ fn should_retry(error: &ApiError) -> bool {
 ///
 /// Otherwise: `min(BASE_DELAY_MS * 2^(attempt-1), max_delay_ms) + jitter`.
 ///
-/// Maps to: CC `services/api/withRetry.ts:530-548`
+/// Maps to: CC `services/api/withRetry.ts:530-548`. The header is
+/// `parseInt(retryAfterHeader, 10)` seconds when truthy and not NaN. A
+/// negative delay is 0 here where CC's `setTimeout` waits 1 ms; past `u64` it
+/// saturates.
 pub fn get_retry_delay(attempt: u32, retry_after_header: Option<&str>, max_delay_ms: u64) -> u64 {
-    if let Some(header) = retry_after_header {
-        if let Ok(seconds) = header.parse::<u64>() {
-            return seconds * 1000;
+    if let Some(header) = retry_after_header.truthy() {
+        let seconds = js_parse_int(header, Some(10));
+        if !seconds.is_nan() {
+            return (seconds * 1000.0) as u64;
         }
     }
 
@@ -629,20 +634,25 @@ pub fn parse_max_tokens_context_overflow(error: &ApiError) -> Option<ContextOver
 
     // Example format:
     //   "input length and `max_tokens` exceed context limit: 188059 + 20000 > 200000"
+    // JS `\d` is ASCII digits only.
     let re = regex::Regex::new(
-        r"input length and `max_tokens` exceed context limit: (\d+) \+ (\d+) > (\d+)",
+        r"input length and `max_tokens` exceed context limit: ([0-9]+) \+ ([0-9]+) > ([0-9]+)",
     )
     .ok()?;
     let caps = re.captures(&error.message)?;
 
-    let input_tokens: u64 = caps.get(1)?.as_str().parse().ok()?;
-    let max_tokens: u64 = caps.get(2)?.as_str().parse().ok()?;
-    let context_limit: u64 = caps.get(3)?.as_str().parse().ok()?;
+    let input_tokens = js_parse_int(caps.get(1)?.as_str(), Some(10));
+    let max_tokens = js_parse_int(caps.get(2)?.as_str(), Some(10));
+    let context_limit = js_parse_int(caps.get(3)?.as_str(), Some(10));
+    if input_tokens.is_nan() || max_tokens.is_nan() || context_limit.is_nan() {
+        return None;
+    }
 
+    // Token counts; past u64 they saturate.
     Some(ContextOverflow {
-        input_tokens,
-        max_tokens,
-        context_limit,
+        input_tokens: input_tokens as u64,
+        max_tokens: max_tokens as u64,
+        context_limit: context_limit as u64,
     })
 }
 
@@ -660,11 +670,13 @@ fn get_retry_after(error: &RetryableError) -> Option<String> {
 
 /// Parse retry-after header into milliseconds.
 ///
-/// Maps to: CC `services/api/withRetry.ts:803-812`
+/// Maps to: CC `services/api/withRetry.ts:803-812`: `parseInt(retryAfter, 10)`
+/// seconds when the header is truthy and the result not NaN. A negative
+/// value is 0 here; both are below every threshold it is compared with.
 fn get_retry_after_ms(error: &RetryableError) -> Option<u64> {
-    let header = get_retry_after(error)?;
-    let seconds: u64 = header.parse().ok()?;
-    Some(seconds * 1000)
+    let header = get_retry_after(error).truthy()?;
+    let seconds = js_parse_int(&header, Some(10));
+    (!seconds.is_nan()).then(|| (seconds * 1000.0) as u64)
 }
 
 /// Parse the `anthropic-ratelimit-unified-reset` header to compute how long
@@ -672,8 +684,8 @@ fn get_retry_after_ms(error: &RetryableError) -> Option<u64> {
 ///
 /// Maps to: CC `services/api/withRetry.ts:814-822`
 fn get_rate_limit_reset_delay_ms(error: &ApiError) -> Option<u64> {
-    let reset_header = error.header("anthropic-ratelimit-unified-reset")?;
-    let reset_unix_sec: f64 = reset_header.parse().ok()?;
+    let reset_header = error.header("anthropic-ratelimit-unified-reset").truthy()?;
+    let reset_unix_sec = js_string_to_number(reset_header);
     if !reset_unix_sec.is_finite() {
         return None;
     }
@@ -695,14 +707,20 @@ fn get_rate_limit_reset_delay_ms(error: &ApiError) -> Option<u64> {
 
 /// Read the default maximum number of retries from the environment.
 ///
-/// Falls back to `DEFAULT_MAX_RETRIES` (10) when `CLAUDE_CODE_MAX_RETRIES`
-/// is unset or unparseable.
-///
-/// Maps to: CC `services/api/withRetry.ts:789-794`
+/// Maps to: CC `services/api/withRetry.ts:789-794`: `parseInt(env, 10)` when
+/// `CLAUDE_CODE_MAX_RETRIES` is truthy, else `DEFAULT_MAX_RETRIES` (10). CC
+/// returns NaN or a negative number as it is, and `withRetry`'s
+/// `attempt <= maxRetries + 1` loop (`:189`) then makes no attempt and throws
+/// `CannotRetryError` with no error; those take the default here (deviation,
+/// `ENV_REDESIGN` D9). Past u32 the count saturates.
 pub fn get_default_max_retries() -> u32 {
-    crate::utils::process_env::var("CLAUDE_CODE_MAX_RETRIES")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_MAX_RETRIES)
+    if let Some(value) = crate::utils::process_env::var("CLAUDE_CODE_MAX_RETRIES").truthy() {
+        let parsed = js_parse_int(&value, Some(10));
+        if !parsed.is_nan() && parsed >= 0.0 {
+            return parsed as u32;
+        }
+    }
+    DEFAULT_MAX_RETRIES
 }
 
 /// Resolve the effective max retries from options or environment default.
@@ -1177,8 +1195,18 @@ where
                         .min(PERSISTENT_RESET_CAP_MS);
                     }
                 } else {
-                    delay_ms =
+                    // CC sleeps this delay in one `setTimeout`, which fires
+                    // after 1 ms past 2^31-1; a header delay that large takes
+                    // the backoff instead (deviation, `ENV_REDESIGN` D9). The
+                    // persistent branches above cap at 6 h and sleep in
+                    // chunks, so CC has no overflow there.
+                    let header_delay =
                         get_retry_delay(attempt, retry_after.as_deref(), DEFAULT_MAX_DELAY_MS);
+                    delay_ms = if header_delay <= i32::MAX as u64 {
+                        header_delay
+                    } else {
+                        get_retry_delay(attempt, None, DEFAULT_MAX_DELAY_MS)
+                    };
                 }
 
                 let reported_attempt = if persistent {
@@ -1282,7 +1310,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     // -- BASE_DELAY_MS --
 
@@ -1329,6 +1357,24 @@ mod tests {
         assert!(d >= 500 && d < 700, "fallback delay was {}", d);
     }
 
+    /// `parseInt(retryAfterHeader, 10)`: a prefix counts, a negative delay is
+    /// no wait, and a large one is kept (the persistent branches cap it; the
+    /// other branch applies the `setTimeout` bound itself).
+    #[test]
+    fn get_retry_delay_retry_after_header_is_parse_int() {
+        assert_eq!(
+            get_retry_delay(1, Some(" 7.9s"), DEFAULT_MAX_DELAY_MS),
+            7_000
+        );
+        assert_eq!(get_retry_delay(1, Some("-3"), DEFAULT_MAX_DELAY_MS), 0);
+        assert_eq!(
+            get_retry_delay(1, Some("2147484"), DEFAULT_MAX_DELAY_MS),
+            2_147_484_000
+        );
+        let d = get_retry_delay(1, Some(""), DEFAULT_MAX_DELAY_MS);
+        assert!(d >= 500 && d < 700, "empty header delay was {}", d);
+    }
+
     // -- parse_max_tokens_context_overflow --
 
     #[test]
@@ -1363,6 +1409,19 @@ mod tests {
         let err = ApiError {
             status: Some(400),
             message: "some other error".to_string(),
+            headers: Default::default(),
+            body: None,
+        };
+        assert!(parse_max_tokens_context_overflow(&err).is_none());
+    }
+
+    /// CC's `\d` is ASCII, so Arabic-Indic digits do not match.
+    #[test]
+    fn parse_overflow_needs_ascii_digits() {
+        let err = ApiError {
+            status: Some(400),
+            message: "input length and `max_tokens` exceed context limit: ١٢٣ + 20000 > 200000"
+                .to_string(),
             headers: Default::default(),
             body: None,
         };
@@ -1410,8 +1469,20 @@ mod tests {
     fn default_max_retries_fallback() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         // When env var is not set (which it shouldn't be in tests), default is 10
-        crate::utils::process_env::remove("CLAUDE_CODE_MAX_RETRIES");
+        let _unset = EnvVarGuard::unset("CLAUDE_CODE_MAX_RETRIES");
         assert_eq!(get_default_max_retries(), 10);
+        // `parseInt(env, 10)`; NaN and negatives (no attempt at all in CC)
+        // take the default.
+        for (value, expected) in [
+            ("3", 3),
+            (" 4 retries", 4),
+            ("0", 0),
+            ("abc", 10),
+            ("-1", 10),
+        ] {
+            let _retries = EnvVarGuard::set("CLAUDE_CODE_MAX_RETRIES", value);
+            assert_eq!(get_default_max_retries(), expected, "{value:?}");
+        }
     }
 
     // -- should_retry_529 --

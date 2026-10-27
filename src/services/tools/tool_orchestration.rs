@@ -16,12 +16,17 @@ use crate::types::message::{
 use crate::types::permissions::{PermissionRequest, ToolUseConfirm};
 use std::thread;
 
-/// Maps to: CC `getMaxToolUseConcurrency()`.
+/// Maps to: CC `toolOrchestration.ts:8-12` `getMaxToolUseConcurrency()`:
+/// `parseInt(process.env.CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY || '', 10) ||
+/// 10`. A negative value is truthy there, and `all()` (`generators.ts:51`)
+/// then starts no generator, so the batch's tools never run; it takes the
+/// default here (deviation, `ENV_REDESIGN` D9). Past `usize` it saturates.
 fn get_max_tool_use_concurrency() -> usize {
-    crate::utils::process_env::var("CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(10)
+    let parsed = crate::utils::string_utils::js_parse_int(
+        &crate::utils::process_env::var("CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY").unwrap_or_default(),
+        Some(10),
+    );
+    if parsed > 0.0 { parsed as usize } else { 10 }
 }
 
 /// Event-shaped subset of official `runTools(...)` `MessageUpdate` yields.

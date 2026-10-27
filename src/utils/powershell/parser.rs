@@ -218,13 +218,20 @@ pub struct ParsedPowerShellCommand {
 /// Maps to: CC `parser.ts:207#DEFAULT_PARSE_TIMEOUT_MS`.
 const DEFAULT_PARSE_TIMEOUT_MS: u64 = 5_000;
 
-/// Maps to: CC `parser.ts:208-215#getParseTimeoutMs`.
+/// Maps to: CC `parser.ts:208-215#getParseTimeoutMs`: `parseInt(env, 10)`,
+/// kept when not NaN and above 0. A value above 2^31-1 would make execa's
+/// `setTimeout` kill pwsh after 1 ms; it takes the default here (deviation,
+/// `ENV_REDESIGN` D9).
 fn get_parse_timeout_ms() -> u64 {
-    crate::utils::process_env::var("CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS")
-        .truthy()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|parsed| *parsed > 0)
-        .unwrap_or(DEFAULT_PARSE_TIMEOUT_MS)
+    if let Some(value) =
+        crate::utils::process_env::var("CLAUDE_CODE_PWSH_PARSE_TIMEOUT_MS").truthy()
+    {
+        let parsed = crate::utils::string_utils::js_parse_int(&value, Some(10));
+        if !parsed.is_nan() && parsed > 0.0 && parsed <= f64::from(i32::MAX) {
+            return parsed as u64;
+        }
+    }
+    DEFAULT_PARSE_TIMEOUT_MS
 }
 
 /// Maps to: CC `parser.ts:315-568#PARSE_SCRIPT_BODY`.

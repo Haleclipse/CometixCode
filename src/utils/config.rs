@@ -1437,12 +1437,14 @@ fn create_config_backup(path: &Path) {
     };
 
     backups.sort_by(|left, right| right.0.cmp(&left.0));
-    let should_create_backup = backups
-        .first()
-        .and_then(|(name, _)| name.rsplit('.').next())
-        .and_then(|timestamp| timestamp.parse::<u128>().ok())
-        .map(|timestamp| now.saturating_sub(timestamp) >= MIN_CONFIG_BACKUP_INTERVAL_MS)
-        .unwrap_or(true);
+    // CC `Number(mostRecentBackup.split('.backup.').pop())`, 0 without one.
+    let most_recent_timestamp = backups.first().map_or(0.0, |(name, _)| {
+        crate::utils::string_utils::js_string_to_number(
+            name.split(".backup.").last().unwrap_or_default(),
+        )
+    });
+    let should_create_backup = most_recent_timestamp.is_nan()
+        || now as f64 - most_recent_timestamp >= MIN_CONFIG_BACKUP_INTERVAL_MS as f64;
 
     if should_create_backup {
         let backup_path = backup_dir.join(format!("{backup_prefix}{now}"));
@@ -2228,6 +2230,31 @@ mod tests {
             "CC `randomBytes(32).toString('hex')` is 64 hex chars, got {first}"
         );
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn config_backup_interval_reads_the_timestamp_as_official_number() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = unique_temp_dir("backup-number");
+        fs::create_dir_all(&root).unwrap();
+        let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let config = root.join(".claude.json");
+        fs::write(&config, "{}").unwrap();
+        let backups = get_config_backup_dir();
+        fs::create_dir_all(&backups).unwrap();
+
+        // `Date.now() - Number("Infinity")` is below the interval: no backup.
+        fs::write(backups.join(".claude.json.backup.Infinity"), "{}").unwrap();
+        create_config_backup(&config);
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), 1);
+
+        // NaN backs up (and "x" still sorts above the new numeric name).
+        fs::remove_file(backups.join(".claude.json.backup.Infinity")).unwrap();
+        fs::write(backups.join(".claude.json.backup.x"), "{}").unwrap();
+        create_config_backup(&config);
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), 2);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

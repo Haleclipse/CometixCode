@@ -272,9 +272,11 @@ pub async fn get_anthropic_client(
     // ----- Common client args -----
     // Maps to: CC services/api/client.ts:142-152:
     // `parseInt(process.env.API_TIMEOUT_MS || String(600 * 1000), 10)`.
-    // Node's `setTimeout` treats NaN, zero, negative and over-2^31-1 delays
-    // as 1 ms, so such values time CC's requests out at once; the default is
-    // used instead.
+    // Deviation (ENV_REDESIGN D9): in CC every request then fails. The SDK's
+    // `validatePositiveInteger` throws on NaN and Infinity ("timeout must be
+    // an integer") and on a negative value; zero and finite values past
+    // 2^31-1 reach `setTimeout`, which fires after 1 ms. Such values take the
+    // default here.
     let timeout_ms: u64 = env
         .var("API_TIMEOUT_MS")
         .truthy()

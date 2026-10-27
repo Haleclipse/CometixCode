@@ -107,6 +107,13 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   (`docs/JS_BUILTINS_CONSOLIDATION.md`): the `parseInt` / `Number` call sites
   moved onto `string_utils`, each transcribed from its CC function. It needs
   no harness; run it under Node and Bun and compare the two outputs.
+- `j2b_number_oracle.mjs` does the same for J2b (the whole-string `parseInt`
+  / `parseFloat` / `Number` sites, including the `parseFloat` corpus behind
+  `js_parse_float`). Lines marked `D9` are CC values Cometix replaces with the
+  default. The elicitation lines load zod v4 from `../rebuild/node_modules`
+  (or `CC_REBUILD_ROOT`). The two outputs differ in one line only, `tasks
+  readdir order`: Node's readdir sorts the names (libuv scandir), Bun's
+  returns directory order; the Rust port follows Node.
 
 ## Harness
 

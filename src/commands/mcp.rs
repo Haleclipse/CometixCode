@@ -151,15 +151,21 @@ fn update_user_xaa_idp(
     write_user_settings_value(&value)
 }
 
+/// Maps to: CC `commands/mcp/xaaIdpCommand.ts:76-85`: `parseInt(..., 10)` when
+/// the option is truthy, then `Number.isInteger` and `> 0`. Representation
+/// deviation: the port is a `u16`, so a value above 65535, which CC writes to
+/// settings and later fails to listen on, gets the same error here.
 fn parse_callback_port(args: &[String]) -> anyhow::Result<Option<u16>> {
-    let Some(raw) = option_value(args, "--callback-port") else {
+    let Some(raw) = option_value(args, "--callback-port").truthy() else {
         return Ok(None);
     };
-    raw.parse::<u16>()
-        .ok()
-        .filter(|port| *port > 0)
-        .map(Some)
-        .ok_or_else(|| cli_error("Error: --callback-port must be a positive integer"))
+    let port = crate::utils::string_utils::js_parse_int(&raw, Some(10));
+    if !port.is_finite() || port <= 0.0 || port > f64::from(u16::MAX) {
+        return Err(cli_error(
+            "Error: --callback-port must be a positive integer",
+        ));
+    }
+    Ok(Some(port as u16))
 }
 
 fn format_iso_millis(ms: i64) -> String {
@@ -585,6 +591,25 @@ mod tests {
             error.to_string().contains("must use https://"),
             "error={error}"
         );
+    }
+
+    #[test]
+    fn callback_port_is_official_parse_int() {
+        let parse = |value: &str| {
+            parse_callback_port(&["--callback-port".to_string(), value.to_string()])
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(parse(" 8080abc"), Ok(Some(8080)));
+        assert_eq!(parse("+9000"), Ok(Some(9000)));
+        assert_eq!(parse(""), Ok(None));
+        for rejected in ["0", "-1", "abc", "70000"] {
+            assert!(
+                parse(rejected)
+                    .unwrap_err()
+                    .contains("must be a positive integer"),
+                "{rejected}"
+            );
+        }
     }
 
     #[test]

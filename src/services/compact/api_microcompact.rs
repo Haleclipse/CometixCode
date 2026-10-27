@@ -9,6 +9,7 @@ use crate::tools::grep_tool::prompt::GREP_TOOL_NAME;
 use crate::tools::notebook_edit_tool::constants::NOTEBOOK_EDIT_TOOL_NAME;
 use crate::tools::web_fetch_tool::prompt::WEB_FETCH_TOOL_NAME;
 use crate::tools::web_search_tool::prompt::WEB_SEARCH_TOOL_NAME;
+use crate::utils::process_env::JsTruthy;
 use crate::utils::shell::shell_tool_utils::SHELL_TOOL_NAMES;
 use serde_json::Value as JsonValue;
 
@@ -87,13 +88,31 @@ pub fn get_api_context_management(
         };
     }
 
+    // CC `apiMicrocompact.ts:105-110`: `parseInt(env)` with no radix when the
+    // variable is truthy (so `0x` is hexadecimal), NaN kept.
     let trigger_threshold = crate::utils::process_env::var("API_MAX_INPUT_TOKENS")
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_MAX_INPUT_TOKENS);
+        .truthy()
+        .map_or(DEFAULT_MAX_INPUT_TOKENS as f64, |value| {
+            crate::utils::string_utils::js_parse_int(&value, None)
+        });
     let keep_target = crate::utils::process_env::var("API_TARGET_INPUT_TOKENS")
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_TARGET_INPUT_TOKENS);
-    let clear_at_least = trigger_threshold - keep_target;
+        .truthy()
+        .map_or(DEFAULT_TARGET_INPUT_TOKENS as f64, |value| {
+            crate::utils::string_utils::js_parse_int(&value, None)
+        });
+    // The values go into the request body as `JSON.stringify` writes the
+    // Numbers: NaN and the infinities as null, integers without a fraction.
+    let json_number = |value: f64| -> serde_json::Value {
+        if !value.is_finite() {
+            serde_json::Value::Null
+        } else if value.abs() < 9_223_372_036_854_775_807.0 {
+            serde_json::Value::from(value as i64)
+        } else {
+            serde_json::Value::from(value)
+        }
+    };
+    let clear_at_least = json_number(trigger_threshold - keep_target);
+    let trigger_threshold = json_number(trigger_threshold);
 
     if use_clear_tool_results {
         edits.push(serde_json::json!({
@@ -122,7 +141,7 @@ pub fn get_api_context_management(
 #[cfg(all(test, feature = "anthropic_internal"))]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
     fn get_api_context_management_tool_clearing_matches_official_env_shape() {
@@ -166,5 +185,28 @@ mod tests {
         crate::utils::process_env::remove("USE_API_CLEAR_TOOL_USES");
         crate::utils::process_env::remove("API_MAX_INPUT_TOKENS");
         crate::utils::process_env::remove("API_TARGET_INPUT_TOKENS");
+    }
+
+    /// `parseInt(env)` with no radix reads `0x` as hexadecimal, and NaN goes
+    /// into the body as `null`, as `JSON.stringify` writes it.
+    #[test]
+    fn tool_clearing_thresholds_are_parse_int_without_radix() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _results = EnvVarGuard::set("USE_API_CLEAR_TOOL_RESULTS", "1");
+        let _uses = EnvVarGuard::unset("USE_API_CLEAR_TOOL_USES");
+        let _max = EnvVarGuard::set("API_MAX_INPUT_TOKENS", "0x100");
+        let _target = EnvVarGuard::set("API_TARGET_INPUT_TOKENS", "tokens");
+
+        let context_management = get_api_context_management(false, false, false)
+            .expect("tool clearing env should produce context management");
+        let edits = context_management["edits"].as_array().expect("edits array");
+        assert_eq!(
+            edits[0]["trigger"],
+            serde_json::json!({ "type": "input_tokens", "value": 256 })
+        );
+        assert_eq!(
+            edits[0]["clear_at_least"],
+            serde_json::json!({ "type": "input_tokens", "value": null })
+        );
     }
 }

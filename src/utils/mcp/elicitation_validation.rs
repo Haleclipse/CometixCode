@@ -276,10 +276,16 @@ pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> Validat
         Some("number") | Some("integer") => {
             let is_integer_schema = schema_type(schema) == Some("integer");
             let range_msg = number_range_message(schema, is_integer_schema);
-            let Ok(parsed) = string_value.parse::<f64>() else {
+            // CC `:200-216`, zod v4: `z.coerce.number()` is `Number(value)`
+            // and then rejects NaN and the infinities; `.int()` takes a safe
+            // integer only.
+            let parsed = crate::utils::string_utils::js_string_to_number(string_value);
+            if !parsed.is_finite() {
                 return ValidationResult::invalid(range_msg);
-            };
-            if is_integer_schema && parsed.fract() != 0.0 {
+            }
+            if is_integer_schema
+                && (parsed.fract() != 0.0 || parsed.abs() > 9_007_199_254_740_991.0)
+            {
                 return ValidationResult::invalid(range_msg);
             }
             if schema
@@ -473,6 +479,26 @@ mod tests {
         assert_eq!(
             validate_elicitation_input("2", &integer),
             ValidationResult::valid(serde_json::json!(2))
+        );
+
+        // `Number(value)` then zod v4: NaN and the infinities fail, `0x`
+        // counts, and `.int()` stops at the safe integers.
+        let number = serde_json::json!({ "type": "number" });
+        for input in ["nan", "Infinity", "1_0"] {
+            assert_eq!(
+                validate_elicitation_input(input, &number),
+                ValidationResult::invalid("Must be a number"),
+                "{input:?}"
+            );
+        }
+        let integer = serde_json::json!({ "type": "integer" });
+        assert_eq!(
+            validate_elicitation_input("0x10", &integer),
+            ValidationResult::valid(serde_json::json!(16))
+        );
+        assert_eq!(
+            validate_elicitation_input("9007199254740992", &integer),
+            ValidationResult::invalid("Must be an integer")
         );
     }
 

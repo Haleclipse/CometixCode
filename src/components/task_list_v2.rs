@@ -6,6 +6,7 @@
 //! sorting, truncation, hidden-summary, and row rendering semantics.
 
 use crate::constants::figures;
+use crate::utils::string_utils::js_parse_int;
 use crate::utils::tasks::is_todo_v2_enabled;
 use crate::utils::theme::Theme;
 use crate::utils::truncate::truncate_to_width;
@@ -76,12 +77,20 @@ pub struct TaskListV2Props {
     pub data: TaskListV2PropsData,
 }
 
-/// Maps to: CC `TaskListV2.tsx#byIdAsc`.
+/// Maps to: CC `TaskListV2.tsx:27-34#byIdAsc`: `parseInt(id, 10)` on both,
+/// `aNum - bNum` when neither is NaN, else `localeCompare`. Mixing the two is
+/// not a total order, so callers sort through `js_sort::sort_by`.
 pub fn task_list_v2_by_id_asc(a: &TaskV2, b: &TaskV2) -> std::cmp::Ordering {
-    match (a.id.parse::<i64>(), b.id.parse::<i64>()) {
-        (Ok(a_num), Ok(b_num)) => a_num.cmp(&b_num),
-        _ => a.id.cmp(&b.id),
+    let a_num = js_parse_int(&a.id, Some(10));
+    let b_num = js_parse_int(&b.id, Some(10));
+    if !a_num.is_nan() && !b_num.is_nan() {
+        // The sign of `aNum - bNum`; `Infinity - Infinity` is NaN, which
+        // `sort` takes as 0.
+        return a_num
+            .partial_cmp(&b_num)
+            .unwrap_or(std::cmp::Ordering::Equal);
     }
+    crate::tools::grep_tool::javascript_locale_compare(&a.id, &b.id)
 }
 
 /// Maps to: CC `TaskListV2.tsx` `maxDisplay` calculation.
@@ -125,7 +134,7 @@ pub struct TaskListV2Visibility {
 }
 
 fn sorted_by_id(mut tasks: Vec<TaskV2>) -> Vec<TaskV2> {
-    tasks.sort_by(task_list_v2_by_id_asc);
+    crate::utils::js_sort::sort_by(&mut tasks, task_list_v2_by_id_asc);
     tasks
 }
 
@@ -170,7 +179,7 @@ pub fn task_list_v2_visible_tasks(
             .filter(|task| task.status != TaskStatusV2::Completed)
             .map(|task| task.id.clone())
             .collect::<HashSet<_>>();
-        pending.sort_by(|a, b| {
+        crate::utils::js_sort::sort_by(&mut pending, |a, b| {
             let a_blocked = a.blocked_by.iter().any(|id| unresolved.contains(id));
             let b_blocked = b.blocked_by.iter().any(|id| unresolved.contains(id));
             if a_blocked != b_blocked {
@@ -256,11 +265,13 @@ fn open_blockers(task: &TaskV2, unresolved_ids: &HashSet<String>) -> Vec<String>
         .collect()
 }
 
-fn blocker_sort_key(id: &str) -> (bool, i64, &str) {
-    match id.parse::<i64>() {
-        Ok(n) => (false, n, id),
-        Err(_) => (true, 0, id),
-    }
+/// CC `TaskListV2.tsx:344` `(a, b) => parseInt(a, 10) - parseInt(b, 10)`:
+/// a NaN difference is 0 to `sort`, so a non-numeric id ties with every id.
+fn compare_blocker_ids(a: &String, b: &String) -> std::cmp::Ordering {
+    let difference = js_parse_int(a, Some(10)) - js_parse_int(b, Some(10));
+    difference
+        .partial_cmp(&0.0)
+        .unwrap_or(std::cmp::Ordering::Equal)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,7 +311,7 @@ pub fn task_list_v2_row_display(
     let max_subject_width = 15.max(columns.saturating_sub(15 + owner_width));
     let subject = truncate_to_width(&task.subject, max_subject_width);
     let mut blockers = open_blockers.to_vec();
-    blockers.sort_by(|a, b| blocker_sort_key(a).cmp(&blocker_sort_key(b)));
+    crate::utils::js_sort::sort_by(&mut blockers, compare_blocker_ids);
     let blocked_text = (!blockers.is_empty()).then(|| {
         format!(
             " {} blocked by {}",
@@ -476,10 +487,21 @@ mod tests {
             task("2", TaskStatusV2::Pending),
             task("a", TaskStatusV2::Pending),
         ];
-        tasks.sort_by(task_list_v2_by_id_asc);
+        crate::utils::js_sort::sort_by(&mut tasks, task_list_v2_by_id_asc);
         assert_eq!(
             tasks.into_iter().map(|t| t.id).collect::<Vec<_>>(),
             vec!["2", "10", "a"]
+        );
+        // `parseInt` takes a prefix: "3b" is 3 and "3a" ties with it.
+        let mut tasks = vec![
+            task("3b", TaskStatusV2::Pending),
+            task("12", TaskStatusV2::Pending),
+            task("3a", TaskStatusV2::Pending),
+        ];
+        crate::utils::js_sort::sort_by(&mut tasks, task_list_v2_by_id_asc);
+        assert_eq!(
+            tasks.into_iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec!["3b", "3a", "12"]
         );
     }
 

@@ -9,8 +9,10 @@ use std::sync::{LazyLock, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::{JsTrim, js_parse_int};
 #[cfg(test)]
 use crate::utils::test_env::{EnvVarGuard, TestStateLock};
+use crate::utils::zod::javascript_number_to_string;
 
 const HIGH_WATER_MARK_FILE: &str = ".highwatermark";
 
@@ -85,33 +87,47 @@ fn high_water_mark_path(task_list_id: &str) -> std::path::PathBuf {
     get_tasks_dir(task_list_id).join(HIGH_WATER_MARK_FILE)
 }
 
-fn read_high_water_mark(task_list_id: &str) -> u64 {
-    std::fs::read_to_string(high_water_mark_path(task_list_id))
-        .ok()
-        .and_then(|content| content.trim().parse::<u64>().ok())
-        .unwrap_or(0)
-}
-
-fn write_high_water_mark(task_list_id: &str, value: u64) -> std::io::Result<()> {
-    ensure_tasks_dir(task_list_id)?;
-    std::fs::write(high_water_mark_path(task_list_id), value.to_string())
-}
-
-fn find_highest_task_id_from_files(task_list_id: &str) -> u64 {
-    let Ok(entries) = std::fs::read_dir(get_tasks_dir(task_list_id)) else {
-        return 0;
+/// Maps to: CC `utils/tasks.ts#readHighWaterMark`.
+fn read_high_water_mark(task_list_id: &str) -> f64 {
+    let Ok(content) = std::fs::read_to_string(high_water_mark_path(task_list_id)) else {
+        return 0.0;
     };
-    entries
+    let value = js_parse_int(content.js_trim(), Some(10));
+    if value.is_nan() { 0.0 } else { value }
+}
+
+/// Maps to: CC `utils/tasks.ts#writeHighWaterMark`.
+fn write_high_water_mark(task_list_id: &str, value: f64) -> std::io::Result<()> {
+    ensure_tasks_dir(task_list_id)?;
+    std::fs::write(
+        high_water_mark_path(task_list_id),
+        javascript_number_to_string(value),
+    )
+}
+
+/// Maps to: CC `utils/tasks.ts#findHighestTaskIdFromFiles`.
+fn find_highest_task_id_from_files(task_list_id: &str) -> f64 {
+    let Ok(entries) = std::fs::read_dir(get_tasks_dir(task_list_id)) else {
+        return 0.0;
+    };
+    let mut highest = 0.0;
+    for file in entries
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".json") && !name.starts_with('.'))
-        .filter_map(|name| name.trim_end_matches(".json").parse::<u64>().ok())
-        .max()
-        .unwrap_or(0)
+    {
+        if !file.ends_with(".json") {
+            continue;
+        }
+        let task_id = js_parse_int(&file.replacen(".json", "", 1), Some(10));
+        if !task_id.is_nan() && task_id > highest {
+            highest = task_id;
+        }
+    }
+    highest
 }
 
 /// Maps to: CC `utils/tasks.ts#findHighestTaskId`.
-fn find_highest_task_id(task_list_id: &str) -> u64 {
+fn find_highest_task_id(task_list_id: &str) -> f64 {
     find_highest_task_id_from_files(task_list_id).max(read_high_water_mark(task_list_id))
 }
 
@@ -128,9 +144,11 @@ pub fn reset_task_list(task_list_id: &str) -> std::io::Result<()> {
     let _guard = TASK_LIST_LOCK.lock().unwrap();
     ensure_tasks_dir(task_list_id)?;
     let current_highest = find_highest_task_id_from_files(task_list_id);
-    let existing_mark = read_high_water_mark(task_list_id);
-    if current_highest > existing_mark {
-        write_high_water_mark(task_list_id, current_highest)?;
+    if current_highest > 0.0 {
+        let existing_mark = read_high_water_mark(task_list_id);
+        if current_highest > existing_mark {
+            write_high_water_mark(task_list_id, current_highest)?;
+        }
     }
     if let Ok(entries) = std::fs::read_dir(get_tasks_dir(task_list_id)) {
         for entry in entries.flatten() {
@@ -202,7 +220,7 @@ pub(crate) struct NewTaskData {
 pub(crate) fn create_task(task_list_id: &str, data: NewTaskData) -> std::io::Result<String> {
     let _guard = TASK_LIST_LOCK.lock().unwrap();
     ensure_tasks_dir(task_list_id)?;
-    let id = (find_highest_task_id(task_list_id) + 1).to_string();
+    let id = javascript_number_to_string(find_highest_task_id(task_list_id) + 1.0);
     let task = TaskRecord {
         id: id.clone(),
         subject: data.subject,
@@ -241,32 +259,27 @@ pub(crate) fn list_tasks(task_list_id: &str) -> Vec<TaskRecord> {
     let Ok(entries) = std::fs::read_dir(get_tasks_dir(task_list_id)) else {
         return Vec::new();
     };
-    let mut tasks = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !name.ends_with(".json") || name.starts_with('.') {
-            continue;
-        }
-        let id = name.trim_end_matches(".json");
-        if let Some(task) = get_task(task_list_id, id) {
-            tasks.push(task);
-        }
-    }
-    tasks.sort_by(|a, b| {
-        a.id.parse::<u64>()
-            .unwrap_or(0)
-            .cmp(&b.id.parse::<u64>().unwrap_or(0))
-    });
-    tasks
+    // CC's `readdir` order under Node: libuv's scandir sorts the names, so
+    // "10.json" comes before "2.json". (Bun returns directory order; this
+    // follows Node.)
+    let mut files = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+        .iter()
+        .filter(|file| file.ends_with(".json"))
+        .filter_map(|file| get_task(task_list_id, &file.replacen(".json", "", 1)))
+        .collect()
 }
 
 /// Maps to: CC `utils/tasks.ts#deleteTask`.
 pub(crate) fn delete_task(task_list_id: &str, task_id: &str) -> bool {
     let _guard = TASK_LIST_LOCK.lock().unwrap();
     let path = get_task_path(task_list_id, task_id);
-    if let Ok(numeric_id) = task_id.parse::<u64>() {
+    let numeric_id = js_parse_int(task_id, Some(10));
+    if !numeric_id.is_nan() {
         let current_mark = read_high_water_mark(task_list_id);
         if numeric_id > current_mark {
             let _ = write_high_water_mark(task_list_id, numeric_id);
@@ -544,7 +557,8 @@ impl TaskToolStoreCompatInner {
         let list_id = get_task_list_id();
         let _ = ensure_tasks_dir(&list_id);
         let _ = write_task(&list_id, &task);
-        if let Ok(numeric) = task.id.parse::<u64>() {
+        let numeric = js_parse_int(&task.id, Some(10));
+        if !numeric.is_nan() {
             let mark = read_high_water_mark(&list_id);
             if numeric > mark {
                 let _ = write_high_water_mark(&list_id, numeric);
@@ -702,6 +716,56 @@ mod tests {
             "9"
         );
         assert!(list_tasks(task_list_id).is_empty());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn task_ids_and_order_follow_official_parse_int_and_readdir() {
+        let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-task-ids-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let task_list_id = "ids";
+        let new_task = || NewTaskData {
+            subject: "Task".to_string(),
+            description: String::new(),
+            active_form: None,
+            status: "pending".to_string(),
+            owner: None,
+            blocks: Vec::new(),
+            blocked_by: Vec::new(),
+            metadata: None,
+        };
+        for _ in 0..11 {
+            create_task(task_list_id, new_task()).unwrap();
+        }
+        // Names sorted as strings, as Node's readdir returns them.
+        let ids = list_tasks(task_list_id)
+            .into_iter()
+            .map(|task| task.id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            ["1", "10", "11", "2", "3", "4", "5", "6", "7", "8", "9"]
+        );
+
+        // `parseInt(content.trim(), 10)`: BOM trimmed, trailing junk ignored.
+        let dir = get_tasks_dir(task_list_id);
+        std::fs::write(dir.join(HIGH_WATER_MARK_FILE), "\u{feff} 40abc\n").unwrap();
+        assert_eq!(create_task(task_list_id, new_task()).unwrap(), "41");
+        std::fs::write(dir.join("57abc.json"), "{}").unwrap();
+        assert_eq!(create_task(task_list_id, new_task()).unwrap(), "58");
+
+        // The mark moves before the (failing) unlink of a missing file.
+        assert!(!delete_task(task_list_id, "70x"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(HIGH_WATER_MARK_FILE)).unwrap(),
+            "70"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

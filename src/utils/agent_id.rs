@@ -29,8 +29,18 @@ pub fn parse_request_id(request_id: &str) -> Option<(String, u64, String)> {
     let agent_id = &request_id[at_index + 1..];
     let dash_index = prefix.rfind('-')?;
     let request_type = &prefix[..dash_index];
-    let timestamp = prefix[dash_index + 1..].parse::<u64>().ok()?;
-    Some((request_type.to_string(), timestamp, agent_id.to_string()))
+    // CC `parseInt(timestampStr, 10)` + `isNaN`. Text after the last dash
+    // holds no `-`, so the value is never negative; past u64 (or Infinity) it
+    // saturates.
+    let timestamp = crate::utils::string_utils::js_parse_int(&prefix[dash_index + 1..], Some(10));
+    if timestamp.is_nan() {
+        return None;
+    }
+    Some((
+        request_type.to_string(),
+        timestamp as u64,
+        agent_id.to_string(),
+    ))
 }
 
 #[cfg(test)]
@@ -60,5 +70,9 @@ mod tests {
         assert!(super::generate_request_id("plan", "agent@team").starts_with("plan-"));
         assert_eq!(super::parse_request_id("shutdown@agent@team"), None);
         assert_eq!(super::parse_request_id("shutdown-not-a-number@agent"), None);
+        assert_eq!(
+            super::parse_request_id("plan- 42ms@agent"),
+            Some(("plan".to_string(), 42, "agent".to_string()))
+        );
     }
 }

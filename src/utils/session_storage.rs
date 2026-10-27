@@ -67,7 +67,8 @@
 //! CC's synchronous rename/materialize/cleanup helpers are serialized by that
 //! same owner before writing inline.
 
-use crate::utils::string_utils::JsTrim;
+use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::{JsTrim, js_parse_int};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1805,9 +1806,31 @@ fn read_lite_metadata(path: &Path, file_size: u64) -> LiteMetadata {
         .or_else(|| extract_json_string_field(&head, "gitBranch"));
     result.pr_url = extract_last_json_string_field(&tail, "prUrl");
     result.pr_repository = extract_last_json_string_field(&tail, "prRepository");
-    result.pr_number = extract_last_json_string_field(&tail, "prNumber")
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .or_else(|| extract_last_json_number_field(&tail, "prNumber"));
+    // CC `sessionStorage.ts:4782-4797`. A string field is `parseInt(…, 10)
+    // || undefined`; failing that, the 14 UTF-16 units after the last
+    // `"prNumber":` are trimmed and `parseInt`ed, kept when `> 0`. A number
+    // past u64 saturates.
+    let pr_number_from_string = extract_last_json_string_field(&tail, "prNumber")
+        .truthy()
+        .map(|value| js_parse_int(&value, Some(10)))
+        .filter(|number| !number.is_nan() && *number != 0.0);
+    result.pr_number = match pr_number_from_string {
+        // CC keeps a negative one and skips the fallback; the integer PR
+        // number cannot hold it, so it is unset.
+        Some(number) => (number > 0.0).then_some(number as u64),
+        None => tail.rfind("\"prNumber\":").and_then(|index| {
+            let mut units = 0;
+            let after_colon = tail[index + "\"prNumber\":".len()..]
+                .chars()
+                .take_while(|ch| {
+                    units += ch.len_utf16();
+                    units <= 14
+                })
+                .collect::<String>();
+            let number = js_parse_int(after_colon.js_trim(), Some(10));
+            (number > 0.0).then_some(number as u64)
+        }),
+    };
 
     if result.first_prompt.is_empty() && result.custom_title.is_none() {
         result.first_prompt = "(session)".to_string();
@@ -1956,43 +1979,41 @@ fn should_skip_first_prompt_text(text: &str) -> bool {
     false
 }
 
+/// Maps to: CC `utils/sessionStoragePortable.ts:53-76` `extractJsonStringField`.
+/// The patterns are tried in turn: the first terminated `"key":"` match wins
+/// over an earlier `"key": "` one.
 fn extract_json_string_field(text: &str, key: &str) -> Option<String> {
-    find_json_string_field_at_or_after(text, key, 0).map(|(_, value)| value)
+    for pattern in [format!("\"{key}\":\""), format!("\"{key}\": \"")] {
+        let Some(idx) = text.find(&pattern) else {
+            continue;
+        };
+        let value_start = idx + pattern.len();
+        if let Some(value_end) = json_string_end(text, value_start) {
+            return Some(unescape_json_string(&text[value_start..value_end]));
+        }
+    }
+    None
 }
 
+/// Maps to: CC `utils/sessionStoragePortable.ts:82-111`
+/// `extractLastJsonStringField`. Each pattern is scanned in turn, resuming
+/// after the closing quote, and the last value set wins, so any terminated
+/// `"key": "` match beats a later `"key":"` one.
 fn extract_last_json_string_field(text: &str, key: &str) -> Option<String> {
-    let mut best: Option<(usize, String)> = None;
-    let mut search_from = 0usize;
-    while let Some((idx, value)) = find_json_string_field_at_or_after(text, key, search_from) {
-        search_from = idx.saturating_add(1);
-        if best.as_ref().is_none_or(|(best_idx, _)| idx >= *best_idx) {
-            best = Some((idx, value));
+    let mut last_value = None;
+    for pattern in [format!("\"{key}\":\""), format!("\"{key}\": \"")] {
+        let mut search_from = 0;
+        while let Some(relative_idx) = text.get(search_from..).and_then(|rest| rest.find(&pattern))
+        {
+            let value_start = search_from + relative_idx + pattern.len();
+            let Some(value_end) = json_string_end(text, value_start) else {
+                break;
+            };
+            last_value = Some(unescape_json_string(&text[value_start..value_end]));
+            search_from = value_end + 1;
         }
     }
-    best.map(|(_, value)| value)
-}
-
-fn find_json_string_field_at_or_after(
-    text: &str,
-    key: &str,
-    from: usize,
-) -> Option<(usize, String)> {
-    let patterns = [format!("\"{key}\":\""), format!("\"{key}\": \"")];
-    let mut best: Option<(usize, usize)> = None;
-    for pattern in &patterns {
-        if let Some(relative_idx) = text.get(from..)?.find(pattern) {
-            let idx = from + relative_idx;
-            let value_start = idx + pattern.len();
-            if best.as_ref().is_none_or(|(best_idx, _)| idx < *best_idx) {
-                best = Some((idx, value_start));
-            }
-        }
-    }
-
-    let (idx, value_start) = best?;
-    let value_end = json_string_end(text, value_start)?;
-    let raw = &text[value_start..value_end];
-    Some((idx, unescape_json_string(raw)))
+    last_value
 }
 
 fn json_string_end(text: &str, value_start: usize) -> Option<usize> {
@@ -2052,35 +2073,6 @@ fn extract_json_string_field_prefix(text: &str, key: &str, max_chars: usize) -> 
         }
     }
     None
-}
-
-fn extract_last_json_number_field(text: &str, key: &str) -> Option<u64> {
-    let patterns = [format!("\"{key}\":"), format!("\"{key}\": ")];
-    let mut best_idx = None;
-    let mut value_start = 0usize;
-    for pattern in &patterns {
-        let mut search_from = 0usize;
-        while let Some(relative_idx) = text.get(search_from..)?.find(pattern) {
-            let idx = search_from + relative_idx;
-            if best_idx.is_none_or(|best| idx >= best) {
-                best_idx = Some(idx);
-                value_start = idx + pattern.len();
-            }
-            search_from = idx.saturating_add(1);
-        }
-    }
-
-    let mut digits = String::new();
-    for ch in text.get(value_start..)?.trim_start().chars() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-        } else {
-            break;
-        }
-    }
-    (!digits.is_empty())
-        .then(|| digits.parse::<u64>().ok())
-        .flatten()
 }
 
 fn truncate_prompt_text(text: &str, max_chars: usize) -> String {
@@ -8272,6 +8264,60 @@ mod tests {
         assert_eq!(meta.pr_number, Some(42));
         assert_eq!(meta.pr_url.as_deref(), Some("https://example.test/pr/42"));
         assert_eq!(meta.pr_repository.as_deref(), Some("owner/repo"));
+    }
+
+    /// CC `sessionStorage.ts:4785-4797`: a string `prNumber` is
+    /// `parseInt(…, 10) || undefined`, and only a falsy result falls back to
+    /// the text after the last `"prNumber":`.
+    #[test]
+    fn lite_metadata_pr_number_follows_official_parse_int_branches() {
+        let pr_number = |lines: &[&str]| {
+            let path = temp_jsonl_path("lite-pr-number");
+            write_lines(&path, lines.iter().map(|line| line.to_string()).collect());
+            let meta = read_lite_metadata(&path, fs::metadata(&path).unwrap().len());
+            fs::remove_file(&path).ok();
+            meta.pr_number
+        };
+        assert_eq!(pr_number(&[r#"{"prNumber":" 77abc"}"#]), Some(77));
+        // The string's 0 is falsy: the fallback reads `"0"`, which is NaN.
+        assert_eq!(pr_number(&[r#"{"prNumber":"0"}"#]), None);
+        assert_eq!(
+            pr_number(&[r#"{"prNumber":"x"}"#, r#"{"prNumber":  42}"#]),
+            Some(42)
+        );
+        // -5 is truthy in CC, so the later 42 is never read.
+        assert_eq!(
+            pr_number(&[r#"{"prNumber":"-5"}"#, r#"{"prNumber":42}"#]),
+            None
+        );
+    }
+
+    /// CC `sessionStoragePortable.ts:53-111` scans `"key":"` before
+    /// `"key": "`, so the spaced form decides when both occur, wherever they
+    /// sit. Expected values from Node and Bun.
+    #[test]
+    fn json_string_field_extractors_scan_pattern_by_pattern() {
+        let text = r#"{"tag": "5"} {"tag":"7"} {"tag":"8"}"#;
+        assert_eq!(
+            extract_last_json_string_field(text, "tag").as_deref(),
+            Some("5")
+        );
+        assert_eq!(extract_json_string_field(text, "tag").as_deref(), Some("7"));
+        let text = r#"{"tag": "5"} {"tag": "6"} {"tag":"7"}"#;
+        assert_eq!(
+            extract_last_json_string_field(text, "tag").as_deref(),
+            Some("6")
+        );
+        // An unterminated value ends that pattern's scan.
+        let text = r#"{"tag":"a"} {"tag":"b"#;
+        assert_eq!(
+            extract_last_json_string_field(text, "tag").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            extract_last_json_string_field(r#"{"tag":"a\"b"}"#, "tag").as_deref(),
+            Some("a\"b")
+        );
     }
 
     #[test]

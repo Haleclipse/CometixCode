@@ -360,6 +360,66 @@ pub fn js_string_to_number(s: &str) -> f64 {
     s.parse::<f64>().unwrap_or(f64::NAN)
 }
 
+/// L1 (`JS number parsing`). Maps to: ECMAScript `parseFloat(string)`
+/// (ECMA-262 §19.2.4), a language built-in with no CC file; this function is
+/// its Rust representation. CC's `parseFloat(x)` is `js_parse_float(x)`; NaN
+/// stays NaN.
+///
+/// Leading JS whitespace is skipped, then the longest prefix that is a
+/// StrDecimalLiteral is taken and the rest ignored: an optional sign, then
+/// `Infinity`, or digits with an optional fraction (`1.`, `.5`) and an
+/// optional exponent that counts only with at least one digit (`1e` is 1).
+/// There are no `0x`/`0o`/`0b` prefixes (`0x10` is 0) or numeric separators
+/// (`1_000` is 1). No such prefix gives NaN. The value is rounded once to the
+/// nearest Number, so `-0` stays negative.
+pub fn js_parse_float(s: &str) -> f64 {
+    let s = s.js_trim_start();
+    let bytes = s.as_bytes();
+    let mut index = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    if s[index..].starts_with("Infinity") {
+        return if bytes.first() == Some(&b'-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let integer_start = index;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    let mut has_digit = index > integer_start;
+    if bytes.get(index) == Some(&b'.') {
+        let fraction_start = index + 1;
+        let mut end = fraction_start;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if has_digit || end > fraction_start {
+            has_digit = true;
+            index = end;
+        }
+    }
+    if !has_digit {
+        return f64::NAN;
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        let mut end = index + 1;
+        if matches!(bytes.get(end), Some(b'+' | b'-')) {
+            end += 1;
+        }
+        let exponent_start = end;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end > exponent_start {
+            index = end;
+        }
+    }
+    // The prefix is a decimal literal within `f64::from_str`'s grammar, which
+    // rounds correctly and overflows to infinity.
+    s[..index].parse::<f64>().unwrap_or(f64::NAN)
+}
+
 /// ECMA-262 "the Number value for x" (§6.1.6.1) when x is the integer that
 /// `digits` denote in a power-of-two `radix`: the integer is taken exactly
 /// and rounded once, ties to even. `digits` holds radix digits only.
@@ -625,6 +685,65 @@ mod tests {
         assert_eq!(
             javascript_number_to_string(js_string_to_number(&format!("0x1{}", "0".repeat(270)))),
             "Infinity"
+        );
+    }
+
+    /// Expected values from `parseFloat` under Node v24.12.0 and Bun 1.4.2,
+    /// which agree on every case.
+    #[test]
+    fn js_parse_float_matches_official_results() {
+        let cases = [
+            ("", "NaN"),
+            (" ", "NaN"),
+            ("1", "1"),
+            ("  1.5", "1.5"),
+            ("\u{feff}\u{b}2.5", "2.5"),
+            ("\u{85}2", "NaN"),
+            ("\u{3000}1", "1"),
+            ("+3", "3"),
+            (".5", "0.5"),
+            ("-.5", "-0.5"),
+            ("+.5", "0.5"),
+            (".", "NaN"),
+            ("-.", "NaN"),
+            ("1.", "1"),
+            ("1.e2", "100"),
+            ("1e", "1"),
+            ("1e+", "1"),
+            ("1e-3", "0.001"),
+            ("1E3x", "1000"),
+            ("1.5e+2.5", "150"),
+            ("Infinity", "Infinity"),
+            ("-Infinity", "-Infinity"),
+            ("+Infinityx", "Infinity"),
+            ("infinity", "NaN"),
+            ("Inf", "NaN"),
+            ("NaN", "NaN"),
+            ("0x10", "0"),
+            ("0b1", "0"),
+            ("1_000", "1"),
+            ("32k", "32"),
+            ("12abc", "12"),
+            ("--1", "NaN"),
+            ("+-1", "NaN"),
+            ("1e400", "Infinity"),
+            ("-1e400", "-Infinity"),
+            ("1e-400", "0"),
+            ("00012.50", "12.5"),
+            ("123456789012345678901234567890", "1.2345678901234568e+29"),
+            ("5 5", "5"),
+            ("1 ", "1"),
+        ];
+        assert_eq!(
+            cases.map(|(input, _)| (input, javascript_number_to_string(js_parse_float(input)))),
+            cases.map(|(input, output)| (input, output.to_string()))
+        );
+        assert_eq!(
+            ["-0", "-0.0"].map(|input| {
+                let value = js_parse_float(input);
+                value == 0.0 && value.is_sign_negative()
+            }),
+            [true; 2]
         );
     }
 

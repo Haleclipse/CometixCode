@@ -5,7 +5,6 @@
 
 use crate::tool::AbortController;
 use crate::utils::debug::log_for_debugging;
-use crate::utils::process_env::JsTruthy;
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -197,14 +196,6 @@ pub fn get_ripgrep_status() -> RipgrepStatusInfo {
     }
 }
 
-/// CC `ripgrep.ts:131-132` `parseInt(… || '', 10) || 0`, where only a value
-/// above 0 is used; the seconds become an integer `Duration`, saturating past
-/// `u64::MAX`.
-fn parse_timeout_seconds(value: &str) -> u64 {
-    let parsed = crate::utils::string_utils::js_parse_int(value, Some(10));
-    if parsed > 0.0 { parsed as u64 } else { 0 }
-}
-
 fn platform_default_timeout_seconds() -> u64 {
     use crate::utils::platform::{Platform, get_platform};
     if get_platform() == Platform::Wsl {
@@ -214,13 +205,19 @@ fn platform_default_timeout_seconds() -> u64 {
     }
 }
 
+/// Maps to: CC `ripgrep.ts:128-133`: `parseInt(… || '', 10) || 0` seconds,
+/// used when above 0.
+///
+/// Deviation: CC hands `parsedSeconds * 1000` to `setTimeout` / execFile's
+/// `timeout`, where a value past 2^31-1 fires after 1 ms and kills rg at once.
+/// Such a value takes the platform default here.
 fn default_timeout() -> Duration {
-    let parsed_seconds = crate::utils::process_env::var("CLAUDE_CODE_GLOB_TIMEOUT_SECONDS")
-        .truthy()
-        .map(|value| parse_timeout_seconds(&value))
-        .unwrap_or(0);
-    if parsed_seconds > 0 {
-        return Duration::from_secs(parsed_seconds);
+    let parsed_seconds = crate::utils::string_utils::js_parse_int(
+        &crate::utils::process_env::var("CLAUDE_CODE_GLOB_TIMEOUT_SECONDS").unwrap_or_default(),
+        Some(10),
+    );
+    if parsed_seconds > 0.0 && parsed_seconds * 1000.0 <= f64::from(i32::MAX) {
+        return Duration::from_secs(parsed_seconds as u64);
     }
     Duration::from_secs(platform_default_timeout_seconds())
 }
@@ -1008,17 +1005,30 @@ mod tests {
 
     #[test]
     fn glob_timeout_env_uses_javascript_parse_int_prefix_semantics() {
+        let _env = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let platform_default = platform_default_timeout_seconds();
+        let _unset = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_GLOB_TIMEOUT_SECONDS");
+        assert_eq!(default_timeout(), Duration::from_secs(platform_default));
         for (input, expected) in [
-            ("", 0),
+            ("", platform_default),
             ("  15seconds", 15),
             ("+7", 7),
-            ("-3", 0),
-            ("0", 0),
-            ("garbage", 0),
+            ("-3", platform_default),
+            ("0", platform_default),
+            ("garbage", platform_default),
             ("\u{feff}\u{b}9", 9),
-            ("\u{85}9", 0),
+            ("\u{85}9", platform_default),
+            ("2147483", 2_147_483),
+            // Deviation: past setTimeout's 2^31-1 ms the value is not taken.
+            ("2147484", platform_default),
         ] {
-            assert_eq!(parse_timeout_seconds(input), expected, "input={input:?}");
+            let _seconds =
+                crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_GLOB_TIMEOUT_SECONDS", input);
+            assert_eq!(
+                default_timeout(),
+                Duration::from_secs(expected),
+                "input={input:?}"
+            );
         }
     }
 

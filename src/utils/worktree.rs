@@ -375,7 +375,9 @@ pub fn has_worktree_changes(worktree_path: &str, head_commit: &str) -> bool {
     if rev_code != 0 {
         return true;
     }
-    rev_stdout.trim().parse::<u64>().unwrap_or(1) > 0
+    // CC `worktree.ts:1168` `parseInt(revListOutput.trim(), 10) > 0`: output
+    // that is not a number counts as no commits.
+    crate::utils::string_utils::js_parse_int(&rev_stdout, Some(10)) > 0.0
 }
 
 /// Maps to: CC `ExitWorktreeTool.countWorktreeChanges` return shape.
@@ -411,7 +413,9 @@ pub fn count_worktree_changes(
     if rev_code != 0 {
         return None;
     }
-    let commits = rev_stdout.trim().parse::<u64>().unwrap_or(0);
+    // CC `ExitWorktreeTool.ts:110` `parseInt(revList.stdout.trim(), 10) || 0`.
+    let commits = crate::utils::string_utils::js_parse_int(&rev_stdout, Some(10));
+    let commits = if commits.is_nan() { 0 } else { commits as u64 };
     Some(WorktreeChangeSummary {
         changed_files,
         commits,

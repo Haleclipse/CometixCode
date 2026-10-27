@@ -29,7 +29,10 @@ pub fn build_nested_tree(errors: &[ValidationError]) -> TreeNode {
                     if part.is_empty() {
                         continue;
                     }
-                    let is_numeric = part.parse::<usize>().is_ok();
+                    // CC `:37-40` `!isNaN(parseInt(part, 10))`: a numeric prefix
+                    // or sign counts.
+                    let is_numeric =
+                        !crate::utils::string_utils::js_parse_int(part, Some(10)).is_nan();
                     if is_numeric && index == path_parts.len().saturating_sub(1) {
                         new_path_parts.push(format!("\"{invalid_value}\""));
                     } else {

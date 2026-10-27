@@ -101,6 +101,10 @@ pub fn get_cached_claude_md_content() -> Option<String> {
 }
 static FLAG_SETTINGS_INLINE: LazyLock<RwLock<Option<serde_json::Value>>> =
     LazyLock::new(|| RwLock::new(None));
+/// Maps to: CC `bootstrap/state.ts:1150-1156` `STATE.sessionIngressToken`.
+/// Outer `None` is JavaScript `undefined`; inner `None` is cached `null`.
+static SESSION_INGRESS_TOKEN: LazyLock<RwLock<Option<Option<String>>>> =
+    LazyLock::new(|| RwLock::new(None));
 /// Maps to: CC `bootstrap/state.ts:1158-1164` `STATE.oauthTokenFromFd`.
 /// Outer `None` is JavaScript `undefined`; inner `None` is cached `null`.
 static OAUTH_TOKEN_FROM_FD: LazyLock<RwLock<Option<Option<String>>>> =
@@ -501,6 +505,21 @@ pub fn set_flag_settings_inline(settings: Option<serde_json::Value>) {
     crate::utils::settings::settings_cache::reset_settings_cache();
 }
 
+/// Maps to: CC `bootstrap/state.ts:1150-1152` `getSessionIngressToken`.
+pub fn get_session_ingress_token() -> Option<Option<String>> {
+    SESSION_INGRESS_TOKEN
+        .read()
+        .expect("session ingress token lock poisoned")
+        .clone()
+}
+
+/// Maps to: CC `bootstrap/state.ts:1154-1156` `setSessionIngressToken`.
+pub fn set_session_ingress_token(token: Option<String>) {
+    *SESSION_INGRESS_TOKEN
+        .write()
+        .expect("session ingress token lock poisoned") = Some(token);
+}
+
 /// Maps to: CC `bootstrap/state.ts:1158-1160` `getOauthTokenFromFd`.
 pub fn get_oauth_token_from_fd() -> Option<Option<String>> {
     OAUTH_TOKEN_FROM_FD
@@ -533,6 +552,9 @@ pub fn set_api_key_from_fd(key: Option<String>) {
 /// auth-file-descriptor fields owned by this Rust state projection.
 #[cfg(test)]
 pub(crate) fn reset_auth_file_descriptor_caches_for_testing() {
+    *SESSION_INGRESS_TOKEN
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *OAUTH_TOKEN_FROM_FD
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;

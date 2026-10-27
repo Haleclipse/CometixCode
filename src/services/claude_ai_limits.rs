@@ -10,6 +10,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
+use crate::utils::process_env::JsTruthy;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QuotaStatus {
     #[default]
@@ -176,8 +178,11 @@ fn header<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a st
         .map(String::as_str)
 }
 
+/// `Number(headers.get(name))` for a header that is present (`!== null`):
+/// NaN is kept, as CC keeps it. Where CC tests the header's truthiness
+/// instead (`h ? Number(h) : undefined`), the caller drops an empty one.
 fn number_header(headers: &HashMap<String, String>, name: &str) -> Option<f64> {
-    header(headers, name)?.parse::<f64>().ok()
+    header(headers, name).map(crate::utils::string_utils::js_string_to_number)
 }
 
 fn extract_raw_utilization(headers: &HashMap<String, String>) -> RawUtilization {
@@ -222,17 +227,22 @@ fn early_warning(
         let Some(surpassed_threshold) = number_header(headers, &threshold_name) else {
             continue;
         };
+        // CC `:277-279`: `header ? Number(header) : undefined`.
         return Some(ClaudeAiLimits {
             status: QuotaStatus::AllowedWarning,
-            resets_at: number_header(
+            resets_at: header(
                 headers,
                 &format!("anthropic-ratelimit-unified-{abbreviation}-reset"),
-            ),
+            )
+            .truthy()
+            .map(crate::utils::string_utils::js_string_to_number),
             rate_limit_type: Some(rate_limit_type),
-            utilization: number_header(
+            utilization: header(
                 headers,
                 &format!("anthropic-ratelimit-unified-{abbreviation}-utilization"),
-            ),
+            )
+            .truthy()
+            .map(crate::utils::string_utils::js_string_to_number),
             unified_rate_limit_fallback_available: fallback_available,
             surpassed_threshold: Some(surpassed_threshold),
             ..ClaudeAiLimits::default()
@@ -303,12 +313,17 @@ fn compute_new_limits_from_headers(
         } else {
             status
         },
-        resets_at: number_header(headers, "anthropic-ratelimit-unified-reset"),
+        // CC `:382-383`, `:396-398`: `header ? Number(header) : undefined`.
+        resets_at: header(headers, "anthropic-ratelimit-unified-reset")
+            .truthy()
+            .map(crate::utils::string_utils::js_string_to_number),
         unified_rate_limit_fallback_available: fallback_available,
         rate_limit_type: header(headers, "anthropic-ratelimit-unified-representative-claim")
             .and_then(RateLimitType::from_header),
         overage_status,
-        overage_resets_at: number_header(headers, "anthropic-ratelimit-unified-overage-reset"),
+        overage_resets_at: header(headers, "anthropic-ratelimit-unified-overage-reset")
+            .truthy()
+            .map(crate::utils::string_utils::js_string_to_number),
         overage_disabled_reason: header(
             headers,
             "anthropic-ratelimit-unified-overage-disabled-reason",

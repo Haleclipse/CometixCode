@@ -35,28 +35,19 @@ where
         .map_err(|_| "Session log worker stopped before returning a result".to_string())
 }
 
-/// Maps to: CC `screens/ResumeConversation.tsx` `parsePrIdentifier`.
+/// Maps to: CC `screens/ResumeConversation.tsx:56-66` `parsePrIdentifier`.
+/// PR numbers are integers; one past u64 saturates.
 fn parse_pr_identifier(value: &str) -> Option<u64> {
-    let trimmed = value.trim();
-    if let Ok(number) = trimmed.parse::<u64>() {
-        if number > 0 {
-            return Some(number);
-        }
+    static PULL_URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        // `/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)/`; JS `\d` is ASCII.
+        regex::Regex::new(r"github\.com/[^/]+/[^/]+/pull/([0-9]+)").expect("valid pull URL regex")
+    });
+    let direct_number = crate::utils::string_utils::js_parse_int(value, Some(10));
+    if !direct_number.is_nan() && direct_number > 0.0 {
+        return Some(direct_number as u64);
     }
-
-    let marker = "github.com/";
-    let marker_index = trimmed.find(marker)? + marker.len();
-    let path = &trimmed[marker_index..];
-    let pull_marker = "/pull/";
-    let pull_index = path.find(pull_marker)? + pull_marker.len();
-    let digits = path[pull_index..]
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect::<String>();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u64>().ok().filter(|number| *number > 0)
+    let digits = PULL_URL.captures(value)?.get(1)?.as_str();
+    Some(crate::utils::string_utils::js_parse_int(digits, Some(10)) as u64)
 }
 
 /// Rust representation of official `filterByPr?: boolean | number | string`.
@@ -601,6 +592,11 @@ mod tests {
         );
         assert_eq!(parse_pr_identifier("0"), None);
         assert_eq!(parse_pr_identifier("not-a-pr"), None);
+        // `parseInt` takes a prefix; the URL needs exactly owner and repo
+        // before `/pull/`, and its number is returned without the `> 0` check.
+        assert_eq!(parse_pr_identifier(" 77abc"), Some(77));
+        assert_eq!(parse_pr_identifier("github.com/a/b/c/pull/5"), None);
+        assert_eq!(parse_pr_identifier("github.com/a/b/pull/0"), Some(0));
         assert_eq!(ResumeFilterByPr::from_cli_value(""), ResumeFilterByPr::Any);
         assert_eq!(
             ResumeFilterByPr::from_cli_value("42"),

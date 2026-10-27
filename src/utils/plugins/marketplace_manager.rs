@@ -355,12 +355,15 @@ const GIT_NO_PROMPT_ENV: [(&str, &str); 2] = [("GIT_TERMINAL_PROMPT", "0"), ("GI
 const DEFAULT_PLUGIN_GIT_TIMEOUT_MS: f64 = 120_000.0;
 
 /// Maps to: CC `utils/plugins/marketplaceManager.ts:517-526#getPluginGitTimeoutMs`.
+/// Deviation: CC accepts any positive value, and one past 2^31-1 reaches
+/// execa's `setTimeout`, which fires after 1 ms and kills git at once. Such a
+/// value falls back here as an invalid one does.
 fn get_plugin_git_timeout_ms() -> f64 {
     if let Some(value) =
         crate::utils::process_env::var("CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS").truthy()
     {
         let parsed = js_parse_int(&value, Some(10));
-        if !parsed.is_nan() && parsed > 0.0 {
+        if !parsed.is_nan() && parsed > 0.0 && parsed <= f64::from(i32::MAX) {
             return parsed;
         }
     }
@@ -375,9 +378,8 @@ pub(crate) struct GitPullOptions<'a> {
 }
 
 /// Maps to: CC `utils/plugins/marketplaceManager.ts:528-582#gitPull`.
-/// Native async options use the canonical A6/A7 eager process runner. Duration
-/// represents finite native timer values only; out-of-range JS timers remain a
-/// representation seam (Duration::MAX), with no new marketplace timeout policy.
+/// Native async options use the canonical A6/A7 eager process runner. The
+/// timeout is within `setTimeout`'s range (see `get_plugin_git_timeout_ms`).
 pub(crate) async fn git_pull(
     cwd: &Path,
     git_ref: Option<&str>,
@@ -2450,14 +2452,17 @@ mod tests {
             ("+2500ms", 2500.0),
             ("\u{feff} 1499.9", 1499.0),
             ("\u{85}50", 120000.0),
-            ("9007199254740993", 9007199254740992.0),
+            ("2147483647", 2147483647.0),
+            // Deviation: past setTimeout's 2^31-1 the value is not taken.
+            ("2147483648", 120000.0),
+            ("9007199254740993", 120000.0),
         ] {
             let _env = EnvVarGuard::set("CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS", raw);
             assert_eq!(get_plugin_git_timeout_ms(), expected, "{raw:?}");
         }
         let large = "9".repeat(400);
         let _env = EnvVarGuard::set("CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS", &large);
-        assert_eq!(get_plugin_git_timeout_ms(), f64::INFINITY);
+        assert_eq!(get_plugin_git_timeout_ms(), 120000.0);
     }
 
     #[test]

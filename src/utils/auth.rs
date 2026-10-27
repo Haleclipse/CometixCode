@@ -235,11 +235,16 @@ static API_KEY_HELPER_STATE: LazyLock<Mutex<ApiKeyHelperState>> =
 pub fn calculate_api_key_helper_ttl() -> u64 {
     if let Some(raw) = crate::utils::process_env::var("CLAUDE_CODE_API_KEY_HELPER_TTL_MS").truthy()
     {
-        if let Ok(parsed) = raw.parse::<u64>() {
-            return parsed;
+        let parsed = crate::utils::string_utils::js_parse_int(&raw, Some(10));
+        if !parsed.is_nan() && parsed >= 0.0 {
+            // A cache age in integer milliseconds; past u64 it saturates.
+            return parsed as u64;
         }
-        eprintln!(
-            "Found CLAUDE_CODE_API_KEY_HELPER_TTL_MS env var, but it was not a valid number. Got {raw}"
+        crate::utils::debug::log_for_debugging_with_level(
+            &format!(
+                "Found CLAUDE_CODE_API_KEY_HELPER_TTL_MS env var, but it was not a valid number. Got {raw}"
+            ),
+            crate::utils::debug::DebugLogLevel::Error,
         );
     }
     DEFAULT_API_KEY_HELPER_TTL_MS
@@ -1169,6 +1174,25 @@ pub fn is_pro_subscriber() -> bool {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `auth.ts:435-450`: `parseInt(envTtl, 10)`, kept when not NaN and
+    /// `>= 0`, else the five-minute default.
+    #[test]
+    fn api_key_helper_ttl_matches_official_parse_int() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        for (value, expected) in [
+            ("60000", 60_000),
+            (" 60000ms", 60_000),
+            ("0", 0),
+            ("-0", 0),
+            ("-1", DEFAULT_API_KEY_HELPER_TTL_MS),
+            ("ttl", DEFAULT_API_KEY_HELPER_TTL_MS),
+            ("\u{85}60000", DEFAULT_API_KEY_HELPER_TTL_MS),
+        ] {
+            let _ttl = EnvVarGuard::set("CLAUDE_CODE_API_KEY_HELPER_TTL_MS", value);
+            assert_eq!(calculate_api_key_helper_ttl(), expected, "{value:?}");
+        }
+    }
 
     struct CurrentDirGuard {
         previous: std::path::PathBuf,

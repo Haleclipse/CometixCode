@@ -124,28 +124,17 @@ pub struct WheelAccelState {
     pub burst_count: u32,
 }
 
-/// Maps to: CC `ScrollKeybindingHandler.tsx#readScrollSpeedBase` parse/clamp.
-pub fn read_scroll_speed_base_from_value(raw: Option<&str>) -> f64 {
-    let Some(raw) = raw else {
+/// Maps to: CC `ScrollKeybindingHandler.tsx:324-329` `readScrollSpeedBase`.
+pub fn read_scroll_speed_base() -> f64 {
+    let Some(raw) = crate::utils::process_env::var("CLAUDE_CODE_SCROLL_SPEED").truthy() else {
         return 1.0;
     };
-    let Ok(n) = raw.parse::<f64>() else {
-        return 1.0;
-    };
+    let n = crate::utils::string_utils::js_parse_float(&raw);
     if n.is_nan() || n <= 0.0 {
         1.0
     } else {
         n.min(20.0)
     }
-}
-
-/// Maps to: CC `ScrollKeybindingHandler.tsx#readScrollSpeedBase`.
-pub fn read_scroll_speed_base() -> f64 {
-    read_scroll_speed_base_from_value(
-        crate::utils::process_env::var("CLAUDE_CODE_SCROLL_SPEED")
-            .truthy()
-            .as_deref(),
-    )
 }
 
 /// Maps to: CC `ScrollKeybindingHandler.tsx#initWheelAccel`.
@@ -635,6 +624,7 @@ pub fn ScrollKeybindingHandler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use futures::{StreamExt, stream};
     use std::time::Duration;
 
@@ -760,11 +750,21 @@ mod tests {
 
     #[test]
     fn scroll_key_wheel_base_parse_and_init_match_official() {
-        assert_eq!(read_scroll_speed_base_from_value(None), 1.0);
-        assert_eq!(read_scroll_speed_base_from_value(Some("nope")), 1.0);
-        assert_eq!(read_scroll_speed_base_from_value(Some("0")), 1.0);
-        assert_eq!(read_scroll_speed_base_from_value(Some("30")), 20.0);
-        assert_eq!(read_scroll_speed_base_from_value(Some("2.5")), 2.5);
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _unset = EnvVarGuard::unset("CLAUDE_CODE_SCROLL_SPEED");
+        assert_eq!(read_scroll_speed_base(), 1.0);
+        // `parseFloat` takes a prefix; an empty value is unset.
+        for (raw, expected) in [
+            ("nope", 1.0),
+            ("0", 1.0),
+            ("30", 20.0),
+            ("2.5", 2.5),
+            (" 3x", 3.0),
+            ("", 1.0),
+        ] {
+            let _speed = EnvVarGuard::set("CLAUDE_CODE_SCROLL_SPEED", raw);
+            assert_eq!(read_scroll_speed_base(), expected, "{raw:?}");
+        }
 
         let state = init_wheel_accel(true, 3.0);
         assert!(state.xterm_js);

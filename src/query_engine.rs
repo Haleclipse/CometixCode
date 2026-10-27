@@ -7,6 +7,8 @@
 use crate::cli::CliConfig;
 use crate::query::{QueryCommand, QueryEvent};
 use crate::types::message::{AssistantContent, Message, TokenUsage};
+use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::{js_parse_int, js_string_to_number};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -607,10 +609,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     // tool-use context so MCP URL-elicitation retries reach the SDK consumer.
     context.handle_elicitation = handle_elicitation;
     context.fast_mode = Some(initial_state.fast_mode);
+    // `--max-budget-usd` is `Number(value)` (`main.tsx:1450-1460`).
     context.max_budget_usd = config
         .max_budget_usd
         .as_deref()
-        .and_then(|value| value.parse::<f64>().ok());
+        .map(js_string_to_number)
+        .filter(|amount| !amount.is_nan());
     context.fallback_model = config.fallback_model.as_deref().map(|fallback| {
         if fallback == "default" {
             crate::utils::model::model::get_default_main_loop_model()
@@ -923,10 +927,27 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         }
     }
     let mut outcome = QueryEngineOutcome::default();
-    let max_attempts = crate::utils::process_env::var("MAX_STRUCTURED_OUTPUT_RETRIES")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(5);
+    // CC `QueryEngine.ts:1011-1015`: `parseInt(env || '5', 10)`, compared as
+    // `callsThisQuery >= maxRetries` at each user message. NaN never compares
+    // true, so CC would retry without end; it takes the default here
+    // (deviation, `ENV_REDESIGN` D9). The stand-in loop below bounds nudges,
+    // not CC's count: zero or a negative value, which CC turns into
+    // `error_max_structured_output_retries` at the first user message, still
+    // runs one attempt here.
+    let max_attempts = {
+        let parsed = js_parse_int(
+            crate::utils::process_env::var("MAX_STRUCTURED_OUTPUT_RETRIES")
+                .truthy()
+                .as_deref()
+                .unwrap_or("5"),
+            Some(10),
+        );
+        if parsed.is_nan() {
+            5
+        } else {
+            parsed.max(0.0) as usize
+        }
+    };
     let mut attempt = 0usize;
 
     loop {
@@ -946,20 +967,31 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
             model_messages: history.clone(),
             query_source: crate::constants::query_source::QuerySource::Sdk,
             token_budget: base.token_budget,
+            // `--task-budget` is `Number(value)`, a positive integer once
+            // `validate_headless_options` has accepted it; past u64 the
+            // integer total saturates.
             task_budget: config
                 .task_budget
                 .as_deref()
-                .and_then(|value| value.parse::<u64>().ok())
+                .map(js_string_to_number)
+                .filter(|total| total.is_finite() && *total > 0.0)
                 .map(|total| crate::services::api::claude::TaskBudget {
-                    total,
+                    total: total as u64,
                     remaining: None,
                 })
                 .or_else(|| base.task_budget.clone()),
-            max_turns: config
-                .max_turns
-                .as_deref()
-                .and_then(|value| value.parse::<u32>().ok())
-                .or(base.max_turns),
+            // `--max-turns` is `.argParser(Number)` with no check, and
+            // `query.ts:1705` stops when `maxTurns && nextTurnCount >
+            // maxTurns`: NaN and 0 set no limit, and since the turn count is
+            // a positive integer any other Number caps the same turns as its
+            // floor (0 for a negative one). Past u32 it saturates.
+            max_turns: match config.max_turns.as_deref() {
+                Some(value) => {
+                    let turns = js_string_to_number(value);
+                    (!turns.is_nan() && turns != 0.0).then(|| turns.max(0.0).floor() as u32)
+                }
+                None => base.max_turns,
+            },
             tool_use_context: context.clone(),
             system_prompt: system_prompt.clone(),
             user_context: user_context.clone(),
@@ -1114,10 +1146,14 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                 QueryEvent::Terminal(terminal) => {
                     outcome.reason = terminal.reason;
                     if outcome.reason == "max_turns" && outcome.errors.is_empty() {
+                        // `${message.attachment.maxTurns}` prints the Number.
                         if let Some(max_turns) = config.max_turns.as_deref() {
-                            outcome
-                                .errors
-                                .push(format!("Reached maximum number of turns ({max_turns})"));
+                            outcome.errors.push(format!(
+                                "Reached maximum number of turns ({})",
+                                crate::utils::zod::javascript_number_to_string(
+                                    js_string_to_number(max_turns)
+                                )
+                            ));
                         }
                     } else if outcome.reason.starts_with("aborted_") && outcome.errors.is_empty() {
                         outcome.errors.push("Request aborted".to_string());
@@ -1129,14 +1165,16 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
             if let Some(max_budget_usd) = config
                 .max_budget_usd
                 .as_deref()
-                .and_then(|value| value.parse::<f64>().ok())
+                .map(js_string_to_number)
+                .filter(|amount| !amount.is_nan())
             {
                 if crate::cost_tracker::get_total_cost() >= max_budget_usd {
                     handle.abort_controller.abort();
                     outcome.reason = "max_budget_usd".to_string();
-                    outcome
-                        .errors
-                        .push(format!("Reached maximum budget (${max_budget_usd})"));
+                    outcome.errors.push(format!(
+                        "Reached maximum budget (${})",
+                        crate::utils::zod::javascript_number_to_string(max_budget_usd)
+                    ));
                     break;
                 }
             }

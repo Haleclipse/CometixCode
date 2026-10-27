@@ -13,6 +13,8 @@ use std::sync::{LazyLock, Mutex};
 use chrono::{Datelike, Local, TimeZone, Utc};
 
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::js_string_to_number;
+use crate::utils::zod::javascript_number_to_string;
 
 pub type MockHeaders = HashMap<String, String>;
 
@@ -115,16 +117,26 @@ fn update_retry_after(state: &mut MockState) {
     let overage_rejected = state
         .headers
         .get("anthropic-ratelimit-unified-overage-status")
+        .map(String::as_str)
+        .truthy()
         .is_none_or(|status| status == "rejected");
     let reset = state
         .headers
         .get("anthropic-ratelimit-unified-reset")
-        .and_then(|value| value.parse::<i64>().ok());
+        .map(String::as_str)
+        .truthy()
+        .map(js_string_to_number);
     if rejected && overage_rejected {
         if let Some(reset) = reset {
+            // CC `Math.max(0, Number(reset) - now)`: NaN stays NaN.
+            let seconds_until_reset = if reset.is_nan() {
+                f64::NAN
+            } else {
+                (reset - now_seconds() as f64).max(0.0)
+            };
             state.headers.insert(
                 "retry-after".to_string(),
-                reset.saturating_sub(now_seconds()).max(0).to_string(),
+                javascript_number_to_string(seconds_until_reset),
             );
             return;
         }
@@ -182,8 +194,13 @@ pub fn set_mock_header(key: &str, mut value: Option<String>) {
         return;
     }
     if key == "reset" || key == "overage-reset" {
-        if let Some(hours) = value.as_deref().and_then(|value| value.parse::<f64>().ok()) {
-            value = Some((now_seconds() as f64 + hours * 3600.0).floor().to_string());
+        // CC `Number(value)`; only the clock is floored, so a fractional hour
+        // count gives a fractional timestamp.
+        let hours = js_string_to_number(value.as_deref().unwrap_or_default());
+        if !hours.is_nan() {
+            value = Some(javascript_number_to_string(
+                now_seconds() as f64 + hours * 3600.0,
+            ));
         }
     }
     if key == "claim" {

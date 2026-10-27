@@ -10,6 +10,7 @@ use crate::constants::query_source::QuerySource;
 use crate::tool::ToolUseContext;
 use crate::types::message::Message;
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::{js_parse_float, js_parse_int};
 use std::collections::BTreeMap;
 
 pub const MAX_OUTPUT_TOKENS_FOR_SUMMARY: i64 = 20_000;
@@ -78,10 +79,11 @@ pub fn get_effective_context_window_size(model: &str) -> i64 {
 
     if let Some(value) = crate::utils::process_env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").truthy()
     {
-        if let Ok(parsed) = value.parse::<i64>() {
-            if parsed > 0 {
-                context_window = context_window.min(parsed);
-            }
+        let parsed = js_parse_int(&value, Some(10));
+        if !parsed.is_nan() && parsed > 0.0 {
+            // `Math.min(contextWindow, parsed)`: past i64 the saturated value
+            // still loses to the context window.
+            context_window = context_window.min(parsed as i64);
         }
     }
 
@@ -95,12 +97,11 @@ pub fn get_auto_compact_threshold(model: &str) -> i64 {
 
     if let Some(value) = crate::utils::process_env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").truthy()
     {
-        if let Ok(parsed) = value.parse::<f64>() {
-            if parsed > 0.0 && parsed <= 100.0 {
-                let percentage_threshold =
-                    (effective_context_window as f64 * (parsed / 100.0)).floor() as i64;
-                return percentage_threshold.min(autocompact_threshold);
-            }
+        let parsed = js_parse_float(&value);
+        if !parsed.is_nan() && parsed > 0.0 && parsed <= 100.0 {
+            let percentage_threshold =
+                (effective_context_window as f64 * (parsed / 100.0)).floor() as i64;
+            return percentage_threshold.min(autocompact_threshold);
         }
     }
 
@@ -151,10 +152,15 @@ pub fn calculate_token_warning_state_with_config(
     let error_threshold = threshold - ERROR_THRESHOLD_BUFFER_TOKENS;
     let actual_context_window = get_effective_context_window_size(model);
     let default_blocking_limit = actual_context_window - MANUAL_COMPACT_BUFFER_TOKENS;
-    let blocking_limit = crate::utils::process_env::var("CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE")
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(default_blocking_limit);
+    let parsed_override = crate::utils::process_env::var("CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE")
+        .truthy()
+        .map_or(f64::NAN, |value| js_parse_int(&value, Some(10)));
+    // An override past i64 saturates; no token count reaches either.
+    let blocking_limit = if !parsed_override.is_nan() && parsed_override > 0.0 {
+        parsed_override as i64
+    } else {
+        default_blocking_limit
+    };
 
     TokenWarningState {
         percent_left,
@@ -296,7 +302,7 @@ pub async fn auto_compact_if_needed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     fn clear_context_collapse_env() {
         crate::utils::process_env::remove("COMETIX_CONTEXT_COLLAPSE");
@@ -329,6 +335,19 @@ mod tests {
             90_000
         );
         crate::utils::process_env::remove("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE");
+        // `parseFloat` and `parseInt(…, 10)` take a numeric prefix.
+        {
+            let _pct = EnvVarGuard::set("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", " 12.5%");
+            assert_eq!(
+                get_auto_compact_threshold("claude-sonnet-4-20250514"),
+                22_500
+            );
+        }
+        let _window = EnvVarGuard::set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "50000tokens");
+        assert_eq!(
+            get_effective_context_window_size("claude-sonnet-4-20250514"),
+            30_000
+        );
     }
 
     #[test]
@@ -352,6 +371,10 @@ mod tests {
         assert!(!state.is_at_blocking_limit);
 
         crate::utils::process_env::set("CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE", "169000");
+        let state =
+            calculate_token_warning_state_with_config(170_000, "claude-sonnet-4-20250514", &config);
+        assert!(state.is_at_blocking_limit);
+        crate::utils::process_env::set("CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE", "+169000 tokens");
         let state =
             calculate_token_warning_state_with_config(170_000, "claude-sonnet-4-20250514", &config);
         assert!(state.is_at_blocking_limit);

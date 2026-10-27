@@ -1,6 +1,8 @@
 //! Context window helpers.
 //! Maps to CC `utils/context.ts`.
 
+use crate::utils::process_env::JsTruthy;
+
 pub const MODEL_CONTEXT_WINDOW_DEFAULT: i64 = 200_000;
 pub const COMPACT_MAX_OUTPUT_TOKENS: i64 = 20_000;
 pub const MAX_OUTPUT_TOKENS_DEFAULT: u32 = 32_000;
@@ -91,22 +93,19 @@ pub fn calculate_context_percentages(
     (Some(clamped_used), Some(100 - clamped_used))
 }
 
-/// Pure audience/environment form of CC `utils/context.ts#getContextWindowForModel`.
-pub fn get_context_window_for_model_for_audience(
-    model: &str,
-    betas: &[String],
-    audience: crate::utils::build_profile::BuildAudience,
-    get_env: &impl Fn(&str) -> Option<String>,
-) -> i64 {
-    if crate::utils::build_profile::audience_has_internal_capability(
-        audience,
+/// Maps to CC `utils/context.ts:51-80` `getContextWindowForModel`. CC's
+/// `USER_TYPE === 'ant'` gate is the build's internal `Context` capability.
+pub fn get_context_window_for_model(model: &str, betas: &[String]) -> i64 {
+    if crate::utils::build_profile::has_internal_capability(
         crate::utils::build_profile::InternalCapability::Context,
     ) {
-        if let Some(value) = get_env("CLAUDE_CODE_MAX_CONTEXT_TOKENS") {
-            if let Ok(tokens) = value.parse::<i64>() {
-                if tokens > 0 {
-                    return tokens;
-                }
+        if let Some(value) =
+            crate::utils::process_env::var("CLAUDE_CODE_MAX_CONTEXT_TOKENS").truthy()
+        {
+            let tokens = crate::utils::string_utils::js_parse_int(&value, Some(10));
+            if !tokens.is_nan() && tokens > 0.0 {
+                // A token count; past i64 it saturates.
+                return tokens as i64;
             }
         }
     }
@@ -126,20 +125,10 @@ pub fn get_context_window_for_model_for_audience(
     MODEL_CONTEXT_WINDOW_DEFAULT
 }
 
-/// Maps to CC `utils/context.ts#getContextWindowForModel`.
-pub fn get_context_window_for_model(model: &str, betas: &[String]) -> i64 {
-    get_context_window_for_model_for_audience(
-        model,
-        betas,
-        crate::utils::build_profile::build_audience(),
-        &|key| crate::utils::process_env::var(key),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
     fn model_max_output_tokens_matches_official_known_models() {
@@ -188,32 +177,29 @@ mod tests {
     #[test]
     fn context_window_honors_internal_override_and_1m_suffix() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_DISABLE_1M_CONTEXT");
-        assert_eq!(
-            get_context_window_for_model_for_audience(
-                "claude-sonnet-4-20250514[1m]",
-                &[],
-                crate::utils::build_profile::BuildAudience::AnthropicInternal,
-                &|key| (key == "CLAUDE_CODE_MAX_CONTEXT_TOKENS").then(|| "123456".to_string()),
-            ),
+        let _disable_1m = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_1M_CONTEXT");
+        let _max = EnvVarGuard::set("CLAUDE_CODE_MAX_CONTEXT_TOKENS", " 123456 tokens");
+        // `USER_TYPE === 'ant'` only: elsewhere the override is not read.
+        let expected = if crate::utils::build_profile::build_audience().is_internal() {
             123_456
+        } else {
+            1_000_000
+        };
+        assert_eq!(
+            get_context_window_for_model("claude-sonnet-4-20250514[1m]", &[]),
+            expected
         );
 
+        let _max = EnvVarGuard::unset("CLAUDE_CODE_MAX_CONTEXT_TOKENS");
         assert_eq!(
-            get_context_window_for_model_for_audience(
-                "claude-sonnet-4-20250514[1m]",
-                &[],
-                crate::utils::build_profile::BuildAudience::AnthropicInternal,
-                &|_| None,
-            ),
+            get_context_window_for_model("claude-sonnet-4-20250514[1m]", &[]),
             1_000_000
         );
 
-        crate::utils::process_env::set("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
+        let _disable_1m = EnvVarGuard::set("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
         assert_eq!(
             get_context_window_for_model("claude-sonnet-4-20250514[1m]", &[]),
             MODEL_CONTEXT_WINDOW_DEFAULT
         );
-        crate::utils::process_env::remove("CLAUDE_CODE_DISABLE_1M_CONTEXT");
     }
 }

@@ -9,10 +9,15 @@ const MIN_DESC_LENGTH: usize = 20;
 
 /// Maps to CC `tools/SkillTool/prompt.ts:getCharBudget`.
 pub(crate) fn get_char_budget(context_window_tokens: i64) -> usize {
-    let env_budget = crate::utils::process_env::var("SLASH_COMMAND_TOOL_CHAR_BUDGET")
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| *value != 0.0)
-        .map(|value| value.max(0.0) as usize);
+    // CC `prompt.ts:32-34` `if (Number(env)) return Number(env)`: a Number
+    // other than 0 and NaN (`Number(undefined)` is NaN). The budget is a
+    // character count here: a negative one is 0, a fraction its floor, and
+    // Infinity saturates.
+    let env_budget = crate::utils::string_utils::js_string_to_number(
+        &crate::utils::process_env::var("SLASH_COMMAND_TOOL_CHAR_BUDGET").unwrap_or_default(),
+    );
+    let env_budget =
+        (env_budget != 0.0 && !env_budget.is_nan()).then(|| env_budget.max(0.0) as usize);
     env_budget.unwrap_or_else(|| {
         if context_window_tokens > 0 {
             ((context_window_tokens as f64) * CHARS_PER_TOKEN as f64 * SKILL_BUDGET_CONTEXT_PERCENT)

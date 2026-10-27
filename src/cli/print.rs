@@ -2209,28 +2209,20 @@ fn validate_headless_options(
                 .to_string(),
         );
     }
-    if let Some(value) = config.max_turns.as_deref() {
-        value
-            .parse::<u32>()
-            .ok()
-            .filter(|turns| *turns > 0)
-            .ok_or_else(|| "--max-turns must be a positive integer".to_string())?;
-    }
+    // CC `main.tsx:1440-1475` argParsers. `--max-turns` is a bare
+    // `.argParser(Number)` with no check.
     if let Some(value) = config.max_budget_usd.as_deref() {
-        value
-            .parse::<f64>()
-            .ok()
-            .filter(|amount| amount.is_finite() && *amount > 0.0)
-            .ok_or_else(|| {
-                "--max-budget-usd must be a positive number greater than 0".to_string()
-            })?;
+        let amount = crate::utils::string_utils::js_string_to_number(value);
+        if amount.is_nan() || amount <= 0.0 {
+            return Err("--max-budget-usd must be a positive number greater than 0".to_string());
+        }
     }
     if let Some(value) = config.task_budget.as_deref() {
-        value
-            .parse::<u64>()
-            .ok()
-            .filter(|tokens| *tokens > 0)
-            .ok_or_else(|| "--task-budget must be a positive integer".to_string())?;
+        let tokens = crate::utils::string_utils::js_string_to_number(value);
+        // `isNaN(tokens) || tokens <= 0 || !Number.isInteger(tokens)`.
+        if tokens.is_nan() || tokens <= 0.0 || !tokens.is_finite() || tokens.fract() != 0.0 {
+            return Err("--task-budget must be a positive integer".to_string());
+        }
     }
     // Maps to CC `main.tsx:2099`: `fallbackModel && options.model &&
     // fallbackModel === options.model`, the flags as given.
@@ -3222,29 +3214,43 @@ mod tests {
         assert!(validate_headless_options(&config, "json", "text").is_ok());
     }
 
+    /// CC `main.tsx:1440-1475`: `--max-turns` is `Number` with no check;
+    /// `--max-budget-usd` and `--task-budget` are `Number` with the checks
+    /// their argParsers throw on.
     #[test]
-    fn headless_limit_validation_rejects_non_positive_values() {
-        let config = CliConfig {
-            print: true,
-            max_turns: Some("0".to_string()),
-            ..CliConfig::default()
-        };
-        assert!(
+    fn headless_limit_validation_matches_official_arg_parsers() {
+        let validate = |max_turns: Option<&str>, budget: Option<&str>, task: Option<&str>| {
+            let config = CliConfig {
+                print: true,
+                max_turns: max_turns.map(str::to_string),
+                max_budget_usd: budget.map(str::to_string),
+                task_budget: task.map(str::to_string),
+                ..CliConfig::default()
+            };
             validate_headless_options(&config, "json", "text")
-                .unwrap_err()
-                .contains("positive integer")
-        );
-
-        let config = CliConfig {
-            print: true,
-            max_budget_usd: Some("NaN".to_string()),
-            ..CliConfig::default()
         };
-        assert!(
-            validate_headless_options(&config, "json", "text")
-                .unwrap_err()
-                .contains("positive number")
-        );
+        assert!(validate(Some("0"), None, None).is_ok());
+        assert!(validate(Some("abc"), None, None).is_ok());
+        for budget in ["NaN", "0", "-1"] {
+            assert_eq!(
+                validate(None, Some(budget), None),
+                Err("--max-budget-usd must be a positive number greater than 0".to_string()),
+                "{budget:?}"
+            );
+        }
+        for budget in [" 2.5 ", "0x10", "Infinity", "1e-3"] {
+            assert!(validate(None, Some(budget), None).is_ok(), "{budget:?}");
+        }
+        for task in ["1.5", "0", "Infinity", "abc"] {
+            assert_eq!(
+                validate(None, None, Some(task)),
+                Err("--task-budget must be a positive integer".to_string()),
+                "{task:?}"
+            );
+        }
+        for task in ["1e3", " 500 ", "2.0"] {
+            assert!(validate(None, None, Some(task)).is_ok(), "{task:?}");
+        }
     }
 
     #[test]
