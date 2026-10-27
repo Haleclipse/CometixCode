@@ -12,6 +12,7 @@
 //! degrades to prompting rather than auto-allowing.
 
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::JsTrim;
 use serde::{Deserialize, Deserializer};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
@@ -1117,7 +1118,35 @@ struct SpawnOutcome {
     timed_out: bool,
 }
 
+/// npm `strip-final-newline`, which execa applies to stdout and stderr by
+/// default (`stripFinalNewline: true`): one trailing LF, and a CR before it.
+fn strip_final_newline(mut text: String) -> String {
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    text
+}
+
+/// The result of CC's `execa(pwshPath, args, { timeout, reject: false })`:
+/// both streams with their final newline stripped.
+fn spawn_outcome(stdout: String, stderr: String, code: i32, timed_out: bool) -> SpawnOutcome {
+    SpawnOutcome {
+        stdout: strip_final_newline(stdout),
+        stderr: strip_final_newline(stderr),
+        code,
+        timed_out,
+    }
+}
+
 fn spawn_pwsh(program: &str, args: &[&str], timeout: Duration) -> Result<SpawnOutcome, String> {
+    #[cfg(test)]
+    if let Some(replayed) = pwsh_replay::spawn(args) {
+        return replayed;
+    }
+
     fn drain<R: std::io::Read>(mut reader: R) -> Vec<u8> {
         let mut captured = Vec::new();
         let _ = reader.read_to_end(&mut captured);
@@ -1167,12 +1196,207 @@ fn spawn_pwsh(program: &str, args: &[&str], timeout: Duration) -> Result<SpawnOu
         }
     };
 
-    Ok(SpawnOutcome {
-        stdout: String::from_utf8_lossy(&stdout_rx.recv().unwrap_or_default()).to_string(),
-        stderr: String::from_utf8_lossy(&stderr_rx.recv().unwrap_or_default()).to_string(),
-        code: status.and_then(|status| status.code()).unwrap_or(1),
+    Ok(spawn_outcome(
+        String::from_utf8_lossy(&stdout_rx.recv().unwrap_or_default()).to_string(),
+        String::from_utf8_lossy(&stderr_rx.recv().unwrap_or_default()).to_string(),
+        status.and_then(|status| status.code()).unwrap_or(1),
         timed_out,
-    })
+    ))
+}
+
+/// Recorded pwsh output in place of the spawn, for the oracle tests: the same
+/// two seams the CC harness patches (`execa` and `getCachedPowerShellPath`,
+/// `tests/fixtures/oracles/generators/harness/patches.mjs`), so everything
+/// else in `parse_powershell_command_impl` runs as it does in production.
+#[cfg(test)]
+pub(crate) mod pwsh_replay {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use serde_json::{Value, json};
+
+    use super::{
+        ParsedCommandElement, ParsedPowerShellCommand, ParsedRedirection, ParsedStatement,
+        SpawnOutcome, spawn_outcome,
+    };
+
+    /// One `ps_raw_record.mjs` record: pwsh's raw stdout and stderr, and its
+    /// exit code (`None` when a signal ended it).
+    pub(crate) struct Recording {
+        pub stdout: String,
+        pub stderr: String,
+        pub exit_code: Option<i32>,
+        pub timed_out: bool,
+    }
+
+    /// `ps_raw_record.mjs` lines (`{"s", "stdout", "stderr", "exitCode",
+    /// "timedOut"}`, or `{"s", "skip": true}` for a command CC never spawns
+    /// for), keyed by command; a skip has no recording.
+    pub(crate) fn recordings(rows: &[Value]) -> HashMap<String, Recording> {
+        rows.iter()
+            .filter(|row| row.get("skip").is_none())
+            .map(|row| {
+                let text = |key: &str| row[key].as_str().expect("recorded string").to_string();
+                (
+                    text("s"),
+                    Recording {
+                        stdout: text("stdout"),
+                        stderr: text("stderr"),
+                        exit_code: row["exitCode"].as_i64().map(|code| code as i32),
+                        timed_out: row["timedOut"].as_bool().expect("recorded timedOut"),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The parse result as CC's `ParsedPowerShellCommand` serializes
+    /// (`JSON.stringify`): camelCase keys, optional keys absent rather than
+    /// null, `undefined` children entries as null, and `securityPatterns`
+    /// holding only the flags pwsh set (its script writes true keys only).
+    pub(crate) fn cc_json(parsed: &ParsedPowerShellCommand) -> Value {
+        fn redirection(r: &ParsedRedirection) -> Value {
+            json!({ "operator": r.operator.as_str(), "target": r.target, "isMerging": r.is_merging })
+        }
+        fn command(c: &ParsedCommandElement) -> Value {
+            let mut out = json!({ "name": c.name, "args": c.args, "text": c.text });
+            if let Some(name_type) = c.name_type {
+                out["nameType"] = json!(format!("{name_type:?}").to_lowercase());
+            }
+            if let Some(element_type) = c.element_type {
+                out["elementType"] = json!(element_type.as_str());
+            }
+            if let Some(types) = c.element_types.as_ref() {
+                out["elementTypes"] = json!(types.iter().map(|t| t.as_str()).collect::<Vec<_>>());
+            }
+            if let Some(children) = c.children.as_ref() {
+                out["children"] = Value::Array(
+                    children
+                        .iter()
+                        .map(|kids| match kids {
+                            Some(kids) => Value::Array(
+                                kids.iter()
+                                    .map(|k| json!({ "type": k.element_type.as_str(), "text": k.text }))
+                                    .collect(),
+                            ),
+                            None => Value::Null,
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(redirections) = c.redirections.as_ref() {
+                out["redirections"] = Value::Array(redirections.iter().map(redirection).collect());
+            }
+            out
+        }
+        fn statement(s: &ParsedStatement) -> Value {
+            let mut out = json!({
+                "statementType": format!("{:?}", s.statement_type),
+                "commands": s.commands.iter().map(command).collect::<Vec<_>>(),
+                "redirections": s.redirections.iter().map(redirection).collect::<Vec<_>>(),
+                "text": s.text,
+            });
+            if let Some(nested) = s.nested_commands.as_ref() {
+                out["nestedCommands"] = Value::Array(nested.iter().map(command).collect());
+            }
+            if let Some(p) = s.security_patterns {
+                let mut patterns = serde_json::Map::new();
+                for (key, set) in [
+                    ("hasMemberInvocations", p.has_member_invocations),
+                    ("hasSubExpressions", p.has_sub_expressions),
+                    ("hasExpandableStrings", p.has_expandable_strings),
+                    ("hasScriptBlocks", p.has_script_blocks),
+                ] {
+                    if set {
+                        patterns.insert(key.to_string(), json!(true));
+                    }
+                }
+                out["securityPatterns"] = Value::Object(patterns);
+            }
+            out
+        }
+        let mut out = json!({
+            "valid": parsed.valid,
+            "errors": parsed
+                .errors
+                .iter()
+                .map(|e| json!({ "message": e.message, "errorId": e.error_id }))
+                .collect::<Vec<_>>(),
+            "statements": parsed.statements.iter().map(statement).collect::<Vec<_>>(),
+            "variables": parsed
+                .variables
+                .iter()
+                .map(|v| json!({ "path": v.path, "isSplatted": v.is_splatted }))
+                .collect::<Vec<_>>(),
+            "hasStopParsing": parsed.has_stop_parsing,
+            "originalCommand": parsed.original_command,
+        });
+        if !parsed.type_literals.is_empty() {
+            out["typeLiterals"] = json!(parsed.type_literals);
+        }
+        if parsed.has_using_statements {
+            out["hasUsingStatements"] = json!(true);
+        }
+        if parsed.has_script_requirements {
+            out["hasScriptRequirements"] = json!(true);
+        }
+        out
+    }
+
+    thread_local! {
+        static RECORDINGS: RefCell<Option<HashMap<String, Recording>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` with spawns answered from `recordings`, keyed by command.
+    pub(crate) fn with_recordings<R>(
+        recordings: HashMap<String, Recording>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        RECORDINGS.with(|slot| *slot.borrow_mut() = Some(recordings));
+        super::reset_parse_cache();
+        let result = f();
+        RECORDINGS.with(|slot| *slot.borrow_mut() = None);
+        super::reset_parse_cache();
+        result
+    }
+
+    pub(super) fn active() -> bool {
+        RECORDINGS.with(|slot| slot.borrow().is_some())
+    }
+
+    /// The command decoded from the -EncodedCommand argument as pwsh would,
+    /// then its recording.
+    pub(super) fn spawn(args: &[&str]) -> Option<Result<SpawnOutcome, String>> {
+        use base64::Engine as _;
+        if !active() {
+            return None;
+        }
+        let engine = base64::engine::general_purpose::STANDARD;
+        let script_bytes = engine.decode(args.last()?).ok()?;
+        let units: Vec<u16> = script_bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let script = String::from_utf16(&units).ok()?;
+        let encoded = script
+            .strip_prefix("$EncodedCommand = '")?
+            .split_once("'\n")?
+            .0;
+        let command = String::from_utf8(engine.decode(encoded).ok()?).ok()?;
+        RECORDINGS.with(|slot| {
+            let slot = slot.borrow();
+            let recording = slot.as_ref()?.get(&command);
+            Some(match recording {
+                Some(r) => Ok(spawn_outcome(
+                    r.stdout.clone(),
+                    r.stderr.clone(),
+                    r.exit_code.unwrap_or(1),
+                    r.timed_out,
+                )),
+                None => Err(format!("pwsh replay: no recording for {command:?}")),
+            })
+        })
+    }
 }
 
 /// Maps to: CC `parser.ts:1136-1261#parsePowerShellCommandImpl`.
@@ -1195,7 +1419,12 @@ fn parse_powershell_command_impl(command: &str) -> ParsedPowerShellCommand {
         );
     }
 
-    let Some(pwsh_path) = crate::utils::shell::powershell_detection::get_cached_powershell_path()
+    #[cfg(test)]
+    let replayed_path = pwsh_replay::active().then(|| "/replay/pwsh".to_string());
+    #[cfg(not(test))]
+    let replayed_path = None;
+    let Some(pwsh_path) = replayed_path
+        .or_else(crate::utils::shell::powershell_detection::get_cached_powershell_path)
     else {
         return make_invalid_result(
             command,
@@ -1271,7 +1500,7 @@ fn parse_powershell_command_impl(command: &str) -> ParsedPowerShellCommand {
         );
     }
 
-    let trimmed = outcome.stdout.trim();
+    let trimmed = outcome.stdout.js_trim();
     if trimmed.is_empty() {
         crate::utils::debug::log_for_debugging("PowerShell parser: empty stdout from pwsh");
         return make_invalid_result(

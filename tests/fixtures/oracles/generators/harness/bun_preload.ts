@@ -14,7 +14,7 @@ plugin({
     build.onLoad(
       {
         filter: new RegExp(
-          `^${root}/src/(utils/bash/(bashParser|parser|ParsedCommand)\\.ts|utils/permissions/yoloClassifier\\.ts|utils/protectedNamespace\\.ts|bootstrap/state\\.ts)$`,
+          `^${root}/src/(utils/bash/(bashParser|parser|ParsedCommand)\\.ts|utils/powershell/parser\\.ts|utils/permissions/yoloClassifier\\.ts|utils/protectedNamespace\\.ts|bootstrap/state\\.ts)$`,
         ),
       },
       args => ({

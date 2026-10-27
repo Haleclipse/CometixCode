@@ -23,7 +23,7 @@ use super::mode_validation::check_permission_mode;
 use super::path_validation::{
     check_path_constraints, dangerous_removal_deny, is_dangerous_removal_raw_path,
 };
-use super::powershell_security::powershell_command_is_safe;
+use super::powershell_security::{PowerShellSecurityResult, powershell_command_is_safe};
 use super::read_only_validation::{
     arg_leaks_value, is_cwd_changing_cmdlet, is_read_only_command, resolve_to_canonical,
 };
@@ -145,13 +145,18 @@ pub fn powershell_tool_has_permission(
         ));
     }
 
-    if !crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK").as_deref(),
-    ) {
-        if let PermissionResult::Ask {
-            decision_reason: Some(PermissionDecisionReason::SafetyCheck { reason, .. }),
-            ..
-        } = powershell_command_is_safe(command)
+    // CC runs the security check only after `:764` returned for a parse
+    // failure, so here it runs on a valid parse only; the parse-failed branch
+    // itself is not ported yet. The label stays SafetyCheck until the rest of
+    // this function follows CC (docs/POWERSHELL_PERMISSIONS_PS.md §2.2).
+    if parsed.valid
+        && !crate::utils::env_utils::is_env_truthy(
+            crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK")
+                .as_deref(),
+        )
+    {
+        if let PowerShellSecurityResult::Ask { message: reason } =
+            powershell_command_is_safe(command, &parsed)
         {
             let decision_reason = PermissionDecisionReason::SafetyCheck {
                 reason,
@@ -752,6 +757,32 @@ mod tests {
             } => {}
             other => panic!("expected SafetyCheck ask, got {other:?}"),
         }
+    }
+
+    /// CC calls `powershellCommandIsSafe` only after the `!parsed.valid`
+    /// return at `powershellPermissions.ts:764`, so a command pwsh cannot
+    /// parse never gets the security check's "Could not parse command for
+    /// security analysis" ask. The pwsh output is the one recorded in the
+    /// PS-1 oracle fixture.
+    #[test]
+    fn parse_failure_never_reaches_the_security_check() {
+        use crate::utils::powershell::parser::pwsh_replay;
+        let command = "& $a.`b";
+        let row: serde_json::Value = include_str!(
+            "../../../tests/fixtures/oracles/powershell-security-2.1.88/security.jsonl"
+        )
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["s"] == command)
+        .expect("fixture row");
+        assert_eq!(row["parsed"]["valid"], false);
+        let result = pwsh_replay::with_recordings(pwsh_replay::recordings(&[row]), || {
+            powershell_tool_has_permission(command, &ToolPermissionContext::default())
+        });
+        assert!(
+            !format!("{result:?}").contains("Could not parse command for security analysis"),
+            "{result:?}"
+        );
     }
 
     #[test]

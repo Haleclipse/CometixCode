@@ -27,6 +27,9 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
 | T10a-7 many-`#` corpus | `python3 -I t10a7_hash_corpus.py <out.jsonl>` | 201,000 | SHA-256 `01ddb4cb52f84c440610a22e952fd1ac298af43a1e98f513b3165639765eaa3f` |
 | T10b-1 heredoc corpus | `python3 -I t10b1_heredoc_corpus.py <out.jsonl>` | 200,000 | SHA-256 `4a7ffe79dcdd7dccc08eb5f914bd6a7c96ee1fb5189a6820f1d5aeede01c91e9` |
 | T10b-2 security corpus | `python3 -I t10b2_security_corpus.py <out.jsonl>` | 333,724 | SHA-256 `fb5744f8b7ba845ec87b6e7cc7e10e33811143554171b1454e5bd3269bdf1421` |
+| PS-1 PowerShell security corpus | `python3 -I ps1_security_corpus.py <out.jsonl>` | 36,342 | SHA-256 `dbe663b5bbfe2320b034110bb127a58eac81e0f1896bed984cad12243de4a811` |
+| PS-1 witness class | same, with `--witnesses` | 12 | SHA-256 `7a1cb9d62858a07c385da09970acbd6d76819787e4a2ed7f90234ba896b78dd2` |
+| PS-1 synthetic pwsh records | `python3 -I ps1_synthetic_records.py <out.jsonl>` | 22 | SHA-256 `6991a68cfe4fa5757fd66fba2c011148453f312bede6bcd785f7d52847a83c57` |
 
 - `t10a3_permission_corpus.js` is the T10a-3 generator: the 294 hand-written
   inputs of `handwritten.js`, then mulberry32 streams seeded 0xc0de5 (30,000
@@ -75,6 +78,24 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   82,675 followed by this corpus, (c), the T10a-7 corpus, the T10b-1 corpus
   and (b), deduplicated in that order: 1,814,615 commands. The permission
   comparison ran on the 82,675 followed by this corpus: 416,146 commands.
+- `ps1_security_corpus.py` is the corpus of the `powershellSecurity.ts` port
+  (PS-1, `docs/POWERSHELL_PERMISSIONS_PS.md`): the hand-written seeds of 25
+  classes (one per check, plus benign commands), 13 commands around the
+  4,500-byte parse limit, then per class `random.Random(0x951000 + index)`
+  draws of a seed under one to three transforms (case, dash variants, `/`,
+  backticks, colon binding, aliases, module qualifiers, wrappers, quoted
+  names, whitespace, parameter abbreviation, path prefixes), and 6,000
+  commands joining two to four of them (seed 0x951FFF). `--witnesses` writes
+  the hand-written commands for the mutations nothing above tells apart.
+  The oracle ran on the corpus, then the witness class, then the synthetic
+  records: 36,376 commands.
+- `ps1_synthetic_records.py` writes `ps_raw_record.mjs` records pwsh never
+  produced (non-zero exits, a signal, a double timeout, empty or whitespace
+  output, invalid JSON, a valid parse wrapped in BOM, NEL, U+2028 or NBSP),
+  for what CC does with an execa result.
+- `ps1_fixture_pick.py` picks `../powershell-security-2.1.88/security.jsonl`
+  from a run; `ps1_mutation_witnesses.jsonl` lists the corpus commands it adds
+  for mutations its sample missed (`{"m", "s"}`, from the PS-1 mutation runs).
 
 ## Harness
 
@@ -132,6 +153,25 @@ telemetry reads it, under `USER_TYPE=ant`).
   `CC_PATCH=dev` applies the Rust parser deviations, as the internal build's
   expected values need. `../bash-security-2.1.88/security.jsonl` is a pick of
   its rows.
+- `ps_raw_record.mjs <in.jsonl> <out-dir> [jobs] [pwsh]` records pwsh's raw
+  parse output per command, spawning it as CC's `parsePowerShellCommandImpl`
+  does (`-NoProfile -NonInteractive -NoLogo -EncodedCommand`, the script built
+  from `PARSE_SCRIPT_BODY` read out of CC's `parser.ts`), in resumable chunks
+  of 500. Each worker gets its own `XDG_CACHE_HOME`: concurrent pwsh processes
+  writing the shared multicore-JIT profile in `~/.cache/powershell` corrupted
+  it once, after which every pwsh start died with "Stack overflow.". Non-zero
+  exits are retried (the script always exits 0, so they are pwsh failing to
+  start). Records are `{"s", "stdout", "stderr", "exitCode", "timedOut"}`, or
+  `{"s", "skip": true}` over CC's 4,500-byte limit.
+- `ps_security_driver.mjs <raw.jsonl> <out.jsonl>`, run with
+  `CC_PWSH_REPLAY=1`: per record, `[parsed, safety]` of CC's
+  `parsePowerShellCommand` (as JSON) and `powershellCommandIsSafe`
+  (`[behavior, message]`). `CC_PWSH_REPLAY=1` replaces `parser.ts`'s `execa`
+  and `getCachedPowerShellPath` (patches.mjs): the command is decoded from
+  the `-EncodedCommand` argument and answered from the recording with execa's
+  `stripFinalNewline`, so the rest of CC's parse path runs as is. Run it like
+  `heredoc_driver.mjs`. The Rust side replays the same recordings through
+  `utils/powershell/parser.rs` `pwsh_replay` (test builds only).
 - Labels are `behavior:decisionReason.type`, with `:mode` for mode reasons and
   `:approvable=<classifierApprovable>` for safety checks; the Rust probes
   print the same labels.

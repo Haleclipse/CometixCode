@@ -5,6 +5,7 @@
 //!   and execution (`call`:595, `runPowerShellCommand`:863)
 //! - CC `tools/PowerShellTool/UI.tsx` for recorded transcript rendering
 
+pub mod clm_types;
 pub mod command_semantics;
 pub mod common_parameters;
 pub mod destructive_command_warning;

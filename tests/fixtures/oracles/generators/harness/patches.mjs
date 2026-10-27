@@ -10,7 +10,8 @@
 // auto mode's telemetry (envUtils.ts isInProtectedNamespace, USER_TYPE=ant).
 // CC_CLASSIFIER=block makes the auto-mode classifier (yoloClassifier.ts
 // classifyYoloAction) block every action without a request, as the Rust
-// tests' COMETIX_AUTO_CLASSIFIER_FORCE=block does.
+// tests' COMETIX_AUTO_CLASSIFIER_FORCE=block does. CC_PWSH_REPLAY=1 replays
+// recorded pwsh output in utils/powershell/parser.ts (see PWSH_REPLAY_EXECA).
 
 import { fileURLToPath } from 'node:url'
 
@@ -56,6 +57,29 @@ function __ccTreeDepth(root) {
     for (const c of n.children) stack.push([c, d + 1])
   }
   return max
+}
+`
+
+// CC_PWSH_REPLAY=1: parser.ts's execa call returns what ps_raw_record.mjs
+// recorded for the command instead of spawning pwsh. The command is decoded
+// from the -EncodedCommand argument the way pwsh would; the recording is looked
+// up in globalThis.__ccPwshReplay (a Map the driver fills). execa's own
+// stripFinalNewline (on by default) is applied to stdout and stderr.
+const PWSH_REPLAY_EXECA = `import __ccStripFinalNewline from 'strip-final-newline'
+async function execa(_file: string, args: string[], _options: unknown): Promise<any> {
+  const script = Buffer.from(args[args.length - 1], 'base64').toString('utf16le')
+  const m = /^\\$EncodedCommand = '([^']*)'\\n/.exec(script)
+  if (!m) throw new Error('pwsh replay: no $EncodedCommand')
+  const command = Buffer.from(m[1], 'base64').toString('utf8')
+  const r = (globalThis as any).__ccPwshReplay?.get(command)
+  if (!r || r.skip) throw new Error('pwsh replay: no recording for ' + JSON.stringify(command))
+  return {
+    stdout: __ccStripFinalNewline(r.stdout),
+    stderr: __ccStripFinalNewline(r.stderr),
+    timedOut: r.timedOut,
+    failed: r.timedOut || r.exitCode !== 0,
+    exitCode: r.timedOut ? undefined : r.exitCode,
+  }
 }
 `
 
@@ -118,6 +142,15 @@ export function patchSource(path, source) {
     )
     source +=
       "\nexport async function classifyYoloAction(..._a: any[]): Promise<any> { return { shouldBlock: true, reason: 'forced block', model: 'forced' } }\n"
+  } else if (path.endsWith('/src/utils/powershell/parser.ts') && process.env.CC_PWSH_REPLAY === '1') {
+    source = replaceExactly(source, "import { execa } from 'execa'\n", PWSH_REPLAY_EXECA, 1, 'pwsh replay execa')
+    source = replaceExactly(
+      source,
+      "import { getCachedPowerShellPath } from '../shell/powershellDetection.js'\n",
+      'async function getCachedPowerShellPath(): Promise<string> { return "/replay/pwsh" }\n',
+      1,
+      'pwsh replay path',
+    )
   } else if (path.endsWith('/src/utils/protectedNamespace.ts')) {
     if (source.includes('@generated-stub') && !/export function checkProtectedNamespace\b/.test(source)) {
       source += '\nexport function checkProtectedNamespace(): boolean { return false }\n'

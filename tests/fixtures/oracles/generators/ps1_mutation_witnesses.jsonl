@@ -1,0 +1,8 @@
+{"m": "P8", "s": "& 'Get-Process' | ForEach-Object -`Process { $_ }"}
+{"m": "P9", "s": "Start-Process x -Verb:' RunAs '; Get-Date"}
+{"m": "P10", "s": "start x /Verb:\"RunAs\""}
+{"m": "P10", "s": "StaRT-pROcess x /v`Erb:RuNAS"}
+{"m": "P10", "s": "Start-Process x /Verb:\"RunAs\""}
+{"m": "P14", "s": ".\\nv x 1"}
+{"m": "P14", "s": ".\\sv\tx 1"}
+{"m": "P14", "s": ".\\sv x 1"}
