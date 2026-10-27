@@ -4,6 +4,10 @@
 //! limits, and task output formatting. Invalid and capped values are logged
 //! as `${name} ${message}` to the debug log, as CC does.
 
+use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::js_parse_int;
+use crate::utils::zod::javascript_number_to_string;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvVarValidationStatus {
     Valid,
@@ -36,26 +40,15 @@ pub fn validate_bounded_int_env_var(
     default_value: usize,
     upper_limit: usize,
 ) -> EnvVarValidationResult {
-    let Some(value) = value else {
+    let Some(value) = value.truthy() else {
         return EnvVarValidationResult {
             effective: default_value,
             status: EnvVarValidationStatus::Valid,
             message: None,
         };
     };
-
-    // JS `if (!value)` treats the empty string as absent; whitespace-only
-    // strings remain truthy and then fail parseInt below.
-    if value.is_empty() {
-        return EnvVarValidationResult {
-            effective: default_value,
-            status: EnvVarValidationStatus::Valid,
-            message: None,
-        };
-    }
-
-    // `isNaN(parsed) || parsed <= 0`.
-    let Some(parsed) = parse_js_decimal_int_prefix(value).filter(|parsed| *parsed > 0) else {
+    let parsed = js_parse_int(value, Some(10));
+    if parsed.is_nan() || parsed <= 0.0 {
         let message = format!("Invalid value \"{value}\" (using default: {default_value})");
         crate::utils::debug::log_for_debugging(&format!("{name} {message}"));
         return EnvVarValidationResult {
@@ -63,10 +56,12 @@ pub fn validate_bounded_int_env_var(
             status: EnvVarValidationStatus::Invalid,
             message: Some(message),
         };
-    };
-
-    if parsed > upper_limit as i64 {
-        let message = format!("Capped from {parsed} to {upper_limit}");
+    }
+    if parsed > upper_limit as f64 {
+        let message = format!(
+            "Capped from {} to {upper_limit}",
+            javascript_number_to_string(parsed)
+        );
         crate::utils::debug::log_for_debugging(&format!("{name} {message}"));
         return EnvVarValidationResult {
             effective: upper_limit,
@@ -74,46 +69,12 @@ pub fn validate_bounded_int_env_var(
             message: Some(message),
         };
     }
-
+    // An integer in `1..=upper_limit`.
     EnvVarValidationResult {
         effective: parsed as usize,
         status: EnvVarValidationStatus::Valid,
         message: None,
     }
-}
-
-/// Mirrors JS `parseInt(value, 10)` for the decimal-prefix cases used by the
-/// official validator: leading whitespace and sign are accepted, parsing stops
-/// at the first non-digit, and missing digits yields NaN.
-fn parse_js_decimal_int_prefix(value: &str) -> Option<i64> {
-    let trimmed = value.trim_start();
-    let mut chars = trimmed.chars().peekable();
-    let sign = match chars.peek().copied() {
-        Some('+') => {
-            chars.next();
-            1i64
-        }
-        Some('-') => {
-            chars.next();
-            -1i64
-        }
-        _ => 1i64,
-    };
-
-    let mut digits = String::new();
-    while let Some(ch) = chars.peek().copied() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-            chars.next();
-        } else {
-            break;
-        }
-    }
-
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<i64>().ok().map(|value| value * sign)
 }
 
 #[cfg(test)]
@@ -177,6 +138,24 @@ mod tests {
         assert_eq!(
             validate_bounded_int_env_var("X", Some("   "), 30_000, 150_000).status,
             EnvVarValidationStatus::Invalid
+        );
+        // JS whitespace: U+FEFF and VT are skipped, U+0085 is not.
+        assert_eq!(
+            validate_bounded_int_env_var("X", Some("\u{feff}\u{b}9"), 30_000, 150_000).effective,
+            9
+        );
+        assert_eq!(
+            validate_bounded_int_env_var("X", Some("\u{85}9"), 30_000, 150_000).status,
+            EnvVarValidationStatus::Invalid
+        );
+        // Past i64 the Number still caps, printed as JS prints it.
+        assert_eq!(
+            validate_bounded_int_env_var("X", Some("100000000000000000000000"), 30_000, 150_000),
+            EnvVarValidationResult {
+                effective: 150_000,
+                status: EnvVarValidationStatus::Capped,
+                message: Some("Capped from 1e+23 to 150000".to_string()),
+            }
         );
     }
 }

@@ -23,16 +23,15 @@ pub fn build_redirect_uri(port: Option<u16>) -> String {
     )
 }
 
-/// Maps to: CC `services/mcp/oauthPort.ts:27-33` `getMcpOAuthCallbackPort`.
+/// Maps to: CC `services/mcp/oauthPort.ts:27-30` `getMcpOAuthCallbackPort`.
+/// Representation deviation: the port is a `u16`, so a value above 65535,
+/// which CC hands on to `listen`, is dropped here.
 fn get_mcp_oauth_callback_port() -> Option<u16> {
-    let value = crate::utils::process_env::var("MCP_OAUTH_CALLBACK_PORT")?;
-    let digits = value
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect::<String>();
-    let port = digits.parse::<u64>().ok()?;
-    u16::try_from(port).ok().filter(|port| *port > 0)
+    let port = crate::utils::string_utils::js_parse_int(
+        &crate::utils::process_env::var("MCP_OAUTH_CALLBACK_PORT").unwrap_or_default(),
+        Some(10),
+    );
+    (port > 0.0 && port <= f64::from(u16::MAX)).then_some(port as u16)
 }
 
 /// Maps to: CC `services/mcp/oauthPort.ts:36-92` `findAvailablePort`.
@@ -87,6 +86,11 @@ mod tests {
         );
         let _env = EnvVarGuard::set("MCP_OAUTH_CALLBACK_PORT", " 4567trailing");
         assert_eq!(get_mcp_oauth_callback_port(), Some(4567));
+        // `parseInt` takes a sign and skips JS whitespace only.
+        let _env = EnvVarGuard::set("MCP_OAUTH_CALLBACK_PORT", "\u{feff}+4568");
+        assert_eq!(get_mcp_oauth_callback_port(), Some(4568));
+        let _env = EnvVarGuard::set("MCP_OAUTH_CALLBACK_PORT", "\u{85}4569");
+        assert_eq!(get_mcp_oauth_callback_port(), None);
         assert_eq!(
             REDIRECT_PORT_RANGE,
             if cfg!(target_os = "windows") {

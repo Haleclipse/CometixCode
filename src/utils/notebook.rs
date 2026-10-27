@@ -1,15 +1,19 @@
 //! Maps to: CC `utils/notebook.ts`.
 
-use crate::utils::string_utils::is_js_whitespace;
+use crate::utils::string_utils::{is_js_whitespace, js_parse_int};
 use serde_json::Value;
 
-/// Maps to: CC `utils/notebook.ts#parseCellId`.
-pub fn parse_cell_id(cell_id: &str) -> Option<usize> {
+/// Maps to: CC `utils/notebook.ts:217-224#parseCellId`. The result is the JS
+/// Number, digits past `Number.MAX_SAFE_INTEGER` rounded as `parseInt` rounds
+/// them; callers project it to an index.
+pub fn parse_cell_id(cell_id: &str) -> Option<f64> {
+    // `/^cell-(\d+)$/`
     let digits = cell_id.strip_prefix("cell-")?;
-    if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    digits.parse::<usize>().ok()
+    let index = js_parse_int(digits, Some(10));
+    (!index.is_nan()).then_some(index)
 }
 
 const LARGE_OUTPUT_THRESHOLD: usize = 10_000;
@@ -465,11 +469,17 @@ mod tests {
 
     #[test]
     fn parse_cell_id_matches_official_cell_dash_index_pattern() {
-        assert_eq!(parse_cell_id("cell-0"), Some(0));
-        assert_eq!(parse_cell_id("cell-42"), Some(42));
+        assert_eq!(parse_cell_id("cell-0"), Some(0.0));
+        assert_eq!(parse_cell_id("cell-42"), Some(42.0));
         assert_eq!(parse_cell_id("cell-a"), None);
         assert_eq!(parse_cell_id("42"), None);
         assert_eq!(parse_cell_id("cell-"), None);
+        assert_eq!(parse_cell_id("cell- 4"), None);
+        assert_eq!(parse_cell_id("cell-4\n"), None);
+        assert_eq!(
+            parse_cell_id("cell-9007199254740993"),
+            Some(9_007_199_254_740_992.0)
+        );
     }
 
     #[test]

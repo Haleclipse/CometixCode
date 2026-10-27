@@ -6,44 +6,22 @@ use crate::utils::process_env::JsTruthy;
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Maps to: CC `utils/mcpValidation.ts:12` `MCP_TOKEN_COUNT_THRESHOLD_FACTOR`.
+/// Maps to: CC `utils/mcpValidation.ts:14` `MCP_TOKEN_COUNT_THRESHOLD_FACTOR`.
 pub const MCP_TOKEN_COUNT_THRESHOLD_FACTOR: f64 = 0.5;
-/// Maps to: CC `utils/mcpValidation.ts:13` `IMAGE_TOKEN_ESTIMATE`.
+/// Maps to: CC `utils/mcpValidation.ts:15` `IMAGE_TOKEN_ESTIMATE`.
 pub const IMAGE_TOKEN_ESTIMATE: usize = 1_600;
-/// Maps to: CC `utils/mcpValidation.ts:14` `DEFAULT_MAX_MCP_OUTPUT_TOKENS`.
+/// Maps to: CC `utils/mcpValidation.ts:16` `DEFAULT_MAX_MCP_OUTPUT_TOKENS`.
 const DEFAULT_MAX_MCP_OUTPUT_TOKENS: f64 = 25_000.0;
 
-/// Maps to: CC `utils/mcpValidation.ts:26-49` `getMaxMcpOutputTokens`.
+/// Maps to: CC `utils/mcpValidation.ts:26-47` `getMaxMcpOutputTokens`.
 ///
 /// Cometix resolves the `tengu_satin_quoll` override map from the
 /// source-controlled switch table instead of GrowthBook.
 pub fn get_max_mcp_output_tokens() -> f64 {
     if let Some(value) = crate::utils::process_env::var("MAX_MCP_OUTPUT_TOKENS").truthy() {
-        let bytes = value.as_bytes();
-        let mut index = 0usize;
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        let sign = if bytes.get(index) == Some(&b'-') {
-            index += 1;
-            -1.0
-        } else {
-            if bytes.get(index) == Some(&b'+') {
-                index += 1;
-            }
-            1.0
-        };
-        let start = index;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            index += 1;
-        }
-        if index > start {
-            if let Ok(parsed) = value[start..index].parse::<f64>() {
-                let parsed = sign * parsed;
-                if parsed.is_finite() && parsed > 0.0 {
-                    return parsed;
-                }
-            }
+        let parsed = crate::utils::string_utils::js_parse_int(&value, Some(10));
+        if parsed.is_finite() && parsed > 0.0 {
+            return parsed;
         }
     }
 
@@ -293,6 +271,14 @@ mod tests {
         let _max = EnvVarGuard::set("MAX_MCP_OUTPUT_TOKENS", "  +5tail");
         assert_eq!(get_max_mcp_output_tokens(), 5.0);
         assert_eq!(get_content_size_estimate(&Value::String("😀😀".into())), 1);
+        // `parseInt` skips JS whitespace (VT, U+FEFF) but not U+0085, and
+        // `Number.isFinite` turns away a 400-digit run.
+        let _max = EnvVarGuard::set("MAX_MCP_OUTPUT_TOKENS", "\u{b}\u{feff}6");
+        assert_eq!(get_max_mcp_output_tokens(), 6.0);
+        let _max = EnvVarGuard::set("MAX_MCP_OUTPUT_TOKENS", "\u{85}6");
+        assert_eq!(get_max_mcp_output_tokens(), DEFAULT_MAX_MCP_OUTPUT_TOKENS);
+        let _max = EnvVarGuard::set("MAX_MCP_OUTPUT_TOKENS", "9".repeat(400));
+        assert_eq!(get_max_mcp_output_tokens(), DEFAULT_MAX_MCP_OUTPUT_TOKENS);
     }
 
     #[tokio::test]

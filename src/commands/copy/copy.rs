@@ -20,6 +20,7 @@ use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
 use crate::types::message::{AssistantContent, Message};
+use crate::utils::string_utils::{JsTrim, js_string_to_number};
 use iocraft::prelude::*;
 use marked_rs::{MarkedOptions, Token as MarkedToken};
 use std::path::{Path, PathBuf};
@@ -148,29 +149,6 @@ fn line_count(text: &str) -> usize {
     text.chars().filter(|character| *character == '\n').count() + 1
 }
 
-fn parse_js_integer(text: &str) -> Option<usize> {
-    let radix_value = [
-        ("0x", 16),
-        ("0X", 16),
-        ("0b", 2),
-        ("0B", 2),
-        ("0o", 8),
-        ("0O", 8),
-    ]
-    .into_iter()
-    .find_map(|(prefix, radix)| {
-        text.strip_prefix(prefix)
-            .map(|digits| usize::from_str_radix(digits, radix).ok())
-    });
-    if let Some(value) = radix_value {
-        return value;
-    }
-
-    let number = text.parse::<f64>().ok()?;
-    (number.is_finite() && number >= 0.0 && number.fract() == 0.0 && number <= usize::MAX as f64)
-        .then(|| number as usize)
-}
-
 /// Maps to: CC `commands/copy/copy.tsx:103-120` `truncateLine`, using
 /// terminal cell width rather than bytes.
 pub fn truncate_line(text: &str, max_len: usize) -> String {
@@ -216,21 +194,17 @@ fn prepare_call(messages: &[Message], args: &str, copy_full_response: bool) -> C
     }
 
     let mut age = 0;
-    let arg = args.trim();
+    let arg = args.js_trim();
     if !arg.is_empty() {
-        let Some(index) = parse_js_integer(arg) else {
-            return CopyCall::Output {
-                text: format!("Usage: /copy [N] where N is 1 (latest), 2, 3, … Got: {arg}"),
-                is_error: false,
-            };
-        };
-        if index < 1 {
+        let n = js_string_to_number(arg);
+        // `!Number.isInteger(n) || n < 1`.
+        if !n.is_finite() || n.fract() != 0.0 || n < 1.0 {
             return CopyCall::Output {
                 text: format!("Usage: /copy [N] where N is 1 (latest), 2, 3, … Got: {arg}"),
                 is_error: false,
             };
         }
-        if index > texts.len() {
+        if n > texts.len() as f64 {
             return CopyCall::Output {
                 text: format!(
                     "Only {} assistant {} available to copy",
@@ -244,7 +218,8 @@ fn prepare_call(messages: &[Message], args: &str, copy_full_response: bool) -> C
                 is_error: false,
             };
         }
-        age = index - 1;
+        // An integer in `1..=texts.len()`.
+        age = n as usize - 1;
     }
 
     let text = texts[age].clone();
@@ -917,6 +892,22 @@ mod tests {
                 text: "Usage: /copy [N] where N is 1 (latest), 2, 3, … Got: 1.5".to_string(),
                 is_error: false,
             }
+        );
+        // `Number` takes `0x` digits only, and `+`, `.` and an exponent.
+        assert_eq!(
+            prepare_call(&messages, "0x+2", false),
+            CopyCall::Output {
+                text: "Usage: /copy [N] where N is 1 (latest), 2, 3, … Got: 0x+2".to_string(),
+                is_error: false,
+            }
+        );
+        assert_eq!(
+            prepare_call(&messages, "+2.", false),
+            prepare_call(&messages, "2", false)
+        );
+        assert_eq!(
+            prepare_call(&messages, "\u{feff}2", false),
+            prepare_call(&messages, "2", false)
         );
     }
 

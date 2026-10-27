@@ -3,40 +3,21 @@
 //! Maps to: CC `utils/timeouts.ts`.
 
 use crate::utils::process_env::JsTruthy;
-use crate::utils::string_utils::JsTrim;
+use crate::utils::string_utils::js_parse_int;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 
-fn js_parse_int_base10_positive(value: &str) -> Option<u64> {
-    let value = value.js_trim_start();
-    let (negative, digits_source) = match value.as_bytes().first() {
-        Some(b'+') => (false, &value[1..]),
-        Some(b'-') => (true, &value[1..]),
-        _ => (false, value),
-    };
-    if negative {
-        return None;
-    }
-    let digits = digits_source
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .collect::<Vec<_>>();
-    if digits.is_empty() {
-        return None;
-    }
-    let parsed = digits.into_iter().fold(0u64, |value, digit| {
-        value
-            .saturating_mul(10)
-            .saturating_add(u64::from(digit - b'0'))
-    });
-    (parsed > 0).then_some(parsed)
-}
-
+/// The timeouts are integer milliseconds: a value past `u64::MAX`, which CC
+/// keeps as a Number, saturates.
 pub fn get_default_bash_timeout_ms_from_value(value: Option<&str>) -> u64 {
-    value
-        .and_then(js_parse_int_base10_positive)
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
+    if let Some(value) = value.truthy() {
+        let parsed = js_parse_int(value, Some(10));
+        if !parsed.is_nan() && parsed > 0.0 {
+            return parsed as u64;
+        }
+    }
+    DEFAULT_TIMEOUT_MS
 }
 
 /// Maps to CC `getDefaultBashTimeoutMs(env)`.
@@ -49,11 +30,15 @@ pub fn get_default_bash_timeout_ms() -> u64 {
 }
 
 pub fn get_max_bash_timeout_ms_from_values(maximum: Option<&str>, default: Option<&str>) -> u64 {
-    let default = get_default_bash_timeout_ms_from_value(default);
-    maximum
-        .and_then(js_parse_int_base10_positive)
-        .unwrap_or(MAX_TIMEOUT_MS)
-        .max(default)
+    if let Some(maximum) = maximum.truthy() {
+        let parsed = js_parse_int(maximum, Some(10));
+        if !parsed.is_nan() && parsed > 0.0 {
+            // Ensure max is at least as large as default. Past `u64::MAX`
+            // the integer timeout saturates.
+            return (parsed as u64).max(get_default_bash_timeout_ms_from_value(default));
+        }
+    }
+    MAX_TIMEOUT_MS.max(get_default_bash_timeout_ms_from_value(default))
 }
 
 /// Maps to CC `getMaxBashTimeoutMs(env)`.

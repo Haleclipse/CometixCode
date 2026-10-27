@@ -23,42 +23,11 @@ pub struct FileReadingLimits {
 }
 
 /// Env override for max output tokens.
-/// Maps to: CC `getEnvMaxTokens` (:24-33), including `parseInt(..., 10)`
-/// decimal-prefix behavior and JavaScript Number overflow.
+/// Maps to: CC `getEnvMaxTokens` (:24-33).
 fn get_env_max_tokens() -> Option<f64> {
     let override_value =
         crate::utils::process_env::var("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS").truthy()?;
-    let trimmed = override_value.trim_start_matches(|character| {
-        matches!(
-            character,
-            '\u{0009}'..='\u{000d}'
-                | '\u{0020}'
-                | '\u{00a0}'
-                | '\u{1680}'
-                | '\u{2000}'..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-        )
-    });
-    let (negative, digits_source) = match trimmed.as_bytes().first() {
-        Some(b'+') => (false, &trimmed[1..]),
-        Some(b'-') => (true, &trimmed[1..]),
-        _ => (false, trimmed),
-    };
-    let digits = digits_source
-        .as_bytes()
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .copied()
-        .collect::<Vec<_>>();
-    if digits.is_empty() || negative {
-        return None;
-    }
-    let parsed = std::str::from_utf8(&digits).ok()?.parse::<f64>().ok()?;
+    let parsed = crate::utils::string_utils::js_parse_int(&override_value, Some(10));
     (!parsed.is_nan() && parsed > 0.0).then_some(parsed)
 }
 

@@ -677,16 +677,12 @@ struct ParsedNotebookCellIndex {
     display: String,
 }
 
-/// Maps to JS `parseInt(..., 10)`: every decimal is first projected through
-/// IEEE-754, including host-representable integers above `Number.MAX_SAFE_INTEGER`.
-/// Values larger than the host index width still reach the official
-/// out-of-bounds error rather than falling back to the "ID not found" branch.
+/// CC `parseCellId` ([`crate::utils::notebook::parse_cell_id`]), with the
+/// Number projected to an index and to its message spelling. Values larger
+/// than the host index width still reach the official out-of-bounds error
+/// rather than falling back to the "ID not found" branch.
 fn parse_notebook_cell_index(cell_id: &str) -> Option<ParsedNotebookCellIndex> {
-    let digits = cell_id.strip_prefix("cell-")?;
-    if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
-        return None;
-    }
-    let number = digits.parse::<f64>().ok()?;
+    let number = crate::utils::notebook::parse_cell_id(cell_id)?;
     let display = if number.is_infinite() {
         "Infinity".to_string()
     } else {

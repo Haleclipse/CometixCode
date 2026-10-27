@@ -197,22 +197,12 @@ pub fn get_ripgrep_status() -> RipgrepStatusInfo {
     }
 }
 
+/// CC `ripgrep.ts:131-132` `parseInt(… || '', 10) || 0`, where only a value
+/// above 0 is used; the seconds become an integer `Duration`, saturating past
+/// `u64::MAX`.
 fn parse_timeout_seconds(value: &str) -> u64 {
-    let trimmed = value.trim_start();
-    let (negative, digits) = match trimmed.as_bytes().first() {
-        Some(b'+') => (false, &trimmed[1..]),
-        Some(b'-') => (true, &trimmed[1..]),
-        _ => (false, trimmed),
-    };
-    let digit_count = digits
-        .as_bytes()
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    if negative || digit_count == 0 {
-        return 0;
-    }
-    digits[..digit_count].parse::<u64>().unwrap_or(u64::MAX)
+    let parsed = crate::utils::string_utils::js_parse_int(value, Some(10));
+    if parsed > 0.0 { parsed as u64 } else { 0 }
 }
 
 fn platform_default_timeout_seconds() -> u64 {
@@ -1025,6 +1015,8 @@ mod tests {
             ("-3", 0),
             ("0", 0),
             ("garbage", 0),
+            ("\u{feff}\u{b}9", 9),
+            ("\u{85}9", 0),
         ] {
             assert_eq!(parse_timeout_seconds(input), expected, "input={input:?}");
         }

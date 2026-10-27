@@ -14,7 +14,7 @@ use crate::utils::auth::{is_claude_ai_subscriber, refresh_and_get_aws_credential
 use crate::utils::env_utils::{get_aws_region, get_vertex_region_for_model};
 use crate::utils::model::model::get_small_fast_model;
 use crate::utils::process_env::{self, EnvSnapshot, JsTruthy};
-use crate::utils::string_utils::JsTrim;
+use crate::utils::string_utils::{JsTrim, js_parse_int};
 use anthropic_sdk::Nullable;
 use std::collections::HashMap;
 
@@ -271,26 +271,16 @@ pub async fn get_anthropic_client(
 
     // ----- Common client args -----
     // Maps to: CC services/api/client.ts:142-152:
-    // `parseInt(process.env.API_TIMEOUT_MS || String(600 * 1000), 10)`, that
-    // is leading ECMAScript whitespace (not U+0085), an optional sign, then
-    // the longest digit run. Node's `setTimeout` treats NaN, zero, negative
-    // and over-2^31-1 delays as 1 ms, so such values time CC's requests out
-    // at once; the default is used instead.
+    // `parseInt(process.env.API_TIMEOUT_MS || String(600 * 1000), 10)`.
+    // Node's `setTimeout` treats NaN, zero, negative and over-2^31-1 delays
+    // as 1 ms, so such values time CC's requests out at once; the default is
+    // used instead.
     let timeout_ms: u64 = env
         .var("API_TIMEOUT_MS")
         .truthy()
-        .and_then(|value| {
-            let value = value.trim_start_matches(|c: char| {
-                (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
-            });
-            let digits = value.strip_prefix('+').unwrap_or(value);
-            let end = digits
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(digits.len());
-            digits[..end].parse::<u64>().ok()
-        })
-        .filter(|timeout| (1..=i32::MAX as u64).contains(timeout))
-        .unwrap_or(DEFAULT_API_TIMEOUT_MS);
+        .map(|value| js_parse_int(value, Some(10)))
+        .filter(|timeout| (1.0..=f64::from(i32::MAX)).contains(timeout))
+        .map_or(DEFAULT_API_TIMEOUT_MS, |timeout| timeout as u64);
 
     // The SDK's `logLevel` default, `parseLogLevel(readEnv('ANTHROPIC_LOG'))`
     // (`log.ts:29-31`), from the snapshot. An empty value is unset; an

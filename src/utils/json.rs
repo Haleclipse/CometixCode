@@ -545,16 +545,12 @@ impl JsoncValue {
             8 => Ok(1.0),
             9 => Ok(0.0),
             11 => Ok(self.number.unwrap_or(f64::NAN)),
-            10 => Ok(
-                crate::utils::read_file_in_range::javascript_string_to_number(
-                    self.as_str().unwrap_or(""),
-                ),
-            ),
-            _ => Ok(
-                crate::utils::read_file_in_range::javascript_string_to_number(
-                    &self.array_string()?,
-                ),
-            ),
+            10 => Ok(crate::utils::string_utils::js_string_to_number(
+                self.as_str().unwrap_or(""),
+            )),
+            _ => Ok(crate::utils::string_utils::js_string_to_number(
+                &self.array_string()?,
+            )),
         }
     }
     fn has_object_prototype(&self) -> bool {

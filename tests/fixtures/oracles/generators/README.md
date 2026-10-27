@@ -103,6 +103,10 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   `../powershell-permissions-2.1.88/cases.jsonl`. The PowerShell tool is off
   by default in CC 2.1.88, so its batches take this lighter bar (no corpus or
   mutation runs); Bash does not.
+- `j2a_number_oracle.mjs` prints the expected values for the J2a batch
+  (`docs/JS_BUILTINS_CONSOLIDATION.md`): the `parseInt` / `Number` call sites
+  moved onto `string_utils`, each transcribed from its CC function. It needs
+  no harness; run it under Node and Bun and compare the two outputs.
 
 ## Harness
 

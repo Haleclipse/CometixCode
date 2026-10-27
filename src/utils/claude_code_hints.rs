@@ -2,6 +2,7 @@
 //!
 //! Maps to: CC `utils/claudeCodeHints.ts:1-176`.
 
+use crate::utils::string_utils::js_string_to_number;
 use regex::Regex;
 use std::sync::{LazyLock, Mutex};
 
@@ -55,30 +56,6 @@ fn parse_attrs(tag: &str) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
-fn parse_js_number_version(value: &str) -> Option<u32> {
-    let value = value.trim();
-    let parsed = if let Some(hex) = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-    {
-        u32::from_str_radix(hex, 16).ok().map(f64::from)
-    } else if let Some(binary) = value
-        .strip_prefix("0b")
-        .or_else(|| value.strip_prefix("0B"))
-    {
-        u32::from_str_radix(binary, 2).ok().map(f64::from)
-    } else if let Some(octal) = value
-        .strip_prefix("0o")
-        .or_else(|| value.strip_prefix("0O"))
-    {
-        u32::from_str_radix(octal, 8).ok().map(f64::from)
-    } else {
-        value.parse::<f64>().ok()
-    }?;
-    (parsed.is_finite() && parsed.fract() == 0.0 && parsed >= 0.0 && parsed <= u32::MAX as f64)
-        .then_some(parsed as u32)
-}
-
 /// Maps to CC `extractClaudeCodeHints(output, command)`.
 pub fn extract_claude_code_hints(output: &str, command: &str) -> ExtractedClaudeCodeHints {
     if !output.contains("<claude-code-hint") {
@@ -92,12 +69,14 @@ pub fn extract_claude_code_hints(output: &str, command: &str) -> ExtractedClaude
     let stripped = HINT_TAG
         .replace_all(output, |captures: &regex::Captures<'_>| {
             let attrs = parse_attrs(captures.get(0).map_or("", |value| value.as_str()));
+            // `SUPPORTED_VERSIONS.has(Number(attrs.v))`; `Number(undefined)`
+            // is NaN.
             let version = attrs
                 .get("v")
-                .and_then(|value| parse_js_number_version(value));
+                .map_or(f64::NAN, |value| js_string_to_number(value));
             let hint_type = attrs.get("type").cloned();
             let value = attrs.get("value").cloned();
-            if version == Some(1)
+            if version == 1.0
                 && hint_type.as_deref() == Some("plugin")
                 && value.as_ref().is_some_and(|value| !value.is_empty())
             {
@@ -189,6 +168,18 @@ mod tests {
             extract_claude_code_hints("<claude-code-hint v=2 type=plugin value=x@y />", "x")
                 .hints
                 .is_empty()
+        );
+        // `Number("0x+1")` is NaN; `Number("0x1")` is 1.
+        assert!(
+            extract_claude_code_hints("<claude-code-hint v=0x+1 type=plugin value=x@y />", "x")
+                .hints
+                .is_empty()
+        );
+        assert_eq!(
+            extract_claude_code_hints("<claude-code-hint v=0x1 type=plugin value=x@y />", "x")
+                .hints
+                .len(),
+            1
         );
     }
 }

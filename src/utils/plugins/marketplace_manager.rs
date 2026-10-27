@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::utils::process_env::JsTruthy;
-use crate::utils::string_utils::JsTrim;
+use crate::utils::string_utils::{JsTrim, js_parse_int};
 
 /// Maps to: CC `utils/plugins/marketplaceManager.ts:2188-2191,2220-2223`
 /// anonymous cache-only lookup result. The unchecked first configuration read
@@ -359,16 +359,9 @@ fn get_plugin_git_timeout_ms() -> f64 {
     if let Some(value) =
         crate::utils::process_env::var("CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS").truthy()
     {
-        // ECMAScript trim and decimal-prefix parseInt; preserve Number rounding.
-        let trimmed = value.trim_start_matches(|c: char| matches!(c, '\u{9}'..='\u{d}' | '\u{20}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'));
-        let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-        let count = digits.bytes().take_while(u8::is_ascii_digit).count();
-        if count > 0 {
-            let parsed = digits[..count].parse::<f64>().unwrap_or(f64::NAN)
-                * if trimmed.starts_with('-') { -1.0 } else { 1.0 };
-            if !parsed.is_nan() && parsed > 0.0 {
-                return parsed;
-            }
+        let parsed = js_parse_int(&value, Some(10));
+        if !parsed.is_nan() && parsed > 0.0 {
+            return parsed;
         }
     }
     DEFAULT_PLUGIN_GIT_TIMEOUT_MS

@@ -7,6 +7,7 @@ use crate::constants::figures::{EFFORT_HIGH, EFFORT_LOW, EFFORT_MAX, EFFORT_MEDI
 use crate::utils::model::model_support_overrides::{
     ModelCapabilityOverride, get_3p_model_capability_override,
 };
+use crate::utils::string_utils::js_parse_int;
 use serde::{Deserialize, Serialize};
 
 /// Maps to CC `utils/effort.ts:11` `EffortLevel`, the enumerated half of the
@@ -117,13 +118,19 @@ pub fn parse_effort_value(value: &str) -> Option<EffortValue> {
     if is_effort_level(&lower) {
         return Some(EffortValue::Named(lower));
     }
-    let numeric = parse_js_parse_int_base10(&lower)?;
-    is_valid_numeric_effort(numeric).then_some(EffortValue::Numeric(numeric))
+    let numeric_value = js_parse_int(&lower, Some(10));
+    if numeric_value.is_nan() || !is_valid_numeric_effort(numeric_value) {
+        return None;
+    }
+    // `EffortValue::Numeric` is an integer: a finite Number past i64
+    // saturates.
+    Some(EffortValue::Numeric(numeric_value as i64))
 }
 
-/// Maps to CC `utils/effort.ts#isValidNumericEffort`.
-pub fn is_valid_numeric_effort(_value: i64) -> bool {
-    true
+/// Maps to CC `utils/effort.ts:198-200#isValidNumericEffort`:
+/// `Number.isInteger(value)`.
+pub fn is_valid_numeric_effort(value: f64) -> bool {
+    value.is_finite() && value.fract() == 0.0
 }
 
 /// Counterpart of CC `utils/effort.ts:23-49` `modelSupportsEffort`; follows
@@ -441,43 +448,6 @@ fn clamp_max_effort(model: &str, effort: EffortValue) -> Option<EffortValue> {
     }
 }
 
-fn parse_js_parse_int_base10(value: &str) -> Option<i64> {
-    let trimmed = value.trim_start();
-    let bytes = trimmed.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-
-    let mut index = 0;
-    let sign = match bytes[0] {
-        b'-' => {
-            index = 1;
-            -1_i128
-        }
-        b'+' => {
-            index = 1;
-            1_i128
-        }
-        _ => 1_i128,
-    };
-
-    let mut value: i128 = 0;
-    let mut saw_digit = false;
-    while let Some(byte) = bytes.get(index) {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        saw_digit = true;
-        value = value.checked_mul(10)?.checked_add((byte - b'0') as i128)?;
-        index += 1;
-    }
-    if !saw_digit {
-        return None;
-    }
-    let signed = value.checked_mul(sign)?;
-    i64::try_from(signed).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,6 +466,24 @@ mod tests {
         assert_eq!(parse_effort_value(" low "), None);
         assert_eq!(parse_effort_value(" 101 "), Some(EffortValue::Numeric(101)));
         assert_eq!(parse_effort_value(""), None);
+        // JS whitespace before the digits, and a Number past i64.
+        assert_eq!(
+            parse_effort_value("\u{feff}7"),
+            Some(EffortValue::Numeric(7))
+        );
+        assert_eq!(parse_effort_value("\u{85}7"), None);
+        assert_eq!(
+            parse_effort_value("100000000000000000000"),
+            Some(EffortValue::Numeric(i64::MAX))
+        );
+        // Past 1e308 parseInt gives Infinity, which `Number.isInteger`
+        // rejects.
+        assert_eq!(parse_effort_value(&format!("1{}", "0".repeat(309))), None);
+        assert_eq!(parse_effort_value(&format!("-1{}", "0".repeat(309))), None);
+        assert_eq!(
+            parse_effort_value(&format!("1{}", "0".repeat(308))),
+            Some(EffortValue::Numeric(i64::MAX))
+        );
     }
 
     #[test]

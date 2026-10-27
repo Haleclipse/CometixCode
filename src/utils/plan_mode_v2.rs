@@ -3,26 +3,18 @@
 //! Maps to CC `utils/planModeV2.ts:1-60`.
 
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::js_parse_int;
 
-fn env_count(key: &str) -> Option<usize> {
-    crate::utils::process_env::var(key)
-        .truthy()
-        .and_then(|value| {
-            // CC parseInt(value, 10) accepts a decimal prefix and JS whitespace.
-            let trimmed = value.trim_start_matches(|ch: char| {
-                (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}'
-            });
-            let trimmed = trimmed.strip_prefix('+').unwrap_or(trimmed);
-            let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-            trimmed[..digits].parse::<usize>().ok()
-        })
-        .filter(|value| (1..=10).contains(value))
-}
-
-/// Maps to CC `utils/planModeV2.ts:6-27` `getPlanModeV2AgentCount()`.
+/// Maps to CC `utils/planModeV2.ts:5-29` `getPlanModeV2AgentCount()`.
 pub fn get_plan_mode_v2_agent_count() -> usize {
-    if let Some(count) = env_count("CLAUDE_CODE_PLAN_V2_AGENT_COUNT") {
-        return count;
+    // Environment variable override takes precedence
+    if let Some(value) = crate::utils::process_env::var("CLAUDE_CODE_PLAN_V2_AGENT_COUNT").truthy()
+    {
+        let count = js_parse_int(&value, Some(10));
+        if !count.is_nan() && count > 0.0 && count <= 10.0 {
+            // An integer in `1..=10`.
+            return count as usize;
+        }
     }
     let subscription = crate::utils::auth::get_subscription_type();
     let rate_limit_tier =
@@ -36,13 +28,22 @@ pub fn get_plan_mode_v2_agent_count() -> usize {
     1
 }
 
-/// Maps to CC `utils/planModeV2.ts:29-40`
+/// Maps to CC `utils/planModeV2.ts:31-43`
 /// `getPlanModeV2ExploreAgentCount()`.
 pub fn get_plan_mode_v2_explore_agent_count() -> usize {
-    env_count("CLAUDE_CODE_PLAN_V2_EXPLORE_AGENT_COUNT").unwrap_or(3)
+    if let Some(value) =
+        crate::utils::process_env::var("CLAUDE_CODE_PLAN_V2_EXPLORE_AGENT_COUNT").truthy()
+    {
+        let count = js_parse_int(&value, Some(10));
+        if !count.is_nan() && count > 0.0 && count <= 10.0 {
+            // An integer in `1..=10`.
+            return count as usize;
+        }
+    }
+    3
 }
 
-/// Maps to CC `utils/planModeV2.ts:42-60`
+/// Maps to CC `utils/planModeV2.ts:50-62`
 /// `isPlanModeInterviewPhaseEnabled()`.
 pub fn is_plan_mode_interview_phase_enabled() -> bool {
     if crate::utils::build_profile::has_internal_capability(
@@ -73,15 +74,22 @@ mod tests {
     #[test]
     fn plan_counts_match_official_parse_int_prefix_semantics() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // The explore count falls back to 3 with no subscription input.
         for (input, expected) in [
-            ("2x", Some(2)),
-            (" +3.5", Some(3)),
-            ("0x10", None),
-            ("11", None),
-            ("-2", None),
+            ("2x", 2),
+            (" +3.5", 3),
+            ("\u{feff}\u{b}4", 4),
+            ("\u{85}4", 3),
+            ("0x10", 3),
+            ("11", 3),
+            ("-2", 3),
         ] {
-            let _env = EnvVarGuard::set("CLAUDE_CODE_PLAN_V2_AGENT_COUNT", input);
-            assert_eq!(env_count("CLAUDE_CODE_PLAN_V2_AGENT_COUNT"), expected);
+            let _env = EnvVarGuard::set("CLAUDE_CODE_PLAN_V2_EXPLORE_AGENT_COUNT", input);
+            assert_eq!(
+                get_plan_mode_v2_explore_agent_count(),
+                expected,
+                "{input:?}"
+            );
         }
     }
 

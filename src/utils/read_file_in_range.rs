@@ -10,6 +10,7 @@
 
 use crate::tool::AbortController;
 use crate::utils::format::format_file_size;
+use crate::utils::string_utils::js_string_to_number;
 use std::io::Read as _;
 use std::path::Path;
 
@@ -180,93 +181,6 @@ fn javascript_value_to_string(value: &serde_json::Value) -> String {
     }
 }
 
-pub(crate) fn javascript_string_to_number(value: &str) -> f64 {
-    let value = value.trim_matches(|character: char| {
-        matches!(
-            character,
-            '\u{0009}'
-                | '\u{000a}'
-                | '\u{000b}'
-                | '\u{000c}'
-                | '\u{000d}'
-                | '\u{0020}'
-                | '\u{00a0}'
-                | '\u{1680}'
-                | '\u{2000}'
-                ..='\u{200a}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{202f}'
-                    | '\u{205f}'
-                    | '\u{3000}'
-                    | '\u{feff}'
-        )
-    });
-    if value.is_empty() {
-        return 0.0;
-    }
-    match value {
-        "Infinity" | "+Infinity" => return f64::INFINITY,
-        "-Infinity" => return f64::NEG_INFINITY,
-        _ => {}
-    }
-
-    for (lower, upper, radix) in [("0x", "0X", 16_u32), ("0b", "0B", 2), ("0o", "0O", 8)] {
-        if let Some(digits) = value
-            .strip_prefix(lower)
-            .or_else(|| value.strip_prefix(upper))
-        {
-            if digits.is_empty() {
-                return f64::NAN;
-            }
-            let mut number = 0.0;
-            for digit in digits.chars() {
-                let Some(digit) = digit.to_digit(radix) else {
-                    return f64::NAN;
-                };
-                number = number * f64::from(radix) + f64::from(digit);
-            }
-            return number;
-        }
-    }
-
-    let bytes = value.as_bytes();
-    let mut index = usize::from(matches!(bytes.first(), Some(b'+') | Some(b'-')));
-    let integer_start = index;
-    while index < bytes.len() && bytes[index].is_ascii_digit() {
-        index += 1;
-    }
-    let mut has_digit = index > integer_start;
-    if bytes.get(index) == Some(&b'.') {
-        index += 1;
-        let fraction_start = index;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            index += 1;
-        }
-        has_digit |= index > fraction_start;
-    }
-    if !has_digit {
-        return f64::NAN;
-    }
-    if matches!(bytes.get(index), Some(b'e') | Some(b'E')) {
-        index += 1;
-        if matches!(bytes.get(index), Some(b'+') | Some(b'-')) {
-            index += 1;
-        }
-        let exponent_start = index;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            index += 1;
-        }
-        if index == exponent_start {
-            return f64::NAN;
-        }
-    }
-    if index != bytes.len() {
-        return f64::NAN;
-    }
-    value.parse::<f64>().unwrap_or(f64::NAN)
-}
-
 /// Maps to: CC `utils/readFileInRange.ts#readFileInRange` (:73-119).
 pub fn read_file_in_range(
     file_path: &Path,
@@ -375,13 +289,13 @@ fn read_file_in_range_fast(
         Some(serde_json::Value::Null) => offset,
         Some(serde_json::Value::Bool(value)) => offset + f64::from(u8::from(*value)),
         Some(serde_json::Value::Number(value)) => offset + value.as_f64().unwrap_or(f64::NAN),
-        Some(serde_json::Value::String(value)) => javascript_string_to_number(&format!(
+        Some(serde_json::Value::String(value)) => js_string_to_number(&format!(
             "{}{}",
             ryu_js::Buffer::new().format(offset),
             value
         )),
         Some(value @ (serde_json::Value::Array(_) | serde_json::Value::Object(_))) => {
-            javascript_string_to_number(&format!(
+            js_string_to_number(&format!(
                 "{}{}",
                 ryu_js::Buffer::new().format(offset),
                 javascript_value_to_string(value)
@@ -586,13 +500,13 @@ fn read_file_in_range_streaming(
         Some(serde_json::Value::Null) => offset,
         Some(serde_json::Value::Bool(value)) => offset + f64::from(u8::from(*value)),
         Some(serde_json::Value::Number(value)) => offset + value.as_f64().unwrap_or(f64::NAN),
-        Some(serde_json::Value::String(value)) => javascript_string_to_number(&format!(
+        Some(serde_json::Value::String(value)) => js_string_to_number(&format!(
             "{}{}",
             ryu_js::Buffer::new().format(offset),
             value
         )),
         Some(value @ (serde_json::Value::Array(_) | serde_json::Value::Object(_))) => {
-            javascript_string_to_number(&format!(
+            js_string_to_number(&format!(
                 "{}{}",
                 ryu_js::Buffer::new().format(offset),
                 javascript_value_to_string(value)
@@ -758,19 +672,6 @@ mod tests {
         let path = root.join("sample.txt");
         std::fs::write(&path, content).unwrap();
         (root, path)
-    }
-
-    #[test]
-    fn javascript_string_number_conversion_matches_official_number_grammar() {
-        assert!(javascript_string_to_number("-inf").is_nan());
-        assert!(javascript_string_to_number("infinity").is_nan());
-        assert_eq!(javascript_string_to_number("Infinity"), f64::INFINITY);
-        assert_eq!(javascript_string_to_number("\u{feff}"), 0.0);
-        assert!(javascript_string_to_number("\u{0085}").is_nan());
-        assert_eq!(javascript_string_to_number("0x10"), 16.0);
-        assert_eq!(javascript_string_to_number(".5"), 0.5);
-        assert_eq!(javascript_string_to_number("5."), 5.0);
-        assert_eq!(javascript_string_to_number("1e2"), 100.0);
     }
 
     #[test]

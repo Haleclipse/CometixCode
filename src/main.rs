@@ -43,10 +43,8 @@ use crate::utils::settings::{
 };
 use crate::utils::settings::{SettingsJson, ValidationError};
 use crate::utils::status::StartupDiagnosticsSnapshot;
-use crate::utils::string_utils::js_string_to_number;
-use crate::utils::thinking::{
-    ThinkingConfig, parse_js_decimal_i64, should_enable_thinking_by_default,
-};
+use crate::utils::string_utils::{js_parse_int, js_string_to_number};
+use crate::utils::thinking::{ThinkingConfig, should_enable_thinking_by_default};
 use iocraft::prelude::*;
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -156,9 +154,7 @@ pub(crate) fn resolve_thinking_launch(
             // fallback.
             let env_max = crate::utils::process_env::var("MAX_THINKING_TOKENS").truthy();
             let max_thinking_tokens = match env_max.as_deref() {
-                Some(value) => {
-                    Some(parse_js_decimal_i64(value).map_or(f64::NAN, |tokens| tokens as f64))
-                }
+                Some(value) => Some(js_parse_int(value, Some(10))),
                 None => cli.max_thinking_tokens.as_deref().map(js_string_to_number),
             };
             // CC `main.tsx:3529-3540`: NaN and negative budgets match neither
@@ -2988,6 +2984,14 @@ mod tests {
 
         let _env = EnvVarGuard::set("MAX_THINKING_TOKENS", "0x10");
         assert_eq!(resolve("8000"), (false, ThinkingConfig::Disabled));
+        // The env value is `parseInt(…, 10)`: JS whitespace, and a Number
+        // past i64 (which the integer budget saturates).
+        let _env = EnvVarGuard::set("MAX_THINKING_TOKENS", "\u{feff}64k");
+        assert_eq!(resolve("8000"), enabled(64));
+        let _env = EnvVarGuard::set("MAX_THINKING_TOKENS", "\u{85}64");
+        assert_eq!(resolve("8000"), (false, ThinkingConfig::Disabled));
+        let _env = EnvVarGuard::set("MAX_THINKING_TOKENS", "100000000000000000000");
+        assert_eq!(resolve("8000"), enabled(i64::MAX));
     }
 
     fn cli_args(args: &[&str]) -> Vec<String> {

@@ -11,6 +11,7 @@
 
 use std::sync::Mutex;
 
+use crate::utils::string_utils::{js_parse_int, js_string_to_number};
 use crate::utils::theme::{ThemeName, ThemeSetting};
 
 /// CC `SystemTheme = 'dark' | 'light'`.
@@ -124,13 +125,7 @@ fn parse_osc_rgb(data: &str) -> Option<(f64, f64, f64)> {
 /// normalised to [0, 1].
 fn hex_component(hex: &str) -> f64 {
     let max = 16f64.powi(hex.len() as i32) - 1.0;
-    // JS `parseInt(hex, 16)` over hex digits only (the callers check), in
-    // floating point so an over-long `#` run stays finite as it does in JS.
-    let value = hex
-        .chars()
-        .filter_map(|digit| digit.to_digit(16))
-        .fold(0.0, |acc, digit| acc * 16.0 + f64::from(digit));
-    value / max
+    js_parse_int(hex, Some(16)) / max
 }
 
 /// Maps to: CC `systemTheme.ts:109-119` `detectFromColorFgBg` — `$COLORFGBG`
@@ -148,7 +143,9 @@ fn detect_from_color_fg_bg() -> Option<SystemTheme> {
     if bg.is_empty() {
         return None;
     }
-    let bg_num = js_number(bg)?;
+    let bg_num = js_string_to_number(bg);
+    // `!Number.isInteger(bgNum) || bgNum < 0 || bgNum > 15`; NaN and the
+    // infinities have a NaN fraction.
     if bg_num.fract() != 0.0 || !(0.0..=15.0).contains(&bg_num) {
         return None;
     }
@@ -157,52 +154,6 @@ fn detect_from_color_fg_bg() -> Option<SystemTheme> {
     } else {
         SystemTheme::Light
     })
-}
-
-/// JS `Number(string)` for the forms `detectFromColorFgBg` can meet: surrounding
-/// whitespace is ignored and all-whitespace is 0, decimal with sign, fraction
-/// and exponent, `0x`/`0o`/`0b` prefixes, `Infinity`. `None` is JS `NaN`.
-fn js_number(value: &str) -> Option<f64> {
-    let trimmed =
-        value.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}');
-    if trimmed.is_empty() {
-        return Some(0.0);
-    }
-    for (prefix, radix) in [
-        ("0x", 16),
-        ("0X", 16),
-        ("0o", 8),
-        ("0O", 8),
-        ("0b", 2),
-        ("0B", 2),
-    ] {
-        if let Some(digits) = trimmed.strip_prefix(prefix) {
-            // Digits only: JS reads `0x+7` as NaN, where `from_str_radix`
-            // would accept the sign.
-            if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
-                return None;
-            }
-            return Some(
-                digits
-                    .chars()
-                    .filter_map(|digit| digit.to_digit(radix))
-                    .fold(0.0, |acc, digit| acc * f64::from(radix) + f64::from(digit)),
-            );
-        }
-    }
-    match trimmed {
-        "Infinity" | "+Infinity" => return Some(f64::INFINITY),
-        "-Infinity" => return Some(f64::NEG_INFINITY),
-        _ => {}
-    }
-    // Rust also accepts `inf`, `infinity` and `nan`, which JS reads as NaN.
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.' | b'e' | b'E'))
-    {
-        return None;
-    }
-    trimmed.parse::<f64>().ok()
 }
 
 #[cfg(test)]
@@ -246,6 +197,9 @@ mod tests {
         assert_eq!(theme_from_osc_color("#fffff"), None);
         assert_eq!(theme_from_osc_color("#"), None);
         assert_eq!(theme_from_osc_color("cmyk:0/0/0/0"), None);
+        // `parseInt(hex, 16) / max`, from the oracle under Node and Bun.
+        assert_eq!(hex_component("ffff"), 1.0);
+        assert_eq!(hex_component("0000000000001"), 2.2204460492503136e-16);
     }
 
     #[test]
@@ -268,6 +222,9 @@ mod tests {
             ("15;0x7", SystemTheme::Light),
             // JS `Number("0x+7")` is NaN.
             ("15;0x+7", SystemTheme::Dark),
+            // `Number` takes an exponent and trims JS whitespace.
+            ("15;1e1", SystemTheme::Light),
+            ("15;\u{feff}9\u{3000}", SystemTheme::Light),
             // Not an index 0-15: no hint, so the default.
             ("15;16", SystemTheme::Dark),
             ("15;7.5", SystemTheme::Dark),

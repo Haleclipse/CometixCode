@@ -10,7 +10,7 @@
 pub mod prompt;
 pub mod ui;
 
-use crate::utils::string_utils::{JsTrim, is_js_whitespace};
+use crate::utils::string_utils::{is_js_whitespace, js_parse_int};
 
 /// Maps to: CC `GrepTool.ts:33-90` `inputSchema` — the carrier schema, one
 /// definition behind validation and the JSON Schema projection. Built once per
@@ -411,19 +411,6 @@ pub(crate) fn javascript_locale_compare(left: &str, right: &str) -> std::cmp::Or
     COLLATOR.compare(left, right)
 }
 
-fn javascript_parse_int_base10(text: &str) -> Option<f64> {
-    let text = text.js_trim_start();
-    let bytes = text.as_bytes();
-    let mut end = usize::from(matches!(bytes.first(), Some(b'+') | Some(b'-')));
-    let digit_start = end;
-    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
-        end += 1;
-    }
-    (end > digit_start)
-        .then(|| text[..end].parse::<f64>().ok())
-        .flatten()
-}
-
 /// Execute a permitted Grep tool use, producing the CC-shaped output.
 /// Maps to: CC `tools/GrepTool/GrepTool.ts` `call` (:310) — builds ripgrep
 /// argv, calls `ripGrep`, then content (:466-474) / count (:514-522) /
@@ -618,8 +605,10 @@ fn grep_output_with_context(
             let mut total_matches = 0.0_f64;
             let mut file_count = 0usize;
             for line in &final_count_lines {
-                if let Some((_, count_str)) = line.rsplit_once(':') {
-                    if let Some(count) = javascript_parse_int_base10(count_str) {
+                // CC `:503-504` `colonIndex > 0`.
+                if let Some(colon_index) = line.rfind(':').filter(|index| *index > 0) {
+                    let count = js_parse_int(&line[colon_index + 1..], Some(10));
+                    if !count.is_nan() {
                         total_matches += count;
                         file_count += 1;
                     }

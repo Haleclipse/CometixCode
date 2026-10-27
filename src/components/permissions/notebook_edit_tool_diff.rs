@@ -271,7 +271,11 @@ fn read_notebook_data(notebook_path: &str) -> Option<NotebookContent> {
 fn notebook_cell_source(notebook: &NotebookContent, cell_id: Option<&str>) -> Option<String> {
     let cell_id = cell_id?;
     if let Some(index) = parse_cell_id(cell_id) {
-        return notebook.cells.get(index).map(|cell| cell.source.joined());
+        // An index past `usize` saturates and finds no cell, as in CC.
+        return notebook
+            .cells
+            .get(index as usize)
+            .map(|cell| cell.source.joined());
     }
     notebook
         .cells

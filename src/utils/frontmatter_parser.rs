@@ -6,7 +6,7 @@
 //! description fallback. Broader skill/command helpers remain in their
 //! dedicated future slices.
 
-use crate::utils::string_utils::JS_WHITESPACE_CLASS;
+use crate::utils::string_utils::{JS_WHITESPACE_CLASS, js_parse_int};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -251,44 +251,18 @@ fn expand_braces(pattern: &str) -> Vec<String> {
         .collect()
 }
 
-/// Maps to: CC `utils/frontmatterParser.ts#parsePositiveIntFromFrontmatter`.
+/// Maps to: CC `utils/frontmatterParser.ts:275-289#parsePositiveIntFromFrontmatter`.
+/// Representation deviation: the result is a `u32`, so an integer past it
+/// saturates. An array goes through `String(value)` in CC (`[5]` gives 5);
+/// here only strings do.
 pub fn parse_positive_int_from_frontmatter(value: Option<&Value>) -> Option<u32> {
     let parsed = match value? {
-        Value::Number(number) => {
-            let number = number.as_f64()?;
-            if !number.is_finite() || number.fract() != 0.0 || number <= 0.0 {
-                return None;
-            }
-            number as u64
-        }
-        Value::String(value) => {
-            let mut chars = value.trim_start().chars().peekable();
-            let negative = match chars.peek().copied() {
-                Some('+') => {
-                    chars.next();
-                    false
-                }
-                Some('-') => {
-                    chars.next();
-                    true
-                }
-                _ => false,
-            };
-            if negative {
-                return None;
-            }
-            let digits = chars
-                .take_while(|character| character.is_ascii_digit())
-                .collect::<String>();
-            if digits.is_empty() {
-                return None;
-            }
-            digits.parse::<u64>().ok()?
-        }
+        Value::Number(number) => number.as_f64()?,
+        Value::String(value) => js_parse_int(value, Some(10)),
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => return None,
     };
-
-    u32::try_from(parsed).ok().filter(|parsed| *parsed > 0)
+    // `Number.isInteger(parsed) && parsed > 0`.
+    (parsed.is_finite() && parsed.fract() == 0.0 && parsed > 0.0).then_some(parsed as u32)
 }
 
 /// Maps to: CC `utils/frontmatterParser.ts#coerceDescriptionToString`.
@@ -410,6 +384,23 @@ mod tests {
         assert_eq!(
             parse_positive_int_from_frontmatter(Some(&Value::String("nope".to_string()))),
             None
+        );
+        // JS whitespace, a non-integer number, and an integer past u32.
+        assert_eq!(
+            parse_positive_int_from_frontmatter(Some(&Value::String("\u{feff}3".to_string()))),
+            Some(3)
+        );
+        assert_eq!(
+            parse_positive_int_from_frontmatter(Some(&Value::String("\u{85}3".to_string()))),
+            None
+        );
+        assert_eq!(
+            parse_positive_int_from_frontmatter(Some(&Value::from(2.5))),
+            None
+        );
+        assert_eq!(
+            parse_positive_int_from_frontmatter(Some(&Value::String("99999999999".to_string()))),
+            Some(u32::MAX)
         );
     }
 

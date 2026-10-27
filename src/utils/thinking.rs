@@ -8,6 +8,7 @@ use crate::utils::model::model_support_overrides::{
 use crate::utils::model::providers::{ApiProvider, get_api_provider};
 use crate::utils::process_env::JsTruthy;
 use crate::utils::settings::types::SettingsJson;
+use crate::utils::string_utils::js_parse_int;
 use crate::utils::theme::Theme;
 use iocraft::prelude::Color;
 use regex::Regex;
@@ -84,32 +85,13 @@ pub enum ThinkingConfig {
     Adaptive,
 }
 
-/// Decimal-prefix parsing equivalent to JavaScript `parseInt(value, 10)` for
-/// the i64 range used by thinking budgets.
-pub fn parse_js_decimal_i64(value: &str) -> Option<i64> {
-    let value = value.trim_start();
-    let (negative, digits_source) = match value.as_bytes().first() {
-        Some(b'-') => (true, &value[1..]),
-        Some(b'+') => (false, &value[1..]),
-        _ => (false, value),
-    };
-    let digit_len = digits_source.bytes().take_while(u8::is_ascii_digit).count();
-    if digit_len == 0 {
-        return None;
-    }
-    let magnitude = digits_source[..digit_len].parse::<i128>().ok()?;
-    let signed = if negative { -magnitude } else { magnitude };
-    i64::try_from(signed).ok()
-}
-
 /// Maps to: CC `utils/thinking.ts` `shouldEnableThinkingByDefault()`.
 ///
 /// No GrowthBook / feature gates (ultrathink is separate). Settings source is
 /// `alwaysThinkingEnabled` from merged settings, same as CC `getSettingsWithErrors()`.
 pub fn should_enable_thinking_by_default(settings: &SettingsJson) -> bool {
     if let Some(value) = crate::utils::process_env::var("MAX_THINKING_TOKENS").truthy() {
-        // parseInt → NaN yields false for `NaN > 0`.
-        return parse_js_decimal_i64(&value).is_some_and(|tokens| tokens > 0);
+        return js_parse_int(&value, Some(10)) > 0.0;
     }
 
     if settings.always_thinking_enabled == Some(false) {
@@ -202,17 +184,18 @@ pub fn production_thinking_config_from_env_and_settings(settings: &SettingsJson)
     // main.tsx else branch when no --thinking: env MAX_THINKING_TOKENS only
     // (CLI maxThinkingTokens is applied by resolve_thinking_launch in main).
     if let Some(value) = crate::utils::process_env::var("MAX_THINKING_TOKENS").truthy() {
-        if let Some(tokens) = parse_js_decimal_i64(&value) {
-            if tokens > 0 {
-                return ThinkingConfig::Enabled {
-                    budget_tokens: Some(tokens),
-                };
-            }
-            if tokens == 0 {
-                return ThinkingConfig::Disabled;
-            }
+        let tokens = js_parse_int(&value, Some(10));
+        if tokens > 0.0 {
+            // The integer `budget_tokens` saturates past i64, as in
+            // `main::resolve_thinking_launch`.
+            return ThinkingConfig::Enabled {
+                budget_tokens: Some(tokens as i64),
+            };
         }
-        // Invalid/NaN: keep first-stage config (enable already false).
+        if tokens == 0.0 {
+            return ThinkingConfig::Disabled;
+        }
+        // NaN or negative: keep first-stage config (enable already false).
         return config;
     }
 
