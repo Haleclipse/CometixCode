@@ -5015,93 +5015,129 @@ mod tests {
         );
     }
 
-    /// Until audit T10, every ask from the Bash legacy gate keeps the
-    /// bypass-immune `safetyCheck` reason, misparsing ones included
-    /// (`bash_tool_has_permission`). CC gives a misparsing ask `{type:'other'}`
-    /// (`bashPermissions.ts:2119-2122`), which step 1g (`:1253-1257`) lets
-    /// through to step 2a's bypassPermissions allow; Rust cannot follow yet,
-    /// because its gate lacks the heredoc remainder re-check (`:2096-2108`) and
-    /// its validators do not decide "misparsing" exactly as CC's. The second
-    /// group is review input where `other` would let bypassPermissions write
-    /// a protected path that CC asks about: heredoc substitutions (C1),
-    /// Rust-only misparsing reports (C2) and NEL read as whitespace (C3).
-    /// Each is one CC 2.1.88's `hasPermissionsToUseTool` under Bun asks about
-    /// in bypassPermissions with `safetyCheck`: the heredoc writes into
-    /// `.claude/settings.json` and the escaped space is `\\ ` (an escaped
-    /// backslash, then a space). Written `> ~/.bashrc` or with a single
-    /// backslash, CC asks with `other` and bypassPermissions allows them.
-    /// Default mode asks; auto mode hands the ask to the classifier (forced
-    /// to block here).
+    /// The Bash legacy gate (`bashPermissions.ts:2085-2142`) in
+    /// bypassPermissions, default and auto mode. Expected values are CC
+    /// 2.1.88's `hasPermissionsToUseTool` under Node and Bun (they agree on
+    /// every row), in a temporary project with `TRANSCRIPT_CLASSIFIER` on and
+    /// the auto-mode classifier forced to block, as here
+    /// (`tests/fixtures/oracles/generators/harness/cases_driver.mjs`):
+    ///
+    /// - a misparsing ask stops at the gate as `other`, which
+    ///   bypassPermissions allows (`permissions.ts:1253-1269`);
+    /// - a newline or redirection ask is no misparsing and falls through to
+    ///   the subcommand and path checks;
+    /// - with its safe heredoc substitutions stripped, a command whose
+    ///   remainder no longer misparses falls through too (`:2096-2108`);
+    /// - an exact allow rule answers a misparsing command at the gate
+    ///   (`:2111-2117`), its redirection included;
+    /// - a pipeline is decided by the operator check before the gate
+    ///   (`:1976-2076`);
+    /// - a command with no subcommands passes the checks (`:2368-2385`);
+    /// - a backslash after whitespace continues the line
+    ///   (`bashSecurity.ts:924`); one inside a word does not.
+    ///
+    /// The protected-path writes are the T10 review's inputs: Unicode
+    /// whitespace, heredoc substitutions (C1), checks Rust used to report as
+    /// misparsing where CC does not (C2) and NEL read as whitespace (C3).
+    /// Where CC's validators pass them to the path check, that check's
+    /// `safetyCheck` stands in bypassPermissions.
     ///
     /// External build only: internal builds parse with CC's parser first and
     /// take the AST path, where a too-complex parse is CC's `other` ask
     /// (`bashPermissions.ts:1740-1750`), not this gate.
-    /// `bash_permissions::tests::legacy_gate_asks_keep_safety_check_until_t10`
-    /// pins the gate itself.
     #[cfg(not(feature = "anthropic_internal"))]
     #[test]
-    fn bash_legacy_gate_asks_stay_safety_check_in_bypass_until_t10() {
+    fn bash_legacy_gate_follows_official_across_permission_modes() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _classifier = EnvVarGuard::set("COMETIX_TRANSCRIPT_CLASSIFIER", "1");
         let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
         crate::utils::permissions::auto_mode_state::reset_for_testing();
-        let decide = |command: &str, mode: PermissionMode| {
-            let input = serde_json::json!({ "command": command });
-            let context = ToolPermissionContext {
-                mode,
-                ..ToolPermissionContext::default()
-            };
-            has_permissions_to_use_tool(HasPermissionsToUseToolParams {
-                tool_use_id: "toolu_bash_unicode_whitespace",
-                tool_name: "Bash",
-                mcp_info: None,
-                input_summary: command,
-                input: &input,
-                context: &context,
-                messages: &[],
-                app_store: None,
-                local_denial_tracking: None,
-                abort_signal: None,
-            })
-        };
-        let outcome = |decision: HasPermissionsToUseToolResult| match decision {
-            HasPermissionsToUseToolResult::Allow {
-                decision_reason: Some(PermissionDecisionReason::Mode { mode }),
-                ..
-            } => format!("allow:mode:{mode:?}"),
-            HasPermissionsToUseToolResult::Ask(request) => match request.decision_reason {
-                Some(PermissionDecisionReason::Other { .. }) => "ask:other".to_string(),
-                Some(PermissionDecisionReason::SafetyCheck { .. }) => "ask:safetyCheck".to_string(),
-                other => format!("ask:{other:?}"),
-            },
-            HasPermissionsToUseToolResult::Deny(request) => match request.decision_reason {
-                Some(PermissionDecisionReason::Classifier { classifier, .. }) => {
-                    format!("deny:classifier:{classifier}")
-                }
-                other => format!("deny:{other:?}"),
-            },
-            other => format!("{other:?}"),
-        };
-
+        let plain = ToolPermissionContext::default();
         let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut row = |command: &str, base: &ToolPermissionContext, outcomes: [&str; 3]| {
+            actual.extend(bash_decisions_in_modes(command, base));
+            expected.extend(bash_wanted(command, outcomes));
+        };
+        let (safety, classifier, bypass_allow) = (BASH_SAFETY, BASH_CLASSIFIER, BASH_BYPASS_ALLOW);
+        let gate_ask = [bypass_allow, "ask:other", classifier];
+        let compound_allow = [
+            bypass_allow,
+            "allow:subcommandResults",
+            "allow:subcommandResults",
+        ];
+        // Misparsing asks stop at the gate.
         for command in [
             "echo \"\u{4f60}\u{597d}\u{3000}\u{4e16}\u{754c}\"",
             "echo \"a\u{a0}b\"",
+            "echo $(id)",
+            "echo {a,b}",
         ] {
-            for mode in [
-                PermissionMode::BypassPermissions,
-                PermissionMode::Default,
-                PermissionMode::Auto,
-            ] {
-                actual.push((command, mode, outcome(decide(command, mode))));
-            }
+            row(command, &plain, gate_ask);
         }
-        let protected_writes = [
+        // Newline and redirection asks fall through; auto mode's acceptEdits
+        // pass allows the write and the `rm` in the project.
+        row("echo a\necho b", &plain, compound_allow);
+        for command in ["echo hi > out.txt", "ls\nrm -rf x"] {
+            row(
+                command,
+                &plain,
+                [bypass_allow, "ask:None", "allow:mode:Auto"],
+            );
+        }
+        // The heredoc remainder re-check: without the redirection the
+        // subcommand check asks; with the brace expansion the remainder still
+        // misparses, so the gate stops before the path check.
+        for command in [
+            "echo \"$(cat <<'EOF'\nx\nEOF\n)\"",
+            "echo \"$(cat <<'EOF'\nx\nEOF\n)\" {a,b}",
+            "echo \"$(cat <<'EOF'\nx\nEOF\n)\" {a,b} > .claude/settings.json",
+        ] {
+            row(command, &plain, gate_ask);
+        }
+        // An exact allow rule at the gate.
+        for command in ["echo \"a\u{a0}b\"", "echo {a,b} > .claude/settings.json"] {
+            row(
+                command,
+                &bash_rules(&[("allow", command)]),
+                [bypass_allow, "allow:rule", "allow:rule"],
+            );
+        }
+        // Pipelines.
+        row("echo $(id) | cat", &plain, gate_ask);
+        row(
+            "echo {a,b} | cat > .claude/settings.json",
+            &plain,
+            [bypass_allow, "ask:subcommandResults", classifier],
+        );
+        // Empty commands and line continuations; `l\<LF>s` is `ls` to the
+        // split, so only `validateNewlines` asks about it, and that is no
+        // misparsing.
+        for command in [
+            "",
+            "   ",
+            "ls \\\n-la",
+            "ls \\\r-la",
+            "l\\\ns",
+            "echo a \\\n\necho b",
+        ] {
+            row(command, &plain, compound_allow);
+        }
+        // Deny rules hold for every subcommand bash runs, misparsing or not
+        // (DEVIATION(SECURITY), `with_segment_rules`); CC lets
+        // bypassPermissions run this `rm`, asks in default mode and asks the
+        // classifier in auto mode.
+        row(
+            "rm -rf /tmp/x {a,b}",
+            &bash_rules(&[("deny", "rm:*")]),
+            ["deny:rule"; 3],
+        );
+        for command in [
             "echo hi > .claude/settings.json",
-            // C1: heredoc substitution, remainder re-check not ported.
+            // C1: heredoc substitutions.
             "echo \"$(cat <<'EOF'\nexport X=1\nEOF\n)\" > .claude/settings.json",
             "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" > .claude/settings.json",
-            // C2: Rust-only misparsing reports.
+            // C2.
             "git commit --allow-empty -m 'x `id`' > .claude/settings.json",
             "IFS=x echo hi > .claude/settings.json",
             "IFS=: ; echo x > .git/config",
@@ -5111,51 +5147,18 @@ mod tests {
             "echo a\\\\ b > .claude/settings.json",
             "echo \\x > .claude/settings.json",
             "sed -i s/\\x41/b/ .claude/settings.json",
-            // C3: NEL as whitespace inside the validators.
+            // C3: NEL is no whitespace to the validators.
             "\u{85}-x > .claude/settings.json",
             "echo $x\u{85}> .claude/settings.json",
-        ];
-        for command in protected_writes {
-            actual.push((
-                command,
-                PermissionMode::BypassPermissions,
-                outcome(decide(command, PermissionMode::BypassPermissions)),
-            ));
+        ] {
+            row(command, &plain, [safety, safety, classifier]);
         }
+        // A single backslash before the space is misparsing
+        // (`hasBackslashEscapedWhitespace`), so the gate stops first.
+        row("echo a\\ b > .claude/settings.json", &plain, gate_ask);
+        drop(row);
         crate::utils::permissions::auto_mode_state::reset_for_testing();
-
-        let expected = |command| {
-            [
-                (
-                    command,
-                    PermissionMode::BypassPermissions,
-                    "ask:safetyCheck".to_string(),
-                ),
-                (
-                    command,
-                    PermissionMode::Default,
-                    "ask:safetyCheck".to_string(),
-                ),
-                (
-                    command,
-                    PermissionMode::Auto,
-                    "deny:classifier:auto-mode".to_string(),
-                ),
-            ]
-        };
-        let mut wanted = Vec::new();
-        wanted.extend(expected(
-            "echo \"\u{4f60}\u{597d}\u{3000}\u{4e16}\u{754c}\"",
-        ));
-        wanted.extend(expected("echo \"a\u{a0}b\""));
-        for command in protected_writes {
-            wanted.push((
-                command,
-                PermissionMode::BypassPermissions,
-                "ask:safetyCheck".to_string(),
-            ));
-        }
-        assert_eq!(actual, wanted);
+        assert_eq!(actual, expected);
     }
 
     /// What the Bash legacy path answers in bypassPermissions, default and
@@ -5177,10 +5180,7 @@ mod tests {
     /// - a CR inside single quotes is misparsing (`bashSecurity.ts:971-1015`);
     ///   an escaped CR is a line break to `validateNewlines` (`:905-941`).
     ///   For `echo a\<CR>b | cat` CC decides at the whole-pipeline re-check
-    ///   (`:2002-2036`), since its pipeline never reaches the gate; Rust
-    ///   decides at its gate on the whole command, whose transitional
-    ///   answering (`bash_tool_has_permission`, until audit T10) also covers
-    ///   pipelines;
+    ///   (`:2002-2036`), since its pipeline never reaches the gate;
     /// - a subshell asks before any subcommand is checked
     ///   (`bashCommandHelpers.ts:216-240`);
     /// - a subcommand deny wins over the redirection ask (`:2249-2266`), and
@@ -5201,10 +5201,8 @@ mod tests {
     ///   `:2045-2055`); auto mode's acceptEdits pass (`permissions.ts:600-656`)
     ///   does not allow the write into the project either.
     ///
-    /// The two CR rows, the three Zsh rows and the three heredoc look-alike
-    /// rows differ from CC in bypassPermissions and default mode: CC asks
-    /// with `other`, which bypassPermissions allows, and the Rust gate asks
-    /// with `safetyCheck` until audit T10.
+    /// The CC values were taken again under Node and Bun in T10b-3, with the
+    /// harness's `cases_driver.mjs`.
     ///
     /// External build only: internal builds take the AST path first.
     #[cfg(not(feature = "anthropic_internal"))]
@@ -5243,8 +5241,16 @@ mod tests {
         for command in ["echo hi > foo~1", "echo hi > out.", "echo {a.b} > foo~1"] {
             row(command, &plain, [windows, windows, windows]);
         }
-        row("echo 'a\rb'", &plain, [safety, safety, classifier]);
-        row("echo a\\\rb | cat", &plain, [safety, safety, classifier]);
+        row(
+            "echo 'a\rb'",
+            &plain,
+            [bypass_allow, "ask:other", classifier],
+        );
+        row(
+            "echo a\\\rb | cat",
+            &plain,
+            [bypass_allow, "ask:other", classifier],
+        );
         row("(echo hi)", &plain, [bypass_allow, "ask:other", classifier]);
         row("rm -rf x > out.txt", &rm_denied, [denied, denied, denied]);
         // A trailing backslash parses (`commands.ts:609-624`), so the
@@ -5297,9 +5303,8 @@ mod tests {
             [bypass_allow, compound_allow, compound_allow],
         );
         // `validateZshDangerousCommands` (`bashSecurity.ts:2186-2241`) past
-        // env assignments and precommand modifiers. CC asks with `other`,
-        // which bypassPermissions allows; the Rust gate asks with
-        // `safetyCheck` until audit T10.
+        // env assignments and precommand modifiers: a misparsing ask, which
+        // the gate answers with `other` and bypassPermissions allows.
         for command in [
             "fc -e vim",
             "NODE_ENV=x zmodload zsh/system",
@@ -5308,7 +5313,7 @@ mod tests {
             row(
                 command,
                 &bash_rules(&ZSH_ALLOW_RULES),
-                [safety, safety, classifier],
+                [bypass_allow, "ask:other", classifier],
             );
         }
         // The shell-quote pre-check (`:1811-1827`).
@@ -5316,17 +5321,13 @@ mod tests {
             row(command, &plain, [bypass_allow, "ask:other", classifier]);
         }
         // `validateObfuscatedFlags` (`bashSecurity.ts:1130-1514`), a
-        // misparsing check: a flag spelled with quotes asks. CC asks with
-        // `other`, which bypassPermissions allows; the Rust gate asks with
-        // `safetyCheck` until audit T10.
+        // misparsing check: a flag spelled with quotes asks, with `other`.
         for command in OBFUSCATED_FLAG_COMMANDS {
-            row(command, &plain, [safety, safety, classifier]);
+            row(command, &plain, [bypass_allow, "ask:other", classifier]);
         }
         // On the legacy path the `$(` asks whether or not the `#` before it
-        // is a comment (`validateDangerousPatterns`), with `other` in CC. A
-        // real comment keeps the rebuilt exact allow, which the Rust gate
-        // gives way to; otherwise the Rust gate asks with `safetyCheck` until
-        // audit T10.
+        // is a comment (`validateDangerousPatterns`), a misparsing ask the
+        // gate answers with `other`; the prefix rule is no exact allow.
         row(
             "git status #$(id)",
             &bash_rules(&[("allow", "git status:*")]),
@@ -5339,7 +5340,7 @@ mod tests {
             row(
                 command,
                 &bash_rules(&[("allow", "git status:*")]),
-                [safety, safety, classifier],
+                [bypass_allow, "ask:other", classifier],
             );
         }
         // CC has no `\x` rule there, and `cut -d'"'` is its one quoted-flag
@@ -5374,14 +5375,13 @@ mod tests {
         );
         // `isSafeHeredoc` (`bashSecurity.ts:317-514`): a command between two
         // delimiter lines, or a `cat` with a file argument, is not a safe
-        // heredoc, so the `$()` check asks despite the allow rule. CC asks
-        // with `other`, which bypassPermissions allows; the Rust gate asks
-        // with `safetyCheck` until audit T10.
+        // heredoc, so the `$()` check asks despite the allow rule, with
+        // `other`.
         for (command, allowed) in SAFE_HEREDOC_LOOKALIKES {
             row(
                 command,
                 &bash_rules(&[("allow", allowed)]),
-                [safety, safety, classifier],
+                [bypass_allow, "ask:other", classifier],
             );
         }
         for (command, allowed) in SAFE_HEREDOCS {
@@ -5869,10 +5869,9 @@ mod tests {
                 [BASH_BYPASS_ALLOW, "ask:subcommandResults", BASH_CLASSIFIER],
             ));
         }
-        // On the legacy path CC asks for the newline with `other`, which
-        // bypassPermissions allows. The Rust gate asks for it too, and with
-        // no whole-command exact allow left its `safetyCheck` answers until
-        // audit T10.
+        // On the legacy path the newline is no misparsing, so the gate lets it
+        // through and the subcommand check asks with `other`, which
+        // bypassPermissions allows.
         #[cfg(not(feature = "anthropic_internal"))]
         for (command, allowed) in COMMENT_HIDES_NEXT_LINE {
             actual.extend(bash_decisions_in_modes(
@@ -5881,7 +5880,7 @@ mod tests {
             ));
             expected.extend(bash_wanted(
                 command,
-                [BASH_SAFETY, BASH_SAFETY, BASH_CLASSIFIER],
+                [BASH_BYPASS_ALLOW, "ask:other", BASH_CLASSIFIER],
             ));
         }
         // A `#` that is no word start in bash is no comment there (bash:
@@ -6482,17 +6481,10 @@ mod tests {
             row(command, &plain, compound_asks);
             row(command, &rm_denied, [BASH_DENIED; 3]);
         }
-        // Legacy path: until T10b the Rust gate answers the newline ask with
-        // `safetyCheck`, stricter than CC (PORTING.md Honest seams, Bash
-        // legacy security gate).
         row(
             "while true\nrm -rf x\ndo break\ndone",
             &plain,
-            if cfg!(feature = "anthropic_internal") {
-                compound_asks
-            } else {
-                [BASH_SAFETY; 3]
-            },
+            compound_asks,
         );
         row(
             "while true\nrm -rf x\ndo break\ndone",
@@ -6521,12 +6513,11 @@ mod tests {
     /// Bun 1.4.2 (the same), the external build and with
     /// `--feature=TREE_SITTER_BASH` for the internal one, in bypassPermissions,
     /// default and acceptEdits mode, without rules, with `Bash(rm:*)` denied,
-    /// with `Bash(git push:*)` asked and with `Bash(echo:*)` allowed. Three
-    /// groups of cells are stricter than CC, each marked below: the
-    /// per-segment rules (`bash_permissions.rs#with_segment_rules`,
-    /// DEVIATION(SECURITY)) deny the `rm` that CC asks about, as for the 15
-    /// and 20 nested subshells past the parser's depth bound; the empty
-    /// command and the external `ls 2>` are the legacy path's T10b seams.
+    /// with `Bash(git push:*)` asked and with `Bash(echo:*)` allowed. The
+    /// cells stricter than CC are marked below: the per-segment rules
+    /// (`bash_permissions.rs#with_segment_rules`, DEVIATION(SECURITY)) deny
+    /// the `rm` that CC asks about, as for the 15 and 20 nested subshells
+    /// past the parser's depth bound.
     #[test]
     fn bash_ast_path_follows_official_parse_across_permission_modes() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
@@ -6586,19 +6577,10 @@ mod tests {
         }
         row("cat;;rm -rf x", &rm_denied, [BASH_DENIED; 3]);
         row("sed;;'rm' \"a b\"", &rm_denied, [BASH_DENIED; 3]);
-        // External: until T10b the Rust legacy gate answers the misparsing ask
-        // with `safetyCheck` (PORTING.md Honest seams, Bash legacy security
-        // gate), where CC allows.
+        // External: the redirection ask is no misparsing, so the legacy gate
+        // lets it through and `ls` is read-only.
         for base in all {
-            row(
-                "ls 2>",
-                base,
-                if internal {
-                    other_asks
-                } else {
-                    [BASH_SAFETY; 3]
-                },
-            );
+            row("ls 2>", base, if internal { other_asks } else { allows });
         }
         row("rm\t'", &rm_denied, ["deny:rule"; 3]);
         for base in [&plain, &push_asked, &echo_allowed] {
@@ -6681,11 +6663,10 @@ mod tests {
             }
             row(&command, &rm_denied, ["deny:rule"; 3]);
         }
-        // No tree: the legacy path, also in the internal build. CC allows a
-        // command with no subcommands; Rust checks it as itself and asks until
-        // T10b (PORTING.md Honest seams, Bash legacy security gate).
+        // No tree: the legacy path, also in the internal build, where a
+        // command with no subcommands passes the checks (`:2368-2385`).
         for base in all {
-            row("", base, other_asks);
+            row("", base, allows);
         }
         assert_eq!(actual, expected);
     }
@@ -6711,9 +6692,6 @@ mod tests {
     /// - The text without redirections that the deny and ask rules are also
     ///   matched on (`build_segment_without_redirections`, DEVIATION(SECURITY))
     ///   keeps NEL as CC's `\s` does, and the redirects are CC's tree's.
-    /// External build: until T10b the Rust legacy gate answers the misparsing
-    /// asks with `safetyCheck`, stricter than CC (PORTING.md Honest seams,
-    /// Bash legacy security gate).
     #[test]
     fn bash_pipe_segments_follow_officials_tree_across_permission_modes() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
@@ -6747,10 +6725,9 @@ mod tests {
             "ask:subcommandResults",
         ];
         let other_asks = [BASH_BYPASS_ALLOW, "ask:other", "ask:other"];
-        let legacy = [BASH_SAFETY; 3];
 
-        // External: the segment rules deny where the Rust legacy gate asked
-        // before (CC: `allow:mode`, `ask:other`, `ask:other`).
+        // External: the segment rules deny where the legacy gate asks (CC:
+        // `allow:mode`, `ask:other`, `ask:other`).
         let nel_tail = "find|git status /tmp/x 'a b'||xargs rm >& \u{85}";
         row(
             nel_tail,
@@ -6765,7 +6742,7 @@ mod tests {
             row(
                 nel_tail,
                 base,
-                if internal { compound_asks } else { legacy },
+                if internal { compound_asks } else { other_asks },
             );
         }
 
@@ -6774,7 +6751,7 @@ mod tests {
             row(
                 test_swallows_pipe,
                 base,
-                if internal { compound_asks } else { legacy },
+                if internal { compound_asks } else { other_asks },
             );
         }
         row(test_swallows_pipe, &rm_denied, ["deny:rule"; 3]);
@@ -6813,7 +6790,7 @@ mod tests {
                         "allow:subcommandResults",
                     ]
                 } else {
-                    legacy
+                    other_asks
                 },
             );
         }
@@ -6822,7 +6799,7 @@ mod tests {
             row(
                 nel_first_word,
                 base,
-                if internal { compound_asks } else { legacy },
+                if internal { compound_asks } else { other_asks },
             );
         }
 
@@ -6830,20 +6807,14 @@ mod tests {
         // `git push` segment, which bash rejects as a syntax error (`2> &1`);
         // CC: `allow:mode`, `ask:other`, `ask:other`. External: CC's
         // `stripSafeRedirections` (`bashSecurity.ts:185`) needs `>&` together,
-        // so `2> &1` stays and `validateRedirections` asks; the Rust legacy gate
-        // stops on that ask too until T10b-3.
+        // so `2> &1` stays and `validateRedirections` asks, which is no
+        // misparsing.
         for base in all {
-            row(
-                "\u{85} nohup rm 2> &1 /tmp/x",
-                base,
-                if internal { other_asks } else { legacy },
-            );
+            row("\u{85} nohup rm 2> &1 /tmp/x", base, other_asks);
             row(
                 "git push 2> &1/etc/hosts",
                 base,
-                if !internal {
-                    legacy
-                } else if std::ptr::eq(base, &push_asked) {
+                if std::ptr::eq(base, &push_asked) {
                     ["ask:rule"; 3]
                 } else {
                     other_asks
@@ -7197,13 +7168,10 @@ mod tests {
     /// Bun, the external build and with `--feature=TREE_SITTER_BASH`, in
     /// bypassPermissions, default and acceptEdits mode, without rules and with
     /// `Bash(rm:*)` denied and `Bash(git push:*)` asked, which is
-    /// `[allow, ask:other, ask:other]` throughout, with two exceptions:
-    /// - internal build: CC's walk gives the `&&` list a simple result
-    ///   (`ask:subcommandResults`), while past `MAX_WALK_DEPTH` Rust's ends
-    ///   with `PARSE_ABORTED` and asks with `other`;
-    /// - external build: until T10b the Rust legacy gate answers with
-    ///   `safetyCheck`, stricter than CC (PORTING.md Honest seams, Bash
-    ///   legacy security gate).
+    /// `[allow, ask:other, ask:other]` throughout, with one exception: in the
+    /// internal build CC's walk gives the `&&` list a simple result
+    /// (`ask:subcommandResults`), while past `MAX_WALK_DEPTH` Rust's ends with
+    /// `PARSE_ABORTED` and asks with `other`.
     #[test]
     fn deep_redirected_commands_fall_back_without_overflowing_the_smallest_stack() {
         if !crate::utils::test_env::in_child_process(
@@ -7217,11 +7185,7 @@ mod tests {
         let (actual, expected) = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
-                let outcomes = if cfg!(feature = "anthropic_internal") {
-                    ["allow:mode:BypassPermissions", "ask:other", "ask:other"]
-                } else {
-                    [BASH_SAFETY; 3]
-                };
+                let outcomes = ["allow:mode:BypassPermissions", "ask:other", "ask:other"];
                 let modes = [
                     PermissionMode::BypassPermissions,
                     PermissionMode::Default,

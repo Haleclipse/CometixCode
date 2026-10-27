@@ -1107,25 +1107,22 @@ fn validate_redirections(context: &ValidationContext) -> PermissionResult {
 
 /// Maps to CC `validateNewlines` (`tools/BashTool/bashSecurity.ts:905-941`):
 /// an LF or a CR in the unquoted content followed by more of the command
-/// asks. A CR escaped by a backslash is left to this check by
+/// asks, unless a backslash after whitespace continues the line (`:924`). A
+/// CR escaped by a backslash is left to this check by
 /// `validate_carriage_return`, as in CC.
 ///
 /// Whitespace is the JS set (`\s` / `\S`), so NEL is content.
-///
-/// Deviation: CC lets a line continue after ` \` (`:924`
-/// `/(?<![\s]\\)[\n\r]\s*\S/`); Rust still asks for it, since following CC
-/// there would loosen this check.
 fn validate_newlines(context: &ValidationContext) -> PermissionResult {
-    use crate::utils::string_utils::JsTrim;
-    if context
-        .fully_unquoted_pre_strip
-        .split(['\n', '\r'])
-        .skip(1)
-        .any(|line| !line.js_trim().is_empty())
-    {
+    static LOOKS_LIKE_COMMAND_RE: LazyLock<regress::Regex> =
+        LazyLock::new(|| js_regex(r"(?<![\s]\\)[\n\r]\s*\S"));
+    let fully_unquoted_pre_strip = &context.fully_unquoted_pre_strip;
+    if !fully_unquoted_pre_strip.contains(['\n', '\r']) {
+        return passthrough("No newlines".to_string());
+    }
+    if js_test(&LOOKS_LIKE_COMMAND_RE, fully_unquoted_pre_strip) {
         return ask("Command contains newlines that could separate multiple commands");
     }
-    passthrough("No newlines".to_string())
+    passthrough("Newlines appear to be within data".to_string())
 }
 
 /// Maps to CC `validateCarriageReturn` (`tools/BashTool/bashSecurity.ts:971-1015`):
@@ -1580,9 +1577,7 @@ fn validate_malformed_token_injection(context: &ValidationContext) -> Permission
 /// The validators' `{ behavior: 'ask', message }` (e.g.
 /// `bashSecurity.ts:1910-1914`): CC attaches no `decisionReason` here. Each
 /// caller builds its own: CC uses `{ type: 'other', reason: message }`
-/// (`bashPermissions.ts:1224-1230`, `:2119-2122`; `bashCommandHelpers.ts:227-233`);
-/// the Rust legacy gate in `bash_tool_has_permission` still uses
-/// `safetyCheck` until audit T10 (see the deviation note there).
+/// (`bashPermissions.ts:1224-1230`, `:2119-2122`; `bashCommandHelpers.ts:227-233`).
 fn ask(message: impl Into<String>) -> PermissionResult {
     PermissionResult::Ask {
         message: message.into(),
@@ -2803,9 +2798,12 @@ mod tests {
     /// in T10b-2 (`validateGitCommit`, `validateBraceExpansion`, the two
     /// backslash scanners, `validateMidWordHash`, `stripSafeRedirections`,
     /// JS `trim` and `\s`, IFS, `/proc`, jq, metacharacters, variables, quoted
-    /// newlines). Left out are the commands whose answer differs only by the
-    /// backslash-newline continuation `validateNewlines` lets through
-    /// (`bashSecurity.ts:924`), which Rust still asks for until T10b-3.
+    /// newlines). Then the line continuations `validateNewlines` lets through
+    /// after whitespace (`bashSecurity.ts:924`): of the 172,051 commands of
+    /// those corpora with a backslash before an LF or a CR, the three shortest
+    /// of each pair of answers, and 20 written for the continuation's edges
+    /// (a tab or NEL before the backslash, mid-word, an escaped backslash,
+    /// CR LF, a second newline, quotes).
     #[test]
     fn legacy_security_matches_cc_2_1_88_oracle_corpus() {
         let cell = |result: PermissionResult| match result {
@@ -2845,7 +2843,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(mismatches, Vec::new());
-        assert_eq!(rows, 4362);
+        assert_eq!(rows, 4934);
     }
 
     #[test]

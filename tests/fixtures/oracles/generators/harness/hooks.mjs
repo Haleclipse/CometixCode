@@ -1,4 +1,7 @@
 // Node module hooks to load CC 2.1.88 source (../rebuild/src) as Bun would.
+// Synchronous (module.registerHooks), so they also serve require(): CC loads
+// feature-gated modules with `feature('X') ? require('./x.js') : null`, and
+// each CC module that calls require gets one from createRequire.
 // Env:
 //   CC_FEATURES   comma list for bun:bundle feature()
 //   CC_PATCH      '' (CC as is, deadline off) | 'dev' (Rust deviations D1, D3,
@@ -13,6 +16,31 @@ import { patchSource, rebuildRoot } from './patches.mjs'
 const ROOT = rebuildRoot()
 const require = createRequire(ROOT + '/package.json')
 const ts = require('typescript')
+
+// Node refuses require(esm) inside an import cycle, which Bun's bundle allows.
+// Such a require gets the module on first use instead: CC keeps the result
+// of a gated require and calls into it later.
+const REQUIRE_PRELUDE =
+  "import { createRequire as __ccCreateRequire } from 'node:module';\n" +
+  'const __ccRequire = __ccCreateRequire(import.meta.url);\n' +
+  'const require = id => {\n' +
+  '  try {\n' +
+  '    return __ccRequire(id)\n' +
+  '  } catch (e) {\n' +
+  "    if (e?.code !== 'ERR_REQUIRE_CYCLE_MODULE') throw e\n" +
+  '    let m\n' +
+  '    const get = () => (m ??= __ccRequire(id))\n' +
+  '    return new Proxy({}, {\n' +
+  '      get: (_, k) => get()[k],\n' +
+  '      has: (_, k) => k in get(),\n' +
+  '      ownKeys: () => Reflect.ownKeys(get()),\n' +
+  '      getOwnPropertyDescriptor: (_, k) => {\n' +
+  '        const d = Object.getOwnPropertyDescriptor(get(), k)\n' +
+  '        return d && { ...d, configurable: true }\n' +
+  '      },\n' +
+  '    })\n' +
+  '  }\n' +
+  '};\n'
 
 function isFile(p) {
   try {
@@ -35,7 +63,7 @@ function candidates(path) {
   return out
 }
 
-export async function resolve(specifier, context, next) {
+export function resolve(specifier, context, next) {
   if (specifier === 'bun:bundle') {
     return { url: 'virtual:bun-bundle', shortCircuit: true }
   }
@@ -43,7 +71,7 @@ export async function resolve(specifier, context, next) {
     specifier = pathToFileURL(ROOT + '/' + specifier).href
   }
   try {
-    return await next(specifier, context)
+    return next(specifier, context)
   } catch (error) {
     let path = null
     if (specifier.startsWith('file:')) path = fileURLToPath(specifier)
@@ -59,7 +87,7 @@ export async function resolve(specifier, context, next) {
   }
 }
 
-export async function load(url, context, next) {
+export function load(url, context, next) {
   if (url === 'virtual:bun-bundle') {
     return {
       format: 'module',
@@ -105,7 +133,11 @@ export async function load(url, context, next) {
         useDefineForClassFields: true,
       },
     })
-    return { format: 'module', shortCircuit: true, source: out.outputText }
+    let code = out.outputText
+    if (/\brequire\(/.test(code)) {
+      code = REQUIRE_PRELUDE + code
+    }
+    return { format: 'module', shortCircuit: true, source: code }
   }
   return next(url, context)
 }

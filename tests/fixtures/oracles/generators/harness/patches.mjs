@@ -5,7 +5,12 @@
 // over the ten counted parser functions), MAX_TREE_DEPTH (parseCommand's and
 // buildParsedCommandFromRoot's catch for trees deeper than the bound).
 // Also bootstrap/state.ts's missing isReplBridgeActive export (Bun binds a
-// missing import to undefined, Node refuses to link).
+// missing import to undefined, Node refuses to link), and the generated stub
+// utils/protectedNamespace.ts's checkProtectedNamespace, which only feeds
+// auto mode's telemetry (envUtils.ts isInProtectedNamespace, USER_TYPE=ant).
+// CC_CLASSIFIER=block makes the auto-mode classifier (yoloClassifier.ts
+// classifyYoloAction) block every action without a request, as the Rust
+// tests' COMETIX_AUTO_CLASSIFIER_FORCE=block does.
 
 import { fileURLToPath } from 'node:url'
 
@@ -103,6 +108,20 @@ export function patchSource(path, source) {
       'build depth',
     )
     source += TREE_DEPTH_FN
+  } else if (path.endsWith('/src/utils/permissions/yoloClassifier.ts') && process.env.CC_CLASSIFIER === 'block') {
+    source = replaceExactly(
+      source,
+      'export async function classifyYoloAction(',
+      'async function classifyYoloAction__o(',
+      1,
+      'classifier',
+    )
+    source +=
+      "\nexport async function classifyYoloAction(..._a: any[]): Promise<any> { return { shouldBlock: true, reason: 'forced block', model: 'forced' } }\n"
+  } else if (path.endsWith('/src/utils/protectedNamespace.ts')) {
+    if (source.includes('@generated-stub') && !/export function checkProtectedNamespace\b/.test(source)) {
+      source += '\nexport function checkProtectedNamespace(): boolean { return false }\n'
+    }
   } else if (path.endsWith('/src/bootstrap/state.ts')) {
     if (!/export function isReplBridgeActive\b/.test(source)) {
       source += '\nexport function isReplBridgeActive(): boolean { return false }\n'

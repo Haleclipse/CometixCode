@@ -1867,20 +1867,6 @@ pub fn bash_tool_has_permission(
         return exact_match_result;
     }
     let injection_check_enabled = !injection_check_disabled;
-    // CC `:2085-2142` legacy gate, skipped when the AST parse succeeded; how
-    // its ask is answered is below `checks`.
-    let legacy_gate_ask = if ast_commands.is_none() && injection_check_enabled {
-        match super::bash_security::bash_command_is_safe_async_deprecated(command) {
-            PermissionResult::Ask {
-                message,
-                is_bash_security_check_for_misparsing,
-                ..
-            } => Some((message, is_bash_security_check_for_misparsing)),
-            _ => None,
-        }
-    } else {
-        None
-    };
 
     // CC's `getCwd()` for the path checks (`:2047`, `:2278`).
     let cwd_string = cwd.display().to_string();
@@ -1962,6 +1948,57 @@ pub fn bash_tool_has_permission(
                     build_pending_classifier_check(command, tool_permission_context);
             }
             break 'checks command_operator_result;
+        }
+
+        // CC `:2085-2142`: the legacy misparsing gate, skipped when the AST
+        // parse succeeded. Only a misparsing ask stops here, and only if it
+        // survives the re-check of the command with its safe heredoc
+        // substitutions stripped; every other ask falls through to the
+        // subcommand checks.
+        if ast_commands.is_none()
+            && injection_check_enabled
+            && let PermissionResult::Ask {
+                message: gate_message,
+                is_bash_security_check_for_misparsing: true,
+                ..
+            } = super::bash_security::bash_command_is_safe_async_deprecated(command)
+        {
+            let remainder_is_misparsing = super::bash_security::strip_safe_heredoc_substitutions(
+                command,
+            )
+            .is_none_or(|remainder| {
+                matches!(
+                    super::bash_security::bash_command_is_safe_async_deprecated(&remainder),
+                    PermissionResult::Ask {
+                        is_bash_security_check_for_misparsing: true,
+                        ..
+                    }
+                )
+            });
+            if remainder_is_misparsing {
+                // CC `:2111-2117`: an exact allow rule is the user's choice
+                // for this very command.
+                if matches!(exact_match_result, PermissionResult::Allow { .. }) {
+                    break 'checks exact_match_result.clone();
+                }
+                let decision_reason = PermissionDecisionReason::Other {
+                    reason: gate_message,
+                };
+                break 'checks PermissionResult::Ask {
+                    message: create_permission_request_message(Some(&decision_reason)),
+                    updated_input: None,
+                    decision_reason: Some(decision_reason),
+                    suggestions: Vec::new(),
+                    blocked_path: None,
+                    metadata: None,
+                    is_bash_security_check_for_misparsing: false,
+                    pending_classifier_check: build_pending_classifier_check(
+                        command,
+                        tool_permission_context,
+                    ),
+                    content_blocks: Vec::new(),
+                };
+            }
         }
 
         // CC `:2147-2157`.
@@ -2134,22 +2171,8 @@ pub fn bash_tool_has_permission(
                 )
             });
 
-        // CC lets a command that splits into no subcommands through below: an
-        // empty list passes both `every` checks (`:2368-2385`, `:2455-2470`).
-        // Rust checks the command itself instead, which prompts for an empty
-        // or blank command; allowing that would loosen this check.
-        if subcommands.is_empty() {
-            break 'checks check_command_and_suggest_rules(
-                command,
-                tool_permission_context,
-                None,
-                compound_command_has_cd,
-                ast_commands.is_some(),
-                cwd,
-            );
-        }
-
-        // CC `:2368-2385`.
+        // CC `:2368-2385`: a command that splits into no subcommands passes
+        // this `every`.
         if !has_possible_command_injection
             && subcommand_permission_decisions
                 .iter()
@@ -2319,66 +2342,7 @@ pub fn bash_tool_has_permission(
             }
         }
     };
-
-    let Some((gate_message, gate_ask_is_misparsing)) = legacy_gate_ask else {
-        return answer(result);
-    };
-    // Deviation until audit T10; this whole block goes when the gate follows
-    // CC. CC's gate runs after the operator check, so a pipeline never reaches
-    // it; the Rust gate also answers for a pipeline, which is stricter than
-    // CC. CC's gate stops only on a misparsing ask
-    // (`:2092-2095`) that survives the heredoc-remainder re-check
-    // (`:2096-2108`); it answers that ask with an exact allow rule if one
-    // matches (`:2111-2117`), otherwise with `{ type: 'other' }`
-    // (`:2119-2122`). Every other ask falls through to the checks above, so
-    // `result` is CC's answer for it. The Rust gate stops on every ask and
-    // answers with the bypass-immune `safetyCheck`, because the remainder
-    // re-check is not ported and the Rust validators do not decide
-    // "misparsing" exactly as CC's do (some report it where CC does not, some
-    // still use Rust trim and `\s`): with `other`, bypassPermissions would run
-    // protected-path writes that CC stops at the path check. So that stopping
-    // never answers below what CC gives:
-    // - with an exact allow rule, `result` answers. That is CC's answer when
-    //   CC falls through; for a misparsing ask CC would allow at once, and
-    //   `result` still asks when a path check does.
-    // - a deny from the checks above wins, which is CC's answer when CC falls
-    //   through and stricter than CC's `other` ask otherwise.
-    // - a `safetyCheck` ask from them is CC's answer when CC falls through,
-    //   which is certain for a non-misparsing ask. For a misparsing ask only
-    //   the one the classifier may not approve wins (a suspicious Windows
-    //   path, `filesystem.ts:630-639`), so auto mode prompts and headless
-    //   sessions deny (`permissions.ts:532-548`) instead of asking the
-    //   classifier.
-    if matches!(exact_match_result, PermissionResult::Allow { .. }) {
-        return answer(result);
-    }
-    match &result {
-        PermissionResult::Deny { .. } => return answer(result),
-        PermissionResult::Ask {
-            decision_reason:
-                Some(PermissionDecisionReason::SafetyCheck {
-                    classifier_approvable,
-                    ..
-                }),
-            ..
-        } if !gate_ask_is_misparsing || !*classifier_approvable => return answer(result),
-        _ => {}
-    }
-    let decision_reason = PermissionDecisionReason::SafetyCheck {
-        reason: gate_message,
-        classifier_approvable: true,
-    };
-    answer(PermissionResult::Ask {
-        message: create_permission_request_message(Some(&decision_reason)),
-        updated_input: None,
-        decision_reason: Some(decision_reason),
-        suggestions: Vec::new(),
-        blocked_path: None,
-        metadata: None,
-        is_bash_security_check_for_misparsing: false,
-        pending_classifier_check: None,
-        content_blocks: Vec::new(),
-    })
+    answer(result)
 }
 
 /// Maps to CC `peekSpeculativeClassifierCheck(command)`.
@@ -2700,52 +2664,78 @@ mod tests {
         );
     }
 
-    /// The legacy gate (`bashPermissions.ts:2085-2141`) keeps `safetyCheck`
-    /// on every ask until audit T10, misparsing ones included (CC: `other`),
-    /// so these protected-path writes still ask in bypassPermissions. The
-    /// inputs are the review's: Unicode whitespace, heredoc substitutions
-    /// (C1), Rust-only misparsing reports (C2) and NEL read as whitespace (C3).
-    /// The heredoc writes into `.claude/settings.json` and the escaped space
-    /// is `\\ ` (an escaped backslash, then a space): for those CC 2.1.88's
-    /// `bashToolHasPermission` under Bun gives `safetyCheck` from its path
-    /// check. Written `> ~/.bashrc` or with a single backslash, CC asks with
-    /// `other` and bypassPermissions allows them.
+    /// The legacy gate (`bashPermissions.ts:2085-2142`) answers a misparsing
+    /// ask with `{ type: 'other', reason }`, the reason being the whole
+    /// command's validator message (also when the heredoc remainder still
+    /// misparses for another reason), the message that reason
+    /// (`createPermissionRequestMessage`) and no suggestions (`:2119-2131`).
+    /// The messages are CC 2.1.88's `bashCommandIsSafeAsync_DEPRECATED` under
+    /// Node and Bun. A newline ask is no misparsing: the line continuation,
+    /// the joined `ls` and the two `echo`s pass the subcommand checks. With
+    /// its safe heredoc stripped, the protected write no longer misparses
+    /// and the path check's `safetyCheck` answers.
     ///
     /// External build only: internal builds take the AST path first.
     #[cfg(not(feature = "anthropic_internal"))]
     #[test]
-    fn legacy_gate_asks_keep_safety_check_until_t10() {
-        let context = ToolPermissionContext {
-            mode: crate::types::permissions::PermissionMode::BypassPermissions,
-            ..ToolPermissionContext::default()
-        };
+    fn legacy_gate_answers_misparsing_with_the_validator_message() {
+        let context = ToolPermissionContext::default();
         let cwd = crate::utils::cwd::get_cwd();
-        let commands = [
-            "echo \"\u{4f60}\u{597d}\u{3000}\u{4e16}\u{754c}\"",
-            "echo \"a\u{a0}b\"",
-            "echo hi > .claude/settings.json",
-            "echo \"$(cat <<'EOF'\nexport X=1\nEOF\n)\" > .claude/settings.json",
-            "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" > .claude/settings.json",
-            "git commit --allow-empty -m 'x `id`' > .claude/settings.json",
-            "IFS=x echo hi > .claude/settings.json",
-            "echo {a.b} > .claude/settings.json",
-            "echo a\\\\ b > .claude/settings.json",
-            "echo \\x > .claude/settings.json",
-            "\u{85}-x > .claude/settings.json",
-            "echo $x\u{85}> .claude/settings.json",
-        ];
+        let unicode = "Command contains Unicode whitespace characters that could cause parsing inconsistencies";
+        let substitution = "Command contains $() command substitution";
+        let outcome = |command: &'static str| {
+            let label = match bash_tool_has_permission(command, false, &context, &cwd) {
+                PermissionResult::Ask {
+                    message,
+                    decision_reason: Some(PermissionDecisionReason::Other { reason }),
+                    suggestions,
+                    ..
+                } if message == reason && suggestions.is_empty() => format!("other:{reason}"),
+                PermissionResult::Ask {
+                    decision_reason: Some(PermissionDecisionReason::SafetyCheck { .. }),
+                    ..
+                } => "safetyCheck".to_string(),
+                PermissionResult::Allow { .. } => "allow".to_string(),
+                other => format!("{other:?}"),
+            };
+            (command, label)
+        };
+        let other = |command, reason: &str| (command, format!("other:{reason}"));
         assert_eq!(
-            commands.map(|command| (
-                command,
-                matches!(
-                    bash_tool_has_permission(command, false, &context, &cwd),
-                    PermissionResult::Ask {
-                        decision_reason: Some(PermissionDecisionReason::SafetyCheck { .. }),
-                        ..
-                    }
-                )
-            )),
-            commands.map(|command| (command, true))
+            [
+                "echo \"\u{4f60}\u{597d}\u{3000}\u{4e16}\u{754c}\"",
+                "echo \"a\u{a0}b\"",
+                "echo a\\ b > .claude/settings.json",
+                "echo {a,b} > .claude/settings.json",
+                "echo $(id)",
+                "echo \"$(cat <<'EOF'\nx\nEOF\n)\" {a,b}",
+                "echo \"$(cat <<'EOF'\nexport X=1\nEOF\n)\" > .claude/settings.json",
+                "ls \\\n-la",
+                "l\\\ns",
+                "echo a\necho b",
+            ]
+            .map(outcome),
+            [
+                other("echo \"\u{4f60}\u{597d}\u{3000}\u{4e16}\u{754c}\"", unicode),
+                other("echo \"a\u{a0}b\"", unicode),
+                other(
+                    "echo a\\ b > .claude/settings.json",
+                    "Command contains backslash-escaped whitespace that could alter command parsing"
+                ),
+                other(
+                    "echo {a,b} > .claude/settings.json",
+                    "Command contains brace expansion that could alter command parsing"
+                ),
+                other("echo $(id)", substitution),
+                other("echo \"$(cat <<'EOF'\nx\nEOF\n)\" {a,b}", substitution),
+                (
+                    "echo \"$(cat <<'EOF'\nexport X=1\nEOF\n)\" > .claude/settings.json",
+                    "safetyCheck".to_string()
+                ),
+                ("ls \\\n-la", "allow".to_string()),
+                ("l\\\ns", "allow".to_string()),
+                ("echo a\necho b", "allow".to_string()),
+            ]
         );
     }
 
@@ -2755,10 +2745,9 @@ mod tests {
     /// BOM or tab reaches the security validators. Expected behavior and text
     /// are CC 2.1.88's `bashToolHasPermission` and `checkReadOnlyConstraints`
     /// run under Bun with an empty permission context (`ls\u{85}` is not a
-    /// read-only command there, so it is a plain prompt). The legacy-gate asks
-    /// carry `safetyCheck` here where CC's are `other`, the deviation
-    /// `bash_tool_has_permission` keeps until audit T10. External build only:
-    /// internal builds take the AST path first.
+    /// read-only command there, so it is a plain prompt). The asks are the
+    /// legacy gate's, with `other`. External build only: internal builds take
+    /// the AST path first.
     #[cfg(not(feature = "anthropic_internal"))]
     #[test]
     fn untrimmed_input_reaches_security_checks_as_official() {
@@ -2772,7 +2761,7 @@ mod tests {
                 match bash_tool_has_permission(command, false, &context, &cwd) {
                     PermissionResult::Ask {
                         message,
-                        decision_reason: Some(PermissionDecisionReason::SafetyCheck { reason, .. }),
+                        decision_reason: Some(PermissionDecisionReason::Other { reason }),
                         ..
                     } => ("ask", message, reason),
                     PermissionResult::Passthrough {
@@ -3443,20 +3432,26 @@ mod tests {
         );
     }
 
-    /// Deliberate deviation: a command that splits into no subcommands passes
-    /// both of CC's `every` checks (`bashPermissions.ts:2368-2385`) and is
-    /// allowed (CC 2.1.88 under Bun allows `""` and `"   "`); Rust checks the
-    /// command itself and prompts, since allowing it would loosen the check.
+    /// A command that splits into no subcommands passes CC's `every` check
+    /// (`bashPermissions.ts:2368-2385`) and is allowed with no subcommand
+    /// results, as CC 2.1.88 under Node and Bun allows `""` and `"   "`. Such a
+    /// command has no tree, so both builds take the legacy path.
     #[test]
-    fn empty_command_prompts_where_official_allows() {
+    fn empty_command_is_allowed_as_official() {
         let context = ToolPermissionContext::default();
         let cwd = crate::utils::cwd::get_cwd();
         assert_eq!(
             ["", "   "].map(|command| (
                 command,
-                bash_tool_has_permission(command, false, &context, &cwd).behavior()
+                matches!(
+                    bash_tool_has_permission(command, false, &context, &cwd),
+                    PermissionResult::Allow {
+                        decision_reason: Some(PermissionDecisionReason::SubcommandResults { reasons }),
+                        ..
+                    } if reasons.is_empty()
+                )
             )),
-            [("", "passthrough"), ("   ", "passthrough")]
+            [("", true), ("   ", true)]
         );
     }
 

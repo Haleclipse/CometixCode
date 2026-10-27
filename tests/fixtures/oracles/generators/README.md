@@ -87,6 +87,17 @@ to `Infinity`, and a lazy `isReplBridgeActive` export for `bootstrap/state.ts`.
 `CC_PATCH=dev` applies the Rust port's deviations (D1, D3, `MAX_TREE_DEPTH`) for
 the parser and walk oracles.
 
+The Node hooks are synchronous (`module.registerHooks`) and give each CC
+module that calls `require` one from `createRequire`, so the feature-gated
+`feature('X') ? require('./x.js') : null` loads work under Node too; Node
+refuses `require` of an ES module inside an import cycle, which Bun's bundle
+allows, and such a `require` gets the module on first use. The Bun plugin's
+load callback is synchronous for the same `require`. With the auto mode's
+feature on, `CC_CLASSIFIER=block` makes `classifyYoloAction` block every
+action without a request, and the generated stub `utils/protectedNamespace.ts`
+gets a `checkProtectedNamespace` returning `false` (only auto mode's
+telemetry reads it, under `USER_TYPE=ant`).
+
 - `run_perm.sh <node|bun> <ext|int> <in.jsonl> <out.jsonl> [jobs]`: the full
   flow, 15 cells per command: rule sets none, deny `rm:*`, ask `git push:*`,
   allow `echo:*`, and the seven T10a-3 corpus rules, each in
@@ -98,9 +109,14 @@ the parser and walk oracles.
   `rg` through `USE_BUILTIN_RIPGREP=0`). The working and home directories
   are temporary and removed at exit.
 - `cases_driver.mjs <in.jsonl> <out.jsonl>`: one case per line,
-  `{"c": command, "r": [[behavior, rule content], ...]}`, three modes each.
-  Run it as `perm_driver.mjs` is run in `run_perm.sh`, from a project
-  directory with a `.claude/settings.json`.
+  `{"c": command, "r": [[behavior, rule content], ...], "h": headless}`
+  (`h` optional: `shouldAvoidPermissionPrompts`), in the modes `CC_MODES`
+  lists (default bypassPermissions, default, acceptEdits). Run it as
+  `perm_driver.mjs` is run in `run_perm.sh`, from a project directory with a
+  `.claude/settings.json`. For auto mode turn on `TRANSCRIPT_CLASSIFIER`
+  (`CC_FEATURES` for Node, `--feature` for Bun) and set `CC_CLASSIFIER=block`,
+  as the Rust tests force the classifier with
+  `COMETIX_AUTO_CLASSIFIER_FORCE=block`.
 - `heredoc_driver.mjs <in.jsonl> <out.jsonl>`: per command (JSON string
   lines), `extractHeredocs` in both modes, `containsHeredoc`, and the
   `consumers.jsonl` fields of its `commands.ts` callers, salts written as

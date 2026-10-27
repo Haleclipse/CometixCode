@@ -1,4 +1,5 @@
 // Node: `node --import ./register.mjs --experimental-transform-types <driver>`.
-import { register } from 'node:module'
+import { registerHooks } from 'node:module'
+import { load, resolve } from './hooks.mjs'
 
-register('./hooks.mjs', import.meta.url)
+registerHooks({ resolve, load })

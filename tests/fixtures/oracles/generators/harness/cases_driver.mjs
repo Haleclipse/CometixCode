@@ -1,7 +1,11 @@
 // Targeted oracle: CC 2.1.88 hasPermissionsToUseTool(BashTool, {command}) per case.
 // Usage: <runtime> cases_driver.mjs <in.jsonl> <out.jsonl>
-// Input line: {"c": command, "r": [[behavior, content], ...]}
-// Output line: {"c", "r", "m": {mode: label}} for bypassPermissions, default, acceptEdits.
+// Input line: {"c": command, "r": [[behavior, content], ...], "h": headless}
+// ("h" optional: shouldAvoidPermissionPrompts).
+// Output line: {"c", "r", "h", "m": {mode: label}} for the modes in CC_MODES
+// (comma-separated; default bypassPermissions, default, acceptEdits). Auto mode
+// needs TRANSCRIPT_CLASSIFIER (CC_FEATURES for Node, --feature for Bun), and
+// CC_CLASSIFIER=block to answer without a classifier request.
 import { readFileSync, writeFileSync } from 'node:fs'
 
 globalThis.MACRO = {
@@ -20,9 +24,11 @@ const { hasPermissionsToUseTool } = await import(SRC + '/utils/permissions/permi
 const { BashTool } = await import(SRC + '/tools/BashTool/BashTool.tsx')
 if (process.env.CC_ANT === '1') process.env.USER_TYPE = 'ant'
 
-const MODES = ['bypassPermissions', 'default', 'acceptEdits']
+const MODES = (process.env.CC_MODES || 'bypassPermissions,default,acceptEdits').split(',')
+// Auto mode logs the message id of the tool use it decides on.
+const ASSISTANT_MESSAGE = { message: { id: 'msg_x' } }
 
-function makeContext(mode, rules) {
+function makeContext(mode, rules, headless) {
   const bySource = behavior => ({
     session: rules.filter(([b]) => b === behavior).map(([, c]) => `Bash(${c})`),
   })
@@ -34,6 +40,7 @@ function makeContext(mode, rules) {
       alwaysDenyRules: bySource('deny'),
       alwaysAskRules: bySource('ask'),
       isBypassPermissionsModeAvailable: true,
+      ...(headless ? { shouldAvoidPermissionPrompts: true } : {}),
     },
   }
   return {
@@ -59,16 +66,22 @@ const [, , inPath, outPath] = process.argv
 const lines = readFileSync(inPath, 'utf8').split('\n').filter(l => l.length > 0)
 const out = []
 for (const line of lines) {
-  const { c, r } = JSON.parse(line)
+  const { c, r, h = false } = JSON.parse(line)
   const m = {}
   for (const mode of MODES) {
     try {
-      const result = await hasPermissionsToUseTool(BashTool, { command: c }, makeContext(mode, r), undefined, 'toolu_x')
+      const result = await hasPermissionsToUseTool(
+        BashTool,
+        { command: c },
+        makeContext(mode, r, h),
+        ASSISTANT_MESSAGE,
+        'toolu_x',
+      )
       m[mode] = label(result)
     } catch (e) {
       m[mode] = 'THROW:' + (e?.constructor?.name ?? typeof e)
     }
   }
-  out.push(JSON.stringify({ c, r, m }))
+  out.push(JSON.stringify({ c, r, h, m }))
 }
 writeFileSync(outPath, out.join('\n') + (out.length ? '\n' : ''))

@@ -122,7 +122,12 @@ def run_one(work, stub_dir, profile, bash, timeout, i, command):
                 text, _ = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                os.killpg(proc.pid, signal.SIGKILL)
+                # macOS answers EPERM when every process left in the group is
+                # a zombie, ESRCH when the group is gone.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (PermissionError, ProcessLookupError):
+                    pass
                 text, _ = proc.communicate()
             output.append(text.decode("utf-8", "replace")[-4000:])
             if os.path.exists(log):
