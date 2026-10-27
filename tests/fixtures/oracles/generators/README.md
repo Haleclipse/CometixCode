@@ -96,6 +96,13 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
 - `ps1_fixture_pick.py` picks `../powershell-security-2.1.88/security.jsonl`
   from a run; `ps1_mutation_witnesses.jsonl` lists the corpus commands it adds
   for mutations its sample missed (`{"m", "s"}`, from the PS-1 mutation runs).
+- `ps2_permission_cases.py` writes the 78 hand-written cases of the
+  `powershellToolHasPermission` port (PS-2), a few per decision, with session
+  rules and a mode; `ps2_fixture_build.py` joins `ps_cases_driver.mjs` output
+  with the recordings of the cases' trimmed commands into
+  `../powershell-permissions-2.1.88/cases.jsonl`. The PowerShell tool is off
+  by default in CC 2.1.88, so its batches take this lighter bar (no corpus or
+  mutation runs); Bash does not.
 
 ## Harness
 
@@ -172,6 +179,13 @@ telemetry reads it, under `USER_TYPE=ant`).
   `stripFinalNewline`, so the rest of CC's parse path runs as is. Run it like
   `heredoc_driver.mjs`. The Rust side replays the same recordings through
   `utils/powershell/parser.rs` `pwsh_replay` (test builds only).
+- `ps_cases_driver.mjs <cases.jsonl> <raw.jsonl> <out.jsonl>`, run with
+  `CC_PWSH_REPLAY=1` from the directory the cases' paths are relative to:
+  per case (`{"c", "r": [[behavior, content], ...], "m": mode}`, session
+  rules), CC's `powershellToolHasPermission` summarized as `[behavior, reason,
+  message, suggestions, blockedPath, updatedInput]`, the cwd written
+  `<cwd>`. Give `--import` and `--preload` absolute paths, since the working
+  directory is the cases'.
 - Labels are `behavior:decisionReason.type`, with `:mode` for mode reasons and
   `:approvable=<classifierApprovable>` for safety checks; the Rust probes
   print the same labels.

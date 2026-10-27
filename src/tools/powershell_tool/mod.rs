@@ -654,13 +654,7 @@ impl crate::tool::ToolCall for PowerShellTool {
             .as_ref()
             .map(|state| state.tool_permission_context.as_ref())
             .unwrap_or(&context.tool_permission_context);
-        powershell_permissions::powershell_tool_has_permission(
-            input
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default(),
-            permissions,
-        )
+        powershell_permissions::powershell_tool_has_permission(input, permissions)
     }
 
     /// Maps to: CC `PowerShellTool.tsx:412-414` `async prompt() { return getPrompt() }`.

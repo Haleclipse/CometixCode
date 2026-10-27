@@ -175,9 +175,87 @@ pub fn get_branch() -> String {
         .unwrap_or_default()
 }
 
+/// Maps to: CC `utils/git.ts:876-925#isCurrentDirectoryBareGitRepo`.
+///
+/// True when the cwd has bare-repository indicators (`HEAD` file, `objects/`
+/// or `refs/` directory) and no valid `.git` reference, in which case Git
+/// treats the cwd as the repository and runs hooks from it. A `.git` file
+/// (worktree, submodule) or a `.git/HEAD` regular file is a valid reference;
+/// a `.git/HEAD` that is not a regular file is not. Reads through the active
+/// `FsOperations` (`getFsImplementation().statSync`, which follows symlinks)
+/// at `getCwd()`; each indicator is checked on its own, an error on one does
+/// not mask another.
+///
+/// The Bash read-only check carries its own copy, `tools/bash_tool/
+/// read_only_validation.rs#is_bare_git_repo`, with the same decisions.
+pub fn is_current_directory_bare_git_repo() -> bool {
+    let fs = crate::utils::fs_operations::get_fs_implementation();
+    let cwd = crate::utils::cwd::get_cwd();
+
+    let git_path = cwd.join(".git");
+    if let Ok(stats) = fs.stat_sync(&git_path) {
+        if stats.is_file() {
+            return false;
+        }
+        if stats.is_dir()
+            && fs
+                .stat_sync(&git_path.join("HEAD"))
+                .is_ok_and(|head| head.is_file())
+        {
+            return false;
+        }
+    }
+
+    fs.stat_sync(&cwd.join("HEAD"))
+        .is_ok_and(|stats| stats.is_file())
+        || fs
+            .stat_sync(&cwd.join("objects"))
+            .is_ok_and(|stats| stats.is_dir())
+        || fs
+            .stat_sync(&cwd.join("refs"))
+            .is_ok_and(|stats| stats.is_dir())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CC `git.ts:876-925`: a `.git` file or a `.git/HEAD` regular file is a
+    /// valid reference; otherwise a `HEAD` file, an `objects/` or a `refs/`
+    /// directory in the cwd marks a bare repository.
+    #[test]
+    fn current_directory_bare_git_repo_follows_official_indicators() {
+        struct Root(PathBuf);
+        impl Drop for Root {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Root(std::env::temp_dir().join(format!(
+            "cometix-bare-git-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        let case = |name: &str, dirs: &[&str], files: &[&str]| {
+            let cwd = root.0.join(name);
+            std::fs::create_dir_all(&cwd).unwrap();
+            for dir in dirs {
+                std::fs::create_dir_all(cwd.join(dir)).unwrap();
+            }
+            for file in files {
+                std::fs::write(cwd.join(file), "").unwrap();
+            }
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd, is_current_directory_bare_git_repo)
+        };
+        assert!(!case("empty", &[], &[]));
+        assert!(case("head", &[], &["HEAD"]));
+        assert!(case("objects", &["objects"], &[]));
+        assert!(case("refs", &["refs"], &[]));
+        assert!(!case("head-dir", &["HEAD"], &[]));
+        assert!(!case("valid", &[".git"], &[".git/HEAD", "HEAD"]));
+        assert!(!case("gitfile", &["objects"], &[".git"]));
+        assert!(case("git-without-head", &[".git", "refs"], &[]));
+        assert!(case("git-head-dir", &[".git/HEAD"], &["HEAD"]));
+    }
 
     #[cfg(unix)]
     #[test]
