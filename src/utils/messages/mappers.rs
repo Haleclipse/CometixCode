@@ -8,6 +8,7 @@
 
 use crate::constants::xml::{LOCAL_COMMAND_STDERR_TAG, LOCAL_COMMAND_STDOUT_TAG};
 use crate::services::claude_ai_limits::{ClaudeAiLimits, RateLimitType};
+use crate::utils::string_utils::JsTrim;
 use serde_json::{Map, Value, json};
 
 /// Maps to: CC `utils/messages/mappers.ts:26-74#toInternalMessages`.
@@ -201,13 +202,7 @@ pub(crate) fn local_command_output_to_sdk_assistant_message(
     let clean_content = ANSI.replace_all(raw_content, "");
     let clean_content = STDOUT.replace(&clean_content, "$1");
     let clean_content = STDERR.replace(&clean_content, "$1");
-    let synthetic = super::create_assistant_message_value(
-        clean_content
-            .trim_matches(|character: char| {
-                (character.is_whitespace() && character != '\u{85}') || character == '\u{feff}'
-            })
-            .to_string(),
-    );
+    let synthetic = super::create_assistant_message_value(clean_content.js_trim().to_string());
     json!({
         "type": "assistant",
         "message": synthetic["message"],

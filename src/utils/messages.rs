@@ -7,6 +7,7 @@ pub mod system_init;
 use crate::types::message::{
     Attachment, AttachmentMessage, Message, ToolResultContentBlock, UserContent, UserMessage,
 };
+use crate::utils::string_utils::JsTrim;
 use serde_json::Value;
 
 /// Maps to: CC `utils/messages.ts#normalizeContentFromAPI:2651-2763`.
@@ -1152,7 +1153,7 @@ impl TranscriptMessageCarrier for Value {
 
 /// Maps to: CC `utils/messages.ts:4835-4855#hasOnlyWhitespaceTextContent`.
 /// The borrowed adapter omits only Rust's envelope block; an empty source
-/// content array is not whitespace-only. Keep the ECMAScript trim set.
+/// content array is not whitespace-only.
 fn has_only_whitespace_text_content<B: AssistantTextBlock>(content: &[B]) -> bool {
     let mut content = content
         .iter()
@@ -1161,12 +1162,7 @@ fn has_only_whitespace_text_content<B: AssistantTextBlock>(content: &[B]) -> boo
     if content.peek().is_none() {
         return false;
     }
-    content.all(|block| {
-        block.text().is_some_and(|text| {
-            text.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}')
-                .is_empty()
-        })
-    })
+    content.all(|block| block.text().is_some_and(|text| text.js_trim().is_empty()))
 }
 
 /// Maps to: CC `utils/messages.ts:4875-4919#filterWhitespaceOnlyAssistantMessages`.
@@ -2054,11 +2050,6 @@ pub(crate) fn smoosh_into_tool_result(
     mut blocks: Vec<UserContent>,
 ) -> Option<crate::types::message::ToolResult> {
     use crate::types::message::{ToolResultContentBlock as Block, ToolResultMediaSource};
-    // ECMAScript String.trim primitive: includes BOM, excludes NEL (U+0085).
-    let trim = |s: &str| {
-        s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-            .to_string()
-    };
     if blocks.is_empty() {
         return Some(result);
     }
@@ -2076,9 +2067,9 @@ pub(crate) fn smoosh_into_tool_result(
         return Some(result);
     }
     if result.content_blocks.is_empty() && blocks.iter().all(ContentBlock::is_text) {
-        result.content = std::iter::once(trim(&result.content))
+        result.content = std::iter::once(result.content.js_trim().to_string())
             .chain(blocks.into_iter().filter_map(|b| match b {
-                UserContent::Text(s) | UserContent::MetaText(s) => Some(trim(&s)),
+                UserContent::Text(s) | UserContent::MetaText(s) => Some(s.js_trim().to_string()),
                 _ => None,
             }))
             .filter(|s| !s.is_empty())
@@ -2087,8 +2078,8 @@ pub(crate) fn smoosh_into_tool_result(
         return Some(result);
     }
     let mut base = std::mem::take(&mut result.content_blocks);
-    if base.is_empty() && !trim(&result.content).is_empty() {
-        base.push(Block::text(trim(&result.content)));
+    if base.is_empty() && !result.content.js_trim().is_empty() {
+        base.push(Block::text(result.content.js_trim().to_string()));
     }
     for block in blocks {
         base.push(match block {
@@ -2118,7 +2109,7 @@ pub(crate) fn smoosh_into_tool_result(
     let mut merged = Vec::new();
     for block in base {
         if let Block::Text { text } = block {
-            let text = trim(&text);
+            let text = text.js_trim().to_string();
             if text.is_empty() {
                 continue;
             }

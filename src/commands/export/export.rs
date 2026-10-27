@@ -1,6 +1,7 @@
 //! Maps to: CC `commands/export/export.tsx`.
 use crate::tool::ToolUseContext;
 use crate::types::message::{Message, UserContent};
+use crate::utils::string_utils::{JsTrim, is_js_whitespace};
 use chrono::{DateTime, Local};
 use std::path::Path;
 use std::sync::Arc;
@@ -40,11 +41,7 @@ pub fn extract_first_prompt(messages: &[Message]) -> String {
             _ => None,
         })
         .unwrap_or("");
-    let line = text
-        .trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}')
-        .split('\n')
-        .next()
-        .unwrap_or("");
+    let line = text.js_trim().split('\n').next().unwrap_or("");
     let units: Vec<u16> = line.encode_utf16().collect();
     if units.len() > 50 {
         // Rust strings cannot contain a lone JS surrogate. The filename's
@@ -59,10 +56,9 @@ pub fn extract_first_prompt(messages: &[Message]) -> String {
 pub fn sanitize_filename(text: &str) -> String {
     let mut result = String::new();
     for ch in text.to_lowercase().chars() {
-        let whitespace = (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}';
         if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
             result.push(ch);
-        } else if (whitespace || ch == '-') && !result.ends_with('-') {
+        } else if (is_js_whitespace(ch) || ch == '-') && !result.ends_with('-') {
             result.push('-');
         }
     }
@@ -82,8 +78,7 @@ async fn export_with_react_renderer(context: &ToolUseContext) -> String {
 /// Maps to: CC `commands/export/export.tsx#call`.
 pub async fn call(context: &ToolUseContext, args: &str) -> std::io::Result<ExportResult> {
     let content = export_with_react_renderer(context).await;
-    let filename =
-        args.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}');
+    let filename = args.js_trim();
     if !filename.is_empty() {
         let final_filename = if filename.ends_with(".txt") {
             filename.to_string()

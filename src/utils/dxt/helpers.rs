@@ -4,6 +4,7 @@
 //! The rebuild's root-level import is incorrect; it is not reproduced as a
 //! permanent validation failure. Schema adapters remain beside their consumer.
 
+use crate::utils::string_utils::is_js_whitespace;
 use crate::utils::zod::{self as z, Schema};
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -470,13 +471,9 @@ pub async fn parse_and_validate_manifest_from_bytes(manifest_data: &[u8]) -> any
 /// Maps to: CC `utils/dxt/helpers.ts#generateExtensionId`.
 pub fn generate_extension_id(manifest: &Value, prefix: Option<&str>) -> String {
     fn sanitize(value: &str) -> String {
-        // JS \s is ECMAScript whitespace, including FEFF but excluding NEL.
-        fn whitespace(c: char) -> bool {
-            matches!(c, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
-        }
         let mut output = String::new();
         for c in value.to_lowercase().chars() {
-            let c = if whitespace(c) { '-' } else { c };
+            let c = if is_js_whitespace(c) { '-' } else { c };
             if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.') {
                 if c != '-' || !output.ends_with('-') {
                     output.push(c);

@@ -6,6 +6,7 @@ use crate::keybindings::{
     use_keybinding::{use_keybinding, use_keybindings},
 };
 use crate::utils::plugins::plugin_options_storage::{PluginOptionSchema, PluginOptionValues};
+use crate::utils::string_utils::JsTrim;
 use indexmap::IndexMap;
 use iocraft::prelude::*;
 use serde_json::Value;
@@ -32,10 +33,7 @@ pub fn build_final_values(
         }
         let value = match field.and_then(|f| f.get("type")).and_then(Value::as_str) {
             Some("number") => {
-                if value
-                    .trim_matches(|c:char|matches!(c,'\u{0009}'..='\u{000d}'|'\u{0020}'|'\u{00a0}'|'\u{1680}'|'\u{2000}'..='\u{200a}'|'\u{2028}'|'\u{2029}'|'\u{202f}'|'\u{205f}'|'\u{3000}'|'\u{feff}'))
-                    .is_empty()
-                {
+                if value.js_trim().is_empty() {
                     continue;
                 }
                 let number = crate::utils::json::JsoncValue::from_json(Value::String(value.into()))

@@ -10,6 +10,7 @@ use crate::utils::diff::{
     DisplayEdit, get_patch_for_display, get_patch_from_contents, structured_diff_hunks,
 };
 use crate::utils::file::add_line_numbers;
+use crate::utils::string_utils::JsTrim;
 
 /// Claude can't emit curly quotes, so we define them as constants for
 /// normalization when applying edits. Maps to: CC utils.ts quote constants.
@@ -72,7 +73,7 @@ pub fn strip_trailing_whitespace(value: &str) -> String {
             result.push('\n');
             continue;
         }
-        // Collect a line's content, then strip trailing whitespace.
+        // Collect a line's content, then `replace(/\s+$/, '')`.
         let mut line = String::new();
         line.push(ch);
         while let Some(&next) = chars.peek() {
@@ -82,7 +83,7 @@ pub fn strip_trailing_whitespace(value: &str) -> String {
             line.push(next);
             chars.next();
         }
-        result.push_str(line.trim_end());
+        result.push_str(line.js_trim_end());
     }
     result
 }
@@ -571,6 +572,16 @@ mod tests {
         let actual_old = "let x = “old”;";
         let new = preserve_quote_style("let x = \"old\";", actual_old, "let x = \"new\";");
         assert_eq!(new, "let x = “new”;");
+    }
+
+    #[test]
+    fn strip_trailing_whitespace_uses_js_whitespace_per_line() {
+        // `replace(/\s+$/, '')` on each line: U+FEFF and U+2028 go, U+0085
+        // stays.
+        assert_eq!(
+            strip_trailing_whitespace("a \u{feff}\r\nb\u{85}\rc\u{2028}\n"),
+            "a\r\nb\u{85}\rc\n"
+        );
     }
 
     #[test]

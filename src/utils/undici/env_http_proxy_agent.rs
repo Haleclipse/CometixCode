@@ -8,6 +8,7 @@
 //! agents are the reqwest client itself.
 
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::is_js_whitespace;
 
 /// `DEFAULT_PORTS` (`:8-11`); anything else is `0`.
 fn default_port(scheme: &str) -> u64 {
@@ -117,7 +118,7 @@ fn no_proxy_env() -> String {
 /// `*.` is dropped.
 fn parse_no_proxy(value: &str) -> Vec<NoProxyEntry> {
     value
-        .split(|c: char| c == ',' || (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+        .split(|c: char| c == ',' || is_js_whitespace(c))
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
             let (host, port) = match entry.rsplit_once(':') {

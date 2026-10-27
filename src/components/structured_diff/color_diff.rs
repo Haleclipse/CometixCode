@@ -3,6 +3,7 @@
 //! `color-diff-napi.getSyntaxTheme` boundary. This module only resolves theme
 //! metadata in memory; it does not write settings or session files.
 
+use crate::utils::env_utils::is_env_defined_falsy;
 use crate::utils::theme::Theme;
 use iocraft::Color;
 use std::{collections::HashMap, sync::OnceLock};
@@ -94,7 +95,7 @@ pub fn get_syntax_theme_with_env(
     bat_theme: Option<&str>,
 ) -> SyntaxTheme {
     if let Some(value) = claude_code_syntax_highlight {
-        if !is_defined_falsy_value(value) && !value.is_empty() {
+        if !is_env_defined_falsy(Some(value)) && !value.is_empty() {
             return SyntaxTheme {
                 theme: value.to_string(),
                 source: Some("CLAUDE_CODE_SYNTAX_HIGHLIGHT"),
@@ -122,18 +123,8 @@ pub fn syntax_highlighting_disabled_by_env() -> Option<String> {
 
 pub fn syntax_highlighting_disabled_by_env_value(value: Option<&str>) -> Option<String> {
     value
-        .filter(|value| is_defined_falsy_value(value))
+        .filter(|value| is_env_defined_falsy(Some(value)))
         .map(ToString::to_string)
-}
-
-fn is_defined_falsy_value(value: &str) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "no" | "off"
-    )
 }
 
 fn intern_syntax_theme_name(name: &str) -> &'static str {

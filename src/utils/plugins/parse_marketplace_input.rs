@@ -1,9 +1,10 @@
 //! Maps to: CC utils/plugins/parseMarketplaceInput.ts.
+use crate::utils::string_utils::JsTrim;
 use serde_json::{Value, json};
 /// Maps to: CC parseMarketplaceInput.ts#parseMarketplaceInput.
 /// Option<Value> carries source/schema input, {error:string}, or null separately.
 pub async fn parse_marketplace_input(input: &str) -> Option<Value> {
-    let trimmed=input.trim_matches(|c:char|matches!(c,'\u{9}'..='\u{d}'|'\u{20}'|'\u{a0}'|'\u{1680}'|'\u{2000}'..='\u{200a}'|'\u{2028}'|'\u{2029}'|'\u{202f}'|'\u{205f}'|'\u{3000}'|'\u{feff}'));
+    let trimmed = input.js_trim();
     let ssh = regex::Regex::new(r"^([a-zA-Z0-9._-]+@[^:]+:.+?(?:\.git)?)(#(.+))?$").unwrap();
     if let Some(c) = ssh.captures(trimmed) {
         let mut result = json!({"source":"git","url":&c[1]});

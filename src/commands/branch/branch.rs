@@ -6,6 +6,7 @@ use crate::utils::session_storage::{
     SearchSessionsByCustomTitleOptions, get_project_dir, get_transcript_path,
     get_transcript_path_for_session, is_transcript_message, search_sessions_by_custom_title,
 };
+use crate::utils::string_utils::{JsTrim, is_js_whitespace};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;
@@ -23,8 +24,7 @@ pub struct PreparedBranch {
 /// context.resume. The local-JSX transport schedules blocking filesystem work;
 /// REPL completes the resume callback and then publishes this result.
 pub fn call(args: &str) -> Result<PreparedBranch, String> {
-    let title =
-        args.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}');
+    let title = args.js_trim();
     let custom_title = (!title.is_empty()).then(|| title.to_string());
     let original_session_id = get_session_id();
     let fork = create_fork(custom_title)?;
@@ -102,10 +102,9 @@ pub fn derive_first_prompt(first_user_message: Option<&Value>) -> String {
     let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
         return "Branched conversation".to_string();
     };
-    // JS /\s+/ followed by trim: FEFF participates, U+0085 does not.
-    // Same ECMAScript whitespace predicate as the existing messages owner.
+    // `replace(/\s+/g, ' ').trim()`.
     let collapsed = raw
-        .split(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}')
+        .split(is_js_whitespace)
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");

@@ -20,6 +20,7 @@ use super::built_in_agents::get_built_in_agents;
 use crate::services::mcp::types::ScopedMcpServerConfig;
 use crate::types::permissions::PermissionMode;
 use crate::utils::status_notice_helpers::{AgentDefinitionSnapshot, AgentDefinitionsSnapshot};
+use crate::utils::string_utils::JsTrim;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -707,20 +708,7 @@ fn parse_agent_from_markdown(
         .map(ToOwned::to_owned);
     agent.base_dir = Some(markdown_file.base_dir.clone());
     // Maps to: CC `loadAgentsDir.ts:713` markdown-only `content.trim()`.
-    // ECMAScript trim includes FEFF but excludes Unicode White_Space's 0085;
-    // Rust str::trim would change successful prompt bytes at both boundaries.
-    agent.system_prompt = Some(
-        markdown_file
-            .content
-            .trim_matches(|c| {
-                matches!(c,
-                    '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' |
-                    '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
-                    '\u{205f}' | '\u{3000}' | '\u{feff}'
-                )
-            })
-            .to_string(),
-    );
+    agent.system_prompt = Some(markdown_file.content.js_trim().to_string());
     agent.model = frontmatter.get("model").and_then(parse_model_json_value);
     // Maps to: CC `loadAgentsDir.ts:624-626` — the markdown path runs the
     // LENIENT `parseEffortValue` (effort.ts:71-87), NOT the strict JSON zod

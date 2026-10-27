@@ -1,5 +1,6 @@
 //! Maps to: CC `commands/plugin/parseArgs.ts`.
 
+use crate::utils::string_utils::{JsTrim, is_js_whitespace};
 use serde::Serialize;
 
 /// Maps to: CC `commands/plugin/parseArgs.ts:2-15#ParsedCommand`.
@@ -57,12 +58,9 @@ pub fn parse_plugin_args(args: Option<&str>) -> ParsedCommand {
         return ParsedCommand::Menu;
     };
 
-    // L1 ECMAScript string/regex carrier: trim and /\s+/ use the same
-    // WhiteSpace + LineTerminator set; Rust adds U+0085 and omits FEFF.
-    let whitespace = |ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}';
     let parts: Vec<_> = args
-        .trim_matches(whitespace)
-        .split(whitespace)
+        .js_trim()
+        .split(is_js_whitespace)
         .filter(|part| !part.is_empty())
         .collect();
     let command = parts.first().copied().unwrap_or("").to_lowercase();
@@ -114,7 +112,7 @@ pub fn parse_plugin_args(args: Option<&str>) -> ParsedCommand {
         },
         "validate" => {
             let path = parts[1..].join(" ");
-            let path = path.trim_matches(whitespace);
+            let path = path.js_trim();
             ParsedCommand::Validate {
                 path: (!path.is_empty()).then(|| path.to_string()),
             }

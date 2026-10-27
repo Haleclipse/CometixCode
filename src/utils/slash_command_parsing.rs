@@ -1,5 +1,7 @@
 //! Maps to: CC `utils/slashCommandParsing.ts`.
 
+use crate::utils::string_utils::JsTrim;
+
 #[derive(Debug, Clone)]
 pub struct ParsedSlashCommand {
     pub name: String,
@@ -10,14 +12,7 @@ pub struct ParsedSlashCommand {
 /// The established native name/args carrier preserves registry consumers;
 /// the `(MCP)` marker is retained in name exactly as the source parser does.
 pub fn parse_slash_command(input: &str) -> Option<ParsedSlashCommand> {
-    // ECMAScript String.trim: U+FEFF is whitespace, U+0085 is not.
-    let trimmed = input.trim_matches(|character| {
-        matches!(character,
-            '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' |
-            '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
-            '\u{205f}' | '\u{3000}' | '\u{feff}'
-        )
-    });
+    let trimmed = input.js_trim();
     let without_slash = trimmed.strip_prefix('/')?;
     let words: Vec<_> = without_slash.split(' ').collect();
     let first = words.first().filter(|word| !word.is_empty())?;

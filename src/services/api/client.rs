@@ -14,6 +14,7 @@ use crate::utils::auth::{is_claude_ai_subscriber, refresh_and_get_aws_credential
 use crate::utils::env_utils::{get_aws_region, get_vertex_region_for_model};
 use crate::utils::model::model::get_small_fast_model;
 use crate::utils::process_env::{self, EnvSnapshot, JsTruthy};
+use crate::utils::string_utils::JsTrim;
 use anthropic_sdk::Nullable;
 use std::collections::HashMap;
 
@@ -44,14 +45,9 @@ const DEFAULT_API_TIMEOUT_MS: u64 = 600_000;
 /// `env` and passes them explicitly, because the SDK reads the OS
 /// environment, which carrier writes after startup never reach.
 fn read_env(env: &EnvSnapshot, key: &str) -> Option<String> {
-    // Node decodes a non-UTF-8 value lossily; `String.prototype.trim`
-    // (White_Space plus U+FEFF, minus U+0085) is not `str::trim`.
-    env.var_os(key).map(|value| {
-        value
-            .to_string_lossy()
-            .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-            .to_owned()
-    })
+    // Node decodes a non-UTF-8 value lossily.
+    env.var_os(key)
+        .map(|value| value.to_string_lossy().js_trim().to_owned())
 }
 
 /// Parse the `ANTHROPIC_CUSTOM_HEADERS` environment variable into a header map.

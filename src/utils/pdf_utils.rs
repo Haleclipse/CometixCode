@@ -2,6 +2,7 @@
 //!
 //! Maps to: CC `utils/pdfUtils.ts:1-70`.
 
+use crate::utils::string_utils::JsTrim;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -53,22 +54,7 @@ fn javascript_parse_int_base10(value: &str) -> Option<f64> {
 /// Maps to: CC `utils/pdfUtils.ts:16-50` `parsePDFPageRange(pages)`, including JavaScript
 /// `parseInt(..., 10)` prefix parsing rather than Rust whole-string parsing.
 pub fn parse_pdf_page_range(pages: &str) -> Option<PdfPageRange> {
-    let trimmed = pages.trim_matches(|character| {
-        matches!(
-            character,
-            '\u{0009}'..='\u{000d}'
-                | '\u{0020}'
-                | '\u{00a0}'
-                | '\u{1680}'
-                | '\u{2000}'..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-        )
-    });
+    let trimmed = pages.js_trim();
     if trimmed.is_empty() {
         return None;
     }

@@ -5,6 +5,7 @@ use crate::components::{
     design_system::{byline::Byline, keyboard_shortcut_hint::KeyboardShortcutHint},
     text_input::TextInput,
 };
+use crate::utils::string_utils::JsTrim;
 use iocraft::prelude::*;
 
 #[derive(Default, Props)]
@@ -59,7 +60,7 @@ pub fn AddMarketplace(
         let set_view_state = set_view_state.clone();
         let on_add_complete = on_add_complete.clone();
         crate::utils::process_runtime::runtime_handle_for_detached_work().expect("plugin runtime").spawn(async move{
-            let input=value.trim_matches(|c:char|matches!(c, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'));
+            let input=value.js_trim();
             if input.is_empty(){set_error(Some("Please enter a marketplace source".into()));return;}
             let Some(parsed)=crate::utils::plugins::parse_marketplace_input::parse_marketplace_input(input).await else{set_error(Some("Invalid marketplace source format. Try: owner/repo, https://..., or ./path".into()));return;};
             if let Some(error)=parsed.get("error").and_then(|v|v.as_str()){set_error(Some(error.into()));return;}

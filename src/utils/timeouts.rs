@@ -3,13 +3,13 @@
 //! Maps to: CC `utils/timeouts.ts`.
 
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::JsTrim;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 
 fn js_parse_int_base10_positive(value: &str) -> Option<u64> {
-    let value = value
-        .trim_start_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
+    let value = value.js_trim_start();
     let (negative, digits_source) = match value.as_bytes().first() {
         Some(b'+') => (false, &value[1..]),
         Some(b'-') => (true, &value[1..]),
@@ -76,6 +76,15 @@ mod tests {
         );
         assert_eq!(get_default_bash_timeout_ms_from_value(Some("0")), 120_000);
         assert_eq!(get_default_bash_timeout_ms_from_value(Some("-1")), 120_000);
+        // parseInt skips JS whitespace: U+FEFF is skipped, U+0085 is not.
+        assert_eq!(
+            get_default_bash_timeout_ms_from_value(Some("\u{feff}5000")),
+            5_000
+        );
+        assert_eq!(
+            get_default_bash_timeout_ms_from_value(Some("\u{85}5000")),
+            120_000
+        );
         assert_eq!(
             get_max_bash_timeout_ms_from_values(Some("1000"), Some("2500")),
             2_500

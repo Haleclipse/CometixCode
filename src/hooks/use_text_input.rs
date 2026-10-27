@@ -8,6 +8,7 @@ use crate::hooks::use_exit::{ExitState, use_exit};
 use crate::keybindings::types::{ChordResolveResult, ContextName};
 use crate::utils::cursor::{Cursor, RenderedLine, clamp_cursor};
 use crate::utils::kill_ring::{reset_kill_accumulation, reset_yank_state};
+use crate::utils::string_utils::JsTrim;
 use iocraft::prelude::*;
 use std::collections::HashSet;
 
@@ -316,7 +317,7 @@ pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextIn
                                     notifications.remove_notification("escape-again-to-clear");
                                     (options.on_clear_input)(());
                                     if !current_text.is_empty() {
-                                        if !current_text.trim_matches(|c| matches!(c, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')).is_empty() {
+                                        if !current_text.js_trim().is_empty() {
                                             crate::utils::prompt_history::add_to_history(&current_text);
                                         }
                                         options.value.set(String::new());

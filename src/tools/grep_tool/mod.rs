@@ -10,6 +10,8 @@
 pub mod prompt;
 pub mod ui;
 
+use crate::utils::string_utils::{JsTrim, is_js_whitespace};
+
 /// Maps to: CC `GrepTool.ts:33-90` `inputSchema` — the carrier schema, one
 /// definition behind validation and the JSON Schema projection. Built once per
 /// process, matching CC's `lazySchema()` one-instance-per-session guarantee.
@@ -409,30 +411,8 @@ pub(crate) fn javascript_locale_compare(left: &str, right: &str) -> std::cmp::Or
     COLLATOR.compare(left, right)
 }
 
-fn is_javascript_whitespace(character: char) -> bool {
-    matches!(
-        character,
-        '\u{0009}'
-            | '\u{000A}'
-            | '\u{000B}'
-            | '\u{000C}'
-            | '\u{000D}'
-            | '\u{0020}'
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
-
 fn javascript_parse_int_base10(text: &str) -> Option<f64> {
-    let text = text.trim_start_matches(is_javascript_whitespace);
+    let text = text.js_trim_start();
     let bytes = text.as_bytes();
     let mut end = usize::from(matches!(bytes.first(), Some(b'+') | Some(b'-')));
     let digit_start = end;
@@ -569,7 +549,7 @@ fn grep_output_with_context(
         // then split non-brace groups on commas.
         let mut glob_patterns = Vec::new();
         for raw_pattern in glob
-            .split(is_javascript_whitespace)
+            .split(is_js_whitespace)
             .filter(|pattern| !pattern.is_empty())
         {
             if raw_pattern.contains('{') && raw_pattern.contains('}') {

@@ -171,17 +171,6 @@ pub fn inline_output_for_args(args: &str) -> Option<String> {
     Some(handle_select_message(model, None, false))
 }
 
-pub fn env_flag_truthy(value: Option<&str>) -> bool {
-    value
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
-}
-
 #[derive(Default, Props)]
 pub struct ModelPickerWrapperProps<'a> {
     pub on_close: HandlerMut<'a, ()>,

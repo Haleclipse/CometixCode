@@ -7,6 +7,7 @@ use crate::types::permissions::{PermissionBehavior, PermissionRuleValue};
 use crate::utils::permissions::permission_rule_parser::{
     permission_rule_value_from_string, permission_rule_value_to_string,
 };
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -21,13 +22,7 @@ pub fn permission_rule_input_submit(
     value: &str,
     rule_behavior: PermissionBehavior,
 ) -> Option<PermissionRuleInputSubmit> {
-    let trimmed = value.trim_matches(|character| {
-        matches!(character,
-            '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' |
-            '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
-            '\u{205f}' | '\u{3000}' | '\u{feff}'
-        )
-    });
+    let trimmed = value.js_trim();
     if trimmed.is_empty() {
         return None;
     }

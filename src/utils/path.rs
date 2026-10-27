@@ -4,6 +4,7 @@
 //! remain in `utils/permissions/path_validation.rs`.
 
 use crate::utils::fs_operations::path::SugarPath;
+use crate::utils::string_utils::JsTrim;
 use std::path::{Path, PathBuf};
 
 use unicode_normalization::UnicodeNormalization;
@@ -53,15 +54,8 @@ pub fn expand_path(path: &str, base_dir: Option<&Path>) -> Result<PathBuf, Strin
         return Err("Path contains null bytes".to_string());
     }
 
-    // CC utils/path.ts:54-55 uses ECMAScript trim: FEFF is whitespace,
-    // whereas U+0085 is a literal path character (unlike Rust str::trim).
-    let trimmed = path.trim_matches(|character| {
-        matches!(character,
-            '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' |
-            '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
-            '\u{205f}' | '\u{3000}' | '\u{feff}'
-        )
-    });
+    // CC utils/path.ts:53-54 `path.trim()`.
+    let trimmed = path.js_trim();
     if trimmed.is_empty() {
         return Ok(normalize_path(&base));
     }

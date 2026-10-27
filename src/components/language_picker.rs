@@ -16,6 +16,7 @@ use crate::constants::figures::MAIN_SYMBOLS;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -29,10 +30,7 @@ const LANGUAGE_PICKER_DEFAULT_HINT: &str = "Leave empty for default (English)";
 /// Maps to: CC `LanguagePicker.tsx`:27-30 `handleSubmit()` —
 /// `onComplete(language?.trim() || undefined)`.
 fn submitted_language(value: &str) -> Option<String> {
-    // JS `String.prototype.trim`: Unicode White_Space minus U+0085, plus
-    // U+FEFF — not Rust's `str::trim`.
-    let trimmed =
-        value.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}');
+    let trimmed = value.js_trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 

@@ -16539,11 +16539,6 @@ mod tests {
             BuildAudience::External,
             false
         ));
-        assert!(model::env_flag_truthy(Some("1")));
-        assert!(model::env_flag_truthy(Some("true")));
-        assert!(model::env_flag_truthy(Some("ON")));
-        assert!(model::env_flag_truthy(Some(" Yes ")));
-        assert!(!model::env_flag_truthy(Some("0")));
     }
 
     #[test]

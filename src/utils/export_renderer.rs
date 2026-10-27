@@ -13,6 +13,7 @@ use crate::state::app_state::{AppStateProvider, ProviderChildren};
 use crate::types::message::Message;
 use crate::types::tools::Tool;
 use crate::utils::static_render::render_to_ansi_string;
+use crate::utils::string_utils::JsTrim;
 
 /// Maps to: CC `utils/exportRenderer.tsx#StaticKeybindingProvider` props.
 /// Vec<AnyElement> is the existing L1 React children representation.
@@ -111,17 +112,7 @@ where
         .into_any();
         let ansi = render_to_ansi_string(node, options.columns).await;
         let plain = strip_ansi_escapes::strip_str(&ansi);
-        // JS String.trim's ECMAScript whitespace differs from Rust's trim.
-        if plain
-            .trim_matches(|c: char| {
-                matches!(c,
-                    '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' |
-                    '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
-                    '\u{205f}' | '\u{3000}' | '\u{feff}'
-                )
-            })
-            .is_empty()
-        {
+        if plain.js_trim().is_empty() {
             break;
         }
         sink(ansi).await?;

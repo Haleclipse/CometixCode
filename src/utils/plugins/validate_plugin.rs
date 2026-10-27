@@ -10,6 +10,7 @@ use crate::utils::{
     errors::{format_native_file_error, io_errno_code},
     frontmatter_parser::FRONTMATTER_REGEX,
     slow_operations::json_parse,
+    string_utils::JsTrim,
     yaml::parse_yaml,
     zod::{self, PathSegment, ZodError},
 };
@@ -563,9 +564,7 @@ fn validate_component_file(
     }
     if let Some(sh) = fm.get("shell").filter(|v| !v.is_null()) {
         if let Some(sh) = sh.as_str() {
-            let normalized = sh
-                .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-                .to_lowercase();
+            let normalized = sh.js_trim().to_lowercase();
             if normalized != "bash" && normalized != "powershell" {
                 errors.push(ValidationError {
                     path: "shell".into(),

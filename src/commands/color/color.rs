@@ -3,6 +3,7 @@
 use crate::tool::ToolUseContext;
 use crate::tools::agent_tool::agent_color_manager::{AGENT_COLORS, parse_agent_color_name};
 use crate::utils::session_storage::{get_transcript_path, save_agent_color};
+use crate::utils::string_utils::JsTrim;
 
 /// Maps to: CC `commands/color/color.ts:18` `RESET_ALIASES`.
 const RESET_ALIASES: [&str; 5] = ["default", "reset", "none", "gray", "grey"];
@@ -16,9 +17,7 @@ pub async fn call(context: &ToolUseContext, args: &str) -> anyhow::Result<String
         return Ok("Cannot set color: This session is a swarm teammate. Teammate colors are assigned by the team leader.".to_string());
     }
 
-    // ECMAScript String.trim includes BOM and excludes U+0085.
-    let trimmed =
-        args.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}');
+    let trimmed = args.js_trim();
     if trimmed.is_empty() {
         let color_list = AGENT_COLORS.map(|color| color.official_name()).join(", ");
         return Ok(format!(

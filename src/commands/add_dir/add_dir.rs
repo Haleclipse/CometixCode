@@ -18,6 +18,7 @@ use crate::types::permissions::{PermissionUpdate, PermissionUpdateDestination};
 use crate::utils::permissions::permission_update::{
     apply_permission_update, persist_permission_update,
 };
+use crate::utils::string_utils::JsTrim;
 use iocraft::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,13 +33,7 @@ pub struct AddDirCall {
 
 /// Maps to: CC `commands/add-dir/add-dir.tsx#call`.
 pub async fn call(args: &str, app_store: &AppStore) -> anyhow::Result<AddDirCall> {
-    let directory_path = args.trim_matches(|character| {
-        matches!(character,
-            '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' |
-            '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
-            '\u{205f}' | '\u{3000}' | '\u{feff}'
-        )
-    });
+    let directory_path = args.js_trim();
     let permission_context = app_store.get().tool_permission_context.clone();
     let mut result = AddDirCall {
         permission_context,

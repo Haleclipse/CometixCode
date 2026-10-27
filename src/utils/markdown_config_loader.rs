@@ -10,6 +10,7 @@
 use crate::utils::file::normalize_path_for_comparison;
 use crate::utils::frontmatter_parser::{FrontmatterData, parse_frontmatter};
 use crate::utils::settings::managed_path::get_managed_file_path;
+use crate::utils::string_utils::JsTrim;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -41,15 +42,14 @@ pub struct MarkdownFile {
 
 /// Maps to: CC `utils/markdownConfigLoader.ts#extractDescriptionFromMarkdown`.
 pub fn extract_description_from_markdown(content: &str, default_description: &str) -> String {
-    // ECMAScript trim and RegExp \s, not Rust's Unicode White_Space (NEL).
-    let whitespace = |ch: char| matches!(ch, '\u{0009}'..='\u{000d}' | ' ' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}');
     for line in content.split('\n') {
-        let trimmed = line.trim_matches(whitespace);
+        let trimmed = line.js_trim();
         if trimmed.is_empty() {
             continue;
         }
+        // `/^#+\s+(.+)$/`: `.` stops at a line terminator.
         let after_hashes = trimmed.trim_start_matches('#');
-        let header_text = after_hashes.trim_start_matches(whitespace);
+        let header_text = after_hashes.js_trim_start();
         let text = if after_hashes.len() < trimmed.len()
             && header_text.len() < after_hashes.len()
             && !header_text.is_empty()

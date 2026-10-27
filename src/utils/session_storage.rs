@@ -67,6 +67,7 @@
 //! CC's synchronous rename/materialize/cleanup helpers are serialized by that
 //! same owner before writing inline.
 
+use crate::utils::string_utils::JsTrim;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1550,17 +1551,7 @@ pub fn search_sessions_by_custom_title(
     let worktree_paths = crate::utils::get_worktree_paths::get_worktree_paths(&cwd);
     let all_stat_logs = list_same_repo_stat_sessions(&cwd, &worktree_paths);
     let logs = enrich_logs(&all_stat_logs, 0, all_stat_logs.len()).logs;
-    // String.trim uses ECMAScript whitespace (FEFF included, NEL excluded).
-    let normalize = |value: &str| {
-        value
-            .to_lowercase()
-            .trim_matches(|ch: char| {
-                matches!(ch, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' |
-                '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' |
-                '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
-            })
-            .to_string()
-    };
+    let normalize = |value: &str| value.to_lowercase().js_trim().to_string();
     let normalized_query = normalize(query);
     let mut matching = Vec::<SessionSummary>::new();
     let mut by_id = HashMap::<String, usize>::new();

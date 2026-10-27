@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::utils::debug::log_for_debugging;
 use crate::utils::process_env::{EnvSnapshot, JsTruthy};
+use crate::utils::string_utils::is_js_whitespace;
 use crate::utils::undici::env_http_proxy_agent::EnvHttpProxyAgent;
 
 /// Maps to: CC `utils/proxy.ts:27` `keepAliveDisabled`: sticky for the
@@ -119,7 +120,7 @@ pub fn should_bypass_proxy(url_string: &str, no_proxy: Option<&str>) -> bool {
     let host_with_port = format!("{hostname}:{port}");
 
     no_proxy
-        .split(|c: char| c == ',' || (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+        .split(|c: char| c == ',' || is_js_whitespace(c))
         .filter(|pattern| !pattern.is_empty())
         .any(|pattern| {
             let pattern = pattern.to_lowercase();

@@ -1,26 +1,25 @@
 use std::path::PathBuf;
 
 use crate::utils::process_env::{self, JsTruthy};
+use crate::utils::string_utils::{JsTrim, is_js_whitespace};
 
 /// Maps to: CC `utils/envUtils.ts:24-30` `hasNodeOption`: `flag` is one of
 /// the `NODE_OPTIONS` words split on `/\s+/` (JS whitespace).
 pub fn has_node_option(flag: &str) -> bool {
     process_env::var("NODE_OPTIONS")
         .truthy()
-        .is_some_and(|options| {
-            options
-                .split(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-                .any(|word| word == flag)
-        })
+        .is_some_and(|options| options.split(is_js_whitespace).any(|word| word == flag))
 }
 
 /// Maps to: CC `utils/envUtils.ts:32-37` `isEnvTruthy`.
 /// Rust's environment carrier supplies the source string/undefined cases; no
 /// current Rust caller requires the TypeScript-only boolean union branch.
+/// `to_ascii_lowercase` stands in for `toLowerCase`: no other character
+/// lowercases to an ASCII letter of the accepted words.
 pub fn is_env_truthy(env_var: Option<&str>) -> bool {
     env_var.is_some_and(|value| {
         matches!(
-            value.to_ascii_lowercase().trim(),
+            value.to_ascii_lowercase().js_trim(),
             "1" | "true" | "yes" | "on"
         )
     })
@@ -32,7 +31,7 @@ pub fn is_env_defined_falsy(env_var: Option<&str>) -> bool {
         .filter(|value| !value.is_empty())
         .is_some_and(|value| {
             matches!(
-                value.to_ascii_lowercase().trim(),
+                value.to_ascii_lowercase().js_trim(),
                 "0" | "false" | "no" | "off"
             )
         })
@@ -177,6 +176,11 @@ mod tests {
         assert!(super::is_env_defined_falsy(Some(" off ")));
         assert!(!super::is_env_defined_falsy(Some("")));
         assert!(!super::is_env_defined_falsy(None));
+        // `trim()` strips U+FEFF but not U+0085.
+        assert!(super::is_env_truthy(Some("1\u{feff}")));
+        assert!(!super::is_env_truthy(Some("1\u{85}")));
+        assert!(super::is_env_defined_falsy(Some("\u{feff}0")));
+        assert!(!super::is_env_defined_falsy(Some("\u{85}0")));
     }
 
     /// CC `envUtils.ts:7-14`: `??` keeps an empty `CLAUDE_CONFIG_DIR`, the

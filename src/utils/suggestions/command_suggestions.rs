@@ -9,6 +9,7 @@ use crate::commands::{
     Command, CommandKind, CommandSource, format_description_with_source, get_command_name,
 };
 use crate::utils::fuse::{BitapSearch, FuseKey, FuseOptions, KeyStore};
+use crate::utils::string_utils::JS_WHITESPACE_CLASS;
 use crate::utils::suggestions::skill_usage_tracking::get_skill_usage_score;
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -662,12 +663,12 @@ fn compare_command_matches(
 /// building TextHighlight, matching the existing input-position convention.
 pub fn find_slash_command_positions(text: &str) -> Vec<Range<usize>> {
     static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
-    // Exact ECMAScript \s set: includes BOM, excludes Unicode NEL. Preserve
-    // the source's ASCII command grammar and consumed whitespace prefix.
+    // Preserve the source's ASCII command grammar and consumed whitespace
+    // prefix.
     let pattern = PATTERN.get_or_init(|| {
-        regex::Regex::new(
-            r"(^|[\x09-\x0D\x20\u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}])(/[a-zA-Z][a-zA-Z0-9:_-]*)",
-        )
+        regex::Regex::new(&format!(
+            r"(^|[{JS_WHITESPACE_CLASS}])(/[a-zA-Z][a-zA-Z0-9:_-]*)"
+        ))
         .expect("valid slash command position pattern")
     });
     pattern

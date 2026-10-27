@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::JsTrim;
 
 /// Maps to: CC `utils/plugins/marketplaceManager.ts:2188-2191,2220-2223`
 /// anonymous cache-only lookup result. The unchecked first configuration read
@@ -935,8 +936,7 @@ pub(crate) async fn reconcile_sparse_checkout(
         },
     )
     .await;
-    let trimmed = check.stdout.trim_matches(|c: char| matches!(c, '\u{9}'..='\u{d}' | '\u{20}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'));
-    if check.code == 0 && trimmed == "true" {
+    if check.code == 0 && check.stdout.js_trim() == "true" {
         return ExecFileOutput { code:1, stderr:"sparsePaths removed from config but repository is sparse; re-cloning for full checkout".into(), stdout:String::new(), error:None };
     }
     ExecFileOutput {

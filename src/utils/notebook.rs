@@ -1,5 +1,6 @@
 //! Maps to: CC `utils/notebook.ts`.
 
+use crate::utils::string_utils::is_js_whitespace;
 use serde_json::Value;
 
 /// Maps to: CC `utils/notebook.ts#parseCellId`.
@@ -115,37 +116,16 @@ fn process_output_text(text: Option<&Value>) -> Result<Value, String> {
 
 /// Maps to: CC `utils/notebook.ts#extractImage`.
 fn extract_image(data: &Value) -> Option<Value> {
-    let strip_ecmascript_whitespace = |value: &str| {
-        value
-            .chars()
-            .filter(|character| {
-                !matches!(
-                    *character,
-                    '\u{0009}'..='\u{000d}'
-                        | '\u{0020}'
-                        | '\u{00a0}'
-                        | '\u{1680}'
-                        | '\u{2000}'..='\u{200a}'
-                        | '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202f}'
-                        | '\u{205f}'
-                        | '\u{3000}'
-                        | '\u{feff}'
-                )
-            })
-            .collect::<String>()
-    };
     let object = data.as_object()?;
     if let Some(png) = object.get("image/png").and_then(Value::as_str) {
         return Some(serde_json::json!({
-            "image_data": strip_ecmascript_whitespace(png),
+            "image_data": png.replace(is_js_whitespace, ""),
             "media_type": "image/png",
         }));
     }
     if let Some(jpeg) = object.get("image/jpeg").and_then(Value::as_str) {
         return Some(serde_json::json!({
-            "image_data": strip_ecmascript_whitespace(jpeg),
+            "image_data": jpeg.replace(is_js_whitespace, ""),
             "media_type": "image/jpeg",
         }));
     }

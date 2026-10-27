@@ -6,15 +6,18 @@
 //! description fallback. Broader skill/command helpers remain in their
 //! dedicated future slices.
 
+use crate::utils::string_utils::JS_WHITESPACE_CLASS;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Maps to: CC `utils/frontmatterParser.ts:123#FRONTMATTER_REGEX`.
-/// ECMAScript whitespace excludes U+0085 and includes U+FEFF. The closing
-/// delimiter is deliberately not line-anchored, as in the original regex.
+/// Maps to: CC `utils/frontmatterParser.ts:123#FRONTMATTER_REGEX`. The
+/// closing delimiter is deliberately not line-anchored, as in the original
+/// regex.
 pub static FRONTMATTER_REGEX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"^---[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}]*\n([\s\S]*?)---[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}]*\n?")
-        .expect("source frontmatter regex compiles")
+    regex::Regex::new(&format!(
+        r"^---[{JS_WHITESPACE_CLASS}]*\n([\s\S]*?)---[{JS_WHITESPACE_CLASS}]*\n?"
+    ))
+    .expect("source frontmatter regex compiles")
 });
 
 pub type FrontmatterData = BTreeMap<String, Value>;

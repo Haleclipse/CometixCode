@@ -2,6 +2,7 @@
 
 use crate::tools::agent_tool::constants::AGENT_TOOL_NAME;
 use crate::types::message::UserContent;
+use crate::utils::string_utils::JsTrim;
 
 /// Maps to: CC `commands/statusline.tsx:19-28#statusline.getPromptForCommand`.
 /// Uses the established `Typed command executable pointer` carrier.
@@ -10,9 +11,7 @@ pub fn get_prompt_for_command(
     args: &str,
     _context: &crate::tool::ToolUseContext,
 ) -> anyhow::Result<Vec<UserContent>> {
-    // CC uses ECMAScript trim: FEFF is whitespace, U+0085 is not.
-    let prompt =
-        args.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}');
+    let prompt = args.js_trim();
     let prompt = if prompt.is_empty() {
         "Configure my statusLine from my shell PS1 configuration"
     } else {
