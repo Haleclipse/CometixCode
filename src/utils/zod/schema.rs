@@ -691,12 +691,12 @@ pub fn js_to_number(value: &serde_json::Value) -> f64 {
 /// Maps to: how `JSON.stringify` writes a JS Number: NaN and ±Infinity become
 /// `null`, and a finite number is written as `Number::toString` writes it.
 ///
-/// The value is always the same Number. `Number::toString`'s text is kept when
-/// serde reads it back to that Number, which every integer inside `i64`/`u64`
-/// does (`2`, where serde writes an `f64` as `2.0`; `-0` is `0`). Otherwise the
-/// `f64` itself is stored: serde's default float parser can land one ULP off
-/// (`0.24116775184020978` reads back as `…975`). serde writes the same digits
-/// as JS but switches notation at different magnitudes, so three ranges are
+/// The value is always the same Number: `Number::toString`'s shortest digits
+/// read back to it, with serde_json's `float_roundtrip` (Cargo.toml) making the
+/// read correctly rounded. Integers inside `i64`/`u64` are kept as integers
+/// (`2`, where serde writes an `f64` as `2.0`; `-0` is `0`). serde writes the
+/// same digits as JS but switches notation at different magnitudes, so three
+/// ranges are
 /// spelled differently while holding the same Number: `[1e-6, 1e-5)` (`1e-6`
 /// against `0.000001`), and integers short of 1e21 whose digits fit neither
 /// `u64` nor `i64` — from 2^64 up and from -2^63 down (`1e+20` against
@@ -707,14 +707,15 @@ pub fn js_number_to_json(value: f64) -> serde_json::Value {
     if !value.is_finite() {
         return serde_json::Value::Null;
     }
-    match serde_json::from_str::<serde_json::Value>(
-        &crate::utils::zod::javascript_number_to_string(value),
-    ) {
-        Ok(json) if json.as_f64() == Some(value) => json,
-        _ => serde_json::Number::from_f64(value)
+    // JS's text for a finite Number is always a JSON number literal.
+    serde_json::from_str::<serde_json::Value>(&crate::utils::zod::javascript_number_to_string(
+        value,
+    ))
+    .unwrap_or_else(|_| {
+        serde_json::Number::from_f64(value)
             .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-    }
+            .unwrap_or(serde_json::Value::Null)
+    })
 }
 
 #[cfg(test)]
@@ -799,8 +800,15 @@ mod js_string_tests {
         assert_eq!(stringify(1e-7), "1e-7");
         assert_eq!(stringify(1e21), "1e+21");
         assert_eq!(stringify(1.5e300), "1.5e+300");
-        // `JSON.stringify` in Node 24 and Bun. The first group's text serde's
-        // default parser reads back one ULP off; the Number must not move.
+        // `JSON.stringify` in Node 24 and Bun. Without `float_roundtrip`,
+        // serde's default parser reads the first four back one ULP off, so
+        // these also check that the feature is on.
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>("1.7552369912766375")
+                .unwrap()
+                .as_f64(),
+            Some(1.7552369912766375)
+        );
         for (value, written) in [
             (0.24116775184020978, "0.24116775184020978"),
             (1.7552369912766375, "1.7552369912766375"),
