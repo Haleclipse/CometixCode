@@ -14,11 +14,22 @@ use std::sync::{LazyLock, Mutex};
 static HOOKS_CONFIG_SNAPSHOT: LazyLock<Mutex<Option<HooksConfig>>> =
     LazyLock::new(|| Mutex::new(None));
 
+/// `settings.hooks` is `HooksSchema`'s parse result (settings load runs the
+/// schema); the command hooks in it reach the execution carrier even when a
+/// prompt, agent or http hook sits next to them.
 fn hooks_config_from_settings(settings: Option<&SettingsJson>) -> HooksConfig {
-    settings
-        .and_then(|settings| settings.hooks.as_ref())
-        .and_then(|hooks| serde_json::from_value::<HooksConfig>(hooks.clone()).ok())
-        .unwrap_or_default()
+    let Some(hooks) = settings.and_then(|settings| settings.hooks.as_ref()) else {
+        return HooksConfig::default();
+    };
+    serde_json::from_value::<HooksConfig>(crate::schemas::hooks::command_hook_projection(hooks))
+        .unwrap_or_else(|error| {
+            // A schema-valid value the carrier cannot hold is a carrier gap;
+            // say so instead of dropping every hook in silence.
+            crate::utils::debug::log_for_debugging(&format!(
+                "Failed to load settings hooks into the execution carrier: {error}"
+            ));
+            HooksConfig::default()
+        })
 }
 
 /// Maps to: CC `hooksConfigSnapshot.ts#getHooksFromAllowedSources()`.
@@ -223,6 +234,67 @@ mod tests {
     use crate::utils::test_env::TestStateLock;
 
     static TEST_LOCK: LazyLock<TestStateLock> = LazyLock::new(TestStateLock::new);
+
+    /// CC runs every hook type in a matcher. This build runs the command arm
+    /// only, but a prompt, agent or http hook next to a command hook must not
+    /// make the whole configuration fail to load and drop the command hook.
+    #[test]
+    fn command_hooks_survive_other_hook_types_beside_them() {
+        let settings: SettingsJson = serde_json::from_value(serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{"matcher": "Bash", "hooks": [
+                    {"type": "command", "command": "guard.sh"},
+                    {"type": "prompt", "prompt": "check $ARGUMENTS"},
+                    {"type": "http", "url": "https://hooks.example.com/x"},
+                    {"type": "agent", "prompt": "verify"}
+                ]}],
+                "Stop": [{"hooks": [{"type": "prompt", "prompt": "only a prompt"}]}],
+                "WorktreeCreate": [{"hooks": []}],
+                // `z.number().positive()`: a fractional or JSON-float timeout is
+                // valid and must not fail the whole configuration.
+                "PostToolUse": [{"matcher": "Write", "hooks": [
+                    {"type": "command", "command": "half.sh", "timeout": 0.5},
+                    {"type": "command", "command": "float.sh", "timeout": 30.0}
+                ]}]
+            }
+        }))
+        .unwrap();
+        let config = hooks_config_from_settings(Some(&settings));
+        assert_eq!(config["PreToolUse"].len(), 1);
+        assert_eq!(config["PreToolUse"][0].hooks.len(), 1);
+        assert_eq!(config["PreToolUse"][0].hooks[0].command, "guard.sh");
+        // Matchers stay even with no command hook left: CC counts them
+        // (`hasWorktreeCreateHook`).
+        assert_eq!(config["Stop"].len(), 1);
+        assert!(config["Stop"][0].hooks.is_empty());
+        assert_eq!(config["WorktreeCreate"].len(), 1);
+        let post = &config["PostToolUse"][0].hooks;
+        assert_eq!(post[0].timeout_ms(60_000), 500);
+        assert_eq!(post[1].timeout_ms(60_000), 30_000);
+    }
+
+    /// `hook.timeout ? hook.timeout * 1000 : timeoutMs`, whole milliseconds;
+    /// past `setTimeout`'s 2^31-1 ms (Node fires at once) the default applies
+    /// (ENV_REDESIGN D9).
+    #[test]
+    fn command_hook_timeout_follows_cc_with_d9_for_overflow() {
+        let hook = |timeout: Option<f64>| crate::schemas::hooks::HookCommand {
+            command: "x".to_string(),
+            shell: None,
+            timeout,
+            condition: None,
+            status: None,
+            once: None,
+            is_async: None,
+            async_rewake: None,
+        };
+        assert_eq!(hook(None).timeout_ms(600_000), 600_000);
+        assert_eq!(hook(Some(5.0)).timeout_ms(600_000), 5_000);
+        assert_eq!(hook(Some(0.0015)).timeout_ms(600_000), 1);
+        assert_eq!(hook(Some(2_147_483.0)).timeout_ms(600_000), 2_147_483_000);
+        assert_eq!(hook(Some(2_147_484.0)).timeout_ms(600_000), 600_000);
+        assert_eq!(hook(Some(1e20)).timeout_ms(600_000), 600_000);
+    }
 
     fn settings_with_hook(command: &str) -> SettingsJson {
         SettingsJson {

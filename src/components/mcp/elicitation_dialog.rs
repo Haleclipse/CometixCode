@@ -39,24 +39,50 @@ pub struct UrlParts {
     pub after_domain: String,
 }
 
-/// Maps to: CC `new URL(url)` domain highlighting in `ElicitationURLDialog`.
+/// Maps to: CC `ElicitationURLDialog` domain highlighting
+/// (`ElicitationDialog.tsx:1339-1350`): `domain` is `new URL(url).hostname`,
+/// found in `url` with `indexOf` and cut out with `slice`, both on UTF-16 code
+/// units. When the hostname is not spelled as in `url` (upper case, IDN),
+/// `indexOf` is -1 and `slice` reads it from the end, as in CC. A URL that
+/// does not parse is all `domain`.
 pub fn split_url_for_display(url: &str) -> UrlParts {
-    let Some(scheme_end) = url.find("://") else {
+    let Ok(parsed) = ada_url::Url::parse(url, None) else {
         return UrlParts {
             before_domain: String::new(),
             domain: url.to_string(),
             after_domain: String::new(),
         };
     };
-    let host_start = scheme_end + 3;
-    let host_end = url[host_start..]
-        .find(['/', '?', '#'])
-        .map(|offset| host_start + offset)
-        .unwrap_or(url.len());
+    let domain = parsed.hostname().to_string();
+    let units: Vec<u16> = url.encode_utf16().collect();
+    let domain_length = domain.encode_utf16().count() as isize;
+    let domain_start = crate::utils::string_utils::utf16_index_of(
+        &units,
+        &domain.encode_utf16().collect::<Vec<_>>(),
+        0,
+    )
+    .map_or(-1, |start| start as isize);
+    // `String.prototype.slice(start, end)`: a negative bound counts from the end.
+    let slice = |start: isize, end: isize| {
+        let len = units.len() as isize;
+        let clamp = |index: isize| {
+            if index < 0 {
+                (len + index).max(0)
+            } else {
+                index.min(len)
+            }
+        };
+        let (start, end) = (clamp(start), clamp(end));
+        if start >= end {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&units[start as usize..end as usize])
+        }
+    };
     UrlParts {
-        before_domain: url[..host_start].to_string(),
-        domain: url[host_start..host_end].to_string(),
-        after_domain: url[host_end..].to_string(),
+        before_domain: slice(0, domain_start),
+        after_domain: slice(domain_start + domain_length, units.len() as isize),
+        domain,
     }
 }
 
@@ -524,16 +550,50 @@ mod tests {
         )
     }
 
+    /// CC's split (`ElicitationDialog.tsx:1339-1350`) under Node 24 and Bun:
+    /// the highlighted part is the real host, also when a `\` or userinfo
+    /// puts another name in front of it.
     #[test]
     fn split_url_for_display_highlights_domain_like_official_dialog() {
-        assert_eq!(
-            split_url_for_display("https://example.com/auth?x=1"),
-            UrlParts {
-                before_domain: "https://".to_string(),
-                domain: "example.com".to_string(),
-                after_domain: "/auth?x=1".to_string(),
-            }
-        );
+        for (url, before, domain, after) in [
+            (
+                "https://example.com/auth?x=1",
+                "https://",
+                "example.com",
+                "/auth?x=1",
+            ),
+            (
+                "https://evil.com\\@trusted.com/",
+                "https://",
+                "evil.com",
+                "\\@trusted.com/",
+            ),
+            (
+                "https://trusted.com@evil.com/x",
+                "https://trusted.com@",
+                "evil.com",
+                "/x",
+            ),
+            (
+                "https://EXAMPLE.com/a",
+                "https://EXAMPLE.com/",
+                "example.com",
+                "AMPLE.com/a",
+            ),
+            ("not a url", "", "not a url", ""),
+            ("mailto:x@y.z", "", "", "mailto:x@y.z"),
+            ("https://a.b/a.b", "https://", "a.b", "/a.b"),
+        ] {
+            assert_eq!(
+                split_url_for_display(url),
+                UrlParts {
+                    before_domain: before.to_string(),
+                    domain: domain.to_string(),
+                    after_domain: after.to_string(),
+                },
+                "{url}"
+            );
+        }
     }
 
     #[test]

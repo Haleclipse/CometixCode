@@ -92,32 +92,15 @@ fn mcp_config_error(
     }
 }
 
-fn percent_decode_query_value(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'%' if index + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
-                let byte = u8::from_str_radix(hex, 16).ok()?;
-                out.push(byte);
-                index += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                index += 1;
-            }
-            byte => {
-                out.push(byte);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-/// Maps to: CC `services/mcp/config.ts#unwrapCcrProxyUrl`.
+/// Maps to: CC `services/mcp/config.ts:181-193#unwrapCcrProxyUrl`:
+/// `new URL(url).searchParams.get('mcp_url')`, and `original || url`, so a
+/// URL that does not parse, a missing key and an empty value all keep `url`.
+/// The query is read as `URLSearchParams` reads it (WHATWG
+/// `application/x-www-form-urlencoded`): keys and values are `+`- and
+/// percent-decoded, bytes that are not UTF-8 become U+FFFD, the first
+/// `mcp_url` wins, the fragment is not part of it. `form_urlencoded` decodes
+/// lossily as the standard does; ada's `UrlSearchParams::get` hands the
+/// decoded bytes back unchecked, which a `%FF` turns into an invalid `str`.
 pub fn unwrap_ccr_proxy_url(url: &str) -> String {
     if !CCR_PROXY_PATH_MARKERS
         .iter()
@@ -125,32 +108,16 @@ pub fn unwrap_ccr_proxy_url(url: &str) -> String {
     {
         return url.to_string();
     }
-
-    // Maps to CC `new URL(url)` guard: malformed proxy strings keep their
-    // original value instead of trusting an arbitrary `mcp_url` substring.
-    let Some(scheme_separator) = url.find("://") else {
+    let Ok(parsed) = ada_url::Url::parse(url, None) else {
         return url.to_string();
     };
-    let after_scheme = &url[scheme_separator + 3..];
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    if scheme_separator == 0 || authority_end == 0 || url.chars().any(char::is_whitespace) {
-        return url.to_string();
-    }
-
-    let Some(query) = url.split_once('?').map(|(_, query)| query) else {
-        return url.to_string();
-    };
-    for part in query.split('&') {
-        let Some((key, value)) = part.split_once('=') else {
-            continue;
-        };
-        if key == "mcp_url" {
-            return percent_decode_query_value(value).unwrap_or_else(|| value.to_string());
-        }
-    }
-    url.to_string()
+    let query = parsed.search();
+    let query = query.strip_prefix('?').unwrap_or(query);
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "mcp_url")
+        .map(|(_, original)| original.into_owned())
+        .filter(|original| !original.is_empty())
+        .unwrap_or_else(|| url.to_string())
 }
 
 fn scoped_server_command_array(config: &ScopedMcpServerConfig) -> Option<Vec<String>> {
@@ -1682,6 +1649,32 @@ mod tests {
             ),
             "not a url /v2/ccr-sessions/abc?mcp_url=https%3A%2F%2Fvendor.example%2Fmcp"
         );
+        // `searchParams.get('mcp_url') || url`, as Node 24 and Bun read it.
+        let base = "https://api.anthropic.com/v2/ccr-sessions/x";
+        for (query, expected) in [
+            ("?a=1#mcp_url=https://evil", None),
+            ("?mcp_url=", None),
+            (
+                "?mcp%5Furl=https%3A%2F%2Fv.example",
+                Some("https://v.example"),
+            ),
+            ("?mcp_url=a+b%zz", Some("a b%zz")),
+            ("?mcp_url=one&mcp_url=two", Some("one")),
+            ("?MCP_URL=x", None),
+            // Bytes that are not UTF-8 decode lossily, as `URLSearchParams`.
+            ("?mcp_url=%FF", Some("\u{FFFD}")),
+            ("?mcp_url=%C3%28", Some("\u{FFFD}(")),
+            ("?mcp_url=%E2%82", Some("\u{FFFD}")),
+            ("?mcp_url=%ED%A0%80", Some("\u{FFFD}\u{FFFD}\u{FFFD}")),
+            ("?mcp_url=%2B+x", Some("+ x")),
+        ] {
+            let url = format!("{base}{query}");
+            assert_eq!(
+                unwrap_ccr_proxy_url(&url),
+                expected.map_or_else(|| url.clone(), str::to_string),
+                "{url}"
+            );
+        }
         assert_eq!(
             get_mcp_server_signature(&manual["docs"]).as_deref(),
             Some("url:https://vendor.example/mcp")

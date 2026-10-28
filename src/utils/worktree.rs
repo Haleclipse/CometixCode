@@ -232,6 +232,17 @@ fn get_or_create_worktree(repo_root: &Path, slug: &str) -> anyhow::Result<Worktr
     })
 }
 
+/// The WorktreeCreate hook table, or `None` when CC's `hasWorktreeCreateHook()`
+/// is false.
+///
+/// Maps to: CC `utils/hooks.ts:4910-4920#hasWorktreeCreateHook` — the
+/// allowed-sources snapshot (`getHooksFromAllowedSources`: managed-only,
+/// strict plugin-only and `disableAllHooks` fall back to policy hooks) plus
+/// registered hooks, plugin ones skipped when managed-only — and `:4928-4941`
+/// `executeWorktreeCreateHook`, which runs them through
+/// `executeHooksOutsideREPL`, adding the main session's hooks
+/// (`getHooksConfig`). The policy `disableAllHooks` and trust gates stay with
+/// the executor.
 fn load_worktree_hooks_config_and_context(
     cwd: &Path,
 ) -> Option<(
@@ -239,24 +250,14 @@ fn load_worktree_hooks_config_and_context(
     crate::services::hooks::HookContext,
     Vec<(String, String)>,
 )> {
-    let settings = crate::utils::settings::get_initial_settings();
-    if settings.disable_all_hooks == Some(true) {
+    if !crate::services::hooks::worktree::has_worktree_create_hook(
+        &crate::services::hooks::load_hooks_config().config,
+    ) {
         return None;
     }
-    let hooks_value = settings.hooks?;
-    let config = serde_json::from_value::<crate::services::hooks::HooksConfig>(hooks_value).ok()?;
-    let config: crate::services::hooks::RegisteredHooks = config
-        .iter()
-        .map(|(event, entries)| {
-            (
-                event.clone(),
-                entries
-                    .iter()
-                    .map(crate::schemas::hooks::RegisteredHookMatcher::from_config_entry)
-                    .collect(),
-            )
-        })
-        .collect();
+    let config = crate::services::hooks::load_hooks_config_with_session_hooks(
+        &crate::bootstrap::state::get_session_id(),
+    );
     let cwd = cwd.display().to_string();
     let hook_context = crate::services::hooks::HookContext {
         cwd,
@@ -1067,6 +1068,36 @@ mod tests {
         assert_eq!(info.git_root, None);
         assert_eq!(info.hook_based, Some(true));
 
+        crate::bootstrap::state::set_flag_settings_inline(previous_flag_settings);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `hasWorktreeCreateHook` reads the allowed-sources snapshot: under a
+    /// managed `allowManagedHooksOnly` policy a non-managed WorktreeCreate hook
+    /// does not count and does not run.
+    #[test]
+    fn worktree_create_hooks_follow_the_managed_hooks_policy() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let previous_flag_settings = crate::bootstrap::state::get_flag_settings_inline();
+        let root = temp_root("agent-worktree-managed-only");
+        std::fs::create_dir_all(&root).unwrap();
+        crate::bootstrap::state::set_flag_settings_inline(Some(serde_json::json!({
+            "hooks": {
+                "WorktreeCreate": [
+                    { "hooks": [{ "type": "command", "command": "printf /tmp/x" }] }
+                ]
+            }
+        })));
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        assert!(load_worktree_hooks_config_and_context(&root).is_some());
+
+        let _managed = crate::services::hooks::test_support::ManagedSettingsGuard::install(Some(
+            r#"{"allowManagedHooksOnly": true}"#,
+        ));
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        assert!(load_worktree_hooks_config_and_context(&root).is_none());
+
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
         crate::bootstrap::state::set_flag_settings_inline(previous_flag_settings);
         let _ = std::fs::remove_dir_all(root);
     }

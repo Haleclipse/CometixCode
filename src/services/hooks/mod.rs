@@ -727,7 +727,7 @@ pub(crate) mod test_support {
                     hooks: vec![super::HookCommand {
                         command: r#"cat > "$COMETIX_TEST_HOOK_INPUT_CAPTURE""#.to_string(),
                         shell: None,
-                        timeout: Some(10),
+                        timeout: Some(10.0),
                         condition: None,
                         status: None,
                         once: None,
@@ -1401,7 +1401,7 @@ mod tests {
             HookCommand {
                 command: "echo agent stop".to_string(),
                 shell: None,
-                timeout: Some(5),
+                timeout: Some(5.0),
                 condition: None,
                 status: None,
                 once: None,
@@ -1445,7 +1445,7 @@ mod tests {
             HookCommand {
                 command: "echo agent stop".to_string(),
                 shell: None,
-                timeout: Some(5),
+                timeout: Some(5.0),
                 condition: None,
                 status: None,
                 once: None,

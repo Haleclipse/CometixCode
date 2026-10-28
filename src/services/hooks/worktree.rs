@@ -92,7 +92,7 @@ pub async fn execute_worktree_create_hook(
                 }
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout.unwrap_or(TOOL_HOOK_TIMEOUT_MS / 1000) * 1000;
+                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let exec_result = exec_command_hook(
                     &command.command,
                     &input_str,
@@ -184,7 +184,7 @@ pub async fn execute_worktree_remove_hook(
                 let _ = super::exec::exec_callback_hook(callback, &input_str, None).await;
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout.unwrap_or(TOOL_HOOK_TIMEOUT_MS / 1000) * 1000;
+                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let _ = exec_command_hook(
                     &command.command,
                     &input_str,

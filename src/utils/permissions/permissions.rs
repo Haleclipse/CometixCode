@@ -4147,7 +4147,7 @@ mod tests {
                 r#"printf '%s\n' '{{"hookSpecificOutput":{{"hookEventName":"PermissionRequest","decision":{{"behavior":"deny","message":"{message}"}}}}}}'"#
             ),
             shell: None,
-            timeout: Some(5),
+            timeout: Some(5.0),
             condition: None,
             status: None,
             once: None,

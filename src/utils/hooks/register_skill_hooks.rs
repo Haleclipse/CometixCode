@@ -124,7 +124,7 @@ mod tests {
         }));
         register_skill_hooks("session-1", &hooks, "demo", None);
         let mut removal_hook = hooks["Stop"][0].hooks[0].clone();
-        removal_hook.timeout = Some(999);
+        removal_hook.timeout = Some(999.0);
 
         remove_skill_session_hook_after_success("session-1", HookEvent::Stop, &removal_hook);
 

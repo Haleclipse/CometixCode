@@ -64,39 +64,25 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|arg| arg == flag)
 }
 
+/// Maps to: CC `xaaIdpCommand.ts:51-73`: `new URL(options.issuer)` must parse
+/// (a value it rejects would poison the whole userSettings source on the next
+/// launch, where settings' `.url()` rejects it too), and the protocol must be
+/// `https:`, or `http:` with a loopback `hostname` (`localhost`,
+/// `127.0.0.1`, `[::1]`, as WHATWG writes them: `http://LOCALHOST/` and
+/// `http://0x7f.1/` pass).
 fn validate_setup_issuer(issuer: &str) -> anyhow::Result<()> {
-    let trimmed = issuer.trim();
-    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
-        cli_error(format!(
-            "Error: --issuer must be a valid URL (got \"{issuer}\")"
-        ))
-    })?;
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .trim();
-    if scheme.is_empty() || host.is_empty() || host.contains(char::is_whitespace) {
+    let Ok(issuer_url) = ada_url::Url::parse(issuer, None) else {
         return Err(cli_error(format!(
             "Error: --issuer must be a valid URL (got \"{issuer}\")"
         )));
-    }
-    let host_no_port = if let Some(stripped) = host.strip_prefix('[') {
-        stripped
-            .find(']')
-            .map(|end| &stripped[..end])
-            .unwrap_or(stripped)
-    } else {
-        host.split(':').next().unwrap_or(host)
     };
-    let loopback_http = scheme == "http"
-        && matches!(
-            host_no_port.to_ascii_lowercase().as_str(),
-            "localhost" | "127.0.0.1" | "::1"
-        );
-    if scheme != "https" && !loopback_http {
+    let protocol = issuer_url.protocol();
+    let loopback_http =
+        protocol == "http:" && matches!(issuer_url.hostname(), "localhost" | "127.0.0.1" | "[::1]");
+    if protocol != "https:" && !loopback_http {
         return Err(cli_error(format!(
-            "Error: --issuer must use https:// (got \"{scheme}://{host}\")"
+            "Error: --issuer must use https:// (got \"{protocol}//{}\")",
+            issuer_url.host()
         )));
     }
     Ok(())
@@ -591,6 +577,35 @@ mod tests {
             error.to_string().contains("must use https://"),
             "error={error}"
         );
+        // CC's `new URL` decides, as Node 24 and Bun print it.
+        for (issuer, expected) in [
+            ("HTTPS://idp.example.com", Ok(())),
+            ("https:idp.example.com", Ok(())),
+            ("http://0x7f.1/", Ok(())),
+            ("http://LOCALHOST/", Ok(())),
+            (
+                "https://a^b.com",
+                Err("Error: --issuer must be a valid URL (got \"https://a^b.com\")"),
+            ),
+            (
+                "https://1.2.3.4.5",
+                Err("Error: --issuer must be a valid URL (got \"https://1.2.3.4.5\")"),
+            ),
+            (
+                "http://idp.example.com:8080/issuer",
+                Err("Error: --issuer must use https:// (got \"http://idp.example.com:8080\")"),
+            ),
+            (
+                "ftp://idp.example.com/",
+                Err("Error: --issuer must use https:// (got \"ftp://idp.example.com\")"),
+            ),
+        ] {
+            assert_eq!(
+                validate_setup_issuer(issuer).map_err(|error| error.to_string()),
+                expected.map_err(str::to_string),
+                "{issuer}"
+            );
+        }
     }
 
     #[test]

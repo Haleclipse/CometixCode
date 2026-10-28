@@ -504,7 +504,7 @@ mod tests {
                 command: r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"from the session hook"}}'"#
                     .to_string(),
                 shell: None,
-                timeout: Some(5),
+                timeout: Some(5.0),
                 condition: None,
                 status: None,
                 once: None,

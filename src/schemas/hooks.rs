@@ -24,14 +24,15 @@ use crate::utils::zod::{self, Schema};
 ///
 /// Maps to: CC `HookCommand` (`schemas/hooks.ts:217`). The serde shape covers
 /// the `command` arm's fields — the arm the execution chain consumes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookCommand {
     /// Shell command string to execute.
     pub command: String,
     /// Optional shell type override (default: system shell).
     pub shell: Option<String>,
-    /// Optional timeout in seconds.
-    pub timeout: Option<u64>,
+    /// Optional timeout in seconds: `z.number().positive()`, so `0.5` and
+    /// JSON's `30.0` are valid and must not fail the whole configuration.
+    pub timeout: Option<f64>,
     /// Conditional execution pattern (tool input matcher).
     /// Maps to: CC schemas/hooks.ts `if` field.
     #[serde(rename = "if")]
@@ -49,7 +50,31 @@ pub struct HookCommand {
     pub is_async: Option<bool>,
     /// Rewake model on exit code 2 for background hooks.
     /// Maps to: CC schemas/hooks.ts `asyncRewake` field.
+    #[serde(rename = "asyncRewake")]
     pub async_rewake: Option<bool>,
+}
+
+// `timeout` is read from JSON, which has no NaN, so equality is reflexive.
+impl Eq for HookCommand {}
+
+impl HookCommand {
+    /// Maps to: CC `hook.timeout ? hook.timeout * 1000 : timeoutMs`
+    /// (`utils/hooks.ts:2195`), whole milliseconds as `setTimeout` takes them.
+    /// Past `setTimeout`'s 2^31-1 ms Node fires after 1 ms, timing the hook out
+    /// at once; per ENV_REDESIGN D9 such a value takes `default_ms` instead.
+    pub fn timeout_ms(&self, default_ms: u64) -> u64 {
+        match self.timeout {
+            Some(seconds) if seconds > 0.0 => {
+                let ms = (seconds * 1000.0).trunc();
+                if ms >= 1.0 && ms <= f64::from(i32::MAX) {
+                    ms as u64
+                } else {
+                    default_ms
+                }
+            }
+            _ => default_ms,
+        }
+    }
 }
 
 /// Maps to: CC `schemas/hooks.ts#AgentHook` (agentHookSchema inferred type).
@@ -94,6 +119,48 @@ pub struct HookConfigEntry {
 /// Maps to: CC `HooksSettings` (`schemas/hooks.ts:222`) —
 /// `Partial<Record<HookEvent, HookMatcher[]>>`.
 pub type HooksConfig = std::collections::HashMap<String, Vec<HookConfigEntry>>;
+
+/// Rust-only carrier projection. `HooksConfig` holds the `command` arm only:
+/// the prompt, agent and http executors are not wired yet (registered seam,
+/// `docs/COMPONENTS_HOOKS_FAMILY_AUDIT.md`), while CC runs all four. A value
+/// `HooksSchema` already accepted (`value` is its parse result) keeps every
+/// command hook; the other arms are left out here, with a debug log, so they
+/// cannot make the whole configuration fail to deserialize and take the
+/// command hooks next to them down with it. Every matcher stays, also when no
+/// command hook is left in it: CC counts matchers (`hasWorktreeCreateHook`,
+/// `utils/hooks.ts:4910-4920`), so `"WorktreeCreate": [{"hooks": []}]` is
+/// still a configured hook. Only `type: "command"` runs; after `HooksSchema`
+/// every hook carries its `type`.
+pub fn command_hook_projection(value: &serde_json::Value) -> serde_json::Value {
+    let mut projected = value.clone();
+    let Some(events) = projected.as_object_mut() else {
+        return projected;
+    };
+    for (event, matchers) in events.iter_mut() {
+        let Some(matchers) = matchers.as_array_mut() else {
+            continue;
+        };
+        for matcher in matchers.iter_mut() {
+            if let Some(hooks) = matcher
+                .get_mut("hooks")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                hooks.retain(|hook| {
+                    let kind = hook.get("type").and_then(serde_json::Value::as_str);
+                    let runs = kind == Some("command");
+                    if !runs {
+                        crate::utils::debug::log_for_debugging(&format!(
+                            "Skipping {} hook for {event}: this build does not run it",
+                            kind.unwrap_or("untyped")
+                        ));
+                    }
+                    runs
+                });
+            }
+        }
+    }
+    projected
+}
 
 /// Maps to: CC `HookCallback` (`types/hooks.ts:211-226`) — an SDK-registered
 /// hook resolved by calling back into the consumer instead of spawning a
@@ -142,10 +209,10 @@ pub enum RegisteredHook {
 
 impl RegisteredHook {
     /// The hook's own timeout (seconds), whichever arm carries it.
-    pub fn timeout(&self) -> Option<u64> {
+    pub fn timeout(&self) -> Option<f64> {
         match self {
             RegisteredHook::Command(command) => command.timeout,
-            RegisteredHook::Callback(callback) => callback.timeout,
+            RegisteredHook::Callback(callback) => callback.timeout.map(|seconds| seconds as f64),
         }
     }
 }

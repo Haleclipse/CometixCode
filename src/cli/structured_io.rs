@@ -1941,7 +1941,7 @@ mod tests {
                     command: r#"printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"denied by session hook"}}}'"#
                         .to_string(),
                     shell: None,
-                    timeout: Some(5),
+                    timeout: Some(5.0),
                     condition: None,
                     status: None,
                     once: None,
@@ -2007,7 +2007,7 @@ mod tests {
                     command: r#"printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"denied by main-session hook"}}}'"#
                         .to_string(),
                     shell: None,
-                    timeout: Some(5),
+                    timeout: Some(5.0),
                     condition: None,
                     status: None,
                     once: None,

@@ -59,7 +59,7 @@ pub async fn execute_teammate_idle_hooks(
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout.unwrap_or(TOOL_HOOK_TIMEOUT_MS / 1000) * 1000;
+                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let start = Instant::now();
                 let exec_result = exec_command_hook(
                     &command.command,
@@ -126,7 +126,7 @@ pub async fn execute_subagent_start_hooks(
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout.unwrap_or(TOOL_HOOK_TIMEOUT_MS / 1000) * 1000;
+                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let start = Instant::now();
                 let exec_result = exec_command_hook(
                     &command.command,
@@ -217,7 +217,7 @@ pub async fn execute_subagent_stop_hooks(
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout.unwrap_or(TOOL_HOOK_TIMEOUT_MS / 1000) * 1000;
+                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let start = Instant::now();
                 let exec_result = exec_command_hook(
                     &command.command,

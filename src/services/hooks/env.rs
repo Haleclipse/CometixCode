@@ -182,10 +182,7 @@ pub async fn execute_hooks_outside_repl_with_config(
                 }
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let command_timeout_ms = command
-                    .timeout
-                    .map(|seconds| seconds * 1_000)
-                    .unwrap_or(timeout_ms);
+                let command_timeout_ms = command.timeout_ms(timeout_ms);
                 let mut env = base_env.clone();
                 // Maps to CC `execCommandHook` `CLAUDE_ENV_FILE` injection. PowerShell
                 // hooks are routed through their separate shell owner; this path is the

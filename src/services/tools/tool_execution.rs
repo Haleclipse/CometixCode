@@ -4249,7 +4249,7 @@ mod tests {
                     env_capture.display()
                 ),
                 shell: None,
-                timeout: Some(10),
+                timeout: Some(10.0),
                 condition: None,
                 status: None,
                 once: None,

@@ -575,7 +575,7 @@ mod tests {
                     input_path.display()
                 ),
                 shell: None,
-                timeout: Some(5),
+                timeout: Some(5.0),
                 condition: None,
                 status: None,
                 once: None,

@@ -70,7 +70,7 @@ impl HookConfigKind {
 
 /// Read-only projection of the official settings hook union.
 /// Maps to: CC `utils/settings/types.ts` `HookCommand`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HookDisplayConfig {
     #[serde(rename = "type")]
@@ -82,8 +82,12 @@ pub struct HookDisplayConfig {
     #[serde(rename = "if")]
     pub condition: Option<String>,
     pub status_message: Option<String>,
-    pub timeout: Option<u64>,
+    /// `z.number().positive()`: `0.5` and JSON's `30.0` are valid.
+    pub timeout: Option<f64>,
 }
+
+// `timeout` is read from JSON, which has no NaN, so equality is reflexive.
+impl Eq for HookDisplayConfig {}
 
 impl HookDisplayConfig {
     pub fn from_command(command: HookCommand) -> Self {
@@ -415,7 +419,7 @@ mod tests {
         assert!(!is_hook_equal(&a, &b));
 
         b.shell = None;
-        b.timeout = Some(30);
+        b.timeout = Some(30.0);
         assert!(is_hook_equal(&a, &b));
 
         a.condition = Some("Bash(git *)".to_string());

@@ -405,7 +405,7 @@ mod tests {
         HookCommand {
             command: command.to_string(),
             shell: None,
-            timeout: Some(5),
+            timeout: Some(5.0),
             condition: None,
             status: None,
             once: None,
@@ -480,9 +480,9 @@ mod tests {
     fn remove_session_hook_uses_official_hook_identity_without_timeout() {
         clear_all_session_hooks();
         let mut to_remove = hook("echo same");
-        to_remove.timeout = Some(1);
+        to_remove.timeout = Some(1.0);
         let mut stored = hook("echo same");
-        stored.timeout = Some(99);
+        stored.timeout = Some(99.0);
         add_session_hook("s1", HookEvent::PreToolUse, "Bash", stored);
         add_session_hook("s1", HookEvent::PreToolUse, "Bash", hook("echo keep"));
 

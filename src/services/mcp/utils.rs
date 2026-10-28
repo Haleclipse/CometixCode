@@ -250,38 +250,15 @@ pub fn get_mcp_server_scope_from_tool_name(tool_name: &str) -> Option<ConfigScop
     server_config.map(|config| config.scope)
 }
 
-fn strip_url_query_like_js_url_search_clear(url: &str) -> String {
-    let Some(query_index) = url.find('?') else {
-        return url.to_string();
-    };
-    if let Some(hash_index) = url[query_index + 1..].find('#') {
-        let hash_start = query_index + 1 + hash_index;
-        format!("{}{}", &url[..query_index], &url[hash_start..])
-    } else {
-        url[..query_index].to_string()
-    }
-}
-
-/// Maps to: CC `services/mcp/utils.ts#getLoggingSafeMcpBaseUrl`.
+/// Maps to: CC `services/mcp/utils.ts:561-575#getLoggingSafeMcpBaseUrl`:
+/// `new URL(config.url)`, `url.search = ''`, then `toString()` with one
+/// trailing `/` removed. The fragment stays, as in CC; a URL that does not
+/// parse gives `undefined`.
 pub fn get_logging_safe_mcp_base_url(config: &ScopedMcpServerConfig) -> Option<String> {
-    let url = config.url.as_ref()?;
-    let scheme_separator = url.find("://")?;
-    if scheme_separator == 0 || url.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let after_scheme = &url[scheme_separator + 3..];
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    if authority_end == 0 {
-        return None;
-    }
-
-    let mut safe = strip_url_query_like_js_url_search_clear(url);
-    if safe.ends_with('/') {
-        safe.pop();
-    }
-    Some(safe)
+    let mut url = ada_url::Url::parse(config.url.as_ref()?, None).ok()?;
+    url.set_search(Some(""));
+    let href = url.href();
+    Some(href.strip_suffix('/').unwrap_or(href).to_string())
 }
 
 fn sorted_json_value(value: &Value) -> Value {
@@ -778,6 +755,22 @@ mod tests {
         );
         config.url = Some("not a url".to_string());
         assert_eq!(get_logging_safe_mcp_base_url(&config), None);
+        // `new URL` normalizes; the fragment keeps its own trailing `/` cut.
+        for (url, expected) in [
+            (
+                "HTTPS://Example.TEST:443/a/../mcp?x",
+                "https://example.test/mcp",
+            ),
+            ("https://example.test", "https://example.test"),
+            ("https://example.test/mcp#a/", "https://example.test/mcp#a"),
+        ] {
+            config.url = Some(url.to_string());
+            assert_eq!(
+                get_logging_safe_mcp_base_url(&config).as_deref(),
+                Some(expected),
+                "{url}"
+            );
+        }
         config.transport = Transport::Stdio;
         config.url = None;
         assert_eq!(get_logging_safe_mcp_base_url(&config), None);

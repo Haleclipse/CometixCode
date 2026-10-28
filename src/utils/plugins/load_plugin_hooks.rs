@@ -28,14 +28,16 @@ pub fn convert_plugin_hooks_to_matchers(plugin: &LoadedPlugin) -> Result<HooksCo
     let Some(value) = plugin.hooks_config.as_ref() else {
         return Ok(HooksConfig::new());
     };
-    let mut config = serde_json::from_value::<HooksConfig>(command_hook_projection(value))
-        .map_err(|error| {
-            format!(
-                "Failed to parse hooks for plugin {} ({}): {error}",
-                plugin.name,
-                plugin.path.display()
-            )
-        })?;
+    let mut config = serde_json::from_value::<HooksConfig>(
+        crate::schemas::hooks::command_hook_projection(value),
+    )
+    .map_err(|error| {
+        format!(
+            "Failed to parse hooks for plugin {} ({}): {error}",
+            plugin.name,
+            plugin.path.display()
+        )
+    })?;
     let plugin_root = plugin.path.display().to_string();
     for entries in config.values_mut() {
         for entry in entries {
@@ -45,41 +47,6 @@ pub fn convert_plugin_hooks_to_matchers(plugin: &LoadedPlugin) -> Result<HooksCo
         }
     }
     Ok(config)
-}
-
-fn command_hook_projection(value: &serde_json::Value) -> serde_json::Value {
-    let mut projected = value.clone();
-    let Some(events) = projected.as_object_mut() else {
-        return projected;
-    };
-    for matchers in events.values_mut() {
-        let Some(matchers) = matchers.as_array_mut() else {
-            continue;
-        };
-        for matcher in matchers.iter_mut() {
-            if let Some(hooks) = matcher
-                .get_mut("hooks")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                hooks.retain(|hook| {
-                    hook.get("command")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some()
-                        && hook
-                            .get("type")
-                            .and_then(serde_json::Value::as_str)
-                            .is_none_or(|kind| kind == "command")
-                });
-            }
-        }
-        matchers.retain(|matcher| {
-            matcher
-                .get("hooks")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|hooks| !hooks.is_empty())
-        });
-    }
-    projected
 }
 
 /// Maps to: CC memoized `loadPluginHooks()`.

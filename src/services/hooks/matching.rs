@@ -472,10 +472,10 @@ mod tests {
 
     #[test]
     fn command_dedup_uses_source_root_shell_command_condition_and_last_value() {
-        let hook = |shell: Option<&str>, condition: Option<&str>, timeout| HookCommand {
+        let hook = |shell: Option<&str>, condition: Option<&str>, timeout: u8| HookCommand {
             command: "echo hook".to_string(),
             shell: shell.map(str::to_string),
-            timeout: Some(timeout),
+            timeout: Some(f64::from(timeout)),
             condition: condition.map(str::to_string),
             status: None,
             once: None,
@@ -516,9 +516,9 @@ mod tests {
         );
 
         assert_eq!(matched.len(), 5);
-        assert_eq!(matched[0].hook.timeout(), Some(2));
+        assert_eq!(matched[0].hook.timeout(), Some(2.0));
         assert_eq!(matched[0].hook_source.as_deref(), Some("settings"));
-        assert_eq!(matched[3].hook.timeout(), Some(7));
+        assert_eq!(matched[3].hook.timeout(), Some(7.0));
         assert_eq!(matched[3].plugin_root.as_deref(), Some("/plugins/one"));
         assert_eq!(
             matched[3].hook_source.as_deref(),

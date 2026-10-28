@@ -207,19 +207,10 @@ fn is_valid_email(value: &str) -> bool {
         .is_match(value)
 }
 
-fn is_valid_uri(value: &str) -> bool {
-    static URI: OnceLock<Regex> = OnceLock::new();
-    URI.get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]*://\S+$").expect("uri regex"))
-        .is_match(value)
-}
-
 fn validate_string_format(value: &str, schema: &Value) -> Option<&'static str> {
     match schema.get("format").and_then(Value::as_str) {
         Some("email") if !is_valid_email(value) => {
             Some("Must be a valid email address, e.g. user@example.com")
-        }
-        Some("uri") if !is_valid_uri(value) => {
-            Some("Must be a valid URI, e.g. https://example.com")
         }
         Some("date") if NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() => {
             Some("Must be a valid date, e.g. 2024-03-15, today, next Monday")
@@ -245,27 +236,44 @@ pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> Validat
 
     match schema_type(schema) {
         Some("string") => {
-            let char_count = string_value.chars().count();
+            // CC `:143-181`: `.min` / `.max` count UTF-16 code units, zod
+            // runs every check, and a failure is every issue's message joined
+            // with '; ' (`:239-242`). `.url()` (format `uri`) rewrites the
+            // value to its `href`, which is what `parseResult.data` returns.
+            let length = string_value.encode_utf16().count() as u64;
+            let mut issues = Vec::new();
             if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
-                if char_count < min as usize {
-                    return ValidationResult::invalid(format!(
+                if length < min {
+                    issues.push(format!(
                         "Must be at least {min} {}",
                         plural(min as usize, "character")
                     ));
                 }
             }
             if let Some(max) = schema.get("maxLength").and_then(Value::as_u64) {
-                if char_count > max as usize {
-                    return ValidationResult::invalid(format!(
+                if length > max {
+                    issues.push(format!(
                         "Must be at most {max} {}",
                         plural(max as usize, "character")
                     ));
                 }
             }
-            if let Some(error) = validate_string_format(string_value, schema) {
-                return ValidationResult::invalid(error);
+            let mut value = string_value.to_string();
+            if schema.get("format").and_then(Value::as_str) == Some("uri") {
+                match crate::utils::zod::safe_parse(
+                    &crate::utils::zod::string().url(),
+                    &Value::String(value.clone()),
+                ) {
+                    Ok(Value::String(href)) => value = href,
+                    _ => issues.push("Must be a valid URI, e.g. https://example.com".to_string()),
+                }
+            } else if let Some(error) = validate_string_format(string_value, schema) {
+                issues.push(error.to_string());
             }
-            ValidationResult::valid(Value::String(string_value.to_string()))
+            if !issues.is_empty() {
+                return ValidationResult::invalid(issues.join("; "));
+            }
+            ValidationResult::valid(Value::String(value))
         }
         Some("number") | Some("integer") => {
             let is_integer_schema = schema_type(schema) == Some("integer");
@@ -447,6 +455,59 @@ mod tests {
             validate_elicitation_input("two", &enum_schema),
             ValidationResult::invalid("Invalid enum value")
         );
+    }
+
+    /// CC's zod v4 string chain for format `uri` (`:143-181`), as Node 24 and
+    /// Bun run it: `new URL` decides, the value becomes the `href`, lengths
+    /// are UTF-16 code units, and every failing check is reported.
+    #[test]
+    fn validate_elicitation_uri_follows_zod_url() {
+        let uri = |min: Option<u64>, max: Option<u64>| {
+            let mut schema = serde_json::json!({ "type": "string", "format": "uri" });
+            if let Some(min) = min {
+                schema["minLength"] = min.into();
+            }
+            if let Some(max) = max {
+                schema["maxLength"] = max.into();
+            }
+            schema
+        };
+        let bad = "Must be a valid URI, e.g. https://example.com";
+        for (input, min, max, expected) in [
+            ("mailto:x@y.z", None, None, Ok("mailto:x@y.z")),
+            ("https://[::1", None, None, Err(bad.to_string())),
+            ("HTTPS://Example.COM", None, None, Ok("https://example.com")),
+            (" https://x.com ", None, None, Ok("https://x.com")),
+            (
+                "ab",
+                Some(5),
+                None,
+                Err(format!("Must be at least 5 characters; {bad}")),
+            ),
+            (
+                "\u{1F600}\u{1F600}x",
+                None,
+                Some(4),
+                Err(format!("Must be at most 4 characters; {bad}")),
+            ),
+            ("\u{1F600}\u{1F600}", None, Some(4), Err(bad.to_string())),
+            (
+                "https://example.com/",
+                Some(1),
+                Some(3),
+                Err("Must be at most 3 characters".to_string()),
+            ),
+        ] {
+            let expected = match expected {
+                Ok(value) => ValidationResult::valid(Value::String(value.to_string())),
+                Err(error) => ValidationResult::invalid(error),
+            };
+            assert_eq!(
+                validate_elicitation_input(input, &uri(min, max)),
+                expected,
+                "{input:?}"
+            );
+        }
     }
 
     #[test]

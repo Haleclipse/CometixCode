@@ -764,7 +764,7 @@ mod tests {
         let hook = |command: &str| HookCommand {
             command: command.to_string(),
             shell: None,
-            timeout: Some(5),
+            timeout: Some(5.0),
             condition: None,
             status: None,
             once: None,

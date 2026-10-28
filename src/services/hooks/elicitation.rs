@@ -123,7 +123,7 @@ pub async fn execute_elicitation_hooks(
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout.unwrap_or(TOOL_HOOK_TIMEOUT_MS / 1000) * 1000;
+                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let exec_result = exec_command_hook(
                     &command.command,
                     &input_str,
@@ -190,7 +190,7 @@ pub async fn execute_elicitation_result_hooks(
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout.unwrap_or(TOOL_HOOK_TIMEOUT_MS / 1000) * 1000;
+                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let exec_result = exec_command_hook(
                     &command.command,
                     &input_str,
@@ -287,7 +287,7 @@ mod tests {
                 hooks: vec![HookCommand {
                     command: "sh -c 'exit 2'".to_string(),
                     shell: None,
-                    timeout: Some(1),
+                    timeout: Some(1.0),
                     condition: None,
                     status: None,
                     once: None,

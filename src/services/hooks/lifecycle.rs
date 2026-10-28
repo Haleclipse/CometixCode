@@ -363,10 +363,7 @@ pub async fn execute_session_end_hooks(
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command
-                    .timeout
-                    .map(|t| t * 1000)
-                    .unwrap_or(SESSION_END_TIMEOUT_MS);
+                let timeout = command.timeout_ms(SESSION_END_TIMEOUT_MS);
                 let start = Instant::now();
                 let exec_result = exec_command_hook(
                     &command.command,
@@ -472,7 +469,7 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout.unwrap_or(TOOL_HOOK_TIMEOUT_MS / 1000) * 1000;
+                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
                 let start = Instant::now();
                 // Seam: CC combines `signal` with the per-hook timeout and
                 // passes it to `execCommandHook` (`:2196`, `:2453`), so an

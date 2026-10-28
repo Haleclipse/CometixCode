@@ -276,7 +276,7 @@ fn get_substitution(
 
 /// StringIndexOf over UTF-16 code units: the first position at or after
 /// `from` where `search` occurs (an empty `search` occurs at `from`).
-fn utf16_index_of(string: &[u16], search: &[u16], from: usize) -> Option<usize> {
+pub(crate) fn utf16_index_of(string: &[u16], search: &[u16], from: usize) -> Option<usize> {
     if from > string.len() {
         return None;
     }

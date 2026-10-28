@@ -978,25 +978,36 @@ struct ParsedSkillFrontmatterFields {
 /// Maps to CC `parseHooksFromFrontmatter(frontmatter, skillName)`
 /// (`loadSkillsDir.ts:136-153`).
 ///
-/// CC runs `HooksSchema().safeParse` and returns `undefined` on failure, which
-/// serde's `from_value` reproduces: `HooksSchema` is
+/// CC runs `HooksSchema().safeParse` and returns `undefined` on failure, and
+/// `result.data` on success: `HooksSchema` is
 /// `z.partialRecord(z.enum(HOOK_EVENTS), z.array(HookMatcherSchema()))`, so a
-/// malformed matcher list rejects the whole value rather than being repaired.
+/// malformed matcher list (or a hook URL `new URL` rejects) fails the whole
+/// value rather than being repaired, and an http hook's `url` comes back as
+/// the `href` that `allowedHttpHookUrls` later matches
+/// (`execHttpHook.ts:137-145`).
 fn parse_hooks_from_frontmatter(
     frontmatter: &BTreeMap<String, Value>,
     skill_name: &str,
 ) -> Option<crate::services::hooks::HooksConfig> {
-    let raw = frontmatter.get("hooks")?;
-    if raw.is_null() {
-        return None;
-    }
-    match serde_json::from_value::<crate::services::hooks::HooksConfig>(raw.clone()) {
-        Ok(hooks) => Some(hooks),
+    // `if (!frontmatter.hooks) return undefined`
+    let raw = frontmatter
+        .get("hooks")
+        .filter(|hooks| crate::utils::zod::js_to_boolean(hooks))?;
+    let parsed = match crate::utils::zod::safe_parse(crate::schemas::hooks::hooks_schema(), raw) {
+        Ok(parsed) => parsed,
         Err(error) => {
-            tracing::debug!(skill = skill_name, %error, "invalid hooks in skill");
-            None
+            tracing::debug!(
+                skill = skill_name,
+                error = %error.message(),
+                "invalid hooks in skill"
+            );
+            return None;
         }
-    }
+    };
+    serde_json::from_value::<crate::services::hooks::HooksConfig>(
+        crate::schemas::hooks::command_hook_projection(&parsed),
+    )
+    .ok()
 }
 
 fn parse_skill_frontmatter_fields(
@@ -1283,6 +1294,50 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::io::Write;
+
+    /// CC `parseHooksFromFrontmatter`: falsy `hooks` is undefined, and the
+    /// value goes through `HooksSchema().safeParse`, whose result rewrites an
+    /// http hook's `url` to its `href` (`allowed/../secret` is `/secret`) and
+    /// rejects a hook without `type` or a URL `new URL` rejects.
+    #[test]
+    fn frontmatter_hooks_go_through_hooks_schema() {
+        let schema = crate::schemas::hooks::hooks_schema();
+        let http = |url: &str| {
+            serde_json::json!({
+                "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "http", "url": url}]}]
+            })
+        };
+        let parsed = crate::utils::zod::safe_parse(
+            schema,
+            &http("https://hooks.example.com/allowed/../secret"),
+        )
+        .expect("valid hooks");
+        assert_eq!(
+            parsed["PreToolUse"][0]["hooks"][0]["url"],
+            "https://hooks.example.com/secret"
+        );
+        assert!(crate::utils::zod::safe_parse(schema, &http("https://[::1")).is_err());
+
+        let frontmatter = |hooks: serde_json::Value| BTreeMap::from([("hooks".to_string(), hooks)]);
+        let parsed = parse_hooks_from_frontmatter(
+            &frontmatter(serde_json::json!({
+                "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]
+            })),
+            "skill",
+        )
+        .expect("valid hooks");
+        assert_eq!(parsed["Stop"][0].hooks[0].command, "echo stop");
+        assert!(
+            parse_hooks_from_frontmatter(
+                &frontmatter(serde_json::json!({"Stop": [{"hooks": [{"command": "echo stop"}]}]})),
+                "skill"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_hooks_from_frontmatter(&frontmatter(serde_json::json!(false)), "skill").is_none()
+        );
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =

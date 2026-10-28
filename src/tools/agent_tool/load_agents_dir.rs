@@ -758,9 +758,24 @@ fn parse_agent_from_markdown(
                 .collect::<Vec<_>>()
         })
         .filter(|servers| !servers.is_empty());
+    // CC `parseHooksFromFrontmatter` (`:424-441`): falsy `hooks` is undefined,
+    // a schema failure is logged and undefined.
     agent.hooks = frontmatter
         .get("hooks")
-        .and_then(parse_hooks_config_json_value);
+        .filter(|hooks| crate::utils::zod::js_to_boolean(hooks))
+        .and_then(|hooks| {
+            if let Err(error) =
+                crate::utils::zod::safe_parse(crate::schemas::hooks::hooks_schema(), hooks)
+            {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Invalid hooks in agent '{}': {}",
+                    agent.agent_type,
+                    error.message()
+                ));
+                return None;
+            }
+            parse_hooks_config_json_value(hooks)
+        });
     agent.permission_mode = frontmatter
         .get("permissionMode")
         .and_then(serde_json::Value::as_str)
@@ -909,13 +924,22 @@ fn parse_agent_tools_from_validated(tools: Option<Vec<String>>) -> Option<Vec<St
     }
 }
 
-/// CC `HooksSchema` is a partialRecord — `{}` is schema-valid and the object
-/// spread keeps it on the agent (an object is always truthy). No emptiness
-/// filter.
+/// CC `HooksSchema().safeParse(value)` (`loadAgentsDir.ts:424-441`, and the
+/// `hooks` field of `AgentJsonSchema`, `:88`) — the parse RESULT: an http
+/// hook's `url` is the `href` zod's `.url()` rewrites it to, which is what
+/// `allowedHttpHookUrls` matches later (`execHttpHook.ts:137-145`); a URL
+/// `new URL` rejects fails the whole value. `HooksSchema` is a partialRecord —
+/// `{}` is schema-valid and the object spread keeps it on the agent (an object
+/// is always truthy). No emptiness filter.
 fn parse_hooks_config_json_value(
     value: &serde_json::Value,
 ) -> Option<crate::services::hooks::HooksConfig> {
-    serde_json::from_value::<crate::services::hooks::HooksConfig>(value.clone()).ok()
+    let parsed =
+        crate::utils::zod::safe_parse(crate::schemas::hooks::hooks_schema(), value).ok()?;
+    serde_json::from_value::<crate::services::hooks::HooksConfig>(
+        crate::schemas::hooks::command_hook_projection(&parsed),
+    )
+    .ok()
 }
 
 /// CC `z.array(AgentMcpServerSpecSchema())` — any invalid element fails the
@@ -991,6 +1015,24 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK, TestEnvGuard};
     use std::fs;
     use std::io::Write;
+
+    /// Agent hooks (frontmatter and `AgentJsonSchema`) go through
+    /// `HooksSchema().safeParse`: a hook without `type` fails the
+    /// discriminated union, so the whole value is rejected as in CC.
+    #[test]
+    fn agent_hooks_go_through_hooks_schema() {
+        let parsed = parse_hooks_config_json_value(&serde_json::json!({
+            "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]
+        }))
+        .expect("valid hooks");
+        assert_eq!(parsed["Stop"][0].hooks[0].command, "echo stop");
+        assert!(
+            parse_hooks_config_json_value(&serde_json::json!({
+                "Stop": [{"hooks": [{"command": "echo stop"}]}]
+            }))
+            .is_none()
+        );
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1121,7 +1163,7 @@ mod tests {
         let config_home = root.join("config");
         write_file(
             &config_home.join("agents/reviewer.md"),
-            "---\nname: reviewer\ndescription: Review code changes\\nwith tests\ncolor: blue\nmodel: INHERIT\ntools: Read, Grep Bash\ndisallowedTools: Bash\nskills: audit, docs\nmemory: project\nmcpServers:\n  - docs\n  - local-agent:\n      type: stdio\n      command: node\n      args:\n        - server.js\nhooks:\n  Stop:\n    - matcher: \"\"\n      hooks:\n        - command: echo stop\n          timeout: 5\npermissionMode: plan\neffort: high\nmaxTurns: 4\nbackground: true\ninitialPrompt: Start here\nisolation: worktree\n---\nPrompt body is not executed.",
+            "---\nname: reviewer\ndescription: Review code changes\\nwith tests\ncolor: blue\nmodel: INHERIT\ntools: Read, Grep Bash\ndisallowedTools: Bash\nskills: audit, docs\nmemory: project\nmcpServers:\n  - docs\n  - local-agent:\n      type: stdio\n      command: node\n      args:\n        - server.js\nhooks:\n  Stop:\n    - matcher: \"\"\n      hooks:\n        - type: command\n          command: echo stop\n          timeout: 5\npermissionMode: plan\neffort: high\nmaxTurns: 4\nbackground: true\ninitialPrompt: Start here\nisolation: worktree\n---\nPrompt body is not executed.",
         );
         write_file(
             &config_home.join("agents/notes.md"),
@@ -1255,7 +1297,7 @@ mod tests {
                 {"local-agent": {"type": "stdio", "command": "node", "args": ["server.js"]}}
             ],
             "hooks": {
-                "PreToolUse": [{"matcher": "Bash", "hooks": [{"command": "echo pre", "timeout": 5}]}]
+                "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo pre", "timeout": 5}]}]
             },
             "maxTurns": 5,
             "initialPrompt": "Start",

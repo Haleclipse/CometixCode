@@ -785,7 +785,7 @@ mod tests {
                 command: r#"printf '%s' '{"decision":"block","reason":"verify first"}'"#
                     .to_string(),
                 shell: None,
-                timeout: Some(5),
+                timeout: Some(5.0),
                 condition: None,
                 status: None,
                 once: None,
