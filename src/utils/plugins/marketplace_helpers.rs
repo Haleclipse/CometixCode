@@ -229,9 +229,79 @@ pub fn extract_host_from_source(source: &Value) -> Option<String> {
     }
 }
 
+/// DEVIATION(SECURITY): for git and url sources whose URL uses `://`, verify
+/// that the WHATWG hostname agrees with the host git/curl would contact. CC
+/// hands the URL to `git clone` after the hostPattern check, and WHATWG can
+/// disagree with git's URL parsing when the URL contains a backslash in the
+/// authority (WHATWG treats `\` as a path separator in special protocols, git
+/// does not) or uses non-ASCII/IDNA in the hostname (ada normalizes,
+/// curl/ssh resolve the original). When the two disagree, the source is not
+/// matched—it's blocked rather than let through under the wrong hostname.
+fn verified_host_for_policy(source: &Value) -> Option<String> {
+    let host = extract_host_from_source(source)?;
+    if host.is_empty() {
+        return None;
+    }
+    let url = match source["source"].as_str() {
+        Some("git" | "url") => source["url"].as_str().unwrap_or(""),
+        // "github" always returns "github.com" directly—no URL to verify.
+        _ => return Some(host),
+    };
+    // SCP-style (git@host:path) does not go through a URL parser; the regex
+    // in `extract_host_from_source` reads the host between `@` and `:`, which
+    // is the same text ssh receives.
+    if !url.contains("://") {
+        return Some(host);
+    }
+    // For scheme:// URLs: extract the host the way git/curl does—after the
+    // last `@` in the authority, before the first `:` or `/`.
+    let scheme_end = url.find("://").unwrap_or(0) + 3;
+    let rest = &url[scheme_end..];
+    let slash_pos = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..slash_pos];
+    let last_at = authority.rfind('@').map_or(0, |pos| pos + 1);
+    let host_port = &authority[last_at..];
+    // Bracket handling: [ipv6]:port
+    let git_host = if host_port.starts_with('[') {
+        let close = host_port.find(']').unwrap_or(host_port.len());
+        &host_port[1..close]
+    } else {
+        let colon = host_port.find(':').unwrap_or(host_port.len());
+        &host_port[..colon]
+    };
+    // The WHATWG hostname (without brackets, percent-decoded) must match the
+    // git host (percent-decoded, case-insensitive). If they don't, refuse.
+    let ada_bare = host.trim_start_matches('[').trim_end_matches(']');
+    let decoded = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(byte) =
+                    u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+                {
+                    out.push(byte as char);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        out
+    };
+    if decoded(ada_bare).to_lowercase() != decoded(git_host).to_lowercase() {
+        return None;
+    }
+    Some(host)
+}
+
 /// Maps to: CC `utils/plugins/marketplaceHelpers.ts:278-295#doesSourceMatchHostPattern`.
 fn does_source_match_host_pattern(source: &Value, pattern: &Value) -> bool {
-    let Some(host) = extract_host_from_source(source).filter(|host| !host.is_empty()) else {
+    // DEVIATION(SECURITY): use the verified host instead of extract_host_from_source
+    // directly, so that a URL whose WHATWG and git hosts disagree is not matched.
+    let Some(host) = verified_host_for_policy(source).filter(|host| !host.is_empty()) else {
         return false;
     };
     let pattern = pattern["hostPattern"]
@@ -659,6 +729,52 @@ mod tests {
         assert!(!does_source_match_host_pattern(
             &json!({"source":"directory","path":"/a"}),
             &json!({"source":"hostPattern","hostPattern":"["}),
+        ));
+    }
+
+    #[test]
+    fn host_pattern_rejects_url_where_whatwg_and_git_host_disagree() {
+        // DEVIATION(SECURITY): `verified_host_for_policy` refuses a URL whose
+        // WHATWG hostname differs from what git/curl would connect to. These
+        // are the dangerous classes from the J6b+1 probe data. CC has the same
+        // bypass (it only reads the WHATWG hostname).
+        let hp = json!({"source":"hostPattern","hostPattern":"^(github\\.com|evil\\.com)$"});
+        // Backslash: WHATWG reads `github.com`, git connects to `evil.com`.
+        assert!(
+            !does_source_match_host_pattern(
+                &json!({"source":"git","url":"https://github.com\\@evil.com/o/r.git"}),
+                &hp,
+            ),
+            "backslash bypass must be blocked"
+        );
+        // The same URL without the backslash: WHATWG and git agree on evil.com.
+        assert!(does_source_match_host_pattern(
+            &json!({"source":"git","url":"https://evil.com/o/r.git"}),
+            &hp,
+        ));
+        // IDNA: WHATWG normalizes to the punycode, curl sends the original.
+        assert!(
+            !does_source_match_host_pattern(
+                &json!({"source":"git","url":"https://b\u{00fc}cher.example/o/r.git"}),
+                &json!({"source":"hostPattern","hostPattern":"^xn--bcher-kva\\.example$"}),
+            ),
+            "IDNA mismatch must be blocked"
+        );
+        // SCP-style (git@host:path) is safe: the regex and ssh see the same text.
+        assert!(does_source_match_host_pattern(
+            &json!({"source":"git","url":"git@evil.com:o/r.git"}),
+            &hp,
+        ));
+        // "github" source always returns "github.com" without a URL to verify.
+        assert!(does_source_match_host_pattern(
+            &json!({"source":"github","repo":"o/r"}),
+            &hp,
+        ));
+        // A URL that doesn't parse at all → extract_host_from_source returns
+        // None → not matched (this was already the case).
+        assert!(!does_source_match_host_pattern(
+            &json!({"source":"url","url":"not a url"}),
+            &hp,
         ));
     }
 
