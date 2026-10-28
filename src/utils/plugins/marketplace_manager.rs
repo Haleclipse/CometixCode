@@ -1073,20 +1073,19 @@ pub(crate) async fn cache_marketplace_from_git(
     Ok(())
 }
 
-/// Maps to: CC `utils/plugins/marketplaceManager.ts:1213-1226#redactUrlCredentials`.
-/// WHATWG URL uses the existing url crate carrier (valid Unicode URL subset).
+/// Maps to: CC `utils/plugins/marketplaceManager.ts:1213-1226#redactUrlCredentials`:
+/// `new URL`, the `username` / `password` setters, then `toString()`.
 fn redact_url_credentials(url_string: &str) -> String {
-    if let Ok(mut parsed) = url::Url::parse(url_string) {
-        if matches!(parsed.scheme(), "http" | "https")
-            && (!parsed.username().is_empty() || parsed.password().is_some_and(|s| !s.is_empty()))
-        {
+    if let Ok(mut parsed) = ada_url::Url::parse(url_string, None) {
+        let is_http = matches!(parsed.protocol(), "http:" | "https:");
+        if is_http && (!parsed.username().is_empty() || !parsed.password().is_empty()) {
             if !parsed.username().is_empty() {
-                let _ = parsed.set_username("***");
+                let _ = parsed.set_username(Some("***"));
             }
-            if parsed.password().is_some_and(|s| !s.is_empty()) {
+            if !parsed.password().is_empty() {
                 let _ = parsed.set_password(Some("***"));
             }
-            return parsed.to_string();
+            return parsed.href().to_owned();
         }
     }
     url_string.into()
@@ -2565,6 +2564,17 @@ mod tests {
             ("owner/repo", "owner/repo"),
         ] {
             assert_eq!(redact_url_credentials(input), expected, "{input}");
+        }
+        // Node 24 values: `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`.
+        for line in
+            include_str!("../../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl").lines()
+        {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                redact_url_credentials(case["u"].as_str().unwrap()),
+                case["rc"].as_str().unwrap(),
+                "{line}"
+            );
         }
         for (input, expected) in [
             ("git@github.com:owner/repo", Some("github.com")),

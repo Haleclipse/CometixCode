@@ -42,8 +42,8 @@ fn extract_host(url_or_spec: &str) -> String {
     let host = if let Some(capture) = scp.find(url_or_spec) {
         url_or_spec[capture.group(1).unwrap()].to_owned()
     } else {
-        match url::Url::parse(url_or_spec) {
-            Ok(url) => url.host_str().unwrap_or("").to_owned(),
+        match ada_url::Url::parse(url_or_spec, None) {
+            Ok(url) => url.hostname().to_owned(),
             Err(_) => return "unknown".into(),
         }
     };
@@ -163,6 +163,17 @@ mod tests {
             ("C:\\local", "other"),
         ] {
             assert_eq!(extract_host(spec), expected, "{spec}");
+        }
+        // Node 24 values: `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`.
+        for line in
+            include_str!("../../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl").lines()
+        {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                extract_host(case["u"].as_str().unwrap()),
+                case["th"].as_str().unwrap(),
+                "{line}"
+            );
         }
         for (input, expected) in [
             ("ENOTFOUND timeout", "dns_or_refused"),

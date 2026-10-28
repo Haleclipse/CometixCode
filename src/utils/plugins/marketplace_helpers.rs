@@ -214,13 +214,17 @@ pub fn extract_host_from_source(source: &Value) -> Option<String> {
             {
                 return Some(host.into());
             }
-            url::Url::parse(source_url)
+            // `new URL(source.url).hostname`; a throw is null.
+            ada_url::Url::parse(source_url, None)
                 .ok()
-                .map(|url| url.host_str().unwrap_or("").to_owned())
+                .map(|url| url.hostname().to_owned())
         }
-        Some("url") => url::Url::parse(source["url"].as_str().expect("URL source URL is a string"))
-            .ok()
-            .map(|url| url.host_str().unwrap_or("").to_owned()),
+        Some("url") => ada_url::Url::parse(
+            source["url"].as_str().expect("URL source URL is a string"),
+            None,
+        )
+        .ok()
+        .map(|url| url.hostname().to_owned()),
         _ => None,
     }
 }
@@ -533,6 +537,19 @@ mod tests {
                 expected,
                 "{source}"
             );
+        }
+        // Node 24 values: `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`.
+        for line in
+            include_str!("../../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl").lines()
+        {
+            let case: Value = serde_json::from_str(line).unwrap();
+            for (kind, key) in [("git", "hg"), ("url", "hu")] {
+                assert_eq!(
+                    extract_host_from_source(&json!({"source": kind, "url": case["u"]})).as_deref(),
+                    case[key].as_str(),
+                    "{kind} {line}"
+                );
+            }
         }
     }
 

@@ -1,26 +1,48 @@
 //! Maps to: CC utils/plugins/parseMarketplaceInput.ts.
 use crate::utils::string_utils::JsTrim;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+// CC's regexes run on the JS engine, where `.` does not match `\r`, U+2028 or
+// U+2029 either.
+fn source_regex(pattern: &str) -> regress::Regex {
+    regress::Regex::new(pattern).expect("source regex")
+}
+static SSH: LazyLock<regress::Regex> =
+    LazyLock::new(|| source_regex(r"^([a-zA-Z0-9._-]+@[^:]+:.+?(?:\.git)?)(#(.+))?$"));
+static URL_FRAGMENT: LazyLock<regress::Regex> =
+    LazyLock::new(|| source_regex(r"^([^#]+)(#(.+))?$"));
+static GITHUB_REPO_PATH: LazyLock<regress::Regex> =
+    LazyLock::new(|| source_regex(r"^\/([^/]+\/[^/]+?)(\/|\.git|$)"));
+static WINDOWS_DRIVE: LazyLock<regress::Regex> = LazyLock::new(|| source_regex(r"^[a-zA-Z]:[/\\]"));
+static SHORTHAND_REF: LazyLock<regress::Regex> =
+    LazyLock::new(|| source_regex(r"^([^#@]+)(?:[#@](.+))?$"));
+
 /// Maps to: CC parseMarketplaceInput.ts#parseMarketplaceInput.
 /// Option<Value> carries source/schema input, {error:string}, or null separately.
 pub async fn parse_marketplace_input(input: &str) -> Option<Value> {
     let trimmed = input.js_trim();
-    let ssh = regex::Regex::new(r"^([a-zA-Z0-9._-]+@[^:]+:.+?(?:\.git)?)(#(.+))?$").unwrap();
-    if let Some(c) = ssh.captures(trimmed) {
-        let mut result = json!({"source":"git","url":&c[1]});
-        if let Some(r) = c.get(3) {
-            result["ref"] = r.as_str().into();
+    // `if (sshMatch?.[1])`.
+    if let Some((url, git_ref)) = SSH
+        .find(trimmed)
+        .and_then(|c| Some((c.group(1)?, c.group(3))))
+    {
+        let mut result = json!({"source":"git","url":&trimmed[url]});
+        if let Some(r) = git_ref {
+            result["ref"] = trimmed[r].into();
         }
         return Some(result);
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let regex = regex::Regex::new(r"^([^#]+)(#(.+))?$").unwrap();
-        let capture = regex.captures(trimmed);
+        let capture = URL_FRAGMENT.find(trimmed);
         let base = capture
             .as_ref()
-            .and_then(|c| c.get(1))
-            .map_or(trimmed, |m| m.as_str());
-        let git_ref = capture.as_ref().and_then(|c| c.get(3)).map(|m| m.as_str());
+            .and_then(|c| c.group(1))
+            .map_or(trimmed, |r| &trimmed[r]);
+        let git_ref = capture
+            .as_ref()
+            .and_then(|c| c.group(3))
+            .map(|r| &trimmed[r]);
         if base.ends_with(".git") || base.contains("/_git/") {
             let mut result = json!({"source":"git","url":base});
             if let Some(r) = git_ref {
@@ -28,11 +50,12 @@ pub async fn parse_marketplace_input(input: &str) -> Option<Value> {
             }
             return Some(result);
         }
-        if let Ok(url) = url::Url::parse(base) {
-            if matches!(url.host_str(), Some("github.com" | "www.github.com"))
-                && regex::Regex::new(r"^/([^/]+/[^/]+?)(/|\.git|$)")
-                    .unwrap()
-                    .is_match(url.path())
+        // `new URL(urlWithoutFragment)`; `url.hostname`, `url.pathname`.
+        if let Ok(url) = ada_url::Url::parse(base, None) {
+            if matches!(url.hostname(), "github.com" | "www.github.com")
+                && GITHUB_REPO_PATH
+                    .find(url.pathname())
+                    .is_some_and(|c| c.group(1).is_some())
             {
                 let mut result = json!({"source":"git","url":format!("{base}.git")});
                 if let Some(r) = git_ref {
@@ -46,9 +69,7 @@ pub async fn parse_marketplace_input(input: &str) -> Option<Value> {
     let windows = cfg!(windows)
         && (trimmed.starts_with(".\\")
             || trimmed.starts_with("..\\")
-            || regex::Regex::new(r"^[a-zA-Z]:[/\\]")
-                .unwrap()
-                .is_match(trimmed));
+            || WINDOWS_DRIVE.find(trimmed).is_some());
     if trimmed.starts_with("./")
         || trimmed.starts_with("../")
         || trimmed.starts_with('/')
@@ -123,15 +144,14 @@ pub async fn parse_marketplace_input(input: &str) -> Option<Value> {
         if trimmed.contains(':') {
             return None;
         }
-        let regex = regex::Regex::new(r"^([^#@]+)(?:[#@](.+))?$").unwrap();
-        let captures = regex.captures(trimmed);
+        let captures = SHORTHAND_REF.find(trimmed);
         let repo = captures
             .as_ref()
-            .and_then(|c| c.get(1))
-            .map_or(trimmed, |m| m.as_str());
+            .and_then(|c| c.group(1))
+            .map_or(trimmed, |r| &trimmed[r]);
         let mut result = json!({"source":"github","repo":repo});
-        if let Some(r) = captures.as_ref().and_then(|c| c.get(2)) {
-            result["ref"] = r.as_str().into();
+        if let Some(r) = captures.as_ref().and_then(|c| c.group(2)) {
+            result["ref"] = trimmed[r].into();
         }
         return Some(result);
     }
@@ -168,6 +188,26 @@ mod tests {
             assert_eq!(parse_marketplace_input(input).await, Some(expected));
         }
         assert_eq!(parse_marketplace_input("@scope/pkg").await, None);
+        // The SSH and http(s) branches; Node 24 values:
+        // `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`. Where
+        // CC goes past them, only the later branches may answer, and none of
+        // those returns a `git` or `url` source.
+        for line in
+            include_str!("../../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl").lines()
+        {
+            let case: Value = serde_json::from_str(line).unwrap();
+            let actual = parse_marketplace_input(case["u"].as_str().unwrap()).await;
+            match case.get("pm") {
+                Some(expected) => assert_eq!(actual.as_ref(), Some(expected), "{line}"),
+                None => assert!(
+                    !actual.as_ref().is_some_and(|source| matches!(
+                        source["source"].as_str(),
+                        Some("git" | "url")
+                    )),
+                    "{actual:?} {line}"
+                ),
+            }
+        }
     }
 
     /// CC `replace(/^~/, homedir())`: the home directory is a string

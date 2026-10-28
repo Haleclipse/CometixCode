@@ -13,10 +13,11 @@ use std::process::{Command, Stdio};
 /// before the canonical product gate rejects the final process spawn. `openPath`
 /// remains available for unrelated local-path launches.
 pub async fn open_browser(url: &str) -> anyhow::Result<bool> {
-    let Ok(parsed_url) = reqwest::Url::parse(url) else {
+    // `validateUrl` (`:3-18`): `new URL(url)`, then `http:` or `https:` only.
+    let Ok(parsed_url) = ada_url::Url::parse(url, None) else {
         return Ok(false);
     };
-    if !matches!(parsed_url.scheme(), "http" | "https") {
+    if !matches!(parsed_url.protocol(), "http:" | "https:") {
         return Ok(false);
     }
 
@@ -110,5 +111,16 @@ mod tests {
                 .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
                 .is_some()
         );
+
+        // `validateUrl` (`browser.ts:3-18`); a URL it accepts reaches the
+        // closed spawn outlet. Node 24 values:
+        // `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`.
+        for line in
+            include_str!("../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl").lines()
+        {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let reached_spawn = open_browser(case["u"].as_str().unwrap()).await.is_err();
+            assert_eq!(reached_spawn, case["br"] == true, "{line}");
+        }
     }
 }

@@ -93,7 +93,9 @@ regex = "1.12.4"
 # CC's `new URL(...)` is the WHATWG parser of its runtime; under Node 24.12 that
 # is ada 3.3.0, and this crate bundles that exact release (pinned to match).
 ada-url = "=3.3.0"
-# A WHATWG parser for the call sites not yet on `ada-url` (PORTING `WHATWG URL`).
+# For what is not CC's `new URL` (PORTING `WHATWG URL`): reqwest's URL type and
+# the rmcp, MCP SDK, undici and ws counterparts, `form_urlencoded` for
+# `URLSearchParams`, and `pathToFileURL`.
 url = "2.5.8"
 # CC hook matchers use JavaScript `RegExp`, including lookarounds/backreferences
 # and non-`u` UTF-16 code-unit semantics.

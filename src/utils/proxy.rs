@@ -109,14 +109,21 @@ pub fn should_bypass_proxy(url_string: &str, no_proxy: Option<&str>) -> bool {
     if no_proxy == "*" {
         return true;
     }
-    let Ok(url) = reqwest::Url::parse(url_string) else {
+    // `new URL(urlString)`; `url.port || (url.protocol === 'https:' ? '443' : '80')`.
+    let Ok(url) = ada_url::Url::parse(url_string, None) else {
         return false;
     };
-    let hostname = url.host_str().unwrap_or_default().to_lowercase();
-    let port = url.port().map_or_else(
-        || if url.scheme() == "https" { "443" } else { "80" }.to_owned(),
-        |port| port.to_string(),
-    );
+    let hostname = url.hostname().to_lowercase();
+    let port = if url.port().is_empty() {
+        if url.protocol() == "https:" {
+            "443"
+        } else {
+            "80"
+        }
+        .to_owned()
+    } else {
+        url.port().to_owned()
+    };
     let host_with_port = format!("{hostname}:{port}");
 
     no_proxy
@@ -397,6 +404,36 @@ mod tests {
         assert!(bypass("http://127.0.0.1:8080", "a.test,\t 127.0.0.1"));
         assert!(bypass("https://EXAMPLE.com", "Example.COM"));
         assert!(!bypass("not a url", "*.x"));
+
+        // Node 24 values: `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`,
+        // one per pattern of its `NO_PROXY_PATTERNS`.
+        const PATTERNS: [&str; 12] = [
+            "example.com",
+            ".example.com",
+            "example.com:443",
+            "example.com:80",
+            "example.com.",
+            "[::1]",
+            "[::1]:80",
+            "127.0.0.1",
+            "xn--bcher-kva.example",
+            "EXAMPLE.COM:8080",
+            "a.test, example.com",
+            "*",
+        ];
+        for line in
+            include_str!("../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl").lines()
+        {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let url = case["u"].as_str().unwrap();
+            for (pattern, expected) in PATTERNS.into_iter().zip(case["bp"].as_array().unwrap()) {
+                assert_eq!(
+                    bypass(url, pattern),
+                    expected.as_bool().unwrap(),
+                    "{pattern:?} {line}"
+                );
+            }
+        }
     }
 
     #[test]

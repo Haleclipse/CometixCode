@@ -771,6 +771,18 @@ mod tests {
                 "{url}"
             );
         }
+        // Node 24 values: `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`.
+        for line in
+            include_str!("../../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl").lines()
+        {
+            let case: Value = serde_json::from_str(line).unwrap();
+            config.url = Some(case["u"].as_str().unwrap().to_owned());
+            assert_eq!(
+                get_logging_safe_mcp_base_url(&config).as_deref(),
+                case["ls"].as_str(),
+                "{line}"
+            );
+        }
         config.transport = Transport::Stdio;
         config.url = None;
         assert_eq!(get_logging_safe_mcp_base_url(&config), None);

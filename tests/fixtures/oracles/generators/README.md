@@ -147,6 +147,17 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   temporary local test; there Bun differs on 1,446 lines, adding two more
   classes (`[::1:]` accepted; an empty location against a base with an empty
   query).
+- `j6b_url_sites_oracle.mjs <out.jsonl>` records, for every fourth URL of the
+  J5 fixture plus hand-written inputs aimed at each function, the CC `new URL`
+  sites J6b moved to ada (13 functions copied verbatim; `process.env` reads
+  become parameters, and the manual OAuth callback is lifted out of its
+  closure). It writes `../j6b-url-sites-2.1.88/cases.jsonl`: 1,670 lines,
+  SHA-256 `f22b7db8267e033fbe990bbe6d6c2612a5d833d32f86e0b0f3f7c6617780aa69`,
+  under Node 24. Bun differs on 38 lines: 36 where `issuerKey`'s
+  `u.host = ''` gives a hostless non-special URL (`a:/`) an empty host
+  (`a:///`) and Node leaves it, and 2 of the J5 class (a `/` path added to a
+  non-special URL with a host and an empty path). The expected values follow
+  Node.
 
 ## Harness
 

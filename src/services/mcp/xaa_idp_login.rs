@@ -76,13 +76,14 @@ pub fn get_xaa_idp_settings() -> Option<XaaIdpSettings> {
 
 /// Maps to: CC `services/mcp/xaaIdpLogin.ts#issuerKey`.
 pub fn issuer_key(issuer: &str) -> String {
-    if let Ok(mut url) = reqwest::Url::parse(issuer) {
-        let path = url.path().trim_end_matches('/').to_string();
-        url.set_path(&path);
-        if let Some(host) = url.host_str().map(|host| host.to_ascii_lowercase()) {
-            let _ = url.set_host(Some(&host));
-        }
-        return url.to_string();
+    // `new URL(issuer)`; `u.pathname = u.pathname.replace(/\/+$/, '')`;
+    // `u.host = u.host.toLowerCase()`. WHATWG setters ignore what they reject.
+    if let Ok(mut url) = ada_url::Url::parse(issuer, None) {
+        let pathname = url.pathname().trim_end_matches('/').to_owned();
+        let _ = url.set_pathname(Some(&pathname));
+        let host = url.host().to_lowercase();
+        let _ = url.set_host(Some(&host));
+        return url.href().to_owned();
     }
     issuer.trim_end_matches('/').to_string()
 }
@@ -719,18 +720,23 @@ mod runtime {
         } else {
             format!("{idp_issuer}/")
         };
-        let url = reqwest::Url::parse(&base)?.join(".well-known/openid-configuration")?;
+        // `new URL('.well-known/openid-configuration', base)`; a throw is
+        // Node's `TypeError: Invalid URL`. `${url}` is the href.
+        let url = ada_url::Url::parse(".well-known/openid-configuration", Some(&base))
+            .map_err(|_| anyhow::anyhow!("Invalid URL"))?;
+        let url = url.href();
         let request = http_client()?
-            .get(url.clone())
+            .get(url)
             .header(reqwest::header::ACCEPT, "application/json");
         if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let response = request.send().await?;
+        // `!res.ok`; `res.status` is the bare number.
         if !response.status().is_success() {
             anyhow::bail!(
                 "XAA IdP: OIDC discovery failed: HTTP {} at {url}",
-                response.status()
+                response.status().as_u16()
             );
         }
         let metadata = response.json::<OidcMetadata>().await.map_err(|_| {
@@ -738,8 +744,9 @@ mod runtime {
                 "XAA IdP: OIDC discovery returned non-JSON at {url} (captive portal or proxy?)"
             )
         })?;
-        let token_url = reqwest::Url::parse(&metadata.token_endpoint)?;
-        if token_url.scheme() != "https" {
+        let token_url = ada_url::Url::parse(&metadata.token_endpoint, None)
+            .map_err(|_| anyhow::anyhow!("Invalid URL"))?;
+        if token_url.protocol() != "https:" {
             anyhow::bail!(
                 "XAA IdP: refusing non-HTTPS token endpoint: {}",
                 metadata.token_endpoint
@@ -761,6 +768,26 @@ mod runtime {
                 code_challenge_methods_supported: Some(vec!["S256".to_string()]),
                 token_endpoint_auth_methods_supported: None,
             }
+        }
+
+        #[tokio::test]
+        async fn oidc_discovery_url_is_joined_like_official() {
+            // `new URL('.well-known/openid-configuration', base)` throws
+            // `Invalid URL` for an unparseable issuer; a parseable one reaches
+            // the default-closed request.
+            assert_eq!(
+                discover_oidc("not a url").await.unwrap_err().to_string(),
+                "Invalid URL"
+            );
+            let error = discover_oidc("https://login.example.com/tenant/v2.0")
+                .await
+                .expect_err("the request outlet is closed");
+            assert!(
+                error
+                    .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>(
+                    )
+                    .is_some()
+            );
         }
 
         #[test]
@@ -952,6 +979,18 @@ mod tests {
                 issuer_key("https://IDP.example.com/tenant/"),
                 "https://idp.example.com/tenant".to_string()
             );
+            // Node 24 values: `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`.
+            for line in
+                include_str!("../../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl")
+                    .lines()
+            {
+                let case: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(
+                    issuer_key(case["u"].as_str().unwrap()),
+                    case["ik"].as_str().unwrap(),
+                    "{line}"
+                );
+            }
 
             std::fs::write(
                 &credentials_path,

@@ -47,7 +47,6 @@ pub struct ProtectedResourceMetadata {
 #[derive(Debug, Deserialize)]
 struct RawProtectedResourceMetadata {
     resource: Option<String>,
-    authorization_server: Option<String>,
     authorization_servers: Option<Vec<String>>,
 }
 
@@ -146,15 +145,13 @@ mod runtime {
         )
     }
 
-    /// Maps to: CC `services/mcp/xaa.ts:61-67` `normalizeUrl`.
+    /// Maps to: CC `services/mcp/xaa.ts:61-67` `normalizeUrl`:
+    /// `new URL(url).href`, or the input where that throws, with one trailing
+    /// `/` removed (`replace(/\/$/, '')`).
     fn normalize_url(value: &str) -> String {
-        reqwest::Url::parse(value)
-            .map(|mut url| {
-                let path = url.path().trim_end_matches('/').to_string();
-                url.set_path(&path);
-                url.to_string().trim_end_matches('/').to_string()
-            })
-            .unwrap_or_else(|_| value.trim_end_matches('/').to_string())
+        let href = ada_url::Url::parse(value, None).map(|url| url.href().to_owned());
+        let href = href.as_deref().unwrap_or(value);
+        href.strip_suffix('/').unwrap_or(href).to_owned()
     }
 
     fn protected_resource_well_known_urls(server_url: &str) -> anyhow::Result<Vec<reqwest::Url>> {
@@ -239,26 +236,17 @@ mod runtime {
         server_url: &str,
         prm: RawProtectedResourceMetadata,
     ) -> anyhow::Result<ProtectedResourceMetadata> {
-        let resource = prm
-            .resource
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "XAA: PRM discovery failed: PRM missing resource or authorization_servers"
-                )
-            })?;
-        let mut authorization_servers = prm.authorization_servers.unwrap_or_default();
-        if let Some(single) = prm.authorization_server {
-            if !authorization_servers.iter().any(|value| value == &single) {
-                authorization_servers.insert(0, single);
-            }
-        }
-        authorization_servers.retain(|value| !value.trim().is_empty());
-        if authorization_servers.is_empty() {
+        // `!prm.resource || !prm.authorization_servers?.[0]`: truthiness, and
+        // only the plural field.
+        let (Some(resource), Some(authorization_servers)) = (
+            prm.resource.filter(|value| !value.is_empty()),
+            prm.authorization_servers
+                .filter(|servers| servers.first().is_some_and(|first| !first.is_empty())),
+        ) else {
             anyhow::bail!(
                 "XAA: PRM discovery failed: PRM missing resource or authorization_servers"
             );
-        }
+        };
         if normalize_url(&resource) != normalize_url(server_url) {
             anyhow::bail!(
                 "XAA: PRM discovery failed: PRM resource mismatch: expected {server_url}, got {resource}"
@@ -290,6 +278,11 @@ mod runtime {
         anyhow::bail!("XAA: PRM discovery failed: no protected resource metadata found")
     }
 
+    /// CC `xaa.ts:206-208` hands `meta.grant_types_supported` and
+    /// `meta.token_endpoint_auth_methods_supported` on as they are: an empty
+    /// list is still truthy at `:455-462` and `:475-481`, and entries are not
+    /// trimmed. The SDK's `z.array(z.string())` that would reject non-string
+    /// entries is the registered metadata-schema seam.
     fn metadata_string_array(
         metadata: &rmcp::transport::auth::AuthorizationMetadata,
         key: &str,
@@ -302,12 +295,9 @@ mod runtime {
                 values
                     .iter()
                     .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
                     .map(ToOwned::to_owned)
                     .collect::<Vec<_>>()
             })
-            .filter(|values| !values.is_empty())
     }
 
     /// Maps to: CC `services/mcp/xaa.ts#discoverAuthorizationServer`.
@@ -325,14 +315,15 @@ mod runtime {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let metadata = manager.resolve_metadata().await?.metadata;
+        // `!meta?.issuer || !meta.token_endpoint`: truthiness.
         let issuer = metadata
             .issuer
             .clone()
-            .filter(|issuer| !issuer.trim().is_empty())
+            .filter(|issuer| !issuer.is_empty())
             .ok_or_else(|| {
                 anyhow::anyhow!("XAA: AS metadata discovery failed: no valid metadata at {as_url}")
             })?;
-        if metadata.token_endpoint.trim().is_empty() {
+        if metadata.token_endpoint.is_empty() {
             anyhow::bail!("XAA: AS metadata discovery failed: no valid metadata at {as_url}");
         }
         if normalize_url(&issuer) != normalize_url(as_url) {
@@ -340,8 +331,11 @@ mod runtime {
                 "XAA: AS metadata discovery failed: issuer mismatch: expected {as_url}, got {issuer}"
             );
         }
-        let token_url = reqwest::Url::parse(&metadata.token_endpoint)?;
-        if token_url.scheme() != "https" {
+        // `new URL(meta.token_endpoint).protocol !== 'https:'`; a throw is
+        // Node's `TypeError: Invalid URL`.
+        let token_url = ada_url::Url::parse(&metadata.token_endpoint, None)
+            .map_err(|_| anyhow::anyhow!("Invalid URL"))?;
+        if token_url.protocol() != "https:" {
             anyhow::bail!(
                 "XAA: refusing non-HTTPS token endpoint: {}",
                 metadata.token_endpoint
@@ -653,6 +647,103 @@ mod runtime {
         .await?;
         tokens.authorization_server_url = as_meta.issuer;
         Ok(tokens)
+    }
+
+    #[cfg(test)]
+    mod runtime_tests {
+        use super::*;
+
+        #[test]
+        fn normalize_url_follows_cc_on_the_j6b_corpus() {
+            // CC `xaa.ts:61-67`: one trailing `/` comes off, after `href` or
+            // from the raw input where `new URL` throws.
+            assert_eq!(normalize_url("https://as.example//"), "https://as.example/");
+            assert_eq!(normalize_url("not a url//"), "not a url/");
+            // Node 24 values: `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`.
+            for line in
+                include_str!("../../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl")
+                    .lines()
+            {
+                let case: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(
+                    normalize_url(case["u"].as_str().unwrap()),
+                    case["nx"].as_str().unwrap(),
+                    "{line}"
+                );
+            }
+        }
+
+        #[test]
+        fn advertised_metadata_lists_are_handed_on_as_they_are() {
+            let metadata: rmcp::transport::auth::AuthorizationMetadata =
+                serde_json::from_value(serde_json::json!({
+                    "authorization_endpoint": "https://as/authorize",
+                    "token_endpoint": "https://as/token",
+                    "grant_types_supported": [],
+                    "token_endpoint_auth_methods_supported": ["client_secret_post "],
+                }))
+                .unwrap();
+            // `[]` stays a (truthy) list, so the AS is skipped for not
+            // advertising jwt-bearer; `"client_secret_post "` is not
+            // `client_secret_post`, so basic is chosen.
+            assert_eq!(
+                metadata_string_array(&metadata, "grant_types_supported"),
+                Some(vec![])
+            );
+            assert_eq!(
+                metadata_string_array(&metadata, "token_endpoint_auth_methods_supported"),
+                Some(vec!["client_secret_post ".to_owned()])
+            );
+            assert_eq!(metadata_string_array(&metadata, "absent"), None);
+        }
+
+        #[test]
+        fn protected_resource_checks_follow_cc_truthiness() {
+            // CC `xaa.ts:151-160`: `!prm.resource || !prm.authorization_servers?.[0]`.
+            // These pin `xaa.ts`'s own checks only. In CC the SDK's zod schema
+            // (`resource: z.string().url()`, `SafeUrlSchema` entries) rejects
+            // most of these inputs first, including the blank entries below;
+            // that layer is the registered metadata-schema seam.
+            let prm = |value: Value| -> RawProtectedResourceMetadata {
+                serde_json::from_value(value).unwrap()
+            };
+            let server = "https://mcp.example/";
+            let missing =
+                "XAA: PRM discovery failed: PRM missing resource or authorization_servers";
+            for value in [
+                serde_json::json!({"authorization_servers": ["https://as"]}),
+                serde_json::json!({"resource": "", "authorization_servers": ["https://as"]}),
+                serde_json::json!({"resource": server}),
+                serde_json::json!({"resource": server, "authorization_servers": []}),
+                serde_json::json!({"resource": server, "authorization_servers": ["", "https://as"]}),
+                // CC never reads a singular `authorization_server`.
+                serde_json::json!({"resource": server, "authorization_server": "https://as"}),
+            ] {
+                assert_eq!(
+                    normalize_prm(server, prm(value.clone()))
+                        .unwrap_err()
+                        .to_string(),
+                    missing,
+                    "{value}"
+                );
+            }
+            // A blank first entry is truthy to `xaa.ts`, which hands the list
+            // on as it is.
+            assert_eq!(
+                normalize_prm(
+                    server,
+                    prm(serde_json::json!({
+                        "resource": "https://MCP.example",
+                        "authorization_servers": [" ", ""]
+                    })),
+                )
+                .unwrap(),
+                ProtectedResourceMetadata {
+                    resource: "https://MCP.example".into(),
+                    authorization_servers: vec![" ".into(), "".into()],
+                }
+            );
+        }
     }
 }
 

@@ -18,6 +18,7 @@ use crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings;
 use crate::services::mcp::types::{McpServerConnectionType, Transport};
 use crate::services::mcp::utils::describe_mcp_config_file_path;
 use crate::utils::process_env::JsTruthy;
+use crate::utils::string_utils::JsTrim;
 use iocraft::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -563,8 +564,11 @@ pub fn MCPRemoteServerMenu<'a>(
                     match code {
                         KeyCode::Enter => {
                             let submit = { manual_callback_submit.read().clone() };
-                            let value = { callback_url_input.read().trim().to_string() };
-                            if let (Some(submit), false) = (submit, value.is_empty()) {
+                            // CC `MCPRemoteServerMenu.tsx:518-521`:
+                            // `manualCallbackSubmit(value.trim())`, then clear;
+                            // an empty value fails `new URL` and is ignored.
+                            let value = { callback_url_input.read().js_trim().to_owned() };
+                            if let Some(submit) = submit {
                                 submit.submit(value);
                                 callback_url_input.set(String::new());
                             }

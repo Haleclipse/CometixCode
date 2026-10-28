@@ -54,9 +54,9 @@ pub fn is_first_party_anthropic_base_url_for_audience(
         &["api.anthropic.com"]
     };
 
-    parse_url_host(base_url)
-        .as_deref()
-        .is_some_and(|host| allowed_hosts.contains(&host))
+    // `new URL(baseUrl).host`: the WHATWG host, with a non-default port and
+    // without a default one (`https://h:443` is `h`); a throw is false.
+    ada_url::Url::parse(base_url, None).is_ok_and(|url| allowed_hosts.contains(&url.host()))
 }
 
 /// Maps to CC `utils/model/providers.ts#isFirstPartyAnthropicBaseUrl`.
@@ -66,18 +66,6 @@ pub fn is_first_party_anthropic_base_url() -> bool {
         base_url.as_deref(),
         crate::utils::build_profile::build_audience(),
     )
-}
-
-/// CC `new URL(baseUrl).host` (`providers.ts:31`): the WHATWG host, with a
-/// non-default port and without a default one (`https://h:443` is `h`).
-/// `None` where `new URL` throws.
-fn parse_url_host(url: &str) -> Option<String> {
-    let parsed = url::Url::parse(url).ok()?;
-    let host = parsed.host_str()?;
-    Some(match parsed.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    })
 }
 
 #[cfg(test)]
@@ -142,5 +130,30 @@ mod tests {
         assert!(!is_first_party_anthropic_base_url());
 
         crate::utils::process_env::remove("ANTHROPIC_BASE_URL");
+    }
+
+    #[test]
+    fn first_party_base_url_follows_cc_on_the_j6b_corpus() {
+        // Node 24 values: `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`,
+        // `[external, USER_TYPE=ant]`.
+        for line in
+            include_str!("../../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl").lines()
+        {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let url = case["u"].as_str().unwrap();
+            for (audience, expected) in [
+                crate::utils::build_profile::BuildAudience::External,
+                crate::utils::build_profile::BuildAudience::AnthropicInternal,
+            ]
+            .into_iter()
+            .zip(case["fp"].as_array().unwrap())
+            {
+                assert_eq!(
+                    is_first_party_anthropic_base_url_for_audience(Some(url), audience),
+                    expected.as_bool().unwrap(),
+                    "{audience:?} {line}"
+                );
+            }
+        }
     }
 }

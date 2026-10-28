@@ -1280,11 +1280,14 @@ impl anthropic_sdk::HttpMiddleware for ResolvedFetch {
                 .filter(|id| !id.is_empty())
                 .map(|id| format!(" {CLIENT_REQUEST_ID_HEADER}={id}"))
                 .unwrap_or_default();
-            crate::utils::debug::log_for_debugging(&format!(
-                "[API REQUEST] {}{id} source={}",
-                request.url().path(),
-                self.source.as_deref().unwrap_or("unknown"),
-            ));
+            // `new URL(url).pathname`; a throw skips the line.
+            if let Ok(url) = ada_url::Url::parse(request.url().as_str(), None) {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "[API REQUEST] {}{id} source={}",
+                    url.pathname(),
+                    self.source.as_deref().unwrap_or("unknown"),
+                ));
+            }
             Ok(())
         })
     }

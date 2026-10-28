@@ -606,7 +606,8 @@ fn validate_git_url(url: &str) -> anyhow::Result<&str> {
         .unwrap()
         .find(url)
         .is_some()
-        || url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "file"))
+        || ada_url::Url::parse(url, None)
+            .is_ok_and(|u| matches!(u.protocol(), "https:" | "http:" | "file:"))
     {
         Ok(url)
     } else {
@@ -2428,6 +2429,25 @@ mod tests {
                 serde_json::from_value::<PluginError>(serialized).unwrap(),
                 errors[0]
             );
+        }
+    }
+
+    #[test]
+    fn validate_git_url_follows_cc_on_the_j6b_corpus() {
+        // CC `pluginLoader.ts:470-487`; Node 24 values:
+        // `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`.
+        for line in
+            include_str!("../../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl").lines()
+        {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let url = case["u"].as_str().unwrap();
+            match validate_git_url(url) {
+                Ok(valid) => assert!(valid == url && case["gu"] == true, "{line}"),
+                Err(error) => {
+                    assert!(case["gu"] == false, "{line}");
+                    assert_eq!(error.to_string(), format!("Invalid git URL: {url}"));
+                }
+            }
         }
     }
 

@@ -1877,11 +1877,12 @@ mod runtime {
         Ok(())
     }
 
-    fn parse_callback_url(
-        parsed: &reqwest::Url,
-        require_callback_path: bool,
-    ) -> anyhow::Result<OAuthCallback> {
-        if require_callback_path && parsed.path() != "/callback" {
+    // The loopback server's request target. CC reads it with the legacy
+    // `url.parse(req.url, true)` and `querystring` (`auth.ts:1100`), not
+    // `new URL`; this approximation is registered in
+    // `docs/JS_BUILTINS_CONSOLIDATION.md` (J6b).
+    fn parse_callback_url(parsed: &reqwest::Url) -> anyhow::Result<OAuthCallback> {
+        if parsed.path() != "/callback" {
             anyhow::bail!("ignoring non-callback OAuth request")
         }
         if let Some(error) = parsed
@@ -1922,27 +1923,7 @@ mod runtime {
 
     fn parse_callback_target(target: &str) -> anyhow::Result<OAuthCallback> {
         let parsed = reqwest::Url::parse(&format!("http://localhost{target}"))?;
-        parse_callback_url(&parsed, true)
-    }
-
-    pub(super) fn parse_manual_callback_url(
-        callback_url: &str,
-    ) -> anyhow::Result<Option<OAuthCallback>> {
-        // Maps to CC `onWaitingForCallback` submit callback: invalid URLs and
-        // URLs without a code are ignored so the user can try again.
-        let Ok(parsed) = reqwest::Url::parse(callback_url.trim()) else {
-            return Ok(None);
-        };
-        match parse_callback_url(&parsed, false) {
-            Ok(callback) => Ok(Some(callback)),
-            Err(error)
-                if error.to_string() == "OAuth callback did not include a code"
-                    || error.to_string() == "OAuth callback did not include a state" =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
+        parse_callback_url(&parsed)
     }
 
     async fn handle_oauth_callback_stream(
@@ -2001,15 +1982,44 @@ mod runtime {
         }
     }
 
+    /// Maps to CC `auth.ts:1057-1094`, the `onWaitingForCallback` submit
+    /// callback. `Ok(None)` is CC's silent return: an invalid URL or no code,
+    /// so the user can try again. `iss` is read for rmcp's RFC 9207 check
+    /// (the `DEVIATION(SECURITY)` at the token exchange).
     pub(super) fn validate_manual_oauth_callback(
         callback_url: &str,
         expected_state: &str,
     ) -> anyhow::Result<Option<OAuthCallback>> {
-        match parse_manual_callback_url(callback_url)? {
-            Some(callback) if callback.state == expected_state => Ok(Some(callback)),
-            Some(_) => anyhow::bail!("OAuth state mismatch - possible CSRF attack"),
-            None => Ok(None),
+        // `new URL(callbackUrl)`, then `parsed.searchParams.get(...)`.
+        let Ok(parsed) = ada_url::Url::parse(callback_url, None) else {
+            return Ok(None);
+        };
+        let search = parsed.search();
+        let params =
+            url::form_urlencoded::parse(search.strip_prefix('?').unwrap_or(search).as_bytes())
+                .collect::<Vec<_>>();
+        let get = |key: &str| {
+            params
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone().into_owned())
+        };
+        if let Some(error) = get("error").filter(|error| !error.is_empty()) {
+            let description = get("error_description").unwrap_or_default();
+            anyhow::bail!("OAuth error: {error} - {description}")
         }
+        let Some(code) = get("code").filter(|code| !code.is_empty()) else {
+            return Ok(None);
+        };
+        // `state !== oauthState`: a missing state is a mismatch too.
+        if get("state").as_deref() != Some(expected_state) {
+            anyhow::bail!("OAuth state mismatch - possible CSRF attack")
+        }
+        Ok(Some(OAuthCallback {
+            code,
+            state: expected_state.to_owned(),
+            issuer: get("iss").filter(|value| !value.trim().is_empty()),
+        }))
     }
 
     async fn wait_for_oauth_callback(
@@ -2167,14 +2177,30 @@ mod runtime {
         client_config
     }
 
-    async fn fetch_cached_resource_metadata(
+    pub(super) async fn fetch_cached_resource_metadata(
+        server_name: &str,
         server_url: &str,
         cached_resource_metadata_url: Option<&str>,
     ) -> anyhow::Result<Option<(AuthorizationMetadata, Vec<String>, String)>> {
         // Maps to: CC `fetchAuthServerMetadata(..., resourceMetadataUrl)`
         // when `performMCPOAuthFlow` consumes cached step-up discovery state.
-        let Some(resource_metadata_url) = cached_resource_metadata_url
-            .and_then(|url| same_origin_resource_metadata_url(server_url, url))
+        // `if (cachedResourceMetadataUrl)`, then `new URL(...)`; a throw is
+        // logged and discovery goes on without it (`auth.ts:921-930`).
+        let Some(cached_resource_metadata_url) = cached_resource_metadata_url.truthy() else {
+            return Ok(None);
+        };
+        let Ok(cached) = ada_url::Url::parse(cached_resource_metadata_url, None) else {
+            crate::utils::log::log_mcp_debug(
+                server_name,
+                &format!("Invalid cached resourceMetadataUrl: {cached_resource_metadata_url}"),
+            );
+            return Ok(None);
+        };
+        // DEVIATION(SECURITY): CC hands any cached URL to the SDK, which has
+        // no origin check; this keeps rmcp's rule that resource metadata is
+        // read from the server's own origin. Listed under PORTING Honest seams.
+        let Some(resource_metadata_url) =
+            same_origin_resource_metadata_url(server_url, cached.href())
         else {
             return Ok(None);
         };
@@ -2297,6 +2323,7 @@ mod runtime {
         clear_server_tokens_from_local_storage(&server_key)?;
 
         let cached_resource_metadata = fetch_cached_resource_metadata(
+            server_name,
             server_url,
             cached_reauth_state.resource_metadata_url.as_deref(),
         )
@@ -2430,6 +2457,10 @@ mod runtime {
         if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
+        // DEVIATION(SECURITY): CC hands the SDK only the code; MCP SDK 1.29
+        // does not read the callback's `iss`. This passes it to rmcp's RFC
+        // 9207 check against the issuer recorded at discovery. Listed under
+        // PORTING Honest seams.
         let token_response = manager
             .exchange_code_for_token_with_issuer(
                 &callback.code,
@@ -2665,6 +2696,58 @@ mod tests {
             .to_string()
             .contains("OAuth error: access_denied - nope")
         );
+        // CC `auth.ts:1057-1094`: `if (error)` and `if (!code)` are truthiness
+        // checks, `state !== oauthState` rejects a missing state, and
+        // `searchParams` decodes `+` and ignores the fragment.
+        let callback = super::runtime::validate_manual_oauth_callback(
+            "http://127.0.0.1:3118/callback?error=&code=a+b%20c&state=state-1",
+            "state-1",
+        )
+        .unwrap()
+        .expect("an empty error is not an error");
+        assert_eq!(callback.code, "a b c");
+        assert!(
+            super::runtime::validate_manual_oauth_callback(
+                "http://127.0.0.1:3118/callback?code=abc",
+                "state-1",
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("OAuth state mismatch")
+        );
+        assert!(
+            super::runtime::validate_manual_oauth_callback(
+                "http://127.0.0.1:3118/callback?code=&state=state-1#code=abc",
+                "state-1",
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            super::runtime::validate_manual_oauth_callback(
+                "http://127.0.0.1:3118/callback?code=%20&state=state-1",
+                "state-1",
+            )
+            .unwrap()
+            .expect("a space is a truthy code")
+            .code,
+            " "
+        );
+        // Node 24 values: `tests/fixtures/oracles/generators/j6b_url_sites_oracle.mjs`.
+        for line in
+            include_str!("../../../tests/fixtures/oracles/j6b-url-sites-2.1.88/cases.jsonl").lines()
+        {
+            let case: Value = serde_json::from_str(line).unwrap();
+            let actual = match super::runtime::validate_manual_oauth_callback(
+                case["u"].as_str().unwrap(),
+                "state-1",
+            ) {
+                Ok(Some(callback)) => serde_json::json!({"resolve": callback.code}),
+                Ok(None) => Value::Null,
+                Err(error) => serde_json::json!({"reject": error.to_string()}),
+            };
+            assert_eq!(actual, case["mc"], "{line}");
+        }
     }
 
     #[test]
@@ -3028,6 +3111,34 @@ mod tests {
             "https://example.com/mcp",
             "https://evil.example/mcp"
         ));
+    }
+
+    #[tokio::test]
+    async fn cached_resource_metadata_url_is_parsed_like_official_then_kept_same_origin() {
+        // CC `auth.ts:921-930`: an empty value is skipped and an unparseable
+        // one is logged and skipped. A cross-origin URL is the DEVIATION(SECURITY);
+        // a same-origin one goes on to the default-closed request.
+        let fetch = |cached: Option<&'static str>| {
+            runtime::fetch_cached_resource_metadata("docs", "https://mcp.example.com/mcp", cached)
+        };
+        for cached in [
+            None,
+            Some(""),
+            Some("not a url"),
+            Some("https://evil.example/.well-known/x"),
+        ] {
+            assert!(fetch(cached).await.unwrap().is_none(), "{cached:?}");
+        }
+        let error = fetch(Some(
+            "HTTPS://MCP.example.com:443/.well-known/oauth-protected-resource",
+        ))
+        .await
+        .expect_err("a same-origin URL reaches the closed request outlet");
+        assert!(
+            error
+                .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
+                .is_some()
+        );
     }
 
     #[test]
