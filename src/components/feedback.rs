@@ -6,6 +6,7 @@
 //! standing safety policy forbids executing OAuth/apiKeyHelper/external login
 //! flows outside a dedicated auth/network slice.
 
+use crate::utils::string_utils::encode_uri_component;
 use iocraft::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -110,29 +111,6 @@ pub fn sanitize_error_logs(errors: &[FeedbackErrorLog]) -> Vec<FeedbackErrorLog>
             timestamp: error.timestamp.clone(),
         })
         .collect()
-}
-
-/// Maps to: JS `encodeURIComponent` used by CC `createGitHubIssueUrl`.
-pub fn encode_uri_component(input: &str) -> String {
-    let mut encoded = String::new();
-    for byte in input.as_bytes() {
-        match *byte {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'_'
-            | b'.'
-            | b'!'
-            | b'~'
-            | b'*'
-            | b'\''
-            | b'('
-            | b')' => encoded.push(*byte as char),
-            byte => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
 }
 
 fn trim_encoded_percent_sequence(encoded: &mut String) {

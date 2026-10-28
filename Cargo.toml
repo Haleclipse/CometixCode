@@ -90,7 +90,10 @@ icu_collator = "2.2.1"
 icu_locale = "2.2.0"
 sys-locale = "0.3.2"
 regex = "1.12.4"
-# zod's `z.string().url()` accepts what the WHATWG URL parser accepts.
+# CC's `new URL(...)` is the WHATWG parser of its runtime; under Node 24.12 that
+# is ada 3.3.0, and this crate bundles that exact release (pinned to match).
+ada-url = "=3.3.0"
+# A WHATWG parser for the call sites not yet on `ada-url` (PORTING `WHATWG URL`).
 url = "2.5.8"
 # CC hook matchers use JavaScript `RegExp`, including lookarounds/backreferences
 # and non-`u` UTF-16 code-unit semantics.

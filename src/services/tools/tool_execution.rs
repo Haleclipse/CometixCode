@@ -1337,6 +1337,16 @@ fn validate_tool_input_for_execution(
         return carrier_parsed_input("Agent", crate::tools::agent_tool::input_schema(), input)
             .map(Some);
     }
+    // `z.string().url()` rejects what `new URL` rejects and rewrites `url` to
+    // its `href`; permissions and the call read that value.
+    if tool_name == crate::tools::web_fetch_tool::prompt::WEB_FETCH_TOOL_NAME {
+        return carrier_parsed_input(
+            tool_name,
+            crate::tools::web_fetch_tool::input_schema(),
+            input,
+        )
+        .map(Some);
+    }
     validate_tool_input_against_schema(tool_name, input, schema)
         .map(|()| None)
         .map_err(|error| ToolInputSchemaValidationError {
@@ -4585,6 +4595,40 @@ mod tests {
             .is_err(),
             "a missing required `prompt` still fails the parse"
         );
+    }
+
+    /// CC `WebFetchTool.ts:24-29`: `url` is `z.string().url()`, whose check
+    /// rewrites the value to `new URL(url).href`; `processedInput =
+    /// parsedInput.data` (`toolExecution.ts:761`) hands that to the
+    /// permission check and the call. What `new URL` rejects fails the parse.
+    #[test]
+    fn web_fetch_carrier_hands_on_the_parsed_href() {
+        let tool_name = crate::tools::web_fetch_tool::prompt::WEB_FETCH_TOOL_NAME;
+        let parsed = validate_tool_input_for_execution(
+            tool_name,
+            &serde_json::json!({"url": "https://evil.com\\@docs.python.org/", "prompt": "p"}),
+            &serde_json::Value::Null,
+        )
+        .expect("a WHATWG URL parses")
+        .expect("the carrier returns parsedInput.data");
+        assert_eq!(parsed["url"], "https://evil.com/@docs.python.org/");
+        assert_eq!(
+            validate_tool_input_for_execution(
+                tool_name,
+                &serde_json::json!({"url": "HTTPS://Example.COM", "prompt": "p"}),
+                &serde_json::Value::Null,
+            )
+            .unwrap()
+            .unwrap()["url"],
+            "https://example.com"
+        );
+        let error = validate_tool_input_for_execution(
+            tool_name,
+            &serde_json::json!({"url": "https://[::1", "prompt": "p"}),
+            &serde_json::Value::Null,
+        )
+        .expect_err("new URL throws");
+        assert!(error.raw.contains("Invalid URL"), "{}", error.raw);
     }
 
     #[test]

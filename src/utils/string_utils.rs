@@ -580,6 +580,32 @@ pub fn js_string_to_number(s: &str) -> f64 {
     s.parse::<f64>().unwrap_or(f64::NAN)
 }
 
+/// Maps to: ECMAScript `encodeURIComponent(string)` (ECMA-262 §19.2.6.5), a
+/// language built-in with no CC file. Every UTF-8 byte outside
+/// `A-Z a-z 0-9 - _ . ! ~ * ' ( )` is written as `%XX` (upper-case hex). A
+/// Rust `str` holds no lone surrogate, so the `URIError` case never arises.
+pub fn encode_uri_component(input: &str) -> String {
+    let mut encoded = String::new();
+    for byte in input.as_bytes() {
+        match *byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => encoded.push(*byte as char),
+            byte => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 /// L1 (`JS number parsing`). Maps to: ECMAScript `parseFloat(string)`
 /// (ECMA-262 §19.2.4), a language built-in with no CC file; this function is
 /// its Rust representation. CC's `parseFloat(x)` is `js_parse_float(x)`; NaN

@@ -170,68 +170,62 @@ pub fn clear_web_fetch_cache() {
     }
 }
 
-/// Maps to CC `isPreapprovedUrl(...)`.
+/// Maps to CC `isPreapprovedUrl(...)` (`utils.ts:130-137`): `new URL(url)`'s
+/// `hostname` and `pathname`, false when it throws.
 pub(crate) fn is_preapproved_url(url: &str) -> bool {
-    crate::tools::web_fetch_tool::preapproved::is_preapproved_web_fetch_url(url)
+    ada_url::Url::parse(url, None).is_ok_and(|parsed_url| {
+        crate::tools::web_fetch_tool::preapproved::is_preapproved_host(
+            parsed_url.hostname(),
+            parsed_url.pathname(),
+        )
+    })
 }
 
-/// Maps to CC `validateURL(...)`.
+/// Maps to CC `validateURL(...)` (`utils.ts:139-167`). `url.length` counts
+/// UTF-16 code units; `hostname.split('.')` must give at least two parts, so
+/// `example.` passes and an IPv6 host does not.
 pub(crate) fn validate_url(url: &str) -> bool {
-    if url.len() > MAX_URL_LENGTH {
+    if url.encode_utf16().count() > MAX_URL_LENGTH {
         return false;
     }
-    validate_url_parts(url).is_some_and(|parts| {
-        !parts.has_credentials
-            && parts.hostname.split('.').count() >= 2
-            && !parts.hostname.is_empty()
-    })
+    let Ok(parsed) = ada_url::Url::parse(url, None) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || !parsed.password().is_empty() {
+        return false;
+    }
+    parsed.hostname().split('.').count() >= 2
 }
 
 /// Maps to CC `WebFetchTool.validateInput`'s bare `new URL(url)` parse probe
 /// (`WebFetchTool.ts:193-195`), which is looser than `validateURL`.
 pub(crate) fn is_parseable_url(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok()
+    ada_url::Url::can_parse(url, None)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct UrlParts {
-    protocol: String,
-    hostname: String,
-    port: Option<String>,
-    has_credentials: bool,
-}
-
-fn validate_url_parts(url: &str) -> Option<UrlParts> {
-    let parsed = reqwest::Url::parse(url).ok()?;
-    Some(UrlParts {
-        protocol: parsed.scheme().to_string(),
-        hostname: parsed
-            .host_str()?
-            .trim_end_matches('.')
-            .to_ascii_lowercase(),
-        port: parsed.port().map(|port| port.to_string()),
-        has_credentials: !parsed.username().is_empty() || parsed.password().is_some(),
-    })
-}
-
-/// Maps to CC `isPermittedRedirect(...)`.
+/// Maps to CC `isPermittedRedirect(...)` (`utils.ts:212-245`); a URL that does
+/// not parse is not permitted.
 pub(crate) fn is_permitted_redirect(original_url: &str, redirect_url: &str) -> bool {
-    let Some(original) = validate_url_parts(original_url) else {
+    let (Ok(parsed_original), Ok(parsed_redirect)) = (
+        ada_url::Url::parse(original_url, None),
+        ada_url::Url::parse(redirect_url, None),
+    ) else {
         return false;
     };
-    let Some(redirect) = validate_url_parts(redirect_url) else {
-        return false;
-    };
-    if original.protocol != redirect.protocol || original.port != redirect.port {
+    if parsed_redirect.protocol() != parsed_original.protocol() {
         return false;
     }
-    if redirect.has_credentials {
+    if parsed_redirect.port() != parsed_original.port() {
         return false;
     }
-    fn strip_www(host: &str) -> &str {
-        host.strip_prefix("www.").unwrap_or(host)
+    if !parsed_redirect.username().is_empty() || !parsed_redirect.password().is_empty() {
+        return false;
     }
-    strip_www(&original.hostname) == strip_www(&redirect.hostname)
+    // `hostname.replace(/^www\./, '')`
+    fn strip_www(hostname: &str) -> &str {
+        hostname.strip_prefix("www.").unwrap_or(hostname)
+    }
+    strip_www(parsed_original.hostname()) == strip_www(parsed_redirect.hostname())
 }
 
 fn ensure_not_aborted(abort_controller: &AbortController) -> anyhow::Result<()> {
@@ -296,17 +290,17 @@ pub(crate) async fn get_url_markdown_content(
         }
     }
 
-    let mut parsed = reqwest::Url::parse(url)?;
-    if parsed.scheme() == "http" {
-        parsed
-            .set_scheme("https")
-            .map_err(|_| anyhow::anyhow!("Unable to upgrade URL to HTTPS"))?;
+    // `:369-379`: the URL is re-serialized only when it is upgraded; otherwise
+    // the request (and a redirect's `originalUrl`) keeps the string as given.
+    let mut parsed_url =
+        ada_url::Url::parse(url, None).map_err(|_| anyhow::anyhow!("Invalid URL"))?;
+    let mut upgraded_url = url.to_string();
+    if parsed_url.protocol() == "http:" {
+        // `parsedUrl.protocol = 'https:'`; http to https always takes.
+        let _ = parsed_url.set_protocol("https:");
+        upgraded_url = parsed_url.href().to_string();
     }
-    let upgraded_url = parsed.to_string();
-    let hostname = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("Invalid URL"))?
-        .to_string();
+    let hostname = parsed_url.hostname().to_string();
     let settings = crate::utils::settings::get_initial_settings();
     if settings.skip_web_fetch_preflight != Some(true) {
         match check_domain_blocklist(&hostname, abort_controller).await? {
@@ -428,8 +422,10 @@ async fn check_domain_blocklist(
     let client = crate::utils::proxy::create_axios_instance()?
         .timeout(Duration::from_millis(DOMAIN_CHECK_TIMEOUT_MS))
         .build()?;
-    let mut url = reqwest::Url::parse("https://api.anthropic.com/api/web/domain_info")?;
-    url.query_pairs_mut().append_pair("domain", domain);
+    let url = format!(
+        "https://api.anthropic.com/api/web/domain_info?domain={}",
+        crate::utils::string_utils::encode_uri_component(domain)
+    );
     let response = match wait_or_abort(client.get(url).send(), abort_controller).await? {
         Ok(response) => response,
         Err(error) => return Ok(DomainCheckResult::CheckFailed(error.to_string())),
@@ -478,9 +474,24 @@ async fn get_with_permitted_redirects(
         anyhow::bail!("Too many redirects (exceeded {MAX_REDIRECTS})");
     }
 
+    // DEVIATION(SECURITY): CC's axios parses `url` with the same WHATWG parser
+    // the permission check used; reqwest parses it again with the `url` crate.
+    // Send ada's `href`, and refuse when the two disagree on the host, so the
+    // host that was checked is the host that is contacted.
+    let request_url = ada_url::Url::parse(url, None)
+        .map_err(|_| anyhow::anyhow!("Invalid URL"))
+        .and_then(|parsed_url| {
+            let request_url = reqwest::Url::parse(parsed_url.href())?;
+            if request_url.host_str().unwrap_or_default() != parsed_url.hostname() {
+                anyhow::bail!(
+                    "Refusing to fetch {url}: the request URL resolves to a different host than the one checked"
+                );
+            }
+            Ok(request_url)
+        })?;
     let response = wait_or_abort(
         client
-            .get(url)
+            .get(request_url)
             .header(reqwest::header::ACCEPT, "text/markdown, text/html, */*")
             .header(
                 reqwest::header::USER_AGENT,
@@ -494,13 +505,24 @@ async fn get_with_permitted_redirects(
 
     let status = response.status();
     if matches!(status.as_u16(), 301 | 302 | 307 | 308) {
+        // Node hands header values over as latin1 strings; `!redirectLocation`
+        // also rejects an empty one.
         let redirect_location = response
             .headers()
             .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
+            .map(|value| {
+                value
+                    .as_bytes()
+                    .iter()
+                    .map(|&byte| char::from(byte))
+                    .collect::<String>()
+            })
+            .filter(|location| !location.is_empty())
             .ok_or_else(|| anyhow::anyhow!("Redirect missing Location header"))?;
-        let redirect_url = reqwest::Url::parse(url)?
-            .join(redirect_location)?
+        // `new URL(redirectLocation, url).toString()`
+        let redirect_url = ada_url::Url::parse(redirect_location.as_str(), Some(url))
+            .map_err(|_| anyhow::anyhow!("Invalid URL"))?
+            .href()
             .to_string();
         if is_permitted_redirect(url, &redirect_url) {
             return Box::pin(get_with_permitted_redirects(
@@ -525,9 +547,9 @@ async fn get_with_permitted_redirects(
             .and_then(|value| value.to_str().ok())
             == Some("blocked-by-allowlist")
     {
-        let hostname = reqwest::Url::parse(url)?
-            .host_str()
-            .unwrap_or_default()
+        let hostname = ada_url::Url::parse(url, None)
+            .map_err(|_| anyhow::anyhow!("Invalid URL"))?
+            .hostname()
             .to_string();
         anyhow::bail!(
             "{}",
@@ -642,6 +664,124 @@ pub(crate) async fn apply_prompt_to_markdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CC 2.1.88's `new URL(url)` fields, zod v4's `z.string().url()` value,
+    /// `isPreapprovedUrl`, `validateURL`, the http→https upgrade and the
+    /// redirect join plus `isPermittedRedirect`, as Node 24 runs them
+    /// (`tests/fixtures/oracles/generators/j5_url_oracle.mjs`). The Rust side
+    /// is `ada-url` (Node 24's own parser, same release) and the helpers above.
+    fn url_corpus_mismatches(fixture: &str) -> (usize, Vec<String>) {
+        let url_schema = crate::utils::zod::string().url();
+        let mut mismatches = Vec::new();
+        let mut count = 0;
+        for line in fixture.lines() {
+            count += 1;
+            let expected: serde_json::Value = serde_json::from_str(line).unwrap();
+            let actual = match expected["k"].as_str().unwrap() {
+                "u" => {
+                    let u = expected["u"].as_str().unwrap();
+                    let parsed = ada_url::Url::parse(u, None).ok();
+                    let parts = parsed.as_ref().map(|p| {
+                        serde_json::json!({
+                            "href": p.href(),
+                            "protocol": p.protocol(),
+                            "username": p.username(),
+                            "password": p.password(),
+                            "hostname": p.hostname(),
+                            "port": p.port(),
+                            "pathname": p.pathname(),
+                        })
+                    });
+                    // The request-side guard of `get_with_permitted_redirects`:
+                    // for http(s), the `url` crate reads ada's `href` to the
+                    // same host, so no valid URL is refused.
+                    let request_host_matches = parsed.as_ref().is_none_or(|p| {
+                        !matches!(p.protocol(), "http:" | "https:")
+                            || reqwest::Url::parse(p.href()).is_ok_and(|request_url| {
+                                request_url.host_str().unwrap_or_default() == p.hostname()
+                            })
+                    });
+                    if !request_host_matches {
+                        mismatches.push(format!("{u:?}: request host differs from ada"));
+                    }
+                    let upgraded = parsed.map(|mut p| {
+                        if p.protocol() == "http:" {
+                            p.set_protocol("https:").unwrap();
+                            p.href().to_string()
+                        } else {
+                            u.to_string()
+                        }
+                    });
+                    // Derived from the record, through production code: the
+                    // validateInput parse probe; the rule content, which reads
+                    // the zod value's `hostname`; and the preapproved check on
+                    // the zod value, which re-parses to the same host and path.
+                    let probe_matches = is_parseable_url(u) == expected["p"].is_object();
+                    let rule_content =
+                        super::super::web_fetch_tool_input_to_permission_rule_content(
+                            &serde_json::json!({"url": u, "prompt": "p"}),
+                        );
+                    let expected_rule = match (&expected["z"], &expected["p"]) {
+                        (serde_json::Value::String(_), parts) => {
+                            format!("domain:{}", parts["hostname"].as_str().unwrap())
+                        }
+                        _ => "input:[object Object]".to_string(),
+                    };
+                    let zod_value_matches = expected["z"]
+                        .as_str()
+                        .is_none_or(|z| is_preapproved_url(z) == expected["pre"]);
+                    if !probe_matches || rule_content != expected_rule || !zod_value_matches {
+                        mismatches.push(format!(
+                            "{u:?}: probe {probe_matches}, rule {rule_content} (expected {expected_rule}), zod value preapproved {zod_value_matches}"
+                        ));
+                    }
+                    serde_json::json!({
+                        "k": "u",
+                        "u": u,
+                        "p": parts,
+                        "z": crate::utils::zod::safe_parse(&url_schema, &serde_json::json!(u)).ok(),
+                        "pre": is_preapproved_url(u),
+                        "v": validate_url(u),
+                        "up": upgraded,
+                    })
+                }
+                _ => {
+                    let base = expected["base"].as_str().unwrap();
+                    let loc = expected["loc"].as_str().unwrap();
+                    let joined = ada_url::Url::parse(loc, Some(base))
+                        .ok()
+                        .map(|joined| joined.href().to_string());
+                    let permitted = joined
+                        .as_deref()
+                        .map(|joined| is_permitted_redirect(base, joined));
+                    serde_json::json!({
+                        "k": "r",
+                        "base": base,
+                        "loc": loc,
+                        "joined": joined,
+                        "permitted": permitted,
+                    })
+                }
+            };
+            if actual != expected {
+                mismatches.push(format!("expected {expected}\n  actual {actual}"));
+            }
+        }
+        (count, mismatches)
+    }
+
+    #[test]
+    fn url_handling_matches_cc_whatwg_corpus() {
+        let (count, mismatches) = url_corpus_mismatches(include_str!(
+            "../../../tests/fixtures/oracles/web-fetch-url-2.1.88/cases.jsonl"
+        ));
+        assert!(
+            mismatches.is_empty(),
+            "{} of {count} cases differ:\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    }
 
     #[test]
     fn validate_url_matches_official_security_filters() {

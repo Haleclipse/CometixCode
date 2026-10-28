@@ -130,6 +130,23 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   under Node 24 and Bun (Node 22 differs on four hand-written ES2025 cases:
   repeated group names and modifier groups). J3b also ran 1,000,050 cases
   (count 1000000, seed 0xb16b5ed) through a temporary local test.
+- `j5_url_oracle.mjs <out.jsonl> [count] [seed]` records, for hand-written and
+  random URLs, CC's `new URL` fields, zod v4's `z.string().url()` value, and
+  the WebFetch helpers on them (`isPreapprovedHost` imported from
+  `../rebuild/src`; `isPreapprovedUrl`, `validateURL`, `isPermittedRedirect`,
+  the http→https upgrade and the redirect join copied verbatim); then a
+  redirect record for every hand-written URL and every fourth random one. The
+  defaults (6,000, seed 0x1a5e5) write `../web-fetch-url-2.1.88/cases.jsonl`:
+  7,794 lines (6,147 URLs, 1,647 redirects), SHA-256
+  `bcd87d3f83519d5fec175c0f5aa0bdefb3246654e021f6da7a27f79523a8ea8d`, under
+  Node 24. Bun differs on 9 lines, all one WebKit departure from the URL
+  Standard: a `/` path added to a non-special URL with a host and an empty
+  path (two of them are redirects whose base has such a path). The expected
+  values follow Node, whose parser is ada 3.3.0, the release `ada-url` pins.
+  J5 also ran 1,250,294 lines (count 1000000, seed 0xb16a5e5) through a
+  temporary local test; there Bun differs on 1,446 lines, adding two more
+  classes (`[::1:]` accepted; an empty location against a base with an empty
+  query).
 
 ## Harness
 

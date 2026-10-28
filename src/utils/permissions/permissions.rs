@@ -1316,6 +1316,14 @@ fn parse_tool_permission_input(
         )
         .ok();
     }
+    // WebFetch's `z.string().url()` rewrites `url` to its `href`.
+    if tool_call.name() == crate::tools::web_fetch_tool::prompt::WEB_FETCH_TOOL_NAME {
+        return crate::utils::zod::safe_parse(
+            crate::tools::web_fetch_tool::input_schema(),
+            &normalized_input,
+        )
+        .ok();
+    }
     let definitions = crate::tools::get_all_base_tools();
     match crate::types::tools::find_tool_by_name(&definitions, tool_name)
         .or_else(|| crate::types::tools::find_tool_by_name(&definitions, tool_call.name()))
@@ -2476,20 +2484,11 @@ fn permission_rule_content_for_tool(
     fallback: &str,
 ) -> String {
     if tool_name == "WebFetch" {
-        return web_fetch_permission_rule_content(input);
+        return crate::tools::web_fetch_tool::web_fetch_tool_input_to_permission_rule_content(
+            input,
+        );
     }
     fallback.to_string()
-}
-
-/// Maps to CC `WebFetchTool.ts` `webFetchToolInputToPermissionRuleContent(...)`;
-/// the failure arm is `` `input:${input.toString()}` ``.
-fn web_fetch_permission_rule_content(input: &serde_json::Value) -> String {
-    input
-        .get("url")
-        .and_then(|value| value.as_str())
-        .and_then(crate::tools::web_fetch_tool::preapproved::parse_web_fetch_url_host_path)
-        .map(|(hostname, _)| format!("domain:{hostname}"))
-        .unwrap_or_else(|| format!("input:{}", crate::utils::zod::js_string(input)))
 }
 
 /// Maps to: CC `utils/permissions/permissions.ts:238-269#toolMatchesRule`.
@@ -7436,6 +7435,93 @@ mod tests {
         assert!(matches!(
             same_domain,
             HasPermissionsToUseToolResult::Allow { .. }
+        ));
+    }
+
+    /// The gate reads WebFetch URLs as CC's `new URL` does (`ada-url`): a `\`
+    /// ends the authority of a special URL, so the host below is evil.com, not
+    /// the preapproved docs.python.org after the `@`. A `domain:evil.com` deny
+    /// applies in every mode, also to the trailing-dot spelling of the host
+    /// (DEVIATION(SECURITY); CC's exact lookup misses it). Before J5 the
+    /// pre-check rejected the backslash URL as an RFC 3986 `uri`, skipped the
+    /// tool's check and let bypassPermissions allow it.
+    #[test]
+    fn web_fetch_gate_reads_the_whatwg_host_and_denies_in_every_mode() {
+        let mut deny_rules = std::collections::HashMap::new();
+        deny_rules.insert(
+            PermissionRuleSource::Session,
+            vec![PermissionRuleValue::new(
+                "WebFetch",
+                Some("domain:evil.com".to_string()),
+            )],
+        );
+        let run = |url: &str, context: &ToolPermissionContext| {
+            has_permissions_to_use_tool(HasPermissionsToUseToolParams {
+                tool_use_id: "toolu_webfetch_whatwg",
+                tool_name: "WebFetch",
+                mcp_info: None,
+                input_summary: url,
+                input: &serde_json::json!({ "url": url, "prompt": "summarize" }),
+                context,
+                messages: &[],
+                app_store: None,
+                local_denial_tracking: None,
+                abort_signal: None,
+            })
+        };
+        for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+            let context = ToolPermissionContext {
+                mode,
+                always_deny_rules: deny_rules.clone(),
+                ..ToolPermissionContext::default()
+            };
+            for url in [
+                "https://evil.com\\@docs.python.org/",
+                "https://evil.com./",
+                "https://evil.com%2e/",
+                "https://evil.com../x",
+            ] {
+                assert!(
+                    matches!(run(url, &context), HasPermissionsToUseToolResult::Deny(_)),
+                    "{url} in {mode:?}"
+                );
+            }
+        }
+
+        // Without rules the backslash URL asks for evil.com, and "always
+        // allow" would store `domain:evil.com`.
+        let request = match run(
+            "https://evil.com\\@docs.python.org/",
+            &ToolPermissionContext::default(),
+        ) {
+            HasPermissionsToUseToolResult::Ask(request) => request,
+            other => panic!("expected ask, got {other:?}"),
+        };
+        assert_eq!(
+            request.rule.rule_content.as_deref(),
+            Some("domain:evil.com")
+        );
+
+        // Allow rules stay exact: `domain:evil.com` does not allow `evil.com.`.
+        let mut allow_rules = std::collections::HashMap::new();
+        allow_rules.insert(
+            PermissionRuleSource::Session,
+            vec![PermissionRuleValue::new(
+                "WebFetch",
+                Some("domain:evil.com".to_string()),
+            )],
+        );
+        let allow_context = ToolPermissionContext {
+            always_allow_rules: allow_rules,
+            ..ToolPermissionContext::default()
+        };
+        assert!(matches!(
+            run("https://evil.com/", &allow_context),
+            HasPermissionsToUseToolResult::Allow { .. }
+        ));
+        assert!(matches!(
+            run("https://evil.com./", &allow_context),
+            HasPermissionsToUseToolResult::Ask(_)
         ));
     }
 

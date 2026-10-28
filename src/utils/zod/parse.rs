@@ -202,6 +202,10 @@ fn parse_at(
                 issues.push(type_error(path, "string", input));
                 return Err(());
             };
+            // Every check reads `payload.value`, which `.url()` rewrites to
+            // the parsed `href` when it passes; later checks and the result
+            // see the rewritten value.
+            let mut s = s.to_owned();
             // zod's string checks are NON-aborting: every failing check
             // reports its own issue (oracle: gitsha_combo_fail yields both
             // `too_small` and `invalid_format`). Only the type check above
@@ -287,7 +291,7 @@ fn parse_at(
                                     .build()
                                     .is_ok_and(|re| re.is_match(s.as_bytes()))
                             } else {
-                                regex::Regex::new(p).is_ok_and(|re| re.is_match(s))
+                                regex::Regex::new(p).is_ok_and(|re| re.is_match(&s))
                             };
                             if !matches {
                                 let mut issue = regex_issue(path, p, pattern_flags.unwrap_or(""));
@@ -301,8 +305,9 @@ fn parse_at(
                     }
                     super::schema::StringCheck::Format => {
                         if let Some(f) = format {
-                            if !format_matches(*f, s) {
-                                issues.push(format_issue(path, *f));
+                            match format_value(*f, &s) {
+                                Some(value) => s = value,
+                                None => issues.push(format_issue(path, *f)),
                             }
                         }
                     }
@@ -311,7 +316,7 @@ fn parse_at(
             if issues.len() > before {
                 return Err(());
             }
-            Ok(Some(input.cloned().unwrap()))
+            Ok(Some(Value::String(s)))
         }
         Schema::Boolean => match input.and_then(Value::as_bool) {
             Some(_) => Ok(Some(input.cloned().unwrap())),
@@ -910,10 +915,19 @@ fn format_issue(path: &[PathSegment], format: super::schema::StringFormat) -> Is
     }
 }
 
-/// zod's `.url()` accepts what the WHATWG URL parser accepts.
-fn format_matches(format: super::schema::StringFormat, value: &str) -> bool {
+/// Maps to: zod/v4 `$ZodURL`'s check (`v4/core/schemas.js:155-208`): `.url()`
+/// accepts what the WHATWG URL parser (`new URL(orig)`) accepts, and the value
+/// becomes the parsed `href`, less its trailing `/` when `orig` had none.
+/// `None` is the failed check.
+fn format_value(format: super::schema::StringFormat, value: &str) -> Option<String> {
     match format {
-        super::schema::StringFormat::Url => url::Url::parse(value).is_ok(),
+        super::schema::StringFormat::Url => {
+            let href = ada_url::Url::parse(value, None).ok()?.href().to_owned();
+            Some(match href.strip_suffix('/') {
+                Some(trimmed) if !value.ends_with('/') => trimmed.to_owned(),
+                _ => href,
+            })
+        }
     }
 }
 

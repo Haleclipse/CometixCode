@@ -96,13 +96,17 @@ fn default_request() -> PermissionRequestData {
 }
 
 /// Maps to: CC `inputToPermissionRuleContent(...)` in
-/// `WebFetchPermissionRequest.tsx`.
+/// `WebFetchPermissionRequest.tsx:15-27`, the component's own copy of
+/// `webFetchToolInputToPermissionRuleContent`: `WebFetchTool.inputSchema`
+/// `safeParse`, then `new URL(url).hostname`; a failed parse or a throw is
+/// `` `input:${input.toString()}` ``.
 pub fn web_fetch_input_to_permission_rule_content(input: &serde_json::Value) -> String {
-    input
-        .get("url")
-        .and_then(serde_json::Value::as_str)
-        .and_then(crate::tools::web_fetch_tool::preapproved::parse_web_fetch_url_host_path)
-        .map(|(hostname, _)| format!("domain:{hostname}"))
+    crate::utils::zod::safe_parse(crate::tools::web_fetch_tool::input_schema(), input)
+        .ok()
+        .and_then(|parsed| {
+            let url = ada_url::Url::parse(parsed.get("url")?.as_str()?, None).ok()?;
+            Some(format!("domain:{}", url.hostname()))
+        })
         .unwrap_or_else(|| format!("input:{}", crate::utils::zod::js_string(input)))
 }
 
@@ -113,7 +117,7 @@ pub fn web_fetch_input_to_permission_rule_content(input: &serde_json::Value) -> 
 ///
 /// The removed `request.input_summary` fallback was actively wrong here: for
 /// WebFetch that field is `domain:{hostname}` / `input:{…}`
-/// (`permissions.rs#web_fetch_permission_rule_content`, CC
+/// (`web_fetch_tool::web_fetch_tool_input_to_permission_rule_content`, CC
 /// `webFetchToolInputToPermissionRuleContent`), i.e. a rule string, never a URL.
 pub fn web_fetch_url_from_request(request: &PermissionRequestData) -> Option<String> {
     request
@@ -124,10 +128,12 @@ pub fn web_fetch_url_from_request(request: &PermissionRequestData) -> Option<Str
         .map(str::to_string)
 }
 
-/// Maps to: CC `new URL(url).hostname`.
+/// Maps to: CC `new URL(url).hostname` (`WebFetchPermissionRequest.tsx:41`);
+/// `None` where it would throw.
 pub fn web_fetch_hostname_from_url(url: &str) -> Option<String> {
-    crate::tools::web_fetch_tool::preapproved::parse_web_fetch_url_host_path(url)
-        .map(|(hostname, _)| hostname)
+    ada_url::Url::parse(url, None)
+        .ok()
+        .map(|url| url.hostname().to_string())
 }
 
 /// Maps to: CC `WebFetchTool.renderToolUseMessage(...)` for permission preview.
@@ -371,6 +377,20 @@ mod tests {
         assert_eq!(
             web_fetch_hostname_from_url("https://User:pass@Example.COM:443/path").as_deref(),
             Some("example.com")
+        );
+        // WHATWG reads `\` as a path separator in a special URL: the host is
+        // evil.com, not the preapproved docs.python.org after the `@`.
+        let backslash = serde_json::json!({
+            "url": "https://evil.com\\@docs.python.org/",
+            "prompt": "p"
+        });
+        assert_eq!(
+            web_fetch_input_to_permission_rule_content(&backslash),
+            "domain:evil.com"
+        );
+        assert_eq!(
+            web_fetch_hostname_from_url("https://evil.com\\@docs.python.org/").as_deref(),
+            Some("evil.com")
         );
         // `WebFetchTool/UI.tsx:14-20`: bare url when not verbose, the
         // `url: "…", prompt: "…"` form when verbose.

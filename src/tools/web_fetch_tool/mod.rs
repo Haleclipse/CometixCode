@@ -34,15 +34,17 @@ pub fn input_schema() -> &'static crate::utils::zod::Schema {
 }
 
 /// Maps to: CC `WebFetchTool.ts:50-64`
-/// `webFetchToolInputToPermissionRuleContent(input)`. The failure arm is
-/// CC's `` `input:${input.toString()}` `` — a plain object stringifies to
+/// `webFetchToolInputToPermissionRuleContent(input)`: `inputSchema.safeParse`,
+/// then `new URL(url).hostname` of the parsed `url`. A failed parse or a throw
+/// is CC's `` `input:${input.toString()}` `` — a plain object stringifies to
 /// "[object Object]", and stored permission rules match on that exact text.
-fn web_fetch_tool_input_to_permission_rule_content(input: &serde_json::Value) -> String {
-    input
-        .get("url")
-        .and_then(|value| value.as_str())
-        .and_then(preapproved::parse_web_fetch_url_host_path)
-        .map(|(hostname, _)| format!("domain:{hostname}"))
+pub(crate) fn web_fetch_tool_input_to_permission_rule_content(input: &serde_json::Value) -> String {
+    crate::utils::zod::safe_parse(input_schema(), input)
+        .ok()
+        .and_then(|parsed| {
+            let url = ada_url::Url::parse(parsed.get("url")?.as_str()?, None).ok()?;
+            Some(format!("domain:{}", url.hostname()))
+        })
         .unwrap_or_else(|| format!("input:{}", crate::utils::zod::js_string(input)))
 }
 
@@ -187,10 +189,10 @@ impl crate::tool::ToolCall for WebFetchTool {
     fn description(&self, args: &serde_json::Value) -> String {
         args.get("url")
             .and_then(|value| value.as_str())
-            .and_then(preapproved::parse_web_fetch_url_host_path)
+            .and_then(|url| ada_url::Url::parse(url, None).ok())
             .map_or_else(
                 || "Claude wants to fetch content from this URL".to_string(),
-                |(hostname, _)| format!("Claude wants to fetch content from {hostname}"),
+                |url| format!("Claude wants to fetch content from {}", url.hostname()),
             )
     }
 
@@ -256,12 +258,13 @@ impl crate::tool::ToolCall for WebFetchTool {
 
         let permission_context = &context.tool_permission_context;
 
-        if let Some((hostname, pathname)) = args
+        // `new URL(url)`; a throw falls through to the rule checks.
+        if let Some(parsed_url) = args
             .get("url")
             .and_then(|value| value.as_str())
-            .and_then(preapproved::parse_web_fetch_url_host_path)
+            .and_then(|url| ada_url::Url::parse(url, None).ok())
         {
-            if preapproved::is_preapproved_host(&hostname, &pathname) {
+            if preapproved::is_preapproved_host(parsed_url.hostname(), parsed_url.pathname()) {
                 return PermissionResult::Allow {
                     updated_input: Some(args.clone()),
                     user_modified: None,
@@ -286,17 +289,35 @@ impl crate::tool::ToolCall for WebFetchTool {
                 )],
             }]
         };
-        let rule_for = |behavior: PermissionBehavior| {
+        let rule_for = |behavior: PermissionBehavior, content: &str| {
             crate::utils::permissions::permissions::get_rule_by_contents_for_tool_name(
                 permission_context,
                 prompt::WEB_FETCH_TOOL_NAME,
                 behavior,
             )
-            .get(&rule_content)
+            .get(content)
             .cloned()
         };
+        // DEVIATION(SECURITY): `evil.com.` names the same host as `evil.com`,
+        // and CC's exact lookup lets `https://evil.com./` (or `evil.com%2e`,
+        // `evil。com。`) past a `domain:evil.com` deny. Deny and ask rules are
+        // also looked up under the hostname without its trailing dots; allow
+        // rules and the preapproved list stay exact.
+        let undotted_rule_content = rule_content
+            .strip_prefix("domain:")
+            .filter(|hostname| hostname.ends_with('.'))
+            .map(|hostname| hostname.trim_end_matches('.'))
+            .filter(|hostname| !hostname.is_empty())
+            .map(|hostname| format!("domain:{hostname}"));
+        let restrictive_rule_for = |behavior: PermissionBehavior| {
+            rule_for(behavior, &rule_content).or_else(|| {
+                undotted_rule_content
+                    .as_deref()
+                    .and_then(|content| rule_for(behavior, content))
+            })
+        };
 
-        if let Some(rule) = rule_for(PermissionBehavior::Deny) {
+        if let Some(rule) = restrictive_rule_for(PermissionBehavior::Deny) {
             return PermissionResult::Deny {
                 message: format!(
                     "{} denied access to {rule_content}.",
@@ -306,7 +327,7 @@ impl crate::tool::ToolCall for WebFetchTool {
                 tool_use_id: None,
             };
         }
-        if let Some(rule) = rule_for(PermissionBehavior::Ask) {
+        if let Some(rule) = restrictive_rule_for(PermissionBehavior::Ask) {
             return PermissionResult::Ask {
                 message: format!(
                     "Claude requested permissions to use {}, but you haven't granted it yet.",
@@ -322,7 +343,7 @@ impl crate::tool::ToolCall for WebFetchTool {
                 content_blocks: Vec::new(),
             };
         }
-        if let Some(rule) = rule_for(PermissionBehavior::Allow) {
+        if let Some(rule) = rule_for(PermissionBehavior::Allow, &rule_content) {
             return PermissionResult::Allow {
                 updated_input: Some(args.clone()),
                 user_modified: None,
@@ -670,6 +691,51 @@ mod tests {
             decision,
             crate::utils::permissions::permission_result::PermissionResult::Deny { message, .. }
             if message == "WebFetch denied access to domain:example.com."
+        ));
+    }
+
+    /// `new URL` reads `\` as a path separator in a special URL, so the host
+    /// is evil.com: not preapproved, and a `domain:evil.com` deny applies. The
+    /// request would go to evil.com too, so the check and the fetch agree.
+    #[test]
+    fn web_fetch_check_permissions_reads_the_whatwg_host() {
+        use crate::tool::ToolCall;
+        use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
+        use crate::utils::permissions::permission_result::PermissionResult;
+
+        let input = serde_json::json!({
+            "url": "https://evil.com\\@docs.python.org/",
+            "prompt": "p"
+        });
+        let mut context = crate::tool::ToolUseContext::default();
+        assert!(!matches!(
+            WebFetchTool.check_permissions(&input, &context),
+            PermissionResult::Allow { .. }
+        ));
+        context.tool_permission_context.always_deny_rules.insert(
+            PermissionRuleSource::Session,
+            vec![PermissionRuleValue::new(
+                "WebFetch",
+                Some("domain:evil.com".to_string()),
+            )],
+        );
+        assert!(matches!(
+            WebFetchTool.check_permissions(&input, &context),
+            PermissionResult::Deny { message, .. }
+            if message == "WebFetch denied access to domain:evil.com."
+        ));
+        // The schema rewrites the value to the `href` the check then reads.
+        assert_eq!(
+            crate::utils::zod::safe_parse(input_schema(), &input).unwrap()["url"],
+            "https://evil.com/@docs.python.org/"
+        );
+        // A preapproved host still passes.
+        assert!(matches!(
+            WebFetchTool.check_permissions(
+                &serde_json::json!({"url": "https://docs.python.org/3/", "prompt": "p"}),
+                &crate::tool::ToolUseContext::default(),
+            ),
+            PermissionResult::Allow { .. }
         ));
     }
 
