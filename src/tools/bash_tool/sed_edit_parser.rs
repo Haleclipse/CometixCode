@@ -7,7 +7,6 @@
 
 use crate::utils::bash::shell_quote::{ParseEntry, try_parse_shell_command};
 use crate::utils::string_utils::{JsTrim, is_js_whitespace};
-use regex::{Captures, RegexBuilder};
 
 const BACKSLASH_PLACEHOLDER: &str = "\0BACKSLASH\0";
 const PLUS_PLACEHOLDER: &str = "\0PLUS\0";
@@ -197,51 +196,51 @@ enum SedParseState {
     Flags,
 }
 
-/// Maps to: CC `applySedSubstitution`.
+/// Maps to: CC `sedEditParser.ts:244-322` `applySedSubstitution`.
+///
+/// The pattern becomes a JavaScript regex, as in CC (`new RegExp(jsPattern,
+/// regexFlags)`), here a regress regex built from UTF-16 code units, and the
+/// replacement a string replaceValue, so GetSubstitution expands `$&`, `$1`,
+/// `$$` and the rest (`string_utils::js_regex_replace*`). A pattern that is
+/// not a valid regex leaves the content unchanged. Every `.replace` in the two
+/// conversion chains has a constant replacement (or the hex-salted
+/// placeholder), so `str::replace` is the same.
 pub fn apply_sed_substitution(content: &str, sed_info: &SedEditInfo) -> String {
-    let mut builder = RegexBuilder::new(&sed_pattern_to_rust_regex(sed_info));
-    builder.case_insensitive(sed_info.flags.contains('i') || sed_info.flags.contains('I'));
-    builder.multi_line(sed_info.flags.contains('m') || sed_info.flags.contains('M'));
-
-    let Ok(regex) = builder.build() else {
-        return content.to_string();
-    };
-
-    if sed_info.flags.contains('g') {
-        regex
-            .replace_all(content, |captures: &Captures<'_>| {
-                sed_replacement_for_match(&sed_info.replacement, captures)
-            })
-            .into_owned()
-    } else {
-        regex
-            .replace(content, |captures: &Captures<'_>| {
-                sed_replacement_for_match(&sed_info.replacement, captures)
-            })
-            .into_owned()
+    // Convert sed pattern to JavaScript regex
+    let global = sed_info.flags.contains('g');
+    let mut regex_flags = String::new();
+    // Handle case-insensitive flag (i or I in sed)
+    if sed_info.flags.contains('i') || sed_info.flags.contains('I') {
+        regex_flags.push('i');
     }
-}
+    // Handle multiline flag (m or M in sed)
+    if sed_info.flags.contains('m') || sed_info.flags.contains('M') {
+        regex_flags.push('m');
+    }
 
-fn sed_pattern_to_rust_regex(sed_info: &SedEditInfo) -> String {
-    let mut pattern = sed_info.pattern.replace("\\/", "/");
+    // Convert sed pattern to JavaScript regex pattern: unescape \/ to /
+    let mut js_pattern = sed_info.pattern.replace("\\/", "/");
 
-    // Maps to CC's BRE→ERE conversion: in basic regex mode, escaped `+`,
-    // `?`, `|`, `(` and `)` are regex metacharacters, while unescaped ones are
-    // literals. Rust regex syntax is ERE-like, so we perform the same sentinel
-    // conversion as the TypeScript source.
+    // In BRE mode (no -E flag), metacharacters have opposite escaping:
+    // BRE: \+ means "one or more", + is literal
+    // ERE/JS: + means "one or more", \+ is literal
     if !sed_info.extended_regex {
-        pattern = pattern
+        js_pattern = js_pattern
+            // Step 1: Protect literal backslashes (\\) first
             .replace("\\\\", BACKSLASH_PLACEHOLDER)
+            // Step 2: Replace escaped metacharacters with placeholders
             .replace("\\+", PLUS_PLACEHOLDER)
             .replace("\\?", QUESTION_PLACEHOLDER)
             .replace("\\|", PIPE_PLACEHOLDER)
             .replace("\\(", LPAREN_PLACEHOLDER)
             .replace("\\)", RPAREN_PLACEHOLDER)
+            // Step 3: Escape unescaped metacharacters (literal in BRE)
             .replace('+', "\\+")
             .replace('?', "\\?")
             .replace('|', "\\|")
             .replace('(', "\\(")
             .replace(')', "\\)")
+            // Step 4: Replace placeholders with their JS equivalents
             .replace(BACKSLASH_PLACEHOLDER, "\\\\")
             .replace(PLUS_PLACEHOLDER, "+")
             .replace(QUESTION_PLACEHOLDER, "?")
@@ -250,36 +249,41 @@ fn sed_pattern_to_rust_regex(sed_info: &SedEditInfo) -> String {
             .replace(RPAREN_PLACEHOLDER, ")");
     }
 
-    pattern
-}
+    // Unescape sed-specific escapes in the replacement, `&` becoming `$&` (the
+    // match). A placeholder with a random salt keeps `\&` a literal `&`; the
+    // salt is eight random bytes in hex, as CC's `randomBytes(8)`. Where CC
+    // throws on a failing OS RNG, the bytes stay zero here, which only makes
+    // the placeholder predictable.
+    let mut salt_bytes = [0_u8; 8];
+    getrandom::fill(&mut salt_bytes).ok();
+    let salt = salt_bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let escaped_amp_placeholder = format!("___ESCAPED_AMPERSAND_{salt}___");
+    let js_replacement = sed_info
+        .replacement
+        // Unescape \/ to /
+        .replace("\\/", "/")
+        // First escape \& to a placeholder
+        .replace("\\&", &escaped_amp_placeholder)
+        // Convert & to $& (full match); CC writes '$$&', which is `$&`
+        .replace('&', "$&")
+        // Convert placeholder back to literal &
+        .replace(&escaped_amp_placeholder, "&");
 
-fn sed_replacement_for_match(replacement: &str, captures: &Captures<'_>) -> String {
-    let whole_match = captures.get(0).map(|m| m.as_str()).unwrap_or_default();
-    let mut out = String::new();
-    let mut chars = replacement.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if let Some(next) = chars.next() {
-                match next {
-                    '/' => out.push('/'),
-                    '&' => out.push('&'),
-                    _ => {
-                        out.push('\\');
-                        out.push(next);
-                    }
-                }
-            } else {
-                out.push(ch);
-            }
-        } else if ch == '&' {
-            out.push_str(whole_match);
-        } else {
-            out.push(ch);
-        }
+    let Ok(regex) = regress::Regex::from_unicode(
+        js_pattern.encode_utf16().map(u32::from),
+        regex_flags.as_str(),
+    ) else {
+        // If regex is invalid, return original content
+        return content.to_string();
+    };
+    if global {
+        crate::utils::string_utils::js_regex_replace_all(content, &regex, &js_replacement)
+    } else {
+        crate::utils::string_utils::js_regex_replace(content, &regex, &js_replacement)
     }
-
-    out
 }
 
 #[cfg(test)]
@@ -319,5 +323,106 @@ mod tests {
 
         let amp_info = parse_sed_edit_command("sed -i 's/foo/[&] \\&/' file.txt").unwrap();
         assert_eq!(apply_sed_substitution("foo", &amp_info), "[foo] &");
+    }
+
+    /// Lines (1-based) of the corpus below where regress 0.12.0 departs from
+    /// ECMAScript, which CC's V8 / JSC follow (see PORTING `JS string
+    /// replace` and docs/JS_BUILTINS_CONSOLIDATION.md "J3b 结果"):
+    /// - icase fold: without `u`, `/i` folds `ſ` and `ı` into ASCII and takes
+    ///   no heed of uppercase mappings longer than one character (`ᾀ`); a
+    ///   class or `\w` / `\W` folds the Kelvin sign, `Å` and others by
+    ///   Unicode rules, so `[\W]` with `i` misses ASCII `k` and `s`;
+    /// - u escape: without `u`, a `😀` pair becomes one code point
+    ///   that never matches code units, and `\u{41}` reads as `A` instead of
+    ///   `u` repeated 41 times;
+    /// - quantified assertion: a quantifier on `\b` / `\B` compiles, where JS
+    ///   throws and CC leaves the content as it is;
+    /// - repeated name backreference: `\k<n>` over several groups named `n`
+    ///   also passes on a group that did not take part;
+    /// - astral group name: a name above U+FFFF, passed as code units, does
+    ///   not parse.
+    const REGRESS_DIVERGENCES: &[(usize, &str)] = &[
+        (11, "repeated name backreference"),
+        (15, "icase fold"),
+        (16, "icase fold"),
+        (18, "icase fold"),
+        (19, "icase fold"),
+        (20, "icase fold"),
+        (21, "icase fold"),
+        (28, "u escape"),
+        (30, "u escape"),
+        (31, "u escape"),
+        (33, "astral group name"),
+        (46, "quantified assertion"),
+        (105, "u escape"),
+        (1214, "quantified assertion"),
+        (1434, "icase fold"),
+        (1547, "u escape"),
+        (1983, "quantified assertion"),
+        (2003, "u escape"),
+        (2149, "u escape"),
+        (3002, "icase fold"),
+        (3064, "icase fold"),
+        (3455, "icase fold"),
+        (3579, "icase fold"),
+        (3899, "icase fold"),
+        (4035, "icase fold"),
+        (4066, "u escape"),
+        (4380, "quantified assertion"),
+        (4728, "u escape"),
+        (5314, "icase fold"),
+        (5991, "u escape"),
+        (6653, "u escape"),
+        (7831, "icase fold"),
+        (9107, "u escape"),
+        (9215, "icase fold"),
+        (9938, "u escape"),
+        (10240, "icase fold"),
+        (10346, "icase fold"),
+        (10534, "u escape, icase fold"),
+        (11118, "u escape"),
+        (11214, "u escape"),
+        (11451, "icase fold"),
+        (11503, "icase fold"),
+        (11819, "u escape"),
+    ];
+
+    /// `tests/fixtures/oracles/sed-substitution-2.1.88/cases.jsonl`, written
+    /// by `tests/fixtures/oracles/generators/j3b_sed_oracle.mjs` from CC's
+    /// `applySedSubstitution` under Node 24 and Bun (identical): 50
+    /// hand-written and 12,000 random sed infos and contents (a result with a
+    /// lone surrogate recorded after `toWellFormed()`, which is what a Rust
+    /// `String` holds). Every line matches except the
+    /// [`REGRESS_DIVERGENCES`], which must still differ (a regress fix shows
+    /// up here and shortens the list).
+    #[test]
+    fn apply_sed_substitution_matches_the_node_and_bun_corpus() {
+        let corpus =
+            include_str!("../../../tests/fixtures/oracles/sed-substitution-2.1.88/cases.jsonl");
+        let mut count = 0;
+        let mut mismatches = Vec::new();
+        for line in corpus.lines() {
+            let case: serde_json::Value = serde_json::from_str(line).expect("corpus line");
+            let text = |key: &str| case[key].as_str().expect("corpus field").to_string();
+            let info = SedEditInfo {
+                file_path: "f".to_string(),
+                pattern: text("pattern"),
+                replacement: text("replacement"),
+                flags: text("flags"),
+                extended_regex: case["extendedRegex"].as_bool().expect("corpus flag"),
+            };
+            count += 1;
+            if apply_sed_substitution(&text("content"), &info) != text("out") {
+                mismatches.push(count);
+            }
+        }
+        assert_eq!(count, 12_050);
+        assert_eq!(
+            mismatches,
+            REGRESS_DIVERGENCES
+                .iter()
+                .map(|(line, _)| *line)
+                .collect::<Vec<_>>()
+        );
     }
 }

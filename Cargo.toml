@@ -94,7 +94,7 @@ regex = "1.12.4"
 url = "2.5.8"
 # CC hook matchers use JavaScript `RegExp`, including lookarounds/backreferences
 # and non-`u` UTF-16 code-unit semantics.
-regress = { version = "0.11.1", features = ["utf16"] }
+regress = { version = "0.12.0", features = ["utf16"] }
 # Gitignore-compatible conditional skill path matching (`ignore().add(...)`).
 ignore = "0.4.24"
 # picomatch-shaped `claudeMdExcludes` matching against absolute paths.

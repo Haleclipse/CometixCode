@@ -362,7 +362,15 @@ pub(crate) fn regex_get_substitution(
     matched: &regress::Match,
     template: &[u16],
 ) -> Vec<u16> {
-    let named = |name: &str| matched.named_group(name);
+    // A name can label several groups (`(?<n>a)|(?<n>b)`); `named_groups`
+    // yields each name once with the group that took part, as JS's `groups`
+    // holds, where `named_group` returns the first group of that name.
+    let named = |name: &str| {
+        matched
+            .named_groups()
+            .find(|(group, _)| *group == name)
+            .and_then(|(_, range)| range)
+    };
     let named_captures = matched
         .named_groups()
         .next()
@@ -730,6 +738,15 @@ mod tests {
             "a[b||$<x|b]c"
         );
         assert_eq!(js_regex_replace_all("a1b", &re(r"(\d)?b"), "[$1]"), "a[1]");
+        // A repeated group name takes the group that took part.
+        assert_eq!(
+            js_regex_replace_all("ab", &re("(?<n>a)|(?<n>b)"), "[$<n>]"),
+            "[a][b]"
+        );
+        assert_eq!(
+            js_regex_replace("ba", &re("(?<n>a)|(?<n>b)"), "[$<n>]"),
+            "[b]a"
+        );
         assert_eq!(
             js_regex_replace_all("aaa", &re("a*?"), "<$&>"),
             "<>a<>a<>a<>"

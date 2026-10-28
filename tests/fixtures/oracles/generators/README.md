@@ -121,6 +121,15 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   skipped), SHA-256
   `f10135c8d156cdbe7e5d10139aed46e309b849777428f1cdcc5998048e5e4648`, identical
   under Node and Bun.
+- `j3b_sed_oracle.mjs <out.jsonl> [count] [seed]` runs CC's
+  `applySedSubstitution` (copied verbatim) on 50 hand-written and random sed
+  infos and contents; a result with a lone surrogate is recorded after
+  `toWellFormed()`. The defaults (12,000, seed 0x5ed3b) write
+  `../sed-substitution-2.1.88/cases.jsonl`: 12,050 cases, SHA-256
+  `59ae7e09f47d0949d6edcc1ec470c1f3a4bf12f1e53a82a498f5680fa18aaac4`, identical
+  under Node 24 and Bun (Node 22 differs on four hand-written ES2025 cases:
+  repeated group names and modifier groups). J3b also ran 1,000,050 cases
+  (count 1000000, seed 0xb16b5ed) through a temporary local test.
 
 ## Harness
 
