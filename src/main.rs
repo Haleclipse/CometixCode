@@ -15,8 +15,7 @@ use crate::components::spinner::Spinner;
 use crate::hooks::notifs::startup::startup_notifications;
 use crate::hooks::notifs::statusline::status_line_trust_blocked_notification;
 use crate::interactive_helpers::{
-    SetupScreensSnapshot, default_setup_screens_snapshot, exit_with_error, project_config_for_cwd,
-    show_setup_screens,
+    SetupScreensSnapshot, default_setup_screens_snapshot, exit_with_error, show_setup_screens,
 };
 use crate::plugins;
 use crate::repl_launcher::launch_repl;
@@ -578,10 +577,8 @@ fn local_mcp_configs_for_startup(
         return config.dynamic.clone();
     }
     let global_config = load_global_config();
-    let current_project_config = std::env::current_dir()
-        .ok()
-        .map(|cwd| project_config_for_cwd(&global_config, &cwd))
-        .unwrap_or_default();
+    // CC reads `getCurrentProjectConfig()`: keyed by the project path, not cwd.
+    let current_project_config = crate::utils::config::get_current_project_config();
     let mut configs = all_configured_mcp_servers_readonly(&global_config, &current_project_config);
     // CLI entries have the highest settings precedence.
     configs.extend(config.dynamic.clone());
@@ -630,8 +627,7 @@ pub fn pending_mcpjson_approval_servers(
     settings: &crate::utils::settings::SettingsJson,
 ) -> Vec<String> {
     let global_config = load_global_config();
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let project_config = project_config_for_cwd(&global_config, &cwd);
+    let project_config = crate::utils::config::get_current_project_config();
     let project_servers =
         get_mcp_configs_by_scope_readonly(ConfigScope::Project, &global_config, &project_config)
             .servers;

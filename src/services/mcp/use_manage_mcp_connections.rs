@@ -1215,10 +1215,7 @@ fn mcp_discovery_config_context() -> (
     crate::utils::config::ProjectConfig,
 ) {
     let global = crate::utils::config::load_global_config();
-    let project = std::env::current_dir()
-        .ok()
-        .map(|cwd| crate::interactive_helpers::project_config_for_cwd(&global, &cwd))
-        .unwrap_or_default();
+    let project = crate::utils::config::get_current_project_config();
     (global, project)
 }
 
@@ -2453,10 +2450,7 @@ mod tests {
             let project_dir = temp_dir.join("project");
             std::fs::create_dir_all(&project_dir).unwrap();
             let _cwd_guard = ProjectCwdGuard::enter(&project_dir);
-            let current_project_dir = std::env::current_dir().unwrap();
-            let project_key = crate::utils::config::normalize_project_path(
-                &current_project_dir.to_string_lossy(),
-            );
+            let project_key = crate::utils::config::get_project_path_for_config();
             let mut projects = serde_json::Map::new();
             projects.insert(
                 project_key,

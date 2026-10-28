@@ -4375,6 +4375,15 @@ mod tests {
         crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd.to_path_buf(), step)
     }
 
+    /// A session checks workspace trust on the main thread at startup, where
+    /// the trusted test project is the cwd, and latches the result (CC
+    /// `checkHasTrustDialogAccepted`). Hook tests that then run inside an
+    /// agent cwd override would otherwise make the first check there, where
+    /// the parent walk from `getCwd()` finds no trust and the hooks skip.
+    fn latch_workspace_trust_like_startup() {
+        assert!(crate::utils::config::check_has_trust_dialog_accepted());
+    }
+
     /// The consistency check only examines an agent the agent cwd registry
     /// expects somewhere: the main thread (no `agent_id`) and an agent id
     /// that was never registered are left alone whatever the task-local
@@ -7355,6 +7364,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn non_json_pre_tool_exit_two_blocks_read_body() {
+        latch_workspace_trust_like_startup();
         let root = std::env::temp_dir().join(format!(
             "cometix-read-hook-exit-two-{}",
             uuid::Uuid::new_v4().simple()
@@ -7604,6 +7614,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn post_read_hook_receives_raw_output_and_emits_additional_context() {
+        latch_workspace_trust_like_startup();
         let root = std::env::temp_dir().join(format!(
             "cometix-read-post-hook-{}",
             uuid::Uuid::new_v4().simple()
@@ -7761,6 +7772,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pre_prompt_read_hook_input_is_authoritative_including_allow_decision() {
+        latch_workspace_trust_like_startup();
         let root = std::env::temp_dir().join(format!(
             "cometix-read-pre-prompt-hook-{}",
             uuid::Uuid::new_v4().simple()
@@ -8214,6 +8226,7 @@ mod tests {
 
     #[tokio::test]
     async fn grep_pre_tool_updated_input_reparses_semantic_values_before_execution() {
+        latch_workspace_trust_like_startup();
         let root = std::env::temp_dir().join(format!(
             "cometix-grep-hook-semantic-{}",
             uuid::Uuid::new_v4().simple()
@@ -8301,6 +8314,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_hook_updated_input_executes_directly_and_respects_hook_permission() {
+        latch_workspace_trust_like_startup();
         let root = std::env::temp_dir().join(format!(
             "cometix-read-hook-revalidate-{}",
             uuid::Uuid::new_v4().simple()

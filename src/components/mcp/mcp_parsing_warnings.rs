@@ -8,7 +8,7 @@ use crate::services::mcp::config::{
 };
 use crate::services::mcp::types::ConfigScope;
 use crate::services::mcp::utils::{describe_mcp_config_file_path, get_scope_label};
-use crate::utils::config::{GlobalConfig, ProjectConfig, normalize_project_path};
+use crate::utils::config::{GlobalConfig, ProjectConfig};
 use iocraft::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,16 +16,6 @@ pub struct McpConfigDiagnosticSection {
     pub scope: ConfigScope,
     pub parsing_errors: Vec<McpConfigValidationError>,
     pub warnings: Vec<McpConfigValidationError>,
-}
-
-fn project_config_for_current_cwd(global_config: &GlobalConfig) -> ProjectConfig {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let key = normalize_project_path(&cwd.to_string_lossy());
-    global_config
-        .projects
-        .get(&key)
-        .cloned()
-        .unwrap_or_default()
 }
 
 /// Maps to: CC `McpParsingWarnings.tsx#filterErrors`.
@@ -143,7 +133,8 @@ pub fn McpParsingWarnings(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let global_config = crate::utils::config::load_global_config();
     let sections = hooks.use_memo(
         move || {
-            let project_config = project_config_for_current_cwd(&global_config);
+            // `getMcpConfigsByScope` reads `getCurrentProjectConfig()`.
+            let project_config = crate::utils::config::get_current_project_config();
             mcp_config_diagnostic_sections(&global_config, &project_config)
         },
         (),

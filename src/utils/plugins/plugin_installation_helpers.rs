@@ -358,14 +358,9 @@ pub async fn install_resolved_plugin(
             message: error.to_string(),
         });
     }
-    // Existing cwd L1 representation: MODULE_MAP.tsv rows Tool.ts/utils/cwd.ts.
-    // This interactive caller has no ToolUseContext override.
-    let project_path = (scope != super::schemas::PluginScope::User).then(|| {
-        std::env::current_dir()
-            .unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd())
-            .display()
-            .to_string()
-    });
+    // CC `pluginInstallationHelpers.ts:447`: `scope !== 'user' ? getCwd() : undefined`.
+    let project_path = (scope != super::schemas::PluginScope::User)
+        .then(|| crate::utils::cwd::get_cwd().to_string_lossy().into_owned());
     for id in &closure {
         let mut found = dep_info.lock().unwrap().get(id).cloned();
         if found.is_none() && id == plugin_id {

@@ -32,8 +32,8 @@ use crate::utils::claudemd::{
     get_external_claude_md_includes, should_show_claude_md_external_includes_warning,
 };
 use crate::utils::config::{
-    CustomApiKeyStatus, GlobalConfig, ProjectConfig, get_custom_api_key_status, load_global_config,
-    normalize_api_key_for_config, normalize_project_path,
+    CustomApiKeyStatus, GlobalConfig, get_custom_api_key_status, load_global_config,
+    normalize_api_key_for_config,
 };
 use crate::utils::config::{
     check_has_trust_dialog_accepted, get_current_project_config,
@@ -72,15 +72,6 @@ pub struct SetupScreensSnapshot {
     pub terminal_name: Option<String>,
     pub show_claude_in_chrome_onboarding: bool,
     pub claude_in_chrome_extension_installed: bool,
-}
-
-pub fn project_config_for_cwd(global_config: &GlobalConfig, cwd: &Path) -> ProjectConfig {
-    let project_key = normalize_project_path(&cwd.to_string_lossy());
-    global_config
-        .projects
-        .get(&project_key)
-        .cloned()
-        .unwrap_or_default()
 }
 
 fn api_key_needing_onboarding_approval(
@@ -356,6 +347,24 @@ fn SetupScreensHost<'a>(
             show_claude_in_chrome_onboarding,
         )
     };
+
+    // Maps to: CC `interactiveHelpers.tsx:191-206`: once the trust step is
+    // behind (the dialog accepted, or the workspace already trusted), outside
+    // CLAUBBIT, `setSessionTrustAccepted(true)`. Trust then no longer depends on
+    // the persisted entry having been written or on the cwd it is checked from.
+    // Demo mode returned before the trust step (`:154-161`).
+    let mut session_trust_signalled = hooks.use_state(|| false);
+    if !session_trust_signalled.get()
+        && !is_demo_mode()
+        && !should_skip_trust_dialog_for_env()
+        && !matches!(
+            setup_gate,
+            SetupScreenGate::Onboarding | SetupScreenGate::Trust
+        )
+    {
+        session_trust_signalled.set(true);
+        crate::bootstrap::state::set_session_trust_accepted(true);
+    }
 
     // Maps to: CC `interactiveHelpers.tsx:248-252`. The full settings env,
     // potentially dangerous variables included, applies once trust is settled.
@@ -798,25 +807,6 @@ mod setup_screens_snapshot_tests {
     }
 
     #[test]
-    fn project_config_for_cwd_uses_normalized_readonly_global_config_key() {
-        let mut global_config = GlobalConfig::default();
-        let mut project_config = ProjectConfig::default();
-        project_config.mcp_servers = Some(serde_json::json!({"alpha":{}}));
-        global_config.projects.insert(
-            normalize_project_path("/tmp/cometix-project"),
-            project_config,
-        );
-
-        let loaded = project_config_for_cwd(&global_config, Path::new("/tmp/cometix-project"));
-        assert!(
-            loaded
-                .mcp_servers
-                .as_ref()
-                .is_some_and(|servers| servers.get("alpha").is_some())
-        );
-    }
-
-    #[test]
     fn status_notice_context_uses_official_api_key_approval_for_conflict_source() {
         // Same two fixtures the sibling test above documents and this one was
         // missing. `api_key_source` does not read the `global_config`
@@ -1161,6 +1151,65 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.old);
         }
+    }
+
+    /// Renders the first setup frame in a workspace whose trust is already
+    /// persisted, and returns whether the session was then marked trusted.
+    fn render_setup_with_persisted_trust(claubbit: bool) -> bool {
+        use futures::StreamExt as _;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "cometix-setup-session-trust-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let key = crate::utils::config::get_project_path_for_config();
+        std::fs::write(
+            root.join(".claude.json"),
+            serde_json::json!({"projects": {key: {"hasTrustDialogAccepted": true}}}).to_string(),
+        )
+        .unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let _cwd = CwdGuard::set(&project);
+        let _claubbit = if claubbit {
+            EnvVarGuard::set("CLAUBBIT", "1")
+        } else {
+            EnvVarGuard::unset("CLAUBBIT")
+        };
+        let _demo = EnvVarGuard::unset("IS_DEMO");
+        crate::bootstrap::state::set_session_trust_accepted(false);
+        reset_trust_dialog_accepted_cache_for_testing();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+
+        futures::executor::block_on(async move {
+            show_setup_screens(
+                SetupScreensSnapshot::default(),
+                Arc::new(SettingsWithErrors::default()),
+                |_| {},
+            )
+            .mock_terminal_render_loop(MockTerminalConfig::default())
+            .next()
+            .await;
+        });
+        let trusted = crate::bootstrap::state::get_session_trust_accepted();
+        crate::bootstrap::state::set_session_trust_accepted(false);
+        reset_trust_dialog_accepted_cache_for_testing();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _ = std::fs::remove_dir_all(root);
+        trusted
+    }
+
+    /// CC `interactiveHelpers.tsx:191-206`: past the trust step the session is
+    /// trusted (`setSessionTrustAccepted(true)`), except under CLAUBBIT, which
+    /// skips the whole block.
+    #[test]
+    fn passing_the_trust_step_marks_the_session_trusted() {
+        assert!(render_setup_with_persisted_trust(false));
+        assert!(!render_setup_with_persisted_trust(true));
     }
 
     /// Renders the setup phase with no step to show. Returns whether `on_done`

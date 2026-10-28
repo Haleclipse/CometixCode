@@ -793,6 +793,17 @@ pub fn get_mcp_configs_by_scope_readonly(
     global_config: &GlobalConfig,
     project_config: &ProjectConfig,
 ) -> McpConfigsByScope {
+    // CC `config.ts:894-906`: a setting source turned off (`--setting-sources`)
+    // contributes no servers and no errors for its scope.
+    let source = match scope {
+        ConfigScope::Project => Some(SettingSource::Project),
+        ConfigScope::User => Some(SettingSource::User),
+        ConfigScope::Local => Some(SettingSource::Local),
+        _ => None,
+    };
+    if source.is_some_and(|source| !crate::utils::settings::is_setting_source_enabled(source)) {
+        return McpConfigsByScope::default();
+    }
     match scope {
         ConfigScope::User => mcp_configs_from_snapshot(scope, global_config.mcp_servers.as_ref()),
         ConfigScope::Local => mcp_configs_from_snapshot(scope, project_config.mcp_servers.as_ref()),
@@ -2204,6 +2215,34 @@ mod tests {
     }
 
     #[test]
+    fn disabled_setting_sources_contribute_no_mcp_servers_like_official() {
+        // CC `config.ts:894-906`: `--setting-sources user,project` leaves the
+        // local scope (`projects[key].mcpServers`) out entirely.
+        let previous = crate::bootstrap::state::get_allowed_setting_sources();
+        let mut global = GlobalConfig::default();
+        global.mcp_servers = Some(serde_json::json!({"user-docs": {"command": "user"}}));
+        let mut project = ProjectConfig::default();
+        project.mcp_servers = Some(serde_json::json!({"local-docs": {"command": "local"}}));
+
+        crate::bootstrap::state::set_allowed_setting_sources(vec![
+            "userSettings".to_string(),
+            "projectSettings".to_string(),
+        ]);
+        let local = get_mcp_configs_by_scope_readonly(ConfigScope::Local, &global, &project);
+        let user = get_mcp_configs_by_scope_readonly(ConfigScope::User, &global, &project);
+        assert!(local.servers.is_empty() && local.errors.is_empty());
+        assert!(user.servers.contains_key("user-docs"));
+
+        crate::bootstrap::state::set_allowed_setting_sources(vec!["localSettings".to_string()]);
+        let local = get_mcp_configs_by_scope_readonly(ConfigScope::Local, &global, &project);
+        let user = get_mcp_configs_by_scope_readonly(ConfigScope::User, &global, &project);
+        assert!(local.servers.contains_key("local-docs"));
+        assert!(user.servers.is_empty());
+
+        crate::bootstrap::state::set_allowed_setting_sources(previous);
+    }
+
+    #[test]
     fn parse_mcp_config_file_reports_invalid_json_fatal_like_official() {
         let temp_dir =
             std::env::temp_dir().join(format!("cometix-mcp-invalid-json-{}", uuid::Uuid::new_v4()));
@@ -2271,11 +2310,7 @@ mod tests {
         let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed_dir);
         let _project_root = ProjectRootGuard::pin(&project_dir);
 
-        let project_path_for_key = project_dir
-            .canonicalize()
-            .unwrap_or_else(|_| project_dir.clone());
-        let project_key =
-            crate::utils::config::normalize_project_path(&project_path_for_key.to_string_lossy());
+        let project_key = crate::utils::config::get_project_path_for_config();
         std::fs::write(
             config_dir.join(".claude.json"),
             serde_json::json!({
@@ -2383,9 +2418,7 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(temp_dir.join(".claude.json")).unwrap())
                 .unwrap();
-        let current_project_dir = std::env::current_dir().unwrap();
-        let project_key =
-            crate::utils::config::normalize_project_path(&current_project_dir.to_string_lossy());
+        let project_key = crate::utils::config::get_project_path_for_config();
         let disabled = value
             .get("projects")
             .and_then(|projects| projects.get(&project_key))

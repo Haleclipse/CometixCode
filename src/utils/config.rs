@@ -134,15 +134,27 @@ pub fn get_config_backup_dir() -> PathBuf {
     crate::utils::env_utils::get_claude_config_home_dir().join("backups")
 }
 
-pub fn normalize_project_path(path: &str) -> String {
-    path.replace('\\', "/")
-}
-
-/// Maps to CC `utils/config.ts#getProjectPathForConfig`.
-fn get_project_path_for_config() -> PathBuf {
-    let original_cwd = crate::bootstrap::state::get_original_cwd();
-    let resolved_cwd = original_cwd.canonicalize().unwrap_or(original_cwd);
-    crate::utils::git::find_canonical_git_root(&resolved_cwd).unwrap_or(resolved_cwd)
+/// Maps to CC `utils/config.ts:1588-1600` `getProjectPathForConfig`, memoized
+/// for the process like CC's `memoize` (nothing clears it, so entering a
+/// worktree keeps the key): the canonical git root of the original cwd, or
+/// the resolved original cwd outside a repository, as a `projects` key.
+pub fn get_project_path_for_config() -> String {
+    use crate::utils::fs_operations::path::SugarPath;
+    static PROJECT_PATH_FOR_CONFIG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROJECT_PATH_FOR_CONFIG
+        .get_or_init(|| {
+            let original_cwd = crate::bootstrap::state::get_original_cwd();
+            let path = match crate::utils::git::find_canonical_git_root(&original_cwd) {
+                Some(git_root) => git_root,
+                // `resolve(originalCwd)`.
+                None => original_cwd
+                    .try_absolutize()
+                    .map(|path| path.into_owned())
+                    .unwrap_or(original_cwd),
+            };
+            crate::utils::path::normalize_path_for_config_key(&path.to_string_lossy())
+        })
+        .clone()
 }
 
 /// Maps to CC `utils/config.ts#getMemoryPath`.
@@ -301,10 +313,39 @@ impl Default for McpServerConfig {
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
+/// `allowedTools` as CC reads it (`utils/config.ts:1615-1620`): a string value
+/// is parsed, `safeParseJSON(...) ?? []`. CC repairs only the current project
+/// when it reads it; with a typed carrier one such entry anywhere would fail
+/// the whole `GlobalConfig` (and a later save would then start from the
+/// default), so every project is read this way. Entries `Vec<String>` cannot
+/// hold (not strings) are dropped, and anything other than a list reads as
+/// empty.
+fn deserialize_allowed_tools<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let value = match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => {
+            (*crate::utils::json::safe_parse_json(Some(&text), true)).clone()
+        }
+        value => value,
+    };
+    Ok(match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                serde_json::Value::String(tool) => Some(tool),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
 pub struct ProjectConfig {
+    #[serde(deserialize_with = "deserialize_allowed_tools")]
     pub allowed_tools: Vec<String>,
 
     // ── MCP ──
@@ -1665,16 +1706,16 @@ pub fn save_global_config(updater: impl FnOnce(&mut GlobalConfig)) -> anyhow::Re
     Ok(())
 }
 
+/// Maps to CC `utils/config.ts:1602-1623` `getCurrentProjectConfig`.
 pub fn get_current_project_config() -> ProjectConfig {
     let config = load_global_config();
-    let project_path = get_project_path_for_config();
-    let key = normalize_project_path(&project_path.to_string_lossy());
+    let key = get_project_path_for_config();
     config.projects.get(&key).cloned().unwrap_or_default()
 }
 
+/// Maps to CC `utils/config.ts:1625-1690` `saveCurrentProjectConfig`.
 pub fn save_current_project_config(updater: impl FnOnce(&mut ProjectConfig)) -> anyhow::Result<()> {
-    let project_path = get_project_path_for_config();
-    let key = normalize_project_path(&project_path.to_string_lossy());
+    let key = get_project_path_for_config();
 
     save_global_config(|config| {
         let project = config.projects.entry(key.clone()).or_default();
@@ -1857,26 +1898,43 @@ pub fn find_most_recent_backup() -> Option<PathBuf> {
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
-fn has_trust_dialog_accepted_for_path(config: &GlobalConfig, cwd: &Path) -> bool {
-    let mut path = cwd;
+/// The parent walk of CC `utils/config.ts:723-739` and `:751-756`: from
+/// `normalizePathForConfigKey(start)` up through
+/// `normalizePathForConfigKey(resolve(currentPath, '..'))` until the root.
+fn has_trust_dialog_accepted_for_path(config: &GlobalConfig, start: &Path) -> bool {
+    use crate::utils::fs_operations::path::SugarPath;
+    let mut current = crate::utils::path::normalize_path_for_config_key(&start.to_string_lossy());
     loop {
-        let key = normalize_project_path(&path.to_string_lossy());
-        if let Some(project) = config.projects.get(&key) {
-            if project.has_trust_dialog_accepted == Some(true) {
-                return true;
-            }
+        if config
+            .projects
+            .get(&current)
+            .is_some_and(|project| project.has_trust_dialog_accepted == Some(true))
+        {
+            return true;
         }
-        match path.parent() {
-            Some(parent) if parent != path => path = parent,
-            _ => break,
+        let parent = Path::new(&current)
+            .join("..")
+            .try_absolutize()
+            .map(|path| path.into_owned())
+            .unwrap_or_else(|_| Path::new(&current).to_path_buf());
+        let parent = crate::utils::path::normalize_path_for_config_key(&parent.to_string_lossy());
+        if parent == current {
+            return false;
         }
+        current = parent;
     }
-    false
 }
 
+/// Maps to CC `utils/config.ts:749-757` `isPathTrusted`: the walk starts at
+/// `resolve(dir)` and ignores session trust and the memoized project path.
 pub fn is_path_trusted(path: &Path) -> bool {
+    use crate::utils::fs_operations::path::SugarPath;
     let config = load_global_config();
-    has_trust_dialog_accepted_for_path(&config, path)
+    let resolved = path
+        .try_absolutize()
+        .map(|path| path.into_owned())
+        .unwrap_or_else(|_| path.to_path_buf());
+    has_trust_dialog_accepted_for_path(&config, &resolved)
 }
 
 pub fn reset_trust_dialog_accepted_cache_for_testing() {
@@ -1894,10 +1952,13 @@ pub fn check_has_trust_dialog_accepted() -> bool {
         return true;
     }
     let config = load_global_config();
-    let project_path = get_project_path_for_config();
-    let cwd = crate::bootstrap::state::get_original_cwd();
-    let accepted = has_trust_dialog_accepted_for_path(&config, &project_path)
-        || has_trust_dialog_accepted_for_path(&config, &cwd);
+    // CC `:713-720`: the key trust is saved under (`getProjectPathForConfig`)
+    // is looked up on its own; the parent walk starts from `getCwd()`.
+    let accepted = config
+        .projects
+        .get(&get_project_path_for_config())
+        .is_some_and(|project| project.has_trust_dialog_accepted == Some(true))
+        || has_trust_dialog_accepted_for_path(&config, &crate::utils::cwd::get_cwd());
     if accepted {
         TRUST_DIALOG_ACCEPTED_CACHE.store(true, Ordering::Relaxed);
     }
@@ -2199,6 +2260,110 @@ mod tests {
     }
 
     #[test]
+    fn project_config_key_is_the_git_root_when_started_in_a_subdirectory() {
+        // CC `config.ts:1588-1600`: started in a subdirectory of a repository,
+        // the key is the repository root, so its local MCP servers and trust
+        // are found. The repository is a bare `.git` directory in the system
+        // temp dir, outside this checkout.
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("cometix-project-key-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        let sub = repo.join("packages").join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        let sub = sub.canonicalize().unwrap();
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&sub);
+
+        let key = crate::utils::path::normalize_path_for_config_key(&repo.to_string_lossy());
+        assert_eq!(get_project_path_for_config(), key);
+
+        let mut global = GlobalConfig::default();
+        let mut project = ProjectConfig::default();
+        project.mcp_servers = Some(serde_json::json!({"local-docs": {"command": "docs"}}));
+        project.has_trust_dialog_accepted = Some(true);
+        global.projects.insert(key, project);
+        let previous = replace_test_global_config(Some(global));
+        assert!(
+            get_current_project_config()
+                .mcp_servers
+                .is_some_and(|servers| servers.get("local-docs").is_some())
+        );
+        reset_trust_dialog_accepted_cache_for_testing();
+        assert!(check_has_trust_dialog_accepted());
+        reset_trust_dialog_accepted_cache_for_testing();
+        replace_test_global_config(previous);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn allowed_tools_stored_as_a_string_does_not_fail_the_global_config() {
+        // CC `config.ts:1615-1620`: `safeParseJSON(allowedTools) ?? []`.
+        let config = load_global_config_from_value(serde_json::json!({
+            "projects": {
+                "/a": {"allowedTools": "[\"Bash\",\"Read\"]"},
+                "/b": {"allowedTools": "not json"},
+                "/c": {"allowedTools": ["Edit", 5]},
+                "/d": {"allowedTools": null},
+                "/e": {"allowedTools": "{\"x\":1}"}
+            }
+        }))
+        .expect("one project's string allowedTools must not fail the whole config");
+        let tools = |key: &str| config.projects[key].allowed_tools.clone();
+        assert_eq!(tools("/a"), ["Bash", "Read"]);
+        assert!(tools("/b").is_empty());
+        assert_eq!(tools("/c"), ["Edit"]);
+        assert!(tools("/d").is_empty());
+        assert!(tools("/e").is_empty());
+    }
+
+    #[test]
+    fn trust_walk_starts_from_the_current_cwd_and_the_project_key_is_exact() {
+        // CC `config.ts:713-741`: `projects[getProjectPathForConfig()]` is read
+        // on its own, then the parent walk starts at `getCwd()`. A trusted
+        // parent of the project key that is not an ancestor of the cwd does
+        // not count.
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("cometix-trust-walk-{}", uuid::Uuid::new_v4()));
+        let project = root.join("trusted-parent").join("project");
+        let elsewhere = root.join("elsewhere").join("cwd");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        let project = project.canonicalize().unwrap();
+        let elsewhere = elsewhere.canonicalize().unwrap();
+        let _pinned = crate::utils::test_env::PinnedProjectDir::at(&project);
+        let _ = get_project_path_for_config();
+        crate::bootstrap::state::set_cwd_state(&elsewhere);
+
+        let mut global = GlobalConfig::default();
+        let mut trusted = ProjectConfig::default();
+        trusted.has_trust_dialog_accepted = Some(true);
+        let parent_key = crate::utils::path::normalize_path_for_config_key(
+            &project.parent().unwrap().to_string_lossy(),
+        );
+        global.projects.insert(parent_key, trusted.clone());
+        let previous = replace_test_global_config(Some(global.clone()));
+        reset_trust_dialog_accepted_cache_for_testing();
+        assert!(!check_has_trust_dialog_accepted());
+
+        // A trusted ancestor of the current cwd counts.
+        global.projects.insert(
+            crate::utils::path::normalize_path_for_config_key(
+                &elsewhere.parent().unwrap().to_string_lossy(),
+            ),
+            trusted,
+        );
+        replace_test_global_config(Some(global));
+        reset_trust_dialog_accepted_cache_for_testing();
+        assert!(check_has_trust_dialog_accepted());
+        reset_trust_dialog_accepted_cache_for_testing();
+        replace_test_global_config(previous);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn trust_dialog_acceptance_walks_parent_project_keys_like_official() {
         let mut config = GlobalConfig::default();
         let mut parent = ProjectConfig::default();
@@ -2304,7 +2469,7 @@ mod tests {
             "nullArgs":{"command":"g","args":null,"env":null,"type":null}
         });
         let file = crate::utils::env::get_global_claude_file();
-        let project_key = normalize_project_path(&get_project_path_for_config().to_string_lossy());
+        let project_key = get_project_path_for_config();
         let initial = serde_json::json!({"mcpServers":raw,"projects":{project_key.clone():{"mcpServers":raw}}});
         fs::write(&file, initial.to_string()).unwrap();
         let loaded = load_global_config();

@@ -268,10 +268,9 @@ mod tests {
             },
         )]));
         let mut global = crate::utils::config::GlobalConfig::default();
-        global.projects.insert(
-            crate::utils::config::normalize_project_path(&root.to_string_lossy()),
-            project,
-        );
+        global
+            .projects
+            .insert(crate::utils::config::get_project_path_for_config(), project);
         crate::utils::config::set_test_global_config(Some(global));
         reset_cost_state();
 

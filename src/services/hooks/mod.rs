@@ -265,13 +265,13 @@ pub fn bare_mode_disables_hooks() -> bool {
 ///
 /// The trust arm's DEFAULT is skip, and that is CC's:
 /// `computeTrustDialogAccepted()` (`utils/config.ts:705-743`) returns `false`
-/// when neither session trust nor any ancestor of the project path / cwd carries
-/// `hasTrustDialogAccepted`, and `shouldSkipHookDueToTrust()` (`hooks.ts:286-296`)
-/// turns that into `true` for every interactive session. A workspace whose trust
-/// was never accepted runs NO hooks in CC either. This port's
-/// `check_has_trust_dialog_accepted()` is if anything more permissive than CC's
-/// (it parent-walks BOTH the project path and the cwd, where CC exact-matches
-/// the project path and walks only the cwd), so it cannot skip where CC runs.
+/// when neither session trust, the project path's own entry, nor any ancestor of
+/// the cwd carries `hasTrustDialogAccepted`, and `shouldSkipHookDueToTrust()`
+/// (`hooks.ts:286-296`) turns that into `true` for every interactive session. A
+/// workspace whose trust was never accepted runs NO hooks in CC either. This
+/// port's `check_has_trust_dialog_accepted()` follows CC's shape (exact project
+/// key, parent walk from `get_cwd()`, latched once true), so a session that
+/// checks trust on the main thread at startup keeps it inside agent overrides.
 ///
 /// This is a SHARED ENTRY rather than a copy per executor on purpose. CC has
 /// exactly two functions that reach `execCommandHook`, and every hook event

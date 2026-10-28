@@ -1588,15 +1588,9 @@ pub fn PromptInput<'a>(
     );
     let history_search_active = history_search.is_active();
     let queued_commands = crate::hooks::use_command_queue::use_command_queue(&mut hooks);
-    // Maps to: CC reading `getGlobalConfig().projects[...]` — cached direct
-    // read; globalConfig is not part of CC AppState.
-    let example_files = std::env::current_dir().ok().and_then(|cwd| {
-        let key = crate::utils::config::normalize_project_path(&cwd.to_string_lossy());
-        crate::utils::config::load_global_config()
-            .projects
-            .get(&key)
-            .and_then(|project| project.example_files.clone())
-    });
+    // Maps to: CC `exampleCommands.ts:143` `getCurrentProjectConfig()` — a
+    // cached read; globalConfig is not part of CC AppState.
+    let example_files = crate::utils::config::get_current_project_config().example_files;
     let example_command = hooks.use_const(move || {
         crate::utils::example_commands::example_command_from_cache(
             example_files.as_deref(),

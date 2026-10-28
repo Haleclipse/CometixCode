@@ -222,8 +222,7 @@ pub fn run(config: &CliConfig) -> i32 {
     };
     let started = std::time::Instant::now();
     let outcome = match runtime.block_on(async {
-        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-        let mcp_state = resolve_headless_mcp(config, &cwd).await?;
+        let mcp_state = resolve_headless_mcp(config).await?;
         let mut engine = QueryEngine::new(QueryEngineConfig {
             cli_config: config.clone(),
             schema: schema.clone(),
@@ -304,14 +303,14 @@ fn load_headless_resume(
 
 async fn resolve_headless_mcp(
     config: &CliConfig,
-    cwd: &std::path::Path,
 ) -> Result<crate::state::app_state_store::McpState, String> {
     let (startup, warnings) = crate::main::resolve_mcp_startup_config(config)?;
     for warning in warnings {
         crate::utils::debug::log_for_debugging(&warning);
     }
     let global = crate::utils::config::load_global_config();
-    let project = crate::interactive_helpers::project_config_for_cwd(&global, cwd);
+    // CC reads `getCurrentProjectConfig()`: keyed by the project path, not cwd.
+    let project = crate::utils::config::get_current_project_config();
     let mut configs = if startup.strict || startup.bare {
         indexmap::IndexMap::new()
     } else {
@@ -391,7 +390,7 @@ async fn run_stream_json(
     // Rust readers may await plugins on this process executor, so do not block
     // the current-thread print loop while those readers run.
     let resume_config = config.clone();
-    let resume_cwd = launch_cwd.clone();
+    let resume_cwd = launch_cwd;
     let resume_seed = match tokio::task::spawn_blocking(move || {
         load_headless_resume(&resume_config, &resume_cwd)
     })
@@ -401,10 +400,9 @@ async fn run_stream_json(
         Ok(Err(error)) => return fail(&error),
         Err(error) => return fail(&error.to_string()),
     };
-    let cwd = std::env::current_dir().unwrap_or(launch_cwd);
     let workspace_trusted = crate::utils::config::check_has_trust_dialog_accepted();
     crate::main::initialize_lsp_if_trusted(workspace_trusted);
-    let initial_mcp = match resolve_headless_mcp(config, &cwd).await {
+    let initial_mcp = match resolve_headless_mcp(config).await {
         Ok(mcp) => mcp,
         Err(error) => return fail(&error),
     };

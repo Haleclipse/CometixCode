@@ -14,6 +14,16 @@ fn normalize_path(path: &Path) -> PathBuf {
     PathBuf::from(normalized.to_string_lossy().nfc().collect::<String>())
 }
 
+/// Maps to: CC `utils/path.ts:149-155` `normalizePathForConfigKey`: Node
+/// `path.normalize` resolves `.` and `..` segments, then every `\` becomes `/`,
+/// so `C:\Users\…` and `C:/Users/…` share one `projects` key.
+pub fn normalize_path_for_config_key(path: &str) -> String {
+    Path::new(path)
+        .normalize()
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 #[cfg(windows)]
 fn native_path(path: &str) -> String {
     let bytes = path.as_bytes();
@@ -103,6 +113,24 @@ pub fn get_directory_for_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn config_keys_normalize_like_official() {
+        // `normalize(path).replace(/\\/g, '/')` under Node 24 and Bun
+        // (identical). On POSIX `\` is no separator, so the Windows spelling
+        // keeps its `..`.
+        for (path, key) in [
+            ("/a/./b/../c", "/a/c"),
+            ("/a//b/", "/a/b/"),
+            ("/a/b/..", "/a"),
+            ("C:\\Users\\x\\..\\y", "C:/Users/x/../y"),
+            ("/", "/"),
+            ("/tmp/repo/", "/tmp/repo/"),
+        ] {
+            assert_eq!(normalize_path_for_config_key(path), key, "{path}");
+        }
+    }
 
     #[test]
     fn expand_path_resolves_relative_segments_without_filesystem_canonicalization() {
