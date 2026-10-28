@@ -2,10 +2,10 @@
 //!
 //! Maps to: the `String(n)` JS performs when a parsed number is written back
 //! out — the path CC's tools hit whenever a numeric value is re-emitted into a
-//! transcript, an API payload, or an error string. Delegates the digit work to
-//! `ryu-js` (the ECMAScript-correct shortest-round-trip formatter) and adds the
-//! two rules ryu-js does not own: `-0 → "0"` (JS has no negative-zero string)
-//! and the `1e21` threshold where JS switches to exponent form.
+//! transcript, an API payload, or an error string. Delegates to `ryu-js`, the
+//! ECMAScript `Number::toString` formatter: shortest round-trip digits, `-0 →
+//! "0"` (JS has no negative-zero string), and exponent form below 1e-6 and
+//! from 1e21.
 //!
 //! Single funnel: the crate already calls `ryu_js::Buffer::format` in several
 //! places (`read_file_in_range.rs`, `file.rs`, `mcp_validation.rs`) — each
@@ -14,9 +14,8 @@
 
 /// Maps to: ECMAScript `Number::toString()` for a finite f64.
 ///
-/// `ryu_js::Buffer::format` already produces the shortest round-trip digits
-/// and the exponent form past the 1e21 threshold; what it does not do is the
-/// sign rule — JS stringifies `-0` as `"0"`.
+/// `ryu_js::Buffer::format` already writes `-0` as `"0"`; the zero guard
+/// below states that rule here instead of leaving it to the formatter.
 pub fn javascript_number_to_string(value: f64) -> String {
     if value == 0.0 {
         // Covers both 0.0 and -0.0 (`0.0 == -0.0` in IEEE), matching JS.

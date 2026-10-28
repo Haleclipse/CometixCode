@@ -432,11 +432,7 @@ async fn load_mcp_servers_from_file(
         }
         let data = parsed
             .get("mcpServers")
-            .filter(|value| {
-                !matches!(value, Value::Null | Value::Bool(false))
-                    && value.as_str() != Some("")
-                    && value.as_f64() != Some(0.0)
-            })
+            .filter(|value| crate::utils::zod::js_to_boolean(value))
             .unwrap_or(&parsed);
         // Object.entries boxes arrays/strings, whereas Rust's as_object only
         // accepts maps. Keep this representation projection at the source call.

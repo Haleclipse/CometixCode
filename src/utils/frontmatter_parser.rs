@@ -6,7 +6,8 @@
 //! description fallback. Broader skill/command helpers remain in their
 //! dedicated future slices.
 
-use crate::utils::string_utils::{JS_WHITESPACE_CLASS, js_parse_int};
+use crate::utils::string_utils::{JS_WHITESPACE_CLASS, JsTrim, js_parse_int};
+use crate::utils::zod::js_string;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -270,11 +271,11 @@ pub fn coerce_description_to_string(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::Null => None,
         Value::String(value) => {
-            let trimmed = value.trim();
+            let trimmed = value.js_trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         }
-        Value::Number(value) => Some(value.to_string()),
-        Value::Bool(value) => Some(value.to_string()),
+        // `String(value)`: `1.0` is "1".
+        value @ (Value::Number(_) | Value::Bool(_)) => Some(js_string(value)),
         Value::Array(_) | Value::Object(_) => None,
     }
 }
@@ -291,12 +292,8 @@ pub fn parse_shell_frontmatter(value: Option<&Value>, _source: &str) -> Option<F
     if value.is_null() {
         return None;
     }
-    let normalized = match value {
-        Value::String(value) => value.trim().to_ascii_lowercase(),
-        Value::Number(value) => value.to_string().trim().to_ascii_lowercase(),
-        Value::Bool(value) => value.to_string().trim().to_ascii_lowercase(),
-        Value::Null | Value::Array(_) | Value::Object(_) => String::new(),
-    };
+    // `String(value).trim().toLowerCase()`: `[powershell]` is "powershell".
+    let normalized = js_string(value).js_trim().to_lowercase();
     match normalized.as_str() {
         "" => None,
         "bash" => Some(FrontmatterShell::Bash),
@@ -496,6 +493,31 @@ mod tests {
             None
         );
         assert_eq!(parse_shell_frontmatter(None, "skill"), None);
+    }
+
+    /// `String(value)` on the parsed YAML scalar or array, as CC's frontmatter
+    /// YAML gives it in Node 24 and Bun.
+    #[test]
+    fn description_and_shell_go_through_ecmascript_string() {
+        for (yaml, expected) in [
+            ("1.0", "1"),
+            ("0.000001", "0.000001"),
+            ("1e16", "10000000000000000"),
+            ("-0.0", "0"),
+            ("true", "true"),
+        ] {
+            let parsed = parse_frontmatter(&format!("---\ndescription: {yaml}\n---\nBody"));
+            assert_eq!(
+                coerce_description_to_string(parsed.frontmatter.get("description")).as_deref(),
+                Some(expected),
+                "{yaml}"
+            );
+        }
+        let parsed = parse_frontmatter("---\nshell: [PowerShell]\n---\nBody");
+        assert_eq!(
+            parse_shell_frontmatter(parsed.frontmatter.get("shell"), "skill"),
+            Some(FrontmatterShell::PowerShell)
+        );
     }
 }
 

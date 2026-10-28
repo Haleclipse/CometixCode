@@ -1,6 +1,7 @@
 //! Maps to: CC `utils/notebook.ts`.
 
 use crate::utils::string_utils::{is_js_whitespace, js_parse_int};
+use crate::utils::zod::{js_string, js_to_boolean};
 use serde_json::Value;
 
 /// Maps to: CC `utils/notebook.ts:217-224#parseCellId`. The result is the JS
@@ -47,42 +48,9 @@ pub struct NotebookCellSourceOutput {
     pub image: Option<Value>,
 }
 
-fn javascript_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value
-            .as_f64()
-            .is_some_and(|value| value != 0.0 && !value.is_nan()),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
-    }
-}
-
-fn javascript_to_string(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Number(value) => value
-            .as_f64()
-            .map(|value| ryu_js::Buffer::new().format(value).to_string())
-            .unwrap_or_else(|| value.to_string()),
-        Value::String(value) => value.clone(),
-        Value::Array(values) => values
-            .iter()
-            .map(|value| match value {
-                Value::Null => String::new(),
-                value => javascript_to_string(value),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        Value::Object(_) => "[object Object]".to_string(),
-    }
-}
-
 fn javascript_optional_to_string(value: Option<&Value>) -> String {
     value
-        .map(javascript_to_string)
+        .map(js_string)
         .unwrap_or_else(|| "undefined".to_string())
 }
 
@@ -95,7 +63,7 @@ fn joined_array(values: &[Value], separator: &str) -> String {
         .iter()
         .map(|value| match value {
             Value::Null => String::new(),
-            value => javascript_to_string(value),
+            value => js_string(value),
         })
         .collect::<Vec<_>>()
         .join(separator)
@@ -103,7 +71,7 @@ fn joined_array(values: &[Value], separator: &str) -> String {
 
 /// Maps to: CC `utils/notebook.ts#processOutputText`.
 fn process_output_text(text: Option<&Value>) -> Result<Value, String> {
-    let Some(text) = text.filter(|value| javascript_truthy(value)) else {
+    let Some(text) = text.filter(|value| js_to_boolean(value)) else {
         return Ok(Value::String(String::new()));
     };
     let raw = match text {
@@ -158,7 +126,7 @@ fn process_output(output: &Value) -> Result<Option<NotebookCellSourceOutput>, St
             let text = data.and_then(|data| property(data, "text/plain"));
             let image = match data {
                 None => None,
-                Some(data) if !javascript_truthy(data) => Some(data.clone()),
+                Some(data) if !js_to_boolean(data) => Some(data.clone()),
                 Some(data) => extract_image(data),
             };
             Some(NotebookCellSourceOutput {
@@ -237,7 +205,7 @@ fn has_truthy_length(value: &Value) -> bool {
     match value {
         Value::String(value) => !value.is_empty(),
         Value::Array(values) => !values.is_empty(),
-        Value::Object(object) => object.get("length").is_some_and(javascript_truthy),
+        Value::Object(object) => object.get("length").is_some_and(js_to_boolean),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
@@ -261,7 +229,7 @@ fn process_cell(
     let execution_count = is_code
         .then(|| property(cell, "execution_count"))
         .flatten()
-        .filter(|value| javascript_truthy(value))
+        .filter(|value| js_to_boolean(value))
         .cloned();
     let cell_id = property(cell, "id")
         .filter(|value| !value.is_null())
@@ -410,7 +378,7 @@ pub fn map_notebook_cells_to_tool_result(
                 javascript_optional_to_string(cell.language.as_ref())
             ));
         }
-        let cell_id = javascript_to_string(&cell.cell_id);
+        let cell_id = js_string(&cell.cell_id);
         push_text(
             &mut blocks,
             format!(
@@ -423,14 +391,10 @@ pub fn map_notebook_cells_to_tool_result(
                 let output = output.as_ref().ok_or_else(|| {
                     "Cannot read properties of undefined (reading 'text')".to_string()
                 })?;
-                if let Some(text) = output.text.as_ref().filter(|text| javascript_truthy(text)) {
-                    push_text(&mut blocks, format!("\n{}", javascript_to_string(text)));
+                if let Some(text) = output.text.as_ref().filter(|text| js_to_boolean(text)) {
+                    push_text(&mut blocks, format!("\n{}", js_string(text)));
                 }
-                if let Some(image) = output
-                    .image
-                    .as_ref()
-                    .filter(|image| javascript_truthy(image))
-                {
+                if let Some(image) = output.image.as_ref().filter(|image| js_to_boolean(image)) {
                     let image_data = property(image, "image_data")
                         .cloned()
                         .unwrap_or(Value::Null);

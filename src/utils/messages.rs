@@ -804,13 +804,9 @@ pub fn is_tool_use_result_message(message: &Value) -> bool {
             .and_then(|block| block.get("type"))
             .and_then(Value::as_str)
             == Some("tool_result")
-            || match message.get("toolUseResult") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(value)) => *value,
-                Some(Value::Number(value)) => value.as_f64().is_some_and(|value| value != 0.0),
-                Some(Value::String(value)) => !value.is_empty(),
-                Some(Value::Array(_) | Value::Object(_)) => true,
-            })
+            || message
+                .get("toolUseResult")
+                .is_some_and(crate::utils::zod::js_to_boolean))
 }
 
 /// Maps to: CC `utils/messages.ts:435-458` `createAssistantAPIErrorMessage`.

@@ -156,13 +156,7 @@ pub fn create_fork(custom_title: Option<String>) -> Result<ForkResult, String> {
             is_transcript_message(entry)
                 && !entry
                     .get("isSidechain")
-                    .is_some_and(|sidechain| match sidechain {
-                        Value::Null => false,
-                        Value::Bool(value) => *value,
-                        Value::Number(value) => value.as_f64() != Some(0.0),
-                        Value::String(value) => !value.is_empty(),
-                        Value::Array(_) | Value::Object(_) => true,
-                    })
+                    .is_some_and(crate::utils::zod::js_to_boolean)
         })
         .collect::<Vec<_>>();
     let content_replacement_records = entries

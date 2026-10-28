@@ -102,17 +102,8 @@ pub fn get_api_context_management(
         });
     // The values go into the request body as `JSON.stringify` writes the
     // Numbers: NaN and the infinities as null, integers without a fraction.
-    let json_number = |value: f64| -> serde_json::Value {
-        if !value.is_finite() {
-            serde_json::Value::Null
-        } else if value.abs() < 9_223_372_036_854_775_807.0 {
-            serde_json::Value::from(value as i64)
-        } else {
-            serde_json::Value::from(value)
-        }
-    };
-    let clear_at_least = json_number(trigger_threshold - keep_target);
-    let trigger_threshold = json_number(trigger_threshold);
+    let clear_at_least = crate::utils::zod::js_number_to_json(trigger_threshold - keep_target);
+    let trigger_threshold = crate::utils::zod::js_number_to_json(trigger_threshold);
 
     if use_clear_tool_results {
         edits.push(serde_json::json!({

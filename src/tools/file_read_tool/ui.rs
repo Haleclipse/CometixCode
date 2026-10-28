@@ -6,56 +6,11 @@ use crate::components::messages::user_tool_result_message::utils::{
 use crate::types::message::{ReadResultKind, ToolResultStatus};
 use crate::utils::file::get_display_path;
 use crate::utils::format::format_file_size;
-use crate::utils::string_utils::js_string_to_number;
+// The JavaScript operators CC `tools/FileReadTool/UI.tsx:35-71`
+// `renderToolUseMessage` writes inline on input values (`String`, `+`,
+// truthiness) are the zod carrier's JS conversions.
+use crate::utils::zod::{js_string, js_to_boolean, js_to_number};
 use std::path::{Path, PathBuf};
-
-// Mechanical serde_json carriers for the JavaScript operators written inline
-// in CC `tools/FileReadTool/UI.tsx:35-71` `renderToolUseMessage`. They remain
-// in the UI owner and carry no Read call policy. ECMAScript Number
-// stringification delegates directly to `ryu-js`.
-fn javascript_to_string(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "null".to_string(),
-        serde_json::Value::Bool(value) => value.to_string(),
-        serde_json::Value::Number(value) => value
-            .as_f64()
-            .map(|value| ryu_js::Buffer::new().format(value).to_string())
-            .unwrap_or_else(|| value.to_string()),
-        serde_json::Value::String(value) => value.clone(),
-        serde_json::Value::Array(values) => values
-            .iter()
-            .map(|value| match value {
-                serde_json::Value::Null => String::new(),
-                other => javascript_to_string(other),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        serde_json::Value::Object(_) => "[object Object]".to_string(),
-    }
-}
-
-fn javascript_to_number(value: &serde_json::Value) -> f64 {
-    match value {
-        serde_json::Value::Null => 0.0,
-        serde_json::Value::Bool(value) => f64::from(u8::from(*value)),
-        serde_json::Value::Number(value) => value.as_f64().unwrap_or(f64::NAN),
-        serde_json::Value::String(value) => js_string_to_number(value),
-        serde_json::Value::Array(_) => js_string_to_number(&javascript_to_string(value)),
-        serde_json::Value::Object(_) => f64::NAN,
-    }
-}
-
-fn javascript_truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(value) => *value,
-        serde_json::Value::Number(value) => value
-            .as_f64()
-            .is_some_and(|value| value != 0.0 && !value.is_nan()),
-        serde_json::Value::String(value) => !value.is_empty(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
-    }
-}
 
 /// Maps to: CC `tools/FileReadTool/UI.tsx#userFacingName`.
 pub fn user_facing_name(input: Option<&serde_json::Value>) -> String {
@@ -111,21 +66,18 @@ pub fn render_tool_use_message(input: &serde_json::Value, verbose: bool) -> Opti
     } else {
         get_display_path(file_path)
     };
-    if let Some(pages) = input.get("pages").filter(|pages| javascript_truthy(pages)) {
-        return Some(format!(
-            "{display_path} · pages {}",
-            javascript_to_string(pages)
-        ));
+    if let Some(pages) = input.get("pages").filter(|pages| js_to_boolean(pages)) {
+        return Some(format!("{display_path} · pages {}", js_string(pages)));
     }
     let offset = input.get("offset");
     let limit = input.get("limit");
-    if verbose && (offset.is_some_and(javascript_truthy) || limit.is_some_and(javascript_truthy)) {
+    if verbose && (offset.is_some_and(js_to_boolean) || limit.is_some_and(js_to_boolean)) {
         let default_start = serde_json::json!(1);
         let start_line = match offset {
             None | Some(serde_json::Value::Null) => &default_start,
             Some(offset) => offset,
         };
-        let line_range = match limit.filter(|limit| javascript_truthy(limit)) {
+        let line_range = match limit.filter(|limit| js_to_boolean(limit)) {
             Some(limit) => {
                 // CC evaluates `startLine + limit - 1`: `+` may concatenate
                 // after ToPrimitive, then `-` coerces that result to Number.
@@ -141,21 +93,21 @@ pub fn render_tool_use_message(input: &serde_json::Value, verbose: bool) -> Opti
                         | serde_json::Value::Object(_)
                 );
                 let sum = if string_addition {
-                    js_string_to_number(&format!(
+                    crate::utils::string_utils::js_string_to_number(&format!(
                         "{}{}",
-                        javascript_to_string(start_line),
-                        javascript_to_string(limit)
+                        js_string(start_line),
+                        js_string(limit)
                     ))
                 } else {
-                    javascript_to_number(start_line) + javascript_to_number(limit)
+                    js_to_number(start_line) + js_to_number(limit)
                 };
                 format!(
                     "lines {}-{}",
-                    javascript_to_string(start_line),
+                    js_string(start_line),
                     ryu_js::Buffer::new().format(sum - 1.0).to_string()
                 )
             }
-            None => format!("from line {}", javascript_to_string(start_line)),
+            None => format!("from line {}", js_string(start_line)),
         };
         return Some(format!("{display_path} · {line_range}"));
     }

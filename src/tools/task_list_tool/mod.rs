@@ -54,7 +54,7 @@ pub(crate) fn task_list_output() -> TaskListOutput {
                 .metadata
                 .as_ref()
                 .and_then(|meta| meta.get("_internal"));
-            !internal.is_some_and(json_truthy)
+            !internal.is_some_and(crate::utils::zod::js_to_boolean)
         })
         .collect::<Vec<_>>();
     let completed_ids = all_tasks
@@ -77,19 +77,6 @@ pub(crate) fn task_list_output() -> TaskListOutput {
                     .collect(),
             })
             .collect(),
-    }
-}
-
-/// JS truthiness for a JSON value — `false`, `0`, `''`, and `null` are falsy,
-/// everything else (objects, arrays, non-empty strings, non-zero numbers) is
-/// truthy.
-fn json_truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(bool) => *bool,
-        serde_json::Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
-        serde_json::Value::String(string) => !string.is_empty(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
     }
 }
 

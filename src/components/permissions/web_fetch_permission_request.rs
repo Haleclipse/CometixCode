@@ -103,18 +103,7 @@ pub fn web_fetch_input_to_permission_rule_content(input: &serde_json::Value) -> 
         .and_then(serde_json::Value::as_str)
         .and_then(crate::tools::web_fetch_tool::preapproved::parse_web_fetch_url_host_path)
         .map(|(hostname, _)| format!("domain:{hostname}"))
-        .unwrap_or_else(|| format!("input:{}", js_like_to_string(input)))
-}
-
-fn js_like_to_string(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(value) => value.clone(),
-        serde_json::Value::Number(value) => value.to_string(),
-        serde_json::Value::Bool(value) => value.to_string(),
-        serde_json::Value::Null => "null".to_string(),
-        serde_json::Value::Array(_) => "".to_string(),
-        serde_json::Value::Object(_) => "[object Object]".to_string(),
-    }
+        .unwrap_or_else(|| format!("input:{}", crate::utils::zod::js_string(input)))
 }
 
 /// Maps to: CC `WebFetchPermissionRequest.tsx:38`

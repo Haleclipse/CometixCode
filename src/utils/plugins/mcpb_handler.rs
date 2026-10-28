@@ -161,22 +161,11 @@ pub fn save_mcp_server_user_config(
                 .and_then(Value::as_bool)
                 == Some(true)
             {
-                // Source String(value) for the supported user-config scalar/array domain.
-                let text = match value {
-                    Value::String(s) => s.clone(),
-                    Value::Array(a) => a
-                        .iter()
-                        .map(|v| {
-                            v.as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| v.to_string())
-                        })
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    Value::Object(_) => "[object Object]".into(),
-                    other => other.to_string(),
-                };
-                sensitive.insert(key.clone(), Value::String(text));
+                // CC `mcpbHandler.ts:205` `String(value)`.
+                sensitive.insert(
+                    key.clone(),
+                    Value::String(crate::utils::zod::js_string(value)),
+                );
             } else {
                 non_sensitive.insert(key.clone(), value.clone());
             }
@@ -867,10 +856,12 @@ async fn generate_mcp_config(
         "linux"
     };
     if let Some(overrides) = base["platform_overrides"].get(platform) {
+        // `platformConfig.command || result.command` (npm
+        // `@anthropic-ai/mcpb` `dist/shared/config.js:81-83`).
         for key in ["command", "args", "env"] {
             if let Some(value) = overrides
                 .get(key)
-                .filter(|v| !v.is_null() && v.as_str() != Some("") && **v != Value::Bool(false))
+                .filter(|v| crate::utils::zod::js_to_boolean(v))
             {
                 result[key] = value.clone();
             }

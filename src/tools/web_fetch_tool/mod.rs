@@ -43,7 +43,7 @@ fn web_fetch_tool_input_to_permission_rule_content(input: &serde_json::Value) ->
         .and_then(|value| value.as_str())
         .and_then(preapproved::parse_web_fetch_url_host_path)
         .map(|(hostname, _)| format!("domain:{hostname}"))
-        .unwrap_or_else(|| "input:[object Object]".to_string())
+        .unwrap_or_else(|| format!("input:{}", crate::utils::zod::js_string(input)))
 }
 
 pub fn web_fetch_tool_schema() -> crate::types::tools::Tool {

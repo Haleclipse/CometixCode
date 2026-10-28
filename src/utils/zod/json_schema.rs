@@ -5,8 +5,7 @@
 //! zod v4 (`fixtures.json`), not from the JSON Schema spec or from schemars'
 //! habits. Every shape decision below cites the fixture that pins it.
 
-use super::error::bound_to_json;
-use super::schema::Schema;
+use super::schema::{Schema, js_number_to_json};
 use serde_json::{Map, Value, json};
 
 /// The draft marker zod/v4 writes as the first key of every top-level
@@ -175,10 +174,10 @@ fn project(schema: &Schema) -> Value {
             // `maximum` and override any safe-int bound (oracle: TaskOutputTool's
             // `timeout`, which is `.min(0).max(600000)`).
             if let Some(n) = min {
-                obj.insert("minimum".into(), bound_to_json(*n));
+                obj.insert("minimum".into(), js_number_to_json(*n));
             }
             if let Some(n) = max {
-                obj.insert("maximum".into(), bound_to_json(*n));
+                obj.insert("maximum".into(), js_number_to_json(*n));
             }
             Value::Object(obj)
         }

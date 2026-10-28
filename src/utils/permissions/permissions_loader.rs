@@ -208,13 +208,15 @@ pub fn add_permission_rules_to_settings(
             PermissionBehavior::Deny => "deny",
             PermissionBehavior::Ask => "ask",
         };
-        let existing = match settings.get("permissions").and_then(|value| value.get(key)) {
+        let existing = match settings
+            .get("permissions")
+            .and_then(|value| value.get(key))
+            .filter(|value| crate::utils::zod::js_to_boolean(value))
+        {
             // CC :260-261: `existingPermissions[ruleBehavior] || []` admits
             // every JSON falsy value, including malformed false/0/"" from the
             // lenient branch. Truthy non-arrays still enter the caught error.
-            None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => Vec::new(),
-            Some(serde_json::Value::Number(number)) if number.as_f64() == Some(0.0) => Vec::new(),
-            Some(serde_json::Value::String(value)) if value.is_empty() => Vec::new(),
+            None => Vec::new(),
             Some(value) => value
                 .as_array()
                 .ok_or_else(|| anyhow::anyhow!("permissions.{key} must be an array"))?

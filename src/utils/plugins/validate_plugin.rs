@@ -12,7 +12,7 @@ use crate::utils::{
     slow_operations::json_parse,
     string_utils::JsTrim,
     yaml::parse_yaml,
-    zod::{self, PathSegment, ZodError},
+    zod::{self, PathSegment, ZodError, js_to_boolean},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -92,18 +92,6 @@ fn resolve_path(path: &str) -> std::io::Result<PathBuf> {
     }
     Ok(result)
 }
-// L1: JS truthiness of the existing JSON carrier, used only where the source
-// explicitly branches on a parsed property (empty arrays/objects are true).
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(v)) => *v,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(_) | Value::Object(_)) => true,
-    }
-}
-
 /// Maps to: CC `validatePlugin.ts:54-70#detectManifestType`.
 fn detect_manifest_type(file_path: &str) -> Option<ValidationFileType> {
     let path = Path::new(file_path);
@@ -225,7 +213,7 @@ pub async fn validate_plugin_manifest(file_path: &str) -> anyhow::Result<Validat
     };
     if let Some(obj) = parsed.as_object() {
         for field in ["commands", "agents", "skills"] {
-            if truthy(obj.get(field)) {
+            if obj.get(field).is_some_and(js_to_boolean) {
                 if let Some(value) = obj.get(field) {
                     let values = value
                         .as_array()
@@ -279,7 +267,7 @@ pub async fn validate_plugin_manifest(file_path: &str) -> anyhow::Result<Validat
                     "No author information provided. Consider adding author details for plugin attribution",
                 ),
             ] {
-                if !truthy(manifest.get(field)) {
+                if !manifest.get(field).is_some_and(js_to_boolean) {
                     warnings.push(ValidationWarning {
                         path: field.into(),
                         message: message.into(),
@@ -446,11 +434,11 @@ pub async fn validate_marketplace_manifest(file_path: &str) -> anyhow::Result<Va
                     warnings.push(ValidationWarning{path:format!("plugins[{i}].version"),message:format!("Entry declares version \"{version}\" but {source}/.claude-plugin/plugin.json says \"{manifest_version}\". At install time, plugin.json wins (calculatePluginVersion precedence) — the entry version is silently ignored. Update this entry to \"{manifest_version}\" to match.")});
                 }
             }
-            if !truthy(
-                marketplace
-                    .get("metadata")
-                    .and_then(|v| v.get("description")),
-            ) {
+            if !marketplace
+                .get("metadata")
+                .and_then(|v| v.get("description"))
+                .is_some_and(js_to_boolean)
+            {
                 warnings.push(ValidationWarning{path:"metadata.description".into(),message:"No marketplace description provided. Adding a description helps users understand what this marketplace offers".into()});
             }
         }

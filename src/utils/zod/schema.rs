@@ -654,10 +654,181 @@ fn js_string_element(value: &serde_json::Value, nested_array_element: bool) -> S
     }
 }
 
+/// Maps to: the ECMAScript `Boolean(value)` / `!!value` conversion
+/// (ToBoolean) of a JSON value, the truthiness every `if (value)`, `value ?`,
+/// `value &&` and `!value` on a parsed JSON value reads: `null`, `false`, `0`,
+/// `-0` and `""` are false, every array and object (empty ones too) is true.
+/// JSON holds no `undefined` or NaN; an absent key is the caller's `None`.
+pub fn js_to_boolean(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(value) => *value,
+        serde_json::Value::Number(number) => number
+            .as_f64()
+            .is_some_and(|number| number != 0.0 && !number.is_nan()),
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
+    }
+}
+
+/// Maps to: the ECMAScript `Number(value)` / unary `+value` conversion
+/// (ToNumber) of a JSON value: `null` is 0, a boolean 0 or 1, a string as
+/// [`crate::utils::string_utils::js_string_to_number`] reads it, and an array
+/// or object its [`js_string`] read the same way (`[]` and `[null]` are 0,
+/// `[5]` 5, `[1,2]` and every object NaN).
+pub fn js_to_number(value: &serde_json::Value) -> f64 {
+    match value {
+        serde_json::Value::Null => 0.0,
+        serde_json::Value::Bool(value) => f64::from(u8::from(*value)),
+        serde_json::Value::Number(number) => number.as_f64().unwrap_or(f64::NAN),
+        serde_json::Value::String(text) => crate::utils::string_utils::js_string_to_number(text),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            crate::utils::string_utils::js_string_to_number(&js_string(value))
+        }
+    }
+}
+
+/// Maps to: how `JSON.stringify` writes a JS Number: NaN and ±Infinity become
+/// `null`, and a finite number is written as `Number::toString` writes it.
+///
+/// The value is always the same Number. `Number::toString`'s text is kept when
+/// serde reads it back to that Number, which every integer inside `i64`/`u64`
+/// does (`2`, where serde writes an `f64` as `2.0`; `-0` is `0`). Otherwise the
+/// `f64` itself is stored: serde's default float parser can land one ULP off
+/// (`0.24116775184020978` reads back as `…975`). serde writes the same digits
+/// as JS but switches notation at different magnitudes, so three ranges are
+/// spelled differently while holding the same Number: `[1e-6, 1e-5)` (`1e-6`
+/// against `0.000001`), and integers short of 1e21 whose digits fit neither
+/// `u64` nor `i64` — from 2^64 up and from -2^63 down (`1e+20` against
+/// `100000000000000000000`, `-1e+19` against `-10000000000000000000`).
+/// Above 2^53 an integer is stored as JS's digits, so `as_u64` reads
+/// `1152921504606847000` for 2^60; `as_f64` reads the Number itself.
+pub fn js_number_to_json(value: f64) -> serde_json::Value {
+    if !value.is_finite() {
+        return serde_json::Value::Null;
+    }
+    match serde_json::from_str::<serde_json::Value>(
+        &crate::utils::zod::javascript_number_to_string(value),
+    ) {
+        Ok(json) if json.as_f64() == Some(value) => json,
+        _ => serde_json::Number::from_f64(value)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+    }
+}
+
 #[cfg(test)]
 mod js_string_tests {
-    use super::js_string;
+    use super::{js_number_to_json, js_string, js_to_boolean, js_to_number};
     use serde_json::json;
+
+    /// Expected values from `Boolean(v)`, `Number(v)` and `JSON.stringify`
+    /// under Node 24 and Bun (identical).
+    #[test]
+    fn matches_ecmascript_boolean_number_and_json_number() {
+        let values = [
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-0.0),
+            json!(1),
+            json!(0.5),
+            json!(""),
+            json!("0"),
+            json!(" "),
+            json!("x"),
+            json!([]),
+            json!([0]),
+            json!([5]),
+            json!([" 5 "]),
+            json!([[3]]),
+            json!([1, 2]),
+            json!([null]),
+            json!({}),
+            json!({"a": 1}),
+        ];
+        assert_eq!(
+            values.iter().map(js_to_boolean).collect::<Vec<_>>(),
+            [
+                false, true, false, false, false, true, true, false, true, true, true, true, true,
+                true, true, true, true, true, true, true
+            ]
+        );
+        let numbers = values.iter().map(js_to_number).collect::<Vec<_>>();
+        let expected = [
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            -0.0,
+            1.0,
+            0.5,
+            0.0,
+            0.0,
+            0.0,
+            f64::NAN,
+            0.0,
+            0.0,
+            5.0,
+            5.0,
+            3.0,
+            f64::NAN,
+            0.0,
+            f64::NAN,
+            f64::NAN,
+        ];
+        for (index, (number, expected)) in numbers.iter().zip(expected).enumerate() {
+            assert!(
+                (number.is_nan() && expected.is_nan())
+                    || (*number == expected
+                        && number.is_sign_negative() == expected.is_sign_negative()),
+                "{index}: {number} against {expected}"
+            );
+        }
+        let stringify = |value: f64| serde_json::to_string(&js_number_to_json(value)).unwrap();
+        assert_eq!(stringify(2.0), "2");
+        assert_eq!(stringify(-0.0), "0");
+        assert_eq!(stringify(0.1), "0.1");
+        assert_eq!(stringify(1.5), "1.5");
+        assert_eq!(stringify(f64::NAN), "null");
+        assert_eq!(stringify(f64::INFINITY), "null");
+        assert_eq!(stringify(f64::NEG_INFINITY), "null");
+        assert_eq!(stringify(9_007_199_254_740_992.0), "9007199254740992");
+        assert_eq!(stringify(2f64.powi(60)), "1152921504606847000");
+        assert_eq!(stringify(1e-7), "1e-7");
+        assert_eq!(stringify(1e21), "1e+21");
+        assert_eq!(stringify(1.5e300), "1.5e+300");
+        // `JSON.stringify` in Node 24 and Bun. The first group's text serde's
+        // default parser reads back one ULP off; the Number must not move.
+        for (value, written) in [
+            (0.24116775184020978, "0.24116775184020978"),
+            (1.7552369912766375, "1.7552369912766375"),
+            (184631887.55166838, "184631887.55166838"),
+            (960434068659514.5, "960434068659514.5"),
+            (1e-30, "1e-30"),
+            (1.7976931348623155e308, "1.7976931348623155e+308"),
+            (5e-324, "5e-324"),
+            (0.1 + 0.2, "0.30000000000000004"),
+        ] {
+            assert_eq!(js_number_to_json(value).as_f64(), Some(value), "{written}");
+            assert_eq!(stringify(value), written);
+        }
+        // The same Number, spelled where serde's notation switches differ from
+        // JS's (JS writes `100000000000000000000`, `0.000001`, …).
+        for (value, written) in [
+            (1e20, "1e+20"),
+            (2f64.powi(64), "1.8446744073709552e+19"),
+            (123456789012345680000.0, "1.2345678901234568e+20"),
+            (-1e19, "-1e+19"),
+            (-(2f64.powi(63)), "-9.223372036854776e+18"),
+            (0.000001, "1e-6"),
+            (0.0000015, "1.5e-6"),
+        ] {
+            assert_eq!(js_number_to_json(value).as_f64(), Some(value), "{written}");
+            assert_eq!(stringify(value), written);
+        }
+    }
 
     /// Golden values sampled from real `String(v)` in a JS engine (bun). Three
     /// consumers outside zod now depend on these exact strings

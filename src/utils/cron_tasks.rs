@@ -13,6 +13,7 @@ use chrono::{Local, TimeZone, Timelike};
 
 use crate::utils::cron::{compute_next_cron_run, parse_cron_expression};
 use crate::utils::string_utils::js_parse_int;
+use crate::utils::zod::js_to_boolean;
 
 /// Maps to: CC `utils/cronTasks.ts` `CronTask`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,8 +182,8 @@ pub(crate) fn read_cron_tasks() -> Vec<CronTask> {
             prompt: prompt.to_string(),
             created_at,
             last_fired_at: epoch_ms(t.get("lastFiredAt")),
-            recurring: t.get("recurring").is_some_and(javascript_truthy),
-            permanent: t.get("permanent").is_some_and(javascript_truthy),
+            recurring: t.get("recurring").is_some_and(js_to_boolean),
+            permanent: t.get("permanent").is_some_and(js_to_boolean),
             durable: None,
             agent_id: None,
         });
@@ -196,19 +197,6 @@ fn epoch_ms(value: Option<&serde_json::Value>) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_f64().map(|ms| ms as u64))
-}
-
-/// JavaScript truthiness of a parsed JSON value (`t.recurring ? … : …`).
-fn javascript_truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(value) => *value,
-        serde_json::Value::Number(value) => value
-            .as_f64()
-            .is_some_and(|value| value != 0.0 && !value.is_nan()),
-        serde_json::Value::String(value) => !value.is_empty(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
-    }
 }
 
 /// Sync check for whether the cron file has any valid tasks. Used by

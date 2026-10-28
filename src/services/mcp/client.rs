@@ -90,21 +90,13 @@ pub fn mcp_tool_input_to_auto_classifier_input(
     if input.is_empty() {
         return tool_name.to_string();
     }
-    input
-        .iter()
-        .map(|(key, value)| format!("{key}={}", value_to_classifier_string(value)))
+    // `Object.keys` lists integer-like keys first; `String(input[k])` is
+    // ECMAScript ToString, not JSON.
+    crate::utils::process_env::ecmascript_object_entries(input)
+        .into_iter()
+        .map(|(key, value)| format!("{key}={}", crate::utils::zod::js_string(value)))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn value_to_classifier_string(value: &Value) -> String {
-    match value {
-        Value::String(value) => value.clone(),
-        Value::Null => "null".to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Number(value) => value.to_string(),
-        Value::Array(_) | Value::Object(_) => value.to_string(),
-    }
 }
 
 /// Maps to: CC `callMCPTool(...)` `_meta` payload carrying
@@ -4833,6 +4825,16 @@ rl.on('line', line => {
         assert_eq!(
             mcp_tool_input_to_auto_classifier_input(&Map::new(), "create_issue"),
             "create_issue"
+        );
+        // `Object.keys` order and `String(input[k])`, as Node 24 and Bun print
+        // them for the same `JSON.parse` input.
+        let input: Map<String, Value> = serde_json::from_str(
+            r#"{"b":1.0,"2":[1,null,[2,3]],"a":{"x":1},"1":null,"n":1e21,"f":false,"s":"t","z":-0,"e":[],"q":"a b"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mcp_tool_input_to_auto_classifier_input(&input, "create_issue"),
+            "1=null 2=1,,2,3 b=1 a=[object Object] n=1e+21 f=false s=t z=0 e= q=a b"
         );
     }
 

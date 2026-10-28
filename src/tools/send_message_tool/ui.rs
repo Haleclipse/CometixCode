@@ -50,7 +50,9 @@ pub fn parse_result(value: &serde_json::Value) -> Option<SendMessageResultView> 
             .map(ToOwned::to_owned),
         // CC: `'routing' in result && result.routing` — key present and
         // JS-truthy.
-        has_routing: map.get("routing").is_some_and(is_truthy_json),
+        has_routing: map
+            .get("routing")
+            .is_some_and(crate::utils::zod::js_to_boolean),
         has_request_target: map.contains_key("request_id") && map.contains_key("target"),
     })
 }
@@ -87,19 +89,6 @@ fn semantic_bool(value: Option<&serde_json::Value>) -> Option<bool> {
             _ => None,
         },
         _ => None,
-    }
-}
-
-/// JS truthiness: null, false, 0, NaN, and the empty string are falsy.
-fn is_truthy_json(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null | serde_json::Value::Bool(false) => false,
-        serde_json::Value::Bool(true) => true,
-        serde_json::Value::Number(number) => {
-            number.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan())
-        }
-        serde_json::Value::String(text) => !text.is_empty(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
     }
 }
 

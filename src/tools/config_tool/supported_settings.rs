@@ -188,7 +188,7 @@ pub(super) const MODEL_OPTIONS_FALLBACK: &[&str] = &["sonnet", "opus", "haiku"];
 fn validate_model_on_write(
     value: &serde_json::Value,
 ) -> futures::future::BoxFuture<'_, Result<(), String>> {
-    let model = super::setting_value_as_string(value);
+    let model = crate::utils::zod::js_string(value);
     Box::pin(async move { crate::utils::model::validate_model::validate_model(&model).await })
 }
 

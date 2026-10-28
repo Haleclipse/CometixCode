@@ -76,15 +76,6 @@ fn extract_received_from_message(msg: &str) -> Option<&str> {
     (end > 0).then(|| &rest[..end])
 }
 
-/// A numeric bound as CC's `String(minimum)` writes it.
-fn bound_string(value: f64) -> String {
-    if value.fract() == 0.0 {
-        format!("{}", value as i64)
-    } else {
-        format!("{value}")
-    }
-}
-
 /// Maps to: CC `formatZodError(error, filePath)` — one `ValidationError` per
 /// issue, with the special-cased copy for invalid_value / invalid_type /
 /// unrecognized_keys / too_small and the contextual tip lookup.
@@ -116,15 +107,7 @@ fn format_zod_issue(issue: &Issue, file_path: &str) -> ValidationError {
 
     match issue.code {
         IssueCode::InvalidValue => {
-            let values: Vec<String> = issue
-                .values
-                .iter()
-                .flatten()
-                .map(|v| match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .collect();
+            let values: Vec<String> = issue.values.iter().flatten().map(zod::js_string).collect();
             expected_value = Some(values.join(" | "));
             enum_values = Some(values);
         }
@@ -135,7 +118,7 @@ fn format_zod_issue(issue: &Issue, file_path: &str) -> ValidationError {
             invalid_value = received;
         }
         IssueCode::TooSmall => {
-            expected_value = issue.minimum.map(bound_string);
+            expected_value = issue.minimum.map(zod::javascript_number_to_string);
         }
         IssueCode::Custom => {
             if let Some(params) = &issue.params {
@@ -190,11 +173,10 @@ fn format_zod_issue(issue: &Issue, file_path: &str) -> ValidationError {
         }
         IssueCode::TooSmall => {
             if let Some(minimum) = issue.minimum {
-                message = format!(
-                    "Number must be greater than or equal to {}",
-                    bound_string(minimum)
-                );
-                expected = Some(bound_string(minimum));
+                // `${issue.minimum}` / `String(issue.minimum)`.
+                let minimum = zod::javascript_number_to_string(minimum);
+                message = format!("Number must be greater than or equal to {minimum}");
+                expected = Some(minimum);
             }
         }
         _ => {}

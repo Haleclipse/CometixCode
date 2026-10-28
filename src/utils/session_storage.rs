@@ -3389,13 +3389,9 @@ pub fn get_last_session_log(session_id: &str) -> Option<(LoadedSession, Vec<serd
             .iter()
             .filter_map(|uuid| session.messages.get(uuid)),
         |message| {
-            !message.get("isSidechain").is_some_and(|value| match value {
-                serde_json::Value::Null => false,
-                serde_json::Value::Bool(value) => *value,
-                serde_json::Value::Number(value) => value.as_f64() != Some(0.0),
-                serde_json::Value::String(value) => !value.is_empty(),
-                serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
-            })
+            !message
+                .get("isSidechain")
+                .is_some_and(crate::utils::zod::js_to_boolean)
         },
     )?;
     let uuid = last.get("uuid")?.as_str()?;

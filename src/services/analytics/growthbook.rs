@@ -15,6 +15,9 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use crate::utils::process_env::JsTruthy;
+// The Statsig migration helper's `Boolean(value)` (CC
+// `services/analytics/growthbook.ts:809-814,829-835`).
+use crate::utils::zod::js_to_boolean;
 
 #[derive(Default)]
 struct EnvOverridesCache {
@@ -58,18 +61,6 @@ fn get_config_overrides() -> Option<HashMap<String, Value>> {
     crate::utils::config::load_global_config().growth_book_overrides
 }
 
-/// Rust projection of JavaScript `Boolean(value)` used by the Statsig
-/// migration helper at CC `services/analytics/growthbook.ts:809-814,829-835`.
-fn javascript_boolean(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64() != Some(0.0),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
-    }
-}
-
 /// Maps to: CC `services/analytics/growthbook.ts:734-775`
 /// `getFeatureValue_CACHED_MAY_BE_STALE`.
 pub fn get_feature_value_cached_may_be_stale<T>(feature: &str, default_value: T) -> T
@@ -109,10 +100,10 @@ where
 /// Statsig-fallback precedence is preserved exactly.
 pub fn check_statsig_feature_gate_cached_may_be_stale(gate: &str) -> bool {
     if let Some(value) = get_env_overrides().and_then(|overrides| overrides.get(gate).cloned()) {
-        return javascript_boolean(&value);
+        return js_to_boolean(&value);
     }
     if let Some(value) = get_config_overrides().and_then(|overrides| overrides.get(gate).cloned()) {
-        return javascript_boolean(&value);
+        return js_to_boolean(&value);
     }
 
     if crate::services::analytics::config::is_analytics_disabled() {
@@ -125,7 +116,7 @@ pub fn check_statsig_feature_gate_cached_may_be_stale(gate: &str) -> bool {
         .as_ref()
         .and_then(|features| features.get(gate))
     {
-        return javascript_boolean(value);
+        return js_to_boolean(value);
     }
     config
         .cached_statsig_gates
@@ -140,10 +131,10 @@ pub fn check_statsig_feature_gate_cached_may_be_stale(gate: &str) -> bool {
 /// Statsig cache. The shared remote reinitialization runtime remains unavailable.
 pub async fn check_security_restriction_gate(gate: &str) -> bool {
     if let Some(value) = get_env_overrides().and_then(|v| v.get(gate).cloned()) {
-        return javascript_boolean(&value);
+        return js_to_boolean(&value);
     }
     if let Some(value) = get_config_overrides().and_then(|v| v.get(gate).cloned()) {
-        return javascript_boolean(&value);
+        return js_to_boolean(&value);
     }
     if crate::services::analytics::config::is_analytics_disabled() {
         return false;
@@ -160,7 +151,7 @@ pub async fn check_security_restriction_gate(gate: &str) -> bool {
         .cached_growth_book_features
         .as_ref()
         .and_then(|v| v.get(gate))
-        .is_some_and(javascript_boolean)
+        .is_some_and(js_to_boolean)
 }
 
 /// Maps to: CC `growthbook.ts:1136-1141` and `getFeatureValueInternal:672-693`.
@@ -252,23 +243,6 @@ mod tests {
         crate::utils::config::set_test_global_config(Some(cached_config(None, Some(false))));
         assert!(!check_statsig_feature_gate_cached_may_be_stale("gate"));
         reset_test_state();
-    }
-
-    #[test]
-    fn statsig_migration_boolean_coercion_matches_official_javascript_boolean() {
-        for (value, expected) in [
-            (serde_json::json!(false), false),
-            (serde_json::json!(true), true),
-            (serde_json::json!(0), false),
-            (serde_json::json!(1), true),
-            (serde_json::json!(""), false),
-            (serde_json::json!("false"), true),
-            (Value::Null, false),
-            (serde_json::json!([]), true),
-            (serde_json::json!({}), true),
-        ] {
-            assert_eq!(javascript_boolean(&value), expected, "value={value}");
-        }
     }
 
     #[test]

@@ -11,6 +11,9 @@
 //! 2. Each issue carries the fields zod puts on it, in zod's property order,
 //!    because the dump's bytes depend on both.
 
+// A numeric bound as zod writes it: a JS Number, so a whole number is `0`,
+// not `0.0`.
+use super::schema::js_number_to_json;
 use serde_json::{Map, Value, json};
 
 /// Maps to: zod/v4 issue `code`.
@@ -123,7 +126,7 @@ impl Issue {
                 }
                 m.insert("code".into(), json!(self.code.as_str()));
                 if let Some(v) = self.minimum {
-                    m.insert("minimum".into(), bound_to_json(v));
+                    m.insert("minimum".into(), js_number_to_json(v));
                 }
                 if let Some(i) = self.inclusive {
                     m.insert("inclusive".into(), json!(i));
@@ -144,7 +147,7 @@ impl Issue {
             IssueCode::TooBig if self.note.is_some() => {
                 m.insert("code".into(), json!(self.code.as_str()));
                 if let Some(v) = self.maximum {
-                    m.insert("maximum".into(), bound_to_json(v));
+                    m.insert("maximum".into(), js_number_to_json(v));
                 }
                 if let Some(n) = self.note {
                     m.insert("note".into(), json!(n));
@@ -164,7 +167,7 @@ impl Issue {
                 }
                 m.insert("code".into(), json!(self.code.as_str()));
                 if let Some(v) = self.maximum {
-                    m.insert("maximum".into(), bound_to_json(v));
+                    m.insert("maximum".into(), js_number_to_json(v));
                 }
                 if let Some(i) = self.inclusive {
                     m.insert("inclusive".into(), json!(i));
@@ -276,16 +279,6 @@ impl Issue {
             }
         }
         Value::Object(m)
-    }
-}
-
-/// A numeric bound as zod writes it: JS has no int/float split, so a whole
-/// number serialises as `0`, not `0.0`.
-pub(super) fn bound_to_json(value: f64) -> Value {
-    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0 {
-        json!(value as i64)
-    } else {
-        json!(value)
     }
 }
 

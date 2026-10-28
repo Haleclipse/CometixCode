@@ -11,7 +11,7 @@ use crate::components::messages::user_tool_result_message::utils::{
 use crate::components::shell::output_line::linkify_urls_in_text;
 use crate::constants::figures::figures;
 use crate::utils::hyperlink::create_hyperlink;
-use crate::utils::zod::js_string;
+use crate::utils::zod::{js_string, js_to_boolean};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -159,7 +159,7 @@ pub fn render_tool_result_message(
         // outside the declared `string | MCPToolResult` domain, but the Rust
         // carrier is `Value`, so the branch is ported as CC wrote it rather
         // than narrowed to the two members the type admits.
-        value if is_js_falsy(value) => lines.push(ToolRenderLine::new(
+        value if !js_to_boolean(value) => lines.push(ToolRenderLine::new(
             "(No content)",
             ToolRenderTone::Inactive,
         )),
@@ -168,18 +168,6 @@ pub fn render_tool_result_message(
     }
 
     lines
-}
-
-/// JS truthiness for the `!mcpOutput` guard: `null`, `false`, `0`/`-0`, `NaN`
-/// (not representable in `serde_json`) and `''` are falsy.
-fn is_js_falsy(value: &Value) -> bool {
-    match value {
-        Value::Null | Value::Bool(false) => true,
-        Value::Bool(true) => false,
-        Value::Number(number) => number.as_f64().is_none_or(|number| number == 0.0),
-        Value::String(text) => text.is_empty(),
-        Value::Array(_) | Value::Object(_) => false,
-    }
 }
 
 /// Maps to: CC `tools/MCPTool/UI.tsx:217-256` `MCPTextOutput`.

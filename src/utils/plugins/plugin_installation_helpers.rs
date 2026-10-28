@@ -1,6 +1,7 @@
 //! Maps to: CC `utils/plugins/pluginInstallationHelpers.ts`.
 //! Shared canonical installation chain for CLI, panel, and hint callbacks.
 use crate::utils::settings::constants::SettingSource;
+use crate::utils::zod::js_to_boolean;
 use anyhow::bail;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -275,20 +276,14 @@ pub async fn install_resolved_plugin(
     if super::plugin_policy::is_plugin_blocked_by_policy(plugin_id) {
         return Ok(BlockedByPolicy { plugin_name: name });
     }
-    let has_location = |location: Option<&Value>| match location {
-        None | Some(Value::Null | Value::Bool(false)) => false,
-        Some(Value::String(value)) => !value.is_empty(),
-        Some(Value::Number(value)) => value.as_f64().is_some_and(|v| v != 0.0),
-        Some(_) => true,
-    };
     if super::schemas::is_local_plugin_source(&entry["source"])
-        && !has_location(marketplace_install_location)
+        && !marketplace_install_location.is_some_and(js_to_boolean)
     {
         return Ok(LocalSourceNoLocation { plugin_name: name });
     }
     let dep_info =
         std::sync::Mutex::new(std::collections::HashMap::<String, (Value, Option<Value>)>::new());
-    if has_location(marketplace_install_location) {
+    if marketplace_install_location.is_some_and(js_to_boolean) {
         dep_info.lock().unwrap().insert(
             plugin_id.into(),
             (entry.clone(), marketplace_install_location.cloned()),
@@ -377,7 +372,7 @@ pub async fn install_resolved_plugin(
             let location = get_plugin_by_id(id)
                 .await
                 .and_then(|info| info.marketplace_install_location);
-            if has_location(location.as_ref()) {
+            if location.as_ref().is_some_and(js_to_boolean) {
                 found = Some((entry.clone(), location));
             }
         }

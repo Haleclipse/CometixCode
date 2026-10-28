@@ -997,8 +997,7 @@ async fn handle_control_request(
             if let Some(model) = incoming.get("model") {
                 crate::bootstrap::state::set_main_loop_model_override(match model {
                     serde_json::Value::Null => None,
-                    serde_json::Value::String(model) => Some(Some(model.clone())),
-                    other => Some(Some(other.to_string())),
+                    other => Some(Some(crate::utils::zod::js_string(other))),
                 });
             }
             // `:3745-3752`: only a switch sets `activeUserSpecifiedModel`, to

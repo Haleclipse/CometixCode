@@ -260,11 +260,10 @@ fn create_plugin_command(
     }
     // CC calls modelInput.trim() for a truthy model; malformed YAML values
     // throw into this function's catch instead of silently inheriting a model.
-    if frontmatter.get("model").is_some_and(|value| match value {
-        Value::Null | Value::Bool(false) | Value::String(_) => false,
-        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
-        _ => true,
-    }) {
+    if frontmatter
+        .get("model")
+        .is_some_and(|value| crate::utils::zod::js_to_boolean(value) && !value.is_string())
+    {
         error(format!(
             "Failed to create command from {}: modelInput.trim is not a function",
             file.file_path.display()

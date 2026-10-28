@@ -310,7 +310,7 @@ pub fn get_agent_definitions_with_overrides(cwd: &Path) -> AgentDefinitionsResul
             None if markdown_file
                 .frontmatter
                 .get("name")
-                .is_some_and(frontmatter_value_truthy) =>
+                .is_some_and(crate::utils::zod::js_to_boolean) =>
             {
                 failed_files.push(FailedAgentFile {
                     path: markdown_file.file_path,
@@ -833,17 +833,6 @@ fn parse_error_for_frontmatter(
         return "Missing required \"description\" field in frontmatter".to_string();
     }
     "Unknown parsing error".to_string()
-}
-
-/// JS truthiness over a frontmatter YAML value (CC `!frontmatter['name']`).
-fn frontmatter_value_truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(b) => *b,
-        serde_json::Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
-        serde_json::Value::String(s) => !s.is_empty(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
-    }
 }
 
 fn parse_model_json_value(value: &serde_json::Value) -> Option<String> {

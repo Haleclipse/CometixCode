@@ -294,7 +294,8 @@ fn parse_tool_list_string(value: Option<&serde_json::Value>) -> Option<Vec<Strin
     if value.is_null() {
         return None;
     }
-    if value == &serde_json::Value::Bool(false) || value.as_str().is_some_and(str::is_empty) {
+    // `if (!toolsValue) return []`.
+    if !crate::utils::zod::js_to_boolean(value) {
         return Some(Vec::new());
     }
     let values = if let Some(value) = value.as_str() {

@@ -2476,19 +2476,20 @@ fn permission_rule_content_for_tool(
     fallback: &str,
 ) -> String {
     if tool_name == "WebFetch" {
-        return web_fetch_permission_rule_content(input, fallback);
+        return web_fetch_permission_rule_content(input);
     }
     fallback.to_string()
 }
 
-/// Maps to CC `WebFetchTool.ts` `webFetchToolInputToPermissionRuleContent(...)`.
-fn web_fetch_permission_rule_content(input: &serde_json::Value, fallback: &str) -> String {
+/// Maps to CC `WebFetchTool.ts` `webFetchToolInputToPermissionRuleContent(...)`;
+/// the failure arm is `` `input:${input.toString()}` ``.
+fn web_fetch_permission_rule_content(input: &serde_json::Value) -> String {
     input
         .get("url")
         .and_then(|value| value.as_str())
         .and_then(crate::tools::web_fetch_tool::preapproved::parse_web_fetch_url_host_path)
         .map(|(hostname, _)| format!("domain:{hostname}"))
-        .unwrap_or_else(|| format!("input:{fallback}"))
+        .unwrap_or_else(|| format!("input:{}", crate::utils::zod::js_string(input)))
 }
 
 /// Maps to: CC `utils/permissions/permissions.ts:238-269#toolMatchesRule`.

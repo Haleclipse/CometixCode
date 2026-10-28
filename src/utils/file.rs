@@ -310,30 +310,6 @@ pub fn is_compact_line_prefix_enabled() -> bool {
     )
 }
 
-// Mechanical serde_json carriers for the JavaScript `index + startLine`
-// operator written inline in CC `utils/file.ts:290-319` `addLineNumbers`.
-// ECMAScript Number stringification delegates directly to `ryu-js`.
-fn javascript_value_to_string(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "null".to_string(),
-        serde_json::Value::Bool(value) => value.to_string(),
-        serde_json::Value::Number(value) => value
-            .as_f64()
-            .map(|value| ryu_js::Buffer::new().format(value).to_string())
-            .unwrap_or_else(|| value.to_string()),
-        serde_json::Value::String(value) => value.clone(),
-        serde_json::Value::Array(values) => values
-            .iter()
-            .map(|value| match value {
-                serde_json::Value::Null => String::new(),
-                value => javascript_value_to_string(value),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        serde_json::Value::Object(_) => "[object Object]".to_string(),
-    }
-}
-
 /// Format file content with line numbers for the model-visible Read result.
 /// Maps to: CC `utils/file.ts:290-319` `addLineNumbers` — including raw
 /// JavaScript `index + startLine` coercion after authoritative hook updates.
@@ -360,7 +336,7 @@ pub fn add_line_numbers(content: &str, start_line: &serde_json::Value) -> String
                     }
                     serde_json::Value::String(value) => format!("{index}{value}"),
                     serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                        format!("{index}{}", javascript_value_to_string(start_line))
+                        format!("{index}{}", crate::utils::zod::js_string(start_line))
                     }
                 };
                 format!("{number}\t{line}")
@@ -381,13 +357,16 @@ pub fn add_line_numbers(content: &str, start_line: &serde_json::Value) -> String
                 serde_json::Value::Null => ryu_js::Buffer::new().format(index as f64).to_string(),
                 serde_json::Value::String(value) => format!("{index}{value}"),
                 serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                    format!("{index}{}", javascript_value_to_string(start_line))
+                    format!("{index}{}", crate::utils::zod::js_string(start_line))
                 }
             };
-            if num_str.len() >= 6 {
+            // `numStr.length` and `padStart(6)` count UTF-16 code units; a
+            // hook-rewritten string `startLine` can carry non-ASCII text.
+            let length = num_str.encode_utf16().count();
+            if length >= 6 {
                 format!("{num_str}→{line}")
             } else {
-                format!("{num_str:>6}→{line}")
+                format!("{}{num_str}→{line}", " ".repeat(6 - length))
             }
         })
         .collect::<Vec<_>>()

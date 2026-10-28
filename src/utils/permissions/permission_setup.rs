@@ -678,13 +678,7 @@ pub async fn verify_auto_mode_gate_access(
     let main_model = crate::utils::model::model::get_main_loop_model();
     let disable_fast = config
         .get("disableFastMode")
-        .is_some_and(|value| match value {
-            serde_json::Value::Null => false,
-            serde_json::Value::Bool(value) => *value,
-            serde_json::Value::Number(value) => value.as_f64() != Some(0.0),
-            serde_json::Value::String(value) => !value.is_empty(),
-            serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
-        })
+        .is_some_and(crate::utils::zod::js_to_boolean)
         && (fast_mode.unwrap_or(false)
             || (crate::utils::build_profile::has_internal_capability(
                 crate::utils::build_profile::InternalCapability::Permissions,

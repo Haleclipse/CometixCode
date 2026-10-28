@@ -1782,9 +1782,10 @@ fn PluginComponentsDisplay(
                                     .unwrap_or_default(),
                             ));
                         }
+                        // `if (pluginEntry.hooks)` / `if (pluginEntry.mcpServers)`.
                         if let Some(value) = entry
                             .get(key)
-                            .filter(|v| !v.is_null() && **v != Value::Bool(false))
+                            .filter(|v| crate::utils::zod::js_to_boolean(v))
                         {
                             all.push(value.clone());
                         }

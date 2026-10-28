@@ -11,6 +11,10 @@
 use crate::tool::AbortController;
 use crate::utils::format::format_file_size;
 use crate::utils::string_utils::js_string_to_number;
+// The JavaScript `offset + maxLines` CC `readFileInRangeFast` (:135) and
+// `readFileInRangeStreaming` (:357) write inline stringifies an array or
+// object operand through the zod carrier's `String()`.
+use crate::utils::zod::js_string;
 use std::io::Read as _;
 use std::path::Path;
 
@@ -156,31 +160,6 @@ fn open_fast_file(file_path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(file_path)
 }
 
-// Mechanical serde_json carriers for the JavaScript `offset + maxLines`
-// operator written inline in CC `readFileInRangeFast` (:135) and
-// `readFileInRangeStreaming` (:357); range policy remains in those functions.
-// ECMAScript Number stringification delegates directly to `ryu-js`.
-fn javascript_value_to_string(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "null".to_string(),
-        serde_json::Value::Bool(value) => value.to_string(),
-        serde_json::Value::Number(value) => value
-            .as_f64()
-            .map(|value| ryu_js::Buffer::new().format(value).to_string())
-            .unwrap_or_else(|| value.to_string()),
-        serde_json::Value::String(value) => value.clone(),
-        serde_json::Value::Array(values) => values
-            .iter()
-            .map(|value| match value {
-                serde_json::Value::Null => String::new(),
-                value => javascript_value_to_string(value),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        serde_json::Value::Object(_) => "[object Object]".to_string(),
-    }
-}
-
 /// Maps to: CC `utils/readFileInRange.ts#readFileInRange` (:73-119).
 pub fn read_file_in_range(
     file_path: &Path,
@@ -298,7 +277,7 @@ fn read_file_in_range_fast(
             js_string_to_number(&format!(
                 "{}{}",
                 ryu_js::Buffer::new().format(offset),
-                javascript_value_to_string(value)
+                js_string(value)
             ))
         }
     };
@@ -509,7 +488,7 @@ fn read_file_in_range_streaming(
             js_string_to_number(&format!(
                 "{}{}",
                 ryu_js::Buffer::new().format(offset),
-                javascript_value_to_string(value)
+                js_string(value)
             ))
         }
     };

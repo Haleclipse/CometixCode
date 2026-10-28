@@ -39,8 +39,9 @@ pub use parse::safe_parse;
 pub use schema::{
     CatchUndefinedFn, CheckFn, CheckIssue, ObjectField, PreprocessFn, RefineFn, Schema,
     SuperRefineIssue, TransformFn, any, array, boolean, coerce_string, discriminated_union,
-    enumeration, js_string, literal, number, object, partial_record, passthrough_object,
-    preprocess, record, record_with_key, strict_object, string, union,
+    enumeration, js_number_to_json, js_string, js_to_boolean, js_to_number, literal, number,
+    object, partial_record, passthrough_object, preprocess, record, record_with_key, strict_object,
+    string, union,
 };
 
 /// The JSON value a schema parses from and into. `safe_parse` returns the

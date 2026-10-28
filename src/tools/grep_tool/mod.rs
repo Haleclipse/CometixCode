@@ -125,19 +125,17 @@ pub fn grep_tool_schema() -> crate::types::tools::Tool {
 /// Maps to CC `DEFAULT_HEAD_LIMIT` (`GrepTool.ts:108`).
 const DEFAULT_HEAD_LIMIT: f64 = 250.0;
 
+// The zod carrier's JS conversions, typed to the `serde_json::Number` the
+// output fields hold.
 fn javascript_number(value: f64) -> serde_json::Number {
-    debug_assert!(value.is_finite());
-    ryu_js::Buffer::new()
-        .format(value)
-        .parse()
-        .expect("finite JavaScript number must be valid JSON")
+    match crate::utils::zod::js_number_to_json(value) {
+        serde_json::Value::Number(number) => number,
+        _ => unreachable!("finite JavaScript number must be valid JSON"),
+    }
 }
 
 pub(crate) fn javascript_number_text(number: &serde_json::Number) -> String {
-    let Some(value) = number.as_f64() else {
-        return number.to_string();
-    };
-    ryu_js::Buffer::new().format(value).to_string()
+    crate::utils::zod::js_string(&serde_json::Value::Number(number.clone()))
 }
 
 fn input_number(args: &serde_json::Value, key: &str) -> Option<serde_json::Number> {

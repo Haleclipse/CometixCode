@@ -10,7 +10,6 @@ use super::use_pagination::{UsePaginationOptions, use_pagination};
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::design_system::byline::Byline;
 use iocraft::prelude::*;
-use serde_json::Value;
 use std::collections::HashSet;
 
 use crate::keybindings::{
@@ -659,7 +658,7 @@ pub fn BrowseMarketplace(
                 if let Some(value) = plugin
                     .entry
                     .get(key)
-                    .filter(|v| !v.is_null() && *v != &Value::Bool(false) && v.as_str() != Some(""))
+                    .filter(|v| crate::utils::zod::js_to_boolean(v))
                 {
                     let detail = if key == "hooks" && value.is_array() {
                         (0..value.as_array().unwrap().len())
@@ -667,12 +666,16 @@ pub fn BrowseMarketplace(
                             .collect::<Vec<_>>()
                             .join(", ")
                     } else if let Some(array) = value.as_array() {
+                        // `Array.prototype.join`: null elements are empty,
+                        // the rest go through `String()`.
                         array
                             .iter()
                             .map(|v| {
-                                v.as_str()
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| v.to_string())
+                                if v.is_null() {
+                                    String::new()
+                                } else {
+                                    crate::utils::zod::js_string(v)
+                                }
                             })
                             .collect::<Vec<_>>()
                             .join(", ")
@@ -768,7 +771,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mounted_browse_marketplace_matches_official_bun_frames_and_install_callbacks() {
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let oracle: Value = serde_json::from_str(include_str!(
+        let oracle: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/oracles/plugin-ui-complete-0914/panel-oracle.json"
         ))
         .unwrap();

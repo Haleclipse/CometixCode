@@ -254,13 +254,13 @@ pub(crate) async fn config_output(
     }
 
     if let Some(options) = supported_settings::get_options_for_setting(setting) {
-        if !options.contains(&setting_value_as_string(&final_value)) {
+        if !options.contains(&crate::utils::zod::js_string(&final_value)) {
             return config_error(
                 Some("set"),
                 Some(setting),
                 format!(
                     "Invalid value \"{}\". Options: {}",
-                    setting_value_as_string(value),
+                    crate::utils::zod::js_string(value),
                     options.join(", ")
                 ),
             );
@@ -372,7 +372,7 @@ fn sync_app_state_key(
                 next
             }
             SyncableAppStateKey::MainLoopModel => {
-                let model = setting_value_as_string(final_value);
+                let model = crate::utils::zod::js_string(final_value);
                 if prev.main_loop_model.as_deref() == Some(model.as_str()) {
                     return UpdateDecision::Same(());
                 }
@@ -418,25 +418,6 @@ fn sync_repl_bridge_app_state(context: &crate::tool::ToolUseContext, resolved: b
             result: (),
         }
     });
-}
-
-/// Maps to: CC's `String(finalValue)` coercion for option matching (:205), the
-/// `${value}` interpolation in the invalid-value copy (:211), and the
-/// `appStateKey` assignment for `mainLoopModel` (:360).
-///
-/// `String(1)` is `"1"`, not `"1.0"` — the coercion goes through the crate's
-/// canonical `Number::toString` port rather than `serde_json`'s Display, which
-/// keeps the trailing `.0` an f64 literal was parsed with.
-pub(super) fn setting_value_as_string(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(text) => text.clone(),
-        serde_json::Value::Number(number) => number
-            .as_f64()
-            .map(crate::utils::zod::javascript_number_to_string)
-            .unwrap_or_else(|| number.to_string()),
-        // `String(true)`/`String(null)` already match `Value::to_string`.
-        other => other.to_string(),
-    }
 }
 
 /// Maps to: CC's `${jsonStringify(v)}` template interpolations at `:418`,
@@ -621,7 +602,7 @@ impl crate::tool::ToolCall for ConfigTool {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         match args.get("value").filter(|value| !value.is_null()) {
-            Some(value) => format!("{setting} = {}", setting_value_as_string(value)),
+            Some(value) => format!("{setting} = {}", crate::utils::zod::js_string(value)),
             None => setting.to_string(),
         }
     }
@@ -1145,37 +1126,6 @@ mod tests {
                 &serde_json::json!(true),
             ),
             Ok(())
-        );
-    }
-
-    /// Maps to: CC `ConfigTool.ts:205`/`:211` — `String(finalValue)`.
-    /// `String(1)` is `"1"`; `serde_json`'s Display keeps the `1.0` an f64
-    /// literal parsed with, which would miss a numeric option and print the
-    /// wrong value in the rejection copy.
-    #[test]
-    fn config_coerces_values_with_javascript_number_semantics() {
-        assert_eq!(super::setting_value_as_string(&serde_json::json!(1.0)), "1");
-        assert_eq!(
-            super::setting_value_as_string(&serde_json::json!(1.5)),
-            "1.5"
-        );
-        assert_eq!(
-            super::setting_value_as_string(&serde_json::json!(-0.0)),
-            "0",
-            "JS has no negative-zero string"
-        );
-        assert_eq!(
-            super::setting_value_as_string(&serde_json::json!(1e21)),
-            "1e+21"
-        );
-        assert_eq!(
-            super::setting_value_as_string(&serde_json::json!(true)),
-            "true"
-        );
-        assert_eq!(
-            super::setting_value_as_string(&serde_json::json!("dark")),
-            "dark",
-            "a string coerces to itself, without JSON quotes"
         );
     }
 

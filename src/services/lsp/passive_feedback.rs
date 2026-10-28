@@ -157,7 +157,12 @@ pub fn format_diagnostics_for_attachment(params: &PublishDiagnosticsParams) -> V
                 },
             },
             source: diag.source.clone(),
-            code: diag.code.as_ref().and_then(lsp_code_to_string),
+            // `diag.code != null ? String(diag.code) : undefined`.
+            code: diag
+                .code
+                .as_ref()
+                .filter(|code| !code.is_null())
+                .map(crate::utils::zod::js_string),
         })
         .collect();
 
@@ -176,16 +181,6 @@ pub fn register_lsp_diagnostic_notification(server_name: &str, params: &PublishD
         return;
     }
     register_pending_lsp_diagnostic(server_name.to_string(), diagnostic_files);
-}
-
-fn lsp_code_to_string(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(value) => Some(value.clone()),
-        serde_json::Value::Number(value) => Some(value.to_string()),
-        serde_json::Value::Bool(value) => Some(value.to_string()),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
-    }
 }
 
 fn file_uri_to_path(uri: &str) -> Option<String> {

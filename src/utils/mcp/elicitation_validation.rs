@@ -9,7 +9,7 @@
 
 use chrono::{DateTime, NaiveDate};
 use regex::Regex;
-use serde_json::{Number, Value};
+use serde_json::Value;
 use std::sync::OnceLock;
 
 /// Maps to: CC `ValidationResult` in `utils/mcp/elicitationValidation.ts`.
@@ -231,12 +231,6 @@ fn validate_string_format(value: &str, schema: &Value) -> Option<&'static str> {
     }
 }
 
-fn f64_value(value: f64) -> Value {
-    Number::from_f64(value)
-        .map(Value::Number)
-        .unwrap_or(Value::Null)
-}
-
 /// Maps to: CC `validateElicitationInput(...)`.
 pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> ValidationResult {
     if is_enum_schema(schema) {
@@ -299,11 +293,7 @@ pub fn validate_elicitation_input(string_value: &str, schema: &Value) -> Validat
             {
                 return ValidationResult::invalid(range_msg);
             }
-            if is_integer_schema {
-                ValidationResult::valid(Value::Number(Number::from(parsed as i64)))
-            } else {
-                ValidationResult::valid(f64_value(parsed))
-            }
+            ValidationResult::valid(crate::utils::zod::js_number_to_json(parsed))
         }
         Some("boolean") => {
             // Mirrors z.coerce.boolean(): JavaScript Boolean(stringValue).
@@ -470,6 +460,17 @@ mod tests {
             validate_elicitation_input("2.5", &number),
             ValidationResult::valid(serde_json::json!(2.5))
         );
+        // The content goes back to the server as `JSON.stringify` writes the
+        // Number: `2`, not serde's `2.0`.
+        let unbounded = serde_json::json!({ "type": "number" });
+        for (input, written) in [("2", "2"), ("2.0", "2"), ("-0", "0"), ("1e21", "1e+21")] {
+            let ValidationResult { value, .. } = validate_elicitation_input(input, &unbounded);
+            assert_eq!(
+                serde_json::to_string(&value.unwrap()).unwrap(),
+                written,
+                "{input:?}"
+            );
+        }
 
         let integer = serde_json::json!({ "type": "integer", "minimum": 1, "maximum": 3 });
         assert_eq!(

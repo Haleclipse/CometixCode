@@ -7,6 +7,7 @@ use super::types::{ConfigScope, ScopedMcpServerConfig, Transport};
 use crate::utils::config::{GlobalConfig, McpServerConfig, ProjectConfig};
 use crate::utils::settings::constants::SettingSource;
 use crate::utils::settings::types::SettingsJson;
+use crate::utils::zod::js_to_boolean;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -645,16 +646,6 @@ pub struct DynamicMcpConfigResult {
     pub blocked: Vec<String>,
 }
 
-fn json_value_is_js_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64().is_some_and(|value| value != 0.0),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
-    }
-}
-
 /// Maps to CC `main.tsx` variadic `--mcp-config <configs...>` parsing. Each
 /// item is first interpreted as inline JSON, then as a file path; later valid
 /// items override earlier server names.
@@ -668,7 +659,7 @@ pub fn parse_dynamic_mcp_configs_readonly(items: &[String]) -> DynamicMcpConfigR
         .filter(|item| !item.is_empty())
     {
         let parsed = match serde_json::from_str::<Value>(item) {
-            Ok(value) if json_value_is_js_truthy(&value) => parse_mcp_config_value_readonly(
+            Ok(value) if js_to_boolean(&value) => parse_mcp_config_value_readonly(
                 &value,
                 true,
                 ConfigScope::Dynamic,
@@ -794,7 +785,7 @@ pub fn parse_mcp_config_from_file_path_readonly(
 fn mcp_configs_from_snapshot(scope: ConfigScope, source: Option<&Value>) -> McpConfigsByScope {
     // Source getMcpConfigsByScope returns empty before parsing when the slot
     // is absent or falsy; otherwise it passes the original object unchanged.
-    let Some(servers) = source.filter(|value| json_value_is_js_truthy(value)) else {
+    let Some(servers) = source.filter(|value| js_to_boolean(value)) else {
         return McpConfigsByScope::default();
     };
     parse_mcp_config_value_readonly(
@@ -2074,7 +2065,7 @@ mod tests {
                 assert_eq!(project.mcp_servers, Some(raw.clone()));
                 let result = get_mcp_configs_by_scope_readonly(scope, &global, &project);
                 assert!(result.servers.is_empty());
-                assert_eq!(result.errors.is_empty(), !json_value_is_js_truthy(&raw));
+                assert_eq!(result.errors.is_empty(), !js_to_boolean(&raw));
             }
             assert!(mcp_configs_from_snapshot(scope, None).errors.is_empty());
         }

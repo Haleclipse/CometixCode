@@ -36,26 +36,6 @@ fn is_decimal_literal(value: &str) -> bool {
     index == bytes.len() && index > fraction_start
 }
 
-fn json_number(value: &str) -> Option<serde_json::Number> {
-    let parsed = value.parse::<f64>().ok()?;
-    if !parsed.is_finite() {
-        return None;
-    }
-
-    // Preserve integer representation for the common tool-input case so
-    // `as_u64` / `as_i64` consumers see the same JS Number value. Parsing via
-    // f64 first intentionally applies JavaScript Number-style rounding.
-    if parsed.fract() == 0.0 {
-        if parsed >= i64::MIN as f64 && parsed < i64::MAX as f64 {
-            return Some(serde_json::Number::from(parsed as i64));
-        }
-        if parsed >= 0.0 && parsed < u64::MAX as f64 {
-            return Some(serde_json::Number::from(parsed as u64));
-        }
-    }
-    serde_json::Number::from_f64(parsed)
-}
-
 /// Apply CC `semanticNumber` preprocessing to one JSON value in place.
 pub fn preprocess(value: &mut serde_json::Value) {
     let Some(literal) = value.as_str() else {
@@ -64,8 +44,14 @@ pub fn preprocess(value: &mut serde_json::Value) {
     if !is_decimal_literal(literal) {
         return;
     }
-    if let Some(number) = json_number(literal) {
-        *value = serde_json::Value::Number(number);
+    // `Number(v)`: Rust's `f64` parse rounds correctly, as JS does. The JSON
+    // number holds that Number (`as_f64`); an integer keeps an integer
+    // representation, which above 2^53 is JS's digits rather than the exact
+    // binary value.
+    if let Ok(parsed) = literal.parse::<f64>()
+        && parsed.is_finite()
+    {
+        *value = crate::utils::zod::js_number_to_json(parsed);
     }
 }
 

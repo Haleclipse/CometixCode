@@ -49,7 +49,10 @@ use crate::utils::image_resizer::{
     maybe_resize_and_downsample_image_buffer,
 };
 use crate::utils::notebook::{NotebookCellSource, map_notebook_cells_to_tool_result};
-use crate::utils::string_utils::js_string_to_number;
+// The JavaScript operators CC `FileReadTool.ts:496-568,652-717,804-1086`
+// writes inline on input values (`String`, `+`, truthiness) are the zod
+// carrier's JS conversions.
+use crate::utils::zod::{js_number_to_json, js_string, js_to_boolean, js_to_number};
 use base64::Engine as _;
 use limits::{FileReadingLimits, get_default_file_reading_limits};
 use std::collections::HashSet;
@@ -219,63 +222,11 @@ pub(crate) enum ReadOutput {
     FileUnchanged(ReadFileUnchangedOutput),
 }
 
-// Mechanical serde_json carriers for JavaScript operators written inline in
-// CC `FileReadTool.ts:496-568,652-717,804-1086`. They remain private to the
-// defining Read owner and carry no policy beyond String/truthiness. ECMAScript
-// Number stringification delegates directly to `ryu-js` at each conversion.
-fn javascript_to_string(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "null".to_string(),
-        serde_json::Value::Bool(value) => value.to_string(),
-        serde_json::Value::Number(value) => value
-            .as_f64()
-            .map(|value| ryu_js::Buffer::new().format(value).to_string())
-            .unwrap_or_else(|| value.to_string()),
-        serde_json::Value::String(value) => value.clone(),
-        serde_json::Value::Array(values) => values
-            .iter()
-            .map(|value| match value {
-                serde_json::Value::Null => String::new(),
-                other => javascript_to_string(other),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        serde_json::Value::Object(_) => "[object Object]".to_string(),
-    }
-}
-
-fn javascript_to_number(value: &serde_json::Value) -> f64 {
-    match value {
-        serde_json::Value::Null => 0.0,
-        serde_json::Value::Bool(value) => f64::from(u8::from(*value)),
-        serde_json::Value::Number(value) => value.as_f64().unwrap_or(f64::NAN),
-        serde_json::Value::String(value) => js_string_to_number(value),
-        serde_json::Value::Array(_) => js_string_to_number(&javascript_to_string(value)),
-        serde_json::Value::Object(_) => f64::NAN,
-    }
-}
-
-fn javascript_truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(value) => *value,
-        serde_json::Value::Number(value) => value
-            .as_f64()
-            .is_some_and(|value| value != 0.0 && !value.is_nan()),
-        serde_json::Value::String(value) => !value.is_empty(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
-    }
-}
-
 pub(crate) fn javascript_runtime_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
-        serde_json::Value::Number(number) => number.as_f64().map_or_else(
-            || value.clone(),
-            |number| {
-                let rendered = ryu_js::Buffer::new().format(number).to_string();
-                serde_json::from_str(&rendered).unwrap_or_else(|_| value.clone())
-            },
-        ),
+        serde_json::Value::Number(number) => number
+            .as_f64()
+            .map_or_else(|| value.clone(), js_number_to_json),
         serde_json::Value::Array(values) => {
             serde_json::Value::Array(values.iter().map(javascript_runtime_value).collect())
         }
@@ -1150,7 +1101,7 @@ impl FileReadTool {
                 use crate::utils::pdf::{extract_pdf_pages, get_pdf_page_count, read_pdf};
                 use crate::utils::pdf_utils::{is_pdf_supported, parse_pdf_page_range};
 
-                if input.pages.as_ref().is_some_and(javascript_truthy) {
+                if input.pages.as_ref().is_some_and(js_to_boolean) {
                     let pages = input
                         .pages
                         .as_ref()
@@ -1223,7 +1174,7 @@ impl FileReadTool {
             ) {
                 0.0
             } else {
-                javascript_to_number(&input.offset) - 1.0
+                js_to_number(&input.offset) - 1.0
             };
             let result = crate::utils::read_file_in_range::read_file_in_range(
                 resolved_file_path,
@@ -1544,7 +1495,7 @@ impl FileReadTool {
                 } else {
                     format!(
                         "<system-reminder>Warning: the file exists but is shorter than the provided offset ({}). The file has {} lines.</system-reminder>",
-                        javascript_to_string(&output.start_line),
+                        js_string(&output.start_line),
                         output.total_lines,
                     )
                 };
@@ -2814,7 +2765,7 @@ mod tests {
                     mapped.content,
                     format!(
                         "<system-reminder>Warning: the file exists but is shorter than the provided offset ({}). The file has 5 lines.</system-reminder>",
-                        javascript_to_string(raw_start)
+                        js_string(raw_start)
                     ),
                     "{} empty-range warning",
                     case.name
@@ -2882,7 +2833,7 @@ mod tests {
                 serde_json::json!("")
             ]
             .iter()
-            .all(|pages| !javascript_truthy(pages))
+            .all(|pages| !js_to_boolean(pages))
         );
         assert!(
             [
@@ -2893,7 +2844,7 @@ mod tests {
                 serde_json::json!(" ")
             ]
             .iter()
-            .all(javascript_truthy)
+            .all(js_to_boolean)
         );
     }
 
