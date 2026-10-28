@@ -11,12 +11,13 @@ use super::validation::{SettingsFileValidation, validate_settings_file_content};
 
 /// Maps to: CC `validateInputForSettingsFileEdit(filePath, originalContent,
 /// getUpdatedContent)`. Returns the blocking message when the edit would turn
-/// a valid settings file invalid; `None` allows the edit. (The Rust seam
-/// passes the updated content by value and the cwd for the path guard.)
+/// a valid settings file invalid; `None` allows the edit. The updated content
+/// is computed only for a settings path whose current content is valid, as in
+/// CC; the Rust seam also passes the cwd for the path guard.
 pub fn validate_input_for_settings_file_edit(
     file_path: &Path,
     original_content: &str,
-    updated_content: &str,
+    get_updated_content: impl FnOnce() -> String,
     cwd: &Path,
 ) -> Option<String> {
     // Only validate Claude settings files.
@@ -36,7 +37,7 @@ pub fn validate_input_for_settings_file_edit(
     }
 
     // If the before version is valid, ensure the after version is also valid.
-    match validate_settings_file_content(updated_content) {
+    match validate_settings_file_content(&get_updated_content()) {
         SettingsFileValidation::Valid => None,
         SettingsFileValidation::Invalid { error, full_schema } => Some(format!(
             "Claude Code settings.json validation failed after edit:\n{error}\n\nFull schema:\n{full_schema}\nIMPORTANT: Do not update the env unless explicitly instructed to do so."
@@ -62,7 +63,7 @@ mod tests {
         let message = validate_input_for_settings_file_edit(
             &settings_path(),
             r#"{"model": "opus"}"#,
-            r#"{"model": 5}"#,
+            || r#"{"model": 5}"#.to_string(),
             &cwd(),
         )
         .expect("valid-to-invalid must block");
@@ -80,7 +81,7 @@ mod tests {
             validate_input_for_settings_file_edit(
                 &settings_path(),
                 r#"{"model": 5}"#,
-                r#"{"model": 6}"#,
+                || unreachable!("an invalid original is not edited further"),
                 &cwd(),
             )
             .is_none()
@@ -91,7 +92,7 @@ mod tests {
             validate_input_for_settings_file_edit(
                 std::path::Path::new("/tmp/other.json"),
                 r#"{"model": "opus"}"#,
-                "{ not json",
+                || unreachable!("a non-settings path is not simulated"),
                 &cwd(),
             )
             .is_none()
@@ -103,7 +104,7 @@ mod tests {
         let message = validate_input_for_settings_file_edit(
             &settings_path(),
             r#"{"model": "opus"}"#,
-            r#"{"model": "opus", "definitelyNotAClaudeSetting": true}"#,
+            || r#"{"model": "opus", "definitelyNotAClaudeSetting": true}"#.to_string(),
             &cwd(),
         )
         .expect("unknown key must block under .strict()");
@@ -116,7 +117,8 @@ mod tests {
         assert!(validate_input_for_settings_file_edit(
             &settings_path(),
             r#"{"model": "opus"}"#,
-            r#"{"model": "opus", "effortLevel": "ultra", "strictPluginOnlyCustomization": "skills"}"#,
+            || r#"{"model": "opus", "effortLevel": "ultra", "strictPluginOnlyCustomization": "skills"}"#
+                .to_string(),
             &cwd(),
         )
         .is_none());
@@ -129,7 +131,7 @@ mod tests {
             validate_input_for_settings_file_edit(
                 &settings_path(),
                 r#"{"model": "opus"}"#,
-                r#"{"env": {"PORT": 8080}}"#,
+                || r#"{"env": {"PORT": 8080}}"#.to_string(),
                 &cwd(),
             )
             .is_none()
@@ -138,7 +140,7 @@ mod tests {
         let message = validate_input_for_settings_file_edit(
             &settings_path(),
             r#"{"model": "opus"}"#,
-            r#"{"extraKnownMarketplaces": {"agent-skills": {"source": {"source": "settings", "name": "agent-skills", "plugins": []}}}}"#,
+            || r#"{"extraKnownMarketplaces": {"agent-skills": {"source": {"source": "settings", "name": "agent-skills", "plugins": []}}}}"#.to_string(),
             &cwd(),
         )
         .expect("reserved marketplace name must block");

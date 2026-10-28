@@ -13,6 +13,7 @@ use crate::utils::frontmatter_parser::{
     FrontmatterShell, coerce_description_to_string, parse_frontmatter, parse_shell_frontmatter,
 };
 use crate::utils::markdown_config_loader::extract_description_from_markdown;
+use crate::utils::string_utils::js_regex_replace_all;
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -285,10 +286,14 @@ impl SkillCommand {
         args: Option<&str>,
         session_id: &str,
     ) -> anyhow::Result<String> {
+        // CC `loadSkillsDir.ts:345-369`: the header takes `baseDir` as it is;
+        // only the `${CLAUDE_SKILL_DIR}` value has its backslashes turned to
+        // `/` on Windows. Both values go in as string replaceValues, so `$`
+        // patterns in a path or session id expand as in CC.
         let mut final_content = if let Some(base_dir) = &self.skill_root {
             format!(
                 "Base directory for this skill: {}\n\n{}",
-                display_path_for_prompt(base_dir),
+                base_dir.to_string_lossy(),
                 self.markdown_content
             )
         } else {
@@ -299,10 +304,17 @@ impl SkillCommand {
             substitute_arguments(&final_content, args, true, self.argument_names.as_slice())?;
 
         if let Some(base_dir) = &self.skill_root {
-            final_content =
-                final_content.replace("${CLAUDE_SKILL_DIR}", &display_path_for_prompt(base_dir));
+            final_content = js_regex_replace_all(
+                &final_content,
+                &SKILL_DIR_VARIABLE,
+                &display_path_for_prompt(base_dir),
+            );
         }
-        Ok(final_content.replace("${CLAUDE_SESSION_ID}", session_id))
+        Ok(js_regex_replace_all(
+            &final_content,
+            &SESSION_ID_VARIABLE,
+            session_id,
+        ))
     }
 }
 
@@ -1248,6 +1260,12 @@ fn namespace_for(target_dir: &Path, base_dir: &Path) -> String {
         .join(":")
 }
 
+// CC `loadSkillsDir.ts:362, 366`.
+static SKILL_DIR_VARIABLE: LazyLock<regress::Regex> =
+    LazyLock::new(|| regress::Regex::new(r"\$\{CLAUDE_SKILL_DIR\}").expect("source regex"));
+static SESSION_ID_VARIABLE: LazyLock<regress::Regex> =
+    LazyLock::new(|| regress::Regex::new(r"\$\{CLAUDE_SESSION_ID\}").expect("source regex"));
+
 fn display_path_for_prompt(path: &Path) -> String {
     let value = path.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
@@ -1483,6 +1501,13 @@ mod tests {
         assert!(prompt.contains("Base directory for this skill:"));
         assert!(prompt.contains("Use core in quick."));
         assert!(prompt.contains("Session=session-1"));
+
+        // The session id is a string replaceValue (`loadSkillsDir.ts:366`):
+        // its `$&` is the matched `${CLAUDE_SESSION_ID}`.
+        let prompt = skill
+            .get_prompt_for_command_without_shell(Some("core quick"), "s[$&]")
+            .unwrap();
+        assert!(prompt.contains("Session=s[${CLAUDE_SESSION_ID}]"));
     }
 
     #[test]

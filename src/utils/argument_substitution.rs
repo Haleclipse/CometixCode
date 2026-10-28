@@ -2,7 +2,8 @@
 //! ECMAScript regex/string operations use the existing regress UTF-16 carrier.
 
 use crate::utils::bash::shell_quote::{ParseEntry, try_parse_shell_command};
-use regress::{Match, Regex};
+use crate::utils::string_utils::{js_parse_int, js_regex_replace_all_with, regex_get_substitution};
+use regress::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 
@@ -100,25 +101,31 @@ pub fn substitute_arguments(
             .map_or("", String::as_str)
             .encode_utf16()
             .collect::<Vec<_>>();
-        content = replace_all(&content, &regex, |m| {
-            expand_replacement(&content, m, &replacement)
+        content = js_regex_replace_all_with(&content, &regex, |m| {
+            regex_get_substitution(&content, m, &replacement)
         });
     }
+    // Function replacements: no GetSubstitution.
     for regex in [&*INDEXED_ARGUMENT, &*SHORTHAND_ARGUMENT] {
-        content = replace_all(&content, regex, |m| {
+        content = js_regex_replace_all_with(&content, regex, |m| {
             let digits =
                 String::from_utf16_lossy(&content[m.group(1).expect("fixed index capture")]);
-            digits
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| parsed_args.get(index))
+            // `parseInt(indexStr, 10)` of a digit run; past `usize` it
+            // saturates and, like a huge JS index, finds no argument.
+            let index = js_parse_int(&digits, Some(10)) as usize;
+            parsed_args
+                .get(index)
                 .map(|value| value.encode_utf16().collect())
                 .unwrap_or_default()
         });
     }
+    // CC `content.replaceAll('$ARGUMENTS', args)`, a string search. The regex
+    // `\$ARGUMENTS` has no captures or named groups, so it finds the same
+    // matches and GetSubstitution expands `args` the same way, while the
+    // content stays in UTF-16 across the passes.
     let replacement = args.encode_utf16().collect::<Vec<_>>();
-    content = replace_all(&content, &FULL_ARGUMENTS, |m| {
-        expand_replacement(&content, m, &replacement)
+    content = js_regex_replace_all_with(&content, &FULL_ARGUMENTS, |m| {
+        regex_get_substitution(&content, m, &replacement)
     });
     if content == original_content && append_if_no_placeholder && !args.is_empty() {
         content.extend("\n\nARGUMENTS: ".encode_utf16());
@@ -127,9 +134,9 @@ pub fn substitute_arguments(
     Ok(String::from_utf16_lossy(&content))
 }
 
-// L1 built-in adapters for source /\s+/, String.replace and replaceAll.
-// regress replacement strings follow a different contract ($0/${name}); only
-// its ECMAScript matcher is reused here, never its replace_all expansion.
+// The source's regex literals. regress replacement strings follow a different
+// contract ($0/${name}); only its ECMAScript matcher is used, and replacement
+// goes through `string_utils` (L1 `JS string replace`).
 static NON_WHITESPACE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\S+").expect("fixed whitespace regex"));
 static INDEXED_ARGUMENT: LazyLock<Regex> =
@@ -139,100 +146,6 @@ static SHORTHAND_ARGUMENT: LazyLock<Regex> =
 static FULL_ARGUMENTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$ARGUMENTS").expect("fixed arguments regex"));
 
-/// L1 standard built-in representation, not an argumentSubstitution.ts export.
-/// Shared String.replace(/pattern/g, replacementString) semantics for source
-/// consumers; this does not share the argument-substitution business algorithm.
-pub(crate) fn replace_all_with_string(content: &str, pattern: &Regex, replacement: &str) -> String {
-    let content = content.encode_utf16().collect::<Vec<_>>();
-    let replacement = replacement.encode_utf16().collect::<Vec<_>>();
-    String::from_utf16_lossy(&replace_all(&content, pattern, |matched| {
-        expand_replacement(&content, matched, &replacement)
-    }))
-}
-
-/// L1: the UTF-16 form of String.prototype.replace/replaceAll match traversal.
-fn replace_all(
-    content: &[u16],
-    regex: &Regex,
-    replacement: impl Fn(&Match) -> Vec<u16>,
-) -> Vec<u16> {
-    let mut output = Vec::new();
-    let mut end = 0;
-    for matched in regex.find_from_ucs2(content, 0) {
-        output.extend_from_slice(&content[end..matched.start()]);
-        output.extend(replacement(&matched));
-        end = matched.end();
-    }
-    output.extend_from_slice(&content[end..]);
-    output
-}
-
-/// L1: ECMAScript GetSubstitution for the string replacement arguments in
-/// argumentSubstitution.ts:116–119,136. Callback replacements skip this step.
-fn expand_replacement(content: &[u16], matched: &Match, replacement: &[u16]) -> Vec<u16> {
-    let mut output = Vec::new();
-    let mut cursor = 0;
-    while cursor < replacement.len() {
-        if replacement[cursor] != u16::from(b'$') || cursor + 1 == replacement.len() {
-            output.push(replacement[cursor]);
-            cursor += 1;
-            continue;
-        }
-        let next = replacement[cursor + 1];
-        match next {
-            0x24 => output.push(u16::from(b'$')),
-            0x26 => output.extend_from_slice(&content[matched.range()]),
-            0x60 => output.extend_from_slice(&content[..matched.start()]),
-            0x27 => output.extend_from_slice(&content[matched.end()..]),
-            0x3c if matched.named_groups().next().is_some() => {
-                if let Some(end) = replacement[cursor + 2..]
-                    .iter()
-                    .position(|c| *c == u16::from(b'>'))
-                {
-                    let end = cursor + 2 + end;
-                    let name = String::from_utf16_lossy(&replacement[cursor + 2..end]);
-                    if let Some(range) = matched.named_group(&name) {
-                        output.extend_from_slice(&content[range]);
-                    }
-                    cursor = end + 1;
-                    continue;
-                }
-                output.push(u16::from(b'$'));
-                cursor += 1;
-                continue;
-            }
-            0x30..=0x39 => {
-                let first = usize::from(next - u16::from(b'0'));
-                let mut index = first;
-                let mut digits = 1;
-                if let Some(second @ 0x30..=0x39) = replacement.get(cursor + 2).copied() {
-                    let two = first * 10 + usize::from(second - u16::from(b'0'));
-                    if two > 0 && two <= matched.captures.len() {
-                        index = two;
-                        digits = 2;
-                    }
-                }
-                if index > 0 && index <= matched.captures.len() {
-                    if let Some(range) = matched.group(index) {
-                        output.extend_from_slice(&content[range]);
-                    }
-                    cursor += 1 + digits;
-                    continue;
-                }
-                output.push(u16::from(b'$'));
-                cursor += 1;
-                continue;
-            }
-            _ => {
-                output.push(u16::from(b'$'));
-                cursor += 1;
-                continue;
-            }
-        }
-        cursor += 2;
-    }
-    output
-}
 #[cfg(test)]
 mod tests {
     use super::*;

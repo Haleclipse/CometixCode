@@ -432,6 +432,8 @@ pub fn get_edits_for_patch(patch: &[StructuredDiffHunk]) -> Vec<FileEdit> {
 fn desanitize_match_string(match_string: &str) -> (String, Vec<(String, String)>) {
     let mut result = match_string.to_string();
     let mut applied = Vec::new();
+    // The replacements come from the constant DESANITIZATIONS table, which
+    // holds no `$`.
     for &(from, to) in DESANITIZATIONS {
         if result.contains(from) {
             result = result.replace(from, to);
@@ -496,6 +498,8 @@ pub fn normalize_file_edit_input(file_path: &str, edits: &[EditInput]) -> (Strin
             let (desanitized_old, applied) = desanitize_match_string(&edit.old_string);
             if file_content.contains(&desanitized_old) {
                 let mut desanitized_new = normalized_new;
+                // CC `utils.ts:631` `replaceAll(from, to)`: `to` comes from the
+                // constant DESANITIZATIONS table, which holds no `$`.
                 for (from, to) in applied {
                     desanitized_new = desanitized_new.replace(&from, &to);
                 }

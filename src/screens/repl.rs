@@ -6951,7 +6951,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             crate::components::prompt_input::input_paste::image_content_blocks(
                 &submission.pasted_contents,
             );
-        let text = crate::components::prompt_input::input_paste::expand_text_references(
+        let text = crate::utils::prompt_history::expand_pasted_text_refs(
             &submission.text,
             &submission.pasted_contents,
         );

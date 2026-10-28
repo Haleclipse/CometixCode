@@ -55,8 +55,16 @@ pub async fn parse_marketplace_input(input: &str) -> Option<Value> {
         || trimmed.starts_with('~')
         || windows
     {
-        let raw = if let Some(rest) = trimmed.strip_prefix('~') {
-            format!("{}{rest}", crate::utils::node_os::homedir().display())
+        // CC `parseMarketplaceInput.ts:106-108` `trimmed.replace(/^~/,
+        // homedir())`: the home directory is a string replaceValue.
+        let raw = if trimmed.starts_with('~') {
+            static LEADING_TILDE: std::sync::LazyLock<regress::Regex> =
+                std::sync::LazyLock::new(|| regress::Regex::new("^~").expect("source regex"));
+            crate::utils::string_utils::js_regex_replace(
+                trimmed,
+                &LEADING_TILDE,
+                &crate::utils::node_os::homedir().display().to_string(),
+            )
         } else {
             trimmed.to_owned()
         };
@@ -160,5 +168,27 @@ mod tests {
             assert_eq!(parse_marketplace_input(input).await, Some(expected));
         }
         assert_eq!(parse_marketplace_input("@scope/pkg").await, None);
+    }
+
+    /// CC `replace(/^~/, homedir())`: the home directory is a string
+    /// replaceValue, so its `$&` becomes the matched `~`.
+    #[tokio::test]
+    async fn tilde_expands_home_as_official_string_replace_value() {
+        let _env = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "cometix-marketplace-tilde-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let expanded = root.join("h~").join("m");
+        std::fs::create_dir_all(&expanded).unwrap();
+        let _home = crate::utils::test_env::EnvVarGuard::set("HOME", root.join("h$&"));
+        let _profile = crate::utils::test_env::EnvVarGuard::set("USERPROFILE", root.join("h$&"));
+        assert_eq!(
+            parse_marketplace_input("~/m").await,
+            Some(json!({"source":"directory","path": expanded.to_string_lossy()}))
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

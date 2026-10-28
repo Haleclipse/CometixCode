@@ -102,6 +102,8 @@ pub fn get_bedrock_region_prefix(model_id: &str) -> Option<&'static str> {
 /// Maps to CC `utils/model/bedrock.ts#applyBedrockRegionPrefix`.
 pub fn apply_bedrock_region_prefix(model_id: &str, prefix: &str) -> String {
     if let Some(existing_prefix) = get_bedrock_region_prefix(model_id) {
+        // CC `bedrock.ts:255` `replace`: `prefix` is a `BedrockRegionPrefix`
+        // (a fixed set of region names), so the replacement holds no `$`.
         return model_id.replacen(&format!("{existing_prefix}."), &format!("{prefix}."), 1);
     }
 

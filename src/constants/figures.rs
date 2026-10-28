@@ -1002,6 +1002,7 @@ pub fn replace_symbols(input: &str, use_fallback: Option<bool>) -> String {
     }
 
     let mut out = input.to_string();
+    // The fallbacks come from the constant table, which holds no `$`.
     for (main, fallback) in SPECIAL_REPLACEMENTS {
         out = out.replace(main, fallback);
     }

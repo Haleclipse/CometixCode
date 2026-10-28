@@ -184,42 +184,254 @@ pub fn is_js_whitespace(ch: char) -> bool {
 /// in for JS `\s`.
 pub const JS_WHITESPACE_CLASS: &str = r"\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
 
+/// L1 (`JS string replace`). Maps to: ECMAScript GetSubstitution (ECMA-262
+/// §22.1.3.19.1), the expansion of a string `replaceValue` in
+/// `String.prototype.replace` / `replaceAll`, over UTF-16 code units. It is
+/// the one implementation behind [`js_replace`], [`js_replace_all`],
+/// [`js_regex_replace`] and [`js_regex_replace_all`]; a function
+/// `replaceValue` skips it.
+///
+/// `$$` is `$`; `$&` the match; `` $` `` / `$'` the text before / after it in
+/// the original `string`. `$n` / `$nn` is capture `n` (1-based) of `captures`:
+/// a two-digit reference past the capture count reads as one digit and a
+/// literal digit, an unmatched capture is empty, and an index outside the
+/// captures stays as written (so with a string search, which has none, every
+/// `$n` stays). `$<name>` is a named capture when `named_captures` is given,
+/// that is when the regex has named groups (an absent or unmatched group is
+/// empty); without a closing `>`, or without named groups, it stays as written.
+/// Any other `$` stays.
+fn get_substitution(
+    string: &[u16],
+    matched: std::ops::Range<usize>,
+    captures: &[Option<std::ops::Range<usize>>],
+    named_captures: Option<&dyn Fn(&str) -> Option<std::ops::Range<usize>>>,
+    template: &[u16],
+) -> Vec<u16> {
+    let dollar = u16::from(b'$');
+    let digit = |unit: u16| {
+        (0x30..=0x39)
+            .contains(&unit)
+            .then(|| usize::from(unit - 0x30))
+    };
+    let mut output = Vec::new();
+    let mut cursor = 0;
+    while cursor < template.len() {
+        if template[cursor] != dollar || cursor + 1 == template.len() {
+            output.push(template[cursor]);
+            cursor += 1;
+            continue;
+        }
+        let next = template[cursor + 1];
+        match next {
+            0x24 => output.push(dollar),
+            0x26 => output.extend_from_slice(&string[matched.clone()]),
+            0x60 => output.extend_from_slice(&string[..matched.start]),
+            0x27 => output.extend_from_slice(&string[matched.end..]),
+            0x3c if named_captures.is_some() => {
+                let Some(end) = template[cursor + 2..]
+                    .iter()
+                    .position(|unit| *unit == u16::from(b'>'))
+                else {
+                    output.push(dollar);
+                    cursor += 1;
+                    continue;
+                };
+                let end = cursor + 2 + end;
+                let name = String::from_utf16_lossy(&template[cursor + 2..end]);
+                if let Some(range) = named_captures.and_then(|named| named(&name)) {
+                    output.extend_from_slice(&string[range]);
+                }
+                cursor = end + 1;
+                continue;
+            }
+            _ if digit(next).is_some() => {
+                let first = digit(next).unwrap_or_default();
+                let (index, digits) = match template.get(cursor + 2).copied().and_then(digit) {
+                    Some(second) if first * 10 + second <= captures.len() => {
+                        (first * 10 + second, 2)
+                    }
+                    _ => (first, 1),
+                };
+                if (1..=captures.len()).contains(&index) {
+                    if let Some(range) = captures[index - 1].clone() {
+                        output.extend_from_slice(&string[range]);
+                    }
+                    cursor += 1 + digits;
+                } else {
+                    output.push(dollar);
+                    cursor += 1;
+                }
+                continue;
+            }
+            _ => {
+                output.push(dollar);
+                cursor += 1;
+                continue;
+            }
+        }
+        cursor += 2;
+    }
+    output
+}
+
+/// StringIndexOf over UTF-16 code units: the first position at or after
+/// `from` where `search` occurs (an empty `search` occurs at `from`).
+fn utf16_index_of(string: &[u16], search: &[u16], from: usize) -> Option<usize> {
+    if from > string.len() {
+        return None;
+    }
+    if search.is_empty() {
+        return Some(from);
+    }
+    string[from..]
+        .windows(search.len())
+        .position(|window| window == search)
+        .map(|offset| from + offset)
+}
+
+/// L1 (`JS string replace`). Maps to: ECMAScript
+/// `String.prototype.replace(searchValue, replaceValue)` with a string for
+/// both, a language built-in with no CC file: the first occurrence, by UTF-16
+/// code units, is replaced with `replace_value` expanded by
+/// [`get_substitution`]; without one the string is returned unchanged. An
+/// empty `search_value` inserts at the start, as in JS.
+pub fn js_replace(s: &str, search_value: &str, replace_value: &str) -> String {
+    let string = s.encode_utf16().collect::<Vec<_>>();
+    let search = search_value.encode_utf16().collect::<Vec<_>>();
+    let Some(position) = utf16_index_of(&string, &search, 0) else {
+        return s.to_owned();
+    };
+    let template = replace_value.encode_utf16().collect::<Vec<_>>();
+    let matched = position..position + search.len();
+    let mut result = string[..position].to_vec();
+    result.extend(get_substitution(
+        &string,
+        matched.clone(),
+        &[],
+        None,
+        &template,
+    ));
+    result.extend_from_slice(&string[matched.end..]);
+    String::from_utf16_lossy(&result)
+}
+
 /// L1 (`JS string replace`). Maps to: ECMAScript
 /// `String.prototype.replaceAll(searchValue, replaceValue)` with a string for
-/// both, a language built-in with no CC file. Unlike `str::replace`, the
-/// replacement goes through GetSubstitution (ECMA-262 §22.1.3.19.1), which
-/// for a string search has no captures: `$$` is `$`, `$&` the match,
-/// `` $` `` the text before it and `$'` the text after it, and any other
-/// `$` stays as written. Matches are found left to right without overlap, as
-/// JS does; `search_value` must not be empty (JS then matches at every code
-/// unit, `str::match_indices` at every character).
+/// both: every occurrence, found left to right without overlap by UTF-16 code
+/// units, is replaced with `replace_value` expanded by [`get_substitution`]
+/// against the original string. An empty `search_value` matches at every
+/// code unit, as in JS; next to a character above U+FFFF that splits a
+/// surrogate pair, which a Rust `String` cannot hold (U+FFFD instead). CC has
+/// no empty search value.
 pub fn js_replace_all(s: &str, search_value: &str, replace_value: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut end_of_last_match = 0;
-    for (position, matched) in s.match_indices(search_value) {
-        result.push_str(&s[end_of_last_match..position]);
-        let mut rest = replace_value;
-        while let Some(dollar) = rest.find('$') {
-            result.push_str(&rest[..dollar]);
-            let after = &rest[dollar + 1..];
-            match after.as_bytes().first() {
-                Some(b'$') => result.push('$'),
-                Some(b'&') => result.push_str(matched),
-                Some(b'`') => result.push_str(&s[..position]),
-                Some(b'\'') => result.push_str(&s[position + matched.len()..]),
-                _ => {
-                    result.push('$');
-                    rest = after;
-                    continue;
-                }
-            }
-            rest = &after[1..];
-        }
-        result.push_str(rest);
-        end_of_last_match = position + matched.len();
+    let string = s.encode_utf16().collect::<Vec<_>>();
+    let search = search_value.encode_utf16().collect::<Vec<_>>();
+    let advance_by = search.len().max(1);
+    let mut positions = Vec::new();
+    let mut position = utf16_index_of(&string, &search, 0);
+    while let Some(found) = position {
+        positions.push(found);
+        position = utf16_index_of(&string, &search, found + advance_by);
     }
-    result.push_str(&s[end_of_last_match..]);
-    result
+    if positions.is_empty() {
+        return s.to_owned();
+    }
+    let template = replace_value.encode_utf16().collect::<Vec<_>>();
+    let mut result = Vec::with_capacity(string.len());
+    let mut end_of_last_match = 0;
+    for position in positions {
+        let matched = position..position + search.len();
+        result.extend_from_slice(&string[end_of_last_match..position]);
+        result.extend(get_substitution(
+            &string,
+            matched.clone(),
+            &[],
+            None,
+            &template,
+        ));
+        end_of_last_match = matched.end;
+    }
+    result.extend_from_slice(&string[end_of_last_match..]);
+    String::from_utf16_lossy(&result)
+}
+
+/// [`get_substitution`] for a regex match of `string`: its captures, and its
+/// named groups when the regex has any.
+pub(crate) fn regex_get_substitution(
+    string: &[u16],
+    matched: &regress::Match,
+    template: &[u16],
+) -> Vec<u16> {
+    let named = |name: &str| matched.named_group(name);
+    let named_captures = matched
+        .named_groups()
+        .next()
+        .is_some()
+        .then_some(&named as &dyn Fn(&str) -> Option<std::ops::Range<usize>>);
+    get_substitution(
+        string,
+        matched.range(),
+        &matched.captures,
+        named_captures,
+        template,
+    )
+}
+
+/// L1 (`JS string replace`). Maps to: `String.prototype.replace(regexp, fn)`
+/// for a global regex without the `u` flag (or `replaceAll` with one), over
+/// UTF-16 code units: the matches are taken left to right, and each is
+/// replaced with what `replace` returns for it. A string `replaceValue` is
+/// `|matched| regex_get_substitution(string, matched, template)`; see
+/// [`js_regex_replace_all`] for `&str`.
+pub(crate) fn js_regex_replace_all_with(
+    string: &[u16],
+    regex: &regress::Regex,
+    mut replace: impl FnMut(&regress::Match) -> Vec<u16>,
+) -> Vec<u16> {
+    let mut output = Vec::with_capacity(string.len());
+    let mut end_of_last_match = 0;
+    for matched in regex.find_from_ucs2(string, 0) {
+        output.extend_from_slice(&string[end_of_last_match..matched.start()]);
+        output.extend(replace(&matched));
+        end_of_last_match = matched.end();
+    }
+    output.extend_from_slice(&string[end_of_last_match..]);
+    output
+}
+
+/// L1 (`JS string replace`). Maps to: `s.replace(regexp, replaceValue)` for a
+/// regex without the `g` and `u` flags and a string `replaceValue`: the first
+/// match is replaced with `replace_value` expanded by [`get_substitution`]
+/// (captures and named groups included). The regex itself must be written in
+/// `regress`, which matches ECMAScript; a Rust `regex` replacement string has
+/// different `$` rules and must not stand in for this. Without `u` the regex
+/// matches UTF-16 code units, so a pattern holding a character above U+FFFF
+/// must be built from code units (`Regex::from_unicode(p.encode_utf16()
+/// .map(u32::from), flags)`); `Regex::new` would keep it as one code point that
+/// never matches. A match that splits a surrogate pair leaves U+FFFD.
+pub fn js_regex_replace(s: &str, regex: &regress::Regex, replace_value: &str) -> String {
+    let string = s.encode_utf16().collect::<Vec<_>>();
+    let Some(matched) = regex.find_from_ucs2(&string, 0).next() else {
+        return s.to_owned();
+    };
+    let template = replace_value.encode_utf16().collect::<Vec<_>>();
+    let mut result = string[..matched.start()].to_vec();
+    result.extend(regex_get_substitution(&string, &matched, &template));
+    result.extend_from_slice(&string[matched.end()..]);
+    String::from_utf16_lossy(&result)
+}
+
+/// L1 (`JS string replace`). Maps to: `s.replace(regexp, replaceValue)` (and
+/// `replaceAll`) for a regex with the `g` flag and without `u`, and a string
+/// `replaceValue`: every match is replaced with `replace_value` expanded by
+/// [`get_substitution`]. The regex construction and U+FFFD notes of
+/// [`js_regex_replace`] apply.
+pub fn js_regex_replace_all(s: &str, regex: &regress::Regex, replace_value: &str) -> String {
+    let string = s.encode_utf16().collect::<Vec<_>>();
+    let template = replace_value.encode_utf16().collect::<Vec<_>>();
+    String::from_utf16_lossy(&js_regex_replace_all_with(&string, regex, |matched| {
+        regex_get_substitution(&string, matched, &template)
+    }))
 }
 
 /// L1 (`JS number parsing`). Maps to: ECMAScript `parseInt(string, radix)`
@@ -471,6 +683,77 @@ fn number_value_for_binary_digits(digits: &str, radix: u32) -> f64 {
 mod tests {
     use super::*;
     use crate::utils::zod::javascript_number_to_string;
+
+    /// `tests/fixtures/oracles/js-replace/cases.jsonl`, written by
+    /// `tests/fixtures/oracles/generators/j3_replace_oracle.mjs` under Node
+    /// and Bun (identical): 11,884 `replace` / `replaceAll` / regex cases.
+    #[test]
+    fn js_replace_family_matches_the_node_and_bun_corpus() {
+        let corpus = include_str!("../../tests/fixtures/oracles/js-replace/cases.jsonl");
+        let mut count = 0;
+        for line in corpus.lines() {
+            let case: serde_json::Value = serde_json::from_str(line).expect("corpus line");
+            let text = |key: &str| case[key].as_str().expect("corpus field");
+            let actual = match text("op") {
+                "replace" => js_replace(text("s"), text("search"), text("r")),
+                "replaceAll" => js_replace_all(text("s"), text("search"), text("r")),
+                "regex" => {
+                    let regex = regress::Regex::new(text("pattern")).expect("corpus pattern");
+                    if case["global"].as_bool().expect("corpus flag") {
+                        js_regex_replace_all(text("s"), &regex, text("r"))
+                    } else {
+                        js_regex_replace(text("s"), &regex, text("r"))
+                    }
+                }
+                op => panic!("unknown op {op}"),
+            };
+            assert_eq!(actual, text("out"), "{line}");
+            count += 1;
+        }
+        assert_eq!(count, 11_884);
+    }
+
+    /// GetSubstitution's edges, with values from Node and Bun.
+    #[test]
+    fn get_substitution_matches_official_edges() {
+        let re = |pattern: &str| regress::Regex::new(pattern).unwrap();
+        assert_eq!(
+            js_regex_replace_all(
+                "abc",
+                &re("(b)"),
+                "[$00|$01|$1|$10|$2|$0|$&|$`|$'|$$|$<x>|$]"
+            ),
+            "a[$00|b|b|b0|$2|$0|b|a|c|$|$<x>|$]c"
+        );
+        assert_eq!(
+            js_regex_replace_all("abc", &re("(?<x>b)"), "[$<x>|$<y>|$<x|$1]"),
+            "a[b||$<x|b]c"
+        );
+        assert_eq!(js_regex_replace_all("a1b", &re(r"(\d)?b"), "[$1]"), "a[1]");
+        assert_eq!(
+            js_regex_replace_all("aaa", &re("a*?"), "<$&>"),
+            "<>a<>a<>a<>"
+        );
+        assert_eq!(
+            js_regex_replace_all("abcabc", &re("(a)(b)(c)"), "$3$2$1$11"),
+            "cbaa1cbaa1"
+        );
+        assert_eq!(js_regex_replace_all("😀x😀", &re("x"), "[$`]"), "😀[😀]😀");
+        // A string search has no captures: `$1` and `$<x>` stay.
+        assert_eq!(
+            js_replace("aXbXc", "X", "[$1|$<x>|$&|$`|$'|$$]"),
+            "a[$1|$<x>|X|a|bXc|$]bXc"
+        );
+        assert_eq!(
+            js_replace_all("aXbXc", "X", "[$1|$<x>|$&|$`|$'|$$]"),
+            "a[$1|$<x>|X|a|bXc|$]b[$1|$<x>|X|aXb|c|$]c"
+        );
+        // No match: unchanged. An empty search inserts at the start, or
+        // between every code unit for `replaceAll`.
+        assert_eq!(js_replace("abc", "z", "$&$&"), "abc");
+        assert_eq!(js_replace("abc", "", "-"), "-abc");
+        assert_eq!(js_replace_all("abc", "", "-"), "-a-b-c-");
+    }
 
     /// ECMAScript `trim` / `trimStart` / `trimEnd`: every WhiteSpace (TAB,
     /// VT, FF, ZWNBSP, the Zs category) and LineTerminator (LF, CR, LS, PS)

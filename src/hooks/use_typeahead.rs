@@ -665,6 +665,17 @@ pub fn handle_tab(scope: &TypeaheadHandlerScope<'_>) -> Option<SuggestionAccepta
                     )?;
                 // Don't clear suggestions so user can continue typing or
                 // select a specific option; `updateSuggestions` refreshes them.
+                // CC also calls `updateSuggestions(input.replace(token,
+                // replacementValue), cursorOffset)` here (`useTypeahead.tsx
+                // :1398-1401`), with the first occurrence, `$` expansion and the
+                // old cursor. The input-change effect (`:1140-1155`) runs after
+                // it with the real input. Where the two queries differ, the
+                // effect's lands on the guarded branches: the debounced file
+                // fetch, `@` paths (`latestPathTokenRef`) and bash
+                // (`latestBashInputRef`). `/add-dir` directory completion
+                // (`:852`) and `/resume` title search (`:880`) await with no
+                // such guard, so there CC races and either may land. Only the
+                // effect's refresh is here.
                 Some(SuggestionAcceptance::Replace {
                     input: new_input,
                     cursor_offset,

@@ -15,6 +15,8 @@ const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
 const AMPERSAND_TOKEN: &str = "<<:AMPERSAND_TOKEN:>>";
 const DOLLAR_TOKEN: &str = "<<:DOLLAR_TOKEN:>>";
 
+// CC `diff.ts:35-41` `replaceAll` with the token constants above, which hold
+// no `$` (the one `'$'` replacement expands to itself).
 fn escape_for_diff(value: &str) -> String {
     value
         .replace('&', AMPERSAND_TOKEN)

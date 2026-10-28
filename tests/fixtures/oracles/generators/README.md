@@ -114,6 +114,13 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   (or `CC_REBUILD_ROOT`). The two outputs differ in one line only, `tasks
   readdir order`: Node's readdir sorts the names (libuv scandir), Bun's
   returns directory order; the Rust port follows Node.
+- `j3_replace_oracle.mjs <out.jsonl>` writes the J3 corpus,
+  `../js-replace/cases.jsonl`: String.prototype `replace` / `replaceAll` with a
+  string replaceValue, string and regex search, from a mulberry32 stream
+  (seed 0x13e9). 11,884 cases (116 whose result holds a lone surrogate are
+  skipped), SHA-256
+  `f10135c8d156cdbe7e5d10139aed46e309b849777428f1cdcc5998048e5e4648`, identical
+  under Node and Bun.
 
 ## Harness
 

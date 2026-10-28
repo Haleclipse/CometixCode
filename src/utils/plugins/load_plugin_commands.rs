@@ -425,13 +425,10 @@ pub fn get_prompt_for_command(
         } else {
             dir.into_owned()
         };
-        content = crate::utils::argument_substitution::replace_all_with_string(
-            &content,
-            &SKILL_DIR_VARIABLE,
-            &dir,
-        );
+        content =
+            crate::utils::string_utils::js_regex_replace_all(&content, &SKILL_DIR_VARIABLE, &dir);
     }
-    content = crate::utils::argument_substitution::replace_all_with_string(
+    content = crate::utils::string_utils::js_regex_replace_all(
         &content,
         &SESSION_ID_VARIABLE,
         &crate::bootstrap::state::get_session_id(),

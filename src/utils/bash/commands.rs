@@ -63,7 +63,9 @@ fn split_with_operators_after(
     // continuation-joined, not the raw original.
     let command_original_joined = join_continuation_lines(command);
 
-    // Try to parse the command to detect malformed syntax
+    // Try to parse the command to detect malformed syntax. (CC's
+    // `replaceAll`s here take placeholders built from constants and a hex
+    // salt, which hold no `$`, so `str::replace` is the same.)
     let parse_result = super::shell_quote::try_parse_shell_command(
         &command_with_continuations_joined
             .replace('"', &format!("\"{}", placeholders.double_quote)) // parse() strips out quotes :P
@@ -117,7 +119,8 @@ fn split_with_operators_after(
         ParseEntry::String(part) => part,
         // shell-quote keeps comment text verbatim, including the injected
         // `"PLACEHOLDER` / `'PLACEHOLDER` markers; un-placeholdering them
-        // would double each quote. Strip the injected quote first (`:202-219`).
+        // would double each quote. Strip the injected quote first (`:202-219`;
+        // the replacements are the `$`-free placeholders).
         ParseEntry::Comment(comment) => {
             let cleaned = comment
                 .replace(
@@ -135,6 +138,7 @@ fn split_with_operators_after(
     });
 
     // 3. Map quotes and escaped parentheses back to their original form
+    // (constant replacements: `'`, `"`, `\n`, `\(`, `\)`).
     let new_line = format!("\n{}\n", placeholders.new_line);
     let quoted_parts = string_parts
         .map(|part| {
@@ -305,6 +309,7 @@ fn is_command_list(command: &str) -> bool {
 
     let placeholders = generate_placeholders();
     let extraction = super::heredoc::extract_heredocs(command, false);
+    // The replacements are the `$`-free placeholders (constants and a hex salt).
     let Ok(parts) = super::shell_quote::try_parse_shell_command(
         &extraction
             .processed_command

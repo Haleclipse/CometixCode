@@ -1,6 +1,5 @@
 //! Maps to: CC `components/PromptInput/inputPaste.ts:1-90`.
 
-use regex::Regex;
 use std::collections::BTreeMap;
 
 pub const TRUNCATION_THRESHOLD: usize = 10_000;
@@ -70,26 +69,6 @@ pub fn maybe_truncate_message_for_input(text: &str, next_paste_id: usize) -> Tru
         truncated_text: format!("{start}{reference}{end}"),
         placeholder_content,
     }
-}
-
-/// Expands collapsed pasted-text chips before the model request while leaving
-/// image chips in display text; images become adjacent typed content blocks.
-pub fn expand_text_references(input: &str, pasted: &BTreeMap<usize, PastedContent>) -> String {
-    let mut expanded = input.to_string();
-    for (id, content) in pasted {
-        let PastedContent::Text { content, .. } = content else {
-            continue;
-        };
-        let pattern = format!(
-            r"\[(?:\.\.\.Truncated text #{id} \+\d+ lines\.\.\.|Pasted text #{id}(?: \+\d+ lines)?)\]"
-        );
-        if let Ok(reference) = Regex::new(&pattern) {
-            expanded = reference
-                .replace_all(&expanded, content.as_str())
-                .into_owned();
-        }
-    }
-    expanded
 }
 
 pub fn prune_unreferenced_images(
@@ -186,10 +165,6 @@ mod tests {
                 },
             ),
         ]);
-        assert_eq!(
-            expand_text_references("before [...Truncated text #1 +9 lines...] after", &pasted),
-            "before full text after"
-        );
         assert_eq!(image_content_blocks(&pasted).len(), 1);
         assert!(prune_unreferenced_images("[Image #2]", &pasted).contains_key(&2));
         assert!(!prune_unreferenced_images("deleted", &pasted).contains_key(&2));

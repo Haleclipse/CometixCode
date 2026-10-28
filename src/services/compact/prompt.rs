@@ -1,6 +1,9 @@
 //! Compaction prompts and summary formatting.
 //! Maps to CC `services/compact/prompt.ts`.
 
+use crate::utils::string_utils::{JsTrim, js_regex_replace, js_regex_replace_all};
+use std::sync::LazyLock;
+
 const COMPACT_PROMPT_TEMPLATE: &str = include_str!("base_compact_prompt.txt");
 
 /// Maps to CC `getCompactPrompt(...)`.
@@ -33,11 +36,37 @@ pub fn get_partial_compact_prompt(
 }
 
 /// Maps to CC `formatCompactSummary(...)`.
+/// CC `prompt.ts:311-335`. The summary is model output, so its text goes in
+/// as a string replaceValue as in CC: `$&`, `` $` ``, `$'` and `$$` in it are
+/// expanded.
 pub fn format_compact_summary(summary: &str) -> String {
-    let without_analysis = strip_first_tagged_section(summary, "analysis");
-    let formatted = replace_first_summary_section(&without_analysis);
-    collapse_blank_lines(&formatted).trim().to_string()
+    let mut formatted_summary = js_regex_replace(summary, &ANALYSIS_SECTION, "");
+
+    if let Some(summary_match) = SUMMARY_CAPTURE.find(&formatted_summary) {
+        let content = summary_match
+            .group(1)
+            .map(|range| formatted_summary[range].to_owned())
+            .unwrap_or_default();
+        formatted_summary = js_regex_replace(
+            &formatted_summary,
+            &SUMMARY_SECTION,
+            &format!("Summary:\n{}", content.js_trim()),
+        );
+    }
+
+    formatted_summary = js_regex_replace_all(&formatted_summary, &BLANK_LINES, "\n\n");
+    formatted_summary.js_trim().to_owned()
 }
+
+// CC `prompt.ts:316, 322, 326, 332`.
+static ANALYSIS_SECTION: LazyLock<regress::Regex> =
+    LazyLock::new(|| regress::Regex::new(r"<analysis>[\s\S]*?<\/analysis>").expect("source regex"));
+static SUMMARY_CAPTURE: LazyLock<regress::Regex> =
+    LazyLock::new(|| regress::Regex::new(r"<summary>([\s\S]*?)<\/summary>").expect("source regex"));
+static SUMMARY_SECTION: LazyLock<regress::Regex> =
+    LazyLock::new(|| regress::Regex::new(r"<summary>[\s\S]*?<\/summary>").expect("source regex"));
+static BLANK_LINES: LazyLock<regress::Regex> =
+    LazyLock::new(|| regress::Regex::new(r"\n\n+").expect("source regex"));
 
 /// Maps to CC `getCompactUserSummaryMessage(...)`.
 pub fn get_compact_user_summary_message(
@@ -65,54 +94,6 @@ pub fn get_compact_user_summary_message(
     base
 }
 
-fn strip_first_tagged_section(input: &str, tag: &str) -> String {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let Some(start) = input.find(&open) else {
-        return input.to_string();
-    };
-    let Some(relative_end) = input[start + open.len()..].find(&close) else {
-        return input.to_string();
-    };
-    let end = start + open.len() + relative_end + close.len();
-    format!("{}{}", &input[..start], &input[end..])
-}
-
-fn replace_first_summary_section(input: &str) -> String {
-    let Some(start) = input.find("<summary>") else {
-        return input.to_string();
-    };
-    let body_start = start + "<summary>".len();
-    let Some(relative_end) = input[body_start..].find("</summary>") else {
-        return input.to_string();
-    };
-    let body_end = body_start + relative_end;
-    let end = body_end + "</summary>".len();
-    format!(
-        "{}Summary:\n{}{}",
-        &input[..start],
-        input[body_start..body_end].trim(),
-        &input[end..]
-    )
-}
-
-fn collapse_blank_lines(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut consecutive_newlines = 0usize;
-    for ch in input.chars() {
-        if ch == '\n' {
-            consecutive_newlines += 1;
-            if consecutive_newlines <= 2 {
-                out.push(ch);
-            }
-        } else {
-            consecutive_newlines = 0;
-            out.push(ch);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +113,31 @@ mod tests {
                 "<analysis>draft</analysis>\n\n<summary>\nUseful context\n</summary>"
             ),
             "Summary:\nUseful context"
+        );
+    }
+
+    /// Expected values from CC `formatCompactSummary` under Node and Bun: the
+    /// summary text is a string replaceValue, `trim` is JS's, and each
+    /// replace without `g` takes the first match only.
+    #[test]
+    fn compact_summary_follows_official_replace_semantics() {
+        assert_eq!(
+            format_compact_summary(
+                "<analysis>draft</analysis>\n\n\n<summary>\n  Use $& and $' and $$ and $`.\n</summary>\n\n\n\nTail\u{feff}"
+            ),
+            "Summary:\nUse <summary>\n  Use $& and $' and $$ and $`.\n</summary> and \n\nTail\u{feff} and $ and \n\n.\n\nTail"
+        );
+        assert_eq!(
+            format_compact_summary("pre <summary>\u{85}a\u{85}</summary> post"),
+            "pre Summary:\n\u{85}a\u{85} post"
+        );
+        assert_eq!(
+            format_compact_summary("<summary>one</summary><summary>two</summary>"),
+            "Summary:\none<summary>two</summary>"
+        );
+        assert_eq!(
+            format_compact_summary("<analysis>a</analysis><analysis>b</analysis>"),
+            "<analysis>b</analysis>"
         );
     }
     #[test]

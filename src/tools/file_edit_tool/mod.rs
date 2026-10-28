@@ -132,6 +132,11 @@ fn validation_error(message: impl Into<String>, error_code: i32) -> EditValidati
     }
 }
 
+/// Maps to CC `FileEditTool.ts:349-353`: `file.replaceAll` / `file.replace`
+/// with `new_string` as a string replaceValue, so `$&`, `` $` ``, `$'` and
+/// `$$` expand here. The real write (`utils.ts:212-216`) passes a function and
+/// does not expand them; the settings check validates the expanded content,
+/// as CC does.
 fn simulated_settings_edit(
     file: &str,
     actual_old_string: &str,
@@ -139,9 +144,9 @@ fn simulated_settings_edit(
     replace_all: bool,
 ) -> String {
     if replace_all {
-        file.replace(actual_old_string, new_string)
+        crate::utils::string_utils::js_replace_all(file, actual_old_string, new_string)
     } else {
-        file.replacen(actual_old_string, new_string, 1)
+        crate::utils::string_utils::js_replace(file, actual_old_string, new_string)
     }
 }
 
@@ -324,17 +329,18 @@ pub(crate) fn validate_edit_input(
         ));
     }
 
-    let updated_settings = simulated_settings_edit(
-        &file_content,
-        &actual_old_string,
-        &input.new_string,
-        input.replace_all,
-    );
     if let Some(error) =
         crate::utils::settings::validate_edit_tool::validate_input_for_settings_file_edit(
             &full_path,
             &file_content,
-            &updated_settings,
+            || {
+                simulated_settings_edit(
+                    &file_content,
+                    &actual_old_string,
+                    &input.new_string,
+                    input.replace_all,
+                )
+            },
             // `isClaudeSettingsPath` expands against `getCwd()`
             // (`filesystem.ts:203` `expandPath(filePath)`).
             &crate::utils::cwd::get_cwd(),
@@ -1399,6 +1405,48 @@ mod tests {
                 .starts_with("Claude Code settings.json validation failed after edit:")
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC simulates the settings edit with a string replaceValue
+    /// (`FileEditTool.ts:349-353`), so `$&` in `new_string` expands to the
+    /// match. That can block an edit taken literally as valid, and allow one
+    /// taken literally as invalid.
+    #[test]
+    fn settings_edit_simulation_expands_dollar_patterns_like_official() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("settings-dollar");
+        let path = root.join(".claude/settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let validate = |original: &str, old_string: &str, new_string: &str| {
+            std::fs::write(&path, original).unwrap();
+            let mut context = ToolUseContext::default();
+            seed_read_state(&mut context, &path, original);
+            let input = FileEditInput {
+                file_path: path.display().to_string(),
+                old_string: old_string.to_string(),
+                new_string: new_string.to_string(),
+                replace_all: false,
+            };
+            crate::utils::cwd::CWD_OVERRIDE
+                .sync_scope(root.clone(), || validate_edit_input(&input, &context))
+                .map(|_| ())
+                .map_err(|error| error.error_code)
+        };
+        // `""bash""bash""` is not JSON (taken literally: the valid `"$&$&"`).
+        assert_eq!(
+            validate("{\"env\":{\"A\":\"bash\"}}\n", "\"bash\"", "\"$&$&\""),
+            Err(10)
+        );
+        // `$&` is `bash` again, a valid `defaultShell` (taken literally: the
+        // invalid `"$&"`).
+        assert_eq!(
+            validate("{\"defaultShell\":\"bash\"}\n", "bash", "$&"),
+            Ok(())
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

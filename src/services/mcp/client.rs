@@ -2299,7 +2299,13 @@ mod runtime {
                 let proxy_url = format!(
                     "{}{}",
                     oauth.mcp_proxy_url,
-                    oauth.mcp_proxy_path.replace("{server_id}", id)
+                    // CC `client.ts:880` `.replace('{server_id}', serverRef.id)`:
+                    // the first occurrence, the id as a string replaceValue.
+                    crate::utils::string_utils::js_replace(
+                        &oauth.mcp_proxy_path,
+                        "{server_id}",
+                        id
+                    )
                 );
                 serve_claude_ai_proxy_http(name, &proxy_url).await
             }

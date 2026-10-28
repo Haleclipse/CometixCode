@@ -35,24 +35,52 @@ pub fn format_image_ref(id: usize) -> String {
     format!("[Image #{id}]")
 }
 
-/// Maps to: CC `history.ts#parseReferences`.
+/// Maps to: CC `history.ts:62-75#parseReferences`. JS `\d` is ASCII digits;
+/// the id is `parseInt(match[2] || '0')`, so a value past `usize` saturates
+/// (and names no pasted content) instead of dropping the reference.
 pub fn parse_references(input: &str) -> Vec<TextReference> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"\[(Pasted text|Image|\.\.\.Truncated text) #(\d+)(?: \+\d+ lines)?(\.)*\]")
-            .expect("valid history reference pattern")
+        Regex::new(
+            r"\[(Pasted text|Image|\.\.\.Truncated text) #([0-9]+)(?: \+[0-9]+ lines)?(\.)*\]",
+        )
+        .expect("valid history reference pattern")
     });
     re.captures_iter(input)
         .filter_map(|caps| {
             let full = caps.get(0)?;
-            let id: usize = caps.get(2)?.as_str().parse().ok()?;
-            (id > 0).then(|| TextReference {
-                id,
+            let id = crate::utils::string_utils::js_parse_int(
+                caps.get(2).map_or("0", |id| id.as_str()),
+                None,
+            );
+            (id > 0.0).then(|| TextReference {
+                id: id as usize,
                 match_text: full.as_str().to_string(),
                 index: full.start(),
             })
         })
         .collect()
+}
+
+/// Maps to: CC `history.ts:81-100#expandPastedTextRefs`. Each text reference
+/// is spliced in at its original offset, last first, so placeholder-like text
+/// inside pasted content is never taken for a reference, and the content goes
+/// in as it is (no `$` expansion). Image references stay.
+pub fn expand_pasted_text_refs(
+    input: &str,
+    pasted_contents: &BTreeMap<usize, PastedContent>,
+) -> String {
+    let mut expanded = input.to_string();
+    for reference in parse_references(input).iter().rev() {
+        let Some(PastedContent::Text { content, .. }) = pasted_contents.get(&reference.id) else {
+            continue;
+        };
+        expanded.replace_range(
+            reference.index..reference.index + reference.match_text.len(),
+            content,
+        );
+    }
+    expanded
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -749,5 +777,51 @@ mod tests {
             ]
         );
         assert_eq!(format_image_ref(12), "[Image #12]");
+    }
+
+    /// Expected values from CC `expandPastedTextRefs` under Node and Bun:
+    /// content goes in as it is (its `$` patterns and reference-like text
+    /// stay), references are found in the original input only, `\d` is ASCII
+    /// and id 0 is no reference.
+    #[test]
+    fn expand_pasted_text_refs_splices_like_official() {
+        let pasted = BTreeMap::from([
+            (
+                1,
+                PastedContent::Text {
+                    id: 1,
+                    content: "$5 $HOME $& [Pasted text #2]".to_string(),
+                },
+            ),
+            (
+                2,
+                PastedContent::Text {
+                    id: 2,
+                    content: "TWO".to_string(),
+                },
+            ),
+            (
+                3,
+                PastedContent::Image {
+                    id: 3,
+                    media_type: None,
+                    data: None,
+                    filename: None,
+                    dimensions: None,
+                    source_path: None,
+                },
+            ),
+        ]);
+        assert_eq!(
+            expand_pasted_text_refs("[Pasted text #1 +2 lines] and [Pasted text #2]", &pasted),
+            "$5 $HOME $& [Pasted text #2] and TWO"
+        );
+        assert_eq!(
+            expand_pasted_text_refs(
+                "x [Image #3] [Pasted text #\u{661}] [Pasted text #0] [...Truncated text #2 +9 lines...]",
+                &pasted
+            ),
+            "x [Image #3] [Pasted text #\u{661}] [Pasted text #0] TWO"
+        );
     }
 }
