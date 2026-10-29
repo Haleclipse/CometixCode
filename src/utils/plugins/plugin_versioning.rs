@@ -70,7 +70,7 @@ pub async fn calculate_plugin_version(
 }
 /// Maps to: CC pluginVersioning.ts:137-139#getGitCommitSha.
 pub async fn get_git_commit_sha(path: &Path) -> Option<String> {
-    crate::utils::git::git_filesystem::get_head_for_dir(path).await
+    crate::utils::git::git_filesystem::get_head_for_dir(path)
 }
 /// Maps to: CC pluginVersioning.ts:151-172#getVersionFromPath.
 pub fn get_version_from_path(path: &str) -> Option<String> {

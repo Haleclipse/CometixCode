@@ -1231,7 +1231,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         .to_string();
                                     let target = match launch {
                                         commands::resume::CliSessionLaunch::Continue => {
-                                            commands::resume::load_for_continue(&project).map_err(
+                                            commands::resume::load_for_continue().map_err(
                                                 |error| match error {
                                                     commands::resume::ResumeError::NoConversations => {
                                                         "No conversation found to continue".to_string()
@@ -1489,6 +1489,29 @@ pub(crate) fn build_headless_tools(
 ///
 /// Mount shape: resolve launch inputs → `show_setup_screens` →
 /// `repl_launcher::launch_repl` / `dialog_launchers::launch_resume_chooser`.
+/// Maps to: CC `main.tsx:2023-2058`, the `--session-id` checks both modes run
+/// before `setup()`, in CC's order: the flag conflict, `validateUuid`, then
+/// `sessionIdExists`. `if (sessionId)` skips the block for an empty value.
+/// The `--sdk-url` exemption from the last two is not ported (no `--sdk-url`).
+pub(crate) fn validate_session_id_option(config: &crate::cli::CliConfig) -> Result<(), String> {
+    let Some(session_id) = config.session_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    if (config.continue_session || config.resume.is_some()) && !config.fork_session {
+        return Err(
+            "--session-id can only be used with --continue or --resume if --fork-session is also specified."
+                .to_string(),
+        );
+    }
+    if !utils::session_storage::validate_uuid(session_id) {
+        return Err("Invalid session ID. Must be a valid UUID.".to_string());
+    }
+    if utils::session_storage::session_id_exists(session_id) {
+        return Err(format!("Session ID {session_id} is already in use."));
+    }
+    Ok(())
+}
+
 pub fn run(config: crate::cli::CliConfig) {
     let argv = config.argv.clone();
     utils::tls_provider::install_crypto_provider();
@@ -1548,6 +1571,13 @@ pub fn run(config: crate::cli::CliConfig) {
         eprintln!("{error}");
         utils::cleanup_registry::exit_process(1);
     }
+    if let Err(error) = validate_session_id_option(&config) {
+        eprintln!(
+            "{}",
+            chalk::Chalk::new().red().apply(&format!("Error: {error}"))
+        );
+        utils::cleanup_registry::exit_process(1);
+    }
 
     let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
     // This is the port's stand-in for Node's single process event loop: the
@@ -1563,6 +1593,17 @@ pub fn run(config: crate::cli::CliConfig) {
     // Maps to: CC main.tsx `[STARTUP] Running setup()...`
     let setup_started = std::time::Instant::now();
     utils::debug::log_for_debugging("[STARTUP] Running setup()...");
+
+    // Maps to: CC setup.ts:82-84 with `main.tsx:2833`'s
+    // `sessionId ? validateUuid(sessionId) : undefined`: a custom session ID
+    // replaces the generated one before anything is recorded.
+    if let Some(session_id) = config
+        .session_id
+        .as_deref()
+        .filter(|id| utils::session_storage::validate_uuid(id))
+    {
+        bootstrap::state::switch_session(session_id.to_string(), None);
+    }
 
     // Maps to: CC setup.ts:115-158, interactive-only interrupted Terminal.app
     // recovery before setup continues. This is the existing setup integration
@@ -1928,6 +1969,62 @@ mod tests {
         std::iter::once("cometix".to_string())
             .chain(args.iter().map(|arg| arg.to_string()))
             .collect()
+    }
+
+    /// CC `main.tsx:2023-2058`, both modes: the flag conflict is reported
+    /// before the UUID check, the UUID check is `validateUuid`'s 8-4-4-4-12
+    /// form only, and `sessionIdExists` looks under the original cwd.
+    #[test]
+    fn session_id_option_matches_official_order_and_checks() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root =
+            std::env::temp_dir().join(format!("cometix-session-id-{}", uuid::Uuid::new_v4()));
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
+        let original = root.join("project");
+        fs::create_dir_all(&original).unwrap();
+        let _project = PinnedProjectDir::at(&original);
+        let config =
+            |session_id: &str, continue_session: bool, fork_session: bool| crate::cli::CliConfig {
+                session_id: Some(session_id.to_string()),
+                continue_session,
+                fork_session,
+                ..crate::cli::CliConfig::default()
+            };
+
+        assert_eq!(
+            validate_session_id_option(&config("not-a-uuid", true, false)).unwrap_err(),
+            "--session-id can only be used with --continue or --resume if --fork-session is also specified."
+        );
+        for invalid in [
+            "not-a-uuid",
+            "550e8400e29b41d4a716446655440000",
+            "{550e8400-e29b-41d4-a716-446655440000}",
+        ] {
+            assert_eq!(
+                validate_session_id_option(&config(invalid, false, false)).unwrap_err(),
+                "Invalid session ID. Must be a valid UUID.",
+                "{invalid}"
+            );
+        }
+        assert!(validate_session_id_option(&config("", true, false)).is_ok());
+
+        let taken = uuid::Uuid::new_v4().to_string();
+        let path =
+            utils::session_storage::get_session_file_path(&original.display().to_string(), &taken);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+        let taken_result = validate_session_id_option(&config(&taken, true, true));
+        let free =
+            validate_session_id_option(&config(&uuid::Uuid::new_v4().to_string(), false, false));
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            taken_result.unwrap_err(),
+            format!("Session ID {taken} is already in use.")
+        );
+        assert!(free.is_ok());
     }
 
     /// CC `main.tsx:734-752`: a `--settings` file path goes through

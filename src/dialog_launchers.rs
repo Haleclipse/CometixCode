@@ -208,7 +208,8 @@ mod tests {
         ));
         let project_path = cwd.display().to_string();
         for index in 0..65 {
-            let session_id = format!("progressive-dialog-{index:03}");
+            // Listed sessions are `<uuid>.jsonl` (`sessionStorage.ts:4547`).
+            let session_id = format!("00000000-0000-4000-8000-{index:012}");
             let path =
                 crate::utils::session_storage::get_session_file_path(&project_path, &session_id);
             fs::create_dir_all(path.parent().unwrap()).unwrap();

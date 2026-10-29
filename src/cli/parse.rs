@@ -537,6 +537,19 @@ mod tests {
             "123e4567-e89b-12d3-a456-426614174000",
         ]));
         assert!(fork.unimplemented_reasons().is_empty());
+
+        // Interactive `--session-id` is Live; interactive `--fork-session`
+        // is still unwired.
+        let interactive = parse_cli_config(&argv(&[
+            "--session-id",
+            "123e4567-e89b-12d3-a456-426614174000",
+        ]));
+        assert!(interactive.unimplemented_reasons().is_empty());
+        let interactive_fork = parse_cli_config(&argv(&["--resume", "abc", "--fork-session"]));
+        assert_eq!(
+            interactive_fork.unimplemented_reasons(),
+            vec!["--fork-session".to_string()]
+        );
     }
 
     #[test]

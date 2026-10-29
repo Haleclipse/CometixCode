@@ -82,7 +82,7 @@ async fn git_output(cwd: &Path, args: &[&str]) -> Option<(i32, String)> {
 async fn is_in_transient_git_state() -> bool {
     // CC `:308` `getGitDir(getCwd())` (`git.ts:231` → `resolveGitDir`).
     let Some(git_dir) =
-        crate::utils::git::git_filesystem::resolve_git_dir(&crate::utils::cwd::get_cwd()).await
+        crate::utils::git::git_filesystem::resolve_git_dir(&crate::utils::cwd::get_cwd())
     else {
         return false;
     };

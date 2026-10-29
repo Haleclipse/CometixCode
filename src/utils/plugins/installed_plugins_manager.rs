@@ -421,7 +421,7 @@ pub fn add_installed_plugin(
 
 /// Maps to: CC installedPluginsManager.ts:1002-1005#getGitCommitSha.
 pub async fn get_git_commit_sha(dir_path: &Path) -> Option<String> {
-    crate::utils::git::git_filesystem::get_head_for_dir(dir_path).await
+    crate::utils::git::git_filesystem::get_head_for_dir(dir_path)
 }
 
 /// Maps to: CC installedPluginsManager.ts:746-789 return object.

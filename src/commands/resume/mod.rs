@@ -250,13 +250,12 @@ pub fn load_for_picker(project_path: &str, session_id: &str) -> Result<ResumeTar
     load_for_picker_selection(&selection)
 }
 
-/// Maps to: CC `-c/--continue` → latest same-repo resumable session.
-pub fn load_for_continue(project_path: &str) -> Result<ResumeTarget, ResumeError> {
-    let worktree_paths = get_worktree_paths(project_path);
-    let sessions = filter_resumable_sessions(
-        session_storage::list_same_repo_sessions(project_path, &worktree_paths),
-        None,
-    );
+/// Maps to: CC `-c/--continue`, `loadConversationForResume(undefined)`
+/// (`conversationRecovery.ts:487-506`): the newest log of
+/// `loadMessageLogs()`, which lists the original cwd's project directory only.
+/// Sessions of the repository's other worktrees are not candidates.
+pub fn load_for_continue() -> Result<ResumeTarget, ResumeError> {
+    let sessions = filter_resumable_sessions(session_storage::load_message_logs(), None);
     let Some(latest) = sessions.first() else {
         return Err(ResumeError::NoConversations);
     };
@@ -1188,6 +1187,87 @@ mod tests {
             Some(path.to_string_lossy().as_ref())
         );
     }
+    /// CC `--continue` (`conversationRecovery.ts:487-506` → `loadMessageLogs`,
+    /// `sessionStorage.ts:2560-2561`) lists only the original cwd's project
+    /// directory: a newer session from another worktree of the same repository
+    /// is not continued.
+    #[test]
+    fn continue_reads_only_the_original_cwd_project_dir_like_official() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("resume-continue-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let main = root.join("main");
+        let worktree = root.join("wt");
+        fs::create_dir_all(&main).unwrap();
+        // Keep the host's git configuration, hooks and repository variables out.
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&main)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "init"]);
+        git(&[
+            "worktree",
+            "add",
+            "--quiet",
+            worktree.to_str().unwrap(),
+            "-b",
+            "wt",
+        ]);
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
+        let _project = PinnedProjectDir::at(&main);
+
+        let write = |project: &Path, id: &str, seconds: u64| {
+            let path = session_storage::get_session_file_path(project.to_str().unwrap(), id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let row = json!({"type":"user","uuid":format!("{id}-user"),"parentUuid":null,
+                "sessionId":id,"cwd":project,"timestamp":"2026-10-29T01:00:00Z",
+                "message":{"role":"user","content":"continue me"}});
+            fs::write(&path, format!("{row}\n")).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+        };
+        let own = Uuid::new_v4().to_string();
+        let other = Uuid::new_v4().to_string();
+        write(&main, &own, 1_700_000_000);
+        write(&worktree, &other, 1_800_000_000);
+
+        let main_path = main.to_str().unwrap();
+        // The same-repo listing the picker uses (`loadSameRepoMessageLogs`)
+        // does see the other worktree's newer session.
+        let same_repo =
+            session_storage::list_same_repo_sessions(main_path, &get_worktree_paths(main_path))
+                .first()
+                .map(|log| log.session_id.clone());
+        let continued = load_for_continue().map(|target| target.session_id);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(same_repo.as_deref(), Some(other.as_str()));
+        assert_eq!(continued.unwrap(), own);
+    }
+
     #[test]
     fn resume_direct_lookup_and_empty_list_match_official_entrypoints() {
         // commands/resume/resume.tsx:252-293 vs conversationRecovery.ts:520;

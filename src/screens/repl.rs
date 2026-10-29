@@ -11895,7 +11895,7 @@ mod tests {
         // leaf and must survive picker/continue and indexed /resume too.
         let picker = resume::load_for_picker(&temp.path().display().to_string(), &fork_id).unwrap();
         let slash = resume::load_for_arg(&temp.path().display().to_string(), &fork_id).unwrap();
-        let continued = resume::load_for_continue(&temp.path().display().to_string()).unwrap();
+        let continued = resume::load_for_continue().unwrap();
         assert_eq!(continued.session_id, fork_id);
         for restored in [&picker, &slash, &continued] {
             let receipts = restored
@@ -17809,7 +17809,8 @@ mod tests {
         let _write_guard = EnvVarGuard::unset("COMETIX_WRITE_ENABLED");
 
         let project_path = resume::current_project_path();
-        let session_id = format!("resume-select-{}", Uuid::new_v4());
+        // Listed sessions are `<uuid>.jsonl` (`sessionStorage.ts:4547`).
+        let session_id = Uuid::new_v4().to_string();
         let prompt_text = "selected restore target prompt";
         let assistant_text = "selected restore target assistant reply";
         let session_file =
@@ -18286,7 +18287,8 @@ mod tests {
         let _write_guard = EnvVarGuard::unset("COMETIX_WRITE_ENABLED");
 
         let project_path = resume::current_project_path();
-        let older_session_id = format!("resume-filter-older-{}", Uuid::new_v4());
+        // Listed sessions are `<uuid>.jsonl` (`sessionStorage.ts:4547`).
+        let older_session_id = Uuid::new_v4().to_string();
         let older_prompt = "remaining resume option prompt";
         let older_file = write_resume_fixture(
             &project_path,
@@ -18295,7 +18297,7 @@ mod tests {
             "remaining resume option assistant reply",
         );
         std::thread::sleep(Duration::from_millis(20));
-        let current_session_id = format!("resume-filter-current-{}", Uuid::new_v4());
+        let current_session_id = Uuid::new_v4().to_string();
         let current_prompt = "restored current session prompt";
         let current_file = write_resume_fixture(
             &project_path,

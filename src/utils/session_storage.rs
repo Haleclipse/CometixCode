@@ -1447,6 +1447,18 @@ pub struct EnrichLogsResult {
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
+/// Read-only synchronous projection of CC `loadMessageLogs()`
+/// (`sessionStorage.ts:3939-3956`): `fetchLogs` lists only
+/// `getProjectDir(getOriginalCwd())` (`:2560-2561`), no other worktree's
+/// sessions, then `enrichLogs` and `sortLogs`.
+///
+/// `sortLogs` (`types/logs.ts:319-330`) breaks an equal `modified` by
+/// `created`; `SessionSummary` carries no `created`, so ties keep the stat
+/// order.
+pub fn load_message_logs() -> Vec<SessionSummary> {
+    list_sessions(&crate::bootstrap::state::get_original_cwd().to_string_lossy())
+}
+
 /// Read-only synchronous projection of CC
 /// `loadSameRepoMessageLogs(worktreePaths)`.
 pub fn load_same_repo_message_logs(worktree_paths: &[String]) -> Vec<SessionSummary> {
@@ -1665,17 +1677,24 @@ fn list_stat_sessions_in_project_dir(
         return Vec::new();
     };
 
+    // CC `getSessionFilesWithMtime` (`sessionStorage.ts:4545-4549`): only a
+    // regular file (`Dirent.isFile()`, a symlink is not one) named
+    // `<uuid>.jsonl` is a session.
     entries
         .filter_map(Result::ok)
         .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "jsonl")
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl")
         })
         .filter_map(|entry| {
             let path = entry.path();
             let session_id = path.file_stem()?.to_str()?.to_string();
+            if !validate_uuid(&session_id) {
+                return None;
+            }
             let metadata = entry.metadata().ok()?;
             Some(SessionSummary {
                 session_id,
@@ -3320,6 +3339,18 @@ fn find_latest_message<'a>(
     latest
 }
 
+/// Maps to: CC `utils/sessionStorage.ts:401-411` `sessionIdExists`: a
+/// `statSync` of `<getProjectDir(getOriginalCwd())>/<id>.jsonl` through
+/// `getFsImplementation()`. `sessionProjectDir` is not consulted.
+pub fn session_id_exists(session_id: &str) -> bool {
+    let project_dir =
+        get_project_dir(&crate::bootstrap::state::get_original_cwd().to_string_lossy());
+    let session_file = project_dir.join(format!("{session_id}.jsonl"));
+    crate::utils::fs_operations::get_fs_implementation()
+        .stat_sync(&session_file)
+        .is_ok()
+}
+
 /// Maps to: CC `utils/sessionStorage.ts#loadSessionFile:3818-3836` path expression.
 /// Exposed only to transport the same resolved file into the Rust selection carrier.
 pub(crate) fn load_session_file_path(session_id: &str) -> PathBuf {
@@ -3421,7 +3452,8 @@ fn is_compact_boundary(entry: &serde_json::Value) -> bool {
         && entry.get("subtype").and_then(|v| v.as_str()) == Some(SUBTYPE_COMPACT_BOUNDARY)
 }
 
-#[allow(dead_code)]
+/// Maps to: CC `utils/uuid.ts:12-17` `validateUuid`
+/// (`/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i`).
 pub fn validate_uuid(s: &str) -> bool {
     if s.len() != 36 {
         return false;
@@ -3730,19 +3762,7 @@ pub fn record_typed_sidechain_transcript(
         .display()
         .to_string();
     let session_id = crate::bootstrap::state::get_session_id();
-    let stamp = SessionStamp {
-        session_id: session_id.clone(),
-        cwd: stamp_cwd.to_string_lossy().to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        git_branch: None,
-        user_type: crate::utils::build_profile::build_audience()
-            .as_str()
-            .to_string(),
-        entrypoint: "cometix".to_string(),
-        slug: None,
-        team_name: None,
-        agent_name: None,
-    };
+    let stamp = SessionStamp::new(&session_id, stamp_cwd, None);
     record_sidechain_transcript(
         &project_path,
         &session_id,
@@ -3768,6 +3788,38 @@ pub struct SessionStamp {
     /// leaving it unset made every team session look like a plain one.
     pub team_name: Option<String>,
     pub agent_name: Option<String>,
+}
+
+impl SessionStamp {
+    /// Maps to: CC `Project.insertMessageChain`'s stamp
+    /// (`sessionStorage.ts:1012-1021`, `:1056-1064`): `gitBranch` is
+    /// `getBranch()` (always a string, `'HEAD'` outside a repository), `slug`
+    /// is `getPlanSlugCache().get(sessionId)` (never generated here), `cwd` is
+    /// `getCwd()`. The caller passes `cwd` because the sidechain writer stamps
+    /// the `getCwd()` read in the agent's scope.
+    ///
+    /// `entrypoint`: CC writes `process.env.CLAUDE_CODE_ENTRYPOINT`, which
+    /// `initializeEntrypoint` (`main.tsx:804-829`) sets to `cli` or `sdk-cli`.
+    /// That is not ported yet, so the interactive value stands in.
+    pub fn new(session_id: &str, cwd: &Path, team_info: Option<&TeamInfo>) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            git_branch: Some(crate::utils::git::get_branch()),
+            user_type: crate::utils::build_profile::build_audience()
+                .as_str()
+                .to_string(),
+            entrypoint: "cli".to_string(),
+            slug: crate::utils::plans::get_plan_slug_cache()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(session_id)
+                .cloned(),
+            team_name: team_info.and_then(|info| info.team_name.clone()),
+            agent_name: team_info.and_then(|info| info.agent_name.clone()),
+        }
+    }
 }
 
 /// Maps to: CC `TeamInfo` (sessionStorage.ts:1386-1389), the optional pair
@@ -3808,19 +3860,9 @@ pub fn record_typed_messages_with_team(
         .display()
         .to_string();
     let entries = typed_messages_as_transcript_values(messages);
-    let stamp = SessionStamp {
-        session_id: session_id.clone(),
-        cwd: project_path.clone(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        git_branch: Some(crate::utils::git::get_branch()).filter(|branch| !branch.is_empty()),
-        user_type: crate::utils::build_profile::build_audience()
-            .as_str()
-            .to_string(),
-        entrypoint: "cli".to_string(),
-        slug: None,
-        team_name: team_info.and_then(|info| info.team_name.clone()),
-        agent_name: team_info.and_then(|info| info.agent_name.clone()),
-    };
+    // The file is routed by the original cwd; the entries carry `getCwd()`
+    // (`sessionStorage.ts:1059`).
+    let stamp = SessionStamp::new(&session_id, &crate::utils::cwd::get_cwd(), team_info);
     record_transcript(
         &project_path,
         &session_id,
@@ -4116,19 +4158,8 @@ fn record_typed_message(
         meta.last_message_uuid.clone()
     };
 
-    let stamp = SessionStamp {
-        session_id: session_id.clone(),
-        cwd: project_path.clone(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        git_branch: Some(crate::utils::git::get_branch()).filter(|branch| !branch.is_empty()),
-        user_type: crate::utils::build_profile::build_audience()
-            .as_str()
-            .to_string(),
-        entrypoint: "cli".to_string(),
-        slug: None,
-        team_name: team_info.and_then(|info| info.team_name.clone()),
-        agent_name: team_info.and_then(|info| info.agent_name.clone()),
-    };
+    // Entries carry `getCwd()` (`sessionStorage.ts:1059`), not the routing path.
+    let stamp = SessionStamp::new(&session_id, &crate::utils::cwd::get_cwd(), team_info);
     insert_message_chain(
         &project_path,
         &session_id,
@@ -6939,7 +6970,8 @@ mod tests {
         let _guard = set_test_projects_dir_override(root.join("projects"));
         let project_path = "/tmp/ai-title-project";
         let _project = PinnedProjectDir::at(project_path);
-        let session_id = "ai-title-session";
+        // Listed sessions are `<uuid>.jsonl` (`sessionStorage.ts:4547`).
+        let session_id = "00000000-0000-4000-8000-0000000a1001";
         let session_dir = get_project_dir(project_path);
         fs::create_dir_all(&session_dir).unwrap();
         write_lines(
@@ -6982,7 +7014,10 @@ mod tests {
         let project_path = "/tmp/team-filter-project";
         let session_dir = get_project_dir(project_path);
         fs::create_dir_all(&session_dir).unwrap();
-        for (session_id, team_name) in [("plain-session", None), ("team-session", Some("crew"))] {
+        // Listed sessions are `<uuid>.jsonl` (`sessionStorage.ts:4547`).
+        const PLAIN: &str = "00000000-0000-4000-8000-00000000a1a1";
+        const TEAM: &str = "00000000-0000-4000-8000-00000000a1a2";
+        for (session_id, team_name) in [(PLAIN, None), (TEAM, Some("crew"))] {
             let mut record = json!({
                 "type":"user",
                 "uuid":format!("{session_id}-message"),
@@ -7007,7 +7042,7 @@ mod tests {
                 .iter()
                 .map(|session| session.session_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["plain-session"],
+            vec![PLAIN],
             "team sessions must not enter the resume list"
         );
         let _ = fs::remove_dir_all(root);
@@ -7027,7 +7062,8 @@ mod tests {
         let session_dir = get_project_dir(project_path);
         fs::create_dir_all(&session_dir).unwrap();
         for index in 0..65 {
-            let session_id = format!("progressive-{index:03}");
+            // Listed sessions are `<uuid>.jsonl` (`sessionStorage.ts:4547`).
+            let session_id = format!("00000000-0000-4000-8000-{index:012}");
             write_lines(
                 &session_dir.join(format!("{session_id}.jsonl")),
                 vec![value_line(json!({
@@ -7681,6 +7717,7 @@ mod tests {
 
         let agent_id = "asidechain-cwd";
         clear_agent_transcript_subdir(agent_id);
+        crate::utils::plans::set_plan_slug("session-sidechain-cwd", "sidechain-plan");
         let first = PathBuf::from("/worktrees/sidechain-first");
         let second = PathBuf::from("/worktrees/sidechain-second");
 
@@ -7701,9 +7738,18 @@ mod tests {
         let rows = read_jsonl(&get_agent_transcript_path(agent_id));
         clear_agent_transcript_subdir(agent_id);
         clear_session_metadata();
+        crate::utils::plans::clear_plan_slug(Some("session-sidechain-cwd"));
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
         let _ = fs::remove_dir_all(&root);
 
+        // The rest of `insertMessageChain`'s stamp (`sessionStorage.ts:1012-1023`,
+        // `:1056-1064`): the cached plan slug, `getBranch()` (`'HEAD'` outside
+        // a repository) and the entrypoint.
+        for row in &rows {
+            assert_eq!(row["slug"], "sidechain-plan");
+            assert_eq!(row["gitBranch"], "HEAD");
+            assert_eq!(row["entrypoint"], "cli");
+        }
         let (first, second) = (first.display().to_string(), second.display().to_string());
         assert_eq!(
             rows.iter()
@@ -7719,6 +7765,82 @@ mod tests {
                 ("assistant-2".to_string(), second),
             ]
         );
+    }
+
+    /// CC `insertMessageChain` (`sessionStorage.ts:1012-1021`, `:1056-1064`)
+    /// stamps every main-transcript entry with `cwd: getCwd()` and the
+    /// session's cached plan `slug`, while `getTranscriptPath()` (`:203`)
+    /// still routes the file by the original cwd.
+    #[test]
+    fn main_transcript_rows_stamp_get_cwd_and_the_plan_slug_like_official() {
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _plan_lock = crate::utils::plans::test_plan_state_lock();
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+
+        let root = std::env::temp_dir().join(format!("cometix-main-stamp-{}", Uuid::new_v4()));
+        let _projects = set_test_projects_dir_override(root.join("projects"));
+        let original = root.join("project");
+        fs::create_dir_all(&original).unwrap();
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        let _project = PinnedProjectDir::at(&original);
+        let session_id = Uuid::new_v4().to_string();
+        crate::bootstrap::state::switch_session(&session_id, None);
+        clear_session_metadata();
+        reset_session_file_pointer();
+        crate::utils::plans::set_plan_slug(&session_id, "stamped-plan");
+
+        let moved = PathBuf::from("/worktrees/after-cd");
+        crate::bootstrap::state::set_cwd_state(&moved);
+        record_typed_messages_with_team(&[sidechain_user_message("main-user", "hi")], None, None)
+            .unwrap();
+        futures::executor::block_on(flush_session_storage()).unwrap();
+
+        let rows = read_jsonl(&get_session_file_path(
+            &original.display().to_string(),
+            &session_id,
+        ));
+        crate::utils::plans::clear_plan_slug(Some(&session_id));
+        clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = fs::remove_dir_all(&root);
+
+        let row = rows
+            .iter()
+            .find(|row| row["uuid"] == "main-user")
+            .expect("the entry lands under the original cwd's project dir");
+        assert_eq!(row["cwd"], moved.display().to_string());
+        assert_eq!(row["slug"], "stamped-plan");
+        assert_eq!(row["entrypoint"], "cli");
+    }
+
+    /// CC `sessionIdExists` (`sessionStorage.ts:401-411`) stats the file under
+    /// `getProjectDir(getOriginalCwd())`; the process cwd plays no part.
+    #[test]
+    fn session_id_exists_checks_the_original_cwd_project_dir_like_official() {
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!("cometix-session-exists-{}", Uuid::new_v4()));
+        let _projects = set_test_projects_dir_override(root.join("projects"));
+        let original = root.join("project");
+        fs::create_dir_all(&original).unwrap();
+        let _project = PinnedProjectDir::at(&original);
+        let taken = Uuid::new_v4().to_string();
+        let path = get_session_file_path(&original.display().to_string(), &taken);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+
+        let taken_exists = session_id_exists(&taken);
+        let free_exists = session_id_exists(&Uuid::new_v4().to_string());
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(taken_exists);
+        assert!(!free_exists);
     }
 
     /// CC's sidechain cursor is a caller-side local, assigned from the messages
@@ -9239,7 +9361,19 @@ mod tests {
         for dir in [&current_dir, &sibling_dir] {
             fs::create_dir_all(dir).unwrap();
         }
-        let write = |dir: &Path, id: &str, title: &str, time: u64, extra: Value| {
+        // Listed sessions are `<uuid>.jsonl` (`sessionStorage.ts:4547`).
+        let uuid = |name: &str| match name {
+            "shared" => "00000000-0000-4000-8000-00000000c001".to_string(),
+            "sidechain" => "00000000-0000-4000-8000-00000000c002".to_string(),
+            "team" => "00000000-0000-4000-8000-00000000c003".to_string(),
+            "blank" => "00000000-0000-4000-8000-00000000c004".to_string(),
+            other => format!(
+                "00000000-0000-4000-8000-{:012}",
+                other.trim_start_matches('s').parse::<u64>().unwrap()
+            ),
+        };
+        let write = |dir: &Path, name: &str, title: &str, time: u64, extra: Value| {
+            let id = uuid(name);
             let path = dir.join(format!("{id}.jsonl"));
             let mut entry = json!({"type":"user", "sessionId":id, "message":{"content":"hello"}});
             entry
@@ -9298,8 +9432,8 @@ mod tests {
         write(&sibling_dir, "blank", "\u{feff} ", 999, json!({}));
         let all = search_sessions_by_custom_title(" TOPIC ", None);
         assert_eq!(all.len(), 61);
-        assert_eq!(all[0].session_id, "shared");
-        assert_eq!(all.last().unwrap().session_id, "s0");
+        assert_eq!(all[0].session_id, uuid("shared"));
+        assert_eq!(all.last().unwrap().session_id, uuid("s0"));
         let exact = search_sessions_by_custom_title(
             " topic (branch) ",
             Some(SearchSessionsByCustomTitleOptions {
@@ -9308,7 +9442,10 @@ mod tests {
             }),
         );
         assert_eq!(exact.len(), 1);
-        assert_eq!(exact[0].file_path, sibling_dir.join("shared.jsonl"));
+        assert_eq!(
+            exact[0].file_path,
+            sibling_dir.join(format!("{}.jsonl", uuid("shared")))
+        );
         assert!(search_sessions_by_custom_title("Old title", None).is_empty());
         for (limit, expected) in [(0, 61), (2, 2), (-1, 60), (-100, 0)] {
             assert_eq!(

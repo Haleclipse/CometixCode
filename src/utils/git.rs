@@ -7,7 +7,6 @@ pub mod git_filesystem;
 pub mod gitignore;
 
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use unicode_normalization::UnicodeNormalization;
 
 /// Maps to: CC `utils/git.ts:212-216#gitExe`.
@@ -152,27 +151,14 @@ fn normalize_unicode(path: PathBuf) -> PathBuf {
     PathBuf::from(path.to_string_lossy().nfc().collect::<String>())
 }
 
-/// Synchronous Rust projection of CC `utils/git.ts::getBranch()`.
-///
-/// CC resolves the branch asynchronously; this projection blocks on a git
-/// subprocess. UI callers must run it off the render thread and land the
-/// result through `use_future` (as `LogSelector` does for CC's mount-effect
-/// `getBranch().then(setCurrentBranch)`) — calling it from a render body
-/// freezes the TUI for the whole git round-trip.
+/// Maps to: CC `utils/git.ts:261-263` `getBranch` → `getCachedBranch()`:
+/// the branch name, or `'HEAD'` outside a repository or when detached, read
+/// from `.git/HEAD` without a spawn and cached until a watched git file
+/// changes. The first call resolves the repository from `getCwd()` and reads
+/// files, so UI callers still keep it off the render thread (`LogSelector`
+/// lands it through `use_future`, as CC's mount effect does).
 pub fn get_branch() -> String {
-    let cwd = crate::bootstrap::state::get_original_cwd();
-    let mut command = Command::new(git_exe());
-    // CC reads .git/HEAD without a spawn; while this one spawns, it takes the
-    // carrier (process.env) as its base.
-    crate::utils::subprocess_env::apply_process_env_std(&mut command);
-    command
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .unwrap_or_default()
+    git_filesystem::get_cached_branch()
 }
 
 /// Maps to: CC `utils/git.ts:876-925#isCurrentDirectoryBareGitRepo`.
@@ -297,7 +283,7 @@ mod tests {
                 std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
                     .unwrap();
             }
-            let mut child = Command::new(std::env::current_exe().unwrap())
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "utils::git::tests::git_exe_matches_official_first_lookup_memo_for_path_and_fallback",

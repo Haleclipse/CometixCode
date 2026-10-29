@@ -23,6 +23,12 @@ static PLANS_DIRECTORY_CACHE: LazyLock<RwLock<Option<PathBuf>>> =
 static PLAN_SLUG_CACHE: LazyLock<RwLock<HashMap<String, String>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+/// Maps to CC `bootstrap/state.ts:1468` `getPlanSlugCache()`. A read through
+/// it never generates a slug, unlike [`get_plan_slug`].
+pub fn get_plan_slug_cache() -> &'static RwLock<HashMap<String, String>> {
+    &PLAN_SLUG_CACHE
+}
+
 #[cfg(test)]
 static PLAN_TEST_LOCK: LazyLock<TestStateLock> = LazyLock::new(TestStateLock::new);
 
@@ -328,26 +334,21 @@ pub fn persist_file_snapshot_if_remote() -> impl std::future::Future<Output = ()
         };
     async move {
         if let Some(message) = message {
+            // CC `:393` `recordTranscript([message])`: the file is routed by
+            // `getSessionProjectDir() ?? getProjectDir(getOriginalCwd())`
+            // (`sessionStorage.ts:203`) and the entry stamped by
+            // `insertMessageChain` (`cwd: getCwd()`, `:1059`).
             let session_id = crate::bootstrap::state::get_session_id();
-            let cwd = std::env::current_dir()
-                .unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd())
+            let project_path = crate::bootstrap::state::get_original_cwd()
                 .to_string_lossy()
                 .into_owned();
-            let stamp = crate::utils::session_storage::SessionStamp {
-                session_id: session_id.clone(),
-                cwd: cwd.clone(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                git_branch: Some(crate::utils::git::get_branch()).filter(|value| !value.is_empty()),
-                user_type: crate::utils::build_profile::build_audience()
-                    .as_str()
-                    .to_string(),
-                entrypoint: "cli".to_string(),
-                slug: Some(get_plan_slug(Some(&session_id))),
-                team_name: None,
-                agent_name: None,
-            };
+            let stamp = crate::utils::session_storage::SessionStamp::new(
+                &session_id,
+                &crate::utils::cwd::get_cwd(),
+                None,
+            );
             if let Err(error) = crate::utils::session_storage::record_transcript(
-                &cwd,
+                &project_path,
                 &session_id,
                 &[message],
                 None,
@@ -850,6 +851,68 @@ mod tests {
             );
         }
     }
+    /// CC `plans.ts:393` `recordTranscript([message])`: with no session
+    /// project dir the file goes under `getProjectDir(getOriginalCwd())`
+    /// (`sessionStorage.ts:203`), and the entry carries `cwd: getCwd()`
+    /// (`:1059`) — after a `cd` the two differ.
+    #[test]
+    fn remote_file_snapshot_routes_by_original_cwd_and_stamps_get_cwd() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _plan_lock = test_plan_state_lock();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let temp = PlanFixtureDirectory::new();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", temp.path().join("config"));
+        let original = temp.path().join("project");
+        std::fs::create_dir_all(&original).unwrap();
+        let _project = PinnedProjectDir::at(&original);
+        let _remote = EnvVarGuard::set("CLAUDE_CODE_ENVIRONMENT_KIND", "anthropic_cloud");
+        let old_id = crate::bootstrap::state::get_session_id();
+        let old_dir = crate::bootstrap::state::get_session_project_dir();
+        let id = uuid::Uuid::new_v4().to_string();
+        crate::bootstrap::state::switch_session(&id, None);
+        crate::utils::session_storage::clear_session_metadata();
+        crate::utils::session_storage::clear_session_messages_cache();
+        crate::utils::session_storage::reset_session_file_pointer();
+        set_plan_slug(&id, "routed-plan");
+        std::fs::write(get_plan_file_path(None), "# plan\n").unwrap();
+        let moved = temp.path().join("moved");
+        crate::bootstrap::state::set_cwd_state(&moved);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(persist_file_snapshot_if_remote());
+        // A system entry alone stays buffered; the first user entry
+        // materializes the file (`sessionStorage.ts:1003-1008`).
+        crate::utils::session_storage::record_transcript(
+            &original.display().to_string(),
+            &id,
+            &[serde_json::json!({
+                "type":"user","uuid":"routed-seed-user","message":{"role":"user","content":"seed"}
+            })],
+            None,
+            &crate::utils::session_storage::SessionStamp::new(&id, &moved, None),
+        )
+        .unwrap();
+        runtime
+            .block_on(crate::utils::session_storage::flush_session_storage())
+            .unwrap();
+        let path = crate::utils::session_storage::get_session_file_path(
+            &original.display().to_string(),
+            &id,
+        );
+        let rows = crate::utils::json::parse_jsonl(&std::fs::read(&path).unwrap_or_default());
+        crate::bootstrap::state::switch_session(old_id, old_dir);
+        clear_plan_slug(Some(&id));
+
+        let snapshot = rows
+            .iter()
+            .find(|row| row["subtype"] == "file_snapshot")
+            .expect("the snapshot lands under the original cwd's project dir");
+        assert_eq!(snapshot["cwd"], moved.display().to_string());
+        assert_eq!(snapshot["slug"], "routed-plan");
+    }
+
     #[test]
     fn remote_file_snapshot_matches_official_wire_and_incremental_persistence() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();

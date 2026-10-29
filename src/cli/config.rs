@@ -162,7 +162,7 @@ impl CliConfig {
             ("permissions", ImplStatus::Live),
             (
                 "session",
-                if (self.session_id.is_some() || self.fork_session) && !self.print {
+                if self.fork_session && !self.print {
                     ImplStatus::Unimplemented
                 } else if self.from_pr.is_some() {
                     ImplStatus::Partial
@@ -218,13 +218,11 @@ impl CliConfig {
         // session-file adoption/worktree/fork side effects remain later seams.
         // --system-prompt* are Live (resolved by main into ReplProps).
 
-        if !self.print {
-            if let Some(id) = &self.session_id {
-                reasons.push(format!("--session-id={id}"));
-            }
-            if self.fork_session {
-                reasons.push("--fork-session".to_string());
-            }
+        // --session-id is Live in both modes: `main::validate_session_id_option`
+        // (CC `main.tsx:2023-2058`) and the setup-time `switch_session`
+        // (`setup.ts:82-84`) are all CC does with it.
+        if !self.print && self.fork_session {
+            reasons.push("--fork-session".to_string());
         }
 
         if let Some(sub) = &self.subcommand {

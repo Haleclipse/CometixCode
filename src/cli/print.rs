@@ -173,11 +173,7 @@ pub fn run(config: &CliConfig) -> i32 {
     let resume_seed = if input_format == "stream-json" {
         None
     } else {
-        let cwd = match std::env::current_dir() {
-            Ok(cwd) => cwd,
-            Err(error) => return fail(&error.to_string()),
-        };
-        match load_headless_resume(config, &cwd) {
+        match load_headless_resume(config) {
             Ok(seed) => seed,
             Err(error) => return fail(&error),
         }
@@ -241,23 +237,29 @@ pub fn run(config: &CliConfig) -> i32 {
     finish_outcome(&format, schema.is_some(), &outcome, started.elapsed())
 }
 
-fn load_headless_resume(
-    config: &CliConfig,
-    cwd: &std::path::Path,
-) -> Result<Option<QueryEngineResumeSeed>, String> {
+/// The sessions come from the original cwd's project directory
+/// (`loadConversationForResume` → `sessionStorage.ts:2560-2561`), as in the
+/// interactive launch; the agent definitions are the session's, loaded from
+/// `getCwd()` at startup (`main.tsx:2948-2955`).
+fn load_headless_resume(config: &CliConfig) -> Result<Option<QueryEngineResumeSeed>, String> {
     if config.from_pr.is_some() {
         return Err("--from-pr is not yet supported in headless mode".to_string());
     }
-    let project_path = cwd.to_string_lossy();
+    let project_path = crate::bootstrap::state::get_original_cwd()
+        .to_string_lossy()
+        .into_owned();
     let target = if config.continue_session {
-        Some(
-            crate::commands::resume::load_for_continue(&project_path)
-                .map_err(|error| error.to_string())?,
-        )
+        // CC `print.ts:4907-4985`: a `--continue` that finds no conversation
+        // falls through and the run starts a fresh session; only a thrown
+        // error ends it.
+        match crate::commands::resume::load_for_continue() {
+            Ok(target) => Some(target),
+            Err(crate::commands::resume::ResumeError::NoConversations) => None,
+            Err(error) => return Err(error.to_string()),
+        }
     } else if let Some(resume) = config.resume.as_deref() {
         Some(if resume.trim().is_empty() {
-            crate::commands::resume::load_for_continue(&project_path)
-                .map_err(|error| error.to_string())?
+            crate::commands::resume::load_for_continue().map_err(|error| error.to_string())?
         } else {
             crate::commands::resume::load_for_cli_resume(&project_path, resume)
                 .map_err(|error| error.to_string())?
@@ -266,17 +268,40 @@ fn load_headless_resume(
         None
     };
 
+    // CC `main.tsx:2833` hands `setup()` only a valid UUID; an empty
+    // `--session-id` skipped the checks and switches nothing.
+    let custom_session_id = config
+        .session_id
+        .as_ref()
+        .filter(|id| crate::utils::session_storage::validate_uuid(id));
     let Some(target) = target else {
-        if let Some(session_id) = &config.session_id {
+        if let Some(session_id) = custom_session_id {
             crate::bootstrap::state::switch_session(session_id.clone(), None);
         }
         return Ok(None);
     };
     let loaded = crate::utils::session_restore::ResumeLoadResult::try_from(&target)?;
+    // CC `print.ts:4912` and `:5007` load through `loadConversationForResume`,
+    // which copies the plan under the resumed session's ID before anything
+    // else (`conversationRecovery.ts:540-546`). The SessionStart('resume')
+    // hooks of that loader are run by the QueryEngine here, so only the plan
+    // step is taken from it.
+    if let Some(session_id) = loaded.session_id.as_deref() {
+        let _ = crate::utils::process_runtime::block_on_from_sync(
+            crate::utils::plans::copy_plan_for_resume(
+                target
+                    .metadata
+                    .original_messages
+                    .as_deref()
+                    .unwrap_or(&target.entries),
+                Some(session_id),
+            ),
+        );
+    }
     if config.fork_session {
         crate::bootstrap::state::set_session_id(target.session_id.clone());
         let generated = crate::bootstrap::state::regenerate_session_id(true);
-        if let Some(session_id) = &config.session_id {
+        if let Some(session_id) = custom_session_id {
             crate::bootstrap::state::switch_session(session_id.clone(), None);
         } else {
             crate::bootstrap::state::switch_session(generated, None);
@@ -291,7 +316,9 @@ fn load_headless_resume(
         loaded,
         None,
         std::sync::Arc::new(
-            crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides(cwd),
+            crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides(
+                &crate::utils::cwd::get_cwd(),
+            ),
         ),
     )?;
     Ok(Some(QueryEngineResumeSeed::new(
@@ -382,24 +409,16 @@ async fn run_stream_json(
     schema: Option<serde_json::Value>,
     user_specified_model: Option<String>,
 ) -> i32 {
-    let launch_cwd = match std::env::current_dir() {
-        Ok(cwd) => cwd,
-        Err(error) => return fail(&error.to_string()),
-    };
     // A4: the source headless restore is awaited. Its retained synchronous
     // Rust readers may await plugins on this process executor, so do not block
     // the current-thread print loop while those readers run.
     let resume_config = config.clone();
-    let resume_cwd = launch_cwd;
-    let resume_seed = match tokio::task::spawn_blocking(move || {
-        load_headless_resume(&resume_config, &resume_cwd)
-    })
-    .await
-    {
-        Ok(Ok(seed)) => seed,
-        Ok(Err(error)) => return fail(&error),
-        Err(error) => return fail(&error.to_string()),
-    };
+    let resume_seed =
+        match tokio::task::spawn_blocking(move || load_headless_resume(&resume_config)).await {
+            Ok(Ok(seed)) => seed,
+            Ok(Err(error)) => return fail(&error),
+            Err(error) => return fail(&error.to_string()),
+        };
     let workspace_trusted = crate::utils::config::check_has_trust_dialog_accepted();
     crate::main::initialize_lsp_if_trusted(workspace_trusted);
     let initial_mcp = match resolve_headless_mcp(config).await {
@@ -2181,22 +2200,7 @@ fn validate_headless_options(
     if config.fork_session && !config.continue_session && config.resume.is_none() {
         return Err("--fork-session requires --continue or --resume".to_string());
     }
-    if let Some(session_id) = config.session_id.as_deref() {
-        uuid::Uuid::parse_str(session_id)
-            .map_err(|_| "Invalid session ID. Must be a valid UUID.".to_string())?;
-        if (config.continue_session || config.resume.is_some()) && !config.fork_session {
-            return Err(
-                "--session-id can only be used with --continue or --resume if --fork-session is also specified."
-                    .to_string(),
-            );
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            let project = cwd.to_string_lossy();
-            if crate::utils::session_storage::get_session_file_path(&project, session_id).exists() {
-                return Err(format!("Session ID {session_id} is already in use."));
-            }
-        }
-    }
+    crate::main::validate_session_id_option(config)?;
     if config.include_partial_messages && (!config.print || output_format != "stream-json") {
         return Err(
             "--include-partial-messages requires --print and --output-format=stream-json"
@@ -2662,6 +2666,103 @@ mod mcp_server_status_tests {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// CC print `--continue` (`print.ts:4908-4915` →
+    /// `loadConversationForResume`) reads the original cwd's project
+    /// directory, as the interactive launch does; the process cwd (here the
+    /// repository the tests run in) plays no part.
+    #[test]
+    fn headless_continue_reads_the_original_cwd_project_dir() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root =
+            std::env::temp_dir().join(format!("cometix-print-continue-{}", uuid::Uuid::new_v4()));
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
+        let original = root.join("project");
+        std::fs::create_dir_all(&original).unwrap();
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&original);
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = crate::utils::session_storage::get_session_file_path(
+            &original.display().to_string(),
+            &id,
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let row = serde_json::json!({"type":"user","uuid":"print-continue-user","parentUuid":null,
+            "sessionId":id,"cwd":original,"timestamp":"2026-10-29T01:00:00Z",
+            "message":{"role":"user","content":"continue in print"}});
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+
+        let seed = load_headless_resume(&CliConfig {
+            continue_session: true,
+            ..CliConfig::default()
+        });
+        let resumed_session_id = crate::bootstrap::state::get_session_id();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(matches!(seed, Ok(Some(_))), "{:?}", seed.err());
+        assert_eq!(resumed_session_id, id);
+    }
+
+    /// CC `print.ts:4907-4985`: `--continue` with nothing to continue falls
+    /// through to a fresh session (here under the custom `--session-id`);
+    /// a found session has its plan slug copied under its own ID first
+    /// (`loadConversationForResume`, `conversationRecovery.ts:540-546`).
+    #[test]
+    fn headless_continue_falls_through_when_empty_and_copies_the_plan_slug() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _plan_lock = crate::utils::plans::test_plan_state_lock();
+        let root =
+            std::env::temp_dir().join(format!("cometix-print-fresh-{}", uuid::Uuid::new_v4()));
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
+        let original = root.join("project");
+        std::fs::create_dir_all(&original).unwrap();
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&original);
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+
+        let custom = uuid::Uuid::new_v4().to_string();
+        let fresh = load_headless_resume(&CliConfig {
+            continue_session: true,
+            session_id: Some(custom.clone()),
+            fork_session: true,
+            ..CliConfig::default()
+        });
+        let fresh_session_id = crate::bootstrap::state::get_session_id();
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = crate::utils::session_storage::get_session_file_path(
+            &original.display().to_string(),
+            &id,
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let row = serde_json::json!({"type":"user","uuid":"print-plan-user","parentUuid":null,
+            "sessionId":id,"cwd":original,"timestamp":"2026-10-29T01:00:00Z","slug":"resumed-plan",
+            "message":{"role":"user","content":"continue the plan"}});
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+        let resumed = load_headless_resume(&CliConfig {
+            continue_session: true,
+            ..CliConfig::default()
+        });
+        let slug = crate::utils::plans::get_plan_slug_cache()
+            .read()
+            .unwrap()
+            .get(&id)
+            .cloned();
+        crate::utils::plans::clear_plan_slug(Some(&id));
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(matches!(fresh, Ok(None)), "{:?}", fresh.err());
+        assert_eq!(fresh_session_id, custom);
+        assert!(matches!(resumed, Ok(Some(_))), "{:?}", resumed.err());
+        assert_eq!(slug.as_deref(), Some("resumed-plan"));
+    }
 
     fn split_stream_json(input: &str) -> Vec<String> {
         let mut reader = std::io::Cursor::new(input.as_bytes().to_vec());

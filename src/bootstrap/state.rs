@@ -644,8 +644,11 @@ pub fn set_session_id(session_id: impl Into<String>) {
 }
 
 /// Atomically switch session identity and the directory containing its JSONL.
-/// Maps to: CC `bootstrap/state.ts#switchSession`.
+/// Maps to: CC `bootstrap/state.ts#switchSession`, which first drops the
+/// outgoing session's plan-slug entry (`:472-475`): only the current
+/// session's slug is read, by `getPlanSlug` and the transcript stamp.
 pub fn switch_session(session_id: impl Into<String>, project_dir: Option<PathBuf>) {
+    crate::utils::plans::clear_plan_slug(Some(&get_session_id()));
     if let (Ok(mut id), Ok(mut dir)) = (SESSION_ID.write(), SESSION_PROJECT_DIR.write()) {
         *id = session_id.into();
         *dir = project_dir;
