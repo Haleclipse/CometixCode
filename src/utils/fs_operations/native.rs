@@ -77,7 +77,7 @@ pub(super) fn lstat_sync(path: &Path) -> io::Result<FsStats> {
         fs::symlink_metadata(path).map(Into::into)
     }
 }
-pub(super) fn read_file_sync(path: &Path, encoding: BufferEncoding) -> io::Result<FsText> {
+pub(crate) fn read_file_sync(path: &Path, encoding: BufferEncoding) -> io::Result<FsText> {
     Ok(encoding.decode_text(&read_file_bytes_sync(path)?))
 }
 pub(super) fn read_file_bytes_sync(path: &Path) -> io::Result<Vec<u8>> {
@@ -163,6 +163,23 @@ pub(super) fn rename_sync(source: &Path, target: &Path) -> io::Result<()> {
 pub(super) fn link_sync(target: &Path, path: &Path) -> io::Result<()> {
     fs::hard_link(target, path)
 }
+/// Maps to Node `fs/promises.symlink` (lib/internal/fs/promises.js): with no
+/// type on Windows it probes the target relative to the new link's parent and
+/// falls back to `'file'` on any error, path resolution included; `symlinkSync`
+/// only treats a missing entry that way. CC call sites that import `symlink`
+/// from `fs/promises` use this one.
+pub(crate) fn symlink(target: &Path, path: &Path, kind: Option<SymlinkType>) -> io::Result<()> {
+    #[cfg(windows)]
+    let kind = kind.or_else(|| {
+        let probed = super::path::windows_lexical::resolve(&[path, Path::new(".."), target])
+            .and_then(|absolute| stat_sync(&absolute));
+        Some(match probed {
+            Ok(stats) if stats.is_dir() => SymlinkType::Dir,
+            _ => SymlinkType::File,
+        })
+    });
+    symlink_sync(target, path, kind)
+}
 pub(super) fn symlink_sync(
     target: &Path,
     path: &Path,
@@ -229,11 +246,20 @@ pub(super) fn readlink_sync(path: &Path) -> io::Result<PathBuf> {
 pub(super) fn realpath_sync(path: &Path) -> io::Result<PathBuf> {
     // Node fs.realpathSync first applies path.resolve (including lexical ..).
     let absolute = resolve_path(Path::new("."), path)?;
-    let resolved = fs::canonicalize(absolute)?;
-    let text = resolved.to_string_lossy();
+    let resolved = realpath(&absolute)?;
+    Ok(PathBuf::from(
+        resolved.to_string_lossy().nfc().collect::<String>(),
+    ))
+}
+/// Maps to Node `fs/promises.realpath` (libuv `uv_fs_realpath`): the OS
+/// resolution with Win32 spelling, no NFC. CC call sites that import
+/// `realpath` from `fs/promises` instead of going through
+/// `getFsImplementation()` use this one.
+pub(crate) fn realpath(path: &Path) -> io::Result<PathBuf> {
+    let resolved = fs::canonicalize(path)?;
     #[cfg(windows)]
-    let text = node_windows_realpath(&text);
-    Ok(PathBuf::from(text.nfc().collect::<String>()))
+    let resolved = PathBuf::from(node_windows_realpath(&resolved.to_string_lossy()));
+    Ok(resolved)
 }
 /// Node realpath uses Win32 spelling, whereas Rust canonicalize uses an extended-length prefix.
 #[cfg(any(windows, test))]

@@ -430,7 +430,7 @@ fn load_skill_dir_commands(cwd: &Path) -> Vec<SkillCommand> {
     use crate::utils::settings::constants::{SettingSource, is_setting_source_enabled};
 
     let mut skill_dirs = Vec::new();
-    let mut legacy_command_dirs = Vec::new();
+    let mut load_legacy_commands = false;
     let skills_locked =
         crate::utils::settings::plugin_only_policy::is_restricted_to_plugin_only("skills");
     let user_enabled = is_setting_source_enabled(SettingSource::User) && !skills_locked;
@@ -498,46 +498,16 @@ fn load_skill_dir_commands(cwd: &Path) -> Vec<SkillCommand> {
 
         // Legacy commands are skills regardless of source, so strict
         // plugin-only policy disables the entire legacy loader, including
-        // managed commands.
-        if !skills_locked {
-            let managed_commands = crate::utils::settings::managed_path::get_managed_file_path()
-                .join(".claude")
-                .join("commands");
-            if managed_commands.is_dir() {
-                legacy_command_dirs.push(SkillDir {
-                    path: managed_commands,
-                    source: SkillSource::PolicySettings,
-                });
-            }
-            if user_enabled {
-                let user_commands =
-                    crate::utils::env_utils::get_claude_config_home_dir().join("commands");
-                if user_commands.is_dir() {
-                    legacy_command_dirs.push(SkillDir {
-                        path: user_commands,
-                        source: SkillSource::UserSettings,
-                    });
-                }
-            }
-            if project_enabled {
-                for dir in crate::utils::markdown_config_loader::get_project_dirs_up_to_home(
-                    "commands", cwd,
-                ) {
-                    legacy_command_dirs.push(SkillDir {
-                        path: dir,
-                        source: SkillSource::ProjectSettings,
-                    });
-                }
-            }
-        }
+        // managed commands (`loadSkillsDir.ts:709-713`).
+        load_legacy_commands = !skills_locked;
     }
 
     let mut loaded_with_paths = Vec::new();
     for dir in skill_dirs {
         loaded_with_paths.extend(load_skills_from_skills_dir(&dir.path, dir.source));
     }
-    for dir in legacy_command_dirs {
-        loaded_with_paths.extend(load_skills_from_commands_dir(&dir.path, dir.source));
+    if load_legacy_commands {
+        loaded_with_paths.extend(load_skills_from_commands_dir(cwd));
     }
     let loaded = deduplicate_skills_by_file_identity(loaded_with_paths)
         .into_iter()
@@ -839,15 +809,23 @@ pub fn load_skills_from_skills_dir(base_path: &Path, source: SkillSource) -> Vec
             }
         };
         let parsed = parse_frontmatter(raw.strip_prefix('\u{feff}').unwrap_or(&raw));
+        let mut fields = parse_skill_frontmatter_fields(
+            &parsed.frontmatter,
+            &parsed.content,
+            &skill_name,
+            "Skill",
+        );
+        let paths = parse_skill_paths(&parsed.frontmatter);
         let Some(skill) = create_skill_command(CreateSkillCommandInput {
+            display_name: fields.display_name.take(),
+            parsed: fields,
             skill_name,
             markdown_content: parsed.content,
-            frontmatter: parsed.frontmatter,
             source,
             base_dir: Some(path.clone()),
             loaded_from: SkillLoadedFrom::Skills,
+            paths,
             file_path: skill_file_path.clone(),
-            description_fallback_label: "Skill",
         }) else {
             continue;
         };
@@ -859,75 +837,80 @@ pub fn load_skills_from_skills_dir(base_path: &Path, source: SkillSource) -> Vec
     out
 }
 
-/// Maps to CC `loadSkillsFromCommandsDir(cwd)` after
-/// `loadMarkdownFilesForSubdir('commands', cwd)` has produced one base dir.
-pub fn load_skills_from_commands_dir(base_dir: &Path, source: SkillSource) -> Vec<SkillWithPath> {
-    let base_dir = base_dir
-        .canonicalize()
-        .unwrap_or_else(|_| base_dir.to_path_buf());
-    let mut files = markdown_files(&base_dir);
-    files.sort();
-    let files = transform_skill_files(files);
+/// Maps to: CC `skills/loadSkillsDir.ts:566-623` `loadSkillsFromCommandsDir`.
+/// The files come from `loadMarkdownFilesForSubdir('commands', cwd)`, which
+/// owns the managed/user/project directories, the worktree fallback to the
+/// main repository and the same-inode deduplication; `baseDir` is the literal
+/// directory each file was found under.
+fn load_skills_from_commands_dir(cwd: &Path) -> Vec<SkillWithPath> {
+    use crate::utils::markdown_config_loader::MarkdownConfigSource;
+    let markdown_files =
+        crate::utils::markdown_config_loader::load_markdown_files_for_subdir("commands", cwd);
+    let processed_files = transform_skill_files(markdown_files);
 
     let mut out = Vec::new();
-    let mut seen_paths = HashSet::new();
-    for file_path in files {
-        let canonical = file_path
-            .canonicalize()
-            .unwrap_or_else(|_| file_path.clone());
-        if !seen_paths.insert(canonical) {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&file_path) else {
-            continue;
+    for file in processed_files {
+        let is_skill_format = is_skill_file(&file.file_path);
+        let skill_directory = is_skill_format
+            .then(|| file.file_path.parent().map(Path::to_path_buf))
+            .flatten();
+        let cmd_name = get_command_name(&file.file_path, &file.base_dir);
+        let source = match file.source {
+            MarkdownConfigSource::PolicySettings => SkillSource::PolicySettings,
+            MarkdownConfigSource::UserSettings => SkillSource::UserSettings,
+            MarkdownConfigSource::ProjectSettings => SkillSource::ProjectSettings,
         };
-        let parsed = parse_frontmatter(raw.strip_prefix('\u{feff}').unwrap_or(&raw));
-        let skill_name = command_name_for_legacy_file(&file_path, &base_dir);
-        if skill_name.is_empty() {
-            continue;
-        }
+        let parsed = parse_skill_frontmatter_fields(
+            &file.frontmatter,
+            &file.content,
+            &cmd_name,
+            "Custom command",
+        );
         let Some(skill) = create_skill_command(CreateSkillCommandInput {
-            skill_name,
-            markdown_content: parsed.content,
-            frontmatter: parsed.frontmatter,
+            parsed,
+            skill_name: cmd_name,
+            display_name: None,
+            markdown_content: file.content,
             source,
-            base_dir: is_skill_file(&file_path)
-                .then(|| file_path.parent().map(Path::to_path_buf))
-                .flatten(),
+            base_dir: skill_directory,
             loaded_from: SkillLoadedFrom::CommandsDeprecated,
-            file_path: file_path.clone(),
-            description_fallback_label: "Custom command",
+            paths: None,
+            file_path: file.file_path.clone(),
         }) else {
             continue;
         };
-        out.push(SkillWithPath { skill, file_path });
+        out.push(SkillWithPath {
+            skill,
+            file_path: file.file_path,
+        });
     }
     out
 }
 
+/// The arguments CC spreads into `createSkillCommand({...parsed, ...})`:
+/// `display_name` and `paths` are passed separately because the legacy
+/// `commands/` loader overrides both with `undefined` (`loadSkillsDir.ts:604`,
+/// `:609`), while the skills loader keeps `parsed.displayName` and
+/// `parseSkillPaths(frontmatter)` (`:452-466`).
 struct CreateSkillCommandInput {
+    parsed: ParsedSkillFrontmatterFields,
     skill_name: String,
+    display_name: Option<String>,
     markdown_content: String,
-    frontmatter: BTreeMap<String, Value>,
     source: SkillSource,
     base_dir: Option<PathBuf>,
     loaded_from: SkillLoadedFrom,
+    paths: Option<Vec<String>>,
     file_path: PathBuf,
-    description_fallback_label: &'static str,
 }
 
-/// Maps to CC `parseSkillFrontmatterFields(...)` + `createSkillCommand(...)`.
+/// Maps to CC `createSkillCommand(...)`.
 fn create_skill_command(input: CreateSkillCommandInput) -> Option<SkillCommand> {
-    let parsed = parse_skill_frontmatter_fields(
-        &input.frontmatter,
-        &input.markdown_content,
-        &input.skill_name,
-        input.description_fallback_label,
-    );
+    let parsed = input.parsed;
 
     Some(SkillCommand {
         name: input.skill_name,
-        display_name: parsed.display_name,
+        display_name: input.display_name,
         description: parsed.description,
         has_user_specified_description: parsed.has_user_specified_description,
         content_length: input.markdown_content.len(),
@@ -947,7 +930,7 @@ fn create_skill_command(input: CreateSkillCommandInput) -> Option<SkillCommand> 
         agent: parsed.agent,
         shell: parsed.shell,
         hooks: parsed.hooks,
-        paths: parse_skill_paths(&input.frontmatter),
+        paths: input.paths,
         source: input.source,
         loaded_from: input.loaded_from,
         skill_root: input.base_dir,
@@ -1165,110 +1148,111 @@ fn is_fs_inaccessible(error: &std::io::Error) -> bool {
     }
 }
 
-fn markdown_files(base_dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    collect_markdown_files(base_dir, &mut out, &mut HashSet::new());
-    out
-}
-
-fn collect_markdown_files(dir: &Path, out: &mut Vec<PathBuf>, seen_dirs: &mut HashSet<PathBuf>) {
-    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    if !seen_dirs.insert(canonical) {
-        return;
-    }
-
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() || file_type.is_symlink() && path.is_dir() {
-            collect_markdown_files(&path, out, seen_dirs);
-        } else if path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-        {
-            out.push(path);
-        }
-    }
-}
-
-/// Maps to CC `transformSkillFiles(files)`.
-fn transform_skill_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+/// Maps to: CC `loadSkillsDir.ts:493-521` `transformSkillFiles`: files are
+/// grouped by directory in first-seen order; a directory with a `SKILL.md`
+/// contributes only its first one.
+fn transform_skill_files(
+    files: Vec<crate::utils::markdown_config_loader::MarkdownFile>,
+) -> Vec<crate::utils::markdown_config_loader::MarkdownFile> {
+    let mut files_by_dir: IndexMap<
+        PathBuf,
+        Vec<crate::utils::markdown_config_loader::MarkdownFile>,
+    > = IndexMap::new();
     for file in files {
-        let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
-        by_dir.entry(dir).or_default().push(file);
+        let dir = file
+            .file_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        files_by_dir.entry(dir).or_default().push(file);
     }
 
-    let mut dirs = by_dir.into_iter().collect::<Vec<_>>();
-    dirs.sort_by(|(left, _), (right, _)| left.cmp(right));
-
-    let mut out = Vec::new();
-    for (_, mut dir_files) in dirs {
-        dir_files.sort();
-        if let Some(skill_file) = dir_files.iter().find(|path| is_skill_file(path)).cloned() {
-            out.push(skill_file);
-        } else {
-            out.extend(dir_files);
+    let mut result = Vec::new();
+    for (dir, dir_files) in files_by_dir {
+        let (mut skill_files, other_files): (Vec<_>, Vec<_>) = dir_files
+            .into_iter()
+            .partition(|file| is_skill_file(&file.file_path));
+        if skill_files.is_empty() {
+            result.extend(other_files);
+            continue;
         }
+        let skill_file = skill_files.remove(0);
+        if !skill_files.is_empty() {
+            crate::utils::debug::log_for_debugging(&format!(
+                "Multiple skill files found in {}, using {}",
+                dir.display(),
+                skill_file
+                    .file_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy())
+                    .unwrap_or_default()
+            ));
+        }
+        result.push(skill_file);
     }
-    out
+    result
 }
 
+/// Maps to: CC `loadSkillsDir.ts:484-486` `isSkillFile`
+/// (`/^skill\.md$/i` on the basename).
 fn is_skill_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
 }
 
-fn command_name_for_legacy_file(file_path: &Path, base_dir: &Path) -> String {
-    if is_skill_file(file_path) {
-        let Some(skill_dir) = file_path.parent() else {
-            return String::new();
-        };
-        let Some(parent_of_skill_dir) = skill_dir.parent() else {
-            return String::new();
-        };
-        let Some(base_name) = skill_dir.file_name().and_then(|name| name.to_str()) else {
-            return String::new();
-        };
-        let namespace = namespace_for(parent_of_skill_dir, base_dir);
-        if namespace.is_empty() {
-            base_name.to_string()
-        } else {
-            format!("{namespace}:{base_name}")
-        }
+/// Maps to: CC `loadSkillsDir.ts:523-534` `buildNamespace`: the path below
+/// `baseDir`, separators turned into `:`.
+fn build_namespace(target_dir: &Path, base_dir: &Path) -> String {
+    let separator = std::path::MAIN_SEPARATOR_STR;
+    let target_dir = target_dir.to_string_lossy();
+    let base_dir = base_dir.to_string_lossy();
+    let normalized_base_dir = base_dir.strip_suffix(separator).unwrap_or(&base_dir);
+    if *target_dir == *normalized_base_dir {
+        return String::new();
+    }
+    let relative_path = target_dir
+        .get(normalized_base_dir.len() + 1..)
+        .unwrap_or("");
+    if relative_path.is_empty() {
+        String::new()
     } else {
-        let Some(file_dir) = file_path.parent() else {
-            return String::new();
-        };
-        let Some(stem) = file_path.file_stem().and_then(|stem| stem.to_str()) else {
-            return String::new();
-        };
-        let namespace = namespace_for(file_dir, base_dir);
-        if namespace.is_empty() {
-            stem.to_string()
-        } else {
-            format!("{namespace}:{stem}")
-        }
+        relative_path.split(separator).collect::<Vec<_>>().join(":")
     }
 }
 
-fn namespace_for(target_dir: &Path, base_dir: &Path) -> String {
-    let relative = target_dir.strip_prefix(base_dir).unwrap_or(target_dir);
-    relative
-        .components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(part) => part.to_str(),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join(":")
+/// Maps to: CC `loadSkillsDir.ts:536-559` `getCommandName`, with
+/// `getSkillCommandName` (a `SKILL.md` is named after its directory) and
+/// `getRegularCommandName` (the file name without `.md`).
+fn get_command_name(file_path: &Path, base_dir: &Path) -> String {
+    let basename = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let (namespace_dir, command_base_name) = if is_skill_file(file_path) {
+        let skill_directory = file_path.parent().unwrap_or(Path::new(""));
+        (
+            skill_directory.parent().unwrap_or(Path::new("")),
+            basename(skill_directory),
+        )
+    } else {
+        let file_name = basename(file_path);
+        let command_base_name = file_name
+            .strip_suffix(".md")
+            .map(str::to_string)
+            .unwrap_or(file_name);
+        (
+            file_path.parent().unwrap_or(Path::new("")),
+            command_base_name,
+        )
+    };
+    let namespace = build_namespace(namespace_dir, base_dir);
+    if namespace.is_empty() {
+        command_base_name
+    } else {
+        format!("{namespace}:{command_base_name}")
+    }
 }
 
 // CC `loadSkillsDir.ts:362, 366`.
@@ -1641,13 +1625,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// CC `loadSkillsFromCommandsDir` (`loadSkillsDir.ts:566-623`) over
+    /// `loadMarkdownFilesForSubdir('commands', cwd)`: a `SKILL.md` names its
+    /// directory and hides its siblings, other files are named by path, and
+    /// the skill directory is the literal path it was found under (CC does no
+    /// realpath here; on macOS the temp dir sits behind the `/var` link).
     #[test]
     fn legacy_commands_transform_skill_file_and_regular_markdown_namespaces() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = temp_dir("legacy");
-        let commands = root.join("commands");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let commands = root.join(".claude").join("commands");
+        // `name:` and `paths:` are ignored for legacy commands (CC
+        // `loadSkillsDir.ts:604`, `:609`): they stay unconditional and keep
+        // their path-derived name.
         write_file(
             &commands.join("agents").join("fixer").join("SKILL.md"),
-            "---\ndescription: Fix things\ncontext: fork\n---\nFix body",
+            "---\nname: Fixer\npaths: src/**\ndescription: Fix things\ncontext: fork\n---\nFix body",
         );
         write_file(
             &commands.join("agents").join("fixer").join("ignored.md"),
@@ -1655,10 +1651,15 @@ mod tests {
         );
         write_file(
             &commands.join("qa").join("smoke.md"),
-            "# Smoke\nRun $ARGUMENTS",
+            "---\nname: Ship\npaths: src/**\n---\n# Smoke\nRun $ARGUMENTS",
         );
 
-        let loaded = load_skills_from_commands_dir(&commands, SkillSource::ProjectSettings);
+        let loaded = load_skills_from_commands_dir(&root)
+            .into_iter()
+            .filter(|entry| entry.file_path.starts_with(&commands))
+            .collect::<Vec<_>>();
+        let _ = fs::remove_dir_all(&root);
+
         assert_eq!(loaded.len(), 2);
         let names = loaded
             .iter()
@@ -1666,12 +1667,21 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(names.contains(&"agents:fixer"));
         assert!(names.contains(&"qa:smoke"));
+        for entry in &loaded {
+            assert_eq!(entry.skill.display_name, None, "{}", entry.skill.name);
+            assert_eq!(entry.skill.paths, None, "{}", entry.skill.name);
+        }
         let fixer = loaded
             .iter()
             .find(|entry| entry.skill.name == "agents:fixer")
             .unwrap();
         assert_eq!(fixer.skill.execution_context, SkillExecutionContext::Fork);
         assert_eq!(fixer.skill.loaded_from, SkillLoadedFrom::CommandsDeprecated);
+        assert_eq!(fixer.skill.source, SkillSource::ProjectSettings);
+        assert_eq!(
+            fixer.skill.skill_root.as_deref(),
+            Some(commands.join("agents").join("fixer").as_path())
+        );
     }
 
     #[test]

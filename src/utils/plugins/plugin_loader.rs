@@ -493,11 +493,17 @@ pub fn copy_dir<'a>(
             if kind.is_dir() {
                 copy_dir(&from, &to).await?;
             } else if kind.is_symlink() {
+                // CC awaits `fs/promises` `realpath` (Win32 spelling, no NFC).
+                let realpath = |path: PathBuf| {
+                    tokio::task::spawn_blocking(move || {
+                        crate::utils::fs_operations::native::realpath(&path)
+                    })
+                };
                 let raw = tokio::fs::read_link(&from).await?;
-                let target = match tokio::fs::canonicalize(&from).await {
+                let target = match realpath(from.clone()).await? {
                     Ok(target) => {
-                        let root = tokio::fs::canonicalize(src)
-                            .await
+                        let root = realpath(src.to_path_buf())
+                            .await?
                             .unwrap_or_else(|_| src.to_path_buf());
                         if let Ok(relative) = target.strip_prefix(&root) {
                             let new_target = dest.join(relative);
@@ -511,16 +517,14 @@ pub fn copy_dir<'a>(
                     }
                     Err(_) => raw,
                 };
-                #[cfg(unix)]
-                tokio::fs::symlink(target, &to).await?;
-                #[cfg(windows)]
-                {
-                    if tokio::fs::metadata(&from).await.is_ok_and(|m| m.is_dir()) {
-                        tokio::fs::symlink_dir(target, &to).await?;
-                    } else {
-                        tokio::fs::symlink_file(target, &to).await?;
-                    }
-                }
+                // CC `fs/promises` `symlink(target, destPath)` with no type: on
+                // Windows Node probes `resolve(destPath, '..', target)` to pick
+                // dir or file, falling back to file on any error.
+                let to = to.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::utils::fs_operations::native::symlink(&target, &to, None)
+                })
+                .await??;
             } else if kind.is_file() {
                 tokio::fs::copy(&from, &to).await?;
             }

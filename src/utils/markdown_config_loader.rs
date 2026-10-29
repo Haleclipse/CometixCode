@@ -11,7 +11,7 @@ use crate::utils::file::normalize_path_for_comparison;
 use crate::utils::frontmatter_parser::{FrontmatterData, parse_frontmatter};
 use crate::utils::settings::managed_path::get_managed_file_path;
 use crate::utils::string_utils::JsTrim;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -177,6 +177,9 @@ fn find_markdown_files_native(dir: &Path) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            // CC: `entry.name.endsWith('.md')` (and ripgrep `--hidden --glob
+            // '*.md'`), so a file named `.md` qualifies.
+            let is_markdown = entry.file_name().as_encoded_bytes().ends_with(b".md");
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
@@ -190,14 +193,12 @@ fn find_markdown_files_native(dir: &Path) -> Vec<PathBuf> {
                 };
                 if target_metadata.is_dir() {
                     walk(&path, files, visited_dirs);
-                } else if target_metadata.is_file()
-                    && path.extension().and_then(|ext| ext.to_str()) == Some("md")
-                {
+                } else if target_metadata.is_file() && is_markdown {
                     files.push(path);
                 }
                 continue;
             }
-            if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+            if file_type.is_file() && is_markdown {
                 files.push(path);
             }
         }
@@ -217,7 +218,14 @@ fn load_markdown_files_from_dir(
     paths
         .into_iter()
         .filter_map(|file_path| {
-            let raw = std::fs::read_to_string(&file_path).ok()?;
+            // CC `:580` `fs/promises` `readFile(filePath, { encoding: 'utf-8' })`:
+            // invalid UTF-8 decodes to U+FFFD rather than dropping the file.
+            let raw = crate::utils::fs_operations::native::read_file_sync(
+                &file_path,
+                crate::utils::fs_operations::BufferEncoding::Utf8,
+            )
+            .ok()?
+            .to_string_lossy();
             let parsed = parse_frontmatter(&raw);
             Some(MarkdownFile {
                 file_path,
@@ -291,17 +299,56 @@ pub fn load_markdown_files_for_subdir(subdir: &str, cwd: &Path) -> Vec<MarkdownF
         }
     }
 
-    let mut seen = HashSet::new();
+    // CC `:375-401`: drop files that are the same physical file (same inode),
+    // e.g. `~/.claude` symlinked into the project; managed > user > project.
+    let mut seen_file_ids = HashMap::<String, MarkdownConfigSource>::new();
     files
         .into_iter()
         .filter(|file| {
-            let key = file
-                .file_path
-                .canonicalize()
-                .unwrap_or_else(|_| file.file_path.clone());
-            seen.insert(normalize_path_for_comparison(&key))
+            let Some(file_id) = get_file_identity(&file.file_path) else {
+                // Unidentifiable: include it (fail open).
+                return true;
+            };
+            if let Some(existing_source) = seen_file_ids.get(&file_id) {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Skipping duplicate file '{}' from {} (same inode already loaded from {})",
+                    file.file_path.display(),
+                    file.source.as_str(),
+                    existing_source.as_str()
+                ));
+                return false;
+            }
+            seen_file_ids.insert(file_id, file.source);
+            true
         })
         .collect()
+}
+
+/// Maps to: CC `utils/markdownConfigLoader.ts:159-172` `getFileIdentity`:
+/// `lstat` (not following a final symlink) `dev:ino`; none for an
+/// unreadable path or a filesystem that reports 0 for both (NFS, FUSE).
+/// Windows has no stable `dev`/`ino` in std, so there the resolved path
+/// stands in, as for the directory walk above.
+fn get_file_identity(path: &Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.dev() == 0 && metadata.ino() == 0 {
+            return None;
+        }
+        Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Some(
+            path.canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
 }
 
 /// Maps to CC `utils/markdownConfigLoader.ts#parseToolListString`.
@@ -428,6 +475,57 @@ mod tests {
             .filter_map(|file| file.file_path.file_name()?.to_str())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["linked.md", "nested.md"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC selects files by `name.endsWith('.md')` (ripgrep `--hidden --glob
+    /// '*.md'`), so `.md` itself qualifies and `.MD` does not, and reads them
+    /// with a lossy UTF-8 `readFile`.
+    #[test]
+    fn markdown_files_match_official_suffix_and_lossy_read() {
+        let root = temp_dir("cometix-md-loader-suffix");
+        std::fs::write(root.join(".md"), "dot").unwrap();
+        std::fs::write(root.join("upper.MD"), "upper").unwrap();
+        std::fs::write(root.join("latin1.md"), b"caf\xE9").unwrap();
+        let files = load_markdown_files_from_dir(&root, MarkdownConfigSource::ProjectSettings);
+        let _ = std::fs::remove_dir_all(&root);
+        let found = files
+            .iter()
+            .map(|file| {
+                (
+                    file.file_path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    file.content.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            vec![
+                (".md".to_string(), "dot".to_string()),
+                ("latin1.md".to_string(), "caf\u{FFFD}".to_string()),
+            ]
+        );
+    }
+
+    /// CC `getFileIdentity` uses `lstat`: a hard link shares the identity of
+    /// its original, a symlink has its own.
+    #[cfg(unix)]
+    #[test]
+    fn file_identity_is_lstat_dev_ino_like_official() {
+        let root = temp_dir("cometix-md-loader-identity");
+        let original = root.join("original.md");
+        std::fs::write(&original, "body").unwrap();
+        std::fs::hard_link(&original, root.join("hard.md")).unwrap();
+        std::os::unix::fs::symlink(&original, root.join("soft.md")).unwrap();
+        let original_id = get_file_identity(&original);
+        assert!(original_id.is_some());
+        assert_eq!(get_file_identity(&root.join("hard.md")), original_id);
+        assert_ne!(get_file_identity(&root.join("soft.md")), original_id);
+        assert_eq!(get_file_identity(&root.join("missing.md")), None);
         let _ = std::fs::remove_dir_all(root);
     }
 

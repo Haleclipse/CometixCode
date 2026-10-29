@@ -3477,9 +3477,10 @@ pub struct ResolvedSessionFile {
     pub file_size: u64,
 }
 
-/// Maps to: CC `sessionStoragePortable.ts` `canonicalizePath(dir)`.
+/// Maps to: CC `sessionStoragePortable.ts` `canonicalizePath(dir)`:
+/// `fs/promises` `realpath` (Win32 spelling), then NFC.
 pub fn canonicalize_path(dir: &str) -> String {
-    std::fs::canonicalize(dir)
+    crate::utils::fs_operations::native::realpath(Path::new(dir))
         .unwrap_or_else(|_| PathBuf::from(dir))
         .to_string_lossy()
         .nfc()

@@ -274,15 +274,18 @@ fn filename_without_extension(path: &std::path::Path) -> std::ffi::OsString {
 ///
 /// CC awaits `realpath`/`stat`; this synchronous projection runs during the
 /// existing synchronous Rust validation boundary and preserves the same path
-/// predicates and return value.
+/// predicates and return value. The parent is resolved with `fs/promises`
+/// `realpath` (Win32 spelling, no NFC) so it compares against the Node-spelled
+/// cwd on Windows too.
 pub fn suggest_path_under_cwd(
     requested_path: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
+    use crate::utils::fs_operations::native;
     let cwd_parent = cwd.parent()?;
     let resolved_path = requested_path
         .parent()
-        .and_then(|parent| parent.canonicalize().ok())
+        .and_then(|parent| native::realpath(parent).ok())
         .and_then(|parent| requested_path.file_name().map(|name| parent.join(name)))
         .unwrap_or_else(|| requested_path.to_path_buf());
 

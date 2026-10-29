@@ -250,27 +250,40 @@ pub fn discover_claude_md_files_with_external_policy(
         }
 
         // Official discovery walks from filesystem root down to the original
-        // CWD so parent memories precede more specific child memories.
-        let mut directories = cwd.ancestors().map(Path::to_path_buf).collect::<Vec<_>>();
+        // CWD so parent memories precede more specific child memories. CC
+        // `claudemd.ts:854-857` stops before `parse(currentDir).root`, so the
+        // root directory itself is never visited.
+        let mut directories = cwd
+            .ancestors()
+            .filter(|directory| directory.parent().is_some())
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>();
         directories.reverse();
         let git_root = crate::utils::git::find_git_root(&cwd);
         let canonical_root = crate::utils::git::find_canonical_git_root(&cwd);
         // CC `claudemd.ts:868-875`: the two roots differ under
-        // `normalizePathForComparison`, and the worktree is inside the main one.
+        // `normalizePathForComparison`, and the worktree is inside the main
+        // one by the literal `pathInWorkingPath`.
+        let path_in_working_path = |path: &Path, working_path: &Path| {
+            crate::utils::permissions::filesystem::path_in_working_path(
+                &path.to_string_lossy(),
+                &working_path.to_string_lossy(),
+            )
+        };
         let is_nested_worktree = git_root.as_ref().is_some_and(|git_root| {
             canonical_root.as_ref().is_some_and(|canonical_root| {
                 crate::utils::file::normalize_path_for_comparison(git_root)
                     != crate::utils::file::normalize_path_for_comparison(canonical_root)
-                    && is_path_inside(git_root, canonical_root)
+                    && path_in_working_path(git_root, canonical_root)
             })
         });
         for directory in directories {
             let skip_project = is_nested_worktree
                 && canonical_root.as_ref().is_some_and(|canonical_root| {
-                    is_path_inside(&directory, canonical_root)
+                    path_in_working_path(&directory, canonical_root)
                         && !git_root
                             .as_ref()
-                            .is_some_and(|git_root| is_path_inside(&directory, git_root))
+                            .is_some_and(|git_root| path_in_working_path(&directory, git_root))
                 });
             if crate::utils::settings::constants::is_setting_source_enabled(
                 crate::utils::settings::constants::SettingSource::Project,
@@ -299,20 +312,6 @@ pub fn discover_claude_md_files_with_external_policy(
                 );
             }
         }
-
-        if crate::memdir::paths::is_auto_memory_enabled() {
-            process_memory_file_with_kind(
-                &crate::memdir::paths::get_auto_mem_entrypoint(),
-                ClaudeMdSource::UserGlobal,
-                ClaudeMdKind::AutoMem,
-                true,
-                0,
-                None,
-                &cwd,
-                &mut processed,
-                &mut files,
-            );
-        }
     }
 
     if crate::utils::env_utils::is_env_truthy(
@@ -326,6 +325,23 @@ pub fn discover_claude_md_files_with_external_policy(
                 &mut processed,
                 &mut files,
             );
+        }
+    }
+
+    // CC `claudemd.ts:979-991`, after the add-dir files: the memdir entrypoint
+    // is read on its own, with no exclusion check, no `@include` expansion and
+    // no symlink target in the processed set, and is kept even when empty.
+    if include_default_discovery && crate::memdir::paths::is_auto_memory_enabled() {
+        if let Some(memdir_entry) = safely_read_memory_file(
+            &crate::memdir::paths::get_auto_mem_entrypoint(),
+            ClaudeMdSource::UserGlobal,
+            ClaudeMdKind::AutoMem,
+        ) {
+            let normalized_path =
+                crate::utils::file::normalize_path_for_comparison(&memdir_entry.path);
+            if processed.insert(normalized_path) {
+                files.push(memdir_entry);
+            }
         }
     }
 
@@ -465,6 +481,11 @@ pub fn build_claude_md_context() -> String {
 
     let mut parts = Vec::new();
     for file in &files {
+        // CC `getClaudeMds` (`claudemd.ts:1167`): `if (file.content)`; the
+        // memdir entrypoint is listed even when empty.
+        if file.content.is_empty() {
+            continue;
+        }
         let source_label = match file.source {
             ClaudeMdSource::Managed => "managed",
             ClaudeMdSource::UserGlobal => "user global",
@@ -490,7 +511,7 @@ pub fn get_memory_files_for_nested_directory(
     dir: &Path,
     target_path: &Path,
     original_cwd: &Path,
-    processed: &mut HashSet<PathBuf>,
+    processed: &mut HashSet<String>,
 ) -> Vec<ClaudeMdFile> {
     let mut files = Vec::new();
     let project_enabled = crate::utils::settings::constants::is_setting_source_enabled(
@@ -570,7 +591,7 @@ pub fn get_memory_files_for_nested_directory(
 pub fn get_managed_and_user_conditional_rules(
     target_path: &Path,
     original_cwd: &Path,
-    processed: &mut HashSet<PathBuf>,
+    processed: &mut HashSet<String>,
 ) -> Vec<ClaudeMdFile> {
     let mut files = Vec::new();
     load_rules_recursively_inner(
@@ -605,7 +626,7 @@ pub fn get_conditional_rules_for_cwd_level_directory(
     dir: &Path,
     target_path: &Path,
     original_cwd: &Path,
-    processed: &mut HashSet<PathBuf>,
+    processed: &mut HashSet<String>,
 ) -> Vec<ClaudeMdFile> {
     if !crate::utils::settings::constants::is_setting_source_enabled(
         crate::utils::settings::constants::SettingSource::Project,
@@ -630,7 +651,7 @@ fn load_project_claude_md_files(
     dir: &Path,
     include_external: bool,
     cwd: &Path,
-    processed: &mut HashSet<PathBuf>,
+    processed: &mut HashSet<String>,
     files: &mut Vec<ClaudeMdFile>,
 ) {
     for path in [dir.join("CLAUDE.md"), dir.join(".claude").join("CLAUDE.md")] {
@@ -660,7 +681,7 @@ fn load_rules_recursively(
     source: ClaudeMdSource,
     include_external: bool,
     cwd: &Path,
-    processed: &mut HashSet<PathBuf>,
+    processed: &mut HashSet<String>,
     files: &mut Vec<ClaudeMdFile>,
 ) {
     load_rules_recursively_inner(
@@ -675,48 +696,72 @@ fn load_rules_recursively(
     );
 }
 
+/// Maps to: CC `utils/claudemd.ts:697-788` `processMdRules`. The visited set
+/// holds the literal `rulesDir` (plus its target when it is a symlink), entry
+/// paths are joined onto the literal `rulesDir`, and each entry goes through
+/// `safeResolvePath` (Node realpath spelling; UNC, FIFO and socket entries are
+/// left unresolved). A failing `stat` throws inside CC's try and discards this
+/// call's result; the processed set keeps what was added.
 #[allow(clippy::too_many_arguments)]
 fn load_rules_recursively_inner(
-    directory: &Path,
+    rules_dir: &Path,
     source: ClaudeMdSource,
     include_external: bool,
     cwd: &Path,
-    processed: &mut HashSet<PathBuf>,
+    processed: &mut HashSet<String>,
     files: &mut Vec<ClaudeMdFile>,
     visited_directories: &mut HashSet<PathBuf>,
     conditional_target: Option<(&Path, &Path)>,
 ) {
-    let normalized_directory = normalize_for_dedup(directory);
-    if !visited_directories.insert(normalized_directory) {
+    if visited_directories.contains(rules_dir) {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let fs = crate::utils::fs_operations::get_fs_implementation();
+    let crate::utils::fs_operations::SafeResolvedPath {
+        resolved_path: resolved_rules_dir,
+        is_symlink,
+        ..
+    } = crate::utils::fs_operations::safe_resolve_path(fs.as_ref(), rules_dir);
+    visited_directories.insert(rules_dir.to_path_buf());
+    if is_symlink {
+        visited_directories.insert(resolved_rules_dir.clone());
+    }
+    let Ok(entries) = fs.readdir_sync(&resolved_rules_dir) else {
         return;
     };
-    let mut paths = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect::<Vec<_>>();
-    paths.sort();
-    for path in paths {
-        let entry_is_markdown = path.extension().is_some_and(|extension| extension == "md");
-        let resolved_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let metadata = std::fs::metadata(&resolved_path).ok();
-        if metadata.as_ref().is_some_and(std::fs::Metadata::is_dir) {
+    let mut result = Vec::new();
+    for entry in entries {
+        let name = entry.file_name();
+        let entry_path = rules_dir.join(&name);
+        let crate::utils::fs_operations::SafeResolvedPath {
+            resolved_path: resolved_entry_path,
+            is_symlink,
+            ..
+        } = crate::utils::fs_operations::safe_resolve_path(fs.as_ref(), &entry_path);
+        // CC: Dirent predicates for non-symlinks, `stat` of the target otherwise.
+        let kind = if is_symlink {
+            match fs.stat_sync(&resolved_entry_path) {
+                Ok(stats) => stats.file_type(),
+                Err(_) => return,
+            }
+        } else {
+            entry.kind
+        };
+        if kind.is_dir() {
             load_rules_recursively_inner(
-                &resolved_path,
+                &resolved_entry_path,
                 source,
                 include_external,
                 cwd,
                 processed,
-                files,
+                &mut result,
                 visited_directories,
                 conditional_target,
             );
-        } else if entry_is_markdown && metadata.as_ref().is_some_and(std::fs::Metadata::is_file) {
+        } else if kind.is_file() && name.as_encoded_bytes().ends_with(b".md") {
             let mut candidates = Vec::new();
             process_memory_file(
-                &resolved_path,
+                &resolved_entry_path,
                 source,
                 include_external,
                 0,
@@ -736,11 +781,12 @@ fn load_rules_recursively_inner(
                 };
                 if include {
                     candidate.is_nested = conditional_target.is_some();
-                    files.push(candidate);
+                    result.push(candidate);
                 }
             }
         }
     }
+    files.extend(result);
 }
 
 fn memory_rule_globs_match(globs: &[String], base_dir: &Path, target_path: &Path) -> bool {
@@ -761,10 +807,6 @@ fn memory_rule_globs_match(globs: &[String], base_dir: &Path, target_path: &Path
             .matched_path_or_any_parents(relative, false)
             .is_ignore()
     })
-}
-
-fn normalize_for_dedup(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 // Maps to CC `TEXT_FILE_EXTENSIONS` in `utils/claudemd.ts`. Extensionless
@@ -890,26 +932,30 @@ fn normalized_slashes(text: &str) -> String {
     text.replace('\\', "/")
 }
 
+/// Maps to: CC `utils/claudemd.ts:581-612` `resolveExcludePatterns`, one
+/// pattern at a time. Only patterns starting with `/` are expanded (so a
+/// Windows `C:/…` pattern is left alone), the directory is Node `dirname` of
+/// the static prefix, and it is resolved with `getFsImplementation()`'s
+/// `realpathSync` (Node spelling, NFC).
 fn resolved_exclude_pattern(pattern: &str) -> Option<String> {
     let normalized = normalized_slashes(pattern);
-    let path = Path::new(&normalized);
-    if !path.is_absolute() {
+    if !normalized.starts_with('/') {
         return None;
     }
     let glob_start = normalized.find(['*', '?', '{', '[']);
     let static_prefix = glob_start
         .map(|index| &normalized[..index])
         .unwrap_or(normalized.as_str());
-    let directory = Path::new(static_prefix).parent()?;
-    let resolved = std::fs::canonicalize(directory).ok()?;
-    let directory_text = normalized_slashes(&directory.display().to_string());
-    let resolved_text = normalized_slashes(&resolved.display().to_string());
-    (resolved_text != directory_text).then(|| {
+    let dir_to_resolve = crate::utils::fs_operations::native::dirname(Path::new(static_prefix));
+    let dir_to_resolve = dir_to_resolve.to_string_lossy();
+    let resolved_dir = crate::utils::fs_operations::get_fs_implementation()
+        .realpath_sync(Path::new(dir_to_resolve.as_ref()))
+        .ok()?;
+    let resolved_dir = normalized_slashes(&resolved_dir.to_string_lossy());
+    (resolved_dir != dir_to_resolve).then(|| {
         format!(
-            "{resolved_text}{}",
-            normalized
-                .strip_prefix(&directory_text)
-                .unwrap_or(normalized.as_str())
+            "{resolved_dir}{}",
+            normalized.get(dir_to_resolve.len()..).unwrap_or_default()
         )
     })
 }
@@ -964,10 +1010,6 @@ fn is_claude_md_excluded(path: &Path, kind: ClaudeMdKind) -> bool {
         .claude_md_excludes
         .unwrap_or_default();
     claude_md_path_matches_excludes(path, &patterns)
-}
-
-fn is_path_inside(path: &Path, root: &Path) -> bool {
-    normalize_for_dedup(path).starts_with(normalize_for_dedup(root))
 }
 
 fn extract_include_paths(content: &str, file_path: &Path) -> Vec<PathBuf> {
@@ -1260,13 +1302,51 @@ fn truncate_memory_entrypoint(content: &str) -> String {
 }
 
 pub fn claude_md_disk_projection(file: &ClaudeMdFile) -> ClaudeMdDiskProjection {
-    let raw_content = std::fs::read_to_string(&file.path).unwrap_or_else(|_| file.content.clone());
+    // Same decoding as `safely_read_memory_file`, so globs come from the same
+    // text the content was parsed from.
+    let raw_content = read_memory_file_utf8(&file.path).unwrap_or_else(|_| file.content.clone());
     let (_, globs) = parsed_memory_content(&raw_content);
     ClaudeMdDiskProjection {
         content_differs_from_disk: file.content != raw_content,
         raw_content,
         globs,
     }
+}
+
+/// CC `fs.readFile(filePath, { encoding: 'utf-8' })` through
+/// `getFsImplementation()`: invalid UTF-8 decodes to U+FFFD instead of failing.
+fn read_memory_file_utf8(path: &Path) -> std::io::Result<String> {
+    crate::utils::fs_operations::get_fs_implementation()
+        .read_file_sync(path, crate::utils::fs_operations::BufferEncoding::Utf8)
+        .map(|text| text.to_string_lossy())
+}
+
+/// Maps to: CC `utils/claudemd.ts:424-437` `safelyReadMemoryFileAsync` with
+/// `parseMemoryFileContent` (`:343-400`): read, skip non-text extensions,
+/// strip frontmatter and HTML comments, truncate memdir entrypoints. Read
+/// errors yield nothing; empty content is still returned (callers decide).
+/// `@include` extraction stays with the caller that passes `includeBasePath`.
+fn safely_read_memory_file(
+    path: &Path,
+    source: ClaudeMdSource,
+    kind: ClaudeMdKind,
+) -> Option<ClaudeMdFile> {
+    if !memory_path_has_allowed_text_extension(path) {
+        return None;
+    }
+    let raw_content = read_memory_file_utf8(path).ok()?;
+    let (mut content, _) = parsed_memory_content(&raw_content);
+    if matches!(kind, ClaudeMdKind::AutoMem | ClaudeMdKind::TeamMem) {
+        content = truncate_memory_entrypoint(&content);
+    }
+    Some(ClaudeMdFile {
+        path: path.to_path_buf(),
+        source,
+        kind,
+        content,
+        parent: None,
+        is_nested: false,
+    })
 }
 
 fn process_memory_file(
@@ -1276,7 +1356,7 @@ fn process_memory_file(
     depth: usize,
     parent: Option<PathBuf>,
     cwd: &Path,
-    processed: &mut HashSet<PathBuf>,
+    processed: &mut HashSet<String>,
     files: &mut Vec<ClaudeMdFile>,
 ) {
     process_memory_file_with_kind(
@@ -1301,37 +1381,42 @@ fn process_memory_file_with_kind(
     depth: usize,
     parent: Option<PathBuf>,
     cwd: &Path,
-    processed: &mut HashSet<PathBuf>,
+    processed: &mut HashSet<String>,
     files: &mut Vec<ClaudeMdFile>,
 ) {
-    if depth >= MAX_INCLUDE_DEPTH
-        || is_claude_md_excluded(path, kind)
-        || !memory_path_has_allowed_text_extension(path)
-    {
+    // CC `claudemd.ts:627-646`: the processed set holds the comparison form of
+    // the literal path, plus the resolved one when the file is a symlink.
+    let normalized_path = crate::utils::file::normalize_path_for_comparison(path);
+    if processed.contains(&normalized_path) || depth >= MAX_INCLUDE_DEPTH {
         return;
     }
-    let resolved_path = normalize_for_dedup(path);
-    if !processed.insert(resolved_path.clone()) {
+    if is_claude_md_excluded(path, kind) {
         return;
     }
-    let Ok(raw_content) = std::fs::read_to_string(path) else {
+    let crate::utils::fs_operations::SafeResolvedPath {
+        resolved_path,
+        is_symlink,
+        ..
+    } = crate::utils::fs_operations::safe_resolve_path(
+        crate::utils::fs_operations::get_fs_implementation().as_ref(),
+        path,
+    );
+    processed.insert(normalized_path);
+    if is_symlink {
+        processed.insert(crate::utils::file::normalize_path_for_comparison(
+            &resolved_path,
+        ));
+    }
+    let Some(mut memory_file) = safely_read_memory_file(path, source, kind) else {
         return;
     };
-    let (mut content, _) = parsed_memory_content(&raw_content);
-    if matches!(kind, ClaudeMdKind::AutoMem | ClaudeMdKind::TeamMem) {
-        content = truncate_memory_entrypoint(&content);
-    }
-    if content.trim().is_empty() {
+    // CC `:652`: `!memoryFile.content.trim()` (JS whitespace).
+    if crate::utils::string_utils::JsTrim::js_trim(memory_file.content.as_str()).is_empty() {
         return;
     }
-    files.push(ClaudeMdFile {
-        path: path.to_path_buf(),
-        source,
-        kind,
-        content: content.clone(),
-        parent: parent.clone(),
-        is_nested: false,
-    });
+    memory_file.parent = parent;
+    let content = memory_file.content.clone();
+    files.push(memory_file);
     // Resolve includes relative to the symlink target, matching CC's early
     // `safeResolvePath(...).resolvedPath` policy.
     for include in extract_include_paths(&content, &resolved_path) {
@@ -1417,6 +1502,14 @@ mod tests {
         path
     }
 
+    /// The spelling `safeResolvePath` gives an existing path (macOS temp dirs
+    /// sit behind `/var -> /private/var`).
+    fn realpath_or_literal(path: &Path) -> PathBuf {
+        crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+
     #[test]
     fn imported_memory_files_preserve_parent_depth_and_ignore_code_or_comments() {
         let root = temp_dir("imports");
@@ -1443,7 +1536,7 @@ mod tests {
             &mut files,
         );
         assert_eq!(files.len(), 2);
-        assert_eq!(files[1].path, normalize_for_dedup(&child));
+        assert_eq!(files[1].path, realpath_or_literal(&child));
         assert_eq!(files[1].parent.as_deref(), Some(parent.as_path()));
         assert!(!files.iter().any(|file| file.path == ignored));
         let _ = std::fs::remove_dir_all(root);
@@ -1601,22 +1694,22 @@ mod tests {
             let unapproved = discover_claude_md_files_with_external_policy(true, &[], false);
             assert!(
                 unapproved.iter().any(|file| {
-                    normalize_for_dedup(&file.path)
-                        == normalize_for_dedup(&managed.join("CLAUDE.md"))
+                    realpath_or_literal(&file.path)
+                        == realpath_or_literal(&managed.join("CLAUDE.md"))
                 }),
                 "managed={} files={unapproved:#?}",
                 managed.join("CLAUDE.md").display(),
             );
             assert!(
                 !unapproved.iter().any(|file| {
-                    normalize_for_dedup(&file.path) == normalize_for_dedup(&external)
+                    realpath_or_literal(&file.path) == realpath_or_literal(&external)
                 })
             );
 
             let approval_probe = discover_claude_md_files_with_external_policy(true, &[], true);
             assert!(
                 approval_probe.iter().any(|file| {
-                    normalize_for_dedup(&file.path) == normalize_for_dedup(&external)
+                    realpath_or_literal(&file.path) == realpath_or_literal(&external)
                 })
             );
         }
@@ -1675,14 +1768,72 @@ mod tests {
             ]);
             let files = discover_claude_md_files_with_options(true, &[]);
             assert!(files.iter().any(|file| {
-                normalize_for_dedup(&file.path) == normalize_for_dedup(&nested.join("CLAUDE.md"))
+                realpath_or_literal(&file.path) == realpath_or_literal(&nested.join("CLAUDE.md"))
             }));
             assert!(!files.iter().any(|file| {
-                normalize_for_dedup(&file.path) == normalize_for_dedup(&root.join("CLAUDE.md"))
+                realpath_or_literal(&file.path) == realpath_or_literal(&root.join("CLAUDE.md"))
             }));
         }
 
         let _ = run_git(&["worktree", "remove", "--force", nested.to_str().unwrap()]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `claudemd.ts:979-991`: the memdir entrypoint comes after the add-dir
+    /// files, is read without `@include` expansion, and is listed even when
+    /// empty (only `getClaudeMds` drops empty content).
+    #[test]
+    fn memdir_entrypoint_is_read_alone_after_add_dirs_like_official() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = realpath_or_literal(&temp_dir("memdir-entrypoint"));
+        let project = root.join("project");
+        let memory = root.join("memory");
+        let extra = root.join("extra");
+        let secret = root.join("secret");
+        for dir in [
+            &project,
+            &memory,
+            &extra,
+            &root.join("config"),
+            &root.join("managed"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&secret, "secret value").unwrap();
+        std::fs::write(extra.join("CLAUDE.md"), "extra memory").unwrap();
+        let entrypoint = memory.join("MEMORY.md");
+
+        let _project = PinnedProjectDir::at(&project);
+        let _sources = AllowedSettingSourcesGuard::capture();
+        crate::bootstrap::state::set_allowed_setting_sources(Vec::new());
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", root.join("managed"));
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
+        let _memory = EnvVarGuard::set("CLAUDE_COWORK_MEMORY_PATH_OVERRIDE", &memory);
+        let _enabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "false");
+        let _add_dir = EnvVarGuard::set("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
+
+        std::fs::write(
+            &entrypoint,
+            format!("remember this\n@{}\n", secret.display()),
+        )
+        .unwrap();
+        let files = discover_claude_md_files_with_options(true, &[extra.clone()]);
+        let paths = files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, vec![extra.join("CLAUDE.md"), entrypoint.clone()]);
+        assert_eq!(files[1].kind, ClaudeMdKind::AutoMem);
+
+        std::fs::write(&entrypoint, "").unwrap();
+        let files = discover_claude_md_files_with_options(true, &[]);
+        assert!(
+            files
+                .iter()
+                .any(|file| file.path == entrypoint && file.content.is_empty())
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1725,11 +1876,11 @@ mod tests {
 
         let files = discover_claude_md_files_with_options(false, &[extra.clone()]);
 
-        let normalized_extra = normalize_for_dedup(&extra);
+        let normalized_extra = realpath_or_literal(&extra);
         let relative_paths = files
             .iter()
             .map(|file| {
-                normalize_for_dedup(&file.path)
+                realpath_or_literal(&file.path)
                     .strip_prefix(&normalized_extra)
                     .unwrap()
                     .display()
@@ -1824,6 +1975,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// CC `resolveExcludePatterns`: only `/`-leading patterns are expanded,
+    /// the directory is Node `dirname` of the static prefix (Node and Bun both
+    /// give `dirname('/a/link//CLAUDE.md') === '/a/link/'`), and the rest of
+    /// the pattern is sliced at that length.
+    #[cfg(unix)]
+    #[test]
+    fn exclude_pattern_resolution_follows_official_slash_rule_and_node_dirname() {
+        let root = temp_dir("exclude-resolve");
+        let real = root.join("real");
+        let link = root.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real_text = realpath_or_literal(&real).display().to_string();
+        let link_text = link.display().to_string();
+
+        assert_eq!(resolved_exclude_pattern("**/CLAUDE.md"), None);
+        assert_eq!(
+            resolved_exclude_pattern(&format!("{link_text}/CLAUDE.md")),
+            Some(format!("{real_text}/CLAUDE.md"))
+        );
+        assert_eq!(
+            resolved_exclude_pattern(&format!("{link_text}//CLAUDE.md")),
+            Some(format!("{real_text}/CLAUDE.md"))
+        );
+        // `dirname('<root>/missing/sub/')` does not exist: realpath throws.
+        assert_eq!(
+            resolved_exclude_pattern(&format!("{}/missing/sub/*.md", root.display())),
+            None
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `claudemd.ts:627-646`: the processed set holds the literal path and,
+    /// for a symlink, its target. Loading the link first covers the target;
+    /// loading the target first does not cover a link to it.
+    #[cfg(unix)]
+    #[test]
+    fn processed_set_keeps_literal_path_and_symlink_target_like_official() {
+        // Production paths start from the realpath'd original cwd.
+        let root = realpath_or_literal(&temp_dir("processed-literal"));
+        let real = root.join("real.md");
+        let link = root.join("link.md");
+        std::fs::write(&real, "real").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let load = |order: [&Path; 2]| {
+            let mut processed = HashSet::new();
+            let mut files = Vec::new();
+            for path in order {
+                process_memory_file(
+                    path,
+                    ClaudeMdSource::Project,
+                    true,
+                    0,
+                    None,
+                    &root,
+                    &mut processed,
+                    &mut files,
+                );
+            }
+            files.into_iter().map(|file| file.path).collect::<Vec<_>>()
+        };
+        assert_eq!(load([&link, &real]), vec![link.clone()]);
+        assert_eq!(load([&real, &link]), vec![real.clone(), link.clone()]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC reads a rule once, lossily (`claudemd.ts:431`), and takes both the
+    /// content and the `paths:` globs from that text (`:356-357`, `:394`): a
+    /// Latin-1 byte must not turn a conditional rule into an unconditional one.
+    #[test]
+    fn non_utf8_conditional_rule_keeps_its_globs_like_official() {
+        let root = temp_dir("rules-latin1");
+        let rules = root.join(".claude").join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("py.md"),
+            b"---\npaths: \"**/*.py\"\n---\ncaf\xE9 rule\n",
+        )
+        .unwrap();
+        std::fs::write(rules.join("plain.md"), b"caf\xE9 plain\n").unwrap();
+        let mut processed = HashSet::new();
+        let mut files = Vec::new();
+        load_rules_recursively(
+            &rules,
+            ClaudeMdSource::Project,
+            true,
+            &root,
+            &mut processed,
+            &mut files,
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].content, "caf\u{FFFD} plain\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `processMdRules`: a rule entry qualifies by `entry.name.endsWith('.md')`
+    /// (so a file named `.md` loads), and a directory link back to the rules
+    /// directory stops on the visited set.
+    #[cfg(unix)]
+    #[test]
+    fn rules_walk_matches_official_md_suffix_and_stops_on_directory_cycles() {
+        let root = temp_dir("rules-walk");
+        let rules = root.join(".claude").join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join(".md"), "dot md").unwrap();
+        std::fs::write(rules.join("a.md"), "a").unwrap();
+        std::os::unix::fs::symlink(&rules, rules.join("loop")).unwrap();
+        let mut processed = HashSet::new();
+        let mut files = Vec::new();
+        load_rules_recursively(
+            &rules,
+            ClaudeMdSource::Project,
+            true,
+            &root,
+            &mut processed,
+            &mut files,
+        );
+        let real_rules = realpath_or_literal(&rules);
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect::<Vec<_>>(),
+            vec![real_rules.join(".md"), real_rules.join("a.md")]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn memory_includes_reject_unknown_binary_extensions() {
         let root = temp_dir("include-types");
@@ -1848,7 +2127,7 @@ mod tests {
         assert!(
             files
                 .iter()
-                .any(|file| file.path == normalize_for_dedup(&allowed))
+                .any(|file| file.path == realpath_or_literal(&allowed))
         );
         assert!(!files.iter().any(|file| file.path == rejected));
         let _ = std::fs::remove_dir_all(root);
@@ -1876,7 +2155,7 @@ mod tests {
             &mut files,
         );
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].path, normalize_for_dedup(&real));
+        assert_eq!(files[0].path, realpath_or_literal(&real));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1958,7 +2237,7 @@ mod tests {
         assert!(
             files
                 .iter()
-                .any(|file| file.path == normalize_for_dedup(&real.join("child.md")))
+                .any(|file| file.path == realpath_or_literal(&real.join("child.md")))
         );
         let _ = std::fs::remove_dir_all(root);
     }
