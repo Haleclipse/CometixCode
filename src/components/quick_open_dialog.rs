@@ -257,11 +257,11 @@ pub fn QuickOpenDialog<'a>(
     };
     let focused_index = hooks.use_state(|| 0usize);
     let mut pending_action = hooks.use_state(|| Option::<QuickOpenAction>::None);
-    let root = hooks.use_const(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let root_path = root.clone();
+    // CC `QuickOpenDialog.tsx:94/121` read `getCwd()` at each use, and the
+    // list comes from `generateFileSuggestions`, which reads `getCwd()`.
     let discovered_paths = hooks.use_state(|| {
         if props.results.is_empty() {
-            discover_quick_open_files(&root_path)
+            discover_quick_open_files(&crate::utils::cwd::get_cwd())
         } else {
             props.results.clone()
         }
@@ -305,7 +305,7 @@ pub fn QuickOpenDialog<'a>(
         if !previews.iter().any(|preview| preview.path == path) {
             previews.push(QuickOpenPreview::new(
                 path,
-                read_quick_open_preview(&root_path, path, PREVIEW_LINES),
+                read_quick_open_preview(&crate::utils::cwd::get_cwd(), path, PREVIEW_LINES),
             ));
         }
     }
@@ -322,7 +322,6 @@ pub fn QuickOpenDialog<'a>(
         let mut focused_index = focused_index;
         let mut pending_action = pending_action;
         let filtered_paths = filtered_paths.clone();
-        let root_path = root_path.clone();
         let editor_sender = editor_channel.0.clone();
         move |event| {
             let TerminalEvent::Key(KeyEvent {
@@ -354,7 +353,8 @@ pub fn QuickOpenDialog<'a>(
                 }
                 KeyCode::Enter => {
                     if let Some(path) = filtered_paths.get(focused_index.get()) {
-                        if editor_sender.try_send(root_path.join(path)).is_err() {
+                        let absolute = crate::utils::cwd::get_cwd().join(path);
+                        if editor_sender.try_send(absolute).is_err() {
                             pending_action.set(Some(QuickOpenAction::Done));
                         }
                     }

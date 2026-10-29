@@ -62,10 +62,11 @@ pub fn get_relative_memory_path_with_roots(path: &Path, home: &Path, cwd: &Path)
     }
 }
 
-/// Maps to: CC `getRelativeMemoryPath(path)` using process roots.
+/// Maps to: CC `getRelativeMemoryPath(path)`: `homedir()` and, at
+/// `MemoryUpdateNotification.tsx:9`, `getCwd()`.
 pub fn get_relative_memory_path(path: &Path) -> String {
     let home = crate::utils::node_os::homedir();
-    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd = crate::utils::cwd::get_cwd();
     get_relative_memory_path_with_roots(path, &home, &cwd)
 }
 

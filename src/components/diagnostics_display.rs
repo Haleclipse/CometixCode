@@ -7,7 +7,7 @@ use crate::components::message_response::MessageResponse;
 use crate::services::lsp::types::DiagnosticFile;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Default, Props)]
 pub struct DiagnosticsDisplayProps {
@@ -26,7 +26,7 @@ pub fn DiagnosticsDisplay(
     }
 
     if props.verbose {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = crate::utils::cwd::get_cwd();
         return element! {
             View(flex_direction: FlexDirection::Column) {
                 #(props.files.iter().map(|file| {
@@ -67,8 +67,12 @@ pub fn diagnostics_display_summary(files: &[DiagnosticFile]) -> String {
 
 /// Maps to: CC `DiagnosticsDisplay.tsx` verbose file header formatting.
 pub fn diagnostics_display_file_heading(uri: &str, cwd: &Path) -> String {
-    let display_path = uri.replace("file://", "").replace("_claude_fs_right:", "");
-    let relative_path = relative_path_for_display(&display_path, cwd);
+    // CC `DiagnosticsDisplay.tsx:41-46`: string `.replace` swaps the first
+    // occurrence only, then Node `relative(getCwd(), …)`.
+    let display_path = uri
+        .replacen("file://", "", 1)
+        .replacen("_claude_fs_right:", "", 1);
+    let relative_path = crate::utils::path::node_path_relative(cwd, Path::new(&display_path));
     let uri_label = if uri.starts_with("file://") {
         "(file://)".to_string()
     } else if uri.starts_with("_claude_fs_right:") {
@@ -79,24 +83,11 @@ pub fn diagnostics_display_file_heading(uri: &str, cwd: &Path) -> String {
     format!("{relative_path} {uri_label}:")
 }
 
-fn relative_path_for_display(path: &str, cwd: &Path) -> String {
-    let path = Path::new(path);
-    if let Ok(stripped) = path.strip_prefix(cwd) {
-        let rendered = stripped.display().to_string();
-        if rendered.is_empty() {
-            ".".to_string()
-        } else {
-            rendered
-        }
-    } else {
-        path.display().to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::services::lsp::types::{Diagnostic, DiagnosticPosition, DiagnosticRange};
+    use std::path::PathBuf;
 
     fn diagnostic(message: &str) -> Diagnostic {
         Diagnostic {
@@ -147,9 +138,23 @@ mod tests {
             diagnostics_display_file_heading("_claude_fs_right:/repo/src/main.rs", &cwd),
             "src/main.rs (claude_fs_right):"
         );
+        // Node `relative` resolves a relative operand against the process cwd.
         assert_eq!(
-            diagnostics_display_file_heading("untitled:buffer", &cwd),
+            diagnostics_display_file_heading("untitled:buffer", &std::env::current_dir().unwrap()),
             "untitled:buffer (untitled):"
+        );
+    }
+
+    #[test]
+    fn diagnostics_display_file_heading_uses_node_relative() {
+        let cwd = PathBuf::from("/repo");
+        assert_eq!(
+            diagnostics_display_file_heading("file:///other/x.rs", &cwd),
+            "../other/x.rs (file://):"
+        );
+        assert_eq!(
+            diagnostics_display_file_heading("file:///repo", &cwd),
+            " (file://):"
         );
     }
 }

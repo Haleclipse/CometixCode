@@ -10,7 +10,7 @@ use crate::utils::config::{
     ProjectConfig, get_current_project_config, save_current_project_config,
 };
 use crate::utils::process_env::JsTruthy;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
@@ -59,7 +59,8 @@ pub fn get_steps_for_path(cwd: &Path) -> Vec<Step> {
 }
 
 pub fn get_steps() -> Vec<Step> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // CC `projectOnboardingState.ts:21/23` `getCwd()`.
+    let cwd = crate::utils::cwd::get_cwd();
     get_steps_for_path(&cwd)
 }
 

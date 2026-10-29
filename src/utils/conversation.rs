@@ -606,8 +606,18 @@ fn is_terminal_tool_result(
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
+/// Maps to: CC `utils/conversationRecovery.ts:76-131`
+/// `migrateLegacyAttachmentTypes`.
 /// - new_file → file
 /// - new_directory → directory
+///
+/// Every `displayPath` is `relative(getCwd(), …)`. The two legacy branches
+/// overwrite any stored `displayPath`.
+///
+/// DEVIATION(SAFETY): a non-string operand makes CC's `relative` throw
+/// `ERR_INVALID_ARG_TYPE`, which `conversationRecovery.ts:248-250` logs and
+/// rethrows, so the resume fails. Here a legacy attachment is still retyped
+/// and gets no `displayPath`, and a backfill candidate is skipped.
 fn migrate_legacy_attachment(mut msg: serde_json::Value) -> serde_json::Value {
     if msg.get("type").and_then(|v| v.as_str()) != Some("attachment") {
         return msg;
@@ -629,15 +639,11 @@ fn migrate_legacy_attachment(mut msg: serde_json::Value) -> serde_json::Value {
             "type".to_string(),
             serde_json::Value::String("file".to_string()),
         );
-        let filename = attachment
-            .get("filename")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if !filename.is_empty() && !attachment.contains_key("displayPath") {
+        if let Some(filename) = attachment.get("filename").and_then(|v| v.as_str()) {
+            let display_path = relative_to_cwd(filename);
             attachment.insert(
                 "displayPath".to_string(),
-                serde_json::Value::String(relative_to_cwd(&filename)),
+                serde_json::Value::String(display_path),
             );
         }
         return msg;
@@ -649,26 +655,24 @@ fn migrate_legacy_attachment(mut msg: serde_json::Value) -> serde_json::Value {
             "type".to_string(),
             serde_json::Value::String("directory".to_string()),
         );
-        let path = attachment
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if !path.is_empty() && !attachment.contains_key("displayPath") {
+        if let Some(path) = attachment.get("path").and_then(|v| v.as_str()) {
+            let display_path = relative_to_cwd(path);
             attachment.insert(
                 "displayPath".to_string(),
-                serde_json::Value::String(relative_to_cwd(&path)),
+                serde_json::Value::String(display_path),
             );
         }
         return msg;
     }
 
+    // CC `:111-119`: the first key present wins, whatever its value; only a
+    // truthy path is backfilled.
     if !attachment.contains_key("displayPath") {
-        let path = attachment
-            .get("filename")
+        let path = ["filename", "path", "skillDir"]
+            .into_iter()
+            .find_map(|key| attachment.get(key))
             .and_then(|v| v.as_str())
-            .or_else(|| attachment.get("path").and_then(|v| v.as_str()))
-            .or_else(|| attachment.get("skillDir").and_then(|v| v.as_str()))
+            .filter(|path| !path.is_empty())
             .map(String::from);
         if let Some(p) = path {
             attachment.insert(
@@ -682,13 +686,10 @@ fn migrate_legacy_attachment(mut msg: serde_json::Value) -> serde_json::Value {
 }
 
 fn relative_to_cwd(path: &str) -> String {
-    let Ok(cwd) = std::env::current_dir() else {
-        return path.to_string();
-    };
-    let p = std::path::Path::new(path);
-    p.strip_prefix(&cwd)
-        .map(|r| r.to_string_lossy().to_string())
-        .unwrap_or_else(|_| path.to_string())
+    crate::utils::path::node_path_relative(
+        &crate::utils::cwd::get_cwd(),
+        std::path::Path::new(path),
+    )
 }
 
 fn validate_permission_modes(messages: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
@@ -1160,6 +1161,40 @@ mod tests {
             "message": {"role": "user", "content": text},
             "timestamp": "2026-06-13T13:00:00.000Z"
         })
+    }
+
+    /// CC `conversationRecovery.ts:88-131`: `relative(getCwd(), …)`; the
+    /// legacy branches overwrite `displayPath`; the backfill takes the first
+    /// key present and skips a falsy path.
+    #[test]
+    fn migrate_legacy_attachment_matches_official_display_paths() {
+        let migrate = |attachment: serde_json::Value| {
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope("/repo".into(), || {
+                migrate_legacy_attachment(json!({"type": "attachment", "attachment": attachment}))
+                    ["attachment"]
+                    .clone()
+            })
+        };
+        let file =
+            migrate(json!({"type": "new_file", "filename": "/other/a.rs", "displayPath": "stale"}));
+        assert_eq!(file["type"], "file");
+        assert_eq!(file["displayPath"], "../other/a.rs");
+        let directory = migrate(json!({"type": "new_directory", "path": "/repo"}));
+        assert_eq!(directory["type"], "directory");
+        assert_eq!(directory["displayPath"], "");
+        assert_eq!(
+            migrate(json!({"type": "file", "path": "/repo/sub/b.rs"}))["displayPath"],
+            "sub/b.rs"
+        );
+        assert!(
+            migrate(json!({"type": "file", "filename": "", "path": "/repo/b.rs"}))
+                .get("displayPath")
+                .is_none()
+        );
+        assert_eq!(
+            migrate(json!({"type": "file", "filename": "/repo/c.rs", "displayPath": "kept"}))["displayPath"],
+            "kept"
+        );
     }
 
     #[test]

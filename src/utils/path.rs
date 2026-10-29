@@ -47,6 +47,8 @@ fn native_path(path: &str) -> String {
 /// Both inputs resolve against process cwd, not against `from`. The existing
 /// synchronous String carrier uses SugarPath's throwing/panicking form when
 /// native cwd resolution fails; filesystem effect callers must remain fallible.
+/// Like Node's cached `process.cwd()`, a cwd deleted after startup still
+/// resolves (`fs_operations::path::process_cwd`), so that form does not fire.
 pub fn node_path_relative(from: &Path, to: &Path) -> String {
     to.relative(from).to_string_lossy().into_owned()
 }

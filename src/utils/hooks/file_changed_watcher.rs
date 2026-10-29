@@ -286,12 +286,10 @@ pub async fn on_cwd_changed_for_hooks(old_cwd: &str, new_cwd: &str) -> EnvHookEx
     let Some(config) = registered_snapshot() else {
         return EnvHookExecutionResult::default();
     };
-    let cwd = std::env::current_dir()
-        .unwrap_or_default()
-        .display()
-        .to_string();
+    // CC `fileChangedWatcher.ts:148` → `hooks.ts:4270` → `:323`: `getCwd()`,
+    // which `setCwd` has already moved to `new_cwd`.
     let context = crate::services::hooks::HookContext {
-        cwd,
+        cwd: crate::utils::cwd::get_cwd().display().to_string(),
         ..Default::default()
     };
     on_cwd_changed_for_hooks_with_config(

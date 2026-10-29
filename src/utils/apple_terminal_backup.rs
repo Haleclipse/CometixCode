@@ -150,8 +150,9 @@ async fn exec(program: &str, args: &[&str]) -> anyhow::Result<i32> {
     }
     let program = program.to_owned();
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-    let cwd =
-        std::env::current_dir().unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd());
+    // CC `appleTerminalBackup.ts` calls `execFileNoThrow` without options:
+    // the default `useCwd` (`execFileNoThrow.ts:29-39`) is `getCwd()`.
+    let cwd = crate::utils::cwd::get_cwd();
     Ok(tokio::task::spawn_blocking(move || {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         super::exec_file_no_throw::exec_file_no_throw_with_cwd(

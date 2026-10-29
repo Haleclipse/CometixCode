@@ -57,12 +57,11 @@ pub fn parse_partial_path(
     partial_path: &str,
     base_path: Option<&Path>,
 ) -> anyhow::Result<ParsedPath> {
+    // CC `directoryCompletion.ts:61` `basePath || getCwd()`.
     let base = base_path
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| {
-            std::env::current_dir().unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd())
-        });
+        .unwrap_or_else(crate::utils::cwd::get_cwd);
     if partial_path.is_empty() {
         return Ok(ParsedPath {
             directory: base,
@@ -236,9 +235,11 @@ pub async fn get_path_completions(
     partial_path: &str,
     options: CompletionOptions,
 ) -> anyhow::Result<Vec<SuggestionItem>> {
-    let base_path = options.base_path.clone().unwrap_or_else(|| {
-        std::env::current_dir().unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd())
-    });
+    // CC `directoryCompletion.ts:213` `basePath = getCwd()`.
+    let base_path = options
+        .base_path
+        .clone()
+        .unwrap_or_else(crate::utils::cwd::get_cwd);
     let max_results = options.max_results.unwrap_or(10);
     let parsed = parse_partial_path(partial_path, Some(&base_path))?;
     let prefix = parsed.prefix.to_lowercase();
@@ -326,6 +327,25 @@ mod tests {
         assert_eq!(entries[99].name, "target-099");
         std::fs::remove_dir_all(&root).unwrap();
     }
+    #[test]
+    fn parse_partial_path_empty_input_defaults_to_get_cwd() {
+        // directoryCompletion.ts:61 `basePath || getCwd()`.
+        let cwd = std::path::PathBuf::from("/cometix-directory-completion-cwd");
+        let parsed = crate::utils::cwd::CWD_OVERRIDE
+            .sync_scope(cwd.clone(), || parse_partial_path("", None).unwrap());
+        assert_eq!(
+            parsed,
+            ParsedPath {
+                directory: cwd.clone(),
+                prefix: String::new()
+            }
+        );
+        let parsed = crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd.clone(), || {
+            parse_partial_path("", Some(Path::new(""))).unwrap()
+        });
+        assert_eq!(parsed.directory, cwd);
+    }
+
     #[test]
     fn parse_partial_path_matches_official_literal_prefix_and_trailing_separator() {
         // directoryCompletion.ts:56-82: basename(partialPath), not resolved.

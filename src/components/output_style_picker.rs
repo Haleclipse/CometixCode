@@ -47,11 +47,6 @@ pub(crate) fn output_style_options_for_cwd(cwd: &std::path::Path) -> Vec<SelectO
     map_configs_to_options(&crate::constants::output_styles::get_all_output_styles_ordered(cwd))
 }
 
-pub(crate) fn output_style_options() -> Vec<SelectOptionData> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    output_style_options_for_cwd(&cwd)
-}
-
 #[derive(Default, Props)]
 pub(crate) struct OutputStylePickerProps<'a> {
     /// CC `initialStyle`: the Select's `defaultValue`, the committed mark.
@@ -77,10 +72,12 @@ pub(crate) fn OutputStylePicker<'a>(
     // thread, never in a render frame; a panicking load drops the sender.
     hooks.use_future(async move {
         let (sender, receiver) = futures::channel::oneshot::channel();
+        // CC :47 `getAllOutputStyles(getCwd())`, read before the thread.
+        let cwd = crate::utils::cwd::get_cwd();
         let _ = std::thread::Builder::new()
             .name("output-style-picker-load".to_string())
             .spawn(move || {
-                let _ = sender.send(output_style_options());
+                let _ = sender.send(output_style_options_for_cwd(&cwd));
             });
         let options = receiver
             .await

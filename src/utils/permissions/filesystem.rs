@@ -2463,6 +2463,12 @@ mod tests {
         let previous_session = crate::bootstrap::state::get_session_id();
         crate::bootstrap::state::set_session_id(&session_id);
         crate::utils::plans::set_plan_slug(&session_id, "bright-maple");
+        // A relative `plansDirectory` resolves against `getCwd()` and is
+        // created there (`plans.ts:86-87`); keep it out of the tracked fixture.
+        let project =
+            std::env::temp_dir().join(format!("cometix-plan-match-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        let pinned = crate::utils::test_env::PinnedProjectDir::at(&project);
         let settings = crate::utils::settings::types::SettingsJson {
             plans_directory: Some(".claude/plans".to_string()),
             ..crate::utils::settings::types::SettingsJson::default()
@@ -2485,6 +2491,8 @@ mod tests {
             plans_dir.join("other.md")
         ));
 
+        drop(pinned);
+        let _ = std::fs::remove_dir_all(&project);
         crate::bootstrap::state::set_session_id(previous_session);
         crate::utils::plans::clear_plan_slug(Some(&session_id));
     }

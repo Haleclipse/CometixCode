@@ -84,16 +84,6 @@ fn transcript_path_for_session(session_id: &str) -> String {
         .to_string()
 }
 
-fn current_cwd_string() -> String {
-    std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| {
-            crate::bootstrap::state::get_original_cwd()
-                .display()
-                .to_string()
-        })
-}
-
 /// Maps to: CC `components/StatusLine.tsx#buildStatusLineCommandInput`.
 ///
 /// `main_loop_model` must already be API-resolved (CC `useMainLoopModel()`).
@@ -127,7 +117,9 @@ pub fn build_status_line_command_input(
     let session_name = crate::utils::session_storage::get_current_session_metadata()
         .custom_title
         .filter(|title| !title.trim().is_empty());
-    let cwd = current_cwd_string();
+    // CC `StatusLine.tsx:112/119`: base `cwd` (`hooks.ts:323`) and
+    // `workspace.current_dir` are both `getCwd()`.
+    let cwd = crate::utils::cwd::get_cwd().display().to_string();
     let project_dir = crate::bootstrap::state::get_original_cwd()
         .display()
         .to_string();
@@ -664,6 +656,32 @@ mod tests {
         assert_eq!(input.context_window.used_percentage, Some(25));
         assert_eq!(input.context_window.remaining_percentage, Some(75));
         assert!(input.context_window.current_usage.is_some());
+    }
+
+    /// CC `StatusLine.tsx:112/119`: base `cwd` and `workspace.current_dir`
+    /// are `getCwd()`; `project_dir` stays `getOriginalCwd()`.
+    #[test]
+    fn build_status_line_command_input_reads_get_cwd() {
+        let cwd = std::path::PathBuf::from("/cometix-status-line-cwd");
+        let input = crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd.clone(), || {
+            build_status_line_command_input(
+                PermissionMode::Default,
+                false,
+                &SettingsJson::default(),
+                &[],
+                &[],
+                "claude-sonnet-4-6",
+                None,
+            )
+        });
+        assert_eq!(input.cwd, cwd.display().to_string());
+        assert_eq!(input.workspace.current_dir, cwd.display().to_string());
+        assert_eq!(
+            input.workspace.project_dir,
+            crate::bootstrap::state::get_original_cwd()
+                .display()
+                .to_string()
+        );
     }
 
     #[test]

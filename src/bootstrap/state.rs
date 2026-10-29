@@ -235,8 +235,10 @@ pub(crate) static RESOLVED_CWD: LazyLock<PathBuf> = LazyLock::new(|| {
     #[cfg(test)]
     use crate::utils::process_env::JsTruthy as _;
 
+    // The first Node `process.cwd()` call, which later calls fall back to once
+    // the directory is gone (`fs_operations::path::process_cwd`).
     let process_cwd = || {
-        std::env::current_dir().unwrap_or_else(|error| {
+        crate::utils::fs_operations::path::process_cwd().unwrap_or_else(|error| {
             panic!("bootstrap state: process.cwd() failed while loading the module: {error}")
         })
     };

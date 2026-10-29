@@ -305,8 +305,7 @@ pub fn GlobalSearchDialog<'a>(
     };
     let focused_index = hooks.use_state(|| 0usize);
     let mut pending_action = hooks.use_state(|| Option::<GlobalSearchAction>::None);
-    let root = hooks.use_const(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let root_path = root.clone();
+    // CC `GlobalSearchDialog.tsx:79/146/224` read `getCwd()` at each use.
     let mut searched_query = hooks.use_state(String::new);
     let mut search_generation = hooks.use_state(|| 0u64);
     let mut live_matches = hooks.use_state(Vec::<GlobalSearchMatch>::new);
@@ -370,7 +369,7 @@ pub fn GlobalSearchDialog<'a>(
             live_searching.set(false);
         } else {
             live_searching.set(true);
-            let root = root_path.clone();
+            let root = crate::utils::cwd::get_cwd();
             let query = query.clone();
             let sender = search_results.0.clone();
             std::thread::spawn(move || {
@@ -394,7 +393,10 @@ pub fn GlobalSearchDialog<'a>(
             .iter()
             .any(|preview| preview.file == item.file && preview.line == item.line)
         {
-            previews.push(read_global_search_preview(&root_path, item));
+            previews.push(read_global_search_preview(
+                &crate::utils::cwd::get_cwd(),
+                item,
+            ));
         }
     }
     let items = global_search_items(&filtered_matches, &previews, columns, preview_on_right);
@@ -404,7 +406,6 @@ pub fn GlobalSearchDialog<'a>(
         let mut focused_index = focused_index;
         let mut pending_action = pending_action;
         let filtered_matches = filtered_matches.clone();
-        let root_path = root_path.clone();
         let editor_sender = editor_channel.0.clone();
         move |event| {
             let TerminalEvent::Key(KeyEvent {
@@ -437,7 +438,8 @@ pub fn GlobalSearchDialog<'a>(
                 }
                 KeyCode::Enter => {
                     if let Some(item) = filtered_matches.get(focused_index.get()) {
-                        if editor_sender.try_send(root_path.join(&item.file)).is_err() {
+                        let absolute = crate::utils::cwd::get_cwd().join(&item.file);
+                        if editor_sender.try_send(absolute).is_err() {
                             pending_action.set(Some(GlobalSearchAction::Done));
                         }
                     }

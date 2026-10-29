@@ -30,7 +30,7 @@ pub(crate) fn select(
 
 #[cfg(windows)]
 pub(crate) fn get(drive: Option<&[u8]>) -> io::Result<PathBuf> {
-    select(drive, drive_environment, std::env::current_dir)
+    select(drive, drive_environment, super::cwd::process_cwd)
 }
 
 #[cfg(windows)]

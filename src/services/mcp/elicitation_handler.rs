@@ -518,12 +518,9 @@ fn load_mcp_elicitation_hooks_config_and_env() -> Option<(
     if config.is_empty() {
         return None;
     }
-    let cwd = std::env::current_dir()
-        .unwrap_or_default()
-        .display()
-        .to_string();
+    // CC `hooks.ts:4492/4545` → `createBaseHookInput` `:323`: `getCwd()`.
     let hook_context = crate::services::hooks::HookContext {
-        cwd,
+        cwd: crate::utils::cwd::get_cwd().display().to_string(),
         permission_mode: loaded_hooks.merged_settings.default_permission_mode,
         ..Default::default()
     };

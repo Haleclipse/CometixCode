@@ -764,9 +764,8 @@ fn mcp_configs_from_snapshot(scope: ConfigScope, source: Option<&Value>) -> McpC
 }
 
 fn current_project_mcp_dirs() -> Vec<PathBuf> {
-    let Ok(mut current) = std::env::current_dir() else {
-        return Vec::new();
-    };
+    // CC `config.ts:915` `let currentDir = getCwd()`.
+    let mut current = crate::utils::cwd::get_cwd();
     let mut dirs = Vec::new();
     loop {
         if current.parent().is_none() {
@@ -1269,6 +1268,22 @@ mod tests {
     use super::*;
     use crate::utils::config::McpServerConfig;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `config.ts:915-920`: the `.mcp.json` walk starts at `getCwd()` and
+    /// lists every directory above the root, nearest last.
+    #[test]
+    fn current_project_mcp_dirs_walks_up_from_get_cwd() {
+        let cwd = std::path::PathBuf::from("/cometix-mcp-walk/a/b");
+        let dirs = crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd, current_project_mcp_dirs);
+        assert_eq!(
+            dirs,
+            vec![
+                std::path::PathBuf::from("/cometix-mcp-walk"),
+                std::path::PathBuf::from("/cometix-mcp-walk/a"),
+                std::path::PathBuf::from("/cometix-mcp-walk/a/b"),
+            ]
+        );
+    }
 
     /// Moves the project root to a scratch directory for one test.
     ///

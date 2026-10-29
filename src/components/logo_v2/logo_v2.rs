@@ -132,10 +132,8 @@ impl LogoDisplayData {
         #[cfg(test)]
         LOGO_DISPLAY_DATA_CURRENT_CALLS.with(|calls| calls.set(calls.get() + 1));
 
-        let cwd = std::env::current_dir()
-            .ok()
-            .and_then(|path| path.to_str().map(get_display_path))
-            .unwrap_or_else(|| ".".to_string());
+        // CC `logoV2Utils.ts:252` `getDisplayPath(getCwd())`.
+        let cwd = get_display_path(&crate::utils::cwd::get_cwd().to_string_lossy());
         let global_config = crate::utils::config::load_global_config();
         let account = global_config.oauth_account.as_ref();
         let project_onboarding_steps = project_onboarding_state::get_steps();

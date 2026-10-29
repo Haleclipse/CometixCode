@@ -327,7 +327,8 @@ pub fn start_background_cache_refresh() {
 
 async fn indexed_paths() -> Vec<String> {
     let generation = CACHE_GENERATION.load(Ordering::Acquire);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // CC `fileSuggestions.ts:534` `const cwd = getCwd()`.
+    let cwd = crate::utils::cwd::get_cwd();
     if let Ok(cache) = FILE_CACHE.lock() {
         if cache.cwd == cwd && cache.loaded_at.is_some_and(|at| at.elapsed() < CACHE_TTL) {
             return cache.paths.clone();
@@ -377,7 +378,8 @@ async fn indexed_paths() -> Vec<String> {
 }
 
 async fn top_level_paths() -> Vec<String> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // CC `fileSuggestions.ts:694` `const cwd = getCwd()`.
+    let cwd = crate::utils::cwd::get_cwd();
     let Ok(entries) = crate::utils::fs_operations::readdir(&cwd).await else {
         return Vec::new();
     };
@@ -478,7 +480,9 @@ pub async fn generate_file_suggestions(query: &str, show_on_empty: bool) -> Vec<
         .as_ref()
         .is_some_and(|config| config.kind == "command")
     {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        // CC `fileSuggestions.ts:728` `...createBaseHookInput()` → `hooks.ts:323`
+        // `cwd: getCwd()`.
+        let cwd = crate::utils::cwd::get_cwd();
         let session_id = crate::bootstrap::state::get_session_id();
         let transcript_path =
             crate::utils::session_storage::get_transcript_path_for_session(&session_id);
@@ -718,11 +722,16 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        // The producer reads the process cwd; nextest gives each test its own
-        // process, so this cannot leak into a sibling.
-        std::env::set_current_dir(&root).unwrap();
+        // The producer reads `getCwd()` (`fileSuggestions.ts:534`).
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&root);
 
         let items = generate_file_suggestions("alpha", false).await;
+        assert!(
+            ["alpha_one.rs", "alpha_two.rs", "alpha_three.rs"]
+                .iter()
+                .all(|name| items.iter().any(|item| item.display_text.ends_with(name))),
+            "the fixture rows are listed: {items:?}"
+        );
         let scores: Vec<f64> = items
             .iter()
             .map(|item| {

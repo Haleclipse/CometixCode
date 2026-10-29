@@ -32,15 +32,15 @@ pub fn describe_mcp_config_file_path(scope: ConfigScope) -> String {
         ConfigScope::User => crate::utils::env::get_global_claude_file()
             .display()
             .to_string(),
-        ConfigScope::Project => std::env::current_dir()
-            .unwrap_or_default()
+        // CC `utils.ts:268/270`: both read `getCwd()`.
+        ConfigScope::Project => crate::utils::cwd::get_cwd()
             .join(".mcp.json")
             .display()
             .to_string(),
         ConfigScope::Local => format!(
             "{} [project: {}]",
             crate::utils::env::get_global_claude_file().display(),
-            std::env::current_dir().unwrap_or_default().display()
+            crate::utils::cwd::get_cwd().display()
         ),
         ConfigScope::Dynamic => "Dynamically configured".to_string(),
         ConfigScope::Enterprise => get_enterprise_mcp_file_path_readonly()
@@ -578,6 +578,20 @@ mod tests {
             describe_mcp_config_file_path(ConfigScope::ClaudeAi),
             "claude.ai"
         );
+    }
+
+    /// CC `utils.ts:268/270`: both paths are built from `getCwd()`.
+    #[test]
+    fn describe_mcp_config_file_path_reads_get_cwd() {
+        let cwd = std::path::PathBuf::from("/cometix-mcp-describe-cwd");
+        let (project, local) = crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd.clone(), || {
+            (
+                describe_mcp_config_file_path(ConfigScope::Project),
+                describe_mcp_config_file_path(ConfigScope::Local),
+            )
+        });
+        assert_eq!(project, cwd.join(".mcp.json").display().to_string());
+        assert!(local.ends_with(&format!("[project: {}]", cwd.display())));
     }
 
     #[test]

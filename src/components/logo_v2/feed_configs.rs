@@ -118,10 +118,9 @@ pub fn create_guest_passes_feed(reward_text: Option<&str>) -> FeedConfig {
 }
 
 fn launched_from_home_directory() -> bool {
-    let Ok(cwd) = std::env::current_dir() else {
-        return false;
-    };
-    cwd == crate::utils::node_os::homedir()
+    // CC `feedConfigs.tsx:80` `getCwd() === homedir()`: string equality, so a
+    // trailing separator on either side makes them differ.
+    crate::utils::cwd::get_cwd().as_os_str() == crate::utils::node_os::homedir().as_os_str()
 }
 
 #[cfg(test)]

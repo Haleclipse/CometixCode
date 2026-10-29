@@ -82,8 +82,7 @@ pub fn get_system_prompt_with_settings(
 
     // Maps to: CC `constants/prompts.ts:456-461` — obtain the actual command
     // listing before computing the registry-managed session guidance.
-    let cwd =
-        std::env::current_dir().unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd());
+    let cwd = crate::utils::cwd::get_cwd();
     let skill_tool_commands = crate::commands::get_skill_tool_commands(&cwd);
     let enabled_tools = enabled_tool_names(tools);
     let output_style_config = crate::constants::output_styles::get_output_style_config(settings);
@@ -181,9 +180,8 @@ pub fn get_simple_system_prompt_if_enabled() -> SystemPrompt {
         return Vec::new();
     }
 
-    let cwd = std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
+    // CC `prompts.ts:452` `CWD: ${getCwd()}`.
+    let cwd = crate::utils::cwd::get_cwd().display().to_string();
     vec![format!(
         "You are Claude Code, Anthropic's official CLI for Claude.\n\nCWD: {cwd}\nDate: {}",
         crate::constants::common::get_session_start_date()
@@ -674,18 +672,9 @@ pub fn compute_simple_env_info(
     model_id: &str,
     additional_working_directories: &[String],
 ) -> String {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    compute_simple_env_info_with_cwd(model_id, additional_working_directories, &cwd)
-}
-
-/// Maps to CC `constants/prompts.ts` `computeSimpleEnvInfo(...)` under
-/// `utils/cwd.ts#runWithCwdOverride`.
-pub fn compute_simple_env_info_with_cwd(
-    model_id: &str,
-    additional_working_directories: &[String],
-    cwd: &std::path::Path,
-) -> String {
-    let is_git = crate::utils::git::get_is_git(cwd);
+    // CC `:674` `getCwd()`; `getIsGit()` memoizes `findGitRoot(getCwd())`.
+    let cwd = crate::utils::cwd::get_cwd();
+    let is_git = crate::utils::git::get_is_git(&cwd);
     let uname_sr = get_uname_sr();
     let cwd = cwd.display().to_string();
     let mut env_items = vec![
@@ -1428,7 +1417,9 @@ mod tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
         let root = TestDir::new();
-        let actual = compute_simple_env_info_with_cwd("claude-opus-4-5", &[], root.path());
+        let actual = crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.path().to_path_buf(), || {
+            compute_simple_env_info("claude-opus-4-5", &[])
+        });
         // CC constants/prompts.ts:659-668 and :691-702 retain the original model
         // ID and delegate to model.ts, or omit every model-identifying bullet
         // while undercover (only the unprimed internal case is implemented).
@@ -1519,7 +1510,8 @@ mod tests {
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(skill_dir.join("SKILL.md"), "Review the working tree.\n").unwrap();
         crate::skills::load_skills_dir::add_skill_directories(&[skills_dir]);
-        let cwd = std::env::current_dir().unwrap();
+        // The prompt lists `getSkillToolCommands(getCwd())` (`prompts.ts:455-457`).
+        let cwd = crate::utils::cwd::get_cwd();
         assert!(
             crate::commands::get_skill_tool_commands(&cwd)
                 .iter()

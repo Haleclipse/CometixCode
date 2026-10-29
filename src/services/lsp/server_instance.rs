@@ -222,24 +222,22 @@ impl LspServerInstance {
     }
 
     fn initialize_params(&self) -> Value {
+        // CC `LSPServerInstance.ts:164` `config.workspaceFolder || getCwd()`:
+        // `||` also falls back on an empty string.
         let workspace_folder = self
             .config
             .config
             .workspace_folder
             .clone()
-            .unwrap_or_else(|| {
-                std::env::current_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                    .display()
-                    .to_string()
-            });
+            .filter(|folder| !folder.is_empty())
+            .unwrap_or_else(|| crate::utils::cwd::get_cwd().display().to_string());
         let workspace_uri = path_to_file_url(Path::new(&workspace_folder));
-        let workspace_name = Path::new(&workspace_folder)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .unwrap_or(&workspace_folder)
-            .to_string();
+        // CC `:180` `path.basename(workspaceFolder)`: `''` for `/`, `'..'`
+        // for `/a/..`.
+        let workspace_name =
+            crate::utils::fs_operations::native::basename(Path::new(&workspace_folder))
+                .to_string_lossy()
+                .into_owned();
 
         serde_json::json!({
             "processId": std::process::id(),
@@ -472,6 +470,27 @@ mod tests {
                 source: None,
             },
         )
+    }
+
+    /// CC `LSPServerInstance.ts:164` `config.workspaceFolder || getCwd()`.
+    #[test]
+    fn initialize_params_workspace_folder_falls_back_to_get_cwd() {
+        let cwd = std::path::PathBuf::from("/cometix-lsp-workspace");
+        for folder in [None, Some(String::new())] {
+            let mut server = instance_with_command("unused");
+            server.config.config.workspace_folder = folder;
+            let params = crate::utils::cwd::CWD_OVERRIDE
+                .sync_scope(cwd.clone(), || server.initialize_params());
+            assert_eq!(params["rootPath"], "/cometix-lsp-workspace");
+            assert_eq!(
+                params["workspaceFolders"][0]["name"],
+                "cometix-lsp-workspace"
+            );
+        }
+        let mut server = instance_with_command("unused");
+        server.config.config.workspace_folder = Some("/explicit/root".to_string());
+        let params = crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd, || server.initialize_params());
+        assert_eq!(params["rootPath"], "/explicit/root");
     }
 
     #[tokio::test]

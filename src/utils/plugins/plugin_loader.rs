@@ -686,15 +686,9 @@ pub async fn git_clone(
     }
     args.extend([url.into(), target.display().to_string()]);
     let result = async {
-        let cloned = plugin_exec(
-            &git,
-            &args,
-            Some(
-                &std::env::current_dir()
-                    .unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd()),
-            ),
-        )
-        .await;
+        // CC `pluginLoader.ts:563` `execFileNoThrow(gitExe(), args)`: the
+        // default `useCwd` runs it in `getCwd()`.
+        let cloned = plugin_exec(&git, &args, Some(&crate::utils::cwd::get_cwd())).await;
         if cloned.code != 0 {
             return Err((
                 format!("Failed to clone repository: {}", cloned.stderr),
@@ -831,15 +825,8 @@ pub async fn install_from_git_subdir(
         args.extend(["--branch".into(), reference.into()]);
     }
     args.extend([url, clone_dir.display().to_string()]);
-    let cloned = plugin_exec(
-        &git,
-        &args,
-        Some(
-            &std::env::current_dir()
-                .unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd()),
-        ),
-    )
-    .await;
+    // CC `pluginLoader.ts:748`: default `useCwd` → `getCwd()`.
+    let cloned = plugin_exec(&git, &args, Some(&crate::utils::cwd::get_cwd())).await;
     if cloned.code != 0 {
         anyhow::bail!(
             "Failed to clone repository for git-subdir: {}",

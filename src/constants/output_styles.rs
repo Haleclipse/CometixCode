@@ -99,7 +99,8 @@ pub fn get_output_style_config(settings: &SettingsJson) -> Option<OutputStyleCon
         return None;
     }
 
-    let cwd = std::env::current_dir().unwrap_or_default();
+    // CC `outputStyles.ts:182` `getAllOutputStyles(getCwd())`.
+    let cwd = crate::utils::cwd::get_cwd();
     get_all_output_styles(&cwd)
         .into_iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(style))
@@ -270,14 +271,14 @@ mod tests {
         )
         .unwrap();
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
-        let old_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&cwd).unwrap();
         let settings = SettingsJson {
             output_style: Some("custom".to_string()),
             ..Default::default()
         };
-        let style = get_output_style_config(&settings).expect("custom style");
-        std::env::set_current_dir(old_cwd).unwrap();
+        // CC `outputStyles.ts:182` reads `getCwd()`.
+        let style = crate::utils::cwd::CWD_OVERRIDE
+            .sync_scope(cwd.clone(), || get_output_style_config(&settings))
+            .expect("custom style");
         let _ = std::fs::remove_dir_all(root);
 
         assert_eq!(style.name, "custom");

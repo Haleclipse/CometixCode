@@ -463,6 +463,8 @@ mod tests {
         let _session_write = EnvVarGuard::set("SESSION_WRITE_ENABLED", "1");
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         std::env::set_current_dir(&project_dir).unwrap();
+        // The `.mcp.json` walk starts at `getCwd()` (`config.ts:915`).
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&project_dir);
 
         let cancels = Arc::new(Mutex::new(0usize));
         let cancels_for_app = Arc::clone(&cancels);

@@ -5,7 +5,6 @@ use crate::components::structured_diff::StructuredDiff;
 use crate::types::message::StructuredDiffHunk;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use std::path::PathBuf;
 
 #[derive(Default, Props)]
 pub struct DiffDetailViewProps {
@@ -21,14 +20,8 @@ fn read_syntax_context(file_path: &str) -> (Option<String>, Option<String>) {
     if file_path.is_empty() {
         return (None, None);
     }
-    let path = PathBuf::from(file_path);
-    let full_path = if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
-    };
+    // CC `DiffDetailView.tsx:41` `resolve(getCwd(), filePath)`.
+    let full_path = crate::utils::cwd::get_cwd().join(file_path);
     let content = std::fs::read_to_string(full_path).ok();
     let first_line = content
         .as_deref()

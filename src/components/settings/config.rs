@@ -1992,15 +1992,21 @@ mod tests {
         &TEST_ENV_LOCK
     }
 
+    /// Moves the process cwd and pins `getCwd()` (the output-style picker
+    /// reads `getAllOutputStyles(getCwd())`) to the same directory.
     struct CurrentDirGuard {
         previous: PathBuf,
+        _project: crate::utils::test_env::PinnedProjectDir,
     }
 
     impl CurrentDirGuard {
         fn set(path: &PathBuf) -> Self {
             let previous = std::env::current_dir().unwrap();
             std::env::set_current_dir(path).unwrap();
-            Self { previous }
+            Self {
+                previous,
+                _project: crate::utils::test_env::PinnedProjectDir::at(path),
+            }
         }
     }
 

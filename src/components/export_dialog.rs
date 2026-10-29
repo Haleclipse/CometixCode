@@ -137,8 +137,6 @@ pub struct ExportDialogProps {
     pub command_stdout: Option<StdoutHandle>,
     pub content: String,
     pub default_filename: String,
-    /// Existing getCwd transport from the REPL's current working directory.
-    pub cwd: Option<String>,
     pub on_done: Handler<ExportDialogResult>,
 }
 
@@ -225,19 +223,13 @@ pub fn ExportDialog(
     }
 
     let content = props.content.clone();
-    let cwd = props.cwd.clone();
     #[cfg(test)]
     let write_fixture = hooks
         .try_use_context::<ExportWriteFixture>()
         .map(|value| value.clone());
     let handle_filename_submit = move |_: String| {
-        let cwd = cwd.clone().unwrap_or_else(|| {
-            std::env::current_dir()
-                .unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd())
-                .to_string_lossy()
-                .into_owned()
-        });
-        let filepath = export_filepath(&cwd, &filename.read());
+        // CC `ExportDialog.tsx:60` `join(getCwd(), finalFilename)`.
+        let filepath = export_filepath(crate::utils::cwd::get_cwd(), &filename.read());
         #[cfg(test)]
         let written = if let Some(fixture) = &write_fixture {
             (fixture.0)(Path::new(&filepath), &content, true)
@@ -417,6 +409,15 @@ mod tests {
         runtime: KeybindingRuntime,
     ) -> (Vec<String>, Vec<serde_json::Value>) {
         crate::utils::process_runtime::initialize_test_process_runtime();
+        // The dialog writes to `getCwd()`; pin it for the expected paths.
+        struct CwdStateRestore(PathBuf);
+        impl Drop for CwdStateRestore {
+            fn drop(&mut self) {
+                crate::bootstrap::state::set_cwd_state(self.0.clone());
+            }
+        }
+        let _cwd = CwdStateRestore(crate::bootstrap::state::get_cwd_state());
+        crate::bootstrap::state::set_cwd_state("/oracle/cwd");
         let trace = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let writes = trace.clone();
         let write_error = write_error.map(str::to_owned);
@@ -439,7 +440,6 @@ mod tests {
                             ContextProvider(value: Context::owned(fixture)) {
                                 FocusScope(handle_keys: false) {
                                     ExportDialog(content: "hello\n你好".to_string(), default_filename: filename.to_string(),
-                                        cwd: Some("/oracle/cwd".to_string()),
                                         on_done: move |result: ExportDialogResult| {
                                             done.lock().unwrap().push(serde_json::json!(["done", {"success":result.success,"message":result.message}]));
                                         })

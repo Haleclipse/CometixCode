@@ -1612,8 +1612,11 @@ fn sdk_model_infos() -> Vec<serde_json::Value> {
 /// A4: keep the print executor running while existing sync command/agent
 /// readers await plugin promises scheduled on that same executor.
 async fn initialize_control_response() -> Result<serde_json::Value, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(|| {
-        let cwd = std::env::current_dir().unwrap_or_default();
+    // CC `print.ts:4431` `getAllOutputStyles(getCwd())`. CC's commands and
+    // agents are the lists the session holds (`main.tsx:2817/2948-2955`, both
+    // loaded from `getCwd()`); they are reloaded here from the same directory.
+    let cwd = crate::utils::cwd::get_cwd();
+    tokio::task::spawn_blocking(move || {
         let commands = crate::commands::get_commands(&cwd)
             .into_iter()
             .filter(|command| command.user_invocable)

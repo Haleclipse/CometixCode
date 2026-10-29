@@ -206,7 +206,8 @@ pub fn default_setup_screens_snapshot() -> SetupScreensSnapshot {
 pub fn default_status_notice_context(
     ide_installation_status: Option<&IDEExtensionInstallationStatus>,
 ) -> StatusNoticeContext {
-    let cwd = std::env::current_dir().unwrap_or_default();
+    // CC `statusNoticeDefinitions.tsx:58-59` `getCwd()`.
+    let cwd = crate::utils::cwd::get_cwd();
     status_notice_context_from_readonly_runtime(
         &load_global_config(),
         &cwd,
@@ -1170,21 +1171,27 @@ mod tests {
         reset_trust_dialog_accepted_cache_for_testing();
     }
 
+    /// Moves both cwds the setup phase reads: the process cwd
+    /// (`getFsImplementation().cwd()`) and `getCwd()` (the `.mcp.json` walk).
     struct CwdGuard {
         old: std::path::PathBuf,
+        old_state: std::path::PathBuf,
     }
 
     impl CwdGuard {
         fn set(path: &Path) -> Self {
             let old = std::env::current_dir().unwrap();
+            let old_state = crate::bootstrap::state::get_cwd_state();
             std::env::set_current_dir(path).unwrap();
-            Self { old }
+            crate::bootstrap::state::set_cwd_state(path);
+            Self { old, old_state }
         }
     }
 
     impl Drop for CwdGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.old);
+            crate::bootstrap::state::set_cwd_state(&self.old_state);
         }
     }
 

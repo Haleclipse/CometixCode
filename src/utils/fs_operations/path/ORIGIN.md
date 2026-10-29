@@ -21,7 +21,9 @@ Integration changes:
   crate-private. Function bodies, platform gates and tests are preserved.
 - Crate-root imports become sibling imports. The module is crate-private.
 - The never-enabled cached_current_dir branch is removed; each ambient cwd
-  lookup observes the current directory.
+  lookup observes the current directory. `cwd::process_cwd` (Node
+  `process.cwd()`) falls back to its last answer when the live read fails, so
+  a deleted cwd still resolves the way Node's cached `process.cwd()` does.
 - Upstream integration tests live in tests/ and run in the product's nextest
   suite. Test macros stay local. Two self-spawning tests use qualified libtest
   names without the crate prefix and require child completion markers.

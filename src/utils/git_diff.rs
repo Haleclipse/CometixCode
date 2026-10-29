@@ -9,7 +9,7 @@ use crate::types::message::StructuredDiffHunk;
 use crate::utils::process_env::JsTruthy;
 use regex::Regex;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -78,22 +78,12 @@ async fn git_output(cwd: &Path, args: &[&str]) -> Option<(i32, String)> {
     ))
 }
 
-async fn git_dir(cwd: &Path) -> Option<PathBuf> {
-    let (code, stdout) = git_output(cwd, &["rev-parse", "--git-dir"]).await?;
-    if code != 0 || stdout.trim().is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(stdout.trim());
-    Some(if path.is_absolute() {
-        path
-    } else {
-        cwd.join(path)
-    })
-}
-
 /// Maps to: CC `utils/gitDiff.ts:307-326` `isInTransientGitState`.
-async fn is_in_transient_git_state(cwd: &Path) -> bool {
-    let Some(git_dir) = git_dir(cwd).await else {
+async fn is_in_transient_git_state() -> bool {
+    // CC `:308` `getGitDir(getCwd())` (`git.ts:231` → `resolveGitDir`).
+    let Some(git_dir) =
+        crate::utils::git::git_filesystem::resolve_git_dir(&crate::utils::cwd::get_cwd()).await
+    else {
         return false;
     };
     [
@@ -104,12 +94,6 @@ async fn is_in_transient_git_state(cwd: &Path) -> bool {
     ]
     .iter()
     .any(|name| git_dir.join(name).exists())
-}
-
-async fn is_git(cwd: &Path) -> bool {
-    git_output(cwd, &["rev-parse", "--is-inside-work-tree"])
-        .await
-        .is_some_and(|(code, stdout)| code == 0 && stdout.trim() == "true")
 }
 
 /// Maps to: CC `utils/gitDiff.ts:334-362` `fetchUntrackedFiles`.
@@ -149,15 +133,18 @@ async fn fetch_untracked_files(
 }
 
 /// Maps to: CC `utils/gitDiff.ts:49-108` `fetchGitDiff`.
+///
+/// The repository checks read `getCwd()` (`:50` `getIsGit`, `:55`
+/// `isInTransientGitState`); the git subcommands pass no `cwd` to
+/// `execFileNoThrow`, so they run in the process cwd.
 pub async fn fetch_git_diff() -> Option<GitDiffResult> {
-    let cwd = std::env::current_dir().ok()?;
-    fetch_git_diff_from(&cwd).await
-}
-
-pub async fn fetch_git_diff_from(cwd: &Path) -> Option<GitDiffResult> {
-    if !is_git(cwd).await || is_in_transient_git_state(cwd).await {
+    if !crate::utils::git::get_is_git(&crate::utils::cwd::get_cwd()) {
         return None;
     }
+    if is_in_transient_git_state().await {
+        return None;
+    }
+    let cwd = &std::env::current_dir().ok()?;
 
     if let Some((0, shortstat)) =
         git_output(cwd, &["--no-optional-locks", "diff", "HEAD", "--shortstat"]).await
@@ -198,18 +185,19 @@ pub async fn fetch_git_diff_from(cwd: &Path) -> Option<GitDiffResult> {
 }
 
 /// Maps to: CC `utils/gitDiff.ts:114-135` `fetchGitDiffHunks`.
+/// Same cwd split as [`fetch_git_diff`] (`:117` `getIsGit`, `:120`
+/// `isInTransientGitState`, `:124-128` no `cwd`).
 pub async fn fetch_git_diff_hunks() -> BTreeMap<String, Vec<StructuredDiffHunk>> {
-    let Some(cwd) = std::env::current_dir().ok() else {
-        return BTreeMap::new();
-    };
-    fetch_git_diff_hunks_from(&cwd).await
-}
-
-pub async fn fetch_git_diff_hunks_from(cwd: &Path) -> BTreeMap<String, Vec<StructuredDiffHunk>> {
-    if !is_git(cwd).await || is_in_transient_git_state(cwd).await {
+    if !crate::utils::git::get_is_git(&crate::utils::cwd::get_cwd()) {
         return BTreeMap::new();
     }
-    let Some((0, stdout)) = git_output(cwd, &["--no-optional-locks", "diff", "HEAD"]).await else {
+    if is_in_transient_git_state().await {
+        return BTreeMap::new();
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return BTreeMap::new();
+    };
+    let Some((0, stdout)) = git_output(&cwd, &["--no-optional-locks", "diff", "HEAD"]).await else {
         return BTreeMap::new();
     };
     parse_git_diff(&stdout)
@@ -630,6 +618,26 @@ pub async fn fetch_single_file_git_diff(absolute_file_path: &Path) -> Option<Too
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CC `gitDiff.ts:308` `getGitDir(getCwd())`: the transient-state check
+    /// reads the scoped directory's repository, not the process cwd's.
+    #[tokio::test]
+    async fn transient_git_state_reads_get_cwd() {
+        let root = std::env::temp_dir().join(format!("cometix-git-diff-{}", uuid::Uuid::new_v4()));
+        let merging = root.join("merging");
+        let clean = root.join("clean");
+        std::fs::create_dir_all(merging.join(".git")).unwrap();
+        std::fs::create_dir_all(clean.join(".git")).unwrap();
+        std::fs::write(merging.join(".git/MERGE_HEAD"), "0\n").unwrap();
+        let cwd_override = &crate::utils::cwd::CWD_OVERRIDE;
+        assert!(
+            cwd_override
+                .scope(merging.join("sub"), is_in_transient_git_state())
+                .await
+        );
+        assert!(!cwd_override.scope(clean, is_in_transient_git_state()).await);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn parse_git_numstat_matches_official_counts_binary_and_tab_paths() {

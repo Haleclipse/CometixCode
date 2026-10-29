@@ -778,7 +778,11 @@ impl crate::tool::ToolCall for FileEditTool {
                 );
                 let lsp_path = full_path.display().to_string();
                 let lsp_content = updated_file.clone();
-                tokio::spawn(async move {
+                // CC's promises run in the caller's async context: a server
+                // first started here roots at the agent's `getCwd()`
+                // (`LSPServerInstance.ts:164`), so carry the stores (PORTING A5).
+                let context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+                tokio::spawn(context.scope(async move {
                     // didChange: content has been modified.
                     if let Err(error) =
                         crate::services::lsp::manager::change_file(&lsp_path, lsp_content).await
@@ -796,7 +800,7 @@ impl crate::tool::ToolCall for FileEditTool {
                         ));
                         // CC: logError(err) — joins with the error log.
                     }
-                });
+                }));
             }
 
             // Maps to: CC `FileEditTool.ts:518` notifyVscodeFileUpdated.

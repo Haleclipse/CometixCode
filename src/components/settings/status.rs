@@ -39,13 +39,8 @@ pub fn Status(props: &StatusProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     let settings = settings_snapshot.as_ref();
     let resolved_model = use_main_loop_model(settings.model.as_deref(), None);
     let model_display_name = render_model_name(&resolved_model);
-    let cwd = std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| {
-            crate::bootstrap::state::get_original_cwd()
-                .display()
-                .to_string()
-        });
+    // CC `Status.tsx:42` `{ label: 'cwd', value: getCwd() }`.
+    let cwd = crate::utils::cwd::get_cwd().display().to_string();
     let settings_errors = runtime_config
         .as_ref()
         .map(|context| context.settings_errors.as_slice())

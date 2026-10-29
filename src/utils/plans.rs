@@ -111,7 +111,8 @@ pub fn clear_plans_directory_cache() {
 }
 
 pub fn get_plans_directory_with_settings(settings: &SettingsJson) -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // CC `plans.ts:86` `const cwd = getCwd()`.
+    let cwd = crate::utils::cwd::get_cwd();
     if let Some(settings_dir) = settings
         .plans_directory
         .as_deref()
@@ -560,21 +561,27 @@ mod tests {
 
     #[test]
     fn plans_directory_setting_must_stay_within_project() {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let mut settings = SettingsJson {
-            plans_directory: Some(".claude/plans".to_string()),
-            ..SettingsJson::default()
-        };
-        assert_eq!(
-            get_plans_directory_with_settings(&settings),
-            normalize_path_lexically(cwd.join(".claude/plans"))
-        );
+        // CC `plans.ts:86` resolves against `getCwd()`, an agent's override
+        // included, not the process cwd.
+        let root = PlanFixtureDirectory::new();
+        let cwd = root.path().to_path_buf();
+        crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd.clone(), || {
+            let mut settings = SettingsJson {
+                plans_directory: Some(".claude/plans".to_string()),
+                ..SettingsJson::default()
+            };
+            assert_eq!(
+                get_plans_directory_with_settings(&settings),
+                normalize_path_lexically(cwd.join(".claude/plans"))
+            );
+            assert!(cwd.join(".claude/plans").is_dir());
 
-        settings.plans_directory = Some("../outside".to_string());
-        assert_eq!(
-            get_plans_directory_with_settings(&settings),
-            crate::utils::env_utils::get_claude_config_home_dir().join("plans")
-        );
+            settings.plans_directory = Some("../outside".to_string());
+            assert_eq!(
+                get_plans_directory_with_settings(&settings),
+                crate::utils::env_utils::get_claude_config_home_dir().join("plans")
+            );
+        });
     }
     #[test]
     fn copy_plan_for_resume_matches_official_local_remote_and_eager_slug() {
@@ -650,9 +657,10 @@ mod tests {
             plans_directory: Some(" ".to_string()),
             ..SettingsJson::default()
         };
+        // CC `plans.ts:86-87` `resolve(getCwd(), settingsDir)`.
         assert_eq!(
             get_plans_directory_with_settings(&settings),
-            std::env::current_dir().unwrap().join(" ")
+            temp.path().join(" ")
         );
         clear_plans_directory_cache();
     }

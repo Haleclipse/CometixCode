@@ -834,6 +834,8 @@ mod tests {
 
         let _cwd = CwdGuard(std::env::current_dir().unwrap());
         std::env::set_current_dir(&temp_dir).unwrap();
+        // The `.mcp.json` walk starts at `getCwd()` (`config.ts:915`).
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&temp_dir);
 
         let current_theme = *theme::current();
         let initial_state = app_state_with_mcp_clients(vec![McpServerConnection::pending(

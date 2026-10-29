@@ -578,8 +578,8 @@ async fn terminal_setup_exec_file_no_throw(
     }
     let program = program.to_owned();
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-    let cwd =
-        std::env::current_dir().unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd());
+    // CC `execFileNoThrow.ts:32/39`: the default `useCwd` is `getCwd()`.
+    let cwd = crate::utils::cwd::get_cwd();
     tokio::task::spawn_blocking(move || {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         crate::utils::exec_file_no_throw::exec_file_no_throw_with_cwd(

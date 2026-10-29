@@ -52,6 +52,8 @@ mod tests {
             std::env::temp_dir().join(format!("cometix-repl-launcher-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&isolated_cwd).expect("create isolated launcher cwd");
         std::env::set_current_dir(&isolated_cwd).expect("set isolated launcher cwd");
+        // `getCwd()` readers (the `.mcp.json` walk, `config.ts:915`) follow.
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&isolated_cwd);
         crate::utils::config::set_test_global_config(Some(
             crate::utils::config::GlobalConfig::default(),
         ));

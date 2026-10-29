@@ -85,15 +85,13 @@ pub fn dispatch_instructions_loaded_hooks(input: InstructionsLoadedInput) {
     {
         return;
     }
-    let cwd = std::env::current_dir()
-        .unwrap_or_default()
-        .display()
-        .to_string();
+    // CC `hooks.ts:4353-4354`: `...createBaseHookInput(undefined)`, so the
+    // session id and transcript path come from the base's own sources and
+    // nothing is read from the environment. `cwd` is CC's `getCwd()` (`:323`),
+    // taken here in the caller's context: the run below is detached, and the
+    // caller's `void` keeps its ALS context in CC.
     let context = HookContext {
-        session_id: crate::utils::process_env::var("CLAUDE_SESSION_ID").unwrap_or_default(),
-        transcript_path: crate::utils::process_env::var("CLAUDE_TRANSCRIPT_PATH")
-            .unwrap_or_default(),
-        cwd,
+        cwd: crate::utils::cwd::get_cwd().display().to_string(),
         ..HookContext::default()
     };
     let config = loaded.config;

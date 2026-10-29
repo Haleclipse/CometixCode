@@ -143,9 +143,8 @@ pub fn get_current_installation_type() -> InstallationType {
 /// Maps to CC local `getInstallationPath()`.
 pub fn get_installation_path() -> String {
     if crate::utils::process_env::var("NODE_ENV").as_deref() == Some("development") {
-        return std::env::current_dir()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
+        // CC `doctorDiagnostic.ts:151-152`: `return getCwd()`.
+        return crate::utils::cwd::get_cwd().display().to_string();
     }
 
     std::env::current_exe()

@@ -9671,7 +9671,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 command_stdout: Some(command_stdout.clone()),
                                 content: data.content.clone(),
                                 default_filename: data.default_filename.clone(),
-                                cwd: None,
                                 on_done: move |result: ExportDialogResult| {
                                     on_result(result.message);
                                 },
@@ -9952,7 +9951,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 command_stdout: Some(command_stdout.clone()),
                                 content: data.content.clone(),
                                 default_filename: data.default_filename.clone(),
-                                cwd: None,
                                 on_done: move |result: ExportDialogResult| {
                                     on_result(result.message);
                                 },
