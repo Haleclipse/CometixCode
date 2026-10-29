@@ -102,11 +102,27 @@ fn resolve_stop_boundary(cwd: &Path) -> Option<PathBuf> {
 
 /// Maps to: CC `utils/markdownConfigLoader.ts#getProjectDirsUpToHome`.
 pub fn get_project_dirs_up_to_home(subdir: &str, cwd: &Path) -> Vec<PathBuf> {
+    use crate::utils::fs_operations::path::SugarPath;
+    use unicode_normalization::UnicodeNormalization;
+
     let mut dirs = Vec::new();
-    let home = crate::utils::node_os::homedir();
-    let home = home.canonicalize().unwrap_or(home);
+    // CC `:238-240`: `resolve(homedir()).normalize('NFC')` and `resolve(cwd)`,
+    // both lexical. A resolved spelling (std `canonicalize` adds Windows'
+    // `\\?\`) never equals the literal git root below, so the walk would not
+    // stop there and would load every `.claude/` up to the home directory.
+    let resolve = |path: &Path| {
+        path.try_absolutize()
+            .map(|path| path.into_owned())
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let home = PathBuf::from(
+        resolve(&crate::utils::node_os::homedir())
+            .to_string_lossy()
+            .nfc()
+            .collect::<String>(),
+    );
     let git_root = resolve_stop_boundary(cwd);
-    let mut current = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let mut current = resolve(cwd);
 
     loop {
         if normalize_path_for_comparison(&current) == normalize_path_for_comparison(&home) {
@@ -427,6 +443,25 @@ mod tests {
     /// (macOS `/var` is a link to `/private/var`).
     fn stop_boundary_root(name: &str) -> RemoveOnDrop {
         RemoveOnDrop(temp_dir(name).canonicalize().unwrap())
+    }
+
+    /// CC `:238-240`: the walk starts from `resolve(cwd)`, lexically, so a
+    /// cwd spelled through a link (macOS `/var` is `/private/var`; on Windows
+    /// std `canonicalize` would add `\\?\`) still stops at its literal git root
+    /// and never reaches the `.claude/` of a directory above the repository.
+    #[test]
+    fn walk_stops_at_the_literal_git_root_of_a_non_canonical_cwd() {
+        let root = RemoveOnDrop(temp_dir("non-canonical-stop"));
+        let repo = root.0.join("repo");
+        let cwd = repo.join("sub");
+        create_dirs(&[
+            repo.join(".git"),
+            cwd.join(".claude/commands"),
+            root.0.join(".claude/commands"),
+        ]);
+
+        let dirs = get_project_dirs_up_to_home("commands", &cwd);
+        assert_eq!(dirs, vec![cwd.join(".claude/commands")], "{dirs:?}");
     }
 
     fn create_dirs(dirs: &[PathBuf]) {

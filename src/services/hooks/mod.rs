@@ -615,11 +615,10 @@ pub fn create_base_hook_input_object(
     } else {
         ctx.transcript_path.clone()
     };
+    // CC `hooks.ts:323`: `cwd: getCwd()` — the agent's directory inside an
+    // agent, the `cd` target on the main thread; never the process cwd.
     let cwd = if ctx.cwd.is_empty() {
-        std::env::current_dir()
-            .unwrap_or_default()
-            .display()
-            .to_string()
+        crate::utils::cwd::get_cwd().display().to_string()
     } else {
         ctx.cwd.clone()
     };
@@ -2009,6 +2008,16 @@ mod tests {
                 "{key} must resolve, got {base}"
             );
         }
+        // `getCwd()`: inside an agent's cwd override the hook sees the
+        // agent's directory, not the process cwd.
+        let agent_dir = std::path::PathBuf::from("/worktrees/agent-hook-cwd");
+        let inside = crate::utils::cwd::CWD_OVERRIDE.sync_scope(agent_dir.clone(), || {
+            create_base_hook_input(&HookContext::default())
+        });
+        assert_eq!(
+            inside["cwd"],
+            serde_json::json!(agent_dir.display().to_string())
+        );
     }
 }
 #[cfg(test)]

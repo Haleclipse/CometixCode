@@ -302,7 +302,8 @@ fn SetupScreensHost<'a>(
     let mut trust_dismissed = hooks.use_state(|| false);
     let mut claude_md_dismissed = hooks.use_state(|| false);
     let trust_risk_snapshot = hooks.use_const(build_trust_dialog_risk_snapshot);
-    let claude_md_external_includes = hooks.use_const(load_claude_md_external_includes_for_setup);
+    // `None` until the CLAUDE.md step is reached; see below.
+    let mut claude_md_external_includes = hooks.use_state(|| None::<Vec<ExternalClaudeMdInclude>>);
     // The Onboarding store's settings seed, built once (see the Onboarding
     // arm below).
     let onboarding_settings_seed = hooks.use_const({
@@ -330,10 +331,32 @@ fn SetupScreensHost<'a>(
     let show_claude_in_chrome_onboarding =
         setup_screens_snapshot.show_claude_in_chrome_onboarding && !chrome_dismissed.get();
     let show_trust_dialog = should_show_trust_dialog() && !trust_dismissed.get();
-    let show_claude_md_external_includes =
-        should_show_claude_md_external_includes_gate() && !claude_md_dismissed.get();
 
     let pending_mcpjson_servers = { pending_mcpjson_servers_state.read().clone() };
+    // CC `interactiveHelpers.tsx:223-237`: only once onboarding, the trust
+    // dialog and the `.mcp.json` approvals are behind does setup ask
+    // `shouldShowClaudeMdExternalIncludesWarning()`, which reads the external
+    // `@include` targets (`getMemoryFiles(true)`). They come from repository
+    // content, so they are not touched before the workspace is trusted. The
+    // answer is taken once, as CC's memoized `getMemoryFiles` gives it.
+    if !is_demo_mode()
+        && !show_onboarding
+        && !show_trust_dialog
+        && pending_mcpjson_servers.is_empty()
+        && claude_md_external_includes.read().is_none()
+    {
+        let includes = if should_show_claude_md_external_includes_gate() {
+            load_claude_md_external_includes_for_setup()
+        } else {
+            Vec::new()
+        };
+        claude_md_external_includes.set(Some(includes));
+    }
+    let show_claude_md_external_includes = !claude_md_dismissed.get()
+        && claude_md_external_includes
+            .read()
+            .as_ref()
+            .is_some_and(|includes| !includes.is_empty());
     // CC `:154-161`: demo mode returns before every step, the env application
     // at :252 included.
     let setup_gate = if is_demo_mode() {
@@ -516,7 +539,10 @@ fn SetupScreensHost<'a>(
             }
         }
         SetupScreenGate::ClaudeMdExternalIncludes => {
-            let includes = claude_md_external_includes.clone();
+            let includes = claude_md_external_includes
+                .read()
+                .clone()
+                .unwrap_or_default();
             element! {
                 ClaudeMdExternalIncludesDialog(
                     is_standalone_dialog: true,
@@ -972,17 +998,26 @@ pub fn load_claude_md_external_includes_for_setup() -> Vec<ExternalClaudeMdInclu
     get_external_claude_md_includes(&files)
 }
 
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    let canon_a = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
-    let canon_b = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
-    canon_a == canon_b
-}
-
 /// Build the risk snapshot TrustDialog renders (settings + project MCP).
 pub fn build_trust_dialog_risk_snapshot() -> TrustDialogRiskSnapshot {
+    // CC `TrustDialog.tsx:193` shows `getFsImplementation().cwd()`.
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     let cwd_display = cwd.display().to_string();
-    let is_home_dir = paths_equal(&crate::utils::node_os::homedir(), &cwd);
+    // CC `:98`/`:127`: `homedir() === getCwd()`, string equality.
+    // DEVIATION(SECURITY): home-dir trust stays in memory only, while any
+    // other accept is saved and then covers every directory below it through
+    // the trust parent walk. With a symlinked home or `HOME=/home/u/`, CC's
+    // string test misses the home directory and saves trust for all of it.
+    // Both sides are compared as Node-semantics realpaths instead (no Windows
+    // `\\?\`, no trailing separator), which can only find the home directory
+    // where CC does not. Listed under PORTING Honest seams.
+    let resolve = |path: std::path::PathBuf| {
+        crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(&path)
+            .unwrap_or(path)
+    };
+    let is_home_dir =
+        resolve(crate::utils::node_os::homedir()) == resolve(crate::utils::cwd::get_cwd());
 
     let project_settings = get_settings_for_source(SettingSource::Project);
     let local_settings = get_settings_for_source(SettingSource::Local);
@@ -1210,6 +1245,39 @@ mod tests {
     fn passing_the_trust_step_marks_the_session_trusted() {
         assert!(render_setup_with_persisted_trust(false));
         assert!(!render_setup_with_persisted_trust(true));
+    }
+
+    /// DEVIATION(SECURITY) on CC `TrustDialog.tsx:98/127`
+    /// (`homedir() === getCwd()`): a home directory spelled through a link or
+    /// with a trailing slash is still the home directory, so its trust stays
+    /// in memory instead of being saved for everything below it.
+    #[cfg(unix)]
+    #[test]
+    fn trust_dialog_recognizes_the_home_directory_through_a_link() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "cometix-trust-home-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let real_home = root.join("real-home");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::os::unix::fs::symlink(&real_home, root.join("home-link")).unwrap();
+        let real_home = real_home.canonicalize().unwrap();
+        let _cwd = crate::utils::test_env::PinnedProjectDir::at(&real_home);
+
+        for home in [
+            root.join("home-link").to_string_lossy().into_owned(),
+            format!("{}/", real_home.display()),
+            real_home.display().to_string(),
+        ] {
+            let _home = EnvVarGuard::set("HOME", &home);
+            assert!(build_trust_dialog_risk_snapshot().is_home_dir, "{home}");
+        }
+        let _home = EnvVarGuard::set("HOME", root.join("elsewhere"));
+        assert!(!build_trust_dialog_risk_snapshot().is_home_dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Renders the setup phase with no step to show. Returns whether `on_done`

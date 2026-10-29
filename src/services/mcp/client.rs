@@ -1359,7 +1359,6 @@ mod runtime {
     #[derive(Clone, Debug)]
     struct CometixMcpClientHandler {
         server_name: String,
-        cwd: PathBuf,
         /// The connection this handler serves, set when its handle is made:
         /// its notifications go to the handlers registered on it. Weak, so
         /// the handler does not keep the handle alive on its own.
@@ -1370,7 +1369,6 @@ mod runtime {
         fn new(server_name: &str) -> Self {
             Self {
                 server_name: server_name.to_string(),
-                cwd: std::env::current_dir().unwrap_or_default(),
                 client: Arc::new(OnceLock::new()),
             }
         }
@@ -1424,7 +1422,10 @@ mod runtime {
             &self,
             _context: RequestContext<RoleClient>,
         ) -> impl Future<Output = Result<ListRootsResult, McpError>> + Send + '_ {
-            let cwd = self.cwd.clone();
+            // CC `client.ts:1009-1018`: `file://${getOriginalCwd()}`, read
+            // on each request, so entering or leaving a worktree after the
+            // connection moves the root with it.
+            let cwd = crate::bootstrap::state::get_original_cwd();
             async move {
                 Ok(ListRootsResult::new(vec![Root::new(format!(
                     "file://{}",

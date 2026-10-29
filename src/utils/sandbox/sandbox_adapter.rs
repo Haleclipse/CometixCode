@@ -568,6 +568,251 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Node's POSIX `path.dirname`, a string operation: `/a/./b` is `/a/.`,
+/// `/a//b` is `/a/` (sandbox-runtime runs on macOS and Linux only).
+fn node_posix_dirname(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
+        return ".".to_owned();
+    }
+    let has_root = bytes[0] == b'/';
+    let mut end = None;
+    let mut matched_slash = true;
+    for index in (1..bytes.len()).rev() {
+        if bytes[index] == b'/' {
+            if !matched_slash {
+                end = Some(index);
+                break;
+            }
+        } else {
+            matched_slash = false;
+        }
+    }
+    match end {
+        None => if has_root { "/" } else { "." }.to_owned(),
+        Some(1) if has_root => "//".to_owned(),
+        Some(end) => path[..end].to_owned(),
+    }
+}
+
+/// Maps to: sandbox-runtime 0.0.44 `sandbox-utils.js:53-58` `containsGlobChars`.
+fn contains_glob_chars(pattern: &str) -> bool {
+    pattern.contains(['*', '?', '[', ']'])
+}
+
+/// Maps to: sandbox-runtime `sandbox-utils.js:80-158` `isSymlinkOutsideBoundary`.
+/// A resolution is kept only when it stays at or below the original path
+/// (or its macOS `/private` form); a link to `/`, to a single top-level
+/// directory, or to an ancestor broadens the scope and is rejected.
+fn is_symlink_outside_boundary(original: &str, resolved: &str) -> bool {
+    use crate::utils::fs_operations::path::SugarPath;
+    let normalize = |path: &str| Path::new(path).normalize().to_string_lossy().into_owned();
+    let original = normalize(original);
+    let resolved = normalize(resolved);
+    if resolved == original {
+        return false;
+    }
+    let private_form = format!("/private{original}");
+    if (original.starts_with("/tmp/") || original.starts_with("/var/")) && resolved == private_form
+    {
+        return false;
+    }
+    if resolved == "/" {
+        return true;
+    }
+    if resolved.split('/').filter(|part| !part.is_empty()).count() <= 1 {
+        return true;
+    }
+    if original.starts_with(&format!("{resolved}/")) {
+        return true;
+    }
+    let canonical_original = if original.starts_with("/tmp/") || original.starts_with("/var/") {
+        private_form
+    } else {
+        original.clone()
+    };
+    let has_canonical_form = canonical_original != original;
+    if has_canonical_form && canonical_original.starts_with(&format!("{resolved}/")) {
+        return true;
+    }
+    let starts_with_original = resolved.starts_with(&format!("{original}/"));
+    let starts_with_canonical =
+        has_canonical_form && resolved.starts_with(&format!("{canonical_original}/"));
+    let is_canonical = has_canonical_form && resolved == canonical_original;
+    !(starts_with_original || starts_with_canonical || is_canonical)
+}
+
+/// Maps to: sandbox-runtime `sandbox-utils.js:170-231` `normalizePathForSandbox`,
+/// for the allow-side lists (`allowRead`, `allowUnixSockets`). `~` expands to
+/// the home directory and relative patterns resolve against `cwd`, where
+/// sandbox-runtime uses `process.cwd()` (registered in
+/// `docs/CWD_REMAINING_SITES.md`). A link is followed only when the result
+/// stays inside the original path; otherwise the path is kept as written. A
+/// glob keeps its wildcards, with only the static base directory resolved.
+fn normalize_path_for_sandbox(pattern: &str, cwd: &Path) -> String {
+    let home = || {
+        crate::utils::node_os::homedir()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let normalized = if pattern == "~" {
+        home()
+    } else if let Some(rest) = pattern.strip_prefix("~/") {
+        format!("{}/{rest}", home())
+    } else if !Path::new(pattern).is_absolute() {
+        crate::utils::fs_operations::native::resolve_path(cwd, Path::new(pattern))
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| pattern.to_owned())
+    } else {
+        pattern.to_owned()
+    };
+    // `fs.realpathSync` is resolved with std `canonicalize` (libc realpath),
+    // which Bun's matches. Node's JS realpath keeps the input's letter case on
+    // a case-insensitive volume where libc returns the on-disk case; the
+    // boundary check then compares the two spellings (registered in
+    // `docs/CWD_REMAINING_SITES.md`).
+    if contains_glob_chars(&normalized) {
+        let static_prefix = normalized.split(['*', '?', '[', ']']).next().unwrap_or("");
+        if !static_prefix.is_empty() && static_prefix != "/" {
+            let base_dir = match static_prefix.strip_suffix('/') {
+                Some(base_dir) => base_dir.to_owned(),
+                None => node_posix_dirname(static_prefix),
+            };
+            if let Ok(resolved_base) = std::fs::canonicalize(&base_dir) {
+                let resolved_base = resolved_base.to_string_lossy();
+                if !is_symlink_outside_boundary(&base_dir, &resolved_base) {
+                    return format!("{resolved_base}{}", &normalized[base_dir.len()..]);
+                }
+            }
+        }
+        return normalized;
+    }
+    match std::fs::canonicalize(&normalized) {
+        Ok(resolved) if !is_symlink_outside_boundary(&normalized, &resolved.to_string_lossy()) => {
+            resolved.to_string_lossy().into_owned()
+        }
+        _ => normalized,
+    }
+}
+
+/// The allow-side lists through [`normalize_path_for_sandbox`], sorted and
+/// deduplicated.
+fn sandbox_allow_paths(patterns: &[String], cwd: &Path) -> Vec<String> {
+    let mut paths = patterns
+        .iter()
+        .map(|pattern| normalize_path_for_sandbox(pattern, cwd))
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Maps to: sandbox-runtime `sandbox-utils.js:63-66` `removeTrailingGlobSuffix`:
+/// one trailing `/**` comes off; nothing left is `/`.
+fn remove_trailing_glob_suffix(pattern: &str) -> String {
+    match pattern.strip_suffix("/**") {
+        Some("") => "/".to_owned(),
+        Some(stripped) => stripped.to_owned(),
+        None => pattern.to_owned(),
+    }
+}
+
+/// Maps to: sandbox-runtime `sandbox-utils.js:392-434` `expandGlobPattern`,
+/// for Linux, where bubblewrap has no globs: the existing entries under the
+/// pattern's static base directory (listed recursively, links not followed,
+/// as `readdirSync({ recursive: true })` does) that match `globToRegex`. A
+/// pattern whose static prefix is empty or `/` is too broad and expands to
+/// nothing.
+fn expand_glob_pattern(pattern: &str, cwd: &Path) -> Vec<String> {
+    let normalized = normalize_path_for_sandbox(pattern, cwd);
+    let static_prefix = normalized.split(['*', '?', '[', ']']).next().unwrap_or("");
+    if static_prefix.is_empty() || static_prefix == "/" {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[Sandbox] Glob pattern too broad, skipping: {pattern}"
+        ));
+        return Vec::new();
+    }
+    let base_dir = PathBuf::from(match static_prefix.strip_suffix('/') {
+        Some(base_dir) => base_dir.to_owned(),
+        None => node_posix_dirname(static_prefix),
+    });
+    if !base_dir.exists() {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[Sandbox] Base directory for glob does not exist: {}",
+            base_dir.display()
+        ));
+        return Vec::new();
+    }
+    let Ok(regex) = regress::Regex::new(&glob_to_regex(&normalized)) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    let mut pending = vec![base_dir];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let full_path = dir.join(entry.file_name());
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(full_path.clone());
+            }
+            let text = full_path.to_string_lossy().into_owned();
+            if regex.find(&text).is_some() {
+                results.push(text);
+            }
+        }
+    }
+    results
+}
+
+/// sandbox-runtime `sandbox-manager.js:474-484` (and `:321-331`): each
+/// `allowRead` pattern loses a trailing `/**`; on Linux one that still holds
+/// glob characters is expanded with [`expand_glob_pattern`] (from the pattern
+/// as written).
+fn expand_allow_read_patterns(patterns: &[String], cwd: &Path, linux: bool) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for pattern in patterns {
+        let stripped = remove_trailing_glob_suffix(pattern);
+        if linux && contains_glob_chars(&stripped) {
+            expanded.extend(expand_glob_pattern(pattern, cwd));
+        } else {
+            expanded.push(stripped);
+        }
+    }
+    expanded
+}
+
+/// Maps to: sandbox-runtime `sandbox-utils.js:365-381` `globToRegex`.
+fn glob_to_regex(glob: &str) -> String {
+    let mut escaped = String::with_capacity(glob.len());
+    for character in glob.chars() {
+        if ".^$+{}()|\\".contains(character) {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    // `.replace(/\[([^\]]*?)$/g, '\\[$1')`: the first `[` with no `]` after it.
+    let after_last_close = escaped.rfind(']').map_or(0, |index| index + 1);
+    if let Some(open) = escaped[after_last_close..].find('[') {
+        escaped.insert(after_last_close + open, '\\');
+    }
+    let regex = escaped
+        .replace("**/", "__GLOBSTAR_SLASH__")
+        .replace("**", "__GLOBSTAR__")
+        .replace('*', "[^/]*")
+        .replace('?', "[^/]")
+        .replace("__GLOBSTAR_SLASH__", "(.*/)?")
+        .replace("__GLOBSTAR__", ".*");
+    format!("^{regex}$")
+}
+
+/// sandbox-runtime `macos-sandbox-utils.js:452` `escapePath`
+/// (`JSON.stringify`) for the strings it writes into the profile.
+fn seatbelt_string(text: &str) -> String {
+    serde_json::to_string(text).expect("a string serializes")
+}
+
 fn nearest_existing_ancestor(path: &Path) -> PathBuf {
     let mut cursor = path;
     loop {
@@ -808,14 +1053,17 @@ fn wrap_shell_command_macos(
         if !paths.is_empty() {
             profile.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
         }
-        for path in sandbox_paths(paths, cwd) {
+        // sandbox-runtime `macos-sandbox-utils.js:401-409`: each socket path
+        // through `normalizePathForSandbox`, as a `subpath` even when it holds
+        // glob characters (they match literally).
+        for path in sandbox_allow_paths(paths, cwd) {
             profile.push_str(&format!(
-                "(allow network-bind (local unix-socket (subpath \"{}\")))\n",
-                seatbelt_quote(&path)
+                "(allow network-bind (local unix-socket (subpath {})))\n",
+                seatbelt_string(&path)
             ));
             profile.push_str(&format!(
-                "(allow network-outbound (remote unix-socket (subpath \"{}\")))\n",
-                seatbelt_quote(&path)
+                "(allow network-outbound (remote unix-socket (subpath {})))\n",
+                seatbelt_string(&path)
             ));
         }
     }
@@ -857,7 +1105,14 @@ fn wrap_shell_command_macos(
         ));
     }
     append_macos_mandatory_write_denies(&mut profile);
-    let allow_read = sandbox_paths(&config.filesystem.allow_read, cwd);
+    // sandbox-runtime `sandbox-manager.js:474-484` drops a trailing `/**`,
+    // then `macos-sandbox-utils.js:150-160` puts each re-allowed read path
+    // through `normalizePathForSandbox`; a glob becomes a `regex` of
+    // `globToRegex`, anything else a `subpath`.
+    let allow_read = sandbox_allow_paths(
+        &expand_allow_read_patterns(&config.filesystem.allow_read, cwd, false),
+        cwd,
+    );
     for path in sandbox_paths(&config.filesystem.deny_read, cwd) {
         if allow_read.is_empty() {
             profile.push_str(&format!(
@@ -870,10 +1125,17 @@ fn wrap_shell_command_macos(
                 seatbelt_quote(&path)
             ));
             for allowed in &allow_read {
-                profile.push_str(&format!(
-                    " (require-not (subpath \"{}\"))",
-                    seatbelt_quote(allowed)
-                ));
+                if contains_glob_chars(allowed) {
+                    profile.push_str(&format!(
+                        " (require-not (regex {}))",
+                        seatbelt_string(&glob_to_regex(allowed))
+                    ));
+                } else {
+                    profile.push_str(&format!(
+                        " (require-not (subpath {}))",
+                        seatbelt_string(allowed)
+                    ));
+                }
             }
             profile.push_str("))\n");
         }
@@ -944,10 +1206,17 @@ fn wrap_shell_command_linux(
     allow_write.push(canonicalize_existing_prefix(cwd));
     allow_write.sort();
     allow_write.dedup();
-    for path in allow_write.into_iter().filter(|path| path.exists()) {
-        let path = path.display().to_string();
-        args.extend(["--bind".to_string(), path.clone(), path]);
+    let allowed_write_paths = allow_write
+        .into_iter()
+        .filter(|path| path.exists())
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>();
+    for path in &allowed_write_paths {
+        args.extend(["--bind".to_string(), path.clone(), path.clone()]);
     }
+    args.extend(linux_read_args(config, cwd, &allowed_write_paths)?);
+    // `:624`: the write denies follow the read denies, so a write path the
+    // tmpfs re-bound there cannot reopen a denied write.
     let mut deny_write = sandbox_paths(&config.filesystem.deny_write, cwd);
     deny_write.extend(linux_existing_mandatory_write_denies(cwd));
     deny_write.sort();
@@ -960,33 +1229,6 @@ fn wrap_shell_command_linux(
         };
         let protected = protected.display().to_string();
         args.extend(["--ro-bind".to_string(), protected.clone(), protected]);
-    }
-    for path in sandbox_paths(&config.filesystem.deny_read, cwd) {
-        if path.exists() {
-            let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
-            let path = path.display().to_string();
-            if metadata.is_dir() {
-                args.extend(["--tmpfs".to_string(), path]);
-            } else {
-                args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), path]);
-            }
-        } else {
-            // bwrap requires mount destinations to exist. Protect the nearest
-            // host ancestor read-only rather than planting a host placeholder
-            // that could survive the command as a fake HEAD/.bashrc file.
-            let parent = nearest_existing_ancestor(path.parent().unwrap_or_else(|| Path::new("/")));
-            let parent = parent.display().to_string();
-            args.extend(["--ro-bind".to_string(), parent.clone(), parent]);
-        }
-    }
-    // Bind explicit read exceptions last so they can pierce a broader tmpfs
-    // deny mount, matching runtime allowRead precedence.
-    for path in sandbox_paths(&config.filesystem.allow_read, cwd)
-        .into_iter()
-        .filter(|path| path.exists())
-    {
-        let path = path.display().to_string();
-        args.extend(["--ro-bind".to_string(), path.clone(), path]);
     }
 
     let http_socket = network
@@ -1062,6 +1304,115 @@ fn wrap_shell_command_linux(
         args,
         cleanup_paths: Vec::new(),
     })
+}
+
+/// The read restrictions of sandbox-runtime `linux-sandbox-utils.js:624-702`
+/// (`generateFilesystemArgs`), with `allowWithinDeny` from
+/// `sandbox-manager.js:474-484`: after the write binds, each denied directory
+/// is a tmpfs, the write binds below it are restored, and only the read
+/// paths inside it are bound back read-only.
+fn linux_read_args(
+    config: &SandboxRuntimeConfig,
+    cwd: &Path,
+    allowed_write_paths: &[String],
+) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let read_allow_paths = sandbox_allow_paths(
+        &expand_allow_read_patterns(&config.filesystem.allow_read, cwd, true),
+        cwd,
+    );
+    // `--tmpfs /` would wipe every earlier mount: a root deny becomes its
+    // direct children, `/proc`, `/dev` and `/sys` left alone.
+    let mut read_deny_paths = Vec::new();
+    for path in sandbox_paths(&config.filesystem.deny_read, cwd) {
+        if path == Path::new("/") {
+            let mut children = std::fs::read_dir("/")
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.file_name())
+                        .filter(|name| !matches!(name.to_str(), Some("proc" | "dev" | "sys")))
+                        .map(|name| Path::new("/").join(name))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            children.sort();
+            read_deny_paths.extend(children);
+        } else {
+            read_deny_paths.push(path);
+        }
+    }
+    // `:645-649`: OrbStack's ssh config permissions break inside the sandbox.
+    if Path::new("/etc/ssh/ssh_config.d").exists() {
+        read_deny_paths.push(PathBuf::from("/etc/ssh/ssh_config.d"));
+    }
+    for path in read_deny_paths {
+        if !path.exists() {
+            // Rust-only, stricter than sandbox-runtime's skip: bwrap requires
+            // mount destinations to exist. Protect the nearest host ancestor
+            // read-only rather than planting a host placeholder that could
+            // survive the command as a fake HEAD/.bashrc file.
+            let parent = nearest_existing_ancestor(path.parent().unwrap_or_else(|| Path::new("/")));
+            let parent = parent.display().to_string();
+            args.extend(["--ro-bind".to_string(), parent.clone(), parent]);
+            continue;
+        }
+        let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+        let path = path.display().to_string();
+        let under_deny = |candidate: &str| {
+            candidate == path
+                || if path == "/" {
+                    candidate.starts_with('/')
+                } else {
+                    candidate.starts_with(&format!("{path}/"))
+                }
+        };
+        if metadata.is_dir() {
+            args.extend(["--tmpfs".to_string(), path.clone()]);
+            // `:661-667`: the tmpfs wiped the write binds below it.
+            let rebound_writes = allowed_write_paths
+                .iter()
+                .filter(|write_path| under_deny(write_path))
+                .collect::<Vec<_>>();
+            for write_path in &rebound_writes {
+                args.extend([
+                    "--bind".to_string(),
+                    (*write_path).clone(),
+                    (*write_path).clone(),
+                ]);
+            }
+            // `:668-686`: re-allow only the read paths inside this denied
+            // directory, skipping one a re-bound write path already covers.
+            for allow_path in read_allow_paths
+                .iter()
+                .filter(|allow_path| under_deny(allow_path))
+            {
+                if !Path::new(allow_path).exists() {
+                    continue;
+                }
+                if rebound_writes.iter().any(|write_path| {
+                    allow_path == *write_path || allow_path.starts_with(&format!("{write_path}/"))
+                }) {
+                    continue;
+                }
+                args.extend([
+                    "--ro-bind".to_string(),
+                    allow_path.clone(),
+                    allow_path.clone(),
+                ]);
+            }
+        } else {
+            // `:688-701`: a denied file stays readable when an allow path is
+            // the file or one of its directories.
+            let re_allowed = read_allow_paths.iter().any(|allow_path| {
+                path == *allow_path || path.starts_with(&format!("{allow_path}/"))
+            });
+            if !re_allowed {
+                args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), path]);
+            }
+        }
+    }
+    Ok(args)
 }
 
 /// Maps to CC `@anthropic-ai/sandbox-runtime` `NetworkRestrictionConfig` as
@@ -1946,6 +2297,266 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use std::path::Path;
+
+    /// Expected values from sandbox-runtime 0.0.44's own `isSymlinkOutsideBoundary`
+    /// and `globToRegex`, run under Node 24 and Bun (identical).
+    #[test]
+    fn node_posix_dirname_matches_node() {
+        // Node 24 `path.posix.dirname`.
+        for (path, dirname) in [
+            ("/a//b", "/a/"),
+            ("/a/./b", "/a/."),
+            ("/a/b/", "/a"),
+            ("/a", "/"),
+            ("a", "."),
+            ("/", "/"),
+            ("//a", "//"),
+            ("/a/b//", "/a"),
+            ("/a/b/c", "/a/b"),
+        ] {
+            assert_eq!(node_posix_dirname(path), dirname, "{path}");
+        }
+    }
+
+    #[test]
+    fn boundary_check_and_glob_regex_match_sandbox_runtime() {
+        for (original, resolved, outside) in [
+            ("/home/u/link", "/", true),
+            ("/home/u/link", "/usr", true),
+            ("/home/u/proj/link", "/home/u", true),
+            ("/home/u/link", "/home/u/link/real", false),
+            ("/home/u/link", "/home/u/link", false),
+            ("/home/u/link", "/srv/data", true),
+            ("/tmp/claude", "/private/tmp/claude", false),
+            ("/tmp/claude", "/private/tmp/claude/sub", false),
+            ("/tmp/claude", "/private/tmp", true),
+            ("/var/folders/x", "/private/var/folders/x", false),
+            ("/private/tmp/a", "/private/tmp/a", false),
+            ("/a/./b", "/a/b", false),
+            ("/a/b/", "/a/b", true),
+            ("/opt/x", "/opt/x/../y", true),
+            ("/home/u/a", "/home/u/ab", true),
+        ] {
+            assert_eq!(
+                is_symlink_outside_boundary(original, resolved),
+                outside,
+                "{original} -> {resolved}"
+            );
+        }
+        for (glob, regex) in [
+            ("/a/*.env", r"^/a/[^/]*\.env$"),
+            ("/a/**/b", r"^/a/(.*/)?b$"),
+            ("/a/**", r"^/a/.*$"),
+            ("/a/?x", r"^/a/[^/]x$"),
+            ("/a/b.c", r"^/a/b\.c$"),
+            ("/a/[ab]c", r"^/a/[ab]c$"),
+            ("/a/[ab", r"^/a/\[ab$"),
+            ("/a/x]y[z", r"^/a/x]y\[z$"),
+            ("/a/(x)|y+", r"^/a/\(x\)\|y\+$"),
+            ("/a/**/*.pem", r"^/a/(.*/)?[^/]*\.pem$"),
+            (r"/a/b\c*", r"^/a/b\\c[^/]*$"),
+            ("/a/{x,y}", r"^/a/\{x,y\}$"),
+        ] {
+            assert_eq!(glob_to_regex(glob), regex, "{glob}");
+        }
+    }
+
+    /// sandbox-runtime `removeTrailingGlobSuffix` and `expandGlobPattern`,
+    /// expected values from the module itself on the same tree (Node 24 and
+    /// Bun identical).
+    #[cfg(unix)]
+    #[test]
+    fn trailing_glob_suffix_and_glob_expansion_match_sandbox_runtime() {
+        for (pattern, stripped) in [
+            ("/a/**", "/a"),
+            ("/**", "/"),
+            ("/a/**/**", "/a/**"),
+            ("/a/b", "/a/b"),
+            ("/a/**/x", "/a/**/x"),
+            ("**", "**"),
+        ] {
+            assert_eq!(remove_trailing_glob_suffix(pattern), stripped, "{pattern}");
+        }
+        let root = std::env::temp_dir().join(format!(
+            "cometix-sandbox-expand-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("proj/sub/deep")).unwrap();
+        for file in [
+            "proj/a.env",
+            "proj/b.env",
+            "proj/b.txt",
+            "proj/sub/c.env",
+            "proj/sub/deep/d.env",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        let text = root.to_string_lossy().into_owned();
+        let expand = |pattern: &str| {
+            let mut paths = expand_glob_pattern(&format!("{text}{pattern}"), &root)
+                .into_iter()
+                .map(|path| path.replacen(&text, "<root>", 1))
+                .collect::<Vec<_>>();
+            paths.sort();
+            paths
+        };
+        assert_eq!(
+            expand("/proj/*.env"),
+            ["<root>/proj/a.env", "<root>/proj/b.env"]
+        );
+        assert_eq!(
+            expand("/proj/**/*.env"),
+            [
+                "<root>/proj/a.env",
+                "<root>/proj/b.env",
+                "<root>/proj/sub/c.env",
+                "<root>/proj/sub/deep/d.env"
+            ]
+        );
+        assert_eq!(
+            expand("/proj/sub/*"),
+            ["<root>/proj/sub/c.env", "<root>/proj/sub/deep"]
+        );
+        assert_eq!(
+            expand("/proj/[ab].env"),
+            ["<root>/proj/a.env", "<root>/proj/b.env"]
+        );
+        assert!(expand("/missing/*.env").is_empty());
+        assert!(expand_glob_pattern("/*", &root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// sandbox-runtime `linux-sandbox-utils.js:624-702`: a denied directory
+    /// becomes a tmpfs; only read paths inside it are bound back (an allowed
+    /// parent does not reopen a denied child); a trailing `/**` is dropped and
+    /// other globs expand to existing files; write paths under the tmpfs are
+    /// restored, and a read path they cover is not bound again; a denied file
+    /// inside an allowed directory stays readable.
+    #[cfg(unix)]
+    #[test]
+    fn linux_read_rules_rebind_only_inside_the_denied_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "cometix-sandbox-linux-read-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        for dir in ["home/proj/secrets", "home/work/sub", "home/notes"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in ["home/proj/a.env", "home/notes/secret.txt"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        let at = |path: &str| root.join(path).to_string_lossy().into_owned();
+        let read_args = |deny_read: &[String], allow_read: &[String], writes: &[String]| {
+            let mut config = SandboxRuntimeConfig::default();
+            config.filesystem.deny_read = deny_read.to_vec();
+            config.filesystem.allow_read = allow_read.to_vec();
+            // The host's own `/etc/ssh/ssh_config.d` deny (`:645-649`), when
+            // present, is not part of these cases.
+            let args = linux_read_args(&config, &root, writes).unwrap();
+            let mut kept = Vec::new();
+            let mut index = 0;
+            while index < args.len() {
+                if args[index] == "--tmpfs"
+                    && args
+                        .get(index + 1)
+                        .is_some_and(|path| path.starts_with("/etc/ssh"))
+                {
+                    index += 2;
+                    continue;
+                }
+                kept.push(args[index].clone());
+                index += 1;
+            }
+            kept
+        };
+        let pair = |flag: &str, path: String| vec![flag.to_owned(), path.clone(), path];
+
+        // An allowed parent of a denied directory binds nothing back.
+        let args = read_args(&[at("home/proj/secrets")], &[at("home/proj")], &[]);
+        assert_eq!(args, vec!["--tmpfs".to_owned(), at("home/proj/secrets")]);
+
+        // `/**` is dropped; `*.env` expands to the file that exists.
+        let args = read_args(
+            &[at("home")],
+            &[
+                format!("{}/**", at("home/proj")),
+                format!("{}/*.env", at("home/proj")),
+            ],
+            &[],
+        );
+        let mut expected = vec!["--tmpfs".to_owned(), at("home")];
+        expected.extend(pair("--ro-bind", at("home/proj")));
+        expected.extend(pair("--ro-bind", at("home/proj/a.env")));
+        assert_eq!(args, expected);
+
+        // A write path under the tmpfs is restored and covers its read path.
+        let args = read_args(&[at("home")], &[at("home/work/sub")], &[at("home/work")]);
+        let mut expected = vec!["--tmpfs".to_owned(), at("home")];
+        expected.extend(pair("--bind", at("home/work")));
+        assert_eq!(args, expected);
+
+        // A denied file inside an allowed directory stays readable.
+        assert!(read_args(&[at("home/notes/secret.txt")], &[at("home/notes")], &[]).is_empty());
+        assert_eq!(
+            read_args(&[at("home/notes/secret.txt")], &[], &[]),
+            vec![
+                "--ro-bind".to_owned(),
+                "/dev/null".to_owned(),
+                at("home/notes/secret.txt")
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// sandbox-runtime `normalizePathForSandbox` (expected values from the
+    /// module itself on the same tree, Node 24 and Bun identical): a link
+    /// whose target leaves the written path's tree (to `/`, or to a sibling)
+    /// is kept as written instead of resolved; a glob keeps its wildcards, with
+    /// the base directory resolved only under the same rule; on macOS the
+    /// `/var` → `/private/var` alias is the resolution that is taken.
+    #[cfg(unix)]
+    #[test]
+    fn allow_paths_keep_a_link_that_escapes_its_boundary() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "cometix-sandbox-allow-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("inner")).unwrap();
+        symlink("/", root.join("to-root")).unwrap();
+        symlink(real.join("inner"), real.join("inner-link")).unwrap();
+        symlink(&real, root.join("real-link")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+
+        let escaping = text(&root.join("to-root"));
+        assert_eq!(normalize_path_for_sandbox(&escaping, &root), escaping);
+        assert_eq!(
+            normalize_path_for_sandbox(&text(&root.join("real/inner-link")), &root),
+            text(&root.join("real/inner-link"))
+        );
+        assert_eq!(
+            normalize_path_for_sandbox("real", &root),
+            text(&root.join("real"))
+        );
+        // Through `real-link` the resolution leaves the original tree, so the
+        // glob keeps its written base.
+        let glob = format!("{}/*.env", text(&root.join("real-link")));
+        assert_eq!(normalize_path_for_sandbox(&glob, &root), glob);
+        let glob = format!("{}/*.env", text(&root.join("real")));
+        assert_eq!(normalize_path_for_sandbox(&glob, &root), glob);
+        #[cfg(target_os = "macos")]
+        if let Some(written) = text(&root).strip_prefix("/private") {
+            assert_eq!(
+                normalize_path_for_sandbox(&format!("{written}/real"), &root),
+                text(&root.join("real"))
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     struct CwdGuard {
         old: PathBuf,

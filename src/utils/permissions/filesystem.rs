@@ -1018,20 +1018,15 @@ pub fn is_project_dir_path(path: impl AsRef<Path>) -> bool {
     path == directory || path.starts_with(directory)
 }
 
+/// CC `filesystem.ts:276`, `:287`, `:419`: `normalize(absolutePath)`, Node
+/// `path.normalize` — `..` segments resolve lexically and nothing is read
+/// from disk. Resolving links here would grant the session-memory,
+/// project-dir and scratchpad exemptions to an outside path reached through
+/// a link into them, and on Windows std `canonicalize`'s `\\?\` would never
+/// match the literal directory.
 fn normalize_internal_path(path: impl AsRef<Path>) -> PathBuf {
-    path.as_ref().canonicalize().unwrap_or_else(|_| {
-        let mut normalized = PathBuf::new();
-        for component in path.as_ref().components() {
-            match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    normalized.pop();
-                }
-                other => normalized.push(other.as_os_str()),
-            }
-        }
-        normalized
-    })
+    use crate::utils::fs_operations::path::SugarPath;
+    path.as_ref().normalize().into_owned()
 }
 
 /// `process.getuid?.() ?? 0`.
@@ -1560,6 +1555,30 @@ mod tests {
     use super::*;
     use crate::types::permissions::PermissionRuleValue;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `filesystem.ts:276`, `:287`: `normalize(absolutePath)` before the
+    /// prefix check. `..` resolves lexically, and a link from outside into the
+    /// project directory does not make the outside path an internal one.
+    #[cfg(unix)]
+    #[test]
+    fn internal_directory_exemptions_compare_lexically_like_official() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let project_dir = crate::utils::session_storage::get_project_dir(
+            &crate::utils::cwd::get_cwd().display().to_string(),
+        );
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let outside = std::env::temp_dir().join(format!(
+            "cometix-internal-link-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&project_dir, outside.join("link")).unwrap();
+
+        assert!(is_project_dir_path(project_dir.join("a/../session.jsonl")));
+        assert!(!is_project_dir_path(project_dir.join("../escape.jsonl")));
+        assert!(!is_project_dir_path(outside.join("link/session.jsonl")));
+        let _ = std::fs::remove_dir_all(&outside);
+    }
 
     /// CC `filesystem.ts:331-346` and `:376-378`: the per-user directory
     /// under the resolved `CLAUDE_CODE_TMPDIR`, and the project directory

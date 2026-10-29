@@ -836,37 +836,48 @@ pub fn configure_teammate_from_cli(argv: &[String]) -> Result<(), String> {
 fn load_settings_from_flag(settings_value: &str) -> Result<(), String> {
     use sha2::Digest;
 
-    let trimmed = settings_value.trim();
+    use crate::utils::string_utils::JsTrim;
+
+    let trimmed = settings_value.js_trim();
     let path = if trimmed.starts_with('{') && trimmed.ends_with('}') {
         serde_json::from_str::<serde_json::Value>(trimmed)
             .map_err(|_| "Error: Invalid JSON provided to --settings".to_string())?;
+        // CC `tempfile.ts:24-30`: the hex SHA-256 cut to 16 characters
+        // (8 bytes). The path lands in the sandbox's write denies, and so in
+        // the Bash tool description.
         let digest = sha2::Sha256::digest(trimmed.as_bytes());
         let hash = digest
             .iter()
-            .take(16)
+            .take(8)
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         // CC `tempfile.ts:30` `join(tmpdir(), …)`.
         let path = crate::utils::node_os::tmpdir().join(format!("claude-settings-{hash}.json"));
+        // CC `main.tsx:761`: `Error processing settings: …`.
         std::fs::write(&path, trimmed)
-            .map_err(|error| format!("Error processing --settings: {error}"))?;
+            .map_err(|error| format!("Error processing settings: {error}"))?;
         path
     } else {
-        let path = std::path::PathBuf::from(trimmed);
-        let resolved = if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir().unwrap_or_default().join(path)
-        };
+        // CC `main.tsx:734-752`: `safeResolvePath(getFsImplementation(),
+        // settingsFile)` on the value as given (not the trimmed text), then a
+        // read to validate. Its Node-semantics realpath keeps Windows paths
+        // free of the `\\?\` prefix std `canonicalize` adds, which the
+        // flagSettings rule root (the file's directory) is compared against
+        // literally; UNC paths are left alone before any filesystem access.
+        let resolved = crate::utils::fs_operations::safe_resolve_path(
+            crate::utils::fs_operations::get_fs_implementation().as_ref(),
+            std::path::Path::new(settings_value),
+        )
+        .resolved_path;
         match std::fs::read_to_string(&resolved) {
-            Ok(_) => resolved.canonicalize().unwrap_or(resolved),
+            Ok(_) => resolved,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(format!(
                     "Error: Settings file not found: {}",
                     resolved.display()
                 ));
             }
-            Err(error) => return Err(format!("Error processing --settings: {error}")),
+            Err(error) => return Err(format!("Error processing settings: {error}")),
         }
     };
     bootstrap::state::set_flag_settings_path(Some(path));
@@ -1917,6 +1928,47 @@ mod tests {
         std::iter::once("cometix".to_string())
             .chain(args.iter().map(|arg| arg.to_string()))
             .collect()
+    }
+
+    /// CC `main.tsx:734-752`: a `--settings` file path goes through
+    /// `safeResolvePath`, the Node-semantics realpath (no Windows `\\?\`), as
+    /// given; a missing file names the path it tried.
+    #[test]
+    fn settings_flag_file_path_resolves_like_safe_resolve_path() {
+        use crate::utils::fs_operations::FsOperations as _;
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let previous = bootstrap::state::get_flag_settings_path();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-settings-flag-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("settings.json");
+        fs::write(&file, "{}").unwrap();
+
+        load_settings_from_flag(&file.to_string_lossy()).unwrap();
+        let expected = crate::utils::fs_operations::NodeFsOperations
+            .realpath_sync(&file)
+            .unwrap();
+        assert_eq!(bootstrap::state::get_flag_settings_path(), Some(expected));
+
+        let missing = root.join("missing.json");
+        assert_eq!(
+            load_settings_from_flag(&missing.to_string_lossy()).unwrap_err(),
+            format!("Error: Settings file not found: {}", missing.display())
+        );
+
+        // Inline JSON: CC `tempfile.ts:24-30` names the file after the first
+        // 16 hex characters of its SHA-256 (Node:
+        // `createHash('sha256').update('{"a":1}').digest('hex').slice(0, 16)`).
+        load_settings_from_flag(r#"  {"a":1} "#).unwrap();
+        assert_eq!(
+            bootstrap::state::get_flag_settings_path(),
+            Some(crate::utils::node_os::tmpdir().join("claude-settings-015abd7f5cc57a2d.json"))
+        );
+
+        bootstrap::state::set_flag_settings_path(previous);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Moves the process into `root` for one `Main` test and moves it back

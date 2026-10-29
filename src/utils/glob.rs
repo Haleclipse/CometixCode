@@ -267,7 +267,11 @@ pub fn glob(
         }
         symlink_spelling = target;
     }
-    if let Ok(target) = std::fs::canonicalize(&search_dir) {
+    // The Node-semantics realpath: no Windows `\\?\` (which the rule roots
+    // never carry) and NFC like the rest of the path model.
+    if let Ok(target) =
+        crate::utils::fs_operations::get_fs_implementation().realpath_sync(&search_dir)
+    {
         physical_search_dirs.insert(target);
     }
     for physical_search_dir in physical_search_dirs {

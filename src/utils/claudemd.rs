@@ -371,10 +371,37 @@ pub fn discover_claude_md_files_with_external_policy(
     files
 }
 
-/// Maps to: CC `utils/claudemd.ts` `pathInOriginalCwd`.
+/// Maps to: CC `utils/claudemd.ts:245-247` `pathInOriginalCwd`:
+/// `pathInWorkingPath(path, getOriginalCwd())`, a literal comparison that
+/// never touches the filesystem. An `@include` path comes from repository
+/// content, so it must not be resolved (on Windows `//host/share/x.md` would
+/// reach out over SMB) before the external-include approval decides on it.
+///
+/// DEVIATION(SECURITY): CC stops at the literal answer, so a link inside the
+/// repository (`link -> ~`, then `@./link/.ssh/id_rsa`) loads a file outside
+/// the project with no external-include approval. A path that is literally
+/// inside is also resolved here (`safe_resolve_path`, which leaves UNC paths
+/// alone) and counts as inside only if its target is too. A path literally
+/// outside is still decided without any filesystem access. Listed under
+/// PORTING Honest seams.
 fn path_in_original_cwd(path: &Path) -> bool {
-    let cwd = crate::bootstrap::state::get_original_cwd();
-    is_path_inside(path, &cwd)
+    let original_cwd = crate::bootstrap::state::get_original_cwd();
+    let original_cwd = original_cwd.to_string_lossy();
+    if !crate::utils::permissions::filesystem::path_in_working_path(
+        &path.to_string_lossy(),
+        &original_cwd,
+    ) {
+        return false;
+    }
+    let resolved = crate::utils::fs_operations::safe_resolve_path(
+        crate::utils::fs_operations::get_fs_implementation().as_ref(),
+        path,
+    );
+    !resolved.is_canonical
+        || crate::utils::permissions::filesystem::path_in_working_path(
+            &resolved.resolved_path.to_string_lossy(),
+            &original_cwd,
+        )
 }
 
 /// Maps to: CC `utils/claudemd.ts` `getExternalClaudeMdIncludes`.
@@ -1308,7 +1335,8 @@ fn process_memory_file_with_kind(
     // Resolve includes relative to the symlink target, matching CC's early
     // `safeResolvePath(...).resolvedPath` policy.
     for include in extract_include_paths(&content, &resolved_path) {
-        if include_external || is_path_inside(&include, cwd) {
+        // CC `:667`: `isExternal = !pathInOriginalCwd(resolvedIncludePath)`.
+        if include_external || path_in_original_cwd(&include) {
             process_memory_file_with_kind(
                 &include,
                 source,
@@ -1849,6 +1877,57 @@ mod tests {
         );
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, normalize_for_dedup(&real));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn include_containment_is_literal_then_checks_the_link_target() {
+        // CC `claudemd.ts:245-247,667`: `pathInWorkingPath(include,
+        // getOriginalCwd())` decides a literally outside include without
+        // touching it: external, skipped unless external includes are allowed.
+        // DEVIATION(SECURITY): a literally inside include whose link leads out
+        // of the project is external too; a link that stays inside is not.
+        use std::os::unix::fs::symlink;
+
+        let _env = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let root = temp_dir("include-literal");
+        let project = root.join("project");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(project.join("docs")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("inc.md"), "through the link").unwrap();
+        std::fs::write(outside.join("other.md"), "external").unwrap();
+        std::fs::write(project.join("docs/inside.md"), "inside link").unwrap();
+        symlink(&outside, project.join("link")).unwrap();
+        symlink(project.join("docs"), project.join("docs-link")).unwrap();
+        std::fs::write(
+            project.join("CLAUDE.md"),
+            "@./link/inc.md\n@../outside/other.md\n@./docs-link/inside.md\n",
+        )
+        .unwrap();
+        let project = project.canonicalize().unwrap();
+        let _pinned = crate::utils::test_env::PinnedProjectDir::at(&project);
+
+        let mut processed = HashSet::new();
+        let mut files = Vec::new();
+        process_memory_file(
+            &project.join("CLAUDE.md"),
+            ClaudeMdSource::Project,
+            false,
+            0,
+            None,
+            &project,
+            &mut processed,
+            &mut files,
+        );
+        let contents = files
+            .iter()
+            .map(|file| file.content.as_str())
+            .collect::<Vec<_>>();
+        assert!(!contents.contains(&"through the link"), "{contents:?}");
+        assert!(!contents.contains(&"external"), "{contents:?}");
+        assert!(contents.contains(&"inside link"), "{contents:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 

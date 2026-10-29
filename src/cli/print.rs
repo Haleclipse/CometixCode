@@ -1116,9 +1116,11 @@ fn read_state_seed_from_control(
 ) -> Option<crate::utils::query_helpers::ReadFileStateEntry> {
     let raw_path = request.get("path")?.as_str()?;
     let observed_mtime = request.get("mtime")?.as_f64()?.floor() as u128;
-    // CC `print.ts:3025`: `expandPath(message.request.path)`.
+    // CC `print.ts:3025`: `expandPath(message.request.path)` and nothing more.
+    // The key must match what FileEdit and `getChangedFiles` look up (and the
+    // Read deny check run on it); a resolved spelling (a symlink target, or
+    // Windows' `\\?\` from std `canonicalize`) would miss both.
     let path = crate::utils::path::expand_path(raw_path, None).ok()?;
-    let path = std::fs::canonicalize(path).ok()?;
     let metadata = std::fs::metadata(&path).ok()?;
     let disk_mtime = metadata
         .modified()
@@ -3276,6 +3278,19 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(seed.content.as_deref(), Some("one\ntwo"));
+        // `expandPath` only: a path through a symlink keeps the link spelling.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, root.with_extension("link")).unwrap();
+            let linked = root.with_extension("link").join("seed.txt");
+            let seed_through_link = read_state_seed_from_control(&serde_json::json!({
+                "path": linked,
+                "mtime": mtime,
+            }))
+            .unwrap();
+            assert_eq!(seed_through_link.path, linked.to_string_lossy());
+            let _ = std::fs::remove_file(root.with_extension("link"));
+        }
         assert!(
             read_state_seed_from_control(&serde_json::json!({
                 "path": seed.path,
