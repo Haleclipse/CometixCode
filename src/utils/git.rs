@@ -92,15 +92,26 @@ fn resolve_canonical_root(git_root: &Path) -> Option<PathBuf> {
     let common_dir_value = read_small_trimmed(&worktree_git_dir.join("commondir"))?;
     let common_dir = resolve_from(&worktree_git_dir, Path::new(&common_dir_value));
 
-    if worktree_git_dir.parent().map(normalize_lexically)
-        != Some(normalize_lexically(&common_dir.join("worktrees")))
+    // CC `:156` and `:168` compare strings with `!==`; `PathBuf` equality is
+    // by component and would equate `c:\r` with `C:\r` on Windows.
+    let expected_parent = normalize_lexically(&common_dir.join("worktrees"));
+    if worktree_git_dir
+        .parent()
+        .map(normalize_lexically)
+        .is_none_or(|parent| parent.as_os_str() != expected_parent.as_os_str())
     {
         return None;
     }
     let backlink_value = read_small_trimmed(&worktree_git_dir.join("gitdir"))?;
-    let backlink = PathBuf::from(backlink_value).canonicalize().ok()?;
-    let expected = git_root.canonicalize().ok()?.join(".git");
-    if backlink != expected {
+    // CC `git.ts:165-168`: the JavaScript `realpathSync` from `fs` (no NFC),
+    // which resolves links but keeps each other component's spelling, on both
+    // sides of the comparison.
+    let backlink =
+        crate::utils::fs_operations::native::realpath_sync(Path::new(&backlink_value)).ok()?;
+    let expected = crate::utils::fs_operations::native::realpath_sync(git_root)
+        .ok()?
+        .join(".git");
+    if backlink.as_os_str() != expected.as_os_str() {
         return None;
     }
 

@@ -243,8 +243,11 @@ impl FsOperations for NodeFsOperations {
         super::native::readlink_sync(path)
             .map_err(|error| super::error::native(error, "readlink", path, None))
     }
+    /// CC `fsOperations.ts:523-525`: `fs.realpathSync(path).normalize('NFC')`.
     fn realpath_sync(&self, path: &Path) -> io::Result<PathBuf> {
+        use unicode_normalization::UnicodeNormalization as _;
         super::native::realpath_sync(path)
+            .map(|resolved| PathBuf::from(resolved.to_string_lossy().nfc().collect::<String>()))
             .map_err(|error| super::error::native(error, "realpath", path, None))
     }
     fn mkdir_sync(&self, path: &Path, mode: Option<u32>) -> io::Result<()> {

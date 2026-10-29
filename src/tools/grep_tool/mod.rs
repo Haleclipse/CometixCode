@@ -300,6 +300,13 @@ fn read_deny_globs(
         &search_root.display().to_string(),
         project_cwd,
     ));
+    // `paths_to_check` keeps the given spelling (Node's JavaScript
+    // `realpathSync`); add the volume's own spelling too, so a case variant of
+    // the search root still meets rule roots written the on-disk way.
+    if let Ok(target) = crate::utils::fs_operations::native::realpath(search_root) {
+        use unicode_normalization::UnicodeNormalization as _;
+        roots.insert(target.to_string_lossy().nfc().collect::<String>());
+    }
     for root in roots {
         normalized.extend(normalize_patterns_to_path(&patterns_by_root, &root));
     }
@@ -1026,6 +1033,44 @@ impl crate::tool::ToolCall for GrepTool {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// DEVIATION(SECURITY) in `read_deny_globs`: a case variant of the search
+    /// root on a case-insensitive volume still gets the rooted Read deny
+    /// normalized against it, through the on-disk spelling (the spelling-
+    /// keeping `realpath_sync` no longer supplies it).
+    #[cfg(unix)]
+    #[test]
+    fn read_deny_globs_follow_the_on_disk_spelling_of_a_case_variant_root() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp = std::env::temp_dir().join(format!(
+            "cometix-grep-case-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(temp.join("sub/secret")).unwrap();
+        let root = temp.canonicalize().unwrap();
+        let variant =
+            root.with_file_name(root.file_name().unwrap().to_string_lossy().to_uppercase());
+        if !variant.join("sub/secret").exists() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let _project = PinnedProjectDir::at(&root);
+        let mut context = crate::tool::ToolPermissionContext::default();
+        context.always_deny_rules.insert(
+            crate::types::permissions::PermissionRuleSource::Session,
+            vec![crate::types::permissions::PermissionRuleValue::new(
+                "Read",
+                Some("/sub/secret/**".to_string()),
+            )],
+        );
+        let variant_sub = variant.join("sub");
+        let globs = read_deny_globs(&context, &root, &variant_sub);
+        let expected = crate::utils::glob::ripgrep_read_deny_pattern("/secret/**", &variant_sub);
+        assert!(globs.contains(&expected), "{globs:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn grep_tool_schema_matches_official_input_shape() {

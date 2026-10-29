@@ -1,0 +1,285 @@
+{
+  "tree": [
+    {
+      "path": "Real",
+      "kind": "dir"
+    },
+    {
+      "path": "Real/Inside",
+      "kind": "dir"
+    },
+    {
+      "path": "Real/file.txt",
+      "kind": "file"
+    },
+    {
+      "path": "link",
+      "kind": "symlink",
+      "target": "Real"
+    },
+    {
+      "path": "abs",
+      "kind": "symlink",
+      "target": "<ROOT>/Real/Inside"
+    },
+    {
+      "path": "chain",
+      "kind": "symlink",
+      "target": "link/Inside"
+    },
+    {
+      "path": "Real/up",
+      "kind": "symlink",
+      "target": ".."
+    },
+    {
+      "path": "Real/Inside/rel",
+      "kind": "symlink",
+      "target": "../file.txt"
+    },
+    {
+      "path": "dangling",
+      "kind": "symlink",
+      "target": "missing"
+    },
+    {
+      "path": "loopA",
+      "kind": "symlink",
+      "target": "loopB"
+    },
+    {
+      "path": "loopB",
+      "kind": "symlink",
+      "target": "loopA"
+    },
+    {
+      "path": "Real/self",
+      "kind": "symlink",
+      "target": "."
+    },
+    {
+      "path": "absup",
+      "kind": "symlink",
+      "target": "abs/../file.txt"
+    },
+    {
+      "path": "fslash",
+      "kind": "symlink",
+      "target": "Real/file.txt/"
+    },
+    {
+      "path": "dirslash",
+      "kind": "symlink",
+      "target": "Real/"
+    },
+    {
+      "path": "absslash",
+      "kind": "symlink",
+      "target": "<ROOT>/Real/"
+    },
+    {
+      "path": "missup",
+      "kind": "symlink",
+      "target": "missing/../Real"
+    },
+    {
+      "path": "locked",
+      "kind": "dir"
+    },
+    {
+      "path": "locked/in",
+      "kind": "file"
+    },
+    {
+      "path": "lockedlink",
+      "kind": "symlink",
+      "target": "locked/in"
+    },
+    {
+      "path": "locked",
+      "kind": "mode",
+      "mode": 0
+    }
+  ],
+  "cases": [
+    {
+      "input": "Real",
+      "result": "<ROOT>/Real"
+    },
+    {
+      "input": "Real/Inside",
+      "result": "<ROOT>/Real/Inside"
+    },
+    {
+      "input": "Real/./Inside/",
+      "result": "<ROOT>/Real/Inside"
+    },
+    {
+      "input": "link",
+      "result": "<ROOT>/Real"
+    },
+    {
+      "input": "link/Inside",
+      "result": "<ROOT>/Real/Inside"
+    },
+    {
+      "input": "link/file.txt",
+      "result": "<ROOT>/Real/file.txt"
+    },
+    {
+      "input": "link/..",
+      "result": "<ROOT>"
+    },
+    {
+      "input": "abs",
+      "result": "<ROOT>/Real/Inside"
+    },
+    {
+      "input": "abs/..",
+      "result": "<ROOT>"
+    },
+    {
+      "input": "chain",
+      "result": "<ROOT>/Real/Inside"
+    },
+    {
+      "input": "Real/up/link",
+      "result": "<ROOT>/Real"
+    },
+    {
+      "input": "Real/Inside/rel",
+      "result": "<ROOT>/Real/file.txt"
+    },
+    {
+      "input": "real/inside",
+      "caseInsensitiveOnly": true,
+      "result": "<ROOT>/real/inside"
+    },
+    {
+      "input": "LINK/inside",
+      "caseInsensitiveOnly": true,
+      "result": "<ROOT>/Real/inside"
+    },
+    {
+      "input": "Real/INSIDE/rel",
+      "caseInsensitiveOnly": true,
+      "result": "<ROOT>/Real/file.txt"
+    },
+    {
+      "input": "dangling",
+      "error": {
+        "code": "ENOENT",
+        "syscall": "stat",
+        "path": "<ROOT>/dangling"
+      }
+    },
+    {
+      "input": "loopA",
+      "error": {
+        "code": "ELOOP",
+        "syscall": "stat",
+        "path": "<ROOT>/loopA"
+      }
+    },
+    {
+      "input": "missing/x",
+      "error": {
+        "code": "ENOENT",
+        "syscall": "lstat",
+        "path": "<ROOT>/missing"
+      }
+    },
+    {
+      "input": "Real/missing",
+      "error": {
+        "code": "ENOENT",
+        "syscall": "lstat",
+        "path": "<ROOT>/Real/missing"
+      }
+    },
+    {
+      "input": "Real/file.txt/x",
+      "error": {
+        "code": "ENOTDIR",
+        "syscall": "lstat",
+        "path": "<ROOT>/Real/file.txt/x"
+      }
+    },
+    {
+      "input": "Real/self/self/file.txt",
+      "result": "<ROOT>/Real/file.txt"
+    },
+    {
+      "input": "absup",
+      "error": {
+        "code": "ENOENT",
+        "syscall": "lstat",
+        "path": "<ROOT>/file.txt"
+      }
+    },
+    {
+      "input": "fslash",
+      "error": {
+        "code": "ENOTDIR",
+        "syscall": "stat",
+        "path": "<ROOT>/fslash"
+      }
+    },
+    {
+      "input": "dirslash",
+      "result": "<ROOT>/Real"
+    },
+    {
+      "input": "absslash",
+      "result": "<ROOT>/Real"
+    },
+    {
+      "input": "missup",
+      "error": {
+        "code": "ENOENT",
+        "syscall": "stat",
+        "path": "<ROOT>/missup"
+      }
+    },
+    {
+      "input": "link/../link/./Inside//",
+      "result": "<ROOT>/Real/Inside"
+    },
+    {
+      "input": "locked/in",
+      "skipAsRoot": true,
+      "error": {
+        "code": "EACCES",
+        "syscall": "lstat",
+        "path": "<ROOT>/locked/in"
+      }
+    },
+    {
+      "input": "lockedlink",
+      "skipAsRoot": true,
+      "error": {
+        "code": "EACCES",
+        "syscall": "stat",
+        "path": "<ROOT>/lockedlink"
+      }
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "error": {
+        "code": "ENAMETOOLONG",
+        "syscall": "lstat",
+        "path": "<ROOT>/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "input": "/",
+      "absolute": true,
+      "result": "/"
+    },
+    {
+      "input": "//",
+      "absolute": true,
+      "result": "/"
+    }
+  ]
+}

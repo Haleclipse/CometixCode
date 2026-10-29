@@ -1009,13 +1009,13 @@ pub fn build_trust_dialog_risk_snapshot() -> TrustDialogRiskSnapshot {
     // other accept is saved and then covers every directory below it through
     // the trust parent walk. With a symlinked home or `HOME=/home/u/`, CC's
     // string test misses the home directory and saves trust for all of it.
-    // Both sides are compared as Node-semantics realpaths instead (no Windows
+    // Both sides are compared as on-disk realpaths instead (`fs/promises`
+    // `realpath`: links resolved and the volume's own spelling, so a case
+    // variant, a short name or a mapped drive meets its long form; no Windows
     // `\\?\`, no trailing separator), which can only find the home directory
     // where CC does not. Listed under PORTING Honest seams.
     let resolve = |path: std::path::PathBuf| {
-        crate::utils::fs_operations::get_fs_implementation()
-            .realpath_sync(&path)
-            .unwrap_or(path)
+        crate::utils::fs_operations::native::realpath(&path).unwrap_or(path)
     };
     let is_home_dir =
         resolve(crate::utils::node_os::homedir()) == resolve(crate::utils::cwd::get_cwd());
@@ -1274,11 +1274,18 @@ mod tests {
         let real_home = real_home.canonicalize().unwrap();
         let _cwd = crate::utils::test_env::PinnedProjectDir::at(&real_home);
 
-        for home in [
+        let mut homes = vec![
             root.join("home-link").to_string_lossy().into_owned(),
             format!("{}/", real_home.display()),
             real_home.display().to_string(),
-        ] {
+        ];
+        // A case variant on a case-insensitive volume is the same directory;
+        // the spelling-keeping `realpath_sync` would not see that.
+        let case_variant = real_home.with_file_name("REAL-HOME");
+        if case_variant.exists() {
+            homes.push(case_variant.display().to_string());
+        }
+        for home in homes {
             let _home = EnvVarGuard::set("HOME", &home);
             assert!(build_trust_dialog_risk_snapshot().is_home_dir, "{home}");
         }

@@ -206,6 +206,140 @@ fn realpath_matches_official_lexical_dotdot_before_symlink_resolution() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Node 24's JavaScript `fs.realpathSync` over the tree and inputs in
+/// `tests/fixtures/oracles/realpath-sync-node-24/cases.json` (generator
+/// `generators/r4b_realpath_oracle.mjs`): links are replaced, every other
+/// component keeps its given spelling, and errors name the failing step.
+#[cfg(unix)]
+#[test]
+fn realpath_sync_matches_node_javascript_walk() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/oracles/realpath-sync-node-24/cases.json"
+    ))
+    .unwrap();
+    let temp = std::env::temp_dir().join(format!("r4b-realpath-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp).unwrap();
+    // The generator's root is realpath'd too.
+    let root = std::fs::canonicalize(&temp).unwrap();
+    let root_text = root.to_string_lossy().into_owned();
+    use std::os::unix::fs::PermissionsExt as _;
+    let tree = fixture["tree"].as_array().unwrap();
+    let modes = || {
+        tree.iter()
+            .filter(|entry| entry["kind"] == "mode")
+            .map(|entry| root.join(entry["path"].as_str().unwrap()))
+    };
+    for entry in tree {
+        let full = root.join(entry["path"].as_str().unwrap());
+        match entry["kind"].as_str().unwrap() {
+            "dir" => std::fs::create_dir(&full).unwrap(),
+            "file" => std::fs::write(&full, "x").unwrap(),
+            "symlink" => std::os::unix::fs::symlink(
+                entry["target"]
+                    .as_str()
+                    .unwrap()
+                    .replace("<ROOT>", &root_text),
+                &full,
+            )
+            .unwrap(),
+            _ => {}
+        }
+    }
+    /// Restores the modes and removes the tree even when an assertion fails.
+    struct Cleanup(PathBuf, Vec<PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for path in &self.1 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone(), modes().collect());
+    for entry in tree.iter().filter(|entry| entry["kind"] == "mode") {
+        let mode = entry["mode"].as_u64().unwrap() as u32;
+        let full = root.join(entry["path"].as_str().unwrap());
+        std::fs::set_permissions(full, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let case_insensitive = root.join("REAL").exists();
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let placeholder = |path: &Path| path.to_string_lossy().replace(&root_text, "<ROOT>");
+    let mut checked = 0;
+    for case in fixture["cases"].as_array().unwrap() {
+        if case["caseInsensitiveOnly"].as_bool() == Some(true) && !case_insensitive
+            || case["skipAsRoot"].as_bool() == Some(true) && is_root
+        {
+            continue;
+        }
+        let input = case["input"].as_str().unwrap();
+        let input_path = if case["absolute"].as_bool() == Some(true) {
+            input.to_string()
+        } else {
+            format!("{root_text}/{input}")
+        };
+        match native::realpath_sync(Path::new(&input_path)) {
+            Ok(result) => assert_eq!(
+                Some(placeholder(&result).as_str()),
+                case["result"].as_str(),
+                "{input}"
+            ),
+            Err(error) => {
+                let fs_error = error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<FsError>())
+                    .unwrap_or_else(|| panic!("{input}: {error}"));
+                let expected = &case["error"];
+                assert_eq!(Some(fs_error.code), expected["code"].as_str(), "{input}");
+                assert_eq!(fs_error.syscall, expected["syscall"].as_str(), "{input}");
+                assert_eq!(
+                    fs_error.path.as_deref().map(placeholder).as_deref(),
+                    expected["path"].as_str(),
+                    "{input}"
+                );
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked >= 27);
+}
+
+/// DEVIATION(SECURITY) in `realpath_sync`: after a link to a FIFO or socket,
+/// Node 24's walk returns the rest of the path unresolved (measured:
+/// `fifochain -> link/fifo` gives `<root>/link/fifo`, `fifolink/x` gives
+/// `<root>/Real/fifo/x`, `sockchain -> link/sock` gives `<root>/link/sock`).
+/// This walk resolves `link` and reports the non-directory.
+#[cfg(unix)]
+#[test]
+fn realpath_sync_keeps_resolving_past_a_link_to_a_fifo_or_socket() {
+    // A short root: Unix socket paths are limited to about 104 bytes.
+    let temp = Path::new("/tmp").join(format!(
+        "r4b-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(temp.join("Real")).unwrap();
+    let root = std::fs::canonicalize(&temp).unwrap();
+    let fifo =
+        std::ffi::CString::new(root.join("Real/fifo").as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("Real/sock")).unwrap();
+    std::os::unix::fs::symlink("Real", root.join("link")).unwrap();
+    std::os::unix::fs::symlink("link/fifo", root.join("fifochain")).unwrap();
+    std::os::unix::fs::symlink("Real/fifo", root.join("fifolink")).unwrap();
+    std::os::unix::fs::symlink("link/sock", root.join("sockchain")).unwrap();
+
+    assert_eq!(
+        native::realpath_sync(&root.join("fifochain")).unwrap(),
+        root.join("Real/fifo")
+    );
+    assert_eq!(
+        native::realpath_sync(&root.join("sockchain")).unwrap(),
+        root.join("Real/sock")
+    );
+    let error = native::realpath_sync(&root.join("fifolink/x")).unwrap_err();
+    assert_eq!(crate::utils::errors::io_errno_code(&error), Some("ENOTDIR"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_permission_candidates_matches_official_ordinary_files_are_safe() {

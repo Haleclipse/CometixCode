@@ -14,7 +14,6 @@ use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 use crate::utils::permissions::permission_result::{PermissionDecisionReason, PermissionResult};
 use crate::utils::process_env::JsTruthy;
 use crate::utils::settings::constants::SettingSource;
-use ignore::Match;
 use ignore::gitignore::GitignoreBuilder;
 use indexmap::IndexMap;
 use regex::Regex;
@@ -382,6 +381,25 @@ pub fn normalize_patterns_to_path(
 /// The first read happens here, through [`expand_permission_path`]; `cwd`
 /// stands for the second. Callers pass `utils::cwd::get_cwd()` read in the
 /// same synchronous call, so both reads see one directory.
+///
+/// npm `ignore` (7.0.5) matches case-insensitively by default (`ignorecase`,
+/// a non-Unicode `i` RegExp): the matcher folds ASCII and
+/// [`js_ignore_case_fold_non_ascii`] folds the rest the way that RegExp does.
+/// Known gaps against node-ignore's own pattern translation: a class with
+/// non-ASCII members never matches (globset compiles a byte regex), a
+/// descending range drops the whole pattern instead of just that range
+/// (node-ignore `sanitizeRange`), and `[!…]`/`\d` follow gitignore, not
+/// node-ignore. Listed under PORTING Honest seams.
+///
+/// DEVIATION(SECURITY): deny and ask rules are also tried against the path's
+/// on-disk spelling ([`on_disk_spelling`]: links resolved, the volume's own
+/// case, short and mapped names expanded). CC's candidates keep the given
+/// spelling (Node's JavaScript `fs.realpathSync` only replaces links) and the
+/// rule-relative path comes from a case-sensitive `relative`, so on a
+/// case-insensitive volume `/users/x/proj/.env` escapes `Read(./.env)` rooted
+/// at `/Users/x/proj`. UNC paths are never resolved (CC does no I/O on them
+/// before approval), the lookup happens only when rules exist, and allow rules
+/// keep CC's matching. Listed under PORTING Honest seams.
 pub(crate) fn matching_rule_for_input(
     path: &str,
     context: &ToolPermissionContext,
@@ -390,34 +408,138 @@ pub(crate) fn matching_rule_for_input(
     cwd: &Path,
 ) -> Option<PermissionRule> {
     let absolute_path = expand_permission_path(path);
+    let wants_disk_spelling =
+        matches!(behavior, PermissionBehavior::Deny | PermissionBehavior::Ask);
+    let mut disk_spelling: Option<Option<String>> = None;
     for (root, pattern_map) in get_patterns_by_root(context, tool_type, behavior) {
+        // CC gives all adjusted patterns to one `ignore()` (`:989`) for the
+        // decision; `ig.test` reports the first positive pattern that matches
+        // (node-ignore `RuleManager.test`), which is then looked up as
+        // `patternMap.get(p + '/**') ?? patternMap.get(p)` (`:1007-1010`).
         let mut builder = GitignoreBuilder::new(".");
+        let _ = builder.case_insensitive(true);
+        let mut singles = Vec::new();
         for pattern in pattern_map.keys() {
             let adjusted = pattern.strip_suffix("/**").unwrap_or(pattern);
-            if builder.add_line(None, adjusted).is_err() {
+            let folded = js_ignore_case_fold_non_ascii(adjusted);
+            // A fold that breaks a non-ASCII character range falls back to
+            // the pattern as written rather than dropping the rule.
+            let Some((line, single)) = [folded.as_ref(), adjusted]
+                .into_iter()
+                .find_map(|line| single_pattern_matcher(line).map(|single| (line, single)))
+            else {
                 continue;
+            };
+            if builder.add_line(None, line).is_ok() {
+                singles.push((adjusted, single));
             }
         }
         let Ok(matcher) = builder.build() else {
             continue;
         };
         let match_root = root.unwrap_or_else(|| cwd.display().to_string());
-        let relative = relative_path_string(&match_root, &absolute_path);
-        if relative.is_empty() || relative == ".." || relative.starts_with("../") {
-            continue;
-        }
-        let Match::Ignore(glob) = matcher.matched_path_or_any_parents(&relative, false) else {
-            continue;
+        let disk = if wants_disk_spelling {
+            disk_spelling
+                .get_or_insert_with(|| on_disk_spelling(&absolute_path))
+                .as_deref()
+        } else {
+            None
         };
-        let original = glob.original();
-        if let Some(rule) = pattern_map.get(&format!("{original}/**")) {
-            return Some(rule.clone());
-        }
-        if let Some(rule) = pattern_map.get(original) {
-            return Some(rule.clone());
+        for spelling in std::iter::once(absolute_path.as_str()).chain(disk) {
+            let relative = relative_path_string(&match_root, spelling);
+            if relative.is_empty() || relative == ".." || relative.starts_with("../") {
+                continue;
+            }
+            let relative = js_ignore_case_fold_non_ascii(&relative);
+            if !matcher
+                .matched_path_or_any_parents(&*relative, false)
+                .is_ignore()
+            {
+                continue;
+            }
+            let reported = singles.iter().find(|(_, single)| {
+                single
+                    .matched_path_or_any_parents(&*relative, false)
+                    .is_ignore()
+            });
+            if let Some(rule) = reported.and_then(|(adjusted, _)| {
+                pattern_map
+                    .get(&format!("{adjusted}/**"))
+                    .or_else(|| pattern_map.get(*adjusted))
+            }) {
+                return Some(rule.clone());
+            }
         }
     }
     None
+}
+
+/// One adjusted permission pattern on its own, case-insensitive for ASCII;
+/// `None` when the `ignore` crate rejects it.
+fn single_pattern_matcher(line: &str) -> Option<ignore::gitignore::Gitignore> {
+    let mut builder = GitignoreBuilder::new(".");
+    let _ = builder.case_insensitive(true);
+    builder.add_line(None, line).ok()?;
+    builder.build().ok()
+}
+
+/// ECMAScript `Canonicalize` for a non-Unicode case-insensitive RegExp
+/// (ECMA-262 §22.2.2.7.3), which node-ignore compiles its patterns into
+/// (`i` flag, no `u`), applied to the non-ASCII characters of both the
+/// pattern and the path: each UTF-16 code unit is uppercased when that gives
+/// exactly one code unit, and never from outside ASCII into it. ASCII is left
+/// to the `ignore` crate's case-insensitive mode, which compiles to a byte
+/// regex and folds ASCII only, so character classes and ranges keep their
+/// member-wise meaning. Node 24 and Bun agree: `données`/`DONNÉES`,
+/// `секрет`/`СЕКРЕТ` and `µ`/`Μ` match; `ß`/`SS`, `ſ`/`s`, `ı`/`I` and astral
+/// letters do not. (The Kelvin sign meets `k` only through `expandPath`'s NFC.)
+fn js_ignore_case_fold_non_ascii(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(
+        text.chars()
+            .map(|ch| {
+                if ch.is_ascii() || ch.len_utf16() != 1 {
+                    return ch;
+                }
+                let mut upper = ch.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    (Some(up), None) if up.len_utf16() == 1 && !up.is_ascii() => up,
+                    _ => ch,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The volume's own spelling of `absolute_path` (`native::realpath`, NFC),
+/// for a path that does not exist yet that of its deepest existing ancestor
+/// plus the rest; `None` when it is spelled that way already, nothing on the
+/// way exists, or it is a UNC path (resolving one would reach the network
+/// before approval, which CC never does: `fsOperations.ts:142`). Rust-only,
+/// for the deny/ask matching in [`matching_rule_for_input`].
+fn on_disk_spelling(absolute_path: &str) -> Option<String> {
+    if absolute_path.starts_with("//") || absolute_path.starts_with("\\\\") {
+        return None;
+    }
+    let mut current = Path::new(absolute_path);
+    let mut rest = Vec::new();
+    let resolved = loop {
+        if let Ok(resolved) = crate::utils::fs_operations::native::realpath(current) {
+            break resolved;
+        }
+        rest.push(current.file_name()?);
+        current = current.parent()?;
+    };
+    // NFC applies to what realpath returned, as `fsOperations.ts:525` does;
+    // the part that does not exist yet stays as given.
+    let mut spelling = PathBuf::from(resolved.to_string_lossy().nfc().collect::<String>());
+    for part in rest.iter().rev() {
+        spelling.push(part);
+    }
+    let spelling = spelling.to_string_lossy().into_owned();
+    (spelling != absolute_path).then_some(spelling)
 }
 
 /// Maps to CC `pathInWorkingPath(path, workingPath)`.
@@ -1555,6 +1677,212 @@ mod tests {
     use super::*;
     use crate::types::permissions::PermissionRuleValue;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    fn session_deny(tool: &str, pattern: &str) -> ToolPermissionContext {
+        let mut context = ToolPermissionContext::default();
+        context.always_deny_rules.insert(
+            PermissionRuleSource::Session,
+            vec![PermissionRuleValue::new(tool, Some(pattern.to_string()))],
+        );
+        context
+    }
+
+    /// CC `filesystem.ts:989`: npm `ignore` 7.0.5 matches case-insensitively
+    /// by default (Node: `ignore().add(['secrets/**']).ignores('SECRETS/a.pem')`
+    /// is true), on every platform and whether or not the path exists.
+    #[test]
+    fn rule_matching_ignores_case_like_official_ignore_package() {
+        let cwd = PathBuf::from("/workspace/project");
+        let context = session_deny("Read", "secrets/**");
+        for path in [
+            "/workspace/project/SECRETS/key.pem",
+            "/workspace/project/Secrets/a/b",
+        ] {
+            assert!(
+                matching_rule_for_input(
+                    path,
+                    &context,
+                    FilePermissionType::Read,
+                    PermissionBehavior::Deny,
+                    &cwd,
+                )
+                .is_some(),
+                "{path}"
+            );
+        }
+    }
+
+    /// node-ignore's case-insensitive matching (`i` RegExp, no `u`) and the
+    /// pattern `ig.test` reports. The table is the output of
+    /// `tests/fixtures/oracles/generators/r4b_ignore_case_oracle.mjs` (Node
+    /// 24.12 and Bun print the same lines): rule patterns, path, the reported
+    /// pattern (`None` when not ignored). Three generator lines are left out,
+    /// the known gaps under PORTING Honest seams: `[à-ç]x`/`Áx` and
+    /// `[éa]x`/`Éx` (globset compiles a byte regex, so a class with non-ASCII
+    /// members never matches) and `[a-Zx]y`/`xy` (node-ignore's
+    /// `sanitizeRange` drops only the descending range; globset rejects the
+    /// whole pattern).
+    #[test]
+    fn rule_matching_folds_case_like_official_ignore_package() {
+        let cwd = PathBuf::from("/workspace/project");
+        let table: &[(&[&str], &str, Option<&str>)] = &[
+            (
+                &["donn\u{e9}es/**"],
+                "DONN\u{c9}ES/x",
+                Some("donn\u{e9}es/**"),
+            ),
+            (
+                &["\u{441}\u{435}\u{43a}\u{440}\u{435}\u{442}"],
+                "\u{421}\u{415}\u{41a}\u{420}\u{415}\u{422}/a",
+                Some("\u{441}\u{435}\u{43a}\u{440}\u{435}\u{442}"),
+            ),
+            (&["stra\u{df}e"], "STRASSE", None),
+            (&["stra\u{df}e"], "STRA\u{df}E", Some("stra\u{df}e")),
+            // The Kelvin sign NFC-normalizes to `K` in `expandPath`.
+            (&["k"], "\u{212a}", Some("k")),
+            // Unicode folding would equate these; JS `Canonicalize` does not.
+            (&["s"], "\u{17f}", None),
+            (&["\u{1c6}"], "\u{1c5}", Some("\u{1c6}")),
+            (&["\u{1c6}"], "\u{1c4}", Some("\u{1c6}")),
+            (&["\u{131}"], "I", None),
+            (&["i"], "\u{130}", None),
+            (&["secrets/**"], "SECRETS/a.pem", Some("secrets/**")),
+            (&["[a-c]x"], "Bx", Some("[a-c]x")),
+            (&["\u{e9}*"], "\u{c9}.txt", Some("\u{e9}*")),
+            (&["\\\u{c9}"], "\u{e9}", Some("\\\u{c9}")),
+            (&["\u{10428}"], "\u{10400}", None),
+            (&["\u{b5}"], "\u{39c}", Some("\u{b5}")),
+            (&["\u{ff}"], "\u{178}", Some("\u{ff}")),
+            // ASCII ranges fold member by member.
+            (&["[A-z]x"], "_x", Some("[A-z]x")),
+            (&["[0-z]x"], "_x", Some("[0-z]x")),
+            (&["[0-a]x"], "bx", Some("[0-a]x")),
+            (&["[Z-a]x"], "ax", Some("[Z-a]x")),
+            (&["[_-z]x"], "zx", Some("[_-z]x")),
+            (&["[a-~]x"], "_x", None),
+            (&["[a-Z]x"], "ax", None),
+            (&["[a-Zx]y"], "by", None),
+            // The first positive pattern that matches is the one reported.
+            (&["Foo", "foo"], "foo/x", Some("Foo")),
+            (&["foo", "Foo"], "FOO", Some("foo")),
+            // A trailing space stays part of the reported pattern.
+            (&["secret.txt "], "secret.txt", Some("secret.txt ")),
+        ];
+        for (patterns, path, reported) in table {
+            let mut context = ToolPermissionContext::default();
+            context.always_deny_rules.insert(
+                PermissionRuleSource::Session,
+                patterns
+                    .iter()
+                    .map(|pattern| PermissionRuleValue::new("Read", Some(pattern.to_string())))
+                    .collect(),
+            );
+            let rule = matching_rule_for_input(
+                &format!("/workspace/project/{path}"),
+                &context,
+                FilePermissionType::Read,
+                PermissionBehavior::Deny,
+                &cwd,
+            );
+            assert_eq!(
+                rule.and_then(|rule| rule.rule_value.rule_content)
+                    .as_deref(),
+                *reported,
+                "{patterns:?} vs {path}"
+            );
+        }
+    }
+
+    /// CC does no filesystem access on UNC paths before approval
+    /// (`fsOperations.ts:142`); the on-disk spelling must not either, or a
+    /// deny check on `\\host\share\x` would open an SMB connection first.
+    #[test]
+    fn on_disk_spelling_never_resolves_unc_paths() {
+        for path in [
+            "//host/share/x",
+            r"\\host\share\x",
+            r"\\?\C:\x",
+            r"\\.\pipe\x",
+        ] {
+            assert_eq!(on_disk_spelling(path), None, "{path}");
+        }
+    }
+
+    /// DEVIATION(SECURITY): CC computes the rule-relative path with a
+    /// case-sensitive `relative` (Node: `relative('/Users/x/proj',
+    /// '/users/x/proj/.env')` climbs out), so a case variant of the root
+    /// escapes the deny rule; deny and ask also try the on-disk spelling.
+    /// Allow keeps CC's matching.
+    #[cfg(unix)]
+    #[test]
+    fn deny_rules_also_match_the_on_disk_spelling_of_a_case_variant() {
+        let temp = std::env::temp_dir().join(format!(
+            "cometix-case-deny-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let root = temp.canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+        let name = root.file_name().unwrap().to_string_lossy().to_uppercase();
+        let variant = root.parent().unwrap().join(name);
+        if !variant.join(".env").exists() {
+            // Case-sensitive volume: the variant is another path.
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let variant_env = variant.join(".env").display().to_string();
+        for behavior in [PermissionBehavior::Deny, PermissionBehavior::Ask] {
+            let mut context = ToolPermissionContext::default();
+            let rules = vec![PermissionRuleValue::new("Read", Some(".env".to_string()))];
+            if behavior == PermissionBehavior::Deny {
+                context
+                    .always_deny_rules
+                    .insert(PermissionRuleSource::Session, rules);
+            } else {
+                context
+                    .always_ask_rules
+                    .insert(PermissionRuleSource::Session, rules);
+            }
+            assert!(
+                matching_rule_for_input(
+                    &variant_env,
+                    &context,
+                    FilePermissionType::Read,
+                    behavior,
+                    &root,
+                )
+                .is_some()
+            );
+        }
+        // A file that does not exist yet goes through its deepest existing
+        // ancestor.
+        assert!(
+            matching_rule_for_input(
+                &variant.join("new/.env").display().to_string(),
+                &session_deny("Edit", "new/.env"),
+                FilePermissionType::Edit,
+                PermissionBehavior::Deny,
+                &root,
+            )
+            .is_some()
+        );
+        let mut allow = ToolPermissionContext::default();
+        allow.always_allow_rules.insert(
+            PermissionRuleSource::Session,
+            vec![PermissionRuleValue::new("Read", Some(".env".to_string()))],
+        );
+        assert!(
+            matching_rule_for_input(
+                &variant_env,
+                &allow,
+                FilePermissionType::Read,
+                PermissionBehavior::Allow,
+                &root,
+            )
+            .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// CC `filesystem.ts:276`, `:287`: `normalize(absolutePath)` before the
     /// prefix check. `..` resolves lexically, and a link from outside into the

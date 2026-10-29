@@ -268,11 +268,19 @@ pub fn glob(
         symlink_spelling = target;
     }
     // The Node-semantics realpath: no Windows `\\?\` (which the rule roots
-    // never carry) and NFC like the rest of the path model.
+    // never carry) and NFC like the rest of the path model. Both the
+    // spelling-keeping walk and the volume's own spelling, so a case variant
+    // of the search dir still meets rule roots written either way.
     if let Ok(target) =
         crate::utils::fs_operations::get_fs_implementation().realpath_sync(&search_dir)
     {
         physical_search_dirs.insert(target);
+    }
+    if let Ok(target) = crate::utils::fs_operations::native::realpath(&search_dir) {
+        use unicode_normalization::UnicodeNormalization as _;
+        physical_search_dirs.insert(PathBuf::from(
+            target.to_string_lossy().nfc().collect::<String>(),
+        ));
     }
     for physical_search_dir in physical_search_dirs {
         if physical_search_dir != search_dir {
