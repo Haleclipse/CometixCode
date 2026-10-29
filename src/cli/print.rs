@@ -173,9 +173,9 @@ pub fn run(config: &CliConfig) -> i32 {
     let resume_seed = if input_format == "stream-json" {
         None
     } else {
-        match load_headless_resume(config) {
+        match load_headless_resume(config, &format) {
             Ok(seed) => seed,
-            Err(error) => return fail(&error),
+            Err(()) => return 1,
         }
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -237,56 +237,139 @@ pub fn run(config: &CliConfig) -> i32 {
     finish_outcome(&format, schema.is_some(), &outcome, started.elapsed())
 }
 
-/// The sessions come from the original cwd's project directory
-/// (`loadConversationForResume` → `sessionStorage.ts:2560-2561`), as in the
-/// interactive launch; the agent definitions are the session's, loaded from
-/// `getCwd()` at startup (`main.tsx:2948-2955`).
-fn load_headless_resume(config: &CliConfig) -> Result<Option<QueryEngineResumeSeed>, String> {
-    if config.from_pr.is_some() {
-        return Err("--from-pr is not yet supported in headless mode".to_string());
-    }
-    let project_path = crate::bootstrap::state::get_original_cwd()
-        .to_string_lossy()
-        .into_owned();
-    let target = if config.continue_session {
-        // CC `print.ts:4907-4985`: a `--continue` that finds no conversation
-        // falls through and the run starts a fresh session; only a thrown
-        // error ends it.
-        match crate::commands::resume::load_for_continue() {
-            Ok(target) => Some(target),
-            Err(crate::commands::resume::ResumeError::NoConversations) => None,
-            Err(error) => return Err(error.to_string()),
-        }
-    } else if let Some(resume) = config.resume.as_deref() {
-        Some(if resume.trim().is_empty() {
-            crate::commands::resume::load_for_continue().map_err(|error| error.to_string())?
-        } else {
-            crate::commands::resume::load_for_cli_resume(&project_path, resume)
-                .map_err(|error| error.to_string())?
-        })
-    } else {
-        None
-    };
-
-    // CC `main.tsx:2833` hands `setup()` only a valid UUID; an empty
-    // `--session-id` skipped the checks and switches nothing.
-    let custom_session_id = config
+/// Maps to: CC `cli/print.ts:4896-5194` `loadInitialMessages`, the
+/// `--continue` and `--resume` branches (teleport is not ported).
+///
+/// `Ok(None)` is a fresh session. `Err(())` means the run ends with exit code
+/// 1 after the failure was reported the way CC reports it: `emitLoadError`
+/// for `--resume`, only `logError` for `--continue`.
+///
+/// Sessions come from the original cwd's project directory
+/// (`sessionStorage.ts:2560-2561`), as in the interactive launch. Unlike the
+/// interactive `processResumedConversation`, print only switches the session,
+/// resets the file pointer and restores state and metadata: it does not enter
+/// the session's worktree, adopt its file or restore its cost.
+fn load_headless_resume(
+    config: &CliConfig,
+    output_format: &str,
+) -> Result<Option<QueryEngineResumeSeed>, ()> {
+    // `--from-pr` is read only by the interactive launch (`main.tsx:4572`);
+    // print ignores it.
+    //
+    // CC `setup.ts:82-84` with `main.tsx:2833`: a valid custom ID is the
+    // session's before anything loads.
+    if let Some(session_id) = config
         .session_id
         .as_ref()
-        .filter(|id| crate::utils::session_storage::validate_uuid(id));
-    let Some(target) = target else {
-        if let Some(session_id) = custom_session_id {
-            crate::bootstrap::state::switch_session(session_id.clone(), None);
+        .filter(|id| crate::utils::session_storage::validate_uuid(id))
+    {
+        crate::bootstrap::state::switch_session(session_id.clone(), None);
+    }
+
+    // CC `:4907-4985`: a `--continue` that finds nothing falls through; a
+    // thrown error is logged and ends the run.
+    if config.continue_session {
+        match crate::commands::resume::load_for_continue() {
+            Ok(target) => {
+                return resumed_seed(config, &target, true)
+                    .map(Some)
+                    .map_err(|error| {
+                        crate::utils::log::log_error(crate::utils::log::LogError::new(error));
+                    });
+            }
+            Err(crate::commands::resume::ResumeError::NoConversations) => {}
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                return Err(());
+            }
         }
+    }
+
+    // CC `:5025-5187`. `-r, --resume [value]` parses with `value => value ||
+    // true` (`main.tsx:1555-1558`), so a bare or empty value is `true`, which
+    // `parseSessionIdentifier` sees as `''`; Rust keeps it as `Some("")`.
+    let Some(resume) = config.resume.as_deref() else {
         return Ok(None);
     };
-    let loaded = crate::utils::session_restore::ResumeLoadResult::try_from(&target)?;
-    // CC `print.ts:4912` and `:5007` load through `loadConversationForResume`,
-    // which copies the plan under the resumed session's ID before anything
-    // else (`conversationRecovery.ts:540-546`). The SessionStart('resume')
-    // hooks of that loader are run by the QueryEngine here, so only the plan
-    // step is taken from it.
-    if let Some(session_id) = loaded.session_id.as_deref() {
+    let Some(parsed) = crate::utils::session_url::parse_session_identifier(resume) else {
+        let mut message = "Error: --resume requires a valid session ID when used with --print. Usage: claude -p --resume <session-id>".to_string();
+        if !resume.is_empty() {
+            message.push_str(&format!(
+                ". Session IDs must be in UUID format (e.g., 550e8400-e29b-41d4-a716-446655440000). Provided value \"{resume}\" is not a valid UUID"
+            ));
+        }
+        emit_load_error(&message, output_format);
+        return Err(());
+    };
+    let use_ccr_v2 = crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_USE_CCR_V2").as_deref(),
+    );
+    // CCR v2 hydration (`:5047-5060`) and Session Ingress hydration for URLs
+    // (`:5061-5070`) are not ported: the load below then finds nothing.
+    let target = if let Some(path) = parsed.jsonl_file.as_deref() {
+        Some(crate::commands::resume::load_for_jsonl_file(
+            std::path::Path::new(path),
+        ))
+    } else {
+        let project_path = crate::bootstrap::state::get_original_cwd()
+            .to_string_lossy()
+            .into_owned();
+        match crate::commands::resume::load_for_cli_resume(&project_path, &parsed.session_id) {
+            Ok(target) => Some(target),
+            Err(
+                crate::commands::resume::ResumeError::NoConversations
+                | crate::commands::resume::ResumeError::SessionNotFound { .. }
+                | crate::commands::resume::ResumeError::EmptySession { .. },
+            ) => None,
+            Err(error) => {
+                // The `catch` logs before it reports (`:5179-5186`).
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                emit_load_error(&format!("Failed to resume session: {error}"), output_format);
+                return Err(());
+            }
+        }
+    };
+    // `:5078-5100`: an empty load is `null`. A URL or CCR v2 resume then
+    // starts fresh (SessionStart 'startup'); otherwise it is an error.
+    let Some(target) = target.filter(|target| !target.entries.is_empty()) else {
+        if parsed.is_url || use_ccr_v2 {
+            return Ok(None);
+        }
+        emit_load_error(
+            &format!(
+                "No conversation found with session ID: {}",
+                parsed.session_id
+            ),
+            output_format,
+        );
+        return Err(());
+    };
+    resumed_seed(config, &target, !parsed.is_jsonl_file)
+        .map(Some)
+        .map_err(|error| {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.clone()));
+            emit_load_error(&format!("Failed to resume session: {error}"), output_format);
+        })
+}
+
+/// The shared tail of CC's `--continue` and `--resume` print branches
+/// (`print.ts:4914-4978`, `:5102-5178`) on a loaded conversation.
+/// `from_log` is false for a `.jsonl` source, which has no LogOption.
+fn resumed_seed(
+    config: &CliConfig,
+    target: &crate::commands::resume::ResumeTarget,
+    from_log: bool,
+) -> Result<QueryEngineResumeSeed, String> {
+    let mut loaded = crate::utils::session_restore::ResumeLoadResult::try_from(target)?;
+    if !from_log {
+        // `loadMessagesFromJsonlPath`'s leaf session ID, possibly none.
+        loaded.session_id = target.metadata.session_id.clone();
+    }
+    // `loadConversationForResume` copies the plan under the resumed session's
+    // ID before anything else, LogOption sources only
+    // (`conversationRecovery.ts:533-546`). Its SessionStart('resume') hooks
+    // are run by the QueryEngine here.
+    if from_log && let Some(session_id) = loaded.session_id.as_deref() {
         let _ = crate::utils::process_runtime::block_on_from_sync(
             crate::utils::plans::copy_plan_for_resume(
                 target
@@ -298,34 +381,157 @@ fn load_headless_resume(config: &CliConfig) -> Result<Option<QueryEngineResumeSe
             ),
         );
     }
-    if config.fork_session {
-        crate::bootstrap::state::set_session_id(target.session_id.clone());
-        let generated = crate::bootstrap::state::regenerate_session_id(true);
-        if let Some(session_id) = custom_session_id {
-            crate::bootstrap::state::switch_session(session_id.clone(), None);
-        } else {
-            crate::bootstrap::state::switch_session(generated, None);
-        }
-        return Ok(Some(QueryEngineResumeSeed::new(
-            loaded.messages.as_ref().clone(),
-            None,
-            true,
-        )));
+    // Coordinator mode follows the resumed session's (`:4917-4943`).
+    if let Some(warning) =
+        crate::coordinator::coordinator_mode::match_session_mode(loaded.mode.as_deref())
+    {
+        eprintln!("{warning}");
     }
-    let processed = crate::utils::session_restore::process_resumed_conversation(
+    // Reuse the resumed session's ID (`:4945-4955`).
+    if !config.fork_session
+        && let Some(session_id) = loaded.session_id.as_deref()
+    {
+        let project_dir = loaded
+            .full_path
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).parent())
+            .map(std::path::Path::to_path_buf);
+        crate::bootstrap::state::switch_session(session_id.to_string(), project_dir);
+        if !crate::bootstrap::state::is_session_persistence_disabled() {
+            crate::utils::session_storage::reset_session_file_pointer();
+        }
+        // CC's next `recordTranscript(messages)` parents the first new row on
+        // the last loaded row already in the file; the QueryEngine here writes
+        // from the cursor, so point it there.
+        crate::utils::session_storage::set_transcript_cursor_after_recorded_prefix(&target.entries);
+    }
+    // `restoreSessionMetadata(forkSession ? { ...result, worktreeSession:
+    // undefined } : result)` (`:4958-4963`).
+    crate::utils::session_storage::restore_session_metadata(
+        &crate::utils::session_storage::SessionMetadataCache {
+            session_id: crate::bootstrap::state::get_session_id(),
+            custom_title: loaded.custom_title.clone(),
+            tag: loaded.tag.clone(),
+            agent_name: loaded.agent_name.clone(),
+            agent_color: loaded.agent_color.clone(),
+            agent_setting: loaded.agent_setting.clone(),
+            mode: loaded.mode.clone(),
+            worktree_session: (!config.fork_session)
+                .then(|| loaded.worktree_session.clone())
+                .flatten(),
+            last_prompt: None,
+            pr_number: loaded.pr_number,
+            pr_url: loaded.pr_url.clone(),
+            pr_repository: loaded.pr_repository.clone(),
+        },
+    );
+    // Write the mode entry for the resumed session (`:4965-4972`).
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
+    ) {
+        crate::utils::session_storage::save_mode(
+            if crate::coordinator::coordinator_mode::is_coordinator_mode() {
+                "coordinator"
+            } else {
+                "normal"
+            },
+        );
+    }
+    // `restoreSessionStateFromLog` (`:4956`, `:5157`) runs for a fork too:
+    // file history, context collapse and the transcript's todos, which it
+    // keys by `getSessionId()` at that point (the resumed ID, or the fork's
+    // own). Skills and read-file state come from the same loaded messages.
+    // It restores nothing else: no standalone agent context. The restored
+    // todos only reach `ResumeRestoreStores` here; nothing in print moves
+    // them into `AppState.todos` yet, unlike CC (`sessionRestore.ts:138-148`).
+    loaded.session_id = Some(crate::bootstrap::state::get_session_id());
+    loaded.agent_name = None;
+    loaded.agent_color = None;
+    // The resumed agent setting is applied only when neither `--agent` nor a
+    // settings agent chose the main-thread agent (`print.ts:707-726`).
+    let agent_definitions =
+        crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides(
+            &crate::utils::cwd::get_cwd(),
+        );
+    let main_thread_agent = config
+        .agent
+        .as_deref()
+        .or(crate::utils::settings::get_settings_with_errors()
+            .settings
+            .agent
+            .as_deref())
+        .and_then(|setting| {
+            agent_definitions
+                .active_agents
+                .iter()
+                .find(|agent| agent.agent_type == setting)
+                .cloned()
+                .map(std::sync::Arc::new)
+        });
+    // `!options.agent` is a truthiness test: `--agent ""` does not block it.
+    if config
+        .agent
+        .as_deref()
+        .is_some_and(|agent| !agent.is_empty())
+        || main_thread_agent.is_some()
+    {
+        loaded.agent_setting = None;
+    }
+    let processed = crate::utils::session_restore::ProcessedResume::from_load_result(
         loaded,
-        None,
-        std::sync::Arc::new(
-            crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides(
-                &crate::utils::cwd::get_cwd(),
-            ),
-        ),
-    )?;
-    Ok(Some(QueryEngineResumeSeed::new(
+        main_thread_agent,
+        std::sync::Arc::new(agent_definitions),
+    );
+    // A fork, or a `.jsonl` source whose rows are not in this session's file,
+    // gets the whole conversation written, as CC's `recordTranscript` finds no
+    // recorded prefix there; rows already recorded are skipped either way.
+    let persist_full_history = config.fork_session || !from_log;
+    Ok(QueryEngineResumeSeed::new(
         processed.messages.as_ref().clone(),
         Some(processed),
-        false,
-    )))
+        persist_full_history,
+    ))
+}
+
+/// Maps to: CC `cli/print.ts:4841-4866` `emitLoadError`.
+fn emit_load_error(message: &str, output_format: &str) {
+    if output_format == "stream-json" {
+        let error_result = serde_json::json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "duration_ms": 0,
+            "duration_api_ms": 0,
+            "is_error": true,
+            "num_turns": 0,
+            "stop_reason": null,
+            "session_id": crate::bootstrap::state::get_session_id(),
+            "total_cost_usd": 0,
+            // CC `services/api/emptyUsage.ts:8-22` `EMPTY_USAGE`. The Rust
+            // constant leaves the tier/geo/iterations/speed fields unset.
+            "usage": {
+                "input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 0,
+                "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
+                "service_tier": "standard",
+                "cache_creation": {
+                    "ephemeral_1h_input_tokens": 0,
+                    "ephemeral_5m_input_tokens": 0,
+                },
+                "inference_geo": "",
+                "iterations": [],
+                "speed": "standard",
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": uuid::Uuid::new_v4().to_string(),
+            "errors": [message],
+        });
+        json_line(error_result);
+    } else {
+        eprintln!("{message}");
+    }
 }
 
 async fn resolve_headless_mcp(
@@ -413,12 +619,16 @@ async fn run_stream_json(
     // Rust readers may await plugins on this process executor, so do not block
     // the current-thread print loop while those readers run.
     let resume_config = config.clone();
-    let resume_seed =
-        match tokio::task::spawn_blocking(move || load_headless_resume(&resume_config)).await {
-            Ok(Ok(seed)) => seed,
-            Ok(Err(error)) => return fail(&error),
-            Err(error) => return fail(&error.to_string()),
-        };
+    let output_format = effective_output_format(config);
+    let resume_seed = match tokio::task::spawn_blocking(move || {
+        load_headless_resume(&resume_config, &output_format)
+    })
+    .await
+    {
+        Ok(Ok(seed)) => seed,
+        Ok(Err(())) => return 1,
+        Err(error) => return fail(&error.to_string()),
+    };
     let workspace_trusted = crate::utils::config::check_has_trust_dialog_accepted();
     crate::main::initialize_lsp_if_trusted(workspace_trusted);
     let initial_mcp = match resolve_headless_mcp(config).await {
@@ -2194,12 +2404,6 @@ fn validate_headless_options(
     output_format: &str,
     input_format: &str,
 ) -> Result<(), String> {
-    if config.continue_session && config.resume.is_some() {
-        return Err("--continue and --resume cannot be used together".to_string());
-    }
-    if config.fork_session && !config.continue_session && config.resume.is_none() {
-        return Err("--fork-session requires --continue or --resume".to_string());
-    }
     crate::main::validate_session_id_option(config)?;
     if config.include_partial_messages && (!config.print || output_format != "stream-json") {
         return Err(
@@ -2695,16 +2899,327 @@ mod tests {
             "message":{"role":"user","content":"continue in print"}});
         std::fs::write(&path, format!("{row}\n")).unwrap();
 
-        let seed = load_headless_resume(&CliConfig {
-            continue_session: true,
-            ..CliConfig::default()
-        });
+        let seed = load_headless_resume(
+            &CliConfig {
+                continue_session: true,
+                ..CliConfig::default()
+            },
+            "text",
+        );
         let resumed_session_id = crate::bootstrap::state::get_session_id();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(matches!(seed, Ok(Some(_))), "{:?}", seed.err());
         assert_eq!(resumed_session_id, id);
+    }
+
+    /// A pinned temp project with one session file of `rows` under its project
+    /// dir; restores the session identity, cwds and process cwd on drop.
+    struct PrintResumeFixture {
+        root: std::path::PathBuf,
+        original: std::path::PathBuf,
+        _project: crate::utils::test_env::PinnedProjectDir,
+        _config: EnvVarGuard,
+        previous_session: (String, Option<std::path::PathBuf>),
+        previous_process_cwd: std::path::PathBuf,
+    }
+
+    impl PrintResumeFixture {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("cometix-print-{name}-{}", uuid::Uuid::new_v4()));
+            let original = root.join("project");
+            std::fs::create_dir_all(&original).unwrap();
+            Self {
+                _config: EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config")),
+                _project: crate::utils::test_env::PinnedProjectDir::at(&original),
+                previous_session: (
+                    crate::bootstrap::state::get_session_id(),
+                    crate::bootstrap::state::get_session_project_dir(),
+                ),
+                previous_process_cwd: std::env::current_dir().unwrap(),
+                root,
+                original,
+            }
+        }
+
+        fn write_session(&self, id: &str, extra: &[serde_json::Value]) -> std::path::PathBuf {
+            let path = crate::utils::session_storage::get_session_file_path(
+                &self.original.display().to_string(),
+                id,
+            );
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut lines = vec![
+                serde_json::json!({"type":"user","uuid":format!("{id}-user"),
+                "parentUuid":null,"sessionId":id,"cwd":self.original,
+                "timestamp":"2026-10-29T01:00:00Z","message":{"role":"user","content":"resume me"}}),
+            ];
+            lines.extend(extra.iter().cloned());
+            let text = lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for PrintResumeFixture {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.previous_process_cwd);
+            crate::bootstrap::state::switch_session(
+                self.previous_session.0.clone(),
+                self.previous_session.1.clone(),
+            );
+            crate::utils::worktree::restore_worktree_session(None);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// CC print resumes with `switchSession` + `resetSessionFilePointer` +
+    /// `restoreSessionStateFromLog` + `restoreSessionMetadata`
+    /// (`print.ts:5148-5165`): unlike the interactive
+    /// `processResumedConversation` it never enters the session's worktree,
+    /// so the tools keep running in the launch directory.
+    #[test]
+    fn headless_resume_stays_out_of_the_session_worktree_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("worktree");
+        let worktree = fixture.root.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        fixture.write_session(
+            &id,
+            &[
+                serde_json::json!({"type":"worktree-state","sessionId":id,"worktreeSession":{
+                "originalCwd":fixture.original,"worktreePath":worktree,"worktreeName":"wt",
+                "sessionId":id}}),
+            ],
+        );
+        let process_cwd = std::env::current_dir().unwrap();
+
+        let seed = load_headless_resume(
+            &CliConfig {
+                resume: Some(id.clone()),
+                ..CliConfig::default()
+            },
+            "text",
+        );
+
+        assert!(matches!(seed, Ok(Some(_))));
+        assert_eq!(crate::bootstrap::state::get_session_id(), id);
+        assert_eq!(std::env::current_dir().unwrap(), process_cwd);
+        assert_eq!(crate::utils::cwd::get_cwd(), fixture.original);
+        assert_eq!(
+            crate::bootstrap::state::get_original_cwd(),
+            fixture.original
+        );
+        assert!(crate::utils::worktree::get_current_worktree_session().is_none());
+    }
+
+    /// CC `parseSessionIdentifier` routing in print (`print.ts:5025-5100`):
+    /// a bare `--resume` (`true`) or a title is an error, a missing UUID is
+    /// "No conversation found", a URL that loads nothing starts fresh, and a
+    /// `.jsonl` path resumes the leaf's session.
+    #[test]
+    fn headless_resume_identifier_routes_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("identifier");
+        let titled = uuid::Uuid::new_v4().to_string();
+        fixture.write_session(
+            &titled,
+            &[serde_json::json!({"type":"custom-title","sessionId":titled,"customTitle":"my title"})],
+        );
+        let resume = |value: &str| {
+            load_headless_resume(
+                &CliConfig {
+                    resume: Some(value.to_string()),
+                    ..CliConfig::default()
+                },
+                "text",
+            )
+        };
+
+        assert!(resume("").is_err());
+        assert!(resume("my title").is_err(), "print does not search titles");
+        assert!(resume(&uuid::Uuid::new_v4().to_string()).is_err());
+        assert!(matches!(resume("https://example.com/session/x"), Ok(None)));
+
+        let leaf = uuid::Uuid::new_v4().to_string();
+        let jsonl = fixture.root.join("elsewhere/transcript.jsonl");
+        std::fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
+        std::fs::write(
+            &jsonl,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"user","uuid":"jsonl-user","parentUuid":null,
+                    "sessionId":leaf,"timestamp":"2026-10-29T02:00:00Z",
+                    "message":{"role":"user","content":"from a file"}})
+            ),
+        )
+        .unwrap();
+        assert!(matches!(resume(&jsonl.display().to_string()), Ok(Some(_))));
+        assert_eq!(crate::bootstrap::state::get_session_id(), leaf);
+        assert!(resume(&fixture.root.join("missing.jsonl").display().to_string()).is_err());
+    }
+
+    /// CC print `--fork-session` (`print.ts:5148-5165`) keeps the session it
+    /// started with (here the custom `--session-id`, switched at setup) and
+    /// sets no parent session: there is no `regenerateSessionId`.
+    #[test]
+    fn headless_fork_keeps_its_own_session_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("fork");
+        let id = uuid::Uuid::new_v4().to_string();
+        fixture.write_session(&id, &[]);
+        let custom = uuid::Uuid::new_v4().to_string();
+        let parent = crate::bootstrap::state::get_parent_session_id();
+
+        let seed = load_headless_resume(
+            &CliConfig {
+                resume: Some(id.clone()),
+                fork_session: true,
+                session_id: Some(custom.clone()),
+                ..CliConfig::default()
+            },
+            "text",
+        );
+
+        assert!(matches!(seed, Ok(Some(_))));
+        assert_eq!(crate::bootstrap::state::get_session_id(), custom);
+        assert_eq!(crate::bootstrap::state::get_parent_session_id(), parent);
+    }
+
+    /// CC has no `--continue`/`--resume` exclusion in print: a `--continue`
+    /// that finds nothing falls through to `--resume` (`print.ts:4907-5025`).
+    #[test]
+    fn headless_continue_falls_through_to_resume_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("fallthrough");
+        let leaf = uuid::Uuid::new_v4().to_string();
+        let jsonl = fixture.root.join("elsewhere/transcript.jsonl");
+        std::fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
+        std::fs::write(
+            &jsonl,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"user","uuid":"fallthrough-user","parentUuid":null,
+                    "sessionId":leaf,"timestamp":"2026-10-29T02:00:00Z",
+                    "message":{"role":"user","content":"from a file"}})
+            ),
+        )
+        .unwrap();
+        let config = CliConfig {
+            print: true,
+            continue_session: true,
+            resume: Some(jsonl.display().to_string()),
+            ..CliConfig::default()
+        };
+
+        assert!(validate_headless_options(&config, "text", "text").is_ok());
+        assert!(matches!(load_headless_resume(&config, "text"), Ok(Some(_))));
+        assert_eq!(crate::bootstrap::state::get_session_id(), leaf);
+    }
+
+    /// CC print applies the resumed agent setting only when neither `--agent`
+    /// nor a settings agent picked the main-thread agent (`print.ts:707-726`);
+    /// otherwise the launch agent stays.
+    #[test]
+    fn headless_resume_keeps_the_launch_agent_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("agent");
+        let agents =
+            crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides(
+                &crate::utils::cwd::get_cwd(),
+            )
+            .active_agents
+            .iter()
+            .map(|agent| agent.agent_type.clone())
+            .collect::<Vec<_>>();
+        assert!(agents.len() >= 2, "built-in agents: {agents:?}");
+        let (session_agent, launch_agent) = (agents[0].clone(), agents[1].clone());
+        let id = uuid::Uuid::new_v4().to_string();
+        fixture.write_session(
+            &id,
+            &[serde_json::json!({"type":"agent-setting","sessionId":id,"agentSetting":session_agent})],
+        );
+        let restored = |agent: Option<&str>| {
+            let seed = load_headless_resume(
+                &CliConfig {
+                    resume: Some(id.clone()),
+                    agent: agent.map(str::to_string),
+                    ..CliConfig::default()
+                },
+                "text",
+            )
+            .unwrap()
+            .unwrap();
+            seed.processed()
+                .and_then(|processed| processed.restored_agent_def.as_ref())
+                .map(|agent| agent.agent_type.clone())
+        };
+
+        assert_eq!(restored(None), Some(session_agent.clone()));
+        assert_eq!(restored(Some(&launch_agent)), Some(launch_agent.clone()));
+        assert_eq!(restored(Some("no-such-agent")), None);
+    }
+
+    /// CC `restoreSessionStateFromLog` runs for `--fork-session` too
+    /// (`print.ts:5157`); the transcript's todos are keyed by the session ID
+    /// in effect, which for a fork is the fork's own.
+    #[test]
+    fn headless_fork_restores_session_state_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("fork-state");
+        let id = uuid::Uuid::new_v4().to_string();
+        fixture.write_session(
+            &id,
+            &[
+                serde_json::json!({"type":"assistant","uuid":format!("{id}-assistant"),
+                "parentUuid":format!("{id}-user"),"sessionId":id,"timestamp":"2026-10-29T01:00:01Z",
+                "message":{"role":"assistant","content":[{"type":"tool_use","id":"todo-1",
+                    "name":"TodoWrite","input":{"todos":[{"content":"carry over",
+                    "status":"pending","activeForm":"Carrying over"}]}}]}}),
+                // A tool_use without its result is dropped on deserialization.
+                serde_json::json!({"type":"user","uuid":format!("{id}-result"),
+                "parentUuid":format!("{id}-assistant"),"sessionId":id,
+                "timestamp":"2026-10-29T01:00:02Z","message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"todo-1","content":"ok"}]}}),
+            ],
+        );
+        let custom = uuid::Uuid::new_v4().to_string();
+
+        let seed = load_headless_resume(
+            &CliConfig {
+                resume: Some(id.clone()),
+                fork_session: true,
+                session_id: Some(custom.clone()),
+                ..CliConfig::default()
+            },
+            "text",
+        )
+        .unwrap()
+        .unwrap();
+
+        let todos = &seed
+            .processed()
+            .expect("a fork restores session state")
+            .resume_restore_stores
+            .todos_by_session;
+        assert_eq!(todos.keys().collect::<Vec<_>>(), vec![&custom]);
     }
 
     /// CC `print.ts:4907-4985`: `--continue` with nothing to continue falls
@@ -2727,12 +3242,15 @@ mod tests {
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
 
         let custom = uuid::Uuid::new_v4().to_string();
-        let fresh = load_headless_resume(&CliConfig {
-            continue_session: true,
-            session_id: Some(custom.clone()),
-            fork_session: true,
-            ..CliConfig::default()
-        });
+        let fresh = load_headless_resume(
+            &CliConfig {
+                continue_session: true,
+                session_id: Some(custom.clone()),
+                fork_session: true,
+                ..CliConfig::default()
+            },
+            "text",
+        );
         let fresh_session_id = crate::bootstrap::state::get_session_id();
 
         let id = uuid::Uuid::new_v4().to_string();
@@ -2745,10 +3263,13 @@ mod tests {
             "sessionId":id,"cwd":original,"timestamp":"2026-10-29T01:00:00Z","slug":"resumed-plan",
             "message":{"role":"user","content":"continue the plan"}});
         std::fs::write(&path, format!("{row}\n")).unwrap();
-        let resumed = load_headless_resume(&CliConfig {
-            continue_session: true,
-            ..CliConfig::default()
-        });
+        let resumed = load_headless_resume(
+            &CliConfig {
+                continue_session: true,
+                ..CliConfig::default()
+            },
+            "text",
+        );
         let slug = crate::utils::plans::get_plan_slug_cache()
             .read()
             .unwrap()

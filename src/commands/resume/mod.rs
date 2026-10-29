@@ -266,6 +266,43 @@ pub fn load_for_continue() -> Result<ResumeTarget, ResumeError> {
     Ok(target)
 }
 
+/// Maps to: CC `conversationRecovery.ts:513-519`, the `.jsonl` source of
+/// `loadConversationForResume`: messages from `loadMessagesFromJsonlPath` and
+/// the leaf's session ID (`metadata.session_id`, possibly none). There is no
+/// LogOption, so no title/tag/file-history metadata and no plan copy. Empty
+/// `entries` is CC's `messages: []`.
+pub fn load_for_jsonl_file(path: &Path) -> ResumeTarget {
+    let (messages, session_id) =
+        crate::utils::conversation_recovery::load_messages_from_jsonl_path(path);
+    let cwd = crate::bootstrap::state::get_original_cwd()
+        .display()
+        .to_string();
+    // `restoreSkillStateFromMessages` runs for every source, before the
+    // deserialization (`conversationRecovery.ts:556-558`).
+    let skill_restore = conversation::restore_skill_state_from_messages(&messages);
+    let deserialized = conversation::deserialize_messages_with_interrupt_detection(messages);
+    let metadata = ResumeMetadata {
+        session_id: session_id.clone(),
+        skill_restore,
+        read_file_state: query_helpers::extract_read_files_from_messages(
+            &deserialized.messages,
+            &cwd,
+            crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
+        ),
+        bash_tools: query_helpers::extract_bash_tools_from_messages(&deserialized.messages),
+        todos: session_restore::extract_todos_from_transcript(&deserialized.messages),
+        ..ResumeMetadata::default()
+    };
+    ResumeTarget {
+        session_id: session_id.unwrap_or_default(),
+        project_path: None,
+        entries: deserialized.messages,
+        turn_interruption_state: deserialized.turn_interruption_state,
+        metadata,
+        entrypoint: Some(ResumeEntrypoint::CliFlag),
+    }
+}
+
 /// Maps to: CC `main.tsx` direct `--resume <uuid|custom-title>` resolution.
 pub fn load_for_cli_resume(project_path: &str, arg: &str) -> Result<ResumeTarget, ResumeError> {
     // `searchSessionsByCustomTitle` is same-repository/worktree aware, exactly

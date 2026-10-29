@@ -37,6 +37,11 @@ impl QueryEngineResumeSeed {
             persist_full_history,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn processed(&self) -> Option<&crate::utils::session_restore::ProcessedResume> {
+        self.processed.as_ref()
+    }
 }
 
 /// SDK replay metadata carried beside a submitted user message.

@@ -24,6 +24,55 @@ use crate::components::messages::user_tool_result_message::utils::first_string;
 use crate::types::message::{Attachment, RenderableMessage, StopHookInfo, SystemMessageLevel};
 use std::sync::Arc;
 
+/// Maps to: CC `utils/conversationRecovery.ts:416-440`
+/// `loadMessagesFromJsonlPath`: the newest non-sidechain leaf of the file (a
+/// `timestamp` after the epoch; ties keep file order), its chain with
+/// `removeExtraFields`, and that leaf's `sessionId`. A missing or unreadable
+/// file reads as empty, as `loadTranscriptFile` does.
+pub fn load_messages_from_jsonl_path(
+    path: &std::path::Path,
+) -> (Vec<serde_json::Value>, Option<String>) {
+    use crate::utils::session_storage;
+    let session = session_storage::load_session_structured_from_path(path);
+    let mut tip: Option<(&String, &serde_json::Value)> = None;
+    let mut tip_ts = 0i64;
+    for uuid in &session.message_order {
+        let Some(message) = session.messages.get(uuid) else {
+            continue;
+        };
+        // `m.isSidechain` is a JS truthiness test.
+        if message
+            .get("isSidechain")
+            .is_some_and(crate::utils::zod::js_to_boolean)
+            || !session.leaf_uuids.contains(uuid)
+        {
+            continue;
+        }
+        // `new Date(m.timestamp).getTime()`: an unparsable one is NaN and
+        // never compares greater.
+        let ts = message
+            .get("timestamp")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+            .map(|timestamp| timestamp.timestamp_millis());
+        if let Some(ts) = ts
+            && ts > tip_ts
+        {
+            tip_ts = ts;
+            tip = Some((uuid, message));
+        }
+    }
+    let Some((leaf, message)) = tip else {
+        return (Vec::new(), None);
+    };
+    let chain = session_storage::build_conversation_chain(&session, leaf);
+    let session_id = message
+        .get("sessionId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    (session_storage::remove_extra_fields(chain), session_id)
+}
+
 /// Maps to: CC `utils/conversationRecovery.ts:456-589`
 /// `loadConversationForResume`.
 ///

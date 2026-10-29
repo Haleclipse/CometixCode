@@ -5204,6 +5204,35 @@ pub fn restore_session_metadata(cache: &SessionMetadataCache) {
     }
 }
 
+/// Points the current session's write cursor at the parent CC's
+/// `recordTranscript` would give the first new row after `messages`
+/// (`sessionStorage.ts:1416-1428`): the last chain participant of the prefix
+/// already in the session file, or none.
+///
+/// Rust-only seam: CC's QueryEngine hands `recordTranscript` the whole
+/// history (`QueryEngine.ts:451`), which finds that prefix itself. The print
+/// QueryEngine here records only the rows after the loaded history from this
+/// cursor, which a print resume has just reset (`resetSessionFilePointer`).
+pub fn set_transcript_cursor_after_recorded_prefix(messages: &[serde_json::Value]) {
+    let session_id = crate::bootstrap::state::get_session_id();
+    let recorded = get_session_messages(&session_id);
+    let recorded = recorded.read().unwrap_or_else(|error| error.into_inner());
+    let mut cursor = None;
+    for message in messages {
+        let uuid = message.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+        if !recorded.contains(uuid) {
+            break;
+        }
+        if is_chain_participant(message) {
+            cursor = Some(uuid.to_string());
+        }
+    }
+    drop(recorded);
+    if let Ok(mut meta) = get_project().current_session_meta.write() {
+        meta.last_message_uuid = cursor;
+    }
+}
+
 /// Maps to: CC `adoptResumedSessionFile()`.
 pub fn adopt_resumed_session_file() -> anyhow::Result<()> {
     let session_id = crate::bootstrap::state::get_session_id();
@@ -7816,6 +7845,85 @@ mod tests {
         assert_eq!(row["cwd"], moved.display().to_string());
         assert_eq!(row["slug"], "stamped-plan");
         assert_eq!(row["entrypoint"], "cli");
+    }
+
+    /// After a print resume (`switchSession` + `resetSessionFilePointer`, no
+    /// file adoption), CC's `recordTranscript(messages)` (`QueryEngine.ts:451`)
+    /// parents the first new row on the last loaded row already in the file
+    /// (`sessionStorage.ts:1416-1428`). The print QueryEngine records only the
+    /// new slice from the cursor, so the cursor is pointed there first; left
+    /// at the reset, the slice would start a fresh chain.
+    #[test]
+    fn resumed_history_records_on_the_existing_chain_like_official_record_transcript() {
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        let root = std::env::temp_dir().join(format!("cometix-resume-chain-{}", Uuid::new_v4()));
+        let _projects = set_test_projects_dir_override(root.join("projects"));
+        let original = root.join("project");
+        fs::create_dir_all(&original).unwrap();
+        let _project = PinnedProjectDir::at(&original);
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        let project_path = original.display().to_string();
+
+        let id = Uuid::new_v4().to_string();
+        let path = get_session_file_path(&project_path, &id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_lines(
+            &path,
+            vec![
+                value_line(json!({"type":"user","uuid":"old-user","parentUuid":null,
+                    "sessionId":id,"timestamp":"2026-10-29T01:00:00Z",
+                    "message":{"role":"user","content":"before"}})),
+                value_line(
+                    json!({"type":"assistant","uuid":"old-assistant","parentUuid":"old-user",
+                    "sessionId":id,"timestamp":"2026-10-29T01:00:01Z",
+                    "message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}),
+                ),
+            ],
+        );
+        let loaded_entries = load_session_raw_from_path(&path);
+        let record = |seed_cursor: bool| {
+            crate::bootstrap::state::switch_session(&id, path.parent().map(Path::to_path_buf));
+            clear_session_metadata();
+            clear_session_messages_cache();
+            reset_session_file_pointer();
+            if seed_cursor {
+                set_transcript_cursor_after_recorded_prefix(&loaded_entries);
+            }
+            let new = sidechain_user_message(
+                if seed_cursor {
+                    "new-seeded"
+                } else {
+                    "new-unseeded"
+                },
+                "after",
+            );
+            record_typed_messages(std::slice::from_ref(&new)).unwrap();
+            futures::executor::block_on(flush_session_storage()).unwrap();
+        };
+        record(true);
+        record(false);
+        let rows = read_jsonl(&path);
+        clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = fs::remove_dir_all(&root);
+
+        let parent_of = |uuid: &str| {
+            rows.iter()
+                .find(|row| row["uuid"] == uuid)
+                .map(|row| row["parentUuid"].clone())
+        };
+        assert_eq!(
+            rows.iter().filter(|row| row["uuid"] == "old-user").count(),
+            1
+        );
+        assert_eq!(parent_of("new-seeded"), Some(json!("old-assistant")));
+        assert_eq!(parent_of("new-unseeded"), Some(Value::Null));
     }
 
     /// CC `sessionIdExists` (`sessionStorage.ts:401-411`) stats the file under

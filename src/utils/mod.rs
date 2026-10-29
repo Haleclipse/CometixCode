@@ -160,6 +160,7 @@ pub mod session_start;
 pub mod session_state;
 pub mod session_storage;
 pub mod session_title;
+pub mod session_url;
 pub mod settings;
 pub mod shell;
 pub mod shell_command;
