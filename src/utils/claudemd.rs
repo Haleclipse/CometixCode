@@ -789,24 +789,27 @@ fn load_rules_recursively_inner(
     files.extend(result);
 }
 
+/// Maps to: CC `utils/claudemd.ts:1381-1395`: the target relative to the base
+/// (`relative`, or as given when not absolute), skipped when empty, starting
+/// with `..` or still absolute (node-ignore throws on those), then
+/// `ignore().add(file.globs).ignores(relativePath)`.
 fn memory_rule_globs_match(globs: &[String], base_dir: &Path, target_path: &Path) -> bool {
-    let Ok(relative) = target_path.strip_prefix(base_dir) else {
-        return false;
+    let relative_path = if crate::utils::fs_operations::native::is_absolute(target_path) {
+        crate::utils::path::node_path_relative(base_dir, target_path)
+    } else {
+        target_path.to_string_lossy().into_owned()
     };
-    if relative.as_os_str().is_empty() {
+    if relative_path.is_empty()
+        || relative_path.starts_with("..")
+        || crate::utils::fs_operations::native::is_absolute(Path::new(&relative_path))
+    {
         return false;
     }
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(base_dir);
-    for glob in globs {
-        if builder.add_line(None, glob).is_err() {
-            return false;
-        }
-    }
-    builder.build().is_ok_and(|matcher| {
-        matcher
-            .matched_path_or_any_parents(relative, false)
-            .is_ignore()
-    })
+    let mut ig = crate::utils::ignore::ignore();
+    ig.add(globs);
+    // What node-ignore still throws on — a relative input it rejects (`./x`)
+    // or a glob whose regex is invalid — throws in CC; here it does not match.
+    ig.ignores(&relative_path).unwrap_or(false)
 }
 
 // Maps to CC `TEXT_FILE_EXTENSIONS` in `utils/claudemd.ts`. Extensionless
@@ -1110,76 +1113,18 @@ fn extract_include_paths(content: &str, file_path: &Path) -> Vec<PathBuf> {
 
 const MAX_INCLUDE_DEPTH: usize = 5;
 
-/// Maps to CC `frontmatterParser.ts#splitPathInFrontmatter` and
-/// `claudemd.ts#parseFrontmatterPaths`.
-fn split_frontmatter_path_string(input: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut brace_depth = 0usize;
-    for character in input.chars() {
-        match character {
-            '{' => {
-                brace_depth = brace_depth.saturating_add(1);
-                current.push(character);
-            }
-            '}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                current.push(character);
-            }
-            ',' if brace_depth == 0 => {
-                let part = current.trim();
-                if !part.is_empty() {
-                    parts.push(part.to_string());
-                }
-                current.clear();
-            }
-            _ => current.push(character),
-        }
-    }
-    let part = current.trim();
-    if !part.is_empty() {
-        parts.push(part.to_string());
-    }
-    parts
-}
-
-fn expand_frontmatter_braces(pattern: &str) -> Vec<String> {
-    let Some(open) = pattern.find('{') else {
-        return vec![pattern.to_string()];
-    };
-    let Some(relative_close) = pattern[open + 1..].find('}') else {
-        return vec![pattern.to_string()];
-    };
-    let close = open + 1 + relative_close;
-    let prefix = &pattern[..open];
-    let suffix = &pattern[close + 1..];
-    pattern[open + 1..close]
-        .split(',')
-        .flat_map(|alternative| {
-            expand_frontmatter_braces(&format!("{prefix}{}{suffix}", alternative.trim()))
-        })
-        .collect()
-}
-
+/// Maps to CC `claudemd.ts:254-279` `parseFrontmatterPaths`: the shared
+/// `splitPathInFrontmatter` (split on top-level commas, expand braces), `/**`
+/// dropped, empty patterns removed, all-`**` meaning no globs.
 fn frontmatter_paths(
     frontmatter: &crate::utils::frontmatter_parser::FrontmatterData,
 ) -> Option<Vec<String>> {
-    let values = match frontmatter.get("paths")? {
-        serde_json::Value::String(value) => vec![value.clone()],
-        serde_json::Value::Array(values) => values
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
-    };
-    let patterns = values
-        .iter()
-        .flat_map(|value| split_frontmatter_path_string(value))
-        .flat_map(|pattern| expand_frontmatter_braces(&pattern))
-        .map(|pattern| pattern.strip_suffix("/**").unwrap_or(&pattern).to_string())
-        .filter(|pattern| !pattern.is_empty())
-        .collect::<Vec<_>>();
+    let patterns =
+        crate::utils::frontmatter_parser::split_path_in_frontmatter(frontmatter.get("paths")?)
+            .into_iter()
+            .map(|pattern| pattern.strip_suffix("/**").unwrap_or(&pattern).to_string())
+            .filter(|pattern| !pattern.is_empty())
+            .collect::<Vec<_>>();
     if patterns.is_empty() || patterns.iter().all(|pattern| pattern == "**") {
         None
     } else {
@@ -1540,6 +1485,27 @@ mod tests {
         assert_eq!(files[1].parent.as_deref(), Some(parent.as_path()));
         assert!(!files.iter().any(|file| file.path == ignored));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `parseFrontmatterPaths` goes through the shared
+    /// `splitPathInFrontmatter`: a stray `}` keeps the comma inside one
+    /// pattern and `{}` is not a brace group (`frontmatter_parser` tests carry
+    /// the CC cases); `/**` is dropped and all-`**` means no globs.
+    #[test]
+    fn frontmatter_paths_use_the_shared_official_splitter() {
+        let paths =
+            |raw: &str| parsed_memory_content(&format!("---\npaths: \"{raw}\"\n---\nbody")).1;
+        assert_eq!(paths("a},b"), Some(vec!["a},b".to_string()]));
+        assert_eq!(paths("a{}b"), Some(vec!["a{}b".to_string()]));
+        assert_eq!(
+            paths("src/**, docs/{a,b}.md"),
+            Some(vec![
+                "src".to_string(),
+                "docs/a.md".to_string(),
+                "docs/b.md".to_string()
+            ])
+        );
+        assert_eq!(paths("**"), None);
     }
 
     #[test]

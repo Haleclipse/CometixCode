@@ -644,37 +644,36 @@ pub fn activate_conditional_skills_for_paths(file_paths: &[PathBuf], cwd: &Path)
         let Some(patterns) = skill.paths.as_deref().filter(|paths| !paths.is_empty()) else {
             continue;
         };
-        // Rust representation of `ignore().add(skill.paths)` at CC `:1012` —
-        // one matcher per SKILL, built outside the file loop as CC builds it.
-        // Building it per file re-parsed every pattern once per touched path.
-        let mut builder = ignore::gitignore::GitignoreBuilder::new(".");
-        let mut patterns_ok = true;
-        for pattern in patterns {
-            if builder.add_line(None, pattern).is_err() {
-                patterns_ok = false;
-                break;
-            }
-        }
-        if !patterns_ok {
-            continue;
-        }
-        let Ok(matcher) = builder.build() else {
-            continue;
-        };
-        if file_paths.iter().any(|file_path| {
-            let absolute =
-                crate::utils::path::expand_path(&file_path.display().to_string(), Some(cwd))
-                    .unwrap_or_else(|_| file_path.to_path_buf());
-            let Ok(relative) = absolute.strip_prefix(cwd) else {
-                return false;
+        // CC `:1012-1039`: one `ignore().add(skill.paths)` per skill; each
+        // path relative to the cwd (`relative`, or as given when not
+        // absolute), skipped when empty, starting with `..` or still absolute
+        // (node-ignore throws on those); the first match activates.
+        let mut skill_ignore = crate::utils::ignore::ignore();
+        skill_ignore.add(patterns);
+        let matched = file_paths.iter().find_map(|file_path| {
+            let relative_path = if crate::utils::fs_operations::native::is_absolute(file_path) {
+                crate::utils::path::node_path_relative(cwd, file_path)
+            } else {
+                file_path.to_string_lossy().into_owned()
             };
-            if relative.as_os_str().is_empty() {
-                return false;
+            if relative_path.is_empty()
+                || relative_path.starts_with("..")
+                || crate::utils::fs_operations::native::is_absolute(Path::new(&relative_path))
+            {
+                return None;
             }
-            matcher
-                .matched_path_or_any_parents(relative, false)
-                .is_ignore()
-        }) {
+            // What node-ignore still throws on — an input it rejects (`./x`)
+            // or a path pattern whose regex is invalid — throws in CC; here it
+            // does not match.
+            skill_ignore
+                .ignores(&relative_path)
+                .unwrap_or(false)
+                .then_some(relative_path)
+        });
+        if let Some(relative_path) = matched {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[skills] Activated conditional skill '{name}' (matched path: {relative_path})"
+            ));
             activated.push(name.clone());
         }
     }

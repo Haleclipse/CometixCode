@@ -6,8 +6,8 @@
 //! filesystem fallback) so typing never blocks the iocraft render loop.
 
 use crate::components::prompt_input::prompt_input_footer_suggestions::SuggestionItem;
+use crate::utils::ignore::Ignore;
 use crate::utils::settings::get_initial_settings;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::collections::HashSet;
@@ -35,7 +35,7 @@ const REFRESH_THROTTLE_MS: u64 = 5_000;
 
 /// Maps to CC `ignorePatternsCache` / `ignorePatternsCacheKey`
 /// (`fileSuggestions.ts:62-63`) — one slot keyed by `repoRoot:cwd`.
-type IgnorePatternsCache = Mutex<Option<(String, Option<Arc<Gitignore>>)>>;
+type IgnorePatternsCache = Mutex<Option<(String, Option<Arc<Ignore>>)>>;
 static IGNORE_PATTERNS_CACHE: LazyLock<IgnorePatternsCache> = LazyLock::new(|| Mutex::new(None));
 
 /// Maps to CC `loadRipgrepIgnorePatterns` (`fileSuggestions.ts:202-238`).
@@ -48,7 +48,7 @@ static IGNORE_PATTERNS_CACHE: LazyLock<IgnorePatternsCache> = LazyLock::new(|| M
 ///
 /// Returns `None` when no pattern file exists, matching the source's
 /// `hasPatterns ? ig : null`, so the caller can skip the filter entirely.
-fn load_ripgrep_ignore_patterns(repo_root: &Path, cwd: &Path) -> Option<Arc<Gitignore>> {
+fn load_ripgrep_ignore_patterns(repo_root: &Path, cwd: &Path) -> Option<Arc<Ignore>> {
     let cache_key = format!("{}:{}", repo_root.display(), cwd.display());
     if let Ok(cache) = IGNORE_PATTERNS_CACHE.lock() {
         if let Some((key, patterns)) = cache.as_ref() {
@@ -63,56 +63,33 @@ fn load_ripgrep_ignore_patterns(repo_root: &Path, cwd: &Path) -> Option<Arc<Giti
     if cwd != repo_root {
         directories.push(cwd);
     }
-    // Patterns are written relative to the file that declares them, but the
-    // rows being filtered are cwd-relative (and may carry `../`), so the
-    // matcher is anchored at the cwd.
-    let mut builder = GitignoreBuilder::new(cwd);
+    // CC `:213-232`: one `ignore()` gets each file's content (`readFile`
+    // through `getFsImplementation()`, a failed read skipped).
+    let fs = crate::utils::fs_operations::get_fs_implementation();
+    let mut ig = crate::utils::ignore::ignore();
     let mut has_patterns = false;
     for directory in directories {
         for file_name in [".ignore", ".rgignore"] {
             let path = directory.join(file_name);
-            if builder.add(&path).is_none() {
-                has_patterns = true;
-                crate::utils::debug::log_for_debugging(&format!(
-                    "[FileIndex] loaded ignore patterns from {}",
-                    path.display()
-                ));
-            }
+            let Ok(content) =
+                fs.read_file_sync(&path, crate::utils::fs_operations::BufferEncoding::Utf8)
+            else {
+                continue;
+            };
+            ig.add(content.to_string_lossy().as_str());
+            has_patterns = true;
+            crate::utils::debug::log_for_debugging(&format!(
+                "[FileIndex] loaded ignore patterns from {}",
+                path.display()
+            ));
         }
     }
 
-    let result = has_patterns
-        .then(|| builder.build().ok().map(Arc::new))
-        .flatten();
+    let result = has_patterns.then(|| Arc::new(ig));
     if let Ok(mut cache) = IGNORE_PATTERNS_CACHE.lock() {
         *cache = Some((cache_key, result.clone()));
     }
     result
-}
-
-/// Maps to CC `ignorePatterns.filter(paths)` — keep the rows the patterns do
-/// not claim.
-///
-/// The npm `ignore` package walks each path segment, so a `vendor/` pattern
-/// claims `vendor/bundle.js` and not just the directory entry itself. The Rust
-/// equivalent of that walk is `matched_path_or_any_parents`; plain `matched`
-/// only tests the final component and would let every file under a claimed
-/// directory through. That method asserts its argument is rooted under the
-/// matcher, so absolute rows (the Claude config files) are passed through
-/// untouched — the source never feeds them to the filter either.
-fn apply_ignore_patterns(patterns: &Gitignore, paths: Vec<String>) -> Vec<String> {
-    paths
-        .into_iter()
-        .filter(|path| {
-            let candidate = Path::new(path.trim_end_matches('/'));
-            if candidate.is_absolute() {
-                return true;
-            }
-            !patterns
-                .matched_path_or_any_parents(candidate, path.ends_with('/'))
-                .is_ignore()
-        })
-        .collect()
 }
 
 /// Maps to CC `normalizeGitPaths` (`fileSuggestions.ts:152-164`).
@@ -146,7 +123,10 @@ fn normalize_git_paths(files: Vec<String>, repo_root: &Path, cwd: &Path) -> Vec<
 /// pass (`--recurse-submodules`) plus a background untracked merge. One
 /// combined invocation yields the same final set (submodule contents aside)
 /// without the generation/merge machinery; `--exclude-standard` applies to
-/// `--others` only, exactly as it does in the source's untracked args.
+/// `--others` only, exactly as it does in the source's untracked args. One
+/// consequence: when the ignore-file filter throws, CC falls back to ripgrep
+/// only for a tracked row and merely drops the untracked rows for an
+/// untracked one (`:349-367`); here any row sends the whole index to ripgrep.
 async fn get_files_using_git(cwd: &Path, respect_gitignore: bool) -> Option<Vec<String>> {
     let repo_root = crate::utils::git::find_git_root(cwd)?;
     // `find_git_root` returns an NFC-normalized ancestor (`git.rs:151`), while
@@ -193,7 +173,19 @@ async fn get_files_using_git(cwd: &Path, respect_gitignore: bool) -> Option<Vec<
         return Some(normalized);
     };
     let before = normalized.len();
-    let filtered = apply_ignore_patterns(&patterns, normalized);
+    // CC `:293` `ignorePatterns.filter(normalizedTracked)`: node-ignore throws
+    // on a row it does not accept as relative (`../x` once the cwd is below
+    // the repository root), and `getFilesUsingGit`'s catch (`:379-381`) turns
+    // that into the ripgrep fallback.
+    let filtered = match patterns.filter(normalized) {
+        Ok(filtered) => filtered,
+        Err(error) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[FileIndex] git ls-files error: {error}"
+            ));
+            return None;
+        }
+    };
     crate::utils::debug::log_for_debugging(&format!(
         "[FileIndex] applied ignore patterns: {before} -> {} files",
         filtered.len()
@@ -795,6 +787,39 @@ mod tests {
                 ".ignore claims vendor/ (respect_gitignore={respect_gitignore}): {rows:?}"
             );
         }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// CC `:293`: below the repository root the rows outside the cwd are
+    /// `../…`, which node-ignore's `filter` throws on whenever an ignore file
+    /// exists; `getFilesUsingGit`'s catch (`:379-381`) returns null and the
+    /// index comes from ripgrep instead.
+    #[tokio::test]
+    async fn ignore_file_with_rows_outside_the_cwd_falls_back_like_official() {
+        let root =
+            std::env::temp_dir().join(format!("cometix-rgignore-up-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::fs::write(root.join("top.rs"), "").unwrap();
+        std::fs::write(root.join("sub/inner.rs"), "").unwrap();
+        std::fs::write(root.join(".ignore"), "vendor/\n").unwrap();
+        // Tracked, so `../top.rs` is a tracked row: the case where CC's
+        // tracked filter throws and `getFilesUsingGit` returns null.
+        for args in [&["init", "--quiet"][..], &["add", "-A"][..]] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        assert_eq!(get_files_using_git(&root.join("sub"), true).await, None);
+        let at_root = get_files_using_git(&root, true).await.expect("no ../ rows");
+        assert!(at_root.iter().any(|row| row == "top.rs"), "{at_root:?}");
 
         std::fs::remove_dir_all(&root).unwrap();
     }

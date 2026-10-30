@@ -93,6 +93,7 @@ pub mod hooks;
 pub mod http;
 pub mod hyperlink;
 pub mod ide;
+pub mod ignore;
 pub mod image_paste;
 pub mod image_resizer;
 pub mod image_store;

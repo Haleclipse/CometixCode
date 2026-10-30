@@ -14,7 +14,6 @@ use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 use crate::utils::permissions::permission_result::{PermissionDecisionReason, PermissionResult};
 use crate::utils::process_env::JsTruthy;
 use crate::utils::settings::constants::SettingSource;
-use ignore::gitignore::GitignoreBuilder;
 use indexmap::IndexMap;
 use regex::Regex;
 use std::path::{Component, Path, PathBuf};
@@ -156,13 +155,23 @@ fn relative_path_string(root: &str, path: &str) -> String {
         return String::new();
     }
     let prefix = if root.ends_with('/') {
-        root
+        root.clone()
     } else {
         format!("{root}/")
     };
     path.strip_prefix(&prefix)
         .map(str::to_string)
-        .unwrap_or_else(|| "../".to_string())
+        .unwrap_or_else(|| {
+            // CC `posix.relative`: the root's own parent is `..` (which
+            // `ig.test` throws on); anything else outside starts with `../`.
+            let parent_prefix = format!("{}/", path.trim_end_matches('/'));
+            match root.strip_prefix(&parent_prefix) {
+                Some(rest) if !rest.is_empty() && !rest.trim_end_matches('/').contains('/') => {
+                    "..".to_string()
+                }
+                _ => "../".to_string(),
+            }
+        })
 }
 
 /// Maps to: CC `rootPathForSource(...)`.
@@ -382,14 +391,9 @@ pub fn normalize_patterns_to_path(
 /// stands for the second. Callers pass `utils::cwd::get_cwd()` read in the
 /// same synchronous call, so both reads see one directory.
 ///
-/// npm `ignore` (7.0.5) matches case-insensitively by default (`ignorecase`,
-/// a non-Unicode `i` RegExp): the matcher folds ASCII and
-/// [`js_ignore_case_fold_non_ascii`] folds the rest the way that RegExp does.
-/// Known gaps against node-ignore's own pattern translation: a class with
-/// non-ASCII members never matches (globset compiles a byte regex), a
-/// descending range drops the whole pattern instead of just that range
-/// (node-ignore `sanitizeRange`), and `[!…]`/`\d` follow gitignore, not
-/// node-ignore. Listed under PORTING Honest seams.
+/// The matching is npm `ignore` 7.0.5 itself ([`crate::utils::ignore`]):
+/// case-insensitive, parent directories first, the first positive pattern
+/// reported.
 ///
 /// DEVIATION(SECURITY): deny and ask rules are also tried against the path's
 /// on-disk spelling ([`on_disk_spelling`]: links resolved, the volume's own
@@ -399,7 +403,9 @@ pub fn normalize_patterns_to_path(
 /// case-insensitive volume `/users/x/proj/.env` escapes `Read(./.env)` rooted
 /// at `/Users/x/proj`. UNC paths are never resolved (CC does no I/O on them
 /// before approval), the lookup happens only when rules exist, and allow rules
-/// keep CC's matching. Listed under PORTING Honest seams.
+/// keep CC's matching. Two more for deny and ask only: the gitignore-spec
+/// reading of `[!…]` and `\d` is tried too, and where CC's `ig.test` throws
+/// the rule takes effect. Listed under PORTING Honest seams.
 pub(crate) fn matching_rule_for_input(
     path: &str,
     context: &ToolPermissionContext,
@@ -408,37 +414,40 @@ pub(crate) fn matching_rule_for_input(
     cwd: &Path,
 ) -> Option<PermissionRule> {
     let absolute_path = expand_permission_path(path);
-    let wants_disk_spelling =
-        matches!(behavior, PermissionBehavior::Deny | PermissionBehavior::Ask);
+    let deny_or_ask = matches!(behavior, PermissionBehavior::Deny | PermissionBehavior::Ask);
     let mut disk_spelling: Option<Option<String>> = None;
     for (root, pattern_map) in get_patterns_by_root(context, tool_type, behavior) {
-        // CC gives all adjusted patterns to one `ignore()` (`:989`) for the
-        // decision; `ig.test` reports the first positive pattern that matches
-        // (node-ignore `RuleManager.test`), which is then looked up as
-        // `patternMap.get(p + '/**') ?? patternMap.get(p)` (`:1007-1010`).
-        let mut builder = GitignoreBuilder::new(".");
-        let _ = builder.case_insensitive(true);
-        let mut singles = Vec::new();
-        for pattern in pattern_map.keys() {
-            let adjusted = pattern.strip_suffix("/**").unwrap_or(pattern);
-            let folded = js_ignore_case_fold_non_ascii(adjusted);
-            // A fold that breaks a non-ASCII character range falls back to
-            // the pattern as written rather than dropping the rule.
-            let Some((line, single)) = [folded.as_ref(), adjusted]
-                .into_iter()
-                .find_map(|line| single_pattern_matcher(line).map(|single| (line, single)))
-            else {
-                continue;
-            };
-            if builder.add_line(None, line).is_ok() {
-                singles.push((adjusted, single));
-            }
-        }
-        let Ok(matcher) = builder.build() else {
-            continue;
+        // CC `:978-989`: `/**` dropped (node-ignore matches a path and what
+        // is inside it), then one `ignore().add(patterns)`.
+        let patterns = pattern_map
+            .keys()
+            .map(|pattern| pattern.strip_suffix("/**").unwrap_or(pattern))
+            .collect::<Vec<_>>();
+        let mut ig = crate::utils::ignore::ignore();
+        ig.add(&patterns);
+        // DEVIATION(SECURITY): deny and ask rules are also read the way the
+        // gitignore specification reads `[!…]` and `\d`
+        // (`ignore_with_gitignore_spec_classes`); either reading matching is
+        // enough. Built only when a pattern has a bracket or a backslash.
+        let spec = (deny_or_ask
+            && patterns
+                .iter()
+                .any(|pattern| pattern.contains('[') || pattern.contains('\\')))
+        .then(|| {
+            let mut spec = crate::utils::ignore::ignore_with_gitignore_spec_classes();
+            spec.add(&patterns);
+            spec
+        });
+        // CC `:1008-1018`: map the reported pattern back to its rule and
+        // return, found or not.
+        let lookup = |pattern: &str| {
+            pattern_map
+                .get(&format!("{pattern}/**"))
+                .or_else(|| pattern_map.get(pattern))
+                .cloned()
         };
         let match_root = root.unwrap_or_else(|| cwd.display().to_string());
-        let disk = if wants_disk_spelling {
+        let disk = if deny_or_ask {
             disk_spelling
                 .get_or_insert_with(|| on_disk_spelling(&absolute_path))
                 .as_deref()
@@ -447,70 +456,41 @@ pub(crate) fn matching_rule_for_input(
         };
         for spelling in std::iter::once(absolute_path.as_str()).chain(disk) {
             let relative = relative_path_string(&match_root, spelling);
-            if relative.is_empty() || relative == ".." || relative.starts_with("../") {
+            // CC `:998-1006`: outside the root, or empty (`ig.test` throws on
+            // '').
+            if relative.starts_with("../") || relative.is_empty() {
                 continue;
             }
-            let relative = js_ignore_case_fold_non_ascii(&relative);
-            if !matcher
-                .matched_path_or_any_parents(&*relative, false)
-                .is_ignore()
-            {
-                continue;
+            match ig.test(&relative) {
+                Ok(result) => {
+                    if let (true, Some(rule)) = (result.ignored, result.rule) {
+                        return lookup(&rule.pattern);
+                    }
+                }
+                // DEVIATION(SECURITY): where CC's `ig.test` throws (a bare
+                // `..`, or a rule whose regex source is invalid) the tool call
+                // fails; a deny or ask rule takes effect here instead of being
+                // skipped. Allow rules are skipped.
+                Err(error) if deny_or_ask => {
+                    return match error {
+                        crate::utils::ignore::IgnoreError::InvalidRegex(pattern) => {
+                            lookup(&pattern)
+                        }
+                        crate::utils::ignore::IgnoreError::Path(_) => {
+                            pattern_map.values().next().cloned()
+                        }
+                    };
+                }
+                Err(_) => {}
             }
-            let reported = singles.iter().find(|(_, single)| {
-                single
-                    .matched_path_or_any_parents(&*relative, false)
-                    .is_ignore()
-            });
-            if let Some(rule) = reported.and_then(|(adjusted, _)| {
-                pattern_map
-                    .get(&format!("{adjusted}/**"))
-                    .or_else(|| pattern_map.get(*adjusted))
-            }) {
-                return Some(rule.clone());
+            if let Some(Ok(result)) = spec.as_ref().map(|spec| spec.test(&relative)) {
+                if let (true, Some(rule)) = (result.ignored, result.rule) {
+                    return lookup(&rule.pattern);
+                }
             }
         }
     }
     None
-}
-
-/// One adjusted permission pattern on its own, case-insensitive for ASCII;
-/// `None` when the `ignore` crate rejects it.
-fn single_pattern_matcher(line: &str) -> Option<ignore::gitignore::Gitignore> {
-    let mut builder = GitignoreBuilder::new(".");
-    let _ = builder.case_insensitive(true);
-    builder.add_line(None, line).ok()?;
-    builder.build().ok()
-}
-
-/// ECMAScript `Canonicalize` for a non-Unicode case-insensitive RegExp
-/// (ECMA-262 §22.2.2.7.3), which node-ignore compiles its patterns into
-/// (`i` flag, no `u`), applied to the non-ASCII characters of both the
-/// pattern and the path: each UTF-16 code unit is uppercased when that gives
-/// exactly one code unit, and never from outside ASCII into it. ASCII is left
-/// to the `ignore` crate's case-insensitive mode, which compiles to a byte
-/// regex and folds ASCII only, so character classes and ranges keep their
-/// member-wise meaning. Node 24 and Bun agree: `données`/`DONNÉES`,
-/// `секрет`/`СЕКРЕТ` and `µ`/`Μ` match; `ß`/`SS`, `ſ`/`s`, `ı`/`I` and astral
-/// letters do not. (The Kelvin sign meets `k` only through `expandPath`'s NFC.)
-fn js_ignore_case_fold_non_ascii(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.is_ascii() {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    std::borrow::Cow::Owned(
-        text.chars()
-            .map(|ch| {
-                if ch.is_ascii() || ch.len_utf16() != 1 {
-                    return ch;
-                }
-                let mut upper = ch.to_uppercase();
-                match (upper.next(), upper.next()) {
-                    (Some(up), None) if up.len_utf16() == 1 && !up.is_ascii() => up,
-                    _ => ch,
-                }
-            })
-            .collect(),
-    )
 }
 
 /// The volume's own spelling of `absolute_path` (`native::realpath`, NFC),
@@ -1716,12 +1696,7 @@ mod tests {
     /// pattern `ig.test` reports. The table is the output of
     /// `tests/fixtures/oracles/generators/r4b_ignore_case_oracle.mjs` (Node
     /// 24.12 and Bun print the same lines): rule patterns, path, the reported
-    /// pattern (`None` when not ignored). Three generator lines are left out,
-    /// the known gaps under PORTING Honest seams: `[à-ç]x`/`Áx` and
-    /// `[éa]x`/`Éx` (globset compiles a byte regex, so a class with non-ASCII
-    /// members never matches) and `[a-Zx]y`/`xy` (node-ignore's
-    /// `sanitizeRange` drops only the descending range; globset rejects the
-    /// whole pattern).
+    /// pattern (`None` when not ignored); all 31 lines.
     #[test]
     fn rule_matching_folds_case_like_official_ignore_package() {
         let cwd = PathBuf::from("/workspace/project");
@@ -1748,6 +1723,8 @@ mod tests {
             (&["i"], "\u{130}", None),
             (&["secrets/**"], "SECRETS/a.pem", Some("secrets/**")),
             (&["[a-c]x"], "Bx", Some("[a-c]x")),
+            (&["[\u{e0}-\u{e7}]x"], "\u{c1}x", Some("[\u{e0}-\u{e7}]x")),
+            (&["[\u{e9}a]x"], "\u{c9}x", Some("[\u{e9}a]x")),
             (&["\u{e9}*"], "\u{c9}.txt", Some("\u{e9}*")),
             (&["\\\u{c9}"], "\u{e9}", Some("\\\u{c9}")),
             (&["\u{10428}"], "\u{10400}", None),
@@ -1762,6 +1739,7 @@ mod tests {
             (&["[a-~]x"], "_x", None),
             (&["[a-Z]x"], "ax", None),
             (&["[a-Zx]y"], "by", None),
+            (&["[a-Zx]y"], "xy", Some("[a-Zx]y")),
             // The first positive pattern that matches is the one reported.
             (&["Foo", "foo"], "foo/x", Some("Foo")),
             (&["foo", "Foo"], "FOO", Some("foo")),
@@ -1791,6 +1769,105 @@ mod tests {
                 "{patterns:?} vs {path}"
             );
         }
+    }
+
+    /// DEVIATION(SECURITY): deny/ask also read `[!…]` and `\d` the way the
+    /// gitignore specification does (git: `[!a]x` matches `bx`, `\dx` only
+    /// `dx`), on top of node-ignore's reading (`[!a]x` matches `ax` and `!x`,
+    /// `\dx` matches `5x`). Allow keeps node-ignore's reading only.
+    #[test]
+    fn deny_rules_also_follow_the_gitignore_spec_for_brackets_and_escapes() {
+        let cwd = PathBuf::from("/workspace/project");
+        let matches = |pattern: &str, path: &str, behavior: PermissionBehavior| {
+            let mut context = ToolPermissionContext::default();
+            let rules = vec![PermissionRuleValue::new("Read", Some(pattern.to_string()))];
+            match behavior {
+                PermissionBehavior::Deny => context
+                    .always_deny_rules
+                    .insert(PermissionRuleSource::Session, rules),
+                PermissionBehavior::Ask => context
+                    .always_ask_rules
+                    .insert(PermissionRuleSource::Session, rules),
+                PermissionBehavior::Allow => context
+                    .always_allow_rules
+                    .insert(PermissionRuleSource::Session, rules),
+            };
+            matching_rule_for_input(
+                &format!("/workspace/project/{path}"),
+                &context,
+                FilePermissionType::Read,
+                behavior,
+                &cwd,
+            )
+            .is_some()
+        };
+        for behavior in [PermissionBehavior::Deny, PermissionBehavior::Ask] {
+            for (pattern, path) in [
+                ("[!a]x", "bx"),
+                ("[!a]x", "ax"),
+                ("[^a]x", "bx"),
+                ("\\dx", "dx"),
+                ("\\dx", "5x"),
+            ] {
+                assert!(
+                    matches(pattern, path, behavior),
+                    "{behavior:?} {pattern} {path}"
+                );
+            }
+        }
+        assert!(matches("[!a]x", "ax", PermissionBehavior::Allow));
+        assert!(!matches("[!a]x", "bx", PermissionBehavior::Allow));
+        assert!(!matches("\\dx", "dx", PermissionBehavior::Allow));
+    }
+
+    /// DEVIATION(SECURITY): where CC's `ig.test` throws, the tool call fails;
+    /// a deny rule takes effect instead of being skipped. A bare `..` (the
+    /// parent of the rule root) reports the root's first rule; an invalid
+    /// regex reports its own rule. Allow rules are skipped.
+    #[test]
+    fn deny_rules_take_effect_where_official_ignore_throws() {
+        let cwd = PathBuf::from("/workspace/project");
+        let parent = matching_rule_for_input(
+            "/workspace",
+            &session_deny("Read", ".env"),
+            FilePermissionType::Read,
+            PermissionBehavior::Deny,
+            &cwd,
+        );
+        assert_eq!(
+            parent
+                .and_then(|rule| rule.rule_value.rule_content)
+                .as_deref(),
+            Some(".env")
+        );
+        let invalid = matching_rule_for_input(
+            "/workspace/project/anything",
+            &session_deny("Read", "[\u{e9}-a]x"),
+            FilePermissionType::Read,
+            PermissionBehavior::Deny,
+            &cwd,
+        );
+        assert_eq!(
+            invalid
+                .and_then(|rule| rule.rule_value.rule_content)
+                .as_deref(),
+            Some("[\u{e9}-a]x")
+        );
+        let mut allow = ToolPermissionContext::default();
+        allow.always_allow_rules.insert(
+            PermissionRuleSource::Session,
+            vec![PermissionRuleValue::new("Read", Some(".env".to_string()))],
+        );
+        assert!(
+            matching_rule_for_input(
+                "/workspace",
+                &allow,
+                FilePermissionType::Read,
+                PermissionBehavior::Allow,
+                &cwd,
+            )
+            .is_none()
+        );
     }
 
     /// CC does no filesystem access on UNC paths before approval
@@ -2529,16 +2606,19 @@ mod tests {
         )
         .expect("double-star pattern matches nested path");
         assert_eq!(matched.source, PermissionRuleSource::Session);
-        assert!(
-            matching_rule_for_input(
-                &cwd.join("src/generated/output.rs").display().to_string(),
-                &context,
-                FilePermissionType::Edit,
-                PermissionBehavior::Deny,
-                &cwd,
-            )
-            .is_none()
-        );
+        // node-ignore tests the parent first and an ignored parent cannot be
+        // re-included, so `!src/generated` does not lift the deny (Node 24
+        // and Bun: `ignore().add(['src', '!src/generated', …])
+        // .test('src/generated/output.rs')` is ignored by `src`).
+        let generated = matching_rule_for_input(
+            &cwd.join("src/generated/output.rs").display().to_string(),
+            &context,
+            FilePermissionType::Edit,
+            PermissionBehavior::Deny,
+            &cwd,
+        )
+        .expect("an ignored parent cannot be re-included");
+        assert_eq!(generated.rule_value.rule_content.as_deref(), Some("src/**"));
     }
 
     #[test]
