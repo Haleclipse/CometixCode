@@ -159,6 +159,22 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   (`a:///`) and Node leaves it, and 2 of the J5 class (a `/` path added to a
   non-special URL with a host and an empty path). The expected values follow
   Node.
+- `shell_rule_matching_oracle.mjs <out.jsonl> [count] [seed]` runs CC's
+  `permissionRuleExtractPrefix`, `hasWildcards`, `matchWildcardPattern` and
+  `parsePermissionRule` (`utils/permissions/shellRuleMatching.ts`, statements
+  copied unchanged) on hand-written rules and matches and on a mulberry32
+  stream of patterns (backslash runs, the optional trailing ` *`, astral and
+  titlecase case pairs), with commands built from each pattern so that about
+  half of them match; both case modes. The defaults (20,000, seed 0x5e11)
+  write `../shell-rule-matching-2.1.88/cases.jsonl`: 25,116 lines (5,023 rule
+  parses, 20,093 matches of which 9,568 hit; in 1,176 patterns three or more
+  backslashes precede a `*`, in 529 exactly two, and 1,994 take the optional
+  tail by CC's own test), SHA-256
+  `aaff8c77b10fbf3020f2ddc6fd31c382ed422c52a9732e162307983c8c9cb98b`,
+  identical under Node 24 and Bun. Every string is checked to be well-formed
+  UTF-16, so the Rust `&str` holds it unchanged. Characters whose case
+  mapping Unicode 16 or 17 added are left out: Node 24 (16.0) and Bun (15.1)
+  disagree on them, and regress's tables are 17.0.
 
 ## Harness
 

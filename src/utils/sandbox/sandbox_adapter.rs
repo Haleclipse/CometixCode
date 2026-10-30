@@ -11,7 +11,6 @@ use crate::tools::file_read_tool::prompt::FILE_READ_TOOL_NAME;
 use crate::tools::web_fetch_tool::prompt::WEB_FETCH_TOOL_NAME;
 use crate::types::permissions::PermissionUpdate;
 use crate::utils::permissions::filesystem::get_claude_temp_dir;
-use crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string;
 use crate::utils::process_env::JsTruthy;
 use crate::utils::settings::constants::SettingSource;
 use crate::utils::settings::managed_path::get_managed_settings_drop_in_dir;
@@ -1455,12 +1454,16 @@ pub struct SandboxRuntimeConfig {
     pub ripgrep: Option<serde_json::Value>,
 }
 
-/// Maps to: CC local `permissionRuleExtractPrefix(...)`.
+/// Maps to: CC local `permissionRuleExtractPrefix(...)` (`:78-81`):
+/// `/^(.+):\*$/`, whose `.` stops at a line terminator.
 pub fn permission_rule_extract_prefix(permission_rule: &str) -> Option<String> {
-    permission_rule
-        .strip_suffix(":*")
-        .filter(|prefix| !prefix.is_empty())
-        .map(ToString::to_string)
+    static PREFIX_RULE: std::sync::LazyLock<regress::Regex> = std::sync::LazyLock::new(|| {
+        regress::Regex::new(r"^(.+):\*$").expect("sandbox-adapter.ts regex")
+    });
+    let matched = PREFIX_RULE.find(permission_rule)?;
+    matched
+        .group(1)
+        .map(|prefix| permission_rule[prefix].to_string())
 }
 
 /// Maps to: CC `resolvePathPatternForSandbox(...)`.
@@ -1531,6 +1534,29 @@ fn source_order() -> [SettingSource; 5] {
         SettingSource::Flag,
         SettingSource::Policy,
     ]
+}
+
+/// Maps to: CC local `permissionRuleValueFromString(...)`
+/// (`sandbox-adapter.ts:61-76`), CC's copy kept apart from the global parser:
+/// `/^([^(]+)\(([^)]+)\)$/` and nothing more, so `Read(*)` keeps `*` as its
+/// content (the global parser reads `(*)` as the whole tool) and no `\(`/`\)`
+/// is unescaped.
+fn permission_rule_value_from_string(
+    rule_string: &str,
+) -> crate::types::permissions::PermissionRuleValue {
+    use crate::types::permissions::PermissionRuleValue;
+    static RULE_VALUE: std::sync::LazyLock<regress::Regex> = std::sync::LazyLock::new(|| {
+        regress::Regex::new(r"^([^(]+)\(([^)]+)\)$").expect("sandbox-adapter.ts regex")
+    });
+    let Some(matched) = RULE_VALUE.find(rule_string) else {
+        return PermissionRuleValue::new(rule_string, None);
+    };
+    let tool_name = matched.group(1).map_or("", |range| &rule_string[range]);
+    let rule_content = matched.group(2).map_or("", |range| &rule_string[range]);
+    if tool_name.is_empty() || rule_content.is_empty() {
+        return PermissionRuleValue::new(rule_string, None);
+    }
+    PermissionRuleValue::new(tool_name, Some(rule_content.to_string()))
 }
 
 fn push_web_fetch_domain_rules(target: &mut Vec<String>, rules: Option<&Vec<String>>) {
@@ -3351,6 +3377,71 @@ mod tests {
         );
         assert_eq!(permission_rule_extract_prefix("npm run test"), None);
         assert_eq!(permission_rule_extract_prefix(":*"), None);
+        // `.` stops at LF, CR, LS and PS, not at NEL (Node and Bun).
+        for terminator in ['\n', '\r', '\u{2028}', '\u{2029}'] {
+            assert_eq!(
+                permission_rule_extract_prefix(&format!("a{terminator}b:*")),
+                None
+            );
+        }
+        assert_eq!(
+            permission_rule_extract_prefix("a\u{85}b:*"),
+            Some("a\u{85}b".to_string())
+        );
+    }
+
+    /// CC's local `permissionRuleValueFromString` copy, under Node 24 and Bun.
+    #[test]
+    fn local_rule_value_parser_matches_the_sandbox_adapter_copy() {
+        use crate::types::permissions::PermissionRuleValue;
+        let some =
+            |tool: &str, content: &str| PermissionRuleValue::new(tool, Some(content.to_string()));
+        let whole = |rule: &str| PermissionRuleValue::new(rule, None);
+        for (rule, expected) in [
+            ("Read(*)", some("Read", "*")),
+            ("Edit(*)", some("Edit", "*")),
+            ("Read(x\\y)", some("Read", "x\\y")),
+            ("Read(a\\(b\\))", whole("Read(a\\(b\\))")),
+            ("Edit(src/**)", some("Edit", "src/**")),
+            ("Read", whole("Read")),
+            ("Read()", whole("Read()")),
+            (
+                "WebFetch(domain:example.com)",
+                some("WebFetch", "domain:example.com"),
+            ),
+            ("Edit(a)(b)", whole("Edit(a)(b)")),
+            ("Edit(a\nb)", some("Edit", "a\nb")),
+        ] {
+            assert_eq!(
+                permission_rule_value_from_string(rule),
+                expected,
+                "{rule:?}"
+            );
+        }
+    }
+
+    /// A deny `Read(*)` / `Edit(*)` reaches the sandbox's denyRead / denyWrite
+    /// as `*`, as CC's local parser gives it.
+    #[test]
+    fn deny_star_rules_reach_the_sandbox_lists() {
+        let settings = SettingsJson {
+            permissions: Some(crate::utils::settings::types::PermissionsSettings {
+                deny: Some(vec!["Read(*)".to_string(), "Edit(*)".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (mut allow_write, mut deny_write, mut deny_read) = (Vec::new(), Vec::new(), Vec::new());
+        push_file_permission_paths(
+            &mut allow_write,
+            &mut deny_write,
+            &mut deny_read,
+            SettingSource::Local,
+            &settings,
+        );
+        assert_eq!(deny_read, vec!["*".to_string()]);
+        assert_eq!(deny_write, vec!["*".to_string()]);
+        assert!(allow_write.is_empty());
     }
 
     #[test]

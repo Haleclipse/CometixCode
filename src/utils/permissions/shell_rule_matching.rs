@@ -1,6 +1,18 @@
 //! Shared shell permission rule matching utilities.
 //! Maps to: CC `utils/permissions/shellRuleMatching.ts`.
 
+use crate::utils::string_utils::{JsTrim, js_regex_replace_all};
+use std::sync::LazyLock;
+
+/// CC `:12-20`: null-byte sentinels standing for `\*` and `\\` while the
+/// rest of a wildcard pattern is escaped.
+const ESCAPED_STAR_PLACEHOLDER: &str = "\0ESCAPED_STAR\0";
+const ESCAPED_BACKSLASH_PLACEHOLDER: &str = "\0ESCAPED_BACKSLASH\0";
+
+fn source_regex(source: &str) -> regress::Regex {
+    regress::Regex::new(source).expect("shellRuleMatching.ts regex")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellPermissionRule {
     Exact { command: String },
@@ -8,11 +20,12 @@ pub enum ShellPermissionRule {
     Wildcard { pattern: String },
 }
 
-/// Maps to CC `permissionRuleExtractPrefix(...)`.
+/// Maps to CC `permissionRuleExtractPrefix(...)`: `/^(.+):\*$/`, whose `.`
+/// stops at a line terminator, so `a\nb:*` is no prefix rule.
 pub fn permission_rule_extract_prefix(permission_rule: &str) -> Option<&str> {
-    permission_rule
-        .strip_suffix(":*")
-        .filter(|prefix| !prefix.is_empty())
+    static PREFIX_RULE: LazyLock<regress::Regex> = LazyLock::new(|| source_regex(r"^(.+):\*$"));
+    let matched = PREFIX_RULE.find(permission_rule)?;
+    matched.group(1).map(|prefix| &permission_rule[prefix])
 }
 
 /// Maps to CC `hasWildcards(...)`.
@@ -38,47 +51,67 @@ pub fn has_wildcards(pattern: &str) -> bool {
     false
 }
 
-/// Maps to CC `matchWildcardPattern(...)`.
+/// Maps to CC `matchWildcardPattern(...)` (`:90-155`). The pattern is
+/// trimmed as JS `trim` does, escaped through placeholders and
+/// GetSubstitution as written, and compiled as `new RegExp(…, 's'|'si')`:
+/// no `u`, so it matches UTF-16 code units and `/i` folds by ECMAScript
+/// Canonicalize (the Kelvin sign is not `k`, `ſ` is not `s`). Two known
+/// differences from Node: regress's case tables are Unicode 17.0 and Node
+/// 24's are 16.0, so U+A7CE/A7CF, U+A7D2/A7D3 and U+A7D4/A7D5 fold together
+/// here only; and V8 throws on a source of 32,768 atoms, or on some thousands
+/// of `*` depending on the stack (about 15,500 bare, about 7,000 as `a*`).
+/// CC's `hasPermissionsToUseToolInner` only logs that error, so the tool's
+/// content rules are skipped for the call and the mode and tool-wide rules
+/// decide; regress (like Bun) evaluates such a source, which is stricter, and
+/// refuses only past 65,535 loops, one per `*`, taken as no match.
 pub fn match_wildcard_pattern(pattern: &str, command: &str, case_insensitive: bool) -> bool {
-    let trimmed_pattern = pattern.trim();
-    let mut regex_pattern = String::new();
-    let mut unescaped_star_count = 0usize;
+    static REGEX_SPECIAL: LazyLock<regress::Regex> =
+        LazyLock::new(|| source_regex(r#"[.+?^${}()|[\]\\'"]"#));
+
+    let trimmed_pattern = pattern.js_trim();
+
+    // Process the pattern to handle escape sequences: \* and \\
+    let mut processed = String::new();
     let mut chars = trimmed_pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             match chars.peek().copied() {
                 Some('*') => {
                     chars.next();
-                    regex_pattern.push_str("\\*");
+                    processed.push_str(ESCAPED_STAR_PLACEHOLDER);
                     continue;
                 }
                 Some('\\') => {
                     chars.next();
-                    regex_pattern.push_str("\\\\");
+                    processed.push_str(ESCAPED_BACKSLASH_PLACEHOLDER);
                     continue;
                 }
                 _ => {}
             }
         }
-        if ch == '*' {
-            unescaped_star_count += 1;
-            regex_pattern.push_str(".*");
-        } else {
-            regex_pattern.push_str(&regex::escape(&ch.to_string()));
-        }
+        processed.push(ch);
     }
 
+    let escaped = js_regex_replace_all(&processed, &REGEX_SPECIAL, r"\$&");
+    let with_wildcards = escaped.replace('*', ".*");
+    let mut regex_pattern = with_wildcards
+        .replace(ESCAPED_STAR_PLACEHOLDER, r"\*")
+        .replace(ESCAPED_BACKSLASH_PLACEHOLDER, r"\\");
+
+    let unescaped_star_count = processed.matches('*').count();
     if regex_pattern.ends_with(" .*") && unescaped_star_count == 1 {
-        let keep = regex_pattern.len() - " .*".len();
-        regex_pattern.truncate(keep);
+        regex_pattern.truncate(regex_pattern.len() - " .*".len());
         regex_pattern.push_str("( .*)?");
     }
 
-    let flags = if case_insensitive { "(?si)" } else { "(?s)" };
-    let pattern = format!("{flags}^{regex_pattern}$");
-    regex::Regex::new(&pattern)
-        .map(|regex| regex.is_match(command))
-        .unwrap_or(false)
+    let flags = if case_insensitive { "si" } else { "s" };
+    let source = format!("^{regex_pattern}$");
+    let Ok(regex) = regress::Regex::from_unicode(source.encode_utf16().map(u32::from), flags)
+    else {
+        return false;
+    };
+    let command = command.encode_utf16().collect::<Vec<_>>();
+    regex.find_from_ucs2(&command, 0).next().is_some()
 }
 
 /// Maps to CC `parsePermissionRule(...)`.
@@ -175,6 +208,53 @@ mod tests {
             "echo anything literal",
             false
         ));
+    }
+
+    /// `tests/fixtures/oracles/shell-rule-matching-2.1.88/cases.jsonl`, written
+    /// by `tests/fixtures/oracles/generators/shell_rule_matching_oracle.mjs`
+    /// from CC's `parsePermissionRule` and `matchWildcardPattern` under Node 24
+    /// and Bun (identical): hand-written cases and 20,000 seeded random
+    /// patterns with commands built from them, both case modes.
+    #[test]
+    fn rule_parsing_and_wildcard_matching_follow_the_node_and_bun_corpus() {
+        let corpus =
+            include_str!("../../../tests/fixtures/oracles/shell-rule-matching-2.1.88/cases.jsonl");
+        let mut mismatches = Vec::new();
+        for line in corpus.lines() {
+            let case: serde_json::Value = serde_json::from_str(line).expect("corpus line");
+            let text = |key: &str| case[key].as_str().expect("corpus field");
+            if case.get("rule").is_some() {
+                let parsed = case["parsed"]["value"].as_str().expect("parsed value");
+                let expected = match case["parsed"]["type"].as_str().expect("parsed type") {
+                    "prefix" => ShellPermissionRule::Prefix {
+                        prefix: parsed.to_string(),
+                    },
+                    "wildcard" => ShellPermissionRule::Wildcard {
+                        pattern: parsed.to_string(),
+                    },
+                    _ => ShellPermissionRule::Exact {
+                        command: parsed.to_string(),
+                    },
+                };
+                if parse_permission_rule(text("rule")) != expected {
+                    mismatches.push(format!("rule {line}"));
+                }
+            } else {
+                let case_insensitive = case["caseInsensitive"].as_bool().expect("case flag");
+                let matches = case["matches"].as_bool().expect("matches");
+                if match_wildcard_pattern(text("pattern"), text("command"), case_insensitive)
+                    != matches
+                {
+                    mismatches.push(format!("wildcard {line}"));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatches:\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
     }
 
     #[test]

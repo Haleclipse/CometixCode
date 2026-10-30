@@ -13,13 +13,14 @@ use crate::types::permissions::{
 use crate::utils::fs_operations::{get_fs_implementation, safe_resolve_path};
 use crate::utils::process_env::JsTruthy;
 use crate::utils::settings::types::SettingsJson;
+use crate::utils::string_utils::JsTrim;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Maps to: CC `utils/permissions/permissionSetup.ts:652-664` `parseBaseToolsFromCLI(...)`.
 pub fn parse_base_tools_from_cli(base_tools: &[String]) -> Vec<String> {
     let joined_input = base_tools.join(" ");
-    if crate::tools::parse_tool_preset(joined_input.trim()).is_some() {
+    if crate::tools::parse_tool_preset(joined_input.js_trim()).is_some() {
         return crate::tools::get_tools_for_default_preset();
     }
     parse_tool_list_from_cli(base_tools)
@@ -50,14 +51,14 @@ pub fn parse_tool_list_from_cli(tools: &[String]) -> Vec<String> {
                     current.push(ch);
                 }
                 ',' if !is_in_parens => {
-                    let trimmed = current.trim();
+                    let trimmed = current.js_trim();
                     if !trimmed.is_empty() {
                         result.push(trimmed.to_string());
                     }
                     current.clear();
                 }
                 ' ' if !is_in_parens => {
-                    let trimmed = current.trim();
+                    let trimmed = current.js_trim();
                     if !trimmed.is_empty() {
                         result.push(trimmed.to_string());
                         current.clear();
@@ -67,7 +68,7 @@ pub fn parse_tool_list_from_cli(tools: &[String]) -> Vec<String> {
             }
         }
 
-        let trimmed = current.trim();
+        let trimmed = current.js_trim();
         if !trimmed.is_empty() {
             result.push(trimmed.to_string());
         }
@@ -1114,6 +1115,29 @@ mod tests {
                 "Write".to_string(),
                 "NotebookEdit".to_string(),
             ]
+        );
+    }
+
+    /// Each tool is trimmed as JS `trim` does (Node 24 and Bun on CC's
+    /// `parseToolListFromCLI`): a BOM goes, so a `--disallowedTools` rule
+    /// written after one still names `Bash`; NEL stays.
+    #[test]
+    fn parse_tool_list_from_cli_trims_like_js() {
+        assert_eq!(
+            parse_tool_list_from_cli(&["\u{FEFF}Bash(rm:*)".to_string()]),
+            vec!["Bash(rm:*)".to_string()]
+        );
+        assert_eq!(
+            parse_tool_list_from_cli(&["\u{85}Bash(rm:*)".to_string()]),
+            vec!["\u{85}Bash(rm:*)".to_string()]
+        );
+        assert_eq!(
+            parse_tool_list_from_cli(&["Read\u{85},Bash".to_string()]),
+            vec!["Read\u{85}".to_string(), "Bash".to_string()]
+        );
+        assert_eq!(
+            parse_tool_list_from_cli(&["\u{3000}Edit \u{A0}Write".to_string()]),
+            vec!["Edit".to_string(), "Write".to_string()]
         );
     }
 
