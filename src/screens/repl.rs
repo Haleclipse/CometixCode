@@ -15295,7 +15295,7 @@ mod tests {
 
     /// Writes are enabled, so the project is pinned to a directory under
     /// `root` as well: anything the REPL writes in the project lands there,
-    /// not in the tracked `tests/fixtures/isolated-project`.
+    /// not in the run's shared copy of `tests/fixtures/isolated-project`.
     fn install_keybindings_test_env(root: std::path::PathBuf) -> KeybindingsTestEnv {
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -17291,7 +17291,11 @@ mod tests {
                         0 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Right)),
                         1 if text.contains("Claude Code will always ask") => Some(key(KeyCode::Right)),
                         2 if text.contains("Claude Code will always reject") => Some(key(KeyCode::Right)),
-                        3 if text.contains("Original working directory") => Some(key(KeyCode::Down)),
+                        // The original cwd row wraps once the path is long
+                        // (and its continuation can cover the next row, UI-038),
+                        // so the Workspace tab is told by its description and
+                        // the header-focus footer.
+                        3 if text.contains("Claude Code can read files in the workspace") && text.contains("←/→ tab switch") => Some(key(KeyCode::Down)),
                         4 if text.contains("❯ 1. Add directory") => Some(key(KeyCode::Enter)),
                         5 if text.contains("Enter the path to the directory:") => Some(TerminalEvent::Paste(directory.to_string_lossy().into_owned())),
                         6 if text.chars().filter(|ch| !ch.is_whitespace() && !matches!(*ch, '│' | '┃' | '║')).collect::<String>().contains(directory.file_name().unwrap().to_str().unwrap()) => Some(key(KeyCode::Enter)),
@@ -17413,7 +17417,7 @@ mod tests {
                             1 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Right)),
                             2 if text.contains("Claude Code will always ask") => Some(key(KeyCode::Right)),
                             3 if text.contains("Claude Code will always reject") => Some(key(KeyCode::Right)),
-                            4 if text.contains("Original working directory") => Some(key(KeyCode::Down)),
+                            4 if text.contains("Claude Code can read files in the workspace") && text.contains("←/→ tab switch") => Some(key(KeyCode::Down)),
                             5 if text.contains("❯ 1. Add directory") => Some(key(KeyCode::Enter)),
                             6 if text.contains("Enter the path to the directory:") => Some(TerminalEvent::Paste(directory.to_string_lossy().into_owned())),
                             7 if text.chars().filter(|ch| !ch.is_whitespace() && !matches!(*ch, '│' | '┃' | '║')).collect::<String>().contains(directory.file_name().unwrap().to_str().unwrap()) => Some(key(KeyCode::Enter)),

@@ -176,7 +176,7 @@ pub fn WorkspaceTab<'a>(
     let focused_index = navigation.focused_index().unwrap_or(0);
     element! {
         View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
-            View(flex_direction: FlexDirection::Row, margin_top: 1u32, margin_left: 2u32) {
+            View(flex_direction: FlexDirection::Row, margin_top: 1u32, margin_left: 2u32, gap: 1u32) {
                 Text(content: format!("-  {original_cwd}"))
                 Text(content: "(Original working directory)".to_string(), color: theme.inactive)
             }
@@ -229,9 +229,9 @@ mod tests {
         }
         .render(Some(100))
         .to_string();
-        assert!(text.contains("/repo"), "canvas=\n{text}");
+        // `gap={1}` (`WorkspaceTab.tsx:91`) puts one column between the two.
         assert!(
-            text.contains("Original working directory"),
+            text.contains("-  /repo (Original working directory)"),
             "canvas=\n{text}"
         );
         assert!(

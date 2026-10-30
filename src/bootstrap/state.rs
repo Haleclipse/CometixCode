@@ -245,11 +245,13 @@ pub(crate) static RESOLVED_CWD: LazyLock<PathBuf> = LazyLock::new(|| {
     // Harness pin, test builds only: `projectSettings` roots at this value
     // (`${cwd}/.claude/settings.json`), and it is process state no
     // recipe-scoped env can otherwise reach. `just _prep` builds a fresh
-    // per-run config home under `target/test-home`, serializes its canonical
-    // trust JSON, and points this value at the tracked
-    // `tests/fixtures/isolated-project` instead of whatever repository the
-    // tests happen to run in. `IsolatedProjectSettings` remains the per-test
-    // override. This is environment injection, not a behavior fork: the value
+    // per-run config home under `target/test-home` and a per-run copy of
+    // `tests/fixtures/isolated-project` under the system temp directory,
+    // serializes the copy's canonical trust JSON, and points this value at
+    // the copy instead of whatever repository the tests happen to run in
+    // (outside the home directory, so memory discovery walking its ancestors
+    // finds no host `CLAUDE.md`). `IsolatedProjectSettings` remains the
+    // per-test override. This is environment injection, not a behavior fork: the value
     // only changes where the cwd APPEARS to be, exactly like
     // CLAUDE_CONFIG_DIR, and it seeds all three slots as the real cwd would.
     #[cfg(test)]

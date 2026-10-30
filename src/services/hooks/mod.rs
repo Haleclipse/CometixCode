@@ -816,8 +816,8 @@ pub(crate) mod test_support {
     ///
     /// Under `just test` the answer today is TRUSTED, not untrusted: `just
     /// _prep` builds a fresh per-run home under `target/test-home`, serializes `.claude.json`
-    /// with exactly the canonical tracked `tests/fixtures/isolated-project`
-    /// trust key, and pins that project as the original cwd. So this guard is
+    /// with exactly the canonical trust key of the run's copy of
+    /// `tests/fixtures/isolated-project`, and pins that copy as the original cwd. So this guard is
     /// belt-and-braces against a test that relocates the config home — it is
     /// [`WorkspaceTrustDeniedGuard`] that has to do real work to reach the other
     /// branch.
@@ -852,7 +852,7 @@ pub(crate) mod test_support {
     ///   "do not skip" outright in non-interactive (SDK) mode (`:288-291`);
     /// - `set_session_trust_accepted(false)`, the memory-only home-dir accept;
     /// - the latched `TRUST_DIALOG_ACCEPTED_CACHE` reset;
-    /// - `PinnedProjectDir::at(<scratch>)`, because the tracked
+    /// - `PinnedProjectDir::at(<scratch>)`, because the run's copy of
     ///   `tests/fixtures/isolated-project` IS trusted by the canonical JSON in
     ///   the run's `.claude.json` under `target/test-home` — an untrusted test that skipped this
     ///   step would silently assert nothing.
@@ -1354,12 +1354,13 @@ mod tests {
     /// `should_skip_hook_execution`'s trust arm makes "is this workspace
     /// trusted?" an input to every hook test. Under `just test` the answer is
     /// yes because `just _prep` builds a fresh per-run home under `target/test-home` from tracked
-    /// fixtures and serializes `.claude.json` with exactly the canonical
-    /// `tests/fixtures/isolated-project` trust key that
+    /// fixtures and serializes `.claude.json` with exactly the canonical trust
+    /// key of the run's copy of `tests/fixtures/isolated-project`, which
     /// `COMETIX_TEST_PROJECT_DIR` pins as the original cwd.
     ///
-    /// If this test fails, rerun `just _prep`; it recreates the canonical trust
-    /// JSON and tracked mock credentials. Do NOT respond by adding
+    /// If this test fails, rerun it through a test recipe (`just t …`), whose
+    /// `_prep` recreates the project copy, its canonical trust JSON and the
+    /// tracked mock credentials for that run. Do NOT respond by adding
     /// `SessionTrustGuard` to whatever else went red: a per-test opt-in that
     /// silently makes hooks run is the same trap in the other direction. The
     /// guard belongs only in tests that deliberately relocate the config root

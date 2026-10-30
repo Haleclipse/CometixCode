@@ -9,6 +9,8 @@
 //! `env_utils.rs` (moved 2026-10-03), which maps to CC `utils/envUtils.ts`
 //! and should hold only that file's functions.
 
+use crate::utils::process_env::JsTruthy;
+
 /// Serialises the ~200 test modules that mutate process-wide state.
 ///
 /// `lock()` keeps the `LockResult` shape so both established call forms
@@ -190,19 +192,27 @@ impl TestStateLock {
 /// repository's `.claude/settings.json`, which configures hooks; anything that
 /// then runs those hooks tries to spawn a process.
 ///
-/// `tests/fixtures/isolated-project` is the tracked hook-free workdir used by
-/// the clean-checkout test harness.
+/// It pins the hook-free workdir the harness prepared: the justfile's per-run
+/// copy of `tests/fixtures/isolated-project` outside the home directory
+/// (`COMETIX_TEST_PROJECT_DIR`), the project its `.claude.json` trusts. The
+/// tracked fixture itself is only the fallback outside the recipes: it lives
+/// in this repository, so memory discovery walking its ancestors reads the
+/// repository's and the home directory's `CLAUDE.md` files.
 pub struct IsolatedProjectSettings {
     _project: PinnedProjectDir,
 }
 
 impl IsolatedProjectSettings {
     pub fn pin() -> Self {
-        Self {
-            _project: PinnedProjectDir::at(
+        let project = crate::utils::process_env::var("COMETIX_TEST_PROJECT_DIR")
+            .truthy()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/fixtures/isolated-project"),
-            ),
+                    .join("tests/fixtures/isolated-project")
+            });
+        Self {
+            _project: PinnedProjectDir::at(project),
         }
     }
 }
@@ -256,6 +266,60 @@ impl Drop for PinnedProjectDir {
 
 mod tests {
     use super::*;
+
+    /// The harness invariant project-reading tests depend on, asserted once by
+    /// name: the project the recipes pin is outside the home directory and
+    /// this repository, and none of its ancestors holds what CC reads from
+    /// the project's ancestors, so a project inside either reads the host's
+    /// files as its own. Memory discovery reads `CLAUDE.md`, `.claude/` and
+    /// `CLAUDE.local.md` (`claudemd.ts:851-926`) and MCP discovery `.mcp.json`
+    /// (`services/mcp/config.ts:914-920`), both stopping before the root;
+    /// `getProjectDirsUpToHome` reads `.claude/<subdir>` up to the home
+    /// directory and visits the root too (`markdownConfigLoader.ts:234-282`).
+    /// A `.git` above would move the config key and the walks' stop point.
+    /// Run through `just`; it fails outside the recipes by design.
+    #[test]
+    fn the_harness_project_has_no_host_project_files_above_it() {
+        let project = crate::utils::process_env::var("COMETIX_TEST_PROJECT_DIR")
+            .truthy()
+            .map(std::path::PathBuf::from)
+            .expect("COMETIX_TEST_PROJECT_DIR is unset: run the tests through `just`");
+        assert!(
+            project.is_dir(),
+            "the run's project copy is gone: {project:?}"
+        );
+        let home = crate::utils::node_os::homedir();
+        let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // A home that is the root contains everything and walks nothing.
+        assert!(
+            home.parent().is_none() || !project.starts_with(&home),
+            "project={project:?} home={home:?}"
+        );
+        assert!(
+            !project.starts_with(repository),
+            "project={project:?} repository={repository:?}"
+        );
+        for ancestor in project.ancestors().skip(1) {
+            let names: &[&str] = if ancestor.parent().is_none() {
+                &[".claude", ".git"]
+            } else {
+                &[
+                    "CLAUDE.md",
+                    "CLAUDE.local.md",
+                    ".mcp.json",
+                    ".claude",
+                    ".git",
+                ]
+            };
+            for name in names {
+                let path = ancestor.join(name);
+                assert!(
+                    !path.exists(),
+                    "host project file above the project: {path:?}"
+                );
+            }
+        }
+    }
 
     /// CC tests isolate writes to the ordered environment object used by
     /// `cli/structuredIO.ts:348-360`; restoration must recover that before-state

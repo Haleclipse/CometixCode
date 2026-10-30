@@ -2183,16 +2183,17 @@ mod tests {
         );
         let verbose_text = verbose.to_string();
         assert!(verbose_text.contains("@cell-a,"), "canvas=\n{verbose_text}");
+        // The absolute path leads the header, so where its rest wraps depends
+        // on the project's path; the copy is checked with the wraps undone
+        // (it breaks only at spaces).
+        let flat = verbose_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(
-            verbose_text.contains("content: print('a deliberately"),
-            "canvas=\n{verbose_text}"
-        );
-        assert!(
-            verbose_text.contains("long not…, cell_type: code,"),
-            "canvas=\n{verbose_text}"
-        );
-        assert!(
-            verbose_text.contains("edit_mode: insert)"),
+            flat.contains(
+                "content: print('a deliberately long not…, cell_type: code, edit_mode: insert)"
+            ),
             "canvas=\n{verbose_text}"
         );
         let notebook_url = crate::components::file_path_link::file_path_to_file_url(&notebook_path);
