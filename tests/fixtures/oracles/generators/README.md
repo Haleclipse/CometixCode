@@ -129,7 +129,8 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   `59ae7e09f47d0949d6edcc1ec470c1f3a4bf12f1e53a82a498f5680fa18aaac4`, identical
   under Node 24 and Bun (Node 22 differs on four hand-written ES2025 cases:
   repeated group names and modifier groups). J3b also ran 1,000,050 cases
-  (count 1000000, seed 0xb16b5ed) through a temporary local test.
+  (count 1000000, seed 0xb16b5ed) through a temporary local test; the regress
+  compliance batch reran them on the regress fork and all of them matched.
 - `j5_url_oracle.mjs <out.jsonl> [count] [seed]` records, for hand-written and
   random URLs, CC's `new URL` fields, zod v4's `z.string().url()` value, and
   the WebFetch helpers on them (`isPreapprovedHost` imported from

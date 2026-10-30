@@ -28,7 +28,7 @@
 //! if the source is invalid (`[é-a]` survives `sanitizeRange`, which only looks
 //! at `[0-z]`, and is a descending range); the regex is built up front here,
 //! and the throw (`IgnoreError::InvalidRegex`) happens at that same first
-//! test. The engine seam is described at [`guard_canonicalize`].
+//! test.
 
 use crate::utils::string_utils::js_regex_replace_all_with;
 use regress::{Match, Regex};
@@ -308,9 +308,6 @@ pub struct IgnoreRule {
     #[cfg(test)]
     source: String,
     regex: Option<Regex>,
-    /// Whether `regex` was built from the [`guard_canonicalize`]d source, so
-    /// the tested path is mapped the same way.
-    guarded: bool,
 }
 
 impl IgnoreRule {
@@ -337,28 +334,11 @@ impl IgnoreRule {
             concat(&[&head, &units(r"(?=$|\/$)")])
         });
         let flags = if ignore_case { "i" } else { "" };
-        // Validity is the source's own, as in JS; the guarded build is used
-        // when it compiles too (mapping `ı`/`ſ` can reorder a class range).
-        let original = Regex::from_unicode(source.iter().map(|unit| u32::from(*unit)), flags).ok();
-        let needs_guard = source.iter().any(|unit| guard_canonicalize(*unit) != *unit);
-        let (regex, guarded) = match original {
-            None => (None, false),
-            Some(original) if !needs_guard => (Some(original), true),
-            Some(original) => match Regex::from_unicode(
-                source
-                    .iter()
-                    .map(|unit| u32::from(guard_canonicalize(*unit))),
-                flags,
-            ) {
-                Ok(guarded) => (Some(guarded), true),
-                Err(_) => (Some(original), false),
-            },
-        };
+        let regex = Regex::from_unicode(source.iter().map(|unit| u32::from(*unit)), flags).ok();
         Self {
             pattern: pattern.to_string(),
             negative,
             regex,
-            guarded,
             #[cfg(test)]
             source: String::from_utf16_lossy(&source),
         }
@@ -370,35 +350,7 @@ impl IgnoreRule {
         let Some(regex) = self.regex.as_ref() else {
             return Err(IgnoreError::InvalidRegex(self.pattern.clone()));
         };
-        if !self.guarded {
-            return Ok(test(regex, path));
-        }
-        let path = path
-            .iter()
-            .map(|unit| guard_canonicalize(*unit))
-            .collect::<Vec<_>>();
-        Ok(test(regex, &path))
-    }
-}
-
-/// regress's non-Unicode `Canonicalize` uppercases literals through its table
-/// but skips the step that keeps a character at or above 128 from folding into
-/// ASCII (ECMA-262 §22.2.2.7.3, step 7); `ı` (U+0131) and `ſ` (U+017F) are
-/// the only characters that step concerns, and without it they would meet
-/// `I` and `S`. Mapping both to noncharacters, in the regex source and in the
-/// tested path alike, makes a literal match only itself, as in JS. Known
-/// limits until regress is fixed: an escaped `ı`/`ſ` in the source
-/// is not mapped; a class range ending at or spanning either character
-/// changes (`[a-ſ]` reaches up to U+FDD1, `[a-ž]` no longer holds `ı`); and
-/// regress's other non-Unicode case differences remain (classes and `\w` fold
-/// by the Unicode simple case folding closure, literals by the simple
-/// uppercase mapping, and an astral literal is merged into one code point
-/// that UTF-16 input never matches).
-fn guard_canonicalize(unit: u16) -> u16 {
-    match unit {
-        0x0131 => 0xFDD0,
-        0x017F => 0xFDD1,
-        other => other,
+        Ok(test(regex, path))
     }
 }
 
@@ -922,11 +874,11 @@ mod tests {
         assert!(!slash.ignores("a/c").unwrap());
     }
 
-    /// Validity is the source's own: mapping `ı`/`ſ` for regress must not
-    /// make a JS-invalid range valid (`[ž-ı]`, which JS rejects) or a valid
-    /// one invalid (`[ı-ž]`, which JS accepts; Node and Bun match `žx`).
+    /// A class range around `ı` (U+0131) is valid or not by its code units, as
+    /// in JS: `[ž-ı]` is descending and throws, `[ı-ž]` holds `ž` (Node and
+    /// Bun match `žx`).
     #[test]
-    fn regex_validity_ignores_the_canonicalize_guard() {
+    fn class_range_validity_follows_code_units() {
         let mut descending = ignore();
         descending.add(&["[ž-ı]x"][..]);
         assert!(matches!(

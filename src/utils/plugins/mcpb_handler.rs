@@ -910,47 +910,27 @@ async fn generate_mcp_config(
             Value::String(text) => {
                 let mut result = text.clone();
                 for (key, replacement) in variables {
-                    let regex = regress::Regex::new(&format!(r"\$\{{{key}\}}"));
+                    // `new RegExp(`\\$\\{${key}\\}`, "g")`: no `u`, so the key's
+                    // text is regex source over UTF-16 code units (PORTING `JS
+                    // string replace`), and `result.replace(pattern, replacement)`
+                    // expands the replacement through GetSubstitution. A key that is
+                    // no valid regex makes `new RegExp` throw out of
+                    // `generateMcpConfig`; it is skipped here.
+                    let source = format!(r"\$\{{{key}\}}");
+                    let regex = regress::Regex::from_unicode(
+                        source.encode_utf16().map(u32::from),
+                        regress::Flags::default(),
+                    );
                     if let Ok(regex) = regex {
                         if replacement.is_array() {
                             continue;
                         }
                         let replacement = replacement.as_str().unwrap_or_default();
-                        let mut output = String::new();
-                        let mut offset = 0;
-                        for found in regex.find_iter(&result) {
-                            output.push_str(&result[offset..found.range().start]);
-                            let matched = &result[found.range()];
-                            let mut chars = replacement.chars().peekable();
-                            while let Some(c) = chars.next() {
-                                if c == '$' {
-                                    match chars.peek().copied() {
-                                        Some('$') => {
-                                            chars.next();
-                                            output.push('$');
-                                        }
-                                        Some('&') => {
-                                            chars.next();
-                                            output.push_str(matched);
-                                        }
-                                        Some('`') => {
-                                            chars.next();
-                                            output.push_str(&result[..found.range().start]);
-                                        }
-                                        Some('\'') => {
-                                            chars.next();
-                                            output.push_str(&result[found.range().end..]);
-                                        }
-                                        _ => output.push(c),
-                                    }
-                                } else {
-                                    output.push(c);
-                                }
-                            }
-                            offset = found.range().end;
-                        }
-                        output.push_str(&result[offset..]);
-                        result = output;
+                        result = crate::utils::string_utils::js_regex_replace_all(
+                            &result,
+                            &regex,
+                            replacement,
+                        );
                     }
                 }
                 Value::String(result)
@@ -1090,6 +1070,27 @@ mod tests {
             .unwrap_err()
             .to_string(),
             "Failed to generate MCP server configuration from manifest \"test\""
+        );
+    }
+
+    /// A key is regex source over UTF-16 code units and the replacement goes
+    /// through GetSubstitution, as `new RegExp(…, "g")` and `replace` do:
+    /// Node 24 and Bun run `@anthropic-ai/mcpb`'s `replaceVariables` on these
+    /// strings to `x [b] y`, `x V y` and `x <${user_config.t}> y`.
+    #[tokio::test]
+    async fn generated_config_keys_are_code_unit_regex_with_get_substitution() {
+        let manifest = serde_json::json!({"name":"test","server":{"mcp_config":{"command":"server","args":["x ${user_config.ab} y","x ${user_config.a\u{1F600}} y","x ${user_config.t} y"]}}});
+        let config = serde_json::json!({"a(b)":"[$1]","a\\uD83D\\uDE00":"V","t":"<$&>"});
+        let result = generate_mcp_config(
+            &manifest,
+            std::path::Path::new("/fixture"),
+            config.as_object().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result["args"],
+            serde_json::json!(["x [b] y", "x V y", "x <${user_config.t}> y"])
         );
     }
 

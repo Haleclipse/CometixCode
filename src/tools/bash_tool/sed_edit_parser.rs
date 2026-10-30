@@ -325,76 +325,14 @@ mod tests {
         assert_eq!(apply_sed_substitution("foo", &amp_info), "[foo] &");
     }
 
-    /// Lines (1-based) of the corpus below where regress 0.12.0 departs from
-    /// ECMAScript, which CC's V8 / JSC follow (see PORTING `JS string
-    /// replace` and docs/JS_BUILTINS_CONSOLIDATION.md "J3b 结果"):
-    /// - icase fold: without `u`, `/i` folds `ſ` and `ı` into ASCII and takes
-    ///   no heed of uppercase mappings longer than one character (`ᾀ`); a
-    ///   class or `\w` / `\W` folds the Kelvin sign, `Å` and others by
-    ///   Unicode rules, so `[\W]` with `i` misses ASCII `k` and `s`;
-    /// - u escape: without `u`, a `😀` pair becomes one code point
-    ///   that never matches code units, and `\u{41}` reads as `A` instead of
-    ///   `u` repeated 41 times;
-    /// - quantified assertion: a quantifier on `\b` / `\B` compiles, where JS
-    ///   throws and CC leaves the content as it is;
-    /// - repeated name backreference: `\k<n>` over several groups named `n`
-    ///   also passes on a group that did not take part;
-    /// - astral group name: a name above U+FFFF, passed as code units, does
-    ///   not parse.
-    const REGRESS_DIVERGENCES: &[(usize, &str)] = &[
-        (11, "repeated name backreference"),
-        (15, "icase fold"),
-        (16, "icase fold"),
-        (18, "icase fold"),
-        (19, "icase fold"),
-        (20, "icase fold"),
-        (21, "icase fold"),
-        (28, "u escape"),
-        (30, "u escape"),
-        (31, "u escape"),
-        (33, "astral group name"),
-        (46, "quantified assertion"),
-        (105, "u escape"),
-        (1214, "quantified assertion"),
-        (1434, "icase fold"),
-        (1547, "u escape"),
-        (1983, "quantified assertion"),
-        (2003, "u escape"),
-        (2149, "u escape"),
-        (3002, "icase fold"),
-        (3064, "icase fold"),
-        (3455, "icase fold"),
-        (3579, "icase fold"),
-        (3899, "icase fold"),
-        (4035, "icase fold"),
-        (4066, "u escape"),
-        (4380, "quantified assertion"),
-        (4728, "u escape"),
-        (5314, "icase fold"),
-        (5991, "u escape"),
-        (6653, "u escape"),
-        (7831, "icase fold"),
-        (9107, "u escape"),
-        (9215, "icase fold"),
-        (9938, "u escape"),
-        (10240, "icase fold"),
-        (10346, "icase fold"),
-        (10534, "u escape, icase fold"),
-        (11118, "u escape"),
-        (11214, "u escape"),
-        (11451, "icase fold"),
-        (11503, "icase fold"),
-        (11819, "u escape"),
-    ];
-
     /// `tests/fixtures/oracles/sed-substitution-2.1.88/cases.jsonl`, written
     /// by `tests/fixtures/oracles/generators/j3b_sed_oracle.mjs` from CC's
     /// `applySedSubstitution` under Node 24 and Bun (identical): 50
     /// hand-written and 12,000 random sed infos and contents (a result with a
     /// lone surrogate recorded after `toWellFormed()`, which is what a Rust
-    /// `String` holds). Every line matches except the
-    /// [`REGRESS_DIVERGENCES`], which must still differ (a regress fix shows
-    /// up here and shortens the list).
+    /// `String` holds). Every line matches, the non-`u` `/i` folding, `\u`
+    /// escapes without `u`, quantified `\b` / `\B`, repeated-name `\k<n>` and
+    /// astral group names included (the regress fork's ECMAScript fixes).
     #[test]
     fn apply_sed_substitution_matches_the_node_and_bun_corpus() {
         let corpus =
@@ -417,12 +355,6 @@ mod tests {
             }
         }
         assert_eq!(count, 12_050);
-        assert_eq!(
-            mismatches,
-            REGRESS_DIVERGENCES
-                .iter()
-                .map(|(line, _)| *line)
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(mismatches, Vec::<usize>::new());
     }
 }

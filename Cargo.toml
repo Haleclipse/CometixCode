@@ -101,8 +101,11 @@ ada-url = "=3.3.0"
 # `URLSearchParams`, and `pathToFileURL`.
 url = "2.5.8"
 # CC hook matchers use JavaScript `RegExp`, including lookarounds/backreferences
-# and non-`u` UTF-16 code-unit semantics.
-regress = { version = "0.12.0", features = ["utf16"] }
+# and non-`u` UTF-16 code-unit semantics. Local fork of 0.12.0 (branch
+# `cometix`): non-`u` `/i` Canonicalize, `\u` without `u`, quantified `\b`,
+# duplicate-name `\k`, astral group names, checked against V8 in the fork's
+# `tests/cometix_ecma.rs`.
+regress = { git = "https://github.com/Haleclipse/regress", features = ["utf16"] }
 # picomatch-shaped `claudeMdExcludes` matching against absolute paths.
 globset = "0.4.18"
 indexmap = { version = "2.14.0", features = ["serde"] }
