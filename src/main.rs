@@ -1293,6 +1293,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         )?;
                                     utils::session_restore::process_resumed_conversation(
                                         loaded,
+                                        &target.entries,
                                         initial_agent,
                                         agent_definitions,
                                     )
@@ -2979,6 +2980,7 @@ mod tests {
             .expect("resume should load");
         let processed = crate::utils::session_restore::process_resumed_conversation(
             loaded,
+            &target.entries,
             launch.repl_props.main_thread_agent_definition.clone(),
             launch.initial_state.agent_definitions.clone(),
         )

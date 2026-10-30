@@ -127,11 +127,8 @@ pub fn init_task_output_as_symlink(
     if !crate::utils::session_storage::is_session_write_enabled() {
         return init_task_output(task_id);
     }
-    let target_path = if target_path.is_absolute() {
-        target_path
-    } else {
-        std::env::current_dir()?.join(target_path)
-    };
+    // CC `diskOutput.ts:438/441` `symlink(targetPath, outputPath)`: the target
+    // as given, so a relative one points from the link's own directory.
 
     ensure_output_dir()?;
     let output_path = get_task_output_path(task_id);
@@ -195,6 +192,12 @@ fn output_path_for_io(output_path: &Path) -> std::io::Result<PathBuf> {
             std::io::ErrorKind::PermissionDenied,
             "task-output symlink target changed after registration",
         ));
+    }
+    // A relative link target resolves against the link's directory.
+    if expected.is_relative() {
+        if let Some(parent) = output_path.parent() {
+            return Ok(parent.join(expected));
+        }
     }
     Ok(expected)
 }

@@ -596,11 +596,18 @@ pub fn count_files_rounded_rg(
         }
     }
 
+    // CC `ripgrep.ts:484` `path.resolve(dirPath) === path.resolve(homedir())`:
+    // literal paths compared as strings, no realpath.
     let home = crate::utils::node_os::homedir();
-    if let (Ok(resolved_dir), Ok(resolved_home)) = (dir_path.canonicalize(), home.canonicalize()) {
-        if resolved_dir == resolved_home {
-            store_count_cache(&cache_key, None);
-            return None;
+    {
+        use crate::utils::fs_operations::path::SugarPath as _;
+        if let (Ok(resolved_dir), Ok(resolved_home)) =
+            (dir_path.try_absolutize(), home.try_absolutize())
+        {
+            if resolved_dir.as_os_str() == resolved_home.as_os_str() {
+                store_count_cache(&cache_key, None);
+                return None;
+            }
         }
     }
 

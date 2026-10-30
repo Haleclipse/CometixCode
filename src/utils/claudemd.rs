@@ -963,17 +963,15 @@ fn resolved_exclude_pattern(pattern: &str) -> Option<String> {
     })
 }
 
+/// Maps to: CC `utils/claudemd.ts:547-572` `isClaudeMdExcluded`: the file path
+/// itself, `\` turned into `/`, against the patterns plus their resolved forms
+/// (`resolveExcludePatterns`). Only patterns are resolved, never the file, so
+/// a CLAUDE.md reached through a link is matched by the path it was found at.
 fn claude_md_path_matches_excludes(path: &Path, patterns: &[String]) -> bool {
     if patterns.is_empty() {
         return false;
     }
-    let mut candidates = vec![normalized_slashes(&path.display().to_string())];
-    if let Ok(resolved) = std::fs::canonicalize(path) {
-        let resolved = normalized_slashes(&resolved.display().to_string());
-        if !candidates.contains(&resolved) {
-            candidates.push(resolved);
-        }
-    }
+    let normalized_path = normalized_slashes(&path.display().to_string());
     let mut expanded = patterns
         .iter()
         .map(|pattern| normalized_slashes(pattern))
@@ -995,10 +993,7 @@ fn claude_md_path_matches_excludes(path: &Path, patterns: &[String]) -> bool {
         else {
             return false;
         };
-        let matcher = glob.compile_matcher();
-        candidates
-            .iter()
-            .any(|candidate| matcher.is_match(candidate))
+        glob.compile_matcher().is_match(&normalized_path)
     })
 }
 
@@ -1936,6 +1931,30 @@ mod tests {
         assert!(claude_md_path_matches_excludes(&excluded, &patterns));
         assert!(!claude_md_path_matches_excludes(
             &root.join("nested/.claude/rules/public.md"),
+            &patterns
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC matches the file path itself (`claudemd.ts:558`); only patterns are
+    /// resolved. A CLAUDE.md that is a link into an excluded directory is
+    /// therefore kept, and one found inside a linked directory is matched by
+    /// the path it was found at.
+    #[cfg(unix)]
+    #[test]
+    fn claude_md_excludes_do_not_resolve_the_file_path() {
+        let root = temp_dir("excludes-link");
+        let dotfiles = root.join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("CLAUDE.md"), "shared").unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let link = home.join("CLAUDE.md");
+        std::os::unix::fs::symlink(dotfiles.join("CLAUDE.md"), &link).unwrap();
+        let patterns = vec![format!("{}/**", dotfiles.display())];
+        assert!(!claude_md_path_matches_excludes(&link, &patterns));
+        assert!(claude_md_path_matches_excludes(
+            &dotfiles.join("CLAUDE.md"),
             &patterns
         ));
         let _ = std::fs::remove_dir_all(root);

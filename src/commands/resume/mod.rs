@@ -45,7 +45,6 @@ pub struct ResumeMetadata {
     pub context_collapse_commits: Vec<serde_json::Value>,
     pub context_collapse_snapshot: Option<serde_json::Value>,
     pub skill_restore: conversation::SkillRestoreState,
-    pub read_file_state: Vec<query_helpers::ReadFileStateEntry>,
     pub bash_tools: Vec<String>,
     pub todos: Vec<serde_json::Value>,
     pub agent_name: Option<String>,
@@ -134,11 +133,6 @@ fn load_resolved_arg(resolved: ResolvedResume) -> Result<ResumeTarget, ResumeErr
             }
             ResumeLogSource::LogOption => unreachable!(),
         };
-        let cwd = selection.project_path.clone().unwrap_or_else(|| {
-            crate::bootstrap::state::get_original_cwd()
-                .display()
-                .to_string()
-        });
         // getLastSessionLog spreads convertToLogOption, not loadFullLog's
         // richer indexed metadata (sessionStorage.ts:2479-2524, 3906-3930).
         // Capture fields before deserialization and do not replace absence
@@ -152,13 +146,8 @@ fn load_resolved_arg(resolved: ResolvedResume) -> Result<ResumeTarget, ResumeErr
             .and_then(|entry| entry.get("cwd"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
-        let mut loaded = deserialize_session_entries(
-            &session,
-            entries,
-            &session_file,
-            &selection.session_id,
-            &cwd,
-        )?;
+        let mut loaded =
+            deserialize_session_entries(&session, entries, &session_file, &selection.session_id)?;
         loaded.metadata.agent_name = agent_name;
         loaded.metadata.agent_color = None;
         loaded.metadata.mode = None;
@@ -274,9 +263,6 @@ pub fn load_for_continue() -> Result<ResumeTarget, ResumeError> {
 pub fn load_for_jsonl_file(path: &Path) -> ResumeTarget {
     let (messages, session_id) =
         crate::utils::conversation_recovery::load_messages_from_jsonl_path(path);
-    let cwd = crate::bootstrap::state::get_original_cwd()
-        .display()
-        .to_string();
     // `restoreSkillStateFromMessages` runs for every source, before the
     // deserialization (`conversationRecovery.ts:556-558`).
     let skill_restore = conversation::restore_skill_state_from_messages(&messages);
@@ -284,11 +270,6 @@ pub fn load_for_jsonl_file(path: &Path) -> ResumeTarget {
     let metadata = ResumeMetadata {
         session_id: session_id.clone(),
         skill_restore,
-        read_file_state: query_helpers::extract_read_files_from_messages(
-            &deserialized.messages,
-            &cwd,
-            crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
-        ),
         bash_tools: query_helpers::extract_bash_tools_from_messages(&deserialized.messages),
         todos: session_restore::extract_todos_from_transcript(&deserialized.messages),
         ..ResumeMetadata::default()
@@ -484,20 +465,14 @@ fn matches_exact_resume_title(session: &SessionSummary, query: &str) -> bool {
 fn load_session_entries_for_selection(
     selection: &SessionSelection,
 ) -> Result<ResumeLoad, ResumeError> {
-    let cwd = selection.project_path.clone().unwrap_or_else(|| {
-        crate::bootstrap::state::get_original_cwd()
-            .display()
-            .to_string()
-    });
     if selection.file_path.is_file() {
-        return load_session_entries_from_path(&selection.file_path, &selection.session_id, &cwd);
+        return load_session_entries_from_path(&selection.file_path, &selection.session_id);
     }
 
     if let Some(project_path) = selection.project_path.as_deref() {
         return load_session_entries_from_path(
             &session_storage::get_session_file_path(project_path, &selection.session_id),
             &selection.session_id,
-            project_path,
         );
     }
 
@@ -509,7 +484,6 @@ fn load_session_entries_for_selection(
 fn load_session_entries_from_path(
     path: &PathBuf,
     session_id: &str,
-    cwd: &str,
 ) -> Result<ResumeLoad, ResumeError> {
     let session = session_storage::load_session_structured_from_path(path);
     let entries = session_storage::get_latest_leaf_uuid(&session)
@@ -526,26 +500,26 @@ fn load_session_entries_from_path(
         session_storage::remove_extra_fields(entries)
     };
 
-    deserialize_session_entries(&session, entries, path, session_id, cwd)
+    deserialize_session_entries(&session, entries, path, session_id)
 }
 
 /// Rust carrier adaptation for CC utils/conversationRecovery.ts#loadConversationForResume:
 /// both the session-ID and LogOption branches feed the same deserialization
-/// and restore-state extraction after selecting their source transcript.
+/// and restore-state extraction after selecting their source transcript. The
+/// read-file state is not extracted here (CC's loader does not either); each
+/// consumer does it at CC's point and base: a launch resume after the worktree
+/// is restored (`REPL.tsx:2632`, `session_restore::process_resumed_conversation`),
+/// print with `process.cwd()` (`print.ts:1151`, `cli::print::resumed_seed`),
+/// an in-session `/resume` from the log's project path (`:2452`,
+/// `screens/repl.rs` `resume`).
 fn deserialize_session_entries(
     session: &session_storage::LoadedSession,
     entries: Vec<serde_json::Value>,
     path: &Path,
     session_id: &str,
-    cwd: &str,
 ) -> Result<ResumeLoad, ResumeError> {
     let mut metadata = build_resume_metadata(session, &entries, path, session_id);
     let deserialized = conversation::deserialize_messages_with_interrupt_detection(entries);
-    metadata.read_file_state = query_helpers::extract_read_files_from_messages(
-        &deserialized.messages,
-        cwd,
-        crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
-    );
     metadata.bash_tools = query_helpers::extract_bash_tools_from_messages(&deserialized.messages);
     metadata.todos = session_restore::extract_todos_from_transcript(&deserialized.messages);
 
@@ -602,7 +576,6 @@ fn build_resume_metadata(
                 (entry_session_id(entry) == Some(session_id.as_str())).then(|| entry.clone())
             }),
         skill_restore: conversation::restore_skill_state_from_messages(conversation),
-        read_file_state: Vec::new(),
         bash_tools: Vec::new(),
         todos: Vec::new(),
         agent_name: session.agent_names.get(&session_id).cloned(),
@@ -844,8 +817,7 @@ mod tests {
             .join("\n");
         fs::write(&path, format!("{contents}\n")).unwrap();
 
-        let cwd = path.parent().unwrap().to_string_lossy().to_string();
-        let loaded = load_session_entries_from_path(&path, "session", &cwd).unwrap();
+        let loaded = load_session_entries_from_path(&path, "session").unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(
             loaded.turn_interruption_state,
@@ -1028,8 +1000,7 @@ mod tests {
             .join("\n");
         fs::write(&path, format!("{contents}\n")).unwrap();
 
-        let cwd = path.parent().unwrap().to_string_lossy().to_string();
-        let loaded = load_session_entries_from_path(&path, session_id, &cwd).unwrap();
+        let loaded = load_session_entries_from_path(&path, session_id).unwrap();
         // getLastSessionLog -> convertToLogOption deliberately omits the
         // richer loadFullLog fields; preserve its first-message fields too.
         let direct = load_resolved_arg(ResolvedResume {
@@ -1171,27 +1142,7 @@ mod tests {
             metadata.skill_restore.invoked_skills[0].path,
             "/skills/review"
         );
-        let read_path = Path::new(&cwd).join("src/lib.rs").display().to_string();
-        let write_path = Path::new(&cwd).join("README.md").display().to_string();
-        assert_eq!(metadata.read_file_state.len(), 2);
-        assert_eq!(metadata.read_file_state[0].path, read_path);
-        assert_eq!(
-            metadata.read_file_state[0].content.as_deref(),
-            Some("fn main() {}\nprintln!();")
-        );
-        assert_eq!(
-            metadata.read_file_state[0].source,
-            query_helpers::ReadFileStateSource::Read
-        );
-        assert_eq!(metadata.read_file_state[1].path, write_path);
-        assert_eq!(
-            metadata.read_file_state[1].content.as_deref(),
-            Some("updated readme")
-        );
-        assert_eq!(
-            metadata.read_file_state[1].source,
-            query_helpers::ReadFileStateSource::Write
-        );
+        // The read-file state is extracted by each consumer, not here.
         assert_eq!(metadata.bash_tools, vec!["git".to_string()]);
         assert_eq!(metadata.todos.len(), 1);
         assert_eq!(

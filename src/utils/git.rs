@@ -87,7 +87,10 @@ pub fn find_canonical_git_root(start_path: &Path) -> Option<PathBuf> {
 
 fn resolve_canonical_root(git_root: &Path) -> Option<PathBuf> {
     let git_content = read_small_trimmed(&git_root.join(".git"))?;
-    let git_dir = git_content.strip_prefix("gitdir:")?.trim();
+    let git_dir = {
+        use crate::utils::string_utils::JsTrim as _;
+        git_content.strip_prefix("gitdir:")?.js_trim()
+    };
     let worktree_git_dir = resolve_from(git_root, Path::new(git_dir));
     let common_dir_value = read_small_trimmed(&worktree_git_dir.join("commondir"))?;
     let common_dir = resolve_from(&worktree_git_dir, Path::new(&common_dir_value));
@@ -124,12 +127,21 @@ fn resolve_canonical_root(git_root: &Path) -> Option<PathBuf> {
     }
 }
 
+/// CC `git.ts:128/140/166` `readFileSync(path, 'utf-8').trim()`: invalid UTF-8
+/// decodes to U+FFFD and JS `trim` strips (a BOM goes, NEL stays).
+/// DEVIATION(SAFETY): these files are attacker-controlled in a cloned repo;
+/// a FIFO there would block CC's read forever and a huge file would be read
+/// whole, so only a regular file up to 64 KiB is read. A real `.git` file,
+/// `commondir` or `gitdir` is a single path; for anything else the checkout is
+/// just not mapped to a main repository (nothing inherited from it).
 fn read_small_trimmed(path: &Path) -> Option<String> {
+    use crate::utils::string_utils::JsTrim as _;
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > 64 * 1024 {
         return None;
     }
-    Some(std::fs::read_to_string(path).ok()?.trim().to_string())
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).js_trim().to_string())
 }
 
 fn resolve_from(base: &Path, path: &Path) -> PathBuf {

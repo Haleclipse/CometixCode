@@ -13416,6 +13416,7 @@ mod tests {
                 .expect("fixture should deserialize");
             let result = crate::utils::session_restore::process_resumed_conversation(
                 loaded,
+                &target.entries,
                 None,
                 Arc::new(
                     crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default(),
@@ -16381,11 +16382,31 @@ mod tests {
         let target = resume::ResumeTarget {
             session_id: "session-1".to_string(),
             project_path: Some("/tmp/project".to_string()),
-            entries: vec![json!({
-                "type": "user",
-                "uuid": "user-1",
-                "message": {"content": "restored prompt"}
-            })],
+            // The read-file state is extracted from these messages after the
+            // worktree is restored (`REPL.tsx:2632`), not carried from the
+            // load: the Read call and its result below are its source.
+            entries: vec![
+                json!({
+                    "type": "user",
+                    "uuid": "user-1",
+                    "message": {"content": "restored prompt"}
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "assistant-1",
+                    "message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "read-1", "name": "Read", "input": {"file_path": "/tmp/project/src/lib.rs"}}
+                    ]}
+                }),
+                json!({
+                    "type": "user",
+                    "uuid": "user-2",
+                    "timestamp": "2026-06-29T00:00:00.000Z",
+                    "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "read-1", "content": "     1→fn main() {}"}
+                    ]}
+                }),
+            ],
             turn_interruption_state:
                 crate::utils::conversation::TurnInterruptionState::InterruptedPrompt,
             metadata: resume::ResumeMetadata {
@@ -16408,15 +16429,6 @@ mod tests {
                 })],
                 context_collapse_commits: vec![json!({"type": "context_collapse_commit"})],
                 context_collapse_snapshot: Some(json!({"type": "context_collapse_snapshot"})),
-                read_file_state: vec![crate::utils::query_helpers::ReadFileStateEntry {
-                    path: "/tmp/project/src/lib.rs".to_string(),
-                    content: Some("fn main() {}".to_string()),
-                    timestamp_ms: Some(1),
-                    offset: None,
-                    limit: None,
-                    is_partial_view: false,
-                    source: crate::utils::query_helpers::ReadFileStateSource::Read,
-                }],
                 todos: vec![
                     json!({"content": "resume", "status": "pending", "activeForm": "Resuming"}),
                 ],
@@ -16436,6 +16448,7 @@ mod tests {
             .expect("target should load");
         let result = crate::utils::session_restore::process_resumed_conversation(
             loaded,
+            &target.entries,
             None,
             Arc::new(crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default()),
         )
@@ -16456,6 +16469,11 @@ mod tests {
         assert_eq!(stores.tag.as_deref(), Some("demo"));
         assert_eq!(stores.session_id.as_deref(), Some("session-1"));
         assert_eq!(stores.read_file_state.len(), 1);
+        assert_eq!(stores.read_file_state[0].path, "/tmp/project/src/lib.rs");
+        assert_eq!(
+            stores.read_file_state[0].content.as_deref(),
+            Some("fn main() {}")
+        );
         assert_eq!(stores.bash_tools, vec!["git".to_string()]);
         assert_eq!(stores.attribution_snapshots.len(), 1);
         assert_eq!(stores.content_replacements.len(), 1);
@@ -19439,12 +19457,6 @@ mod tests {
             entries.iter().map(|r| format!("{r}\n")).collect::<String>(),
         )
         .unwrap();
-        let wrong_cache = crate::utils::query_helpers::extract_read_files_from_messages(
-            &entries,
-            "/selection-cwd",
-            crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
-        );
-        assert_eq!(wrong_cache.len(), 2);
         // REPL.tsx:2359/2420 retains raw log.messages for plan recovery even
         // when deserializeMessages removes an interrupted ExitPlanMode call.
         crate::utils::plans::clear_plans_directory_cache();
@@ -19464,7 +19476,6 @@ mod tests {
                 original_messages: Some(original_messages),
                 session_id: Some(target_id.clone()),
                 full_path: Some(full_path.display().to_string()),
-                read_file_state: wrong_cache,
                 ..Default::default()
             },
             entrypoint: Some(ResumeEntrypoint::SlashCommandPicker),

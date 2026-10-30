@@ -447,6 +447,16 @@ fn resumed_seed(
     loaded.session_id = Some(crate::bootstrap::state::get_session_id());
     loaded.agent_name = None;
     loaded.agent_color = None;
+    // CC `print.ts:1151` `extractReadFilesFromMessages(initialMessages, cwd(),
+    // …)`: `cwd` is `process.cwd()` (`:132`), and print restores no worktree.
+    loaded.read_file_state = crate::utils::query_helpers::extract_read_files_from_messages(
+        &target.entries,
+        &crate::utils::fs_operations::path::process_cwd()
+            .unwrap_or_else(|_| crate::bootstrap::state::get_original_cwd())
+            .display()
+            .to_string(),
+        crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
+    );
     // The resumed agent setting is applied only when neither `--agent` nor a
     // settings agent chose the main-thread agent (`print.ts:707-726`).
     let agent_definitions =

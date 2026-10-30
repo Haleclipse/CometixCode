@@ -126,26 +126,36 @@ fn collapse_to_forward_slashes(path: &str) -> String {
     result
 }
 
-fn normalize_for_permission_comparison(path: &str) -> String {
-    let path = collapse_to_forward_slashes(&normalize_permission_path(path));
-    // CC filesystem.ts:716-721 anchors these aliases at the path root.
-    // /private/tmp also matches without a trailing slash; /private/var does not.
-    let path = if let Some(suffix) = path.strip_prefix("/private/var/") {
+/// The macOS aliases CC folds in `pathInWorkingPath` (`filesystem.ts:716-721`),
+/// anchored at the path root: `/private/var/…` becomes `/var/…`, and
+/// `/private/tmp` with or without a trailing part becomes `/tmp…`.
+fn fold_private_alias(path: &str) -> String {
+    if let Some(suffix) = path.strip_prefix("/private/var/") {
         format!("/var/{suffix}")
     } else if path == "/private/tmp" {
         "/tmp".to_string()
     } else if let Some(suffix) = path.strip_prefix("/private/tmp/") {
         format!("/tmp/{suffix}")
     } else {
-        path
-    };
-    path.to_lowercase()
+        path.to_string()
+    }
 }
 
+fn normalize_for_permission_comparison(path: &str) -> String {
+    fold_private_alias(&collapse_to_forward_slashes(&normalize_permission_path(
+        path,
+    )))
+    .to_lowercase()
+}
+
+/// CC `relativePath` (`filesystem.ts:170-179`) is `posix.relative` of the
+/// POSIX forms and maps no `/private` alias. (The alias mapping a former
+/// version did here was a substring replace, so `…/proj/private/tmp/x` became
+/// `…/proj/tmp/x` and a deny on `./private/tmp/**` missed it.) Deny and ask
+/// rules also try the aliases folded at the root ([`fold_private_alias`]) in
+/// [`matching_rule_for_input`].
 fn normalize_for_rule_relative(path: &str) -> String {
     collapse_to_forward_slashes(&normalize_permission_path(path))
-        .replace("/private/var/", "/var/")
-        .replace("/private/tmp/", "/tmp/")
 }
 
 fn relative_path_string(root: &str, path: &str) -> String {
@@ -403,9 +413,14 @@ pub fn normalize_patterns_to_path(
 /// case-insensitive volume `/users/x/proj/.env` escapes `Read(./.env)` rooted
 /// at `/Users/x/proj`. UNC paths are never resolved (CC does no I/O on them
 /// before approval), the lookup happens only when rules exist, and allow rules
-/// keep CC's matching. Two more for deny and ask only: the gitignore-spec
-/// reading of `[!…]` and `\d` is tried too, and where CC's `ig.test` throws
-/// the rule takes effect. Listed under PORTING Honest seams.
+/// keep CC's matching. Three more for deny and ask only: the gitignore-spec
+/// reading of `[!…]` and `\d` is tried too; the macOS `/private/var` and
+/// `/private/tmp` aliases are folded at the root of the rule root and of the
+/// path ([`fold_private_alias`]), one more pair for each; and where CC's
+/// `ig.test` throws the rule takes effect (a folded pair can make the path the
+/// root's parent, `..`, which throws; CC has no such pair, and the rule
+/// reported then is the root's first, not one about the path). Listed under
+/// PORTING Honest seams.
 pub(crate) fn matching_rule_for_input(
     path: &str,
     context: &ToolPermissionContext,
@@ -454,8 +469,29 @@ pub(crate) fn matching_rule_for_input(
         } else {
             None
         };
-        for spelling in std::iter::once(absolute_path.as_str()).chain(disk) {
-            let relative = relative_path_string(&match_root, spelling);
+        let mut pairs = std::iter::once(absolute_path.as_str())
+            .chain(disk)
+            .map(|spelling| (match_root.clone(), spelling.to_string()))
+            .collect::<Vec<_>>();
+        // DEVIATION(SECURITY): deny and ask rules are also matched with the
+        // macOS `/private/var` and `/private/tmp` aliases folded at the root of
+        // the rule root and of the path, as CC's `pathInWorkingPath` folds
+        // them: a rule written through `/var` or `/tmp` meets a path resolved
+        // under `/private`, and a root under `/private` meets a path given
+        // through `/var` or `/tmp` (a `//private/…` pattern meets such a path
+        // through its on-disk spelling). CC's `relativePath` maps no alias;
+        // allow rules follow it.
+        if deny_or_ask {
+            let fold = |path: &str| fold_private_alias(&normalize_for_rule_relative(path));
+            let folded = pairs
+                .iter()
+                .map(|(root, spelling)| (fold(root), fold(spelling)))
+                .filter(|pair| !pairs.contains(pair))
+                .collect::<Vec<_>>();
+            pairs.extend(folded);
+        }
+        for (match_root, spelling) in &pairs {
+            let relative = relative_path_string(match_root, spelling);
             // CC `:998-1006`: outside the root, or empty (`ig.test` throws on
             // '').
             if relative.starts_with("../") || relative.is_empty() {
@@ -2462,30 +2498,34 @@ mod tests {
         let logical = root.join("logical");
         std::fs::create_dir_all(&target).unwrap();
         symlink(&target, &logical).unwrap();
-        let resolved_target = target.canonicalize().unwrap();
-        let normalized_target = resolved_target
-            .display()
-            .to_string()
-            .replace("/private/var/", "/var/")
-            .replace("/private/tmp/", "/tmp/");
-        let absolute_rule = format!("//{}/**", normalized_target.trim_start_matches('/'));
-        let context = context_with_rule(
-            PermissionBehavior::Deny,
-            PermissionRuleSource::Session,
-            absolute_rule.clone(),
-        );
+        // The rule is written once in the resolved target's canonical
+        // spelling and once through its macOS `/var` or `/tmp` alias; the deny
+        // meets the first through the resolved path and the second through the
+        // folded pair.
+        let resolved_target = target.canonicalize().unwrap().display().to_string();
         let candidate = logical.join("new.txt").display().to_string();
-        let result = check_write_permission_for_tool(
-            &candidate,
-            &serde_json::json!({"file_path": &candidate}),
-            &context,
-            &std::env::current_dir().unwrap(),
-        );
-        assert!(
-            matches!(result, PermissionResult::Deny { .. }),
-            "rule={absolute_rule:?} paths={:?} result={result:?}",
-            crate::utils::fs_operations::get_paths_for_permission_check(Path::new(&candidate))
-        );
+        for spelling in [
+            resolved_target.clone(),
+            fold_private_alias(&resolved_target),
+        ] {
+            let absolute_rule = format!("//{}/**", spelling.trim_start_matches('/'));
+            let context = context_with_rule(
+                PermissionBehavior::Deny,
+                PermissionRuleSource::Session,
+                absolute_rule.clone(),
+            );
+            let result = check_write_permission_for_tool(
+                &candidate,
+                &serde_json::json!({"file_path": &candidate}),
+                &context,
+                &std::env::current_dir().unwrap(),
+            );
+            assert!(
+                matches!(result, PermissionResult::Deny { .. }),
+                "rule={absolute_rule:?} paths={:?} result={result:?}",
+                crate::utils::fs_operations::get_paths_for_permission_check(Path::new(&candidate))
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2619,6 +2659,80 @@ mod tests {
         )
         .expect("an ignored parent cannot be re-included");
         assert_eq!(generated.rule_value.rule_content.as_deref(), Some("src/**"));
+    }
+
+    /// `relativePath` is `posix.relative` with no alias mapping: a
+    /// `private/tmp` inside a path stays (a former substring replace turned
+    /// `/work/…/private/tmp/x` into `/work/…/tmp/x` and the deny missed). Deny
+    /// and ask also try the root-anchored macOS aliases; allow does not.
+    #[cfg(unix)]
+    #[test]
+    fn private_aliases_fold_at_the_root_and_only_for_deny_and_ask() {
+        let base = format!("cometix-alias-{}", uuid::Uuid::new_v4().simple());
+        let cwd = std::path::PathBuf::from("/");
+        let matches = |rule: &str, path: &str, behavior: PermissionBehavior| {
+            let context = context_with_rule(behavior, PermissionRuleSource::Session, rule.into());
+            matching_rule_for_input(path, &context, FilePermissionType::Edit, behavior, &cwd)
+                .is_some()
+        };
+        let inner = format!("//work/{base}/private/tmp/**");
+        let inner_path = format!("/work/{base}/private/tmp/secret");
+        assert!(matches(&inner, &inner_path, PermissionBehavior::Deny));
+        assert!(matches(&inner, &inner_path, PermissionBehavior::Allow));
+
+        let through_var = format!("//var/{base}/**");
+        let under_private = format!("/private/var/{base}/a.txt");
+        assert!(matches(
+            &through_var,
+            &under_private,
+            PermissionBehavior::Deny
+        ));
+        assert!(matches(
+            &through_var,
+            &under_private,
+            PermissionBehavior::Ask
+        ));
+        assert!(!matches(
+            &through_var,
+            &under_private,
+            PermissionBehavior::Allow
+        ));
+
+        let through_tmp = format!("//tmp/{base}/**");
+        let under_private_tmp = format!("/private/tmp/{base}/a.txt");
+        assert!(matches(
+            &through_tmp,
+            &under_private_tmp,
+            PermissionBehavior::Deny
+        ));
+        assert!(!matches(
+            &through_tmp,
+            &under_private_tmp,
+            PermissionBehavior::Allow
+        ));
+        // Only at the root: `/x/private/var/…` is no alias.
+        let nested = format!("//x/var/{base}/**");
+        let nested_private = format!("/x/private/var/{base}/a.txt");
+        assert!(!matches(&nested, &nested_private, PermissionBehavior::Deny));
+
+        // The rule root folds too: a relative rule rooted at a cwd under
+        // `/private/var` meets a path given through `/var`. (On macOS the
+        // on-disk spelling reaches it as well; elsewhere only the fold does.)
+        let private_cwd = std::path::PathBuf::from(format!("/private/var/{base}"));
+        let rooted = |behavior: PermissionBehavior| {
+            let context = context_with_rule(behavior, PermissionRuleSource::Session, "x/**".into());
+            matching_rule_for_input(
+                &format!("/var/{base}/x/a"),
+                &context,
+                FilePermissionType::Edit,
+                behavior,
+                &private_cwd,
+            )
+            .is_some()
+        };
+        assert!(rooted(PermissionBehavior::Deny));
+        assert!(rooted(PermissionBehavior::Ask));
+        assert!(!rooted(PermissionBehavior::Allow));
     }
 
     #[test]

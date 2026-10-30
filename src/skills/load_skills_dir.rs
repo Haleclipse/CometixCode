@@ -788,8 +788,14 @@ pub fn load_skills_from_skills_dir(base_path: &Path, source: SkillSource) -> Vec
         }
         let skill_name = entry.file_name().to_string_lossy().to_string();
         let skill_file_path = path.join("SKILL.md");
-        let raw = match fs::read_to_string(&skill_file_path) {
-            Ok(raw) => raw,
+        // CC `:435` `getFsImplementation().readFile(…, { encoding: 'utf-8' })`:
+        // invalid UTF-8 decodes to U+FFFD and a BOM stays, so a SKILL.md that
+        // starts with one has no frontmatter, as in CC.
+        let raw = match crate::utils::fs_operations::get_fs_implementation().read_file_sync(
+            &skill_file_path,
+            crate::utils::fs_operations::BufferEncoding::Utf8,
+        ) {
+            Ok(raw) => raw.to_string_lossy(),
             Err(error) => {
                 // Maps to: CC `:436-445`. A directory without SKILL.md is the
                 // normal "not a skill" case and stays silent; EACCES/EPERM/EIO
@@ -807,7 +813,7 @@ pub fn load_skills_from_skills_dir(base_path: &Path, source: SkillSource) -> Vec
                 continue;
             }
         };
-        let parsed = parse_frontmatter(raw.strip_prefix('\u{feff}').unwrap_or(&raw));
+        let parsed = parse_frontmatter(&raw);
         let mut fields = parse_skill_frontmatter_fields(
             &parsed.frontmatter,
             &parsed.content,
@@ -1119,7 +1125,8 @@ fn deduplicate_skills_by_file_identity(skills: Vec<SkillWithPath>) -> Vec<SkillW
 /// SKILL.md are two identities under realpath and one under `dev:ino`, and CC
 /// takes the symlink-correct side.
 fn get_file_identity(path: &Path) -> Option<String> {
-    fs::canonicalize(path)
+    // `realpath` from `fs/promises` (`:1`), so no Windows `\\?\` prefix.
+    crate::utils::fs_operations::native::realpath(path)
         .ok()
         .map(|path| path.to_string_lossy().to_string())
 }
@@ -1546,6 +1553,39 @@ mod tests {
             .get_prompt_for_command_without_shell(Some("core quick"), "s[$&]")
             .unwrap();
         assert!(prompt.contains("Session=s[${CLAUDE_SESSION_ID}]"));
+    }
+
+    /// CC `:435` reads SKILL.md with `readFile(…, { encoding: 'utf-8' })`: a
+    /// BOM stays, so the frontmatter regex (`/^---…/`) does not match and the
+    /// frontmatter fields are not taken; invalid UTF-8 decodes to U+FFFD
+    /// instead of dropping the skill.
+    #[test]
+    fn skill_md_keeps_a_bom_and_decodes_lossily_like_official() {
+        let root = temp_dir("skills-bom");
+        let skills = root.join("skills");
+        write_file(
+            &skills.join("bom").join("SKILL.md"),
+            "\u{feff}---\nname: Bom Display\ndescription: From frontmatter\n---\nBody",
+        );
+        std::fs::create_dir_all(skills.join("latin")).unwrap();
+        std::fs::write(
+            skills.join("latin").join("SKILL.md"),
+            b"---\ndescription: caf\xe9\n---\nBody",
+        )
+        .unwrap();
+
+        let loaded = load_skills_from_skills_dir(&skills, SkillSource::ProjectSettings);
+        let by_name = |name: &str| {
+            loaded
+                .iter()
+                .find(|loaded| loaded.skill.name == name)
+                .map(|loaded| &loaded.skill)
+        };
+        let bom = by_name("bom").expect("a BOM does not drop the skill");
+        assert_ne!(bom.user_facing_name(), "Bom Display");
+        assert_ne!(bom.description, "From frontmatter");
+        let latin = by_name("latin").expect("invalid UTF-8 does not drop the skill");
+        assert_eq!(latin.description, "caf\u{fffd}");
     }
 
     #[test]

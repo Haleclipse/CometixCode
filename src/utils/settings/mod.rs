@@ -53,16 +53,26 @@ pub struct ManagedFileSettingsPresence {
 // ════════════════════════════════════════════════════════════
 
 /// User → ~/.claude/
-/// Maps to: CC `utils/settings/settings.ts#getSettingsRootPathForSource`.
+/// Maps to: CC `utils/settings/settings.ts:238-252#getSettingsRootPathForSource`:
+/// every root is `resolve`d, so a relative `CLAUDE_CONFIG_DIR` resolves against
+/// the process cwd (rules rooted there would otherwise never match an
+/// absolute path), and the flag source's is `dirname(resolve(path))`.
 pub(crate) fn get_settings_root_path_for_source(source: SettingSource) -> PathBuf {
+    use crate::utils::fs_operations::path::SugarPath as _;
+    let resolve = |path: PathBuf| {
+        path.try_absolutize()
+            .map(|resolved| resolved.into_owned())
+            .unwrap_or(path)
+    };
     match source {
-        SettingSource::User => crate::utils::env_utils::get_claude_config_home_dir(),
+        SettingSource::User => resolve(crate::utils::env_utils::get_claude_config_home_dir()),
         SettingSource::Project | SettingSource::Local | SettingSource::Policy => {
-            crate::bootstrap::state::get_original_cwd()
+            resolve(crate::bootstrap::state::get_original_cwd())
         }
-        SettingSource::Flag => get_flag_settings_path()
-            .and_then(|path| path.parent().map(Path::to_path_buf))
-            .unwrap_or_else(crate::bootstrap::state::get_original_cwd),
+        SettingSource::Flag => match get_flag_settings_path() {
+            Some(path) => crate::utils::fs_operations::native::dirname(&resolve(path)),
+            None => resolve(crate::bootstrap::state::get_original_cwd()),
+        },
     }
 }
 
@@ -269,9 +279,15 @@ pub fn load_settings_from_disk() -> SettingsWithErrors {
             continue;
         };
 
-        let resolved = file_path
-            .canonicalize()
-            .unwrap_or_else(|_| file_path.clone());
+        // CC `settings.ts:743` `resolve(filePath)`: a literal key, so a
+        // settings file linked into another source's place is merged twice.
+        let resolved = {
+            use crate::utils::fs_operations::path::SugarPath as _;
+            file_path
+                .try_absolutize()
+                .map(|path| path.into_owned())
+                .unwrap_or_else(|_| file_path.clone())
+        };
         if seen_files.contains(&resolved) {
             continue;
         }
@@ -627,6 +643,30 @@ mod tests {
     use crate::utils::settings::constants::get_setting_source_display_name_capitalized;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvLock};
     use std::fs;
+
+    /// CC `settings.ts:241` `resolve(getClaudeConfigHomeDir())`: a relative
+    /// `CLAUDE_CONFIG_DIR` roots user-settings rules at an absolute path, the
+    /// process cwd joined with it.
+    #[test]
+    fn user_settings_root_resolves_a_relative_config_dir() {
+        let _lock = env_lock().lock().unwrap();
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", "relative-config-dir");
+        // `path.resolve` against `process.cwd()`, not against a startup cwd.
+        let previous_cwd = std::env::current_dir().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "cometix-settings-root-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let root = get_settings_root_path_for_source(SettingSource::User);
+        let expected = crate::utils::fs_operations::path::process_cwd()
+            .unwrap()
+            .join("relative-config-dir");
+        std::env::set_current_dir(previous_cwd).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(root, expected);
+    }
 
     #[test]
     fn auto_mode_config_matches_official_trusted_source_order_and_alias() {

@@ -154,7 +154,9 @@ impl TryFrom<&crate::commands::resume::ResumeTarget> for ResumeLoadResult {
             pr_repository: metadata.pr_repository.clone(),
             full_path: metadata.full_path.clone(),
             skill_restore: metadata.skill_restore.clone(),
-            read_file_state: metadata.read_file_state.clone(),
+            // Extracted by `process_resumed_conversation` once the worktree
+            // restore has settled the original cwd.
+            read_file_state: Vec::new(),
             bash_tools: metadata.bash_tools.clone(),
             todos: metadata.todos.clone(),
         })
@@ -337,8 +339,14 @@ pub fn exit_restored_worktree() -> Result<(), String> {
 ///
 /// Rust-owned cost counters, session identity, metadata, worktree chdir, and
 /// file adoption are live; model-usage context enrichment and resume telemetry remain seams.
+///
+/// `entries` are the deserialized transcript values `result` was built from.
+/// The read-file state is extracted from them rather than from a round trip of
+/// the typed messages, which fills in timestamps and tool-result content that
+/// the transcript never had.
 pub fn process_resumed_conversation(
     mut result: ResumeLoadResult,
+    entries: &[Value],
     current_agent_definition: Option<
         Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinition>,
     >,
@@ -397,6 +405,18 @@ pub fn process_resumed_conversation(
             format!("Failed to record resumed SessionStart hooks for {session_id}: {error}")
         })?;
     }
+
+    // CC restores the read-file state when the REPL mounts (`REPL.tsx:2632`
+    // `restoreReadFileState(initialMessages, getOriginalCwd())`), after
+    // `restoreWorktreeForResume` above has moved the original cwd into the
+    // session's worktree (`sessionRestore.ts:352-353`).
+    result.read_file_state = crate::utils::query_helpers::extract_read_files_from_messages(
+        entries,
+        &crate::bootstrap::state::get_original_cwd()
+            .display()
+            .to_string(),
+        crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
+    );
 
     Ok(ProcessedResume::from_load_result(
         result,
@@ -1061,6 +1081,7 @@ mod tests {
         let loaded = ResumeLoadResult::try_from(&target).unwrap();
         process_resumed_conversation(
             loaded,
+            &target.entries,
             None,
             Arc::new(crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default()),
         )
@@ -1083,6 +1104,140 @@ mod tests {
         crate::utils::session_storage::clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC restores the read-file state when the REPL mounts (`REPL.tsx:2632`),
+    /// after `restoreWorktreeForResume` moved the original cwd into the
+    /// session's worktree, so a relative Read `file_path` resolves there, not
+    /// in the launch directory.
+    #[test]
+    fn launch_resume_read_file_state_follows_the_restored_worktree() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        let previous_cwd = std::env::current_dir().unwrap();
+        let previous_worktree = crate::utils::worktree::get_current_worktree_session();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-resume-read-state-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let original = root.join("original");
+        let worktree = root.join("worktree");
+        let project_dir = root.join("project-dir");
+        for dir in [&original, &worktree, &project_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::env::set_current_dir(&original).unwrap();
+        let _project = PinnedProjectDir::at(&original);
+        crate::utils::worktree::restore_worktree_session(None);
+
+        let session_id = "resume-read-state-session";
+        let path = project_dir.join(format!("{session_id}.jsonl"));
+        let entries = vec![
+            json!({
+                "type":"assistant",
+                "uuid":"read-state-assistant",
+                "parentUuid":null,
+                "timestamp":"2026-07-12T00:00:00Z",
+                "sessionId":session_id,
+                "message":{"role":"assistant","content":[
+                    {"type":"tool_use","id":"read-1","name":"Read","input":{"file_path":"rel.txt"}}
+                ]}
+            }),
+            json!({
+                "type":"user",
+                "uuid":"read-state-user",
+                "parentUuid":"read-state-assistant",
+                "timestamp":"2026-07-12T00:00:01Z",
+                "sessionId":session_id,
+                "message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"read-1","content":"     1→hello"}
+                ]}
+            }),
+            // CC skips a result whose message has no timestamp
+            // (`queryHelpers.ts:445`); a typed round trip would invent one.
+            json!({
+                "type":"assistant",
+                "uuid":"undated-assistant",
+                "parentUuid":"read-state-user",
+                "timestamp":"2026-07-12T00:00:02Z",
+                "sessionId":session_id,
+                "message":{"role":"assistant","content":[
+                    {"type":"tool_use","id":"read-2","name":"Read","input":{"file_path":"undated.txt"}}
+                ]}
+            }),
+            json!({
+                "type":"user",
+                "uuid":"undated-user",
+                "parentUuid":"undated-assistant",
+                "sessionId":session_id,
+                "message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"read-2","content":"     1→undated"}
+                ]}
+            }),
+        ];
+        std::fs::write(
+            &path,
+            entries
+                .iter()
+                .map(|entry| format!("{entry}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        crate::utils::session_storage::clear_session_metadata();
+        let target = crate::commands::resume::ResumeTarget {
+            session_id: session_id.to_string(),
+            project_path: Some(original.display().to_string()),
+            entries,
+            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
+            metadata: crate::commands::resume::ResumeMetadata {
+                session_id: Some(session_id.to_string()),
+                full_path: Some(path.display().to_string()),
+                ..crate::commands::resume::ResumeMetadata::default()
+            },
+            entrypoint: Some(crate::types::command::ResumeEntrypoint::CliFlag),
+        };
+        let mut loaded = ResumeLoadResult::try_from(&target).unwrap();
+        loaded.worktree_session = Some(
+            serde_json::to_value(crate::utils::worktree::WorktreeSession {
+                original_cwd: original.to_string_lossy().to_string(),
+                worktree_path: worktree.to_string_lossy().to_string(),
+                worktree_name: "restored".to_string(),
+                session_id: session_id.to_string(),
+                ..crate::utils::worktree::WorktreeSession::default()
+            })
+            .unwrap(),
+        );
+
+        let processed = process_resumed_conversation(
+            loaded,
+            &target.entries,
+            None,
+            Arc::new(crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default()),
+        )
+        .unwrap();
+        let worktree_cwd = crate::bootstrap::state::get_original_cwd();
+        let read_paths = processed
+            .resume_restore_stores
+            .read_file_state
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>();
+
+        crate::utils::session_storage::clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        std::env::set_current_dir(previous_cwd).unwrap();
+        crate::utils::worktree::restore_worktree_session(previous_worktree);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(worktree_cwd, worktree);
+        assert_eq!(
+            read_paths,
+            vec![worktree.join("rel.txt").display().to_string()]
+        );
     }
 
     #[test]
@@ -1119,8 +1274,8 @@ mod tests {
         };
 
         let loaded = ResumeLoadResult::try_from(&target).expect("resume should load");
-        let processed =
-            process_resumed_conversation(loaded, None, definitions).expect("resume should process");
+        let processed = process_resumed_conversation(loaded, &target.entries, None, definitions)
+            .expect("resume should process");
         let mut state = crate::state::app_state_store::AppState {
             // Saved/env state does not have bootstrap-override identity and
             // therefore must not suppress the resumed agent model.

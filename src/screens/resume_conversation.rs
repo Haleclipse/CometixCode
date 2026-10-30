@@ -527,13 +527,13 @@ pub fn ResumeConversation(
                             let restored = resume::load_for_picker_selection(&selection)
                                 .map_err(|error| error.to_string())
                                 .and_then(|target| {
-                                    crate::utils::conversation_recovery::load_conversation_for_resume(
-                                        &target,
-                                    )
-                                })
-                                .and_then(|loaded| {
+                                    let loaded =
+                                        crate::utils::conversation_recovery::load_conversation_for_resume(
+                                            &target,
+                                        )?;
                                     crate::utils::session_restore::process_resumed_conversation(
                                         loaded,
+                                        &target.entries,
                                         initial_agent,
                                         agent_definitions,
                                     )

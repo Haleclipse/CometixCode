@@ -376,72 +376,31 @@ pub fn add_line_numbers(content: &str, start_line: &serde_json::Value) -> String
         .join("\n")
 }
 
-/// Maps to: CC `utils/file.ts` `getDisplayPath` — prefer cwd-relative, else `~`.
+/// Maps to: CC `utils/file.ts:155-170` `getDisplayPath` with
+/// `getAbsoluteAndRelativePaths` (`:144-153`): `relative(getCwd(),
+/// expandPath(path))` when that is non-empty and does not start with `..`
+/// (cwd itself gives `""`, which falls through); else `~` and the rest when
+/// the path as given starts with the home directory and a separator; else the
+/// path as given. No realpath and no separator rewriting. `expandPath` throws
+/// on a NUL byte, which would take the render down in CC; here that case just
+/// skips the relative form.
 pub fn get_display_path(path: &str) -> String {
-    let cwd = crate::bootstrap::state::get_original_cwd();
-    let absolute = expand_path_for_display(path, &cwd);
-    let absolute_path = std::path::Path::new(&absolute);
-    if let Ok(relative) = absolute_path.strip_prefix(&cwd) {
-        let relative = relative.to_string_lossy().replace('\\', "/");
-        // Node `path.relative` yields `""` for cwd itself; keep that shape.
-        if !relative.starts_with("..") {
-            return relative;
-        }
-    }
-    if let (Ok(canon_path), Ok(canon_cwd)) = (absolute_path.canonicalize(), cwd.canonicalize()) {
-        if let Ok(relative) = canon_path.strip_prefix(&canon_cwd) {
-            let relative = relative.to_string_lossy().replace('\\', "/");
-            if !relative.starts_with("..") {
+    if !path.is_empty() {
+        if let Ok(absolute) = crate::utils::path::expand_path(path, None) {
+            let relative =
+                crate::utils::path::node_path_relative(&crate::utils::cwd::get_cwd(), &absolute);
+            if !relative.is_empty() && !relative.starts_with("..") {
                 return relative;
             }
         }
     }
-
     let home = crate::utils::node_os::homedir()
         .to_string_lossy()
         .into_owned();
-    let home_prefix = format!("{home}{}", std::path::MAIN_SEPARATOR);
-    if absolute.starts_with(&home_prefix) || path.starts_with(&home_prefix) {
-        let source = if absolute.starts_with(&home_prefix) {
-            absolute.as_str()
-        } else {
-            path
-        };
-        return format!("~{}", &source[home.len()..].replace('\\', "/"));
-    }
-    if absolute == home || path == home {
-        return "~".to_string();
+    if path.starts_with(&format!("{home}{}", std::path::MAIN_SEPARATOR)) {
+        return format!("~{}", &path[home.len()..]);
     }
     path.to_string()
-}
-
-/// Maps to: CC `utils/path.ts` `expandPath` (display subset: `~`, absolute, cwd-join).
-fn expand_path_for_display(path: &str, cwd: &std::path::Path) -> String {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return cwd.to_string_lossy().replace('\\', "/");
-    }
-    let home = || {
-        crate::utils::node_os::homedir()
-            .to_string_lossy()
-            .into_owned()
-    };
-    if trimmed == "~" {
-        return home();
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return format!("{}/{rest}", home()).replace('\\', "/");
-    }
-    if cfg!(windows) {
-        if let Some(rest) = trimmed.strip_prefix("~\\") {
-            return format!("{}\\{rest}", home());
-        }
-    }
-    let candidate = std::path::Path::new(trimmed);
-    if candidate.is_absolute() {
-        return trimmed.replace('\\', "/");
-    }
-    cwd.join(candidate).to_string_lossy().replace('\\', "/")
 }
 
 /// Normalize a file path for comparison, handling platform differences. On
@@ -718,6 +677,21 @@ mod tests {
             get_display_path("/home/someone/outside-project/file.rs"),
             "~/outside-project/file.rs"
         );
+        // The rest as Node's `getDisplayPath` gives it: cwd itself and the
+        // home directory itself stay as given, `..` and `.` resolve, the
+        // input is trimmed for the relative form, and `~` is only added to an
+        // absolute path under home.
+        let cwd_text = cwd.to_string_lossy().into_owned();
+        assert_eq!(get_display_path(&cwd_text), cwd_text);
+        assert_eq!(get_display_path(""), "");
+        assert_eq!(get_display_path("/home/someone"), "/home/someone");
+        assert_eq!(get_display_path("~/x"), "~/x");
+        assert_eq!(get_display_path("a/../b"), "b");
+        assert_eq!(get_display_path("  src  "), "src");
+        assert_eq!(get_display_path(&format!("{cwd_text}/./src//x")), "src/x");
+        assert_eq!(get_display_path("../sibling"), "../sibling");
+        let outside = format!("{cwd_text}/../other/x");
+        assert_eq!(get_display_path(&outside), outside);
 
         let _ = std::fs::remove_dir_all(&cwd);
     }

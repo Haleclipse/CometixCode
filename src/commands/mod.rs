@@ -1012,10 +1012,9 @@ fn load_all_commands(cwd: &Path) -> Vec<Command> {
     // the memo on the generation counter and discarding stale generations gives
     // the same invalidation without the watcher module.
     let generation = crate::skills::load_skills_dir::dynamic_skills_generation();
-    let cache_key = (
-        cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()),
-        generation,
-    );
+    // CC `commands.ts:449` lodash `memoize(async (cwd: string) => …)`: keyed by
+    // the cwd string as passed.
+    let cache_key = (cwd.to_path_buf(), generation);
     {
         let mut cache = LOAD_ALL_COMMANDS_CACHE
             .lock()
