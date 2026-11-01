@@ -245,10 +245,12 @@ mod tests {
         let initial_style = initial_style.to_string();
         futures::executor::block_on(async move {
             let (keys, events) = async_channel::unbounded();
-            let mut app = element!(PickerHarness(
-                initial_style: initial_style,
-                results: Some(Arc::new(Mutex::new(Vec::new()))),
-            ));
+            let mut app = element!(
+                PickerHarness(
+                    initial_style: initial_style,
+                    results: Some(Arc::new(Mutex::new(Vec::new()))),
+                )
+            );
             let mut render_loop = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(120, 40),
             ));

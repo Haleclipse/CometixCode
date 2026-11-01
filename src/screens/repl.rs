@@ -13912,10 +13912,12 @@ mod tests {
             )
         }));
         let renderable = Arc::new(renderable);
-        let app = element!(ReplInitialMessagesHarness(
-            initial_messages: Arc::new(Vec::new()),
-            initial_renderable_messages: renderable,
-        ))
+        let app = element!(
+            ReplInitialMessagesHarness(
+                initial_messages: Arc::new(Vec::new()),
+                initial_renderable_messages: renderable,
+            )
+        )
         .into_any();
         // Height 20 keeps the Edit row offscreen; width 200 must hold the
         // gate workdir's verbose absolute path on one row, because until

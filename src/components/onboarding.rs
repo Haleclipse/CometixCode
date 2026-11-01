@@ -1002,10 +1002,8 @@ mod tests {
     ) -> String {
         futures::executor::block_on(async move {
             let (keys, events) = async_channel::unbounded();
-            let mut app = element!(StepHarness(
-                initial_step: Some(initial_step),
-                unbind_confirmation_escape,
-            ));
+            let mut app =
+                element!(StepHarness(initial_step: Some(initial_step), unbind_confirmation_escape));
             let mut render_loop = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(120, 40),
             ));

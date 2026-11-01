@@ -376,11 +376,13 @@ mod tests {
     ) -> Vec<String> {
         futures::executor::block_on(async move {
             let (keys, events) = async_channel::unbounded();
-            let mut app = element!(ToggleHarness(
-                current_value: current_value,
-                is_mid_conversation: is_mid_conversation,
-                results: Some(Arc::new(Mutex::new(Vec::new()))),
-            ));
+            let mut app = element!(
+                ToggleHarness(
+                    current_value: current_value,
+                    is_mid_conversation: is_mid_conversation,
+                    results: Some(Arc::new(Mutex::new(Vec::new()))),
+                )
+            );
             let mut render_loop = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(100, 30),
             ));
