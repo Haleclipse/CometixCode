@@ -2479,12 +2479,15 @@ mod tests {
                     "type": "user",
                     "uuid": "user-1",
                     "parentUuid": null,
+                    "timestamp": "2025-01-01T00:00:00.000Z",
                     "message": {"content": [{"type": "text", "text": "Preview restore prompt"}]}
                 }),
                 json!({
                     "type": "assistant",
                     "uuid": "assistant-1",
                     "parentUuid": "user-1",
+                    // CC `findLatestMessage` picks only a timestamped leaf.
+                    "timestamp": "2025-01-01T00:00:01.000Z",
                     "message": {"content": [{"type": "text", "text": "Preview restore assistant line"}]}
                 })
             ),
@@ -2592,12 +2595,15 @@ mod tests {
                     "type": "user",
                     "uuid": "user-select",
                     "parentUuid": null,
+                    "timestamp": "2025-01-01T00:00:00.000Z",
                     "message": {"content": [{"type": "text", "text": "Preview select prompt"}]}
                 }),
                 json!({
                     "type": "assistant",
                     "uuid": "assistant-select",
                     "parentUuid": "user-select",
+                    // CC `findLatestMessage` picks only a timestamped leaf.
+                    "timestamp": "2025-01-01T00:00:01.000Z",
                     "message": {"content": [{"type": "text", "text": "Preview select assistant line"}]}
                 })
             ),

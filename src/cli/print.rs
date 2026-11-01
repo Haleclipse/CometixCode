@@ -360,7 +360,7 @@ fn resumed_seed(
     target: &crate::commands::resume::ResumeTarget,
     from_log: bool,
 ) -> Result<QueryEngineResumeSeed, String> {
-    let mut loaded = crate::utils::session_restore::ResumeLoadResult::try_from(target)?;
+    let mut loaded = crate::utils::session_restore::ResumeLoadResult::from(target);
     if !from_log {
         // `loadMessagesFromJsonlPath`'s leaf session ID, possibly none.
         loaded.session_id = target.metadata.session_id.clone();

@@ -3373,7 +3373,7 @@ fn resume(
         target.entries = deserialized.messages;
         target.turn_interruption_state = deserialized.turn_interruption_state;
     }
-    let mut loaded = crate::utils::session_restore::ResumeLoadResult::try_from(&target)?;
+    let mut loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
     if crate::utils::feature_flags::feature_enabled(
         crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
     ) {
@@ -11624,7 +11624,7 @@ mod tests {
             entrypoint: Some(ResumeEntrypoint::Fork),
         };
         let result = crate::utils::session_restore::ProcessedResume::from_load_result(
-            crate::utils::session_restore::ResumeLoadResult::try_from(&target).unwrap(),
+            crate::utils::session_restore::ResumeLoadResult::from(&target),
             None,
             Arc::new(Default::default()),
         );
@@ -11689,12 +11689,9 @@ mod tests {
             "branch original prompt",
             "branch original answer",
         );
-        // CC recordTranscript persists ISO timestamps. This shared minimal
-        // fixture omits them; supply valid source times here so loadFullLog's
-        // findLatestMessage can select its user/assistant leaf rather than
-        // exercising the malformed-log fallback.
+        // Fixed source times, so the fork's copied rows carry a known date.
         let mut source_rows =
-            crate::utils::session_storage::load_session_raw_from_path(&source_file);
+            crate::utils::json::parse_jsonl(&std::fs::read(&source_file).unwrap());
         let source_time = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00.000Z").unwrap();
         for (index, entry) in source_rows.iter_mut().enumerate() {
             entry["timestamp"] = serde_json::Value::String(
@@ -11838,7 +11835,7 @@ mod tests {
         // reset the active file pointer. Dedup leaves only these new system
         // rows, so flush drains writes but does not materialize pending entries.
         assert!(
-            crate::utils::session_storage::load_session_raw_from_path(&fork_path)
+            crate::utils::json::parse_jsonl(&std::fs::read(&fork_path).unwrap_or_default())
                 .iter()
                 .all(|entry| !(entry["type"] == "system" && entry["subtype"] == "local_command"))
         );
@@ -11861,7 +11858,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        let stored = crate::utils::session_storage::load_session_raw_from_path(&fork_path);
+        let stored = crate::utils::json::parse_jsonl(&std::fs::read(&fork_path).unwrap());
         let stored_receipts = stored
             .iter()
             .filter(|entry| entry["type"] == "system" && entry["subtype"] == "local_command")
@@ -13412,8 +13409,7 @@ mod tests {
             };
             let target =
                 resume::load_for_picker_selection(&selection).expect("fixture should load");
-            let loaded = crate::utils::session_restore::ResumeLoadResult::try_from(&target)
-                .expect("fixture should deserialize");
+            let loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
             let result = crate::utils::session_restore::process_resumed_conversation(
                 loaded,
                 &target.entries,
@@ -15581,12 +15577,16 @@ mod tests {
         .expect("session fixture directory should be created");
         let user_uuid = Uuid::new_v4().to_string();
         let assistant_uuid = Uuid::new_v4().to_string();
+        // CC `findLatestMessage` (`sessionStorage.ts:2045-2061`) only picks a
+        // leaf with a parseable timestamp, which every written message has.
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let mut fixture_entries = vec![
             json!({
                 "type": "user",
                 "uuid": user_uuid,
                 "sessionId": session_id,
                 "cwd": project_path,
+                "timestamp": timestamp,
                 "message": {"role": "user", "content": prompt_text}
             }),
             json!({
@@ -15595,6 +15595,7 @@ mod tests {
                 "parentUuid": user_uuid,
                 "sessionId": session_id,
                 "cwd": project_path,
+                "timestamp": timestamp,
                 "message": {
                     "role": "assistant",
                     "content": [{"type": "text", "text": assistant_text}]
@@ -16444,8 +16445,7 @@ mod tests {
             entrypoint: Some(ResumeEntrypoint::SlashCommandPicker),
         };
 
-        let loaded = crate::utils::session_restore::ResumeLoadResult::try_from(&target)
-            .expect("target should load");
+        let loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
         let result = crate::utils::session_restore::process_resumed_conversation(
             loaded,
             &target.entries,
@@ -16520,7 +16520,9 @@ mod tests {
     }
 
     #[test]
-    fn resume_load_result_rejects_empty_model_conversation() {
+    fn resume_load_result_keeps_an_empty_conversation() {
+        // CC `conversationRecovery.ts:553-589` returns the result whatever the
+        // deserialized messages are; only a missing log is `null`.
         let target = resume::ResumeTarget {
             session_id: "empty-session".to_string(),
             project_path: None,
@@ -16530,12 +16532,10 @@ mod tests {
             entrypoint: Some(ResumeEntrypoint::SlashCommandSessionId),
         };
 
-        let error = crate::utils::session_restore::ResumeLoadResult::try_from(&target)
-            .expect_err("empty transcript should fail");
-        assert_eq!(
-            error,
-            "Session empty-session has no renderable transcript messages."
-        );
+        let loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
+        assert!(loaded.messages.is_empty());
+        assert!(loaded.renderable_messages.is_empty());
+        assert_eq!(loaded.session_id.as_deref(), Some("empty-session"));
     }
 
     #[test]
@@ -17894,12 +17894,17 @@ mod tests {
     }
 
     #[test]
-    fn resume_picker_selection_error_appends_official_on_done_output_without_system_notice() {
-        // Mirror the process runtime published by the production entrypoint.
+    fn resume_picker_selection_of_an_empty_session_resumes_it_without_an_error() {
+        // CC lists an empty session file (`enrichLog` falls back to the
+        // "(session)" title, `sessionStorage.ts:5049-5054`); `loadFullLog`
+        // hands it back with no messages (`:2985-2995`), and neither
+        // `loadConversationForResume` nor `REPL.resume` rejects that, so the
+        // picker closes onto an empty conversation of that session with no
+        // `Failed to resume` row (`resume.tsx:225-236`).
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let config_home = std::env::temp_dir().join(format!(
-            "cometix-repl-resume-select-error-{}",
+            "cometix-repl-resume-select-empty-{}",
             Uuid::new_v4()
         ));
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
@@ -17914,9 +17919,10 @@ mod tests {
         let before = std::fs::read_to_string(&session_file)
             .expect("empty session fixture should be readable before picker selection");
 
-        // The script ends on the failure row and then exits, so the
-        // selector-cleared and no-write checks cover every frame from there on.
-        let final_needles = ["/resume", "Failed to resume", "❯"];
+        // The script ends on the idle PromptInput the closed picker gives
+        // back, then exits, so the no-error and no-write checks cover every
+        // frame from there on.
+        let final_needles = ["❯", "? for shortcuts"];
         let rendered = script_frame_texts(&run_repl_script_to_exit(
             element!(ReplHarness).into_any(),
             vec![
@@ -17927,42 +17933,39 @@ mod tests {
                 script_step(&final_needles, Vec::new()),
             ],
         ));
-        let failed_at = first_frame_index_with(&rendered, &final_needles);
-        let text = &rendered[failed_at];
+        // The idle PromptInput is on screen before `/resume` too: look for it
+        // only after the picker opened.
+        let picker_at = rendered
+            .iter()
+            .position(|frame| frame.contains("Resume Session"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "picker should show the empty fixture before selection; canvases=\n{}",
+                    rendered.join("\n--- frame ---\n")
+                )
+            });
+        let resumed_at = picker_at + first_frame_index_with(&rendered[picker_at..], &final_needles);
+        let resumed_session_id = crate::bootstrap::state::get_session_id();
         let after = std::fs::read_to_string(&session_file)
             .expect("empty session fixture should remain readable after picker selection");
         let _ = std::fs::remove_dir_all(&config_home);
 
-        assert!(
-            rendered
-                .iter()
-                .any(|frame| frame.contains("Resume Session")),
-            "picker should show the empty fixture before selection; canvases=\n{}",
-            rendered.join("\n--- frame ---\n")
+        assert_eq!(
+            resumed_session_id, session_id,
+            "selecting the empty session should switch to it"
         );
-        assert!(
-            text.contains("/resume"),
-            "picker selection failure should append the command row; canvas=\n{text}"
-        );
-        // CC resume.tsx:233-235 includes the failure prefix. Compare the
-        // complete receipt across terminal wrapping, including this session ID.
-        let wrapped_text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            wrapped_text.contains(&format!(
-                "Failed to resume: Session {session_id} has no transcript messages."
-            )),
-            "picker selection failure should append the complete official local command output; canvas=\n{text}"
-        );
-        for text in &rendered[failed_at..] {
+        for text in &rendered[resumed_at..] {
             assert!(
                 !text.contains("Resume Session"),
-                "selector should be cleared after picker selection failure; canvas=\n{text}"
+                "selector should be cleared after picker selection; canvas=\n{text}"
             );
         }
-        assert!(
-            text.contains("❯"),
-            "PromptInput should be restored after picker selection failure; canvas=\n{text}"
-        );
+        for text in &rendered {
+            assert!(
+                !text.contains("Failed to resume"),
+                "an empty session resumes without an error row; canvas=\n{text}"
+            );
+        }
         assert_eq!(
             after, before,
             "readonly picker selection failure must not mutate the session JSONL fixture"
@@ -18644,7 +18647,9 @@ mod tests {
         let _guard = env_lock().lock().unwrap();
         let _project = PinnedProjectDir::at_manifest_root();
         crate::utils::process_runtime::initialize_test_process_runtime();
-        for fail_restore in [false, true] {
+        // The empty session resumes onto an empty conversation, as CC's
+        // `loadFullLog` + `REPL.resume` do; it is the "(session)" row.
+        for empty_session in [false, true] {
             let directory =
                 std::env::temp_dir().join(format!("cometix-resume-copy-race-{}", Uuid::new_v4()));
             std::fs::create_dir_all(&directory).unwrap();
@@ -18663,7 +18668,7 @@ mod tests {
             });
             let project = resume::current_project_path();
             let session = Uuid::new_v4().to_string();
-            if fail_restore {
+            if empty_session {
                 write_empty_resume_fixture(&project, &session);
             } else {
                 write_resume_fixture(
@@ -18753,7 +18758,7 @@ mod tests {
                     // CC checkCrossProjectResume also permits the current
                     // project's row while showAllProjects remains true.
                     sender.send(key(KeyCode::Down)).await.unwrap();
-                    let expected_selection = if fail_restore {
+                    let expected_selection = if empty_session {
                         // sessionStorage::enrichLog labels an empty log.
                         "❯ (session)"
                     } else {
@@ -18779,8 +18784,9 @@ mod tests {
                         "clipboard must still be pending at same-project selection"
                     );
                     sender.send(key(KeyCode::Enter)).await.unwrap();
-                    let expected = if fail_restore {
-                        "Failed to resume:"
+                    // The closed picker hands back the idle PromptInput.
+                    let expected = if empty_session {
+                        "? for shortcuts"
                     } else {
                         "restored-before-late-clipboard"
                     };
@@ -18875,6 +18881,12 @@ mod tests {
             assert!(
                 final_frame.contains("Export Conversation"),
                 "late copy closed newer panel: {frames:?}"
+            );
+            assert!(
+                !frames
+                    .iter()
+                    .any(|frame| frame.contains("Failed to resume")),
+                "neither session fails to resume: {frames:?}"
             );
             assert!(
                 !frames

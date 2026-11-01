@@ -2976,8 +2976,7 @@ mod tests {
             },
             entrypoint: None,
         };
-        let loaded = crate::utils::session_restore::ResumeLoadResult::try_from(&target)
-            .expect("resume should load");
+        let loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
         let processed = crate::utils::session_restore::process_resumed_conversation(
             loaded,
             &target.entries,

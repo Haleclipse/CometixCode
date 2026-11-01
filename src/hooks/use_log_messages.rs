@@ -340,25 +340,19 @@ mod tests {
         let loaded = storage::load_session_structured_from_path(&path);
         // CC :1400-1407: old messagesToKeep after a new summary cannot advance parent.
         assert_eq!(loaded.messages[f.uuid()]["parentUuid"], summary.uuid());
+        // CC sessionStorage.ts:1039-1041/:2087-2093: the boundary is written
+        // as a root, so the chain from the new leaf starts at it.
         let compact_chain = storage::build_conversation_chain(&loaded, f.uuid());
         assert_eq!(
             compact_chain
                 .iter()
                 .map(|m| m["uuid"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            vec![summary.uuid(), f.uuid()]
+            vec![boundary.uuid(), summary.uuid(), f.uuid()]
         );
+        assert!(loaded.messages[boundary.uuid()]["parentUuid"].is_null());
         // Cached UUIDs include pending writes: replaying the prefix never duplicates it.
         let rows = std::fs::read_to_string(&path).unwrap();
-        // Small-file resume starts after a non-preserved compact boundary;
-        // verify the boundary itself in the persisted wire, not the pruned loader map.
-        let boundary_entry: serde_json::Value = rows
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|entry| entry["uuid"] == boundary.uuid())
-            .unwrap();
-        assert!(boundary_entry["parentUuid"].is_null());
-
         assert_eq!(
             rows.lines()
                 .filter(|line| line.contains(&format!("\"uuid\":\"{}\"", a.uuid())))

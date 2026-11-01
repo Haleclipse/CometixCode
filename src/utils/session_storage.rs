@@ -17,13 +17,15 @@
 //! - `attachment`
 //! - `system`
 //!
-//! ### Session metadata entries with last-wins semantics
+//! ### Session metadata entries the loader reads (`loadTranscriptFile`)
 //!
-//! - `summary`, `custom-title`, `ai-title`, `tag`, `last-prompt`, `task-summary`
-//! - `agent-name`, `agent-color`, `agent-setting`, `mode`, `worktree-state`
-//! - `pr-link`, `file-history-snapshot`, `attribution-snapshot`
-//! - `content-replacement`, `marble-origami-commit`, `marble-origami-snapshot`
-//! - `speculation-accept`, `queue-operation`
+//! - `summary`, `custom-title`, `tag`, `agent-name`, `agent-color`,
+//!   `agent-setting`, `mode`, `worktree-state`, `pr-link`: last wins
+//! - `file-history-snapshot`, `attribution-snapshot`, `content-replacement`,
+//!   `marble-origami-commit`, `marble-origami-snapshot`
+//!
+//! `ai-title`, `last-prompt`, `task-summary`, `speculation-accept` and
+//! `queue-operation` are not read by the loader.
 //!
 //! ## Implemented parity
 //!
@@ -79,7 +81,6 @@ use unicode_normalization::UnicodeNormalization;
 
 // Constants matching the official sessionStorage read path.
 
-const MAX_TRANSCRIPT_READ_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_TOMBSTONE_REWRITE_BYTES: u64 = 50 * 1024 * 1024;
 const FLUSH_INTERVAL_MS: u64 = 100;
 const MAX_CHUNK_BYTES: usize = 100 * 1024 * 1024;
@@ -622,7 +623,9 @@ const SKIP_PRECOMPACT_THRESHOLD: u64 = 5 * 1024 * 1024;
 const TRANSCRIPT_READ_CHUNK_SIZE: usize = 1024 * 1024;
 const MAX_SANITIZED_LENGTH: usize = 200;
 const MAX_FIRST_PROMPT_CHARS: usize = 200;
-const COMPACT_BOUNDARY_MARKER: &[u8] = b"compact_boundary";
+/// Maps to: CC `sessionStoragePortable.ts:484-487`, quoted so
+/// `"microcompact_boundary"` does not match.
+const COMPACT_BOUNDARY_MARKER: &[u8] = b"\"compact_boundary\"";
 
 /// Maps to CC `utils/sessionStorage.ts` module-level
 /// `agentTranscriptSubdirs` used by `getAgentTranscriptPath(...)`.
@@ -636,16 +639,18 @@ pub const SUBTYPE_COMPACT_BOUNDARY: &str = "compact_boundary";
 
 // Structured load result.
 
+/// Maps to: CC `utils/sessionStorage.ts:3475-3495`, the result of
+/// `loadTranscriptFile`. `messages` holds every transcript message, compact
+/// boundaries included (a boundary is the root of the chain after it);
+/// `message_order` is the JS Map's insertion order (a repeated uuid keeps its
+/// first position and takes the last value).
 #[derive(Debug, Clone, Default)]
 pub struct LoadedSession {
     pub messages: HashMap<String, serde_json::Value>,
     pub message_order: Vec<String>,
     pub summaries: HashMap<String, String>,
     pub custom_titles: HashMap<String, String>,
-    pub ai_titles: HashMap<String, String>,
     pub tags: HashMap<String, String>,
-    pub last_prompts: HashMap<String, String>,
-    pub task_summaries: HashMap<String, String>,
     pub agent_names: HashMap<String, String>,
     pub agent_colors: HashMap<String, String>,
     pub agent_settings: HashMap<String, String>,
@@ -661,17 +666,7 @@ pub struct LoadedSession {
     pub agent_content_replacements: HashMap<String, Vec<serde_json::Value>>,
     pub context_collapse_commits: Vec<serde_json::Value>,
     pub context_collapse_snapshot: Option<serde_json::Value>,
-    pub speculation_accepts: Vec<serde_json::Value>,
     pub leaf_uuids: HashSet<String>,
-
-    pub compact_boundaries: Vec<CompactBoundaryInfo>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct CompactBoundaryInfo {
-    pub entry_index: usize,
-    pub preserved_segment: Option<PreservedSegment>,
-    pub raw: serde_json::Value,
 }
 
 // Path utilities.
@@ -2232,198 +2227,286 @@ fn append_entry_to_file(path: &Path, entry: &serde_json::Value) -> anyhow::Resul
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
-/// Reads JSONL entries for resume, matching the official load path.
-/// For large transcripts this uses a chunked fd reader before JSON parsing:
-/// attribution snapshots are stripped at line-read time, compact boundaries
-/// truncate the output buffer in-stream, and dead fork branches can be removed
-/// before `serde_json` sees them. The 50 MB raw transcript limit is preserved.
-fn read_transcript_entries(path: &Path) -> Vec<serde_json::Value> {
-    let file_size = match std::fs::metadata(path) {
-        Ok(m) => m.len(),
-        Err(_) => return Vec::new(),
-    };
+/// What the read half of CC `loadTranscriptFile` hands its parse loop: the
+/// bytes to parse, and the pre-boundary metadata lines recovered when the
+/// large-file reader truncated a prefix.
+struct TranscriptRead {
+    buf: Vec<u8>,
+    metadata_lines: Option<Vec<String>>,
+}
 
-    if file_size > MAX_TRANSCRIPT_READ_BYTES {
-        tracing::error!(
-            "Session file {} is {} bytes (> 50MB limit), refusing to load",
-            path.display(),
-            file_size
-        );
-        return Vec::new();
-    }
-
-    if file_size > SKIP_PRECOMPACT_THRESHOLD
-        && !crate::utils::env_utils::is_env_truthy(
+/// Maps to: CC `utils/sessionStorage.ts:3533-3579`, the read half of
+/// `loadTranscriptFile`. A file above `SKIP_PRECOMPACT_THRESHOLD` goes through
+/// the chunked reader (attribution snapshots stripped, a compact boundary
+/// without a preserved segment truncating in-stream, the pre-boundary
+/// metadata recovered); any other file, and every file when
+/// `CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP` is truthy ("load everything, skip
+/// nothing", `:3568-3571`), is read whole and parsed whole. Dead fork
+/// branches are excised before parsing only from a large buffer without a
+/// preserved segment (`keepAllLeaves`, for the unported /insights, is
+/// absent). Errors propagate; the caller swallows them as CC's `try` does.
+fn read_transcript_for_parse(path: &Path) -> std::io::Result<TranscriptRead> {
+    let skip_disabled = || {
+        crate::utils::env_utils::is_env_truthy(
             crate::utils::process_env::var("CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP").as_deref(),
         )
-    {
-        return read_large_transcript_entries(path, file_size);
-    }
-
-    read_small_transcript_entries(path)
-}
-
-fn read_small_transcript_entries(path: &Path) -> Vec<serde_json::Value> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
     };
-    let effective_content = find_post_boundary_content(&content);
-    parse_jsonl_str_lines(effective_content)
-}
-
-fn read_large_transcript_entries(path: &Path, file_size: u64) -> Vec<serde_json::Value> {
-    let Some(scan) = read_transcript_for_load(path, file_size) else {
-        return std::fs::read(path)
-            .map(|bytes| parse_jsonl_bytes(&bytes))
-            .unwrap_or_default();
-    };
-
-    let mut metadata_entries = Vec::new();
-    if scan.boundary_start_offset > 0 {
-        for line in scan_pre_boundary_metadata(path, scan.boundary_start_offset) {
-            if let Ok(entry) = serde_json::from_str::<serde_json::Value>(&line) {
-                metadata_entries.push(entry);
+    let mut buf = None;
+    let mut metadata_lines = None;
+    let mut has_preserved_segment = false;
+    if !skip_disabled() {
+        let size = std::fs::metadata(path)?.len();
+        if size > SKIP_PRECOMPACT_THRESHOLD {
+            let scan = read_transcript_for_load(path, size)?;
+            has_preserved_segment = scan.has_preserved_segment;
+            if scan.boundary_start_offset > 0 {
+                metadata_lines = Some(scan_pre_boundary_metadata(
+                    path,
+                    scan.boundary_start_offset,
+                )?);
             }
+            buf = Some(scan.post_boundary_buf);
         }
     }
-
-    let mut bytes = scan.post_boundary_bytes;
-    if !scan.has_preserved_segment && bytes.len() as u64 > SKIP_PRECOMPACT_THRESHOLD {
-        bytes = walk_chain_before_parse(bytes);
+    let mut buf = match buf {
+        Some(buf) => buf,
+        None => std::fs::read(path)?,
+    };
+    if !has_preserved_segment && !skip_disabled() && buf.len() as u64 > SKIP_PRECOMPACT_THRESHOLD {
+        buf = walk_chain_before_parse(buf);
     }
-
-    metadata_entries.extend(parse_jsonl_bytes(&bytes));
-    metadata_entries
+    Ok(TranscriptRead {
+        buf,
+        metadata_lines,
+    })
 }
 
 #[derive(Debug)]
 struct TranscriptLoadScan {
     boundary_start_offset: u64,
-    post_boundary_bytes: Vec<u8>,
+    post_boundary_buf: Vec<u8>,
     has_preserved_segment: bool,
 }
 
 const ATTR_SNAP_PREFIX: &[u8] = b"{\"type\":\"attribution-snapshot\"";
+const SYSTEM_PREFIX: &[u8] = b"{\"type\":\"system\"";
 const LF_BYTE: u8 = b'\n';
 const BOUNDARY_SEARCH_BOUND: usize = 256;
 
-fn read_transcript_for_load(path: &Path, file_size: u64) -> Option<TranscriptLoadScan> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut chunk = vec![0u8; TRANSCRIPT_READ_CHUNK_SIZE];
-    let mut out = Vec::with_capacity((file_size as usize).min(8 * 1024 * 1024));
-    let mut line = Vec::new();
-    let mut line_start_offset = 0u64;
-    let mut file_offset = 0u64;
-    let mut last_attr_snapshot: Option<Vec<u8>> = None;
-    let mut boundary_start_offset = 0u64;
-    let mut has_preserved_segment = false;
+/// Maps to: CC `sessionStoragePortable.ts:557-569` `LoadState`. `last_snap`
+/// is `lastSnapSrc` as an owned copy; `straddle_snap` is the attribution
+/// snapshot `processStraddle` found across the chunk seam (what
+/// `straddleSnapCarryLen`/`straddleSnapTailEnd` index into the carry and the
+/// chunk).
+struct TranscriptLoadState {
+    out: Vec<u8>,
+    boundary_start_offset: u64,
+    has_preserved_segment: bool,
+    last_snap: Option<Vec<u8>>,
+    buf_file_off: u64,
+    carry: Vec<u8>,
+    straddle_snap: Option<Vec<u8>>,
+}
 
-    while file_offset < file_size {
-        let to_read = ((file_size - file_offset) as usize).min(TRANSCRIPT_READ_CHUNK_SIZE);
-        let buf = &mut chunk[..to_read];
-        let bytes_read = file.read(buf).ok()?;
+/// Maps to: CC `sessionStoragePortable.ts:717-793` `readTranscriptForLoad`,
+/// one forward read in `TRANSCRIPT_READ_CHUNK_SIZE` chunks. The surviving
+/// (last) attribution snapshot is appended at the end.
+fn read_transcript_for_load(path: &Path, file_size: u64) -> std::io::Result<TranscriptLoadScan> {
+    let mut file = std::fs::File::open(path)?;
+    let mut s = TranscriptLoadState {
+        out: Vec::with_capacity((file_size as usize).min(8 * 1024 * 1024)),
+        boundary_start_offset: 0,
+        has_preserved_segment: false,
+        last_snap: None,
+        buf_file_off: 0,
+        carry: Vec::new(),
+        straddle_snap: None,
+    };
+    let mut chunk = vec![0u8; TRANSCRIPT_READ_CHUNK_SIZE];
+    let mut file_pos = 0u64;
+    while file_pos < file_size {
+        let to_read = ((file_size - file_pos) as usize).min(TRANSCRIPT_READ_CHUNK_SIZE);
+        let bytes_read = match file.read(&mut chunk[..to_read]) {
+            Ok(bytes_read) => bytes_read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
         if bytes_read == 0 {
             break;
         }
+        file_pos += bytes_read as u64;
+        let chunk = &chunk[..bytes_read];
 
-        for (idx, byte) in buf[..bytes_read].iter().copied().enumerate() {
-            line.push(byte);
-            if byte == LF_BYTE {
-                process_transcript_load_line(
-                    &line,
-                    line_start_offset,
-                    &mut out,
-                    &mut last_attr_snapshot,
-                    &mut boundary_start_offset,
-                    &mut has_preserved_segment,
-                );
-                line.clear();
-                line_start_offset = file_offset + idx as u64 + 1;
-            }
+        let chunk_off = process_straddle(&mut s, chunk);
+        let buf = if s.carry.is_empty() {
+            chunk[chunk_off..].to_vec()
+        } else {
+            let mut buf = std::mem::take(&mut s.carry);
+            buf.extend_from_slice(&chunk[chunk_off..]);
+            buf
+        };
+
+        let (last_snap, trail_start) = scan_chunk_lines(&mut s, &buf);
+        // captureSnap: an in-buffer snapshot is later in the file than the
+        // straddling one.
+        if let Some((start, end)) = last_snap {
+            s.last_snap = Some(buf[start..end].to_vec());
+        } else if let Some(snap) = s.straddle_snap.take() {
+            s.last_snap = Some(snap);
         }
-        file_offset += bytes_read as u64;
+        s.carry = buf[trail_start..].to_vec();
+        s.buf_file_off += trail_start as u64;
     }
 
-    if !line.is_empty() {
-        process_transcript_load_line(
-            &line,
-            line_start_offset,
-            &mut out,
-            &mut last_attr_snapshot,
-            &mut boundary_start_offset,
-            &mut has_preserved_segment,
-        );
-    }
-
-    if let Some(snapshot) = last_attr_snapshot {
-        if !out.is_empty() && out.last() != Some(&LF_BYTE) {
-            out.push(LF_BYTE);
+    // finalizeOutput: the final line has no newline; it is not checked for a
+    // compact boundary.
+    if !s.carry.is_empty() {
+        if s.carry.starts_with(ATTR_SNAP_PREFIX) {
+            s.last_snap = Some(std::mem::take(&mut s.carry));
+        } else {
+            s.out.extend_from_slice(&s.carry);
         }
-        out.extend_from_slice(&snapshot);
+    }
+    if let Some(snap) = s.last_snap {
+        if s.out.last().is_some_and(|byte| *byte != LF_BYTE) {
+            s.out.push(LF_BYTE);
+        }
+        s.out.extend_from_slice(&snap);
     }
 
-    Some(TranscriptLoadScan {
-        boundary_start_offset,
-        post_boundary_bytes: out,
-        has_preserved_segment,
+    Ok(TranscriptLoadScan {
+        boundary_start_offset: s.boundary_start_offset,
+        post_boundary_buf: s.out,
+        has_preserved_segment: s.has_preserved_segment,
     })
 }
 
-fn process_transcript_load_line(
-    line: &[u8],
-    line_start_offset: u64,
-    out: &mut Vec<u8>,
-    last_attr_snapshot: &mut Option<Vec<u8>>,
-    boundary_start_offset: &mut u64,
-    has_preserved_segment: &mut bool,
-) {
-    if line.starts_with(ATTR_SNAP_PREFIX) {
-        *last_attr_snapshot = Some(line.to_vec());
-        return;
+/// Maps to: CC `sessionStoragePortable.ts:571-611` `processStraddle`, the line
+/// spanning the chunk seam. Returns how much of `chunk` it consumed; 0 leaves
+/// the carry to be joined with the chunk and scanned as one buffer, so a
+/// boundary whose carry is shorter than an attribution-snapshot prefix is
+/// recognized there. A longer straddling carry is checked for a compact
+/// boundary only when it starts with `{"type":"system"`, which the boundaries
+/// CC writes (`{"parentUuid":` first) never do: such a boundary is not
+/// recognized, so nothing is truncated and more is loaded, as in CC.
+fn process_straddle(s: &mut TranscriptLoadState, chunk: &[u8]) -> usize {
+    s.straddle_snap = None;
+    if s.carry.is_empty() {
+        return 0;
     }
-
-    if compact_boundary_marker_is_in_search_bound(line) {
-        if let Some(line_has_preserved_segment) = parse_compact_boundary_line(line) {
-            if line_has_preserved_segment {
-                *has_preserved_segment = true;
-            } else {
-                out.clear();
-                *boundary_start_offset = line_start_offset;
-                *has_preserved_segment = false;
-                *last_attr_snapshot = None;
+    let Some(first_nl) = memchr::memchr(LF_BYTE, chunk) else {
+        return 0;
+    };
+    let tail_end = first_nl + 1;
+    if s.carry.starts_with(ATTR_SNAP_PREFIX) {
+        let mut snap = s.carry.clone();
+        snap.extend_from_slice(&chunk[..tail_end]);
+        s.straddle_snap = Some(snap);
+        s.last_snap = None;
+    } else if s.carry.len() < ATTR_SNAP_PREFIX.len() {
+        // Too short to rule out an attribution snapshot.
+        return 0;
+    } else {
+        if s.carry.starts_with(SYSTEM_PREFIX) {
+            let line = format!(
+                "{}{}",
+                String::from_utf8_lossy(&s.carry),
+                String::from_utf8_lossy(&chunk[..first_nl])
+            );
+            match parse_boundary_line(&line) {
+                Some(true) => s.has_preserved_segment = true,
+                Some(false) => {
+                    s.out.clear();
+                    s.boundary_start_offset = s.buf_file_off;
+                    s.has_preserved_segment = false;
+                    s.last_snap = None;
+                }
+                None => {}
             }
         }
+        s.out.extend_from_slice(&s.carry);
+        s.out.extend_from_slice(&chunk[..tail_end]);
     }
-
-    out.extend_from_slice(line);
+    s.buf_file_off += (s.carry.len() + tail_end) as u64;
+    s.carry.clear();
+    tail_end
 }
 
-fn compact_boundary_marker_is_in_search_bound(line: &[u8]) -> bool {
-    let search_len = line.len().min(BOUNDARY_SEARCH_BOUND);
-    contains_bytes(&line[..search_len], COMPACT_BOUNDARY_MARKER)
+/// Maps to: CC `sessionStoragePortable.ts:613-661` `scanChunkLines`: strips
+/// attribution snapshots and truncates the output on a compact boundary
+/// without a preserved segment. The marker counts only where it starts within
+/// the first `BOUNDARY_SEARCH_BOUND` bytes of a line ending in `\n`; what
+/// follows the last newline is the next carry. Returns the last attribution
+/// snapshot's range in `buf` and where the carry starts.
+fn scan_chunk_lines(s: &mut TranscriptLoadState, buf: &[u8]) -> (Option<(usize, usize)>, usize) {
+    let mut boundary_at = find_bytes(buf, COMPACT_BOUNDARY_MARKER, 0);
+    let mut run_start = 0;
+    let mut line_start = 0;
+    let mut last_snap = None;
+    let mut nl = memchr::memchr(LF_BYTE, buf);
+    while let Some(newline) = nl {
+        let line_end = newline + 1;
+        if boundary_at.is_some_and(|at| at < line_start) {
+            boundary_at = find_bytes(buf, COMPACT_BOUNDARY_MARKER, line_start);
+        }
+        if buf[line_start..line_end].starts_with(ATTR_SNAP_PREFIX) {
+            s.out.extend_from_slice(&buf[run_start..line_start]);
+            last_snap = Some((line_start, line_end));
+            run_start = line_end;
+        } else if let Some(at) = boundary_at.filter(|at| {
+            *at >= line_start && *at < (line_start + BOUNDARY_SEARCH_BOUND).min(line_end)
+        }) {
+            match parse_boundary_line(&String::from_utf8_lossy(&buf[line_start..newline])) {
+                // A preserved segment does not truncate: its messages are
+                // already in the output.
+                Some(true) => s.has_preserved_segment = true,
+                Some(false) => {
+                    s.out.clear();
+                    s.boundary_start_offset = s.buf_file_off + line_start as u64;
+                    s.has_preserved_segment = false;
+                    s.last_snap = None;
+                    last_snap = None;
+                    s.straddle_snap = None;
+                    run_start = line_start;
+                }
+                None => {}
+            }
+            boundary_at = find_bytes(
+                buf,
+                COMPACT_BOUNDARY_MARKER,
+                at + COMPACT_BOUNDARY_MARKER.len(),
+            );
+        }
+        line_start = line_end;
+        nl = memchr::memchr(LF_BYTE, &buf[line_start..]).map(|offset| line_start + offset);
+    }
+    s.out.extend_from_slice(&buf[run_start..line_start]);
+    (last_snap, line_start)
 }
 
-fn parse_compact_boundary_line(line: &[u8]) -> Option<bool> {
-    let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
-    let entry = serde_json::from_slice::<serde_json::Value>(trimmed).ok()?;
-    is_compact_boundary(&entry).then(|| extract_preserved_segment(&entry).is_some())
+/// Maps to: CC `sessionStoragePortable.ts:493-511` `parseBoundaryLine`:
+/// `Some(has_preserved_segment)` for a real compact boundary (the marker can
+/// appear inside user content), `None` otherwise. The segment counts by
+/// JavaScript truthiness (`Boolean(...)`).
+fn parse_boundary_line(line: &str) -> Option<bool> {
+    let parsed = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    is_compact_boundary(&parsed).then(|| {
+        js_value_truthy(
+            parsed
+                .get("compactMetadata")
+                .and_then(|metadata| metadata.get("preservedSegment")),
+        )
+    })
 }
 
-fn parse_jsonl_str_lines(content: &str) -> Vec<serde_json::Value> {
-    content
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
-}
-
-fn parse_jsonl_bytes(bytes: &[u8]) -> Vec<serde_json::Value> {
-    bytes
-        .split(|byte| *byte == LF_BYTE)
-        .filter(|line| !line.iter().all(|byte| byte.is_ascii_whitespace()))
-        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
-        .collect()
+/// JavaScript truthiness of a JSON value; `None` is `undefined`.
+fn js_value_truthy(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(serde_json::Value::String(text)) => !text.is_empty(),
+        Some(_) => true,
+    }
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -2434,10 +2517,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() || from > haystack.len() {
         return None;
     }
-    haystack[from..]
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|pos| from + pos)
+    memchr::memmem::find(&haystack[from..], needle).map(|pos| from + pos)
 }
 
 #[derive(Clone, Debug)]
@@ -2460,7 +2540,7 @@ fn walk_chain_before_parse(buf: Vec<u8>) -> Vec<u8> {
 
     let mut pos = 0usize;
     while pos < buf.len() {
-        let line_end = match buf[pos..].iter().position(|byte| *byte == LF_BYTE) {
+        let line_end = match memchr::memchr(LF_BYTE, &buf[pos..]) {
             Some(nl) => pos + nl + 1,
             None => buf.len(),
         };
@@ -2607,47 +2687,6 @@ fn pick_depth_one_uuid_candidate(buf: &[u8], line_start: usize, candidates: &[us
     *candidates.last().expect("candidate list is non-empty")
 }
 
-/// For small files, keep the legacy line-level compact-boundary filter.
-fn find_post_boundary_content(content: &str) -> &str {
-    let mut last_boundary_end: Option<usize> = None;
-    let mut byte_offset = 0;
-
-    for line in content.lines() {
-        let line_end = byte_offset + line.len();
-        let next_start = if line_end < content.len() {
-            line_end + 1
-        } else {
-            line_end
-        };
-
-        if line.contains("compact_boundary") {
-            if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
-                if is_compact_boundary(&entry) && extract_preserved_segment(&entry).is_none() {
-                    last_boundary_end = Some(next_start);
-                }
-            }
-        }
-        byte_offset = next_start;
-    }
-
-    match last_boundary_end {
-        Some(offset) if offset < content.len() => &content[offset..],
-        _ => content,
-    }
-}
-
-// ════════════════════════════════════════════════════════════
-// ════════════════════════════════════════════════════════════
-
-pub fn load_session_raw(project_path: &str, session_id: &str) -> Vec<serde_json::Value> {
-    let path = get_session_file_path(project_path, session_id);
-    read_transcript_entries(&path)
-}
-
-pub fn load_session_raw_from_path(path: &Path) -> Vec<serde_json::Value> {
-    read_transcript_entries(path)
-}
-
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
@@ -2656,272 +2695,259 @@ pub fn load_session_structured(project_path: &str, session_id: &str) -> LoadedSe
     load_session_structured_from_path(&path)
 }
 
+/// Maps to: CC `utils/sessionStorage.ts:3472-3813` `loadTranscriptFile`
+/// (without `keepAllLeaves`, whose only caller is the unported /insights). A
+/// file that cannot be read loads empty, as CC's `try` swallows the error;
+/// the preserved-segment relinks, the snip removals and the leaves run after
+/// it either way.
 pub fn load_session_structured_from_path(path: &Path) -> LoadedSession {
-    let entries = read_transcript_entries(path);
     let mut session = LoadedSession::default();
-
-    let mut progress_bridge: HashMap<String, Option<String>> = HashMap::new();
-
-    // Consuming iterator: move entries into session maps without cloning.
-    // Maps to: CC `messages.set(entry.uuid, entry)` — JS moves the object
-    // reference into the Map, no copy. Same ownership transfer here.
-    for mut entry in entries {
-        // Extract lightweight fields before the heavy Value is moved.
-        let entry_type = match entry.get("type").and_then(|v| v.as_str()) {
-            Some(t) => t.to_string(),
-            None => continue,
-        };
-
-        // Bridge legacy progress entries out of old parentUuid chains.
-        if entry_type == "progress" {
-            if let Some(uuid) = entry.get("uuid").and_then(|v| v.as_str()) {
-                let parent = entry
-                    .get("parentUuid")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let resolved_parent = parent
-                    .as_ref()
-                    .and_then(|parent_uuid| progress_bridge.get(parent_uuid).cloned())
-                    .unwrap_or(parent);
-                progress_bridge.insert(uuid.to_string(), resolved_parent);
+    if let Ok(read) = read_transcript_for_parse(path) {
+        // CC `:3581-3612`: the pre-boundary metadata lines fill only the
+        // session-scoped maps, before the main pass overwrites them.
+        if let Some(lines) = read.metadata_lines.filter(|lines| !lines.is_empty()) {
+            for entry in crate::utils::json::parse_jsonl(lines.join("\n").as_bytes()) {
+                apply_session_metadata_entry(&mut session, &entry);
             }
-            continue;
         }
+        let mut progress_bridge: HashMap<String, Option<String>> = HashMap::new();
+        for entry in crate::utils::json::parse_jsonl(&read.buf) {
+            load_transcript_entry(&mut session, &mut progress_bridge, entry);
+        }
+    }
 
-        if matches!(
-            entry_type.as_str(),
-            "user" | "assistant" | "attachment" | "system"
-        ) {
-            let bridged_parent = entry
+    apply_preserved_segment_relinks(&mut session);
+    apply_snip_removals(&mut session);
+    session.leaf_uuids = compute_leaf_uuids(&session.messages, &session.message_order);
+    session
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:3625-3699`, one entry of the main
+/// pass of `loadTranscriptFile`.
+fn load_transcript_entry(
+    session: &mut LoadedSession,
+    progress_bridge: &mut HashMap<String, Option<String>>,
+    mut entry: serde_json::Value,
+) {
+    let Some(entry_type) = entry
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return;
+    };
+
+    // CC `:3629-3641` (`isLegacyProgressEntry`): bridge legacy progress
+    // entries out of old parentUuid chains, resolving through consecutive
+    // progress entries.
+    if entry_type == "progress" {
+        if let Some(uuid) = entry.get("uuid").and_then(|v| v.as_str()) {
+            let parent = entry
                 .get("parentUuid")
                 .and_then(|v| v.as_str())
-                .and_then(|parent_uuid| progress_bridge.get(parent_uuid).cloned());
-            if let Some(parent) = bridged_parent {
-                if let Some(object) = entry.as_object_mut() {
-                    object.insert(
-                        "parentUuid".to_string(),
-                        parent
-                            .map(serde_json::Value::String)
-                            .unwrap_or(serde_json::Value::Null),
-                    );
-                }
-            }
+                .map(str::to_string);
+            let resolved_parent = parent
+                .as_ref()
+                .and_then(|parent_uuid| progress_bridge.get(parent_uuid).cloned())
+                .unwrap_or(parent);
+            progress_bridge.insert(uuid.to_string(), resolved_parent);
         }
+        return;
+    }
 
-        let session_id_val = entry
-            .get("sessionId")
+    // CC `:3642-3657` (`isTranscriptMessage`): user, assistant, attachment and
+    // system messages, compact boundaries among them, go into the map.
+    if matches!(
+        entry_type.as_str(),
+        "user" | "assistant" | "attachment" | "system"
+    ) {
+        let bridged_parent = entry
+            .get("parentUuid")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        match entry_type.as_str() {
-            // Transcript messages → messages map
-            "user" | "assistant" | "attachment" => {
-                if let Some(uuid) = entry.get("uuid").and_then(|v| v.as_str()) {
-                    let uuid_owned = uuid.to_string();
-                    session.message_order.push(uuid_owned.clone());
-                    session.messages.insert(uuid_owned, entry);
-                }
+            .and_then(|parent_uuid| progress_bridge.get(parent_uuid).cloned());
+        if let Some(parent) = bridged_parent {
+            if let Some(object) = entry.as_object_mut() {
+                object.insert(
+                    "parentUuid".to_string(),
+                    parent
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null),
+                );
             }
+        }
+        // Prior marble-origami-commit entries reference messages that won't
+        // be in the post-boundary chain.
+        if is_compact_boundary(&entry) {
+            session.context_collapse_commits.clear();
+            session.context_collapse_snapshot = None;
+        }
+        let Some(uuid) = entry
+            .get("uuid")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        // `Map.set`: a uuid seen before keeps its position, takes the value.
+        if session.messages.insert(uuid.clone(), entry).is_none() {
+            session.message_order.push(uuid);
+        }
+        return;
+    }
 
-            "system" => {
-                let subtype = entry
-                    .get("subtype")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if subtype == SUBTYPE_COMPACT_BOUNDARY {
-                    // Clear collapse state on boundary
-                    session.context_collapse_commits.clear();
-                    session.context_collapse_snapshot = None;
+    if apply_session_metadata_entry(session, &entry) {
+        return;
+    }
 
-                    let preserved_segment = extract_preserved_segment(&entry);
-                    session.compact_boundaries.push(CompactBoundaryInfo {
-                        entry_index: session.message_order.len(),
-                        preserved_segment,
-                        raw: entry,
-                    });
+    let session_id_val = entry
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    match entry_type.as_str() {
+        // ── Metadata: file-history-snapshot ──
+        "file-history-snapshot" => {
+            if let Some(msg_id) = entry.get("messageId").and_then(|v| v.as_str()) {
+                session
+                    .file_history_snapshots
+                    .insert(msg_id.to_string(), entry.clone());
+            }
+        }
+
+        // ── Metadata: content-replacement (append) ──
+        // Subagent decisions key by a truthy agentId (sidechain resume);
+        // main-thread decisions key by sessionId (/resume).
+        "content-replacement" => {
+            let key = entry
+                .get("agentId")
+                .and_then(|v| v.as_str())
+                .filter(|agent_id| !agent_id.is_empty())
+                .map(String::from);
+            if let Some(replacements) = entry.get("replacements") {
+                let target = match key {
+                    Some(agent_id) => session
+                        .agent_content_replacements
+                        .entry(agent_id)
+                        .or_default(),
+                    None => session
+                        .content_replacements
+                        .entry(session_id_val)
+                        .or_default(),
+                };
+                if let Some(items) = replacements.as_array() {
+                    target.extend(items.iter().cloned());
                 } else {
-                    // Regular system message
-                    if let Some(uuid) = entry.get("uuid").and_then(|v| v.as_str()) {
-                        let uuid_owned = uuid.to_string();
-                        session.message_order.push(uuid_owned.clone());
-                        session.messages.insert(uuid_owned, entry);
-                    }
+                    target.push(replacements.clone());
                 }
             }
+        }
 
-            // ── Metadata: summary ──
-            "summary" => {
-                if let (Some(leaf_uuid), Some(summary)) = (
-                    entry.get("leafUuid").and_then(|v| v.as_str()),
-                    entry.get("summary").and_then(|v| v.as_str()),
-                ) {
-                    session
-                        .summaries
-                        .insert(leaf_uuid.to_string(), summary.to_string());
-                }
-            }
+        "marble-origami-commit" => {
+            session.context_collapse_commits.push(entry.clone());
+        }
 
-            // ── Metadata: custom-title (last-wins) ──
-            "custom-title" => {
-                if let Some(title) = entry.get("customTitle").and_then(|v| v.as_str()) {
-                    session
-                        .custom_titles
-                        .insert(session_id_val, title.to_string());
-                }
-            }
+        // ── Metadata: marble-origami-snapshot (last-wins) ──
+        "marble-origami-snapshot" => {
+            session.context_collapse_snapshot = Some(entry.clone());
+        }
 
-            // ── Metadata: ai-title (last-wins, ephemeral) ──
-            "ai-title" => {
-                if let Some(title) = entry.get("aiTitle").and_then(|v| v.as_str()) {
-                    session.ai_titles.insert(session_id_val, title.to_string());
-                }
-            }
+        "attribution-snapshot" => {
+            insert_attribution_snapshot(&mut session.attribution_snapshots, entry);
+        }
 
-            // ── Metadata: tag (last-wins) ──
-            "tag" => {
-                if let Some(tag) = entry.get("tag").and_then(|v| v.as_str()) {
-                    session.tags.insert(session_id_val, tag.to_string());
-                }
-            }
+        // Every other entry type is ignored, as in CC.
+        _ => {}
+    }
+}
 
-            // ── Metadata: last-prompt (last-wins) ──
-            "last-prompt" => {
-                if let Some(prompt) = entry.get("lastPrompt").and_then(|v| v.as_str()) {
-                    session
-                        .last_prompts
-                        .insert(session_id_val, prompt.to_string());
-                }
+/// Maps to: CC `utils/sessionStorage.ts:3590-3610` and `:3658-3677`, the
+/// session-scoped entries both passes of `loadTranscriptFile` read: `summary`
+/// by a truthy `leafUuid`, the rest by a truthy `sessionId`. Each value is
+/// written as given, so a later entry without it clears the key (CC's
+/// `Map.set(id, undefined)` reads back absent; a `worktree-state` of `null`,
+/// "exited the worktree", is kept), and `pr-link` sets its three maps
+/// together. Returns whether `entry` was one of them.
+fn apply_session_metadata_entry(session: &mut LoadedSession, entry: &serde_json::Value) -> bool {
+    fn set_text(map: &mut HashMap<String, String>, key: &str, value: Option<&serde_json::Value>) {
+        match value.and_then(|value| value.as_str()) {
+            Some(text) => {
+                map.insert(key.to_string(), text.to_string());
             }
-
-            // ── Metadata: task-summary (last-wins) ──
-            "task-summary" => {
-                if let Some(summary) = entry.get("summary").and_then(|v| v.as_str()) {
-                    session
-                        .task_summaries
-                        .insert(session_id_val, summary.to_string());
-                }
-            }
-
-            // ── Metadata: agent-name / agent-color / agent-setting (last-wins) ──
-            "agent-name" => {
-                if let Some(v) = entry.get("agentName").and_then(|v| v.as_str()) {
-                    session.agent_names.insert(session_id_val, v.to_string());
-                }
-            }
-            "agent-color" => {
-                if let Some(v) = entry.get("agentColor").and_then(|v| v.as_str()) {
-                    session.agent_colors.insert(session_id_val, v.to_string());
-                }
-            }
-            "agent-setting" => {
-                if let Some(v) = entry.get("agentSetting").and_then(|v| v.as_str()) {
-                    session.agent_settings.insert(session_id_val, v.to_string());
-                }
-            }
-
-            // ── Metadata: mode (last-wins) ──
-            "mode" => {
-                if let Some(mode) = entry.get("mode").and_then(|v| v.as_str()) {
-                    session.modes.insert(session_id_val, mode.to_string());
-                }
-            }
-
-            // ── Metadata: worktree-state (last-wins) ──
-            "worktree-state" => {
-                if let Some(state) = entry.get("worktreeSession") {
-                    session
-                        .worktree_states
-                        .insert(session_id_val, state.clone());
-                }
-            }
-
-            // ── Metadata: pr-link ──
-            "pr-link" => {
-                if let Some(pr_num) = entry.get("prNumber").and_then(|v| v.as_u64()) {
-                    session.pr_numbers.insert(session_id_val.clone(), pr_num);
-                }
-                if let Some(pr_url) = entry.get("prUrl").and_then(|v| v.as_str()) {
-                    session
-                        .pr_urls
-                        .insert(session_id_val.clone(), pr_url.to_string());
-                }
-                if let Some(pr_repo) = entry.get("prRepository").and_then(|v| v.as_str()) {
-                    session
-                        .pr_repositories
-                        .insert(session_id_val, pr_repo.to_string());
-                }
-            }
-
-            // ── Metadata: file-history-snapshot ──
-            "file-history-snapshot" => {
-                if let Some(msg_id) = entry.get("messageId").and_then(|v| v.as_str()) {
-                    session
-                        .file_history_snapshots
-                        .insert(msg_id.to_string(), entry.clone());
-                }
-            }
-
-            // ── Metadata: content-replacement (append) ──
-            "content-replacement" => {
-                let key = entry
-                    .get("agentId")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                if let Some(replacements) = entry.get("replacements") {
-                    let target = match key {
-                        Some(agent_id) => session
-                            .agent_content_replacements
-                            .entry(agent_id)
-                            .or_default(),
-                        None => session
-                            .content_replacements
-                            .entry(session_id_val)
-                            .or_default(),
-                    };
-                    if let Some(items) = replacements.as_array() {
-                        target.extend(items.iter().cloned());
-                    } else {
-                        target.push(replacements.clone());
-                    }
-                }
-            }
-
-            "marble-origami-commit" => {
-                session.context_collapse_commits.push(entry.clone());
-            }
-
-            // ── Metadata: marble-origami-snapshot (last-wins) ──
-            "marble-origami-snapshot" => {
-                session.context_collapse_snapshot = Some(entry.clone());
-            }
-
-            "speculation-accept" => {
-                session.speculation_accepts.push(entry.clone());
-            }
-
-            "attribution-snapshot" => {
-                insert_attribution_snapshot(&mut session.attribution_snapshots, entry);
-            }
-
-            "queue-operation" => {}
-
-            other => {
-                tracing::debug!("Unknown JSONL entry type: {other}");
+            None => {
+                map.remove(key);
             }
         }
     }
-
-    session.leaf_uuids = compute_leaf_uuids(&session.messages, &session.message_order);
-
-    if !session.compact_boundaries.is_empty() {
-        apply_preserved_segment_relinks(&mut session);
+    let entry_type = entry.get("type").and_then(|v| v.as_str());
+    if entry_type == Some("summary") {
+        if let Some(leaf_uuid) = entry
+            .get("leafUuid")
+            .and_then(|v| v.as_str())
+            .filter(|leaf_uuid| !leaf_uuid.is_empty())
+        {
+            set_text(&mut session.summaries, leaf_uuid, entry.get("summary"));
+            return true;
+        }
+        return false;
     }
-
-    apply_snip_removals(&mut session);
-
-    session
+    let Some(session_id) = entry
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .filter(|session_id| !session_id.is_empty())
+    else {
+        return false;
+    };
+    match entry_type {
+        Some("custom-title") => set_text(
+            &mut session.custom_titles,
+            session_id,
+            entry.get("customTitle"),
+        ),
+        Some("tag") => set_text(&mut session.tags, session_id, entry.get("tag")),
+        Some("agent-name") => {
+            set_text(&mut session.agent_names, session_id, entry.get("agentName"))
+        }
+        Some("agent-color") => set_text(
+            &mut session.agent_colors,
+            session_id,
+            entry.get("agentColor"),
+        ),
+        Some("agent-setting") => set_text(
+            &mut session.agent_settings,
+            session_id,
+            entry.get("agentSetting"),
+        ),
+        Some("mode") => set_text(&mut session.modes, session_id, entry.get("mode")),
+        Some("worktree-state") => match entry.get("worktreeSession") {
+            Some(state) => {
+                session
+                    .worktree_states
+                    .insert(session_id.to_string(), state.clone());
+            }
+            None => {
+                session.worktree_states.remove(session_id);
+            }
+        },
+        Some("pr-link") => {
+            match entry.get("prNumber").and_then(|v| v.as_u64()) {
+                Some(number) => {
+                    session.pr_numbers.insert(session_id.to_string(), number);
+                }
+                None => {
+                    session.pr_numbers.remove(session_id);
+                }
+            }
+            set_text(&mut session.pr_urls, session_id, entry.get("prUrl"));
+            set_text(
+                &mut session.pr_repositories,
+                session_id,
+                entry.get("prRepository"),
+            );
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn insert_attribution_snapshot(snapshots: &mut Vec<serde_json::Value>, entry: serde_json::Value) {
@@ -2942,23 +2968,23 @@ fn insert_attribution_snapshot(snapshots: &mut Vec<serde_json::Value>, entry: se
     }
 }
 
+/// Maps to: CC `utils/sessionStorage.ts:1982-2039` `applySnipRemovals`.
 fn apply_snip_removals(session: &mut LoadedSession) {
     let mut to_delete: HashSet<String> = HashSet::new();
     for entry in session.messages.values() {
         collect_snip_removed_uuids(entry, &mut to_delete);
-    }
-    for boundary in &session.compact_boundaries {
-        collect_snip_removed_uuids(&boundary.raw, &mut to_delete);
     }
     if to_delete.is_empty() {
         return;
     }
 
     let mut deleted_parent: HashMap<String, Option<String>> = HashMap::new();
+    let mut removed_count = 0usize;
     for uuid in &to_delete {
         let Some(entry) = session.messages.remove(uuid) else {
             continue;
         };
+        removed_count += 1;
         deleted_parent.insert(
             uuid.clone(),
             entry
@@ -2968,6 +2994,7 @@ fn apply_snip_removals(session: &mut LoadedSession) {
         );
     }
 
+    let mut relinked_count = 0usize;
     let survivor_uuids = session.message_order.clone();
     for uuid in survivor_uuids {
         let parent = session
@@ -2994,12 +3021,19 @@ fn apply_snip_removals(session: &mut LoadedSession) {
                 );
             }
         }
+        relinked_count += 1;
     }
 
     session
         .message_order
         .retain(|uuid| session.messages.contains_key(uuid));
-    session.leaf_uuids = compute_leaf_uuids(&session.messages, &session.message_order);
+    crate::services::analytics::log_event(
+        "tengu_snip_resume_filtered",
+        serde_json::json!({
+            "removed_count": removed_count,
+            "relinked_count": relinked_count,
+        }),
+    );
 }
 
 fn collect_snip_removed_uuids(entry: &serde_json::Value, to_delete: &mut HashSet<String>) {
@@ -3039,21 +3073,48 @@ fn resolve_snip_parent(
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
-/// Computes leaf UUIDs using the official terminal-message walk.
-/// A terminal attachment/system message should not anchor resume by itself;
-/// instead, walk back to the nearest user/assistant ancestor for that chain.
+/// Maps to: CC `utils/sessionStorage.ts:3707-3790`, the leaves of
+/// `loadTranscriptFile`: from each terminal message (one nothing points to),
+/// walk back to the nearest user/assistant message; a terminal attachment or
+/// system message does not anchor resume by itself. Under
+/// `tengu_pebble_leaf_prune` an ancestor that has a user/assistant child is
+/// mid-conversation and is no leaf.
 fn compute_leaf_uuids(
     messages: &HashMap<String, serde_json::Value>,
     order: &[String],
 ) -> HashSet<String> {
+    let is_user_or_assistant = |msg: &serde_json::Value| {
+        matches!(
+            msg.get("type").and_then(|v| v.as_str()),
+            Some("user" | "assistant")
+        )
+    };
+    fn parent_of(msg: &serde_json::Value) -> Option<&str> {
+        msg.get("parentUuid")
+            .and_then(|v| v.as_str())
+            .filter(|parent| !parent.is_empty())
+    }
     let mut parent_uuids: HashSet<&str> = HashSet::new();
     for msg in messages.values() {
         if let Some(parent) = msg.get("parentUuid").and_then(|v| v.as_str()) {
             parent_uuids.insert(parent);
         }
     }
+    let prune = crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::PebbleLeafPrune,
+    );
+    let has_user_assistant_child: HashSet<&str> = if prune {
+        messages
+            .values()
+            .filter(|msg| is_user_or_assistant(msg))
+            .filter_map(parent_of)
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     let mut leaves = HashSet::new();
+    let mut has_cycle = false;
     for terminal_uuid in order
         .iter()
         .filter(|uuid| !parent_uuids.contains(uuid.as_str()))
@@ -3061,21 +3122,29 @@ fn compute_leaf_uuids(
         let mut seen = HashSet::new();
         let mut current = Some(terminal_uuid.as_str());
         while let Some(uuid) = current {
-            if !seen.insert(uuid.to_string()) {
-                break;
-            }
             let Some(msg) = messages.get(uuid) else {
                 break;
             };
-            let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if msg_type == "user" || msg_type == "assistant" {
-                leaves.insert(uuid.to_string());
+            if !seen.insert(uuid.to_string()) {
+                has_cycle = true;
                 break;
             }
-            current = msg.get("parentUuid").and_then(|v| v.as_str());
+            if is_user_or_assistant(msg) {
+                if !has_user_assistant_child.contains(uuid) {
+                    leaves.insert(uuid.to_string());
+                }
+                break;
+            }
+            current = parent_of(msg);
         }
     }
 
+    if has_cycle {
+        crate::services::analytics::log_event(
+            "tengu_transcript_parent_cycle",
+            serde_json::json!({}),
+        );
+    }
     leaves
 }
 
@@ -3433,19 +3502,6 @@ pub fn get_last_session_log(session_id: &str) -> Option<(LoadedSession, Vec<serd
 // ════════════════════════════════════════════════════════════
 // Helpers
 // ════════════════════════════════════════════════════════════
-
-fn extract_preserved_segment(entry: &serde_json::Value) -> Option<PreservedSegment> {
-    let metadata = entry.get("compactMetadata")?;
-    let seg = metadata.get("preservedSegment")?;
-    let head_uuid = seg.get("headUuid").and_then(|v| v.as_str())?.to_string();
-    let tail_uuid = seg.get("tailUuid").and_then(|v| v.as_str())?.to_string();
-    let anchor_uuid = seg.get("anchorUuid").and_then(|v| v.as_str())?.to_string();
-    Some(PreservedSegment {
-        head_uuid,
-        tail_uuid,
-        anchor_uuid,
-    })
-}
 
 fn is_compact_boundary(entry: &serde_json::Value) -> bool {
     entry.get("type").and_then(|v| v.as_str()) == Some("system")
@@ -5596,165 +5652,186 @@ fn refresh_cache_from_tail(
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
-#[derive(Debug, Clone)]
-pub struct PreservedSegment {
-    pub head_uuid: String,
-    pub tail_uuid: String,
-    pub anchor_uuid: String,
-}
-
-///    - head.parentUuid = anchorUuid
+/// Maps to: CC `utils/sessionStorage.ts:1839-1956`
+/// `applyPreservedSegmentRelinks`. Positions are `message_order` indices, so a
+/// compact boundary counts as an entry. With no boundary carrying a (truthy)
+/// `preservedSegment` nothing changes: the pre-boundary history stays in the
+/// map for readers such as `findUnresolvedToolUse`, and the chain from the
+/// new leaf stops at the boundary anyway. Otherwise, when the last such
+/// boundary is also the absolute last one and its tail walks back to its head
+/// through messages in the map, the head is relinked to the anchor, the
+/// anchor's other children to the tail, and the preserved assistants' usage
+/// zeroed; a broken walk changes nothing. Then everything physically before
+/// the absolute last boundary that is not preserved is deleted (all of it
+/// when the segment is stale).
 pub fn apply_preserved_segment_relinks(session: &mut LoadedSession) {
-    if session.compact_boundaries.is_empty() {
-        return;
-    }
-
-    let mut last_seg: Option<&PreservedSegment> = None;
-    let mut last_seg_boundary_idx: Option<usize> = None;
-    let mut absolute_last_boundary_idx: usize = 0;
-
-    for boundary in &session.compact_boundaries {
-        absolute_last_boundary_idx = boundary.entry_index;
-        if boundary.preserved_segment.is_some() {
-            last_seg = boundary.preserved_segment.as_ref();
-            last_seg_boundary_idx = Some(boundary.entry_index);
+    let mut last_seg: Option<serde_json::Value> = None;
+    let mut last_seg_boundary_idx = None;
+    let mut absolute_last_boundary_idx = None;
+    for (index, uuid) in session.message_order.iter().enumerate() {
+        let Some(entry) = session.messages.get(uuid) else {
+            continue;
+        };
+        if is_compact_boundary(entry) {
+            absolute_last_boundary_idx = Some(index);
+            let seg = entry
+                .get("compactMetadata")
+                .and_then(|metadata| metadata.get("preservedSegment"));
+            if js_value_truthy(seg) {
+                last_seg = seg.cloned();
+                last_seg_boundary_idx = Some(index);
+            }
         }
     }
-
-    let Some(seg) = last_seg else {
-        prune_before_boundary(session, absolute_last_boundary_idx, &HashSet::new());
+    let (Some(seg), Some(absolute_last_boundary_idx)) = (last_seg, absolute_last_boundary_idx)
+    else {
         return;
     };
-    let seg = seg.clone();
-
+    // Stale (a boundary without a segment came after): no relink, prune at the
+    // absolute last boundary, or the stale chain becomes a phantom leaf.
     let seg_is_live = last_seg_boundary_idx == Some(absolute_last_boundary_idx);
+    let head_uuid = seg.get("headUuid");
+    let tail_uuid = seg.get("tailUuid");
+    let anchor_uuid = seg.get("anchorUuid");
+    let in_transcript = |session: &LoadedSession, uuid: Option<&serde_json::Value>| {
+        uuid.and_then(|uuid| uuid.as_str())
+            .is_some_and(|uuid| session.messages.contains_key(uuid))
+    };
 
     let mut preserved_uuids: HashSet<String> = HashSet::new();
-
     if seg_is_live {
+        // Validate tail→head before mutating, so malformed metadata changes
+        // nothing; every step, the head included, must be a message.
         let mut walk_seen: HashSet<String> = HashSet::new();
-        let mut cur_uuid = Some(seg.tail_uuid.clone());
+        let mut cur = tail_uuid
+            .and_then(|uuid| uuid.as_str())
+            .filter(|uuid| session.messages.contains_key(*uuid))
+            .map(str::to_string);
         let mut reached_head = false;
-
-        while let Some(uuid) = cur_uuid {
-            if walk_seen.contains(&uuid) {
+        while let Some(uuid) = cur {
+            if !walk_seen.insert(uuid.clone()) {
                 break;
             }
-            walk_seen.insert(uuid.clone());
             preserved_uuids.insert(uuid.clone());
-
-            if uuid == seg.head_uuid {
+            if head_uuid.and_then(|head| head.as_str()) == Some(uuid.as_str()) {
                 reached_head = true;
                 break;
             }
-
-            cur_uuid = session
+            cur = session
                 .messages
                 .get(&uuid)
-                .and_then(|m| m.get("parentUuid"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
+                .and_then(|message| message.get("parentUuid"))
+                .and_then(|parent| parent.as_str())
+                .filter(|parent| !parent.is_empty() && session.messages.contains_key(*parent))
+                .map(str::to_string);
         }
-
         if !reached_head {
-            tracing::warn!(
-                "preserved segment walk broken: tail={} head={} walked={}",
-                seg.tail_uuid,
-                seg.head_uuid,
-                walk_seen.len()
+            // CC's known cause: a mid-turn attachment pushed to the messages
+            // but never recorded before the process restarted. Resume then
+            // loads the full pre-compact history.
+            crate::services::analytics::log_event(
+                "tengu_relink_walk_broken",
+                serde_json::json!({
+                    "tailInTranscript": in_transcript(session, tail_uuid),
+                    "headInTranscript": in_transcript(session, head_uuid),
+                    "anchorInTranscript": in_transcript(session, anchor_uuid),
+                    "walkSteps": walk_seen.len(),
+                    "transcriptSize": session.messages.len(),
+                }),
             );
             return;
         }
 
-        // ── Relink: head.parentUuid = anchorUuid ──
-        if let Some(head_msg) = session.messages.get_mut(&seg.head_uuid) {
-            if let Some(obj) = head_msg.as_object_mut() {
-                obj.insert(
+        let head_key = head_uuid.and_then(|head| head.as_str());
+        if let Some(head) = head_key.and_then(|head| session.messages.get_mut(head)) {
+            if let Some(object) = head.as_object_mut() {
+                object.insert(
                     "parentUuid".to_string(),
-                    serde_json::Value::String(seg.anchor_uuid.clone()),
+                    anchor_uuid.cloned().unwrap_or(serde_json::Value::Null),
                 );
             }
         }
-
-        let uuids_to_reparent: Vec<String> = session
+        // Tail-splice: the anchor's other children now follow the tail
+        // (`===` on the raw values: a missing parent equals a missing anchor).
+        let anchor_children: Vec<String> = session
             .messages
             .iter()
-            .filter(|(uuid, msg)| {
-                msg.get("parentUuid").and_then(|v| v.as_str()) == Some(&seg.anchor_uuid)
-                    && uuid.as_str() != seg.head_uuid
+            .filter(|(uuid, message)| {
+                message.get("parentUuid") == anchor_uuid && head_key != Some(uuid.as_str())
             })
             .map(|(uuid, _)| uuid.clone())
             .collect();
-
-        for uuid in &uuids_to_reparent {
-            if let Some(msg) = session.messages.get_mut(uuid) {
-                if let Some(obj) = msg.as_object_mut() {
-                    obj.insert(
-                        "parentUuid".to_string(),
-                        serde_json::Value::String(seg.tail_uuid.clone()),
+        for uuid in anchor_children {
+            if let Some(object) = session
+                .messages
+                .get_mut(&uuid)
+                .and_then(|message| message.as_object_mut())
+            {
+                object.insert(
+                    "parentUuid".to_string(),
+                    tail_uuid.cloned().unwrap_or(serde_json::Value::Null),
+                );
+            }
+        }
+        // The on-disk usage reflects the pre-compact context; left in place it
+        // makes resume compact again at once. The other usage fields stay.
+        // (CC throws on an assistant entry without `message`; it is skipped.)
+        for uuid in &preserved_uuids {
+            let Some(message) = session.messages.get_mut(uuid) else {
+                continue;
+            };
+            if message.get("type").and_then(|v| v.as_str()) != Some("assistant") {
+                continue;
+            }
+            let Some(inner) = message
+                .get_mut("message")
+                .and_then(|inner| inner.as_object_mut())
+            else {
+                continue;
+            };
+            const STALE_USAGE: [&str; 4] = [
+                "input_tokens",
+                "output_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ];
+            match inner
+                .get_mut("usage")
+                .and_then(|usage| usage.as_object_mut())
+            {
+                Some(usage) => {
+                    for key in STALE_USAGE {
+                        usage.insert(key.to_string(), serde_json::json!(0));
+                    }
+                }
+                None => {
+                    inner.insert(
+                        "usage".to_string(),
+                        serde_json::Value::Object(
+                            STALE_USAGE
+                                .iter()
+                                .map(|key| (key.to_string(), serde_json::json!(0)))
+                                .collect(),
+                        ),
                     );
                 }
             }
         }
-
-        for uuid in &preserved_uuids {
-            let Some(msg) = session.messages.get_mut(uuid) else {
-                continue;
-            };
-            if msg.get("type").and_then(|v| v.as_str()) != Some("assistant") {
-                continue;
-            }
-            if let Some(obj) = msg.as_object_mut() {
-                if let Some(message_obj) = obj.get_mut("message").and_then(|m| m.as_object_mut()) {
-                    let zeroed_usage = serde_json::json!({
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 0,
-                    });
-                    message_obj.insert("usage".to_string(), zeroed_usage);
-                }
-            }
-        }
     }
 
-    prune_before_boundary(session, absolute_last_boundary_idx, &preserved_uuids);
-}
-
-fn prune_before_boundary(
-    session: &mut LoadedSession,
-    boundary_entry_index: usize,
-    preserved_uuids: &HashSet<String>,
-) {
-    let entry_index: HashMap<String, usize> = session
-        .message_order
+    // Prune everything physically before the absolute last boundary that is
+    // not preserved (all of it when the segment is stale).
+    let to_delete: Vec<String> = session.message_order[..absolute_last_boundary_idx]
         .iter()
-        .enumerate()
-        .map(|(i, uuid)| (uuid.clone(), i))
-        .collect();
-
-    let to_delete: Vec<String> = session
-        .messages
-        .keys()
-        .filter(|uuid| {
-            if let Some(&idx) = entry_index.get(uuid.as_str()) {
-                idx < boundary_entry_index && !preserved_uuids.contains(uuid.as_str())
-            } else {
-                false
-            }
-        })
+        .filter(|uuid| !preserved_uuids.contains(uuid.as_str()))
         .cloned()
         .collect();
-
     for uuid in &to_delete {
         session.messages.remove(uuid);
     }
-
     session
         .message_order
         .retain(|uuid| session.messages.contains_key(uuid));
-
-    session.leaf_uuids = compute_leaf_uuids(&session.messages, &session.message_order);
 }
 
 // ════════════════════════════════════════════════════════════
@@ -5773,81 +5850,99 @@ const METADATA_MARKERS: &[&[u8]] = &[
 ];
 
 const MAX_CARRY_SIZE: usize = 64 * 1024;
+/// Longest marker is 22 bytes; +1 for the leading `{` = 23 (CC
+/// `sessionStorage.ts:3125-3126`).
+const METADATA_PREFIX_BOUND: usize = 25;
+/// Node `fs.createReadStream`'s default `highWaterMark`: the chunks CC's
+/// metadata scan sees, and so where its carries fall.
+const READ_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
-pub fn scan_pre_boundary_metadata(path: &Path, end_offset: u64) -> Vec<String> {
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
+/// Maps to: CC `utils/sessionStorage.ts:3128-3147` `resolveMetadataBuf`.
+/// `None` means the carry spans the whole chunk. The carry is joined with
+/// the chunk only when it may be a metadata line (shorter than the prefix
+/// bound, or a marker right after its `{`); otherwise the rest of its line is
+/// skipped.
+fn resolve_metadata_buf(carry: Option<Vec<u8>>, chunk: &[u8]) -> Option<Vec<u8>> {
+    let Some(mut carry) = carry.filter(|carry| !carry.is_empty()) else {
+        return Some(chunk.to_vec());
     };
+    let may_be_metadata = carry.len() < METADATA_PREFIX_BOUND
+        || (carry[0] == b'{'
+            && METADATA_MARKERS
+                .iter()
+                .any(|marker| carry.get(1..1 + marker.len()) == Some(*marker)));
+    if may_be_metadata {
+        carry.extend_from_slice(chunk);
+        return Some(carry);
+    }
+    let first_nl = chunk.iter().position(|byte| *byte == LF_BYTE)?;
+    Some(chunk[first_nl + 1..].to_vec())
+}
 
+/// Maps to: CC `utils/sessionStorage.ts:3157-3224` `scanPreBoundaryMetadata`,
+/// a forward scan of `[0, end_offset)` keeping only the lines that hold a
+/// metadata marker. A chunk without any marker is skipped without splitting
+/// lines; a carry over `MAX_CARRY_SIZE` (mid message content) is dropped.
+/// Lines decode lossily, as `Buffer#toString('utf-8')` does.
+pub fn scan_pre_boundary_metadata(path: &Path, end_offset: u64) -> std::io::Result<Vec<String>> {
+    let mut file = std::fs::File::open(path)?;
+    let has_marker = |bytes: &[u8]| {
+        METADATA_MARKERS
+            .iter()
+            .any(|marker| find_bytes(bytes, marker, 0).is_some())
+    };
     let mut metadata_lines: Vec<String> = Vec::new();
-    let mut carry: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; TRANSCRIPT_READ_CHUNK_SIZE];
+    let mut carry: Option<Vec<u8>> = None;
+    let mut chunk = vec![0u8; READ_STREAM_CHUNK_SIZE];
     let mut offset: u64 = 0;
 
     while offset < end_offset {
-        let to_read = ((end_offset - offset) as usize).min(TRANSCRIPT_READ_CHUNK_SIZE);
-        let buf = &mut chunk[..to_read];
-        if file.read_exact(buf).is_err() {
+        let to_read = ((end_offset - offset) as usize).min(READ_STREAM_CHUNK_SIZE);
+        let mut filled = 0;
+        while filled < to_read {
+            match file.read(&mut chunk[filled..to_read]) {
+                Ok(0) => break,
+                Ok(bytes_read) => filled += bytes_read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if filled == 0 {
             break;
         }
+        offset += filled as u64;
 
-        let search_buf = if carry.is_empty() {
-            buf.to_vec()
-        } else {
-            let mut combined = std::mem::take(&mut carry);
-            combined.extend_from_slice(buf);
-            combined
+        let Some(buf) = resolve_metadata_buf(carry.take(), &chunk[..filled]) else {
+            continue;
         };
-
-        let has_any_marker = METADATA_MARKERS
-            .iter()
-            .any(|m| search_buf.windows(m.len()).any(|w| w == *m));
-
-        if has_any_marker {
+        let next_carry = if has_marker(&buf) {
             let mut line_start = 0;
-            for (i, &byte) in search_buf.iter().enumerate() {
-                if byte == b'\n' {
-                    let line_bytes = &search_buf[line_start..i];
-                    for marker in METADATA_MARKERS {
-                        if line_bytes.windows(marker.len()).any(|w| w == *marker) {
-                            if let Ok(line) = std::str::from_utf8(line_bytes) {
-                                metadata_lines.push(line.to_string());
-                            }
-                            break;
-                        }
-                    }
-                    line_start = i + 1;
+            while let Some(newline) = buf[line_start..]
+                .iter()
+                .position(|byte| *byte == LF_BYTE)
+                .map(|position| line_start + position)
+            {
+                if has_marker(&buf[line_start..newline]) {
+                    metadata_lines
+                        .push(String::from_utf8_lossy(&buf[line_start..newline]).into_owned());
                 }
+                line_start = newline + 1;
             }
-            carry = search_buf[line_start..].to_vec();
+            buf[line_start..].to_vec()
         } else {
-            let last_nl = search_buf.iter().rposition(|&b| b == b'\n');
-            carry = match last_nl {
-                Some(pos) => search_buf[pos + 1..].to_vec(),
-                None => search_buf,
-            };
-        }
-
-        if carry.len() > MAX_CARRY_SIZE {
-            carry.clear();
-        }
-
-        offset += to_read as u64;
-    }
-
-    if !carry.is_empty() {
-        for marker in METADATA_MARKERS {
-            if carry.windows(marker.len()).any(|w| w == *marker) {
-                if let Ok(line) = std::str::from_utf8(&carry) {
-                    metadata_lines.push(line.to_string());
-                }
-                break;
+            match buf.iter().rposition(|byte| *byte == LF_BYTE) {
+                Some(last_nl) => buf[last_nl + 1..].to_vec(),
+                None => buf,
             }
-        }
+        };
+        carry = (next_carry.len() <= MAX_CARRY_SIZE).then_some(next_carry);
     }
 
-    metadata_lines
+    // The final line, without a newline at `end_offset`.
+    if let Some(carry) = carry.filter(|carry| !carry.is_empty() && has_marker(carry)) {
+        metadata_lines.push(String::from_utf8_lossy(&carry).into_owned());
+    }
+    Ok(metadata_lines)
 }
 
 #[cfg(test)]
@@ -7887,7 +7982,7 @@ mod tests {
                 ),
             ],
         );
-        let loaded_entries = load_session_raw_from_path(&path);
+        let loaded_entries = crate::utils::json::parse_jsonl(&fs::read(&path).unwrap());
         let record = |seed_cursor: bool| {
             crate::bootstrap::state::switch_session(&id, path.parent().map(Path::to_path_buf));
             clear_session_metadata();
@@ -8697,7 +8792,7 @@ mod tests {
     }
 
     #[test]
-    fn read_transcript_entries_keeps_preserved_segment_large_buffer_before_chain_drop() {
+    fn transcript_read_keeps_preserved_segment_large_buffer_before_chain_drop() {
         let path = temp_jsonl_path("preserved-large");
         let session_id = "preserved-large-session";
         let root = Uuid::new_v4().to_string();
@@ -8750,7 +8845,8 @@ mod tests {
             ],
         );
 
-        let entries = read_transcript_entries(&path);
+        let entries =
+            crate::utils::json::parse_jsonl(&read_transcript_for_parse(&path).unwrap().buf);
         fs::remove_file(&path).ok();
         let parsed_uuids = uuids(&entries);
 
@@ -8797,7 +8893,8 @@ mod tests {
             ],
         );
 
-        let raw_entries = read_transcript_entries(&path);
+        let raw_entries =
+            crate::utils::json::parse_jsonl(&read_transcript_for_parse(&path).unwrap().buf);
         let session = load_session_structured_from_path(&path);
         fs::remove_file(&path).ok();
         let chain = build_conversation_chain(&session, &live);
@@ -8805,6 +8902,655 @@ mod tests {
         assert_eq!(uuids(&raw_entries), vec![root.as_str(), live.as_str()]);
         assert!(!session.messages.contains_key(&dead));
         assert_eq!(uuids(&chain), vec![root.as_str(), live.as_str()]);
+    }
+
+    /// CC `:3536-3571`: a truthy `CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP` means
+    /// "load everything, skip nothing", so a large file is read whole too.
+    #[test]
+    fn disabled_precompact_skip_reads_a_large_file_whole() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let large = "x".repeat(SKIP_PRECOMPACT_THRESHOLD as usize + 1024);
+        let lines = || {
+            vec![
+                line_at(None, "user", "u0", 1, &large),
+                boundary_at("b1", Some("u0"), 2, None),
+                line_at(Some("b1"), "user", "s1", 3, "summary"),
+            ]
+        };
+        let truncated = load_lines("loader-skip-on", lines());
+        let _skip = EnvVarGuard::set("CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP", "1");
+        let whole = load_lines("loader-skip-off", lines());
+
+        assert_eq!(order(&truncated), vec!["b1", "s1"]);
+        assert_eq!(order(&whole), vec!["u0", "b1", "s1"]);
+    }
+
+    /// CC `sessionStoragePortable.ts:635-638`: the quoted marker must START
+    /// within the first 256 bytes of its line (it may end past them). The bulk
+    /// sits on the live chain so `walkChainBeforeParse` keeps the small dead
+    /// prefix (it drops dead bytes only when they are at least half).
+    #[test]
+    fn large_file_boundary_marker_counts_by_where_it_starts() {
+        let large = "x".repeat(SKIP_PRECOMPACT_THRESHOLD as usize + 1024);
+        let padded_boundary = |marker_start: usize| {
+            // `{"type":"system","pad":"` is 24 bytes and `","subtype":` 12.
+            let pad = "p".repeat(marker_start - 36);
+            let line = format!(
+                r#"{{"type":"system","pad":"{pad}","subtype":"compact_boundary","parentUuid":null,"uuid":"b1","timestamp":"2026-10-31T00:00:02.000Z","sessionId":"loader-session"}}"#
+            );
+            assert_eq!(
+                find_bytes(line.as_bytes(), COMPACT_BOUNDARY_MARKER, 0),
+                Some(marker_start)
+            );
+            line
+        };
+        let load = |marker_start: usize| {
+            load_lines(
+                "loader-marker-window",
+                vec![
+                    line_at(None, "user", "u0", 1, "small"),
+                    padded_boundary(marker_start),
+                    line_at(Some("b1"), "user", "s1", 3, &large),
+                ],
+            )
+        };
+
+        assert_eq!(order(&load(255)), vec!["b1", "s1"]);
+        assert_eq!(order(&load(256)), vec!["u0", "b1", "s1"]);
+    }
+
+    /// CC `sessionStoragePortable.ts:571-611` and `:699-715`: a boundary line
+    /// across the 1 MB chunk seam whose carry is at least an
+    /// attribution-snapshot prefix (30 bytes) long is checked only when it
+    /// starts with `{"type":"system"` (CC's boundaries start with
+    /// `{"parentUuid":`), and the final line without a newline is not checked;
+    /// neither truncates, and without a preserved segment nothing is pruned
+    /// after parsing either. A shorter carry is scanned joined with the chunk,
+    /// where the boundary truncates. The bulk sits on the live chain, so
+    /// `walkChainBeforeParse` drops nothing.
+    #[test]
+    fn large_file_boundary_across_the_seam_or_on_the_last_line_does_not_truncate() {
+        let probe = line_at(None, "user", "u0", 1, "");
+        let boundary = boundary_at("b1", Some("u0"), 2, None);
+        assert!(
+            boundary.len() > 100,
+            "the boundary line must cross the seam"
+        );
+        let across_seam = |carry_len: usize| {
+            let content_len = TRANSCRIPT_READ_CHUNK_SIZE - carry_len - (probe.len() + 1);
+            load_lines(
+                "loader-seam",
+                vec![
+                    line_at(None, "user", "u0", 1, &"x".repeat(content_len)),
+                    boundary.clone(),
+                    line_at(Some("b1"), "user", "s1", 3, "summary"),
+                    line_at(
+                        Some("s1"),
+                        "assistant",
+                        "a1",
+                        4,
+                        &"y".repeat(SKIP_PRECOMPACT_THRESHOLD as usize),
+                    ),
+                ],
+            )
+        };
+        for carry_len in [20, 29] {
+            assert_eq!(order(&across_seam(carry_len)), vec!["b1", "s1", "a1"]);
+        }
+        for carry_len in [30, 100] {
+            assert_eq!(order(&across_seam(carry_len)), vec!["u0", "b1", "s1", "a1"]);
+        }
+
+        let path = temp_jsonl_path("loader-last-line");
+        let small = line_at(None, "user", "u0", 1, "small");
+        let large_boundary = value_line(json!({
+            "parentUuid": null,
+            "logicalParentUuid": "u0",
+            "type": "system",
+            "subtype": SUBTYPE_COMPACT_BOUNDARY,
+            "content": "x".repeat(SKIP_PRECOMPACT_THRESHOLD as usize + 1024),
+            "uuid": "b1",
+            "timestamp": "2026-10-31T00:00:02.000Z",
+            "sessionId": "loader-session",
+        }));
+        fs::write(&path, format!("{small}\n{large_boundary}")).unwrap();
+        let last_line = load_session_structured_from_path(&path);
+        fs::remove_file(&path).ok();
+        assert_eq!(order(&last_line), vec!["u0", "b1"]);
+    }
+
+    /// CC `:3113-3224` and `:3581-3612`: the pre-boundary scan keeps any line
+    /// holding a metadata marker, but those lines only fill the session-scoped
+    /// maps; a message that merely contains `"type":"tag"` stays out.
+    #[test]
+    fn pre_boundary_metadata_lines_fill_only_session_metadata() {
+        let session = load_lines(
+            "loader-prepass",
+            vec![
+                value_line(json!({
+                    "parentUuid": null, "type": "user", "uuid": "u0",
+                    "timestamp": "2026-10-31T00:00:01.000Z", "sessionId": "loader-session",
+                    "message": {"role": "user", "content": [{"type": "tag", "tag": "inside a message"}]}
+                })),
+                value_line(
+                    json!({"type": "custom-title", "sessionId": "loader-session", "customTitle": "Kept"}),
+                ),
+                line_at(
+                    Some("u0"),
+                    "assistant",
+                    "a0",
+                    2,
+                    &"x".repeat(SKIP_PRECOMPACT_THRESHOLD as usize + 1024),
+                ),
+                boundary_at("b1", Some("a0"), 3, None),
+                line_at(Some("b1"), "user", "s1", 4, "summary"),
+            ],
+        );
+
+        assert_eq!(order(&session), vec!["b1", "s1"]);
+        assert_eq!(
+            session
+                .custom_titles
+                .get("loader-session")
+                .map(String::as_str),
+            Some("Kept")
+        );
+    }
+
+    /// A compact boundary the way CC writes it (`sessionStorage.ts:1039-1041`):
+    /// a root whose `logicalParentUuid` keeps the message before it.
+    fn boundary_line(
+        uuid: &str,
+        logical_parent: Option<&str>,
+        timestamp: &str,
+        session_id: &str,
+        preserved_segment: Option<Value>,
+    ) -> String {
+        let mut metadata = json!({"trigger": "auto", "preTokens": 1000});
+        if let Some(segment) = preserved_segment {
+            metadata["preservedSegment"] = segment;
+        }
+        value_line(json!({
+            "parentUuid": null,
+            "logicalParentUuid": logical_parent,
+            "type": "system",
+            "subtype": SUBTYPE_COMPACT_BOUNDARY,
+            "content": "Conversation compacted",
+            "uuid": uuid,
+            "timestamp": timestamp,
+            "sessionId": session_id,
+            "compactMetadata": metadata,
+        }))
+    }
+
+    fn line_at(parent: Option<&str>, kind: &str, uuid: &str, second: u32, content: &str) -> String {
+        transcript_line(
+            parent,
+            kind,
+            uuid,
+            &format!("2026-10-31T00:00:{second:02}.000Z"),
+            "loader-session",
+            content,
+        )
+    }
+
+    fn boundary_at(
+        uuid: &str,
+        logical_parent: Option<&str>,
+        second: u32,
+        segment: Option<Value>,
+    ) -> String {
+        boundary_line(
+            uuid,
+            logical_parent,
+            &format!("2026-10-31T00:00:{second:02}.000Z"),
+            "loader-session",
+            segment,
+        )
+    }
+
+    fn load_lines(label: &str, lines: Vec<String>) -> LoadedSession {
+        let path = temp_jsonl_path(label);
+        write_lines(&path, lines);
+        let session = load_session_structured_from_path(&path);
+        fs::remove_file(&path).ok();
+        session
+    }
+
+    fn order(session: &LoadedSession) -> Vec<&str> {
+        session.message_order.iter().map(String::as_str).collect()
+    }
+
+    /// CC `loadTranscriptFile` reads a small file whole, puts the boundary in
+    /// the map, and `applyPreservedSegmentRelinks` returns at once without a
+    /// preserved segment (`:1865-1866`): the pre-boundary history and its
+    /// metadata stay; the chain from the new leaf starts at the boundary.
+    #[test]
+    fn small_file_without_preserved_segment_keeps_history_and_roots_the_chain_at_the_boundary() {
+        let session = load_lines(
+            "loader-no-seg",
+            vec![
+                value_line(json!({
+                    "type": "custom-title",
+                    "sessionId": "loader-session",
+                    "customTitle": "Before compaction"
+                })),
+                line_at(None, "user", "u1", 1, "first"),
+                line_at(Some("u1"), "assistant", "a1", 2, "reply"),
+                boundary_at("b1", Some("a1"), 3, None),
+                line_at(Some("b1"), "user", "s1", 4, "summary"),
+                line_at(Some("s1"), "assistant", "a2", 5, "after"),
+            ],
+        );
+
+        assert_eq!(order(&session), vec!["u1", "a1", "b1", "s1", "a2"]);
+        assert_eq!(
+            session
+                .custom_titles
+                .get("loader-session")
+                .map(String::as_str),
+            Some("Before compaction")
+        );
+        assert!(session.leaf_uuids.contains("a1") && session.leaf_uuids.contains("a2"));
+        assert_eq!(get_latest_leaf_uuid(&session).as_deref(), Some("a2"));
+        assert_eq!(
+            uuids(&build_conversation_chain(&session, "a2")),
+            vec!["b1", "s1", "a2"]
+        );
+    }
+
+    /// CC `:1905-1955`: a live segment relinks its head to the anchor and the
+    /// anchor's other children to the tail, zeroes the preserved assistants'
+    /// four stale usage counts (the rest of usage stays), and deletes what is
+    /// physically before the last boundary and not preserved, an earlier
+    /// boundary included.
+    #[test]
+    fn live_preserved_segment_relinks_zeroes_usage_in_place_and_prunes_the_rest() {
+        let mut tail =
+            serde_json::from_str::<Value>(&line_at(Some("k1"), "assistant", "k2", 6, "kept"))
+                .unwrap();
+        tail["message"]["usage"] = json!({
+            "input_tokens": 500,
+            "cache_creation": {"ephemeral_5m_input_tokens": 3},
+            "output_tokens": 20,
+            "cache_creation_input_tokens": 5,
+            "cache_read_input_tokens": 7,
+            "service_tier": "standard"
+        });
+        let session = load_lines(
+            "loader-live-seg",
+            vec![
+                line_at(None, "user", "u0", 1, "old"),
+                line_at(Some("u0"), "assistant", "a0", 2, "old reply"),
+                boundary_at("b0", Some("a0"), 3, None),
+                line_at(Some("b0"), "user", "s0", 4, "first summary"),
+                line_at(Some("s0"), "user", "k1", 5, "kept question"),
+                value_line(tail),
+                boundary_at(
+                    "b1",
+                    Some("k2"),
+                    7,
+                    Some(json!({"headUuid": "k1", "tailUuid": "k2", "anchorUuid": "s1"})),
+                ),
+                line_at(Some("b1"), "user", "s1", 8, "second summary"),
+                line_at(Some("s1"), "user", "n1", 9, "raced onto the anchor"),
+            ],
+        );
+
+        assert_eq!(order(&session), vec!["k1", "k2", "b1", "s1", "n1"]);
+        assert_eq!(session.messages["k1"]["parentUuid"], "s1");
+        assert_eq!(session.messages["n1"]["parentUuid"], "k2");
+        // Compared as text: `Value`'s `==` ignores key order, and the spread
+        // keeps each key where it was.
+        assert_eq!(
+            serde_json::to_string(&session.messages["k2"]["message"]["usage"]).unwrap(),
+            r#"{"input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":3},"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"service_tier":"standard"}"#
+        );
+        assert_eq!(
+            uuids(&build_conversation_chain(&session, "n1")),
+            vec!["b1", "s1", "k1", "k2", "n1"]
+        );
+    }
+
+    /// CC `:1868-1870`: a boundary without a segment after the one with it
+    /// makes the segment stale; nothing is relinked and everything before the
+    /// absolute last boundary goes.
+    #[test]
+    fn stale_preserved_segment_prunes_everything_before_the_last_boundary() {
+        let session = load_lines(
+            "loader-stale-seg",
+            vec![
+                line_at(None, "user", "u0", 1, "old"),
+                boundary_at(
+                    "b1",
+                    Some("u0"),
+                    2,
+                    Some(json!({"headUuid": "u0", "tailUuid": "u0", "anchorUuid": "s1"})),
+                ),
+                line_at(Some("b1"), "user", "s1", 3, "first summary"),
+                boundary_at("b2", Some("s1"), 4, None),
+                line_at(Some("b2"), "user", "s2", 5, "second summary"),
+            ],
+        );
+
+        assert_eq!(order(&session), vec!["b2", "s2"]);
+    }
+
+    /// CC `:1874-1902`: every step of the tail→head walk, the head included,
+    /// must be a message in the map; when it is not, nothing is relinked or
+    /// pruned and `tengu_relink_walk_broken` is logged. A head equal to a
+    /// missing tail is such a break.
+    #[test]
+    fn broken_preserved_segment_walk_changes_nothing() {
+        let session = load_lines(
+            "loader-broken-seg",
+            vec![
+                line_at(None, "user", "u0", 1, "old"),
+                boundary_at(
+                    "b1",
+                    Some("u0"),
+                    2,
+                    Some(json!({"headUuid": "ghost", "tailUuid": "ghost", "anchorUuid": "s1"})),
+                ),
+                line_at(Some("b1"), "user", "s1", 3, "summary"),
+            ],
+        );
+
+        assert_eq!(order(&session), vec!["u0", "b1", "s1"]);
+        let events = crate::services::analytics::queued_events_for_test();
+        let broken = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "tengu_relink_walk_broken")
+            .expect("broken walk is logged");
+        assert_eq!(
+            broken.1,
+            json!({
+                "tailInTranscript": false,
+                "headInTranscript": false,
+                "anchorInTranscript": true,
+                "walkSteps": 0,
+                "transcriptSize": 3
+            })
+        );
+    }
+
+    /// CC `:1928-1937`: a preserved assistant without usage gets the four
+    /// counts appended at the end of its message, in the spread's order.
+    #[test]
+    fn preserved_assistant_without_usage_gets_the_four_counts_appended() {
+        let session = load_lines(
+            "loader-seg-no-usage",
+            vec![
+                line_at(None, "assistant", "k1", 1, "kept"),
+                boundary_at(
+                    "b1",
+                    Some("k1"),
+                    2,
+                    Some(json!({"headUuid": "k1", "tailUuid": "k1", "anchorUuid": "s1"})),
+                ),
+                line_at(Some("b1"), "user", "s1", 3, "summary"),
+            ],
+        );
+
+        let message = session.messages["k1"]["message"].as_object().unwrap();
+        assert_eq!(message.keys().last().map(String::as_str), Some("usage"));
+        assert_eq!(
+            serde_json::to_string(&message["usage"]).unwrap(),
+            r#"{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}"#
+        );
+    }
+
+    /// CC `:1857-1902` reads the segment as a JS value: any truthy
+    /// `preservedSegment` is a segment, whatever fields it lacks. One with no
+    /// tail (or a string, with no fields at all) is a broken walk: nothing is
+    /// relinked or pruned, and the break is logged.
+    #[test]
+    fn truthy_preserved_segment_without_its_fields_is_a_broken_walk() {
+        let lines = |segment: Value| {
+            vec![
+                line_at(None, "user", "u0", 1, "old"),
+                boundary_at("b1", Some("u0"), 2, Some(segment)),
+                line_at(Some("b1"), "user", "s1", 3, "summary"),
+            ]
+        };
+        let last_broken_walk = || {
+            crate::services::analytics::queued_events_for_test()
+                .into_iter()
+                .rev()
+                .find(|(name, _)| name == "tengu_relink_walk_broken")
+                .map(|(_, metadata)| metadata)
+        };
+
+        let head_only = load_lines("loader-seg-head-only", lines(json!({"headUuid": "u0"})));
+        assert_eq!(order(&head_only), vec!["u0", "b1", "s1"]);
+        assert_eq!(
+            last_broken_walk(),
+            Some(json!({
+                "tailInTranscript": false,
+                "headInTranscript": true,
+                "anchorInTranscript": false,
+                "walkSteps": 0,
+                "transcriptSize": 3
+            }))
+        );
+
+        let string = load_lines("loader-seg-string", lines(json!("x")));
+        assert_eq!(order(&string), vec!["u0", "b1", "s1"]);
+        assert_eq!(
+            last_broken_walk(),
+            Some(json!({
+                "tailInTranscript": false,
+                "headInTranscript": false,
+                "anchorInTranscript": false,
+                "walkSteps": 0,
+                "transcriptSize": 3
+            }))
+        );
+    }
+
+    /// The JS Map's `set`: a repeated uuid keeps its first position and takes
+    /// the last value.
+    #[test]
+    fn repeated_uuid_keeps_its_first_position_and_its_last_value() {
+        let session = load_lines(
+            "loader-duplicate",
+            vec![
+                line_at(None, "user", "u1", 1, "first"),
+                line_at(Some("u1"), "assistant", "a1", 2, "reply"),
+                line_at(None, "user", "u1", 3, "second"),
+            ],
+        );
+
+        assert_eq!(order(&session), vec!["u1", "a1"]);
+        assert_eq!(session.messages["u1"]["message"]["content"], "second");
+    }
+
+    /// CC `:3658-3693`: session-scoped entries need a truthy `sessionId`,
+    /// write their value as given (a later entry without it clears the key;
+    /// `pr-link` sets all three together; a `null` worktree state stays), and
+    /// a falsy `agentId` keys a content replacement by session.
+    #[test]
+    fn session_metadata_entries_follow_official_truthiness_and_overwrites() {
+        let session = load_lines(
+            "loader-metadata",
+            vec![
+                value_line(
+                    json!({"type": "custom-title", "sessionId": "loader-session", "customTitle": "A"}),
+                ),
+                value_line(json!({"type": "custom-title", "sessionId": "loader-session"})),
+                value_line(json!({"type": "tag", "sessionId": "", "tag": "ignored"})),
+                value_line(json!({
+                    "type": "pr-link", "sessionId": "loader-session",
+                    "prNumber": 7, "prUrl": "https://example.test/pr/7", "prRepository": "o/r"
+                })),
+                value_line(
+                    json!({"type": "pr-link", "sessionId": "loader-session", "prNumber": 8}),
+                ),
+                value_line(
+                    json!({"type": "worktree-state", "sessionId": "loader-session", "worktreeSession": null}),
+                ),
+                value_line(json!({
+                    "type": "content-replacement", "sessionId": "loader-session", "agentId": "",
+                    "replacements": [{"kind": "tool-result", "toolUseId": "t1"}]
+                })),
+            ],
+        );
+
+        assert!(!session.custom_titles.contains_key("loader-session"));
+        assert!(session.tags.is_empty());
+        assert_eq!(session.pr_numbers.get("loader-session"), Some(&8));
+        assert!(!session.pr_urls.contains_key("loader-session"));
+        assert!(!session.pr_repositories.contains_key("loader-session"));
+        assert_eq!(
+            session.worktree_states.get("loader-session"),
+            Some(&Value::Null)
+        );
+        assert_eq!(session.content_replacements["loader-session"].len(), 1);
+        assert!(session.agent_content_replacements.is_empty());
+    }
+
+    /// CC `parseJSONL` on a Buffer: the BOM is stripped and invalid UTF-8
+    /// decodes lossily, so neither loses a line (the whole-file string read
+    /// this replaced loaded nothing on one bad byte).
+    #[test]
+    fn small_file_with_bom_and_invalid_utf8_loses_no_line() {
+        let path = temp_jsonl_path("loader-lossy");
+        let mut bytes = b"\xef\xbb\xbf".to_vec();
+        bytes.extend_from_slice(line_at(None, "user", "u1", 1, "first").as_bytes());
+        bytes.push(b'\n');
+        let second = line_at(Some("u1"), "assistant", "a1", 2, "bad BYTE here").into_bytes();
+        let marker = find_bytes(&second, b"BYTE", 0).unwrap();
+        bytes.extend_from_slice(&second[..marker]);
+        bytes.push(0xff);
+        bytes.extend_from_slice(&second[marker + 4..]);
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+        let session = load_session_structured_from_path(&path);
+        fs::remove_file(&path).ok();
+
+        assert_eq!(order(&session), vec!["u1", "a1"]);
+        assert_eq!(
+            session.messages["a1"]["message"]["content"],
+            "bad \u{fffd} here"
+        );
+    }
+
+    /// CC `getSessionMessages` (`:3842-3846`) is every key of the loaded map:
+    /// the compact boundary and the history before it count as recorded, so
+    /// replaying a history that still holds the old boundary (a later
+    /// "Summarize from here" keeps it) does not write it again.
+    #[test]
+    fn session_message_set_holds_the_boundary_and_the_history_before_it() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("cometix-loader-set-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let session_id = Uuid::new_v4().to_string();
+        let previous_id = crate::bootstrap::state::get_session_id();
+        let previous_dir = crate::bootstrap::state::get_session_project_dir();
+        crate::bootstrap::state::switch_session(&session_id, Some(root.clone()));
+        write_lines(
+            &root.join(format!("{session_id}.jsonl")),
+            vec![
+                line_at(None, "user", "u1", 1, "before"),
+                boundary_at("b1", Some("u1"), 2, None),
+                line_at(Some("b1"), "user", "s1", 3, "summary"),
+            ],
+        );
+        clear_session_messages_cache();
+        let recorded =
+            ["u1", "b1", "s1"].map(|uuid| does_message_exist_in_session(&session_id, uuid));
+        clear_session_messages_cache();
+        crate::bootstrap::state::switch_session(previous_id, previous_dir);
+        fs::remove_dir_all(&root).ok();
+
+        assert_eq!(recorded, [true, true, true]);
+    }
+
+    /// An in-session compaction, then "Summarize from here" on a message after
+    /// it, written through `recordTranscript` and resumed from the file. The
+    /// 'from' history is `[B2, ...kept, ...summary]` (`REPL.tsx:6963-6973`)
+    /// with B2's preserved segment anchored on B2 itself (`compact.ts:1077-1081`);
+    /// `postCompactCleanup` drops the message-set cache before it is recorded.
+    /// The reloaded set holds the old boundary B1, so it is not written again
+    /// (`sessionStorage.ts:1416-1430`), and the loader relinks the kept
+    /// segment under B2 and prunes the rest (`:1839-1956`).
+    #[test]
+    fn summarize_from_here_after_compaction_records_once_and_resumes_cc_chain() {
+        use crate::types::message::{CompactMetadata, Message, SystemMessage};
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let root = std::env::temp_dir().join(format!("cometix-loader-c4-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let session_id = Uuid::new_v4().to_string();
+        let previous_id = crate::bootstrap::state::get_session_id();
+        let previous_dir = crate::bootstrap::state::get_session_project_dir();
+        crate::bootstrap::state::switch_session(&session_id, Some(root.clone()));
+        clear_session_metadata();
+        clear_session_messages_cache();
+        let user = |text: &str| {
+            Message::User(crate::utils::messages::create_user_message(
+                text.to_string(),
+            ))
+        };
+        let (u0, a0) = (user("u0"), user("a0"));
+        let b1 = Message::System(SystemMessage::compact_boundary(None));
+        let s1 = user("summary 1");
+        let (m1, m2) = (user("m1"), user("m2"));
+        let mut b2 = SystemMessage::compact_boundary(None);
+        let b2_uuid = Message::System(b2.clone()).uuid().to_string();
+        if let SystemMessage::CompactBoundary {
+            compact_metadata, ..
+        } = &mut b2
+        {
+            *compact_metadata = Some(CompactMetadata {
+                direction: Some("from".to_string()),
+                preserved_segment: Some(json!({
+                    "headUuid": b1.uuid(), "anchorUuid": b2_uuid, "tailUuid": s1.uuid(),
+                })),
+                ..CompactMetadata::default()
+            });
+        }
+        let b2 = Message::System(b2);
+        let summary_b = user("summary B");
+        let record = |messages: &[Message]| {
+            record_typed_messages_with_team(messages, None, None).unwrap();
+            futures::executor::block_on(flush_session_storage()).unwrap();
+        };
+        record(&[u0.clone(), a0.clone()]);
+        record(&[b1.clone(), s1.clone()]);
+        record(&[b1.clone(), s1.clone(), m1.clone(), m2.clone()]);
+        clear_session_messages_cache();
+        record(&[b2.clone(), b1.clone(), s1.clone(), summary_b.clone()]);
+
+        let path = root.join(format!("{session_id}.jsonl"));
+        let rows = crate::utils::json::parse_jsonl(&fs::read(&path).unwrap());
+        clear_session_messages_cache();
+        clear_session_metadata();
+        let loaded = load_session_structured_from_path(&path);
+        let chain = get_latest_leaf_uuid(&loaded)
+            .map(|leaf| build_conversation_chain(&loaded, &leaf))
+            .unwrap_or_default();
+        crate::bootstrap::state::switch_session(previous_id, previous_dir);
+        fs::remove_dir_all(&root).ok();
+
+        let written = |uuid: &str| rows.iter().filter(|row| row["uuid"] == uuid).count();
+        assert_eq!(written(b1.uuid()), 1, "the old boundary is written once");
+        assert_eq!(written(s1.uuid()), 1);
+        let summary_row = rows.iter().find(|row| row["uuid"] == summary_b.uuid());
+        assert_eq!(summary_row.unwrap()["parentUuid"], b2_uuid.as_str());
+        assert_eq!(loaded.messages[b1.uuid()]["parentUuid"], b2_uuid.as_str());
+        assert_eq!(loaded.messages[summary_b.uuid()]["parentUuid"], s1.uuid());
+        assert_eq!(
+            chain
+                .iter()
+                .map(|m| m["uuid"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![b2_uuid.as_str(), b1.uuid(), s1.uuid(), summary_b.uuid()]
+        );
+        for pruned in [&u0, &a0, &m1, &m2] {
+            assert!(!loaded.messages.contains_key(pruned.uuid()));
+        }
     }
 
     #[test]

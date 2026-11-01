@@ -83,7 +83,7 @@ pub fn load_messages_from_jsonl_path(
 pub fn load_conversation_for_resume(
     target: &crate::commands::resume::ResumeTarget,
 ) -> Result<crate::utils::session_restore::ResumeLoadResult, String> {
-    let mut result = crate::utils::session_restore::ResumeLoadResult::try_from(target)?;
+    let mut result = crate::utils::session_restore::ResumeLoadResult::from(target);
     // CC :540-546 establishes the original target identity before restoring its plan.
     if let Some(session_id) = result.session_id.as_deref() {
         let _ = crate::utils::process_runtime::block_on_from_sync(

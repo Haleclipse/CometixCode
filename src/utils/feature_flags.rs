@@ -150,6 +150,9 @@ pub enum FeatureFlag {
     /// Maps to CC GrowthBook `tengu_disable_keepalive_on_econnreset`
     /// (`services/api/withRetry.ts:220-223`, fallback false).
     DisableKeepaliveOnEconnreset,
+    /// Maps to CC GrowthBook `tengu_pebble_leaf_prune`
+    /// (`utils/sessionStorage.ts:3731`, fallback false).
+    PebbleLeafPrune,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,6 +558,12 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         cc_growthbook_name: "tengu_disable_keepalive_on_econnreset",
         enabled: false,
         note: "CC's own fallback is false (withRetry.ts:220-223 getFeatureValue_CACHED_MAY_BE_STALE(..., false)): a stale ECONNRESET/EPIPE connection does not call disableKeepAlive unless this switch is flipped.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::PebbleLeafPrune,
+        cc_growthbook_name: "tengu_pebble_leaf_prune",
+        enabled: false,
+        note: "CC's own fallback is false (sessionStorage.ts:3731): a transcript's leaves are the nearest user/assistant ancestors of its terminal messages, without skipping those that have a user/assistant child.",
     },
 ];
 

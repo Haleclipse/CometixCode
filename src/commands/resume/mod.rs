@@ -147,7 +147,7 @@ fn load_resolved_arg(resolved: ResolvedResume) -> Result<ResumeTarget, ResumeErr
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
         let mut loaded =
-            deserialize_session_entries(&session, entries, &session_file, &selection.session_id)?;
+            deserialize_session_entries(&session, entries, &session_file, &selection.session_id);
         loaded.metadata.agent_name = agent_name;
         loaded.metadata.agent_color = None;
         loaded.metadata.mode = None;
@@ -178,7 +178,7 @@ fn load_resolved_arg(resolved: ResolvedResume) -> Result<ResumeTarget, ResumeErr
             .cloned();
         loaded
     } else {
-        load_session_entries_for_selection(&resolved.selection)?
+        load_session_entries_for_selection(&resolved.selection)
     };
     Ok(ResumeTarget {
         session_id: resolved.selection.session_id,
@@ -317,7 +317,7 @@ pub fn load_for_cli_resume(project_path: &str, arg: &str) -> Result<ResumeTarget
 pub fn load_for_picker_selection(
     selection: &SessionSelection,
 ) -> Result<ResumeTarget, ResumeError> {
-    let loaded = load_session_entries_for_selection(selection)?;
+    let loaded = load_session_entries_for_selection(selection);
     Ok(ResumeTarget {
         session_id: selection.session_id.clone(),
         project_path: selection.project_path.clone(),
@@ -462,43 +462,30 @@ fn matches_exact_resume_title(session: &SessionSummary, query: &str) -> bool {
         .is_some_and(|title| title.eq_ignore_ascii_case(query))
 }
 
-fn load_session_entries_for_selection(
-    selection: &SessionSelection,
-) -> Result<ResumeLoad, ResumeError> {
-    if selection.file_path.is_file() {
-        return load_session_entries_from_path(&selection.file_path, &selection.session_id);
+/// A file that is gone loads empty (CC `loadTranscriptFile` swallows the read
+/// error), and an empty load still resumes (`loadFullLog`
+/// `sessionStorage.ts:2985-2995` hands back the log with no messages, and
+/// neither `loadConversationForResume` nor `REPL.resume` rejects it).
+fn load_session_entries_for_selection(selection: &SessionSelection) -> ResumeLoad {
+    if !selection.file_path.is_file() {
+        if let Some(project_path) = selection.project_path.as_deref() {
+            return load_session_entries_from_path(
+                &session_storage::get_session_file_path(project_path, &selection.session_id),
+                &selection.session_id,
+            );
+        }
     }
-
-    if let Some(project_path) = selection.project_path.as_deref() {
-        return load_session_entries_from_path(
-            &session_storage::get_session_file_path(project_path, &selection.session_id),
-            &selection.session_id,
-        );
-    }
-
-    Err(ResumeError::EmptySession {
-        session_id: selection.session_id.clone(),
-    })
+    load_session_entries_from_path(&selection.file_path, &selection.session_id)
 }
 
-fn load_session_entries_from_path(
-    path: &PathBuf,
-    session_id: &str,
-) -> Result<ResumeLoad, ResumeError> {
+fn load_session_entries_from_path(path: &PathBuf, session_id: &str) -> ResumeLoad {
     let session = session_storage::load_session_structured_from_path(path);
+    // CC `loadFullLog` (`sessionStorage.ts:2985-2995`): no leaf, no messages.
     let entries = session_storage::get_latest_leaf_uuid(&session)
         .as_deref()
         .map(|leaf_uuid| session_storage::build_conversation_chain(&session, leaf_uuid))
+        .map(session_storage::remove_extra_fields)
         .unwrap_or_default();
-
-    let entries = if entries.is_empty() {
-        session_storage::load_session_raw_from_path(path)
-            .into_iter()
-            .filter(is_message_log_entry)
-            .collect::<Vec<_>>()
-    } else {
-        session_storage::remove_extra_fields(entries)
-    };
 
     deserialize_session_entries(&session, entries, path, session_id)
 }
@@ -517,22 +504,17 @@ fn deserialize_session_entries(
     entries: Vec<serde_json::Value>,
     path: &Path,
     session_id: &str,
-) -> Result<ResumeLoad, ResumeError> {
+) -> ResumeLoad {
     let mut metadata = build_resume_metadata(session, &entries, path, session_id);
     let deserialized = conversation::deserialize_messages_with_interrupt_detection(entries);
     metadata.bash_tools = query_helpers::extract_bash_tools_from_messages(&deserialized.messages);
     metadata.todos = session_restore::extract_todos_from_transcript(&deserialized.messages);
 
-    if deserialized.messages.is_empty() {
-        Err(ResumeError::EmptySession {
-            session_id: session_id.to_string(),
-        })
-    } else {
-        Ok(ResumeLoad {
-            entries: deserialized.messages,
-            turn_interruption_state: deserialized.turn_interruption_state,
-            metadata,
-        })
+    // An empty conversation is resumed, not rejected (`conversationRecovery.ts:553-589`).
+    ResumeLoad {
+        entries: deserialized.messages,
+        turn_interruption_state: deserialized.turn_interruption_state,
+        metadata,
     }
 }
 
@@ -633,13 +615,6 @@ fn build_file_history_snapshot_chain(
 
 fn entry_session_id(entry: &serde_json::Value) -> Option<&str> {
     entry.get("sessionId").and_then(|value| value.as_str())
-}
-
-fn is_message_log_entry(entry: &serde_json::Value) -> bool {
-    matches!(
-        entry.get("type").and_then(|value| value.as_str()),
-        Some("user" | "assistant" | "system" | "attachment" | "hook_result")
-    )
 }
 
 #[cfg(test)]
@@ -817,7 +792,7 @@ mod tests {
             .join("\n");
         fs::write(&path, format!("{contents}\n")).unwrap();
 
-        let loaded = load_session_entries_from_path(&path, "session").unwrap();
+        let loaded = load_session_entries_from_path(&path, "session");
         let _ = fs::remove_file(&path);
         assert_eq!(
             loaded.turn_interruption_state,
@@ -1000,7 +975,7 @@ mod tests {
             .join("\n");
         fs::write(&path, format!("{contents}\n")).unwrap();
 
-        let loaded = load_session_entries_from_path(&path, session_id).unwrap();
+        let loaded = load_session_entries_from_path(&path, session_id);
         // getLastSessionLog -> convertToLogOption deliberately omits the
         // richer loadFullLog fields; preserve its first-message fields too.
         let direct = load_resolved_arg(ResolvedResume {

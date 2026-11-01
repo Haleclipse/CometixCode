@@ -112,22 +112,15 @@ pub struct ResumeLoadResult {
     pub todos: Vec<Value>,
 }
 
-impl TryFrom<&crate::commands::resume::ResumeTarget> for ResumeLoadResult {
-    type Error = String;
-
-    fn try_from(target: &crate::commands::resume::ResumeTarget) -> Result<Self, Self::Error> {
+impl From<&crate::commands::resume::ResumeTarget> for ResumeLoadResult {
+    fn from(target: &crate::commands::resume::ResumeTarget) -> Self {
         // ONE cold parse (batch D3 item 6, CC conversationRecovery.ts:154):
         // the render half is the normalize projection of the same messages
-        // (CC Messages.tsx via utils/messages.ts:741 normalizeMessages).
+        // (CC Messages.tsx via utils/messages.ts:741 normalizeMessages). An
+        // empty conversation is resumed as such (`conversationRecovery.ts:553-589`).
         let messages = crate::utils::conversation_recovery::messages_from_entries(&target.entries);
-        if messages.is_empty() {
-            return Err(format!(
-                "Session {} has no renderable transcript messages.",
-                target.session_id
-            ));
-        }
         let metadata = &target.metadata;
-        Ok(Self {
+        Self {
             renderable_messages: Arc::new(crate::utils::messages::normalize_messages(&messages)),
             messages: Arc::new(messages),
             turn_interruption_state: target.turn_interruption_state.clone(),
@@ -159,7 +152,7 @@ impl TryFrom<&crate::commands::resume::ResumeTarget> for ResumeLoadResult {
             read_file_state: Vec::new(),
             bash_tools: metadata.bash_tools.clone(),
             todos: metadata.todos.clone(),
-        })
+        }
     }
 }
 
@@ -1078,7 +1071,7 @@ mod tests {
             entrypoint: Some(crate::types::command::ResumeEntrypoint::CliFlag),
         };
 
-        let loaded = ResumeLoadResult::try_from(&target).unwrap();
+        let loaded = ResumeLoadResult::from(&target);
         process_resumed_conversation(
             loaded,
             &target.entries,
@@ -1200,7 +1193,7 @@ mod tests {
             },
             entrypoint: Some(crate::types::command::ResumeEntrypoint::CliFlag),
         };
-        let mut loaded = ResumeLoadResult::try_from(&target).unwrap();
+        let mut loaded = ResumeLoadResult::from(&target);
         loaded.worktree_session = Some(
             serde_json::to_value(crate::utils::worktree::WorktreeSession {
                 original_cwd: original.to_string_lossy().to_string(),
@@ -1273,7 +1266,7 @@ mod tests {
             entrypoint: Some(crate::types::command::ResumeEntrypoint::CliFlag),
         };
 
-        let loaded = ResumeLoadResult::try_from(&target).expect("resume should load");
+        let loaded = ResumeLoadResult::from(&target);
         let processed = process_resumed_conversation(loaded, &target.entries, None, definitions)
             .expect("resume should process");
         let mut state = crate::state::app_state_store::AppState {
