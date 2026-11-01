@@ -9,8 +9,9 @@ use crate::commands::resume;
 use crate::components::log_selector::LogSelector;
 use crate::components::spinner::Spinner;
 use crate::screens::repl::ReplProps;
+use crate::types::logs::LogOption;
 use crate::utils::cross_project_resume::{CrossProjectResumeResult, check_cross_project_resume};
-use crate::utils::session_storage::{SessionLogResult, SessionSelection, SessionSummary};
+use crate::utils::session_storage::{SessionLogResult, get_session_id_from_log};
 use iocraft::prelude::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -74,10 +75,7 @@ impl ResumeFilterByPr {
 }
 
 /// Maps to: CC `screens/ResumeConversation.tsx` `filteredLogs` memo.
-fn filtered_logs(
-    logs: &[SessionSummary],
-    filter_by_pr: Option<&ResumeFilterByPr>,
-) -> Vec<SessionSummary> {
+fn filtered_logs(logs: &[LogOption], filter_by_pr: Option<&ResumeFilterByPr>) -> Vec<LogOption> {
     let mut result = logs
         .iter()
         .filter(|log| !log.is_sidechain)
@@ -270,7 +268,7 @@ pub fn ResumeConversation(
         .try_use_context::<crate::state::store::AppStore>()
         .expect("ResumeConversation requires AppStore")
         .clone();
-    let mut logs = hooks.use_state(Vec::<SessionSummary>::new);
+    let mut logs = hooks.use_state(Vec::<LogOption>::new);
     let mut show_all_projects = hooks.use_state(|| false);
     let mut loading = hooks.use_state(|| true);
     let mut loading_more = hooks.use_state(|| false);
@@ -360,11 +358,16 @@ pub fn ResumeConversation(
                                 && generation == load_generation.get()
                             {
                                 let mut next_logs = logs.read().clone();
-                                // CC mutates `LogOption.value` to offset+i.
-                                // Rust derives row values from this full Vec on
-                                // every render, so append order performs the
-                                // same renumbering without a second index.
-                                next_logs.extend(enriched_logs);
+                                // CC `ResumeConversation.tsx:171-176`: the
+                                // appended logs are numbered after the
+                                // ones already shown.
+                                let offset = next_logs.len();
+                                next_logs.extend(enriched_logs.into_iter().enumerate().map(
+                                    |(index, mut log)| {
+                                        log.value = (offset + index) as i64;
+                                        log
+                                    },
+                                ));
                                 logs.set(next_logs);
                             }
                             current_result = Some((current_generation, result));
@@ -504,9 +507,9 @@ pub fn ResumeConversation(
                     generation,
                 });
             },
-            on_select: move |selection: SessionSelection| {
+            on_select: move |log: LogOption| {
                 match check_cross_project_resume(
-                    &selection,
+                    &log,
                     show_all_projects.get(),
                     &worktree_paths_for_select,
                 ) {
@@ -518,19 +521,18 @@ pub fn ResumeConversation(
                     CrossProjectResumeResult::SameProject
                     | CrossProjectResumeResult::SameRepoWorktree { .. } => {
                         resuming.set(true);
-                        resuming_session_id.set(Some(selection.session_id.clone()));
+                        resuming_session_id.set(get_session_id_from_log(&log));
                         let restore_tx = restore_tx.clone();
                         let initial_agent = initial_agent_for_select.clone();
                         let agent_definitions =
                             app_store_for_select.get().agent_definitions.clone();
                         std::thread::spawn(move || {
-                            let restored = resume::load_for_picker_selection(&selection)
-                                .map_err(|error| error.to_string())
-                                .and_then(|target| {
-                                    let loaded =
-                                        crate::utils::conversation_recovery::load_conversation_for_resume(
-                                            &target,
-                                        )?;
+                            let target = resume::load_for_picker_selection(&log);
+                            let restored =
+                                crate::utils::conversation_recovery::load_conversation_for_resume(
+                                    &target,
+                                )
+                                .and_then(|loaded| {
                                     crate::utils::session_restore::process_resumed_conversation(
                                         loaded,
                                         &target.entries,
@@ -571,15 +573,16 @@ mod tests {
     use crate::utils::theme;
     use std::path::PathBuf;
 
-    fn session(id: &str, pr_number: Option<u64>, is_sidechain: bool) -> SessionSummary {
-        SessionSummary {
-            session_id: id.to_string(),
-            display: format!("Session {id}"),
+    fn session(id: &str, pr_number: Option<u64>, is_sidechain: bool) -> LogOption {
+        LogOption {
+            session_id: Some(id.to_string()),
+            first_prompt: format!("Session {id}"),
             pr_number,
             is_sidechain,
             project_path: Some("/repo".to_string()),
-            file_path: PathBuf::from(format!("/repo/{id}.jsonl")),
-            ..SessionSummary::default()
+            full_path: Some(PathBuf::from(format!("/repo/{id}.jsonl"))),
+            is_lite: Some(false),
+            ..LogOption::default()
         }
     }
 
@@ -620,21 +623,21 @@ mod tests {
         assert_eq!(
             filtered_logs(&logs, None)
                 .iter()
-                .map(|log| log.session_id.as_str())
+                .map(|log| log.session_id.as_deref().unwrap())
                 .collect::<Vec<_>>(),
             vec!["a", "b", "c"]
         );
         assert_eq!(
             filtered_logs(&logs, Some(&ResumeFilterByPr::Any))
                 .iter()
-                .map(|log| log.session_id.as_str())
+                .map(|log| log.session_id.as_deref().unwrap())
                 .collect::<Vec<_>>(),
             vec!["a", "b"]
         );
         assert_eq!(
             filtered_logs(&logs, Some(&ResumeFilterByPr::Number(7)))
                 .iter()
-                .map(|log| log.session_id.as_str())
+                .map(|log| log.session_id.as_deref().unwrap())
                 .collect::<Vec<_>>(),
             vec!["a"]
         );
@@ -646,7 +649,7 @@ mod tests {
                 ))
             )
             .iter()
-            .map(|log| log.session_id.as_str())
+            .map(|log| log.session_id.as_deref().unwrap())
             .collect::<Vec<_>>(),
             vec!["b"]
         );

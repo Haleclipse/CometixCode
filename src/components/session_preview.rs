@@ -9,10 +9,10 @@
 use crate::commands::resume;
 use crate::components::messages_list::Messages;
 use crate::screens::repl::Screen;
+use crate::types::logs::LogOption;
 use crate::types::message::RenderableMessage;
 use crate::utils::conversation_recovery::renderable_messages_from_entries;
 use crate::utils::format::format_relative_time_ago;
-use crate::utils::session_storage::{SessionSelection, SessionSummary};
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use std::sync::Arc;
@@ -35,7 +35,6 @@ enum PreviewNavigation {
 struct SessionPreviewData {
     messages: Vec<RenderableMessage>,
     message_count: usize,
-    error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -48,10 +47,10 @@ struct PreviewWindow {
 
 #[derive(Default, Props)]
 pub struct SessionPreviewProps<'a> {
-    pub log: SessionSummary,
+    pub log: LogOption,
     pub max_height: usize,
     pub on_exit: HandlerMut<'a, ()>,
-    pub on_select: HandlerMut<'a, SessionSelection>,
+    pub on_select: HandlerMut<'a, LogOption>,
 }
 
 fn preview_limit(max_height: usize) -> usize {
@@ -154,20 +153,11 @@ fn preview_data_from_entries(
     SessionPreviewData {
         messages,
         message_count,
-        error: None,
     }
 }
 
-fn load_preview_data(log: &SessionSummary, max_height: usize) -> SessionPreviewData {
-    let selection = SessionSelection::from(log);
-    match resume::load_for_picker_selection(&selection) {
-        Ok(target) => preview_data_from_entries(target.entries, max_height),
-        Err(error) => SessionPreviewData {
-            messages: Vec::new(),
-            message_count: 0,
-            error: Some(error.to_string()),
-        },
-    }
+fn load_preview_data(log: &LogOption, max_height: usize) -> SessionPreviewData {
+    preview_data_from_entries(resume::load_for_picker_selection(log).entries, max_height)
 }
 
 #[component]
@@ -179,8 +169,13 @@ pub fn SessionPreview<'a>(
     let root_height = props.max_height.saturating_sub(1).max(1) as u32;
     let preview_body_height = root_height.saturating_sub(FOOTER_LINES as u32).max(1);
     let deps = (
-        props.log.session_id.clone(),
-        props.log.file_path.display().to_string(),
+        props.log.session_id.clone().unwrap_or_default(),
+        props
+            .log
+            .full_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
         props.max_height,
     );
     let data = hooks.use_memo(
@@ -288,7 +283,7 @@ pub fn SessionPreview<'a>(
     }
     if pending_select.get() {
         pending_select.set(false);
-        (props.on_select)(SessionSelection::from(&props.log));
+        (props.on_select)(props.log.clone());
     }
 
     let footer = {
@@ -315,27 +310,17 @@ pub fn SessionPreview<'a>(
     element! {
         View(flex_direction: FlexDirection::Column, height: root_height, overflow: Overflow::Hidden) {
             View(height: preview_body_height, overflow: Overflow::Hidden, flex_shrink: 1.0f32) {
-                #(if let Some(error) = data.error.clone() {
-                    Some(element! {
-                        View(padding_left: 2u32, padding_top: 1u32) {
-                            Text(content: format!("Unable to preview session: {error}"), color: theme.error, wrap: TextWrap::Wrap)
-                        }
-                    }.into_any())
-                } else {
-                    Some(element! {
-                        // Official SessionPreview renders Messages in transcript mode. The
-                        // Rust main-screen port keeps native scrollback ownership by rendering
-                        // a bounded, keyboard-navigable window over the full read-only preview.
-                        Messages(
-                            messages: Arc::new(preview_window.messages.clone()),
-                            is_loading: false,
-                            verbose: true,
-                            screen: Screen::Transcript,
-                            // CC `SessionPreview.tsx:82` `tools={tools}`.
-                            tools: tools,
-                        )
-                    }.into_any())
-                })
+                // Official SessionPreview renders Messages in transcript mode. The
+                // Rust main-screen port keeps native scrollback ownership by rendering
+                // a bounded, keyboard-navigable window over the full read-only preview.
+                Messages(
+                    messages: Arc::new(preview_window.messages.clone()),
+                    is_loading: false,
+                    verbose: true,
+                    screen: Screen::Transcript,
+                    // CC `SessionPreview.tsx:82` `tools={tools}`.
+                    tools: tools,
+                )
             }
             View(
                 flex_shrink: 0.0f32,
@@ -370,7 +355,6 @@ mod tests {
         let data = preview_data_from_entries(entries, 12);
         assert_eq!(data.message_count, 2);
         assert_eq!(data.messages.len(), 2);
-        assert!(data.error.is_none());
     }
 
     #[test]

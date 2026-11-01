@@ -2,7 +2,8 @@
 //!
 //! `resume.rs::ResumeCommand` owns the corresponding command UI and
 //! `filterResumableSessions`. This parent contains the typed Rust adapters that
-//! resolve a `SessionSelection` and project persisted records into recovery;
+//! load a listed lite `LogOption` or a session ID and
+//! project persisted records into recovery;
 //! filesystem enumeration itself remains owned by `utils/session_storage.rs`.
 //! CLI resume is processed by `utils::session_restore` before REPL mount, while
 //! in-session resume is applied by `screens/repl.rs`. No launch props use
@@ -12,14 +13,16 @@ pub mod resume;
 
 use self::resume::filter_resumable_sessions;
 use crate::types::command::ResumeEntrypoint;
+use crate::types::logs::LogOption;
 use crate::utils::conversation;
 use crate::utils::get_worktree_paths::get_worktree_paths;
+use crate::utils::process_env::JsTruthy;
 use crate::utils::query_helpers;
 use crate::utils::session_restore;
-use crate::utils::session_storage::{self, SessionSelection, SessionSummary};
+use crate::utils::session_storage::{self, get_session_id_from_log};
 use std::collections::HashMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
@@ -115,23 +118,21 @@ pub fn load_for_arg(project_path: &str, arg: &str) -> Result<ResumeTarget, Resum
 /// a matching lite log and the UUID fallback have the same analytics entrypoint
 /// but intentionally select different transcript leaves.
 fn load_resolved_arg(resolved: ResolvedResume) -> Result<ResumeTarget, ResumeError> {
-    let mut project_path = resolved.selection.project_path.clone();
-    let loaded = if !matches!(resolved.source, ResumeLogSource::LogOption) {
-        let selection = &resolved.selection;
+    let (project_path, loaded) = if let ResumeLogSource::LogOption(log) = &resolved.source {
+        (log.project_path.clone(), load_full_log(log))
+    } else {
+        let session_id = &resolved.session_id;
         // CC getLastSessionLog:3918 deliberately projects fullPath through
         // getTranscriptPathForSession, although loadSessionFile reads using the
         // active project dir. These two source contracts are not interchangeable.
-        let session_file = session_storage::get_transcript_path_for_session(&selection.session_id);
+        let session_file = session_storage::get_transcript_path_for_session(session_id);
         let (session, entries) = match resolved.source {
             ResumeLogSource::DirectLog { session, entries } => (session, entries),
-            ResumeLogSource::SessionId => {
-                session_storage::get_last_session_log(&selection.session_id).ok_or_else(|| {
-                    ResumeError::EmptySession {
-                        session_id: selection.session_id.clone(),
-                    }
-                })?
-            }
-            ResumeLogSource::LogOption => unreachable!(),
+            ResumeLogSource::SessionId => session_storage::get_last_session_log(session_id)
+                .ok_or_else(|| ResumeError::EmptySession {
+                    session_id: session_id.clone(),
+                })?,
+            ResumeLogSource::LogOption(_) => unreachable!(),
         };
         // getLastSessionLog spreads convertToLogOption, not loadFullLog's
         // richer indexed metadata (sessionStorage.ts:2479-2524, 3906-3930).
@@ -142,12 +143,12 @@ fn load_resolved_arg(resolved: ResolvedResume) -> Result<ResumeTarget, ResumeErr
             .and_then(|entry| entry.get("agentName"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
-        project_path = first
+        let project_path = first
             .and_then(|entry| entry.get("cwd"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
-        let mut loaded =
-            deserialize_session_entries(&session, entries, &session_file, &selection.session_id);
+        let metadata = build_resume_metadata(&session, &entries, &session_file, session_id);
+        let mut loaded = deserialize_session_entries(entries, metadata);
         loaded.metadata.agent_name = agent_name;
         loaded.metadata.agent_color = None;
         loaded.metadata.mode = None;
@@ -156,7 +157,6 @@ fn load_resolved_arg(resolved: ResolvedResume) -> Result<ResumeTarget, ResumeErr
         loaded.metadata.pr_repository = None;
         // getLastSessionLog keys these maps by the requested ID; only title
         // and tag above come from the final transcript message's sessionId.
-        let session_id = &selection.session_id;
         loaded.metadata.session_id = Some(session_id.clone());
         loaded.metadata.agent_setting = session.agent_settings.get(session_id).cloned();
         loaded.metadata.content_replacements = session
@@ -176,12 +176,10 @@ fn load_resolved_arg(resolved: ResolvedResume) -> Result<ResumeTarget, ResumeErr
             .as_ref()
             .filter(|entry| entry_session_id(entry) == Some(session_id.as_str()))
             .cloned();
-        loaded
-    } else {
-        load_session_entries_for_selection(&resolved.selection)
+        (project_path, loaded)
     };
     Ok(ResumeTarget {
-        session_id: resolved.selection.session_id,
+        session_id: resolved.session_id,
         project_path,
         entries: loaded.entries,
         turn_interruption_state: loaded.turn_interruption_state,
@@ -230,25 +228,16 @@ pub fn resolve_cli_session_launch(
     }
 }
 
-pub fn load_for_picker(project_path: &str, session_id: &str) -> Result<ResumeTarget, ResumeError> {
-    let selection = SessionSelection {
-        session_id: session_id.to_string(),
-        project_path: Some(project_path.to_string()),
-        file_path: session_storage::get_session_file_path(project_path, session_id),
-    };
-    load_for_picker_selection(&selection)
-}
-
 /// Maps to: CC `-c/--continue`, `loadConversationForResume(undefined)`
 /// (`conversationRecovery.ts:487-506`): the newest log of
 /// `loadMessageLogs()`, which lists the original cwd's project directory only.
 /// Sessions of the repository's other worktrees are not candidates.
 pub fn load_for_continue() -> Result<ResumeTarget, ResumeError> {
-    let sessions = filter_resumable_sessions(session_storage::load_message_logs(), None);
+    let sessions = filter_resumable_sessions(session_storage::load_message_logs(None), None);
     let Some(latest) = sessions.first() else {
         return Err(ResumeError::NoConversations);
     };
-    let mut target = load_for_picker_selection(&SessionSelection::from(latest))?;
+    let mut target = load_for_picker_selection(latest);
     // CC's continue branch does not use `ResumeEntrypoint`; that union is
     // reserved for resume/fork analytics.
     target.entrypoint = None;
@@ -293,11 +282,7 @@ pub fn load_for_cli_resume(project_path: &str, arg: &str) -> Result<ResumeTarget
     // prerequisite of a nonempty enriched list (conversationRecovery.ts:520).
     let mut resolved = if Uuid::parse_str(arg.trim()).is_ok() {
         ResolvedResume {
-            selection: SessionSelection {
-                session_id: arg.trim().to_string(),
-                project_path: Some(project_path.to_string()),
-                file_path: session_storage::load_session_file_path(arg.trim()),
-            },
+            session_id: arg.trim().to_string(),
             entrypoint: ResumeEntrypoint::SlashCommandSessionId,
             source: ResumeLogSource::SessionId,
         }
@@ -314,23 +299,26 @@ pub fn load_for_cli_resume(project_path: &str, arg: &str) -> Result<ResumeTarget
     Ok(target)
 }
 
-pub fn load_for_picker_selection(
-    selection: &SessionSelection,
-) -> Result<ResumeTarget, ResumeError> {
-    let loaded = load_session_entries_for_selection(selection);
-    Ok(ResumeTarget {
-        session_id: selection.session_id.clone(),
-        project_path: selection.project_path.clone(),
+/// A listed log through `loadFullLog` (which never fails,
+/// `sessionStorage.ts:3052-3055`) and the deserialization of
+/// `loadConversationForResume`; shared by the in-session picker, the startup
+/// picker, `-c` and the preview. The session ID check of `handleSelect`
+/// (`resume.tsx:131-135`) is the in-session picker's own.
+pub fn load_for_picker_selection(log: &LogOption) -> ResumeTarget {
+    let loaded = load_full_log(log);
+    ResumeTarget {
+        session_id: get_session_id_from_log(log).unwrap_or_default(),
+        project_path: log.project_path.clone(),
         entries: loaded.entries,
         turn_interruption_state: loaded.turn_interruption_state,
         metadata: loaded.metadata,
         entrypoint: Some(ResumeEntrypoint::SlashCommandPicker),
-    })
+    }
 }
 
 #[derive(Clone, Debug)]
 struct ResolvedResume {
-    selection: SessionSelection,
+    session_id: String,
     entrypoint: ResumeEntrypoint,
     source: ResumeLogSource,
 }
@@ -346,9 +334,15 @@ enum ResumeLogSource {
         session: session_storage::LoadedSession,
         entries: Vec<serde_json::Value>,
     },
-    LogOption,
+    /// A listed lite log, loaded through `loadFullLog`.
+    LogOption(LogOption),
 }
 
+/// Maps to: CC `commands/resume/resume.tsx:248-322`, `/resume <arg>`: the
+/// same-repo picker list must not be empty; a valid UUID resumes the newest
+/// listed log of that session, else `getLastSessionLog`; then the one exact
+/// custom-title match (`searchSessionsByCustomTitle(arg, {exact: true})`;
+/// `isCustomTitleEnabled()` is always true), several being an error.
 fn resolve_arg(project_path: &str, arg: &str) -> Result<ResolvedResume, ResumeError> {
     let query = arg.trim();
     if query.is_empty() {
@@ -357,59 +351,58 @@ fn resolve_arg(project_path: &str, arg: &str) -> Result<ResolvedResume, ResumeEr
 
     let worktree_paths = get_worktree_paths(project_path);
     let sessions = filter_resumable_sessions(
-        session_storage::list_same_repo_sessions(project_path, &worktree_paths),
+        session_storage::load_same_repo_message_logs(&worktree_paths),
         None,
     );
-    // CC commands/resume/resume.tsx:252-262 checks the loaded list before
-    // UUID/direct lookup. CLI UUID resume intentionally bypasses this branch.
     if sessions.is_empty() {
         return Err(ResumeError::NoConversations);
     }
-    // Official first checks a valid UUID against loaded logs, then falls back
-    // to a direct file lookup for logs filtered out during enrichment.
-    if Uuid::parse_str(query).is_ok() {
-        if let Some(session) = latest_session_match(
-            sessions
-                .iter()
-                .filter(|session| session.session_id == query)
-                .collect(),
-        ) {
+    if session_storage::validate_uuid(query) {
+        // `:265-268`: newest first; a stable sort keeps list order on ties.
+        let newest = sessions
+            .iter()
+            .filter(|session| get_session_id_from_log(session).as_deref() == Some(query))
+            .fold(None::<&LogOption>, |newest, log| match newest {
+                Some(newest) if newest.modified >= log.modified => Some(newest),
+                _ => Some(log),
+            });
+        if let Some(log) = newest {
             return Ok(ResolvedResume {
-                selection: SessionSelection::from(session),
+                session_id: query.to_string(),
                 entrypoint: ResumeEntrypoint::SlashCommandSessionId,
-                source: ResumeLogSource::LogOption,
+                source: ResumeLogSource::LogOption(log.clone()),
             });
         }
 
-        let exact_path = session_storage::load_session_file_path(query);
         if let Some((session, entries)) = session_storage::get_last_session_log(query) {
             return Ok(ResolvedResume {
-                selection: SessionSelection {
-                    session_id: query.to_string(),
-                    project_path: Some(project_path.to_string()),
-                    file_path: exact_path,
-                },
+                session_id: query.to_string(),
                 entrypoint: ResumeEntrypoint::SlashCommandSessionId,
                 source: ResumeLogSource::DirectLog { session, entries },
             });
         }
     }
 
-    // Official next tries exact custom title matches when the feature is on.
-    // The Rust port also accepts the display title because that is what the
-    // current LogSelector-equivalent already exposes.
-    let exact_title_matches = unique_deduped_session_match(
-        sessions
-            .iter()
-            .filter(|session| matches_exact_resume_title(session, query))
-            .collect(),
+    let title_matches = session_storage::search_sessions_by_custom_title(
         query,
-    )?;
-    if let Some(session) = exact_title_matches {
-        return Ok(ResolvedResume {
-            selection: SessionSelection::from(session),
-            entrypoint: ResumeEntrypoint::SlashCommandTitle,
-            source: ResumeLogSource::LogOption,
+        Some(session_storage::SearchSessionsByCustomTitleOptions {
+            exact: true,
+            limit: None,
+        }),
+    );
+    if let [log] = title_matches.as_slice() {
+        if let Some(session_id) = get_session_id_from_log(log).truthy() {
+            return Ok(ResolvedResume {
+                session_id,
+                entrypoint: ResumeEntrypoint::SlashCommandTitle,
+                source: ResumeLogSource::LogOption(log.clone()),
+            });
+        }
+    }
+    if title_matches.len() > 1 {
+        return Err(ResumeError::MultipleMatches {
+            arg: query.to_string(),
+            count: title_matches.len(),
         });
     }
 
@@ -418,76 +411,103 @@ fn resolve_arg(project_path: &str, arg: &str) -> Result<ResolvedResume, ResumeEr
     })
 }
 
-fn latest_session_match<'a>(candidates: Vec<&'a SessionSummary>) -> Option<&'a SessionSummary> {
-    dedupe_latest_by_session_id(candidates).into_iter().next()
-}
-
-fn unique_deduped_session_match<'a>(
-    candidates: Vec<&'a SessionSummary>,
-    arg: &str,
-) -> Result<Option<&'a SessionSummary>, ResumeError> {
-    let deduped = dedupe_latest_by_session_id(candidates);
-    match deduped.len() {
-        0 => Ok(None),
-        1 => Ok(deduped.into_iter().next()),
-        count => Err(ResumeError::MultipleMatches {
-            arg: arg.to_string(),
-            count,
-        }),
-    }
-}
-
-fn dedupe_latest_by_session_id<'a>(candidates: Vec<&'a SessionSummary>) -> Vec<&'a SessionSummary> {
-    let mut latest: Vec<&SessionSummary> = Vec::new();
-    for candidate in candidates {
-        if let Some(existing) = latest
-            .iter_mut()
-            .find(|existing| existing.session_id == candidate.session_id)
-        {
-            if candidate.modified > existing.modified {
-                *existing = candidate;
-            }
-        } else {
-            latest.push(candidate);
+/// Maps to: CC `utils/sessionStorage.ts:2949-3056` `loadFullLog` for a lite
+/// log, then the deserialization `loadConversationForResume` runs on it. A
+/// file that cannot be read loads empty, as the `catch` hands back the log.
+/// With no messages, or no user/assistant leaf, the lite log comes back as
+/// listed (`:2982-2996`): only what the listing read, so a session holding
+/// nothing but metadata resumes without its agent color, mode or worktree.
+/// Otherwise the session-scoped maps are read by the leaf's session ID, and a
+/// leaf without one keeps the lite log's fields (`:3002-3050`). The resumed
+/// session ID is the lite log's own (`getSessionIdFromLog`).
+fn load_full_log(log: &LogOption) -> ResumeLoad {
+    let lite = ResumeMetadata {
+        session_id: get_session_id_from_log(log),
+        file_history_snapshots: log.file_history_snapshots.clone().unwrap_or_default(),
+        attribution_snapshots: log.attribution_snapshots.clone().unwrap_or_default(),
+        content_replacements: log.content_replacements.clone().unwrap_or_default(),
+        context_collapse_commits: log.context_collapse_commits.clone().unwrap_or_default(),
+        context_collapse_snapshot: log.context_collapse_snapshot.clone(),
+        agent_name: log.agent_name.clone(),
+        agent_color: log.agent_color.clone(),
+        agent_setting: log.agent_setting.clone(),
+        custom_title: log.custom_title.clone(),
+        tag: log.tag.clone(),
+        mode: log.mode.clone(),
+        worktree_session: log.worktree_session.clone(),
+        pr_number: log.pr_number,
+        pr_url: log.pr_url.clone(),
+        pr_repository: log.pr_repository.clone(),
+        full_path: log
+            .full_path
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        ..ResumeMetadata::default()
+    };
+    // `:2956-2959`: a log without a file comes back as it is.
+    let Some(full_path) = log.full_path.as_deref() else {
+        return deserialize_session_entries(Vec::new(), lite);
+    };
+    let session = session_storage::load_session_structured_from_path(full_path);
+    let Some(leaf_uuid) = session_storage::get_latest_leaf_uuid(&session) else {
+        return deserialize_session_entries(Vec::new(), lite);
+    };
+    let transcript = session_storage::build_conversation_chain(&session, &leaf_uuid);
+    let leaf_session_id = session
+        .messages
+        .get(&leaf_uuid)
+        .and_then(|leaf| leaf.get("sessionId"))
+        .and_then(serde_json::Value::as_str)
+        .truthy();
+    let metadata = ResumeMetadata {
+        file_history_snapshots: build_file_history_snapshot_chain(
+            &session.file_history_snapshots,
+            &transcript,
+        ),
+        attribution_snapshots: session.attribution_snapshots.clone(),
+        ..match leaf_session_id {
+            Some(session_id) => ResumeMetadata {
+                content_replacements: session
+                    .content_replacements
+                    .get(session_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                context_collapse_commits: session
+                    .context_collapse_commits
+                    .iter()
+                    .filter(|entry| entry_session_id(entry) == Some(session_id))
+                    .cloned()
+                    .collect(),
+                context_collapse_snapshot: session
+                    .context_collapse_snapshot
+                    .as_ref()
+                    .filter(|entry| entry_session_id(entry) == Some(session_id))
+                    .cloned(),
+                agent_name: session.agent_names.get(session_id).cloned(),
+                agent_color: session.agent_colors.get(session_id).cloned(),
+                agent_setting: session.agent_settings.get(session_id).cloned(),
+                custom_title: session.custom_titles.get(session_id).cloned(),
+                tag: session.tags.get(session_id).cloned(),
+                mode: session.modes.get(session_id).cloned(),
+                worktree_session: session
+                    .worktree_states
+                    .get(session_id)
+                    .cloned()
+                    .or_else(|| log.worktree_session.clone()),
+                pr_number: session.pr_numbers.get(session_id).copied(),
+                pr_url: session.pr_urls.get(session_id).cloned(),
+                pr_repository: session.pr_repositories.get(session_id).cloned(),
+                ..lite
+            },
+            // `:3044-3049`: without a session ID the collapse state is dropped.
+            None => ResumeMetadata {
+                context_collapse_commits: Vec::new(),
+                context_collapse_snapshot: None,
+                ..lite
+            },
         }
-    }
-    latest.sort_by(|a, b| b.modified.cmp(&a.modified));
-    latest
-}
-
-fn matches_exact_resume_title(session: &SessionSummary, query: &str) -> bool {
-    session
-        .custom_title
-        .as_deref()
-        .is_some_and(|title| title.eq_ignore_ascii_case(query))
-}
-
-/// A file that is gone loads empty (CC `loadTranscriptFile` swallows the read
-/// error), and an empty load still resumes (`loadFullLog`
-/// `sessionStorage.ts:2985-2995` hands back the log with no messages, and
-/// neither `loadConversationForResume` nor `REPL.resume` rejects it).
-fn load_session_entries_for_selection(selection: &SessionSelection) -> ResumeLoad {
-    if !selection.file_path.is_file() {
-        if let Some(project_path) = selection.project_path.as_deref() {
-            return load_session_entries_from_path(
-                &session_storage::get_session_file_path(project_path, &selection.session_id),
-                &selection.session_id,
-            );
-        }
-    }
-    load_session_entries_from_path(&selection.file_path, &selection.session_id)
-}
-
-fn load_session_entries_from_path(path: &PathBuf, session_id: &str) -> ResumeLoad {
-    let session = session_storage::load_session_structured_from_path(path);
-    // CC `loadFullLog` (`sessionStorage.ts:2985-2995`): no leaf, no messages.
-    let entries = session_storage::get_latest_leaf_uuid(&session)
-        .as_deref()
-        .map(|leaf_uuid| session_storage::build_conversation_chain(&session, leaf_uuid))
-        .map(session_storage::remove_extra_fields)
-        .unwrap_or_default();
-
-    deserialize_session_entries(&session, entries, path, session_id)
+    };
+    deserialize_session_entries(session_storage::remove_extra_fields(transcript), metadata)
 }
 
 /// Rust carrier adaptation for CC utils/conversationRecovery.ts#loadConversationForResume:
@@ -500,12 +520,13 @@ fn load_session_entries_from_path(path: &PathBuf, session_id: &str) -> ResumeLoa
 /// an in-session `/resume` from the log's project path (`:2452`,
 /// `screens/repl.rs` `resume`).
 fn deserialize_session_entries(
-    session: &session_storage::LoadedSession,
     entries: Vec<serde_json::Value>,
-    path: &Path,
-    session_id: &str,
+    mut metadata: ResumeMetadata,
 ) -> ResumeLoad {
-    let mut metadata = build_resume_metadata(session, &entries, path, session_id);
+    // `restoreSkillStateFromMessages` and the plan copy read the log's
+    // messages before they are deserialized (`conversationRecovery.ts:540-558`).
+    metadata.skill_restore = conversation::restore_skill_state_from_messages(&entries);
+    metadata.original_messages = Some(entries.clone());
     let deserialized = conversation::deserialize_messages_with_interrupt_detection(entries);
     metadata.bash_tools = query_helpers::extract_bash_tools_from_messages(&deserialized.messages);
     metadata.todos = session_restore::extract_todos_from_transcript(&deserialized.messages);
@@ -518,6 +539,10 @@ fn deserialize_session_entries(
     }
 }
 
+/// The session-scoped reads of CC `getLastSessionLog`
+/// (`sessionStorage.ts:3869-3930`), keyed by the final transcript message's
+/// session ID; `load_resolved_arg` then rekeys the ones CC reads by the
+/// requested ID.
 fn build_resume_metadata(
     session: &session_storage::LoadedSession,
     conversation: &[serde_json::Value],
@@ -533,7 +558,6 @@ fn build_resume_metadata(
         .to_string();
 
     ResumeMetadata {
-        original_messages: Some(conversation.to_vec()),
         session_id: Some(session_id.clone()),
         file_history_snapshots: build_file_history_snapshot_chain(
             &session.file_history_snapshots,
@@ -557,9 +581,6 @@ fn build_resume_metadata(
             .and_then(|entry| {
                 (entry_session_id(entry) == Some(session_id.as_str())).then(|| entry.clone())
             }),
-        skill_restore: conversation::restore_skill_state_from_messages(conversation),
-        bash_tools: Vec::new(),
-        todos: Vec::new(),
         agent_name: session.agent_names.get(&session_id).cloned(),
         agent_color: session.agent_colors.get(&session_id).cloned(),
         agent_setting: session.agent_settings.get(&session_id).cloned(),
@@ -571,6 +592,7 @@ fn build_resume_metadata(
         pr_url: session.pr_urls.get(&session_id).cloned(),
         pr_repository: session.pr_repositories.get(&session_id).cloned(),
         full_path: Some(path.display().to_string()),
+        ..ResumeMetadata::default()
     }
 }
 
@@ -623,33 +645,31 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
     use std::fs;
+    use std::path::PathBuf;
     use std::time::SystemTime;
 
-    fn summary(id: &str, is_sidechain: bool, team_name: Option<&str>) -> SessionSummary {
-        SessionSummary {
-            session_id: id.to_string(),
-            display: "first prompt".to_string(),
-            custom_title: None,
-            summary: None,
-            tag: None,
-            agent_name: None,
-            agent_setting: None,
-            git_branch: None,
-            project_path: Some("/repo".to_string()),
-            file_path: PathBuf::from(format!("/repo/{id}.jsonl")),
-            is_sidechain,
-            team_name: team_name.map(str::to_string),
-            pr_number: None,
-            pr_url: None,
-            pr_repository: None,
-            file_size: 1,
-            modified: SystemTime::UNIX_EPOCH,
+    /// The lite log the listing hands the picker for `path`.
+    fn listed(path: &Path, session_id: &str) -> LogOption {
+        LogOption {
+            session_id: Some(session_id.to_string()),
+            full_path: Some(path.to_path_buf()),
+            is_lite: Some(false),
+            ..LogOption::default()
         }
     }
 
-    fn with_modified(mut summary: SessionSummary, seconds: u64) -> SessionSummary {
-        summary.modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
-        summary
+    fn summary(id: &str, is_sidechain: bool, team_name: Option<&str>) -> LogOption {
+        LogOption {
+            session_id: Some(id.to_string()),
+            first_prompt: "first prompt".to_string(),
+            project_path: Some("/repo".to_string()),
+            full_path: Some(PathBuf::from(format!("/repo/{id}.jsonl"))),
+            is_sidechain,
+            team_name: team_name.map(str::to_string),
+            file_size: Some(1),
+            is_lite: Some(false),
+            ..LogOption::default()
+        }
     }
 
     #[test]
@@ -683,59 +703,9 @@ mod tests {
         assert_eq!(
             filtered
                 .iter()
-                .map(|log| log.session_id.as_str())
+                .map(|log| log.session_id.as_deref().unwrap())
                 .collect::<Vec<_>>(),
             vec!["team", "ok"]
-        );
-    }
-
-    #[test]
-    fn title_match_dedupes_forks_by_session_id_like_official_custom_title_search() {
-        let mut older = with_modified(summary("session-a", false, None), 10);
-        older.custom_title = Some("Release notes".to_string());
-        older.file_path = PathBuf::from("/repo/session-a-old.jsonl");
-        let mut newer = with_modified(summary("session-a", false, None), 20);
-        newer.custom_title = Some("Release notes".to_string());
-        newer.file_path = PathBuf::from("/repo/session-a-new.jsonl");
-
-        let matched = unique_deduped_session_match(
-            vec![&older, &newer]
-                .into_iter()
-                .filter(|session| matches_exact_resume_title(session, "release notes"))
-                .collect(),
-            "release notes",
-        )
-        .expect("same session forks should dedupe")
-        .expect("title should match");
-
-        assert_eq!(
-            matched.file_path,
-            PathBuf::from("/repo/session-a-new.jsonl")
-        );
-    }
-
-    #[test]
-    fn title_match_reports_multiple_after_session_deduplication() {
-        let mut first = with_modified(summary("session-a", false, None), 10);
-        first.custom_title = Some("Release notes".to_string());
-        let mut second = with_modified(summary("session-b", false, None), 20);
-        second.custom_title = Some("Release notes".to_string());
-
-        let err = unique_deduped_session_match(
-            vec![&first, &second]
-                .into_iter()
-                .filter(|session| matches_exact_resume_title(session, "release notes"))
-                .collect(),
-            "release notes",
-        )
-        .expect_err("two session ids remain ambiguous");
-
-        assert_eq!(
-            err,
-            ResumeError::MultipleMatches {
-                arg: "release notes".to_string(),
-                count: 2,
-            }
         );
     }
 
@@ -792,7 +762,7 @@ mod tests {
             .join("\n");
         fs::write(&path, format!("{contents}\n")).unwrap();
 
-        let loaded = load_session_entries_from_path(&path, "session");
+        let loaded = load_full_log(&listed(&path, "session"));
         let _ = fs::remove_file(&path);
         assert_eq!(
             loaded.turn_interruption_state,
@@ -975,15 +945,11 @@ mod tests {
             .join("\n");
         fs::write(&path, format!("{contents}\n")).unwrap();
 
-        let loaded = load_session_entries_from_path(&path, session_id);
+        let loaded = load_full_log(&listed(&path, session_id));
         // getLastSessionLog -> convertToLogOption deliberately omits the
         // richer loadFullLog fields; preserve its first-message fields too.
         let direct = load_resolved_arg(ResolvedResume {
-            selection: SessionSelection {
-                session_id: session_id.to_string(),
-                project_path: Some("/index-project".to_string()),
-                file_path: path.clone(),
-            },
+            session_id: session_id.to_string(),
             entrypoint: ResumeEntrypoint::SlashCommandSessionId,
             source: ResumeLogSource::SessionId,
         })
@@ -1034,11 +1000,7 @@ mod tests {
         .unwrap();
         fs::copy(&path, fixture_dir.join("requested-id.jsonl")).unwrap();
         let absent = load_resolved_arg(ResolvedResume {
-            selection: SessionSelection {
-                session_id: "requested-id".to_string(),
-                project_path: Some("/index-project".to_string()),
-                file_path: path.clone(),
-            },
+            session_id: "requested-id".to_string(),
             entrypoint: ResumeEntrypoint::SlashCommandSessionId,
             source: ResumeLogSource::SessionId,
         })
@@ -1221,9 +1183,9 @@ mod tests {
         // The same-repo listing the picker uses (`loadSameRepoMessageLogs`)
         // does see the other worktree's newer session.
         let same_repo =
-            session_storage::list_same_repo_sessions(main_path, &get_worktree_paths(main_path))
+            session_storage::load_same_repo_message_logs(&get_worktree_paths(main_path))
                 .first()
-                .map(|log| log.session_id.clone());
+                .and_then(|log| log.session_id.clone());
         let continued = load_for_continue().map(|target| target.session_id);
         let _ = fs::remove_dir_all(&root);
 
@@ -1374,5 +1336,148 @@ mod tests {
             "interrupted-plan"
         );
         crate::utils::plans::clear_plan_slug(Some(&id));
+    }
+
+    fn write_rows(rows: &[serde_json::Value]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("cometix-full-log-{}.jsonl", Uuid::new_v4()));
+        let lines = rows
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, format!("{lines}\n")).unwrap();
+        path
+    }
+
+    /// CC `loadFullLog` (`sessionStorage.ts:2982-2996`): with no
+    /// user/assistant leaf the listed lite log comes back as it is, so a
+    /// session holding only metadata (`/color red`, then exit) resumes with
+    /// the listing's title and no agent color, mode or worktree.
+    #[test]
+    fn load_full_log_without_a_leaf_keeps_only_the_listed_fields() {
+        let id = "listed-session";
+        let path = write_rows(&[
+            json!({"type": "custom-title", "sessionId": id, "customTitle": "File title"}),
+            json!({"type": "agent-color", "sessionId": id, "agentColor": "red"}),
+            json!({"type": "mode", "sessionId": id, "mode": "coordinator"}),
+            json!({"type": "worktree-state", "sessionId": id,
+                "worktreeSession": {"worktreePath": "/wt", "originalCwd": "/repo"}}),
+            json!({"type": "content-replacement", "sessionId": id,
+                "replacements": [{"toolUseId": "t", "path": "p"}]}),
+            json!({"type": "system", "uuid": "s1", "parentUuid": null, "sessionId": id,
+                "subtype": "informational", "content": "note",
+                "timestamp": "2026-11-02T00:00:00.000Z"}),
+        ]);
+        let mut log = listed(&path, id);
+        log.custom_title = Some("Listed title".to_string());
+        log.tag = Some("listed-tag".to_string());
+
+        let loaded = load_full_log(&log);
+        let pathless = load_full_log(&LogOption {
+            full_path: None,
+            ..log.clone()
+        });
+        fs::remove_file(&path).ok();
+
+        for loaded in [&loaded, &pathless] {
+            assert!(loaded.entries.is_empty());
+            let metadata = &loaded.metadata;
+            assert_eq!(metadata.session_id.as_deref(), Some(id));
+            assert_eq!(metadata.custom_title.as_deref(), Some("Listed title"));
+            assert_eq!(metadata.tag.as_deref(), Some("listed-tag"));
+            assert_eq!(metadata.agent_color, None);
+            assert_eq!(metadata.mode, None);
+            assert_eq!(metadata.worktree_session, None);
+            assert!(metadata.content_replacements.is_empty());
+        }
+        assert_eq!(loaded.metadata.full_path, Some(path.display().to_string()));
+        assert_eq!(pathless.metadata.full_path, None);
+    }
+
+    /// CC `loadFullLog` (`sessionStorage.ts:3002-3050`): the session-scoped
+    /// maps are read by the leaf's session ID; a leaf without one keeps the
+    /// listed fields and drops the collapse state. The resumed ID is the
+    /// listed log's own (`getSessionIdFromLog`).
+    #[test]
+    fn load_full_log_reads_metadata_by_the_leaf_session_id() {
+        let rows = |leaf_session: Option<&str>| {
+            let mut user = json!({"type": "user", "uuid": "u1", "parentUuid": null,
+                "timestamp": "2026-11-02T00:00:00.000Z",
+                "message": {"role": "user", "content": "hello"}});
+            if let Some(session) = leaf_session {
+                user["sessionId"] = json!(session);
+            }
+            vec![
+                user,
+                json!({"type": "custom-title", "sessionId": "leaf", "customTitle": "Leaf title"}),
+                json!({"type": "agent-color", "sessionId": "leaf", "agentColor": "blue"}),
+                json!({"type": "marble-origami-commit", "sessionId": "leaf", "commit": "c"}),
+            ]
+        };
+        let mut log = listed(&write_rows(&rows(Some("leaf"))), "listed");
+        log.custom_title = Some("Listed title".to_string());
+        let by_leaf = load_full_log(&log);
+        fs::remove_file(log.full_path.as_ref().unwrap()).ok();
+        log.full_path = Some(write_rows(&rows(None)));
+        let no_leaf_session = load_full_log(&log);
+        fs::remove_file(log.full_path.as_ref().unwrap()).ok();
+
+        assert!(!by_leaf.entries.is_empty());
+        assert_eq!(by_leaf.metadata.session_id.as_deref(), Some("listed"));
+        assert_eq!(by_leaf.metadata.custom_title.as_deref(), Some("Leaf title"));
+        assert_eq!(by_leaf.metadata.agent_color.as_deref(), Some("blue"));
+        assert_eq!(by_leaf.metadata.context_collapse_commits.len(), 1);
+
+        assert!(!no_leaf_session.entries.is_empty());
+        assert_eq!(
+            no_leaf_session.metadata.custom_title.as_deref(),
+            Some("Listed title")
+        );
+        assert_eq!(no_leaf_session.metadata.agent_color, None);
+        assert!(no_leaf_session.metadata.context_collapse_commits.is_empty());
+    }
+
+    /// CC `resume.tsx:285-312`: `/resume <title>` takes the one exact match of
+    /// `searchSessionsByCustomTitle(arg, {exact: true})` (lowercased and
+    /// trimmed on both sides); several matches are an error.
+    #[test]
+    fn resume_by_title_uses_the_exact_custom_title_search() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("cometix-resume-title-{}", Uuid::new_v4()));
+        let cwd = root.join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
+        let _project = PinnedProjectDir::at(&cwd);
+        let project = cwd.to_string_lossy().into_owned();
+        let write = |index: u64, title: &str| {
+            let id = format!("00000000-0000-4000-8000-{index:012}");
+            let path = session_storage::get_session_file_path(&project, &id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let user = json!({"type": "user", "uuid": format!("u{index}"), "parentUuid": null,
+                "sessionId": id, "timestamp": "2026-11-02T00:00:00.000Z",
+                "message": {"role": "user", "content": "hello"}});
+            let title = json!({"type": "custom-title", "sessionId": id, "customTitle": title});
+            fs::write(&path, format!("{user}\n{title}\n")).unwrap();
+            id
+        };
+        write(1, " Release Notes ");
+        write(2, "release notes");
+        let unique = write(3, "Unique Title");
+
+        let ambiguous = resolve_arg(&project, "RELEASE NOTES");
+        let resolved = resolve_arg(&project, "unique title");
+        fs::remove_dir_all(&root).ok();
+
+        assert_eq!(
+            ambiguous.unwrap_err(),
+            ResumeError::MultipleMatches {
+                arg: "RELEASE NOTES".to_string(),
+                count: 2,
+            }
+        );
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.session_id, unique);
+        assert_eq!(resolved.entrypoint, ResumeEntrypoint::SlashCommandTitle);
+        assert!(matches!(resolved.source, ResumeLogSource::LogOption(_)));
     }
 }

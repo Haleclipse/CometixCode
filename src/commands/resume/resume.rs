@@ -5,10 +5,11 @@
 
 use crate::components::log_selector::LogSelector;
 use crate::components::spinner::Spinner;
+use crate::types::logs::LogOption;
 use crate::utils::cross_project_resume::{CrossProjectResumeResult, check_cross_project_resume};
 use crate::utils::get_worktree_paths::get_worktree_paths;
 use crate::utils::session_storage::{
-    SessionSelection, SessionSummary, load_all_projects_message_logs, load_same_repo_message_logs,
+    get_session_id_from_log, load_all_projects_message_logs, load_same_repo_message_logs,
 };
 use iocraft::prelude::*;
 
@@ -18,12 +19,13 @@ pub struct ResumeCommandProps<'a> {
     pub command_stdout: Option<StdoutHandle>,
     pub current_session_id: Option<String>,
     pub on_close: HandlerMut<'a, ()>,
-    pub on_select: HandlerMut<'a, SessionSelection>,
+    pub on_select: HandlerMut<'a, LogOption>,
     pub on_result: Handler<String>,
 }
 
 const NO_CONVERSATIONS_NOTICE: &str = "No conversations found to resume";
 const LOAD_FAILED_NOTICE: &str = "Failed to load conversations";
+const RESUME_FAILED_NOTICE: &str = "Failed to resume conversation";
 
 /// Runs `work` on a named worker thread and resolves with its result — the
 /// thread+channel carrier (see `FileEditToolDiff`) for CC `await`s whose Rust
@@ -47,12 +49,15 @@ async fn run_off_render_thread<T: Send + 'static>(
 /// Team sessions remain resumable; only sidechains and the current session are
 /// excluded here.
 pub(super) fn filter_resumable_sessions(
-    logs: Vec<SessionSummary>,
+    logs: Vec<LogOption>,
     current_session_id: Option<&str>,
-) -> Vec<SessionSummary> {
+) -> Vec<LogOption> {
     logs.into_iter()
         .filter(|log| !log.is_sidechain)
-        .filter(|log| current_session_id != Some(log.session_id.as_str()))
+        .filter(|log| {
+            current_session_id
+                .is_none_or(|current| get_session_id_from_log(log).as_deref() != Some(current))
+        })
         .collect()
 }
 
@@ -105,7 +110,7 @@ pub fn ResumeCommand<'a>(
     let mut is_resuming = hooks.use_state(|| false);
     let mut initial_load_sent = hooks.use_state(|| false);
     let mut pending_close = hooks.use_state(|| false);
-    let mut pending_select = hooks.use_state(|| Option::<SessionSelection>::None);
+    let mut pending_select = hooks.use_state(|| Option::<LogOption>::None);
     let mut pending_result = hooks.use_state(|| Option::<String>::None);
     // Maps to: CC resume.tsx:154-174 handleSelect's awaited cross-project branch.
     // The owned callback survives child unmount like the source async function.
@@ -212,20 +217,25 @@ pub fn ResumeCommand<'a>(
         (props.on_result)(message);
     }
     let selected = { pending_select.read().clone() };
-    if let Some(selection) = selected {
+    if let Some(log) = selected {
         pending_select.set(None);
-        match check_cross_project_resume(
-            &selection,
-            show_all_projects.get(),
-            &worktree_paths.read(),
-        ) {
-            CrossProjectResumeResult::SameProject
-            | CrossProjectResumeResult::SameRepoWorktree { .. } => {
-                is_resuming.set(true);
-                (props.on_select)(selection);
-            }
-            CrossProjectResumeResult::DifferentProject { command, .. } => {
-                handle_select_cross_project(command);
+        // CC `resume.tsx:131-135`: `validateUuid(getSessionIdFromLog(log))`
+        // fails → `onDone('Failed to resume conversation')`.
+        if !get_session_id_from_log(&log)
+            .is_some_and(|session_id| crate::utils::session_storage::validate_uuid(&session_id))
+        {
+            (props.on_result)(RESUME_FAILED_NOTICE.to_string());
+        } else {
+            match check_cross_project_resume(&log, show_all_projects.get(), &worktree_paths.read())
+            {
+                CrossProjectResumeResult::SameProject
+                | CrossProjectResumeResult::SameRepoWorktree { .. } => {
+                    is_resuming.set(true);
+                    (props.on_select)(log);
+                }
+                CrossProjectResumeResult::DifferentProject { command, .. } => {
+                    handle_select_cross_project(command);
+                }
             }
         }
     }
@@ -249,8 +259,8 @@ pub fn ResumeCommand<'a>(
             on_cancel: move |_| {
                 pending_close.set(true);
             },
-            on_select: move |selection: SessionSelection| {
-                pending_select.set(Some(selection));
+            on_select: move |log: LogOption| {
+                pending_select.set(Some(log));
             },
             on_logs_changed: move |_| {
                 is_loading.set(true);

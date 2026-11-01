@@ -12,9 +12,11 @@ use crate::components::tag_tabs::TagTabs;
 use crate::constants::xml::TICK_TAG;
 use crate::hooks::use_double_press::use_double_press;
 use crate::hooks::use_search_input::use_search_input;
+use crate::types::logs::LogOption;
 use crate::utils::format::format_log_metadata;
 use crate::utils::fuse::{BitapSearch, FuseOptions, KeyStore};
-use crate::utils::session_storage::{SessionSelection, SessionSummary};
+use crate::utils::process_env::JsTruthy;
+use crate::utils::session_storage::get_session_id_from_log;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -38,11 +40,11 @@ const DATE_TIE_THRESHOLD_MS: u128 = 60 * 1000;
 
 #[derive(Default, Props)]
 pub struct LogSelectorProps<'a> {
-    pub logs: Vec<SessionSummary>,
+    pub logs: Vec<LogOption>,
     pub max_height: usize,
     pub force_width: Option<usize>,
     pub on_cancel: HandlerMut<'a, ()>,
-    pub on_select: HandlerMut<'a, SessionSelection>,
+    pub on_select: HandlerMut<'a, LogOption>,
     /// Maps to: CC `LogSelectorProps.onLogsChanged`.
     pub on_logs_changed: HandlerMut<'a, ()>,
     /// Maps to: CC `LogSelectorProps.initialSearchQuery`.
@@ -67,7 +69,7 @@ enum ViewMode {
 
 #[derive(Clone, Debug)]
 struct LogDisplayRow {
-    log: SessionSummary,
+    log: LogOption,
     label: String,
     description: Option<String>,
     value: String,
@@ -174,12 +176,12 @@ fn normalize_and_truncate_to_width(text: &str, max_width: usize) -> String {
     truncate_to_width(normalized.trim(), max_width)
 }
 
-fn raw_log_title(log: &SessionSummary) -> String {
-    let is_autonomous_prompt = log.display.starts_with(&format!("<{TICK_TAG}>"));
-    let stripped_first_prompt = if log.display.is_empty() {
+fn raw_log_title(log: &LogOption) -> String {
+    let is_autonomous_prompt = log.first_prompt.starts_with(&format!("<{TICK_TAG}>"));
+    let stripped_first_prompt = if log.first_prompt.is_empty() {
         String::new()
     } else {
-        strip_display_tags_allow_empty(&log.display)
+        strip_display_tags_allow_empty(&log.first_prompt)
     };
     let use_first_prompt = !stripped_first_prompt.is_empty() && !is_autonomous_prompt;
 
@@ -214,12 +216,18 @@ fn raw_log_title(log: &SessionSummary) -> String {
                 None
             }
         })
-        .unwrap_or_else(|| log.session_id.chars().take(8).collect());
+        .unwrap_or_else(|| {
+            log.session_id
+                .as_deref()
+                .truthy()
+                .map(|session_id| session_id.chars().take(8).collect())
+                .unwrap_or_default()
+        });
 
     strip_display_tags(&title).trim().to_string()
 }
 
-fn build_log_label(log: &SessionSummary, max_label_width: usize) -> String {
+fn build_log_label(log: &LogOption, max_label_width: usize) -> String {
     let sidechain_suffix = if log.is_sidechain { " (sidechain)" } else { "" };
     let suffix_width = UnicodeWidthStr::width(sidechain_suffix);
     let title = normalize_and_truncate_to_width(
@@ -229,13 +237,13 @@ fn build_log_label(log: &SessionSummary, max_label_width: usize) -> String {
     format!("{title}{sidechain_suffix}")
 }
 
-fn build_log_metadata(log: &SessionSummary, show_project_path: bool) -> String {
+fn build_log_metadata(log: &LogOption, show_project_path: bool) -> String {
     // The metadata field is the source `utils/format.ts#formatLogMetadata`
     // owner.  LogSelector only appends its view-specific project path.
     let mut metadata = format_log_metadata(
         log.modified,
-        None,
-        Some(log.file_size),
+        Some(log.message_count),
+        log.file_size,
         log.git_branch.as_deref(),
         log.tag.as_deref(),
         log.agent_setting.as_deref(),
@@ -253,8 +261,11 @@ fn build_log_metadata(log: &SessionSummary, show_project_path: bool) -> String {
     metadata
 }
 
-fn log_deep_search_key(log: &SessionSummary) -> String {
-    log.file_path.display().to_string()
+/// The transcript a deep search reads; a log without one is not searched.
+fn log_deep_search_key(log: &LogOption) -> Option<String> {
+    log.full_path
+        .as_ref()
+        .map(|path| path.display().to_string())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -266,17 +277,17 @@ struct DeepSearchMatch {
 }
 
 fn lookup_deep_search_match<'a>(
-    log: &SessionSummary,
+    log: &LogOption,
     deep_search_matches: &'a [DeepSearchMatch],
 ) -> Option<&'a DeepSearchMatch> {
-    let key = log_deep_search_key(log);
+    let key = log_deep_search_key(log)?;
     deep_search_matches
         .iter()
         .find(|candidate| candidate.log_key == key)
 }
 
 fn lookup_deep_search_snippet<'a>(
-    log: &SessionSummary,
+    log: &LogOption,
     deep_search_matches: &'a [DeepSearchMatch],
 ) -> Option<&'a str> {
     lookup_deep_search_match(log, deep_search_matches)
@@ -284,7 +295,7 @@ fn lookup_deep_search_snippet<'a>(
 }
 
 fn build_log_metadata_with_deep_snippet(
-    log: &SessionSummary,
+    log: &LogOption,
     show_project_path: bool,
     is_child: bool,
     deep_search_matches: &[DeepSearchMatch],
@@ -302,7 +313,7 @@ fn build_log_metadata_with_deep_snippet(
 }
 
 fn build_grouped_log_label(
-    log: &SessionSummary,
+    log: &LogOption,
     max_label_width: usize,
     is_child: bool,
     fork_count: usize,
@@ -341,22 +352,27 @@ fn is_group_expanded(group_id: &str, expanded_group_session_ids: &[String]) -> b
 }
 
 fn group_log_rows(
-    logs: &[SessionSummary],
+    logs: &[LogOption],
     max_label_width: usize,
     show_project_path: bool,
     expanded_group_session_ids: &[String],
     expand_all_groups: bool,
     deep_search_matches: &[DeepSearchMatch],
 ) -> Vec<LogDisplayRow> {
-    let mut groups: Vec<(String, Vec<(usize, SessionSummary)>)> = Vec::new();
+    let mut groups: Vec<(String, Vec<(usize, LogOption)>)> = Vec::new();
     for (index, log) in logs.iter().cloned().enumerate() {
+        // CC `groupLogsBySessionId` (`LogSelector.tsx:1408-1423`): a log
+        // without a session ID joins no group and is not shown.
+        let Some(log_session_id) = get_session_id_from_log(&log).truthy() else {
+            continue;
+        };
         if let Some((_, group_logs)) = groups
             .iter_mut()
-            .find(|(session_id, _)| session_id == &log.session_id)
+            .find(|(session_id, _)| *session_id == log_session_id)
         {
             group_logs.push((index, log));
         } else {
-            groups.push((log.session_id.clone(), vec![(index, log)]));
+            groups.push((log_session_id, vec![(index, log)]));
         }
     }
 
@@ -443,15 +459,16 @@ fn expand_collapse_hint(
 }
 
 fn apply_custom_title_overrides(
-    logs: impl IntoIterator<Item = SessionSummary>,
+    logs: impl IntoIterator<Item = LogOption>,
     overrides: &[(String, String)],
-) -> Vec<SessionSummary> {
+) -> Vec<LogOption> {
     logs.into_iter()
         .map(|mut log| {
+            let log_session_id = get_session_id_from_log(&log);
             if let Some((_, title)) = overrides
                 .iter()
                 .rev()
-                .find(|(session_id, _)| session_id == &log.session_id)
+                .find(|(session_id, _)| log_session_id.as_deref() == Some(session_id.as_str()))
             {
                 log.custom_title = Some(title.clone());
             }
@@ -469,7 +486,7 @@ fn upsert_custom_title_override(
     overrides.push((session_id.to_string(), title));
 }
 
-fn log_matches_query(log: &SessionSummary, query_lower: &str) -> bool {
+fn log_matches_query(log: &LogOption, query_lower: &str) -> bool {
     if query_lower.is_empty() {
         return true;
     }
@@ -566,11 +583,11 @@ fn searchable_text_from_jsonl(raw: &str) -> String {
         .join(" ")
 }
 
-fn build_deep_search_text(log: &SessionSummary) -> String {
+fn build_deep_search_text(log: &LogOption) -> String {
     let metadata = [
         log.custom_title.as_deref(),
         log.summary.as_deref(),
-        Some(log.display.as_str()),
+        Some(log.first_prompt.as_str()),
         log.git_branch.as_deref(),
         log.tag.as_deref(),
         log.pr_repository.as_deref(),
@@ -580,7 +597,10 @@ fn build_deep_search_text(log: &SessionSummary) -> String {
     .filter(|value| !value.is_empty())
     .collect::<Vec<_>>()
     .join(" ");
-    let transcript = read_bounded_text(&log.file_path)
+    let transcript = log
+        .full_path
+        .as_deref()
+        .and_then(read_bounded_text)
         .map(|raw| searchable_text_from_jsonl(&raw))
         .unwrap_or_default();
     let normalized = normalize_search_text(&format!("{metadata} {transcript}"));
@@ -716,10 +736,7 @@ fn sort_deep_search_matches(matches: &mut [DeepSearchMatch]) {
     });
 }
 
-fn deep_search_matches_for_logs(
-    logs: &[SessionSummary],
-    query_lower: &str,
-) -> Vec<DeepSearchMatch> {
+fn deep_search_matches_for_logs(logs: &[LogOption], query_lower: &str) -> Vec<DeepSearchMatch> {
     if query_lower.trim().is_empty() {
         return Vec::new();
     }
@@ -727,10 +744,11 @@ fn deep_search_matches_for_logs(
     let mut matches = logs
         .iter()
         .filter_map(|log| {
+            let log_key = log_deep_search_key(log)?;
             let text = build_deep_search_text(log);
             let score = fuse_like_score(&text, query_lower)?;
             Some(DeepSearchMatch {
-                log_key: log_deep_search_key(log),
+                log_key,
                 score,
                 modified: log.modified,
                 snippet: extract_deep_search_snippet(&text, query_lower),
@@ -742,10 +760,10 @@ fn deep_search_matches_for_logs(
 }
 
 fn merge_title_and_deep_search_logs(
-    logs: &[SessionSummary],
+    logs: &[LogOption],
     query_lower: &str,
     deep_search_matches: &[DeepSearchMatch],
-) -> Vec<SessionSummary> {
+) -> Vec<LogOption> {
     if query_lower.trim().is_empty() {
         return logs.to_vec();
     }
@@ -755,7 +773,7 @@ fn merge_title_and_deep_search_logs(
         .iter()
         .filter(|log| log_matches_query(log, query_lower))
         .map(|log| {
-            title_matched_keys.insert(log_deep_search_key(log));
+            title_matched_keys.extend(log_deep_search_key(log));
             log.clone()
         })
         .collect::<Vec<_>>();
@@ -764,10 +782,9 @@ fn merge_title_and_deep_search_logs(
         if title_matched_keys.contains(&deep_match.log_key) {
             continue;
         }
-        if let Some(log) = logs
-            .iter()
-            .find(|candidate| log_deep_search_key(candidate) == deep_match.log_key)
-        {
+        if let Some(log) = logs.iter().find(|candidate| {
+            log_deep_search_key(candidate).as_deref() == Some(deep_match.log_key.as_str())
+        }) {
             title_matched_keys.insert(deep_match.log_key.clone());
             merged.push(log.clone());
         }
@@ -776,7 +793,7 @@ fn merge_title_and_deep_search_logs(
     merged
 }
 
-fn unique_tags(logs: &[SessionSummary]) -> Vec<String> {
+fn unique_tags(logs: &[LogOption]) -> Vec<String> {
     let mut tags = logs
         .iter()
         .filter_map(|log| log.tag.as_deref())
@@ -788,7 +805,7 @@ fn unique_tags(logs: &[SessionSummary]) -> Vec<String> {
     tags
 }
 
-fn tag_tabs_for_logs(logs: &[SessionSummary]) -> Vec<String> {
+fn tag_tabs_for_logs(logs: &[LogOption]) -> Vec<String> {
     let tags = unique_tags(logs);
     if tags.is_empty() {
         Vec::new()
@@ -806,7 +823,7 @@ fn selected_tag<'a>(tag_tabs: &'a [String], selected_tag_index: usize) -> Option
 }
 
 fn log_matches_structured_filters(
-    log: &SessionSummary,
+    log: &LogOption,
     selected_tag: Option<&str>,
     branch_filter_enabled: bool,
     current_branch: Option<&str>,
@@ -954,14 +971,16 @@ fn log_selector_title_label() -> &'static str {
 
 fn focused_displayed_log_number(
     focused_row: Option<&LogDisplayRow>,
-    displayed_logs: &[SessionSummary],
+    displayed_logs: &[LogOption],
 ) -> usize {
     let Some(row) = focused_row else {
         return 0;
     };
+    // CC `LogSelector.tsx:815-817`.
+    let focused_session_id = get_session_id_from_log(&row.log);
     displayed_logs
         .iter()
-        .position(|log| log.session_id == row.log.session_id)
+        .position(|log| get_session_id_from_log(log) == focused_session_id)
         .map(|index| index + 1)
         .unwrap_or(0)
 }
@@ -969,7 +988,7 @@ fn focused_displayed_log_number(
 fn log_selector_title_count(
     view_mode: ViewMode,
     focused_row: Option<&LogDisplayRow>,
-    displayed_logs: &[SessionSummary],
+    displayed_logs: &[LogOption],
     visible_count: usize,
 ) -> String {
     if view_mode != ViewMode::List || displayed_logs.len() <= visible_count {
@@ -1032,8 +1051,8 @@ pub fn LogSelector<'a>(
     let exit_ctrl_d = use_double_press(&mut hooks);
     let mut exit_pending_key = hooks.use_state(|| Option::<&'static str>::None);
     let mut pending_select = hooks.use_state(|| Option::<usize>::None);
-    let mut pending_selection = hooks.use_state(|| Option::<SessionSelection>::None);
-    let mut preview_log = hooks.use_state(|| Option::<SessionSummary>::None);
+    let mut pending_selection = hooks.use_state(|| Option::<LogOption>::None);
+    let mut preview_log = hooks.use_state(|| Option::<LogOption>::None);
     let mut pending_toggle_all_projects = hooks.use_state(|| false);
     let mut selected_tag_index = hooks.use_state(|| 0usize);
     let mut branch_filter_enabled = hooks.use_state(|| false);
@@ -1041,7 +1060,7 @@ pub fn LogSelector<'a>(
     let mut expanded_group_session_ids = hooks.use_state(Vec::<String>::new);
     let mut custom_title_overrides = hooks.use_state(Vec::<(String, String)>::new);
     let mut pending_rename_save =
-        hooks.use_state(|| Option::<(String, String, std::path::PathBuf)>::None);
+        hooks.use_state(|| Option::<(String, String, Option<std::path::PathBuf>)>::None);
     let mut is_agentic_search_option_focused = hooks.use_state(|| false);
     let mut agentic_search_notice = hooks.use_state(|| Option::<String>::None);
     let mut load_more_signature = hooks.use_state(|| Option::<(u64, usize, usize)>::None);
@@ -1141,7 +1160,7 @@ pub fn LogSelector<'a>(
     let title_overrides = custom_title_overrides.read().clone();
     let logs_with_title_overrides =
         apply_custom_title_overrides(props.logs.clone(), &title_overrides);
-    let structurally_filtered_logs: Vec<SessionSummary> = logs_with_title_overrides
+    let structurally_filtered_logs: Vec<LogOption> = logs_with_title_overrides
         .into_iter()
         .filter(|log| {
             log_matches_structured_filters(
@@ -1157,7 +1176,7 @@ pub fn LogSelector<'a>(
         .collect();
     let deep_search_matches =
         deep_search_matches_for_logs(&structurally_filtered_logs, &query_lower);
-    let displayed_logs: Vec<SessionSummary> = merge_title_and_deep_search_logs(
+    let displayed_logs: Vec<LogOption> = merge_title_and_deep_search_logs(
         &structurally_filtered_logs,
         &query_lower,
         &deep_search_matches,
@@ -1247,7 +1266,7 @@ pub fn LogSelector<'a>(
                                     pending_rename_save.set(Some((
                                         row.group_session_id.clone(),
                                         rename_input.text().trim().to_string(),
-                                        row.log.file_path.clone(),
+                                        row.log.full_path.clone(),
                                     )));
                                 }
                             }
@@ -1621,7 +1640,7 @@ pub fn LogSelector<'a>(
         match crate::utils::session_storage::save_custom_title(
             &session_id,
             &title,
-            Some(&full_path),
+            full_path.as_deref(),
         ) {
             Ok(()) => (props.on_logs_changed)(()),
             Err(error) => crate::utils::debug::log_for_debugging(&format!(
@@ -1642,13 +1661,13 @@ pub fn LogSelector<'a>(
     if let Some(index) = pending_select_value {
         pending_select.set(None);
         if let Some(row) = displayed_rows.get(index) {
-            (props.on_select)(SessionSelection::from(&row.log));
+            (props.on_select)(row.log.clone());
         }
     }
     let pending_selection_value = { pending_selection.read().clone() };
-    if let Some(selection) = pending_selection_value {
+    if let Some(log) = pending_selection_value {
         pending_selection.set(None);
-        (props.on_select)(selection);
+        (props.on_select)(log);
     }
 
     if view_mode.get() == ViewMode::Preview {
@@ -1662,8 +1681,8 @@ pub fn LogSelector<'a>(
                         preview_log.set(None);
                         view_mode.set(ViewMode::List);
                     },
-                    on_select: move |selection: SessionSelection| {
-                        pending_selection.set(Some(selection));
+                    on_select: move |log: LogOption| {
+                        pending_selection.set(Some(log));
                     },
                 )
             }
@@ -1872,34 +1891,21 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime};
 
-    fn summary(
-        id: &str,
-        tag: Option<&str>,
-        branch: Option<&str>,
-        project_path: &str,
-    ) -> SessionSummary {
-        SessionSummary {
-            session_id: id.to_string(),
-            display: format!("prompt {id}"),
-            custom_title: None,
-            summary: None,
+    fn summary(id: &str, tag: Option<&str>, branch: Option<&str>, project_path: &str) -> LogOption {
+        LogOption {
+            session_id: Some(id.to_string()),
+            first_prompt: format!("prompt {id}"),
             tag: tag.map(str::to_string),
-            agent_name: None,
-            agent_setting: None,
             git_branch: branch.map(str::to_string),
             project_path: Some(project_path.to_string()),
-            file_path: PathBuf::from(format!("/{id}.jsonl")),
-            is_sidechain: false,
-            team_name: None,
-            pr_number: None,
-            pr_url: None,
-            pr_repository: None,
-            file_size: 1,
-            modified: SystemTime::UNIX_EPOCH,
+            full_path: Some(PathBuf::from(format!("/{id}.jsonl"))),
+            file_size: Some(1),
+            is_lite: Some(false),
+            ..LogOption::default()
         }
     }
 
-    fn with_modified(mut summary: SessionSummary, seconds: u64) -> SessionSummary {
+    fn with_modified(mut summary: LogOption, seconds: u64) -> LogOption {
         summary.modified = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         summary
     }
@@ -1965,9 +1971,9 @@ mod tests {
     #[test]
     fn initial_search_query_filters_first_frame_like_official_log_selector() {
         let mut matching = summary("matching", None, Some("main"), "/repo");
-        matching.display = "needle conversation".to_string();
+        matching.first_prompt = "needle conversation".to_string();
         let mut hidden = summary("hidden", None, Some("main"), "/repo");
-        hidden.display = "unrelated conversation".to_string();
+        hidden.first_prompt = "unrelated conversation".to_string();
         let current_theme = *crate::utils::theme::current();
 
         let canvas = futures::executor::block_on(async move {
@@ -2093,9 +2099,9 @@ mod tests {
     #[test]
     fn deep_search_snippet_description_uses_official_second_line_indentation() {
         let mut log = summary("snippet", None, None, "/repo");
-        log.file_path = PathBuf::from("/tmp/cometix-snippet.jsonl");
+        log.full_path = Some(PathBuf::from("/tmp/cometix-snippet.jsonl"));
         let matches = vec![DeepSearchMatch {
-            log_key: log_deep_search_key(&log),
+            log_key: log_deep_search_key(&log).unwrap(),
             score: 0.0,
             modified: log.modified,
             snippet: Some("…needle context…".to_string()),
@@ -2125,8 +2131,8 @@ mod tests {
         )
         .expect("fixture write should succeed");
         let mut log = summary("deep", None, None, "/repo");
-        log.display = "ordinary title".to_string();
-        log.file_path = path.clone();
+        log.first_prompt = "ordinary title".to_string();
+        log.full_path = Some(path.clone());
 
         let matches = deep_search_matches_for_logs(&[log.clone()], "needle");
         let rows = group_log_rows(&[log.clone()], 80, false, &[], true, &matches);
@@ -2162,8 +2168,8 @@ mod tests {
         )
         .expect("fixture write should succeed");
         let mut log = summary("fuzzy", None, None, "/repo");
-        log.display = "ordinary title".to_string();
-        log.file_path = path.clone();
+        log.first_prompt = "ordinary title".to_string();
+        log.full_path = Some(path.clone());
 
         let matches = deep_search_matches_for_logs(&[log.clone()], "instrmnt");
         let merged = merge_title_and_deep_search_logs(&[log.clone()], "instrmnt", &matches);
@@ -2177,7 +2183,7 @@ mod tests {
                 .contains("instrumentation metrics")
         );
         assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].session_id, "fuzzy");
+        assert_eq!(merged[0].session_id.as_deref(), Some("fuzzy"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -2261,7 +2267,7 @@ mod tests {
     #[test]
     fn merge_title_and_deep_search_logs_appends_transcript_only_matches_by_rank() {
         let mut title = summary("title", None, None, "/repo");
-        title.display = "needle title match".to_string();
+        title.first_prompt = "needle title match".to_string();
         let transcript_old = with_modified(summary("old", None, None, "/repo"), 10);
         let transcript_new = with_modified(summary("new", None, None, "/repo"), 120);
         let logs = vec![
@@ -2271,13 +2277,13 @@ mod tests {
         ];
         let deep_matches = vec![
             DeepSearchMatch {
-                log_key: log_deep_search_key(&transcript_new),
+                log_key: log_deep_search_key(&transcript_new).unwrap(),
                 score: 0.2,
                 modified: transcript_new.modified,
                 snippet: None,
             },
             DeepSearchMatch {
-                log_key: log_deep_search_key(&transcript_old),
+                log_key: log_deep_search_key(&transcript_old).unwrap(),
                 score: 0.0,
                 modified: transcript_old.modified,
                 snippet: None,
@@ -2289,7 +2295,7 @@ mod tests {
         assert_eq!(
             merged
                 .iter()
-                .map(|log| log.session_id.as_str())
+                .map(|log| log.session_id.as_deref().unwrap())
                 .collect::<Vec<_>>(),
             vec!["title", "new", "old"]
         );
@@ -2398,8 +2404,8 @@ mod tests {
         )
         .unwrap();
         let mut log = summary("rename-ui", None, Some("main"), "/other/project");
-        log.file_path = path.clone();
-        log.file_size = std::fs::metadata(&path).unwrap().len();
+        log.full_path = Some(path.clone());
+        log.file_size = Some(std::fs::metadata(&path).unwrap().len());
         let callback_count = Arc::new(AtomicUsize::new(0));
         let callback_for_handler = callback_count.clone();
         let current_theme = *crate::utils::theme::current();
@@ -2495,10 +2501,12 @@ mod tests {
         .expect("fixture write should succeed");
         let mut log = summary("preview", Some("audit"), Some("main"), "/repo");
         log.custom_title = Some("Resume Preview Test".to_string());
-        log.file_path = path.clone();
-        log.file_size = std::fs::metadata(&path)
-            .expect("fixture metadata should be readable")
-            .len();
+        log.full_path = Some(path.clone());
+        log.file_size = Some(
+            std::fs::metadata(&path)
+                .expect("fixture metadata should be readable")
+                .len(),
+        );
 
         let current_theme = *crate::utils::theme::current();
         let events = vec![(ctrl_char('v'), 0), (press(KeyCode::Esc), 50)];
@@ -2611,10 +2619,12 @@ mod tests {
         .expect("fixture write should succeed");
         let mut log = summary("preview-select", None, Some("main"), "/repo");
         log.custom_title = Some("Resume Preview Select".to_string());
-        log.file_path = path.clone();
-        log.file_size = std::fs::metadata(&path)
-            .expect("fixture metadata should be readable")
-            .len();
+        log.full_path = Some(path.clone());
+        log.file_size = Some(
+            std::fs::metadata(&path)
+                .expect("fixture metadata should be readable")
+                .len(),
+        );
 
         let selected_session = Arc::new(Mutex::new(None::<String>));
         let selected_for_handler = Arc::clone(&selected_session);
@@ -2644,11 +2654,11 @@ mod tests {
                                     on_cancel: move |_| {},
                                     on_select: {
                                         let selected_for_handler = Arc::clone(&selected_for_handler);
-                                        move |selection: SessionSelection| {
+                                        move |log: LogOption| {
                                             *selected_for_handler
                                                 .lock()
                                                 .expect("selected session lock should not be poisoned") =
-                                                Some(selection.session_id);
+                                                log.session_id;
                                         }
                                     },
                                     show_all_projects: false,
@@ -2886,9 +2896,9 @@ mod tests {
         let mut cancelled = hooks.use_state(|| 0usize);
         let mut selected = hooks.use_state(|| 0usize);
         let mut matching = summary("peer-match", None, None, "/repo");
-        matching.display = "needle marker conversation".to_string();
+        matching.first_prompt = "needle marker conversation".to_string();
         let mut other = summary("peer-other", None, None, "/repo");
-        other.display = "unrelated peer conversation".to_string();
+        other.first_prompt = "unrelated peer conversation".to_string();
         element! {
             View(flex_direction: FlexDirection::Column) {
                 Text(content: format!("peer-cancelled={} selected={}", cancelled.get(), selected.get()))

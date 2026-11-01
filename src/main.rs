@@ -1771,6 +1771,24 @@ pub fn run(config: crate::cli::CliConfig) {
     let _keybinding_watcher =
         crate::keybindings::load_user_bindings::initialize_keybinding_watcher();
 
+    // Maps to: CC `setup.ts:383-393`: Logo v2's recent activity is read only
+    // outside bare mode and when there are release notes to show; the logo
+    // renders what this cached (`getRecentActivitySync`). The release notes
+    // come from the cached changelog, as the logo's own check reads them.
+    if !is_bare {
+        let changelog_content = utils::release_notes::read_cached_changelog_readonly();
+        let release_status = utils::release_notes::check_for_release_notes_sync_readonly(
+            crate::constants::product::VERSION,
+            utils::config::load_global_config()
+                .last_release_notes_seen
+                .as_deref(),
+            &changelog_content,
+        );
+        if release_status.has_release_notes {
+            utils::logo_v2_utils::get_recent_activity();
+        }
+    }
+
     utils::debug::log_for_debugging(&format!(
         "[STARTUP] setup() completed in {}ms",
         setup_started.elapsed().as_millis()

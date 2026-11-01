@@ -69,6 +69,7 @@
 //! CC's synchronous rename/materialize/cleanup helpers are serialized by that
 //! same owner before writing inline.
 
+use crate::types::logs::{LogOption, sort_logs};
 use crate::utils::process_env::JsTruthy;
 use crate::utils::string_utils::{JsTrim, js_parse_int};
 use std::collections::{HashMap, HashSet};
@@ -1353,132 +1354,78 @@ fn transcript_tool_use_block(block: &serde_json::Value) -> crate::types::message
     }
 }
 
-// Lite session list model.
-
-#[derive(Debug, Clone)]
-pub struct SessionSummary {
-    pub session_id: String,
-    pub display: String,
-    pub custom_title: Option<String>,
-    pub summary: Option<String>,
-    pub tag: Option<String>,
-    /// Agent display name — maps to LogOption.agentName.
-    pub agent_name: Option<String>,
-    /// Agent setting — maps to LogOption.agentSetting.
-    pub agent_setting: Option<String>,
-    pub git_branch: Option<String>,
-    pub project_path: Option<String>,
-    pub file_path: PathBuf,
-    pub is_sidechain: bool,
-    pub team_name: Option<String>,
-    /// PR number — maps to LogOption.prNumber.
-    pub pr_number: Option<u64>,
-    /// PR URL — maps to LogOption.prUrl.
-    pub pr_url: Option<String>,
-    /// PR repository — maps to LogOption.prRepository.
-    pub pr_repository: Option<String>,
-    pub file_size: u64,
-    pub modified: std::time::SystemTime,
-}
-
-impl Default for SessionSummary {
-    fn default() -> Self {
-        Self {
-            session_id: String::new(),
-            display: String::new(),
-            custom_title: None,
-            summary: None,
-            tag: None,
-            agent_name: None,
-            agent_setting: None,
-            git_branch: None,
-            project_path: None,
-            file_path: PathBuf::new(),
-            is_sidechain: false,
-            team_name: None,
-            pr_number: None,
-            pr_url: None,
-            pr_repository: None,
-            file_size: 0,
-            modified: std::time::SystemTime::UNIX_EPOCH,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionSelection {
-    pub session_id: String,
-    pub project_path: Option<String>,
-    pub file_path: PathBuf,
-}
-
-impl From<&SessionSummary> for SessionSelection {
-    fn from(summary: &SessionSummary) -> Self {
-        Self {
-            session_id: summary.session_id.clone(),
-            project_path: summary.project_path.clone(),
-            file_path: summary.file_path.clone(),
-        }
-    }
-}
+// Lite session list.
 
 const INITIAL_ENRICH_COUNT: usize = 50;
 
 /// Maps to: CC `utils/sessionStorage.ts::SessionLogResult`.
 #[derive(Clone, Debug, Default)]
 pub struct SessionLogResult {
-    pub logs: Vec<SessionSummary>,
-    pub all_stat_logs: Vec<SessionSummary>,
+    pub logs: Vec<LogOption>,
+    pub all_stat_logs: Vec<LogOption>,
     pub next_index: usize,
 }
 
 /// Maps to: CC `enrichLogs(...)` return value.
 #[derive(Clone, Debug, Default)]
 pub struct EnrichLogsResult {
-    pub logs: Vec<SessionSummary>,
+    pub logs: Vec<LogOption>,
     pub next_index: usize,
 }
 
+/// Maps to: CC `utils/sessionStorage.ts:2927-2934` `getSessionIdFromLog`: a
+/// lite log's own session ID, else the first message's.
+pub fn get_session_id_from_log(log: &LogOption) -> Option<String> {
+    if let Some(session_id) = log.session_id.as_deref().truthy() {
+        return Some(session_id.to_string());
+    }
+    log.messages
+        .first()
+        .and_then(|message| message.get("sessionId"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
-/// Read-only synchronous projection of CC `loadMessageLogs()`
-/// (`sessionStorage.ts:3939-3956`): `fetchLogs` lists only
-/// `getProjectDir(getOriginalCwd())` (`:2560-2561`), no other worktree's
-/// sessions, then `enrichLogs` and `sortLogs`.
-///
-/// `sortLogs` (`types/logs.ts:319-330`) breaks an equal `modified` by
-/// `created`; `SessionSummary` carries no `created`, so ties keep the stat
-/// order.
-pub fn load_message_logs() -> Vec<SessionSummary> {
-    list_sessions(&crate::bootstrap::state::get_original_cwd().to_string_lossy())
+/// Read-only synchronous projection of CC `loadMessageLogs(limit)`
+/// (`sessionStorage.ts:3939-3956`): `fetchLogs` (`:2559-2566`) lists only
+/// `getProjectDir(getOriginalCwd())`, no other worktree's sessions; then
+/// `enrichLogs`, `sortLogs` and the renumbering of `value`.
+pub fn load_message_logs(limit: Option<usize>) -> Vec<LogOption> {
+    let cwd = crate::bootstrap::state::get_original_cwd()
+        .to_string_lossy()
+        .into_owned();
+    let all_logs = get_session_files_lite(&get_project_dir(&cwd), limit, Some(&cwd));
+    let mut logs = enrich_logs(&all_logs, 0, all_logs.len()).logs;
+    sort_logs(&mut logs);
+    for (index, log) in logs.iter_mut().enumerate() {
+        log.value = index as i64;
+    }
+    logs
 }
 
-/// Read-only synchronous projection of CC
-/// `loadSameRepoMessageLogs(worktreePaths)`.
-pub fn load_same_repo_message_logs(worktree_paths: &[String]) -> Vec<SessionSummary> {
-    // CC `getStatOnlyLogsForWorktrees` (sessionStorage.ts:4113-4125) anchors
-    // the current project on `getOriginalCwd()`, never on `worktreePaths[0]`:
-    // a cwd nested inside a repo lists its own project dir, not the root's.
-    let current_project_path = crate::bootstrap::state::get_original_cwd()
-        .display()
-        .to_string();
-    list_same_repo_sessions(&current_project_path, worktree_paths)
+/// Maps to: CC `loadSameRepoMessageLogs` (`sessionStorage.ts:4073-4084`):
+/// the first `INITIAL_ENRICH_COUNT` enriched logs of the progressive load.
+pub fn load_same_repo_message_logs(worktree_paths: &[String]) -> Vec<LogOption> {
+    load_same_repo_message_logs_progressive(worktree_paths).logs
 }
 
-/// Read-only synchronous projection of CC `loadAllProjectsMessageLogs()`.
-pub fn load_all_projects_message_logs() -> Vec<SessionSummary> {
-    list_all_project_sessions()
+/// Maps to: CC `loadAllProjectsMessageLogs` (`sessionStorage.ts:3963-3976`)
+/// without `skipIndex` (only the unported /insights passes it).
+pub fn load_all_projects_message_logs() -> Vec<LogOption> {
+    load_all_projects_message_logs_progressive().logs
 }
 
-/// Maps to: CC `loadSameRepoMessageLogsProgressive(worktreePaths)`.
+/// Maps to: CC `loadSameRepoMessageLogsProgressive`
+/// (`sessionStorage.ts:4086-4110`).
 pub fn load_same_repo_message_logs_progressive(worktree_paths: &[String]) -> SessionLogResult {
-    // Same cwd anchor as `load_same_repo_message_logs` above.
-    let current_project_path = crate::bootstrap::state::get_original_cwd()
-        .display()
-        .to_string();
-    let all_stat_logs = list_same_repo_stat_sessions(&current_project_path, worktree_paths);
-    let enriched = enrich_logs(&all_stat_logs, 0, INITIAL_ENRICH_COUNT);
+    let all_stat_logs = get_stat_only_logs_for_worktrees(worktree_paths);
+    let mut enriched = enrich_logs(&all_stat_logs, 0, INITIAL_ENRICH_COUNT);
+    for (index, log) in enriched.logs.iter_mut().enumerate() {
+        log.value = index as i64;
+    }
     SessionLogResult {
         logs: enriched.logs,
         all_stat_logs,
@@ -1486,10 +1433,24 @@ pub fn load_same_repo_message_logs_progressive(worktree_paths: &[String]) -> Ses
     }
 }
 
-/// Maps to: CC `loadAllProjectsMessageLogsProgressive()`.
+/// Maps to: CC `loadAllProjectsMessageLogsProgressive`
+/// (`sessionStorage.ts:4018-4049`): every project directory's lite logs,
+/// without a project path, deduplicated by session.
 pub fn load_all_projects_message_logs_progressive() -> SessionLogResult {
-    let all_stat_logs = list_all_project_stat_sessions();
-    let enriched = enrich_logs(&all_stat_logs, 0, INITIAL_ENRICH_COUNT);
+    let Ok(entries) = std::fs::read_dir(get_projects_dir()) else {
+        return SessionLogResult::default();
+    };
+    let mut raw_logs = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            raw_logs.extend(get_session_files_lite(&entry.path(), None, None));
+        }
+    }
+    let all_stat_logs = deduplicate_logs_by_session_id(raw_logs);
+    let mut enriched = enrich_logs(&all_stat_logs, 0, INITIAL_ENRICH_COUNT);
+    for (index, log) in enriched.logs.iter_mut().enumerate() {
+        log.value = index as i64;
+    }
     SessionLogResult {
         logs: enriched.logs,
         all_stat_logs,
@@ -1498,17 +1459,13 @@ pub fn load_all_projects_message_logs_progressive() -> SessionLogResult {
 }
 
 /// Maps to: CC `enrichLogs(allLogs, startIndex, count)`.
-pub fn enrich_logs(
-    all_logs: &[SessionSummary],
-    start_index: usize,
-    count: usize,
-) -> EnrichLogsResult {
+pub fn enrich_logs(all_logs: &[LogOption], start_index: usize, count: usize) -> EnrichLogsResult {
     let mut logs = Vec::new();
     let mut index = start_index.min(all_logs.len());
     while index < all_logs.len() && logs.len() < count {
         let log = all_logs[index].clone();
         index += 1;
-        if let Some(enriched) = enrich_session_summary(log) {
+        if let Some(enriched) = enrich_log(log) {
             logs.push(enriched);
         }
     }
@@ -1518,24 +1475,13 @@ pub fn enrich_logs(
     }
 }
 
-pub fn list_sessions(project_path: &str) -> Vec<SessionSummary> {
-    let stat_logs = list_stat_sessions(project_path);
-    enrich_logs(&stat_logs, 0, usize::MAX).logs
-}
-
-fn list_stat_sessions(project_path: &str) -> Vec<SessionSummary> {
-    let dir = get_project_dir(project_path);
-    let mut sessions = list_stat_sessions_in_project_dir(&dir, Some(project_path));
-    sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
-    sessions
-}
-
-pub fn list_same_repo_sessions(
-    current_project_path: &str,
-    worktree_paths: &[String],
-) -> Vec<SessionSummary> {
-    let stat_logs = list_same_repo_stat_sessions(current_project_path, worktree_paths);
-    enrich_logs(&stat_logs, 0, usize::MAX).logs
+/// Test fixture helper: every enriched lite log of `project_path`'s project
+/// directory.
+#[cfg(test)]
+pub fn list_sessions(project_path: &str) -> Vec<LogOption> {
+    let stat_logs =
+        get_session_files_lite(&get_project_dir(project_path), None, Some(project_path));
+    enrich_logs(&stat_logs, 0, stat_logs.len()).logs
 }
 
 /// Rust representation of CC `searchSessionsByCustomTitle`'s optional options.
@@ -1545,30 +1491,29 @@ pub struct SearchSessionsByCustomTitleOptions {
     pub exact: bool,
 }
 
-/// Maps to: CC `utils/sessionStorage.ts#searchSessionsByCustomTitle`.
-/// Reuses stat discovery and complete enrichment rather than the progressive
-/// resume picker's first page. Synchronous I/O preserves the source ordering.
+/// Maps to: CC `utils/sessionStorage.ts:3065-3106`
+/// `searchSessionsByCustomTitle`: every same-repo lite log enriched (not the
+/// picker's first page), matched by its JS-lowercased, trimmed custom title.
 pub fn search_sessions_by_custom_title(
     query: &str,
     options: Option<SearchSessionsByCustomTitleOptions>,
-) -> Vec<SessionSummary> {
+) -> Vec<LogOption> {
     let options = options.unwrap_or_default();
     let cwd = crate::bootstrap::state::get_original_cwd()
         .to_string_lossy()
         .into_owned();
     let worktree_paths = crate::utils::get_worktree_paths::get_worktree_paths(&cwd);
-    let all_stat_logs = list_same_repo_stat_sessions(&cwd, &worktree_paths);
+    let all_stat_logs = get_stat_only_logs_for_worktrees(&worktree_paths);
     let logs = enrich_logs(&all_stat_logs, 0, all_stat_logs.len()).logs;
     let normalize = |value: &str| value.to_lowercase().js_trim().to_string();
     let normalized_query = normalize(query);
-    let mut matching = Vec::<SessionSummary>::new();
+    let mut matching = Vec::<LogOption>::new();
     let mut by_id = HashMap::<String, usize>::new();
     for log in logs {
         let Some(title) = log.custom_title.as_deref().map(normalize) else {
             continue;
         };
         if title.is_empty()
-            || log.session_id.is_empty()
             || !(if options.exact {
                 title == normalized_query
             } else {
@@ -1577,12 +1522,15 @@ pub fn search_sessions_by_custom_title(
         {
             continue;
         }
-        if let Some(&index) = by_id.get(&log.session_id) {
+        let Some(session_id) = get_session_id_from_log(&log).truthy() else {
+            continue;
+        };
+        if let Some(&index) = by_id.get(&session_id) {
             if log.modified > matching[index].modified {
                 matching[index] = log;
             }
         } else {
-            by_id.insert(log.session_id.clone(), matching.len());
+            by_id.insert(session_id, matching.len());
             matching.push(log);
         }
     }
@@ -1598,158 +1546,189 @@ pub fn search_sessions_by_custom_title(
     matching
 }
 
-fn list_same_repo_stat_sessions(
-    current_project_path: &str,
-    worktree_paths: &[String],
-) -> Vec<SessionSummary> {
+/// Maps to: CC `getStatOnlyLogsForWorktrees` (`sessionStorage.ts:4113-4182`):
+/// the lite logs of every project directory that belongs to one of the
+/// worktrees (the longest sanitized prefix wins), deduplicated by session.
+/// With one worktree, or an unreadable projects directory, only the original
+/// cwd's project. An all-miss prefix scan is an empty list, not that fallback.
+/// On Windows prefixes and directory names compare lowercased (drive letters
+/// differ in case between `git worktree list` and stored paths).
+fn get_stat_only_logs_for_worktrees(worktree_paths: &[String]) -> Vec<LogOption> {
+    let cwd = crate::bootstrap::state::get_original_cwd()
+        .to_string_lossy()
+        .into_owned();
     if worktree_paths.len() <= 1 {
-        return list_stat_sessions(current_project_path);
+        return get_session_files_lite(&get_project_dir(&cwd), None, Some(&cwd));
     }
+    let fold = |name: String| {
+        if cfg!(windows) {
+            name.to_lowercase()
+        } else {
+            name
+        }
+    };
 
     let projects_dir = get_projects_dir();
     let Ok(entries) = std::fs::read_dir(&projects_dir) else {
-        return list_stat_sessions(current_project_path);
+        return get_session_files_lite(&get_project_dir(&cwd), None, Some(&cwd));
     };
 
     let mut indexed = worktree_paths
         .iter()
-        .map(|path| (path.clone(), sanitize_path(path)))
+        .map(|path| (path.clone(), fold(sanitize_path(path))))
         .collect::<Vec<_>>();
     indexed.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
 
-    let mut sessions = Vec::new();
+    let mut all_logs = Vec::new();
     let mut seen_dirs = HashSet::new();
     for entry in entries.flatten() {
-        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let dir_name = entry.file_name().to_string_lossy().to_string();
+        let dir_name = fold(entry.file_name().to_string_lossy().to_string());
         if seen_dirs.contains(&dir_name) {
             continue;
         }
         for (worktree_path, prefix) in &indexed {
             if dir_name == *prefix || dir_name.starts_with(&format!("{prefix}-")) {
                 seen_dirs.insert(dir_name.clone());
-                sessions.extend(list_stat_sessions_in_project_dir(
+                all_logs.extend(get_session_files_lite(
                     &entry.path(),
+                    None,
                     Some(worktree_path),
                 ));
                 break;
             }
         }
     }
-
-    // CC returns the deduplicated matches as-is: an all-miss prefix scan is
-    // an empty picker, not a fallback to the current project's directory.
-    deduplicate_sessions_by_id(sessions)
+    deduplicate_logs_by_session_id(all_logs)
 }
 
-pub fn list_all_project_sessions() -> Vec<SessionSummary> {
-    let stat_logs = list_all_project_stat_sessions();
-    enrich_logs(&stat_logs, 0, usize::MAX).logs
-}
-
-fn list_all_project_stat_sessions() -> Vec<SessionSummary> {
-    let projects_dir = get_projects_dir();
-    let Ok(entries) = std::fs::read_dir(&projects_dir) else {
+/// Maps to: CC `getSessionFilesLite` (`sessionStorage.ts:4975-5016`) with
+/// `getSessionFilesWithMtime` (`:4526-4569`): every regular file (a symlink
+/// is not one) named `<uuid>.jsonl`, newest mtime first, a truthy `limit`
+/// keeping that many, built as lite logs, by `sortLogs` and numbered. The
+/// times are Node's `Stats` dates, whole milliseconds: `mtime`, and
+/// `birthtime` as `created` (the epoch where the file system keeps none).
+fn get_session_files_lite(
+    project_dir: &Path,
+    limit: Option<usize>,
+    project_path: Option<&str>,
+) -> Vec<LogOption> {
+    let Ok(entries) = std::fs::read_dir(project_dir) else {
         return Vec::new();
     };
-
-    let mut sessions = Vec::new();
-    for entry in entries.flatten() {
-        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-            sessions.extend(list_stat_sessions_in_project_dir(&entry.path(), None));
-        }
-    }
-    deduplicate_sessions_by_id(sessions)
-}
-
-fn list_stat_sessions_in_project_dir(
-    dir: &Path,
-    project_path_override: Option<&str>,
-) -> Vec<SessionSummary> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-
-    // CC `getSessionFilesWithMtime` (`sessionStorage.ts:4545-4549`): only a
-    // regular file (`Dirent.isFile()`, a symlink is not one) named
-    // `<uuid>.jsonl` is a session.
-    entries
+    let mut files = entries
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.file_type().is_ok_and(|kind| kind.is_file())
-                && entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "jsonl")
-        })
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .filter_map(|entry| {
-            let path = entry.path();
-            let session_id = path.file_stem()?.to_str()?.to_string();
+            let name = entry.file_name().into_string().ok()?;
+            let session_id = name.strip_suffix(".jsonl")?.to_string();
             if !validate_uuid(&session_id) {
                 return None;
             }
-            let metadata = entry.metadata().ok()?;
-            Some(SessionSummary {
-                session_id,
-                project_path: project_path_override.map(str::to_string),
-                file_path: path,
-                file_size: metadata.len(),
-                modified: metadata.modified().ok()?,
-                ..SessionSummary::default()
-            })
+            let path = entry.path();
+            let stats = crate::utils::fs_operations::FsStats::from(std::fs::metadata(&path).ok()?);
+            let modified = stats.mtime().ok()?;
+            let created = stats.birthtime().unwrap_or(std::time::UNIX_EPOCH);
+            Some((session_id, path, modified, created, stats.size))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    files.sort_by(|a, b| b.2.cmp(&a.2));
+    if let Some(limit) = limit.filter(|limit| *limit > 0) {
+        files.truncate(limit);
+    }
+
+    let mut logs = files
+        .into_iter()
+        .map(|(session_id, path, modified, created, size)| LogOption {
+            date: chrono::DateTime::<chrono::Utc>::from(modified)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            is_lite: Some(true),
+            full_path: Some(path),
+            created,
+            modified,
+            file_size: Some(size),
+            session_id: Some(session_id),
+            project_path: project_path.map(str::to_string),
+            ..LogOption::default()
+        })
+        .collect::<Vec<_>>();
+    sort_logs(&mut logs);
+    for (index, log) in logs.iter_mut().enumerate() {
+        log.value = index as i64;
+    }
+    logs
 }
 
-fn enrich_session_summary(mut summary: SessionSummary) -> Option<SessionSummary> {
-    let lite = read_lite_metadata(&summary.file_path, summary.file_size);
-    summary.display = lite.first_prompt;
-    summary.custom_title = lite.custom_title;
-    summary.summary = lite.summary;
-    summary.tag = lite.tag;
-    summary.agent_name = lite.agent_name;
-    summary.agent_setting = lite.agent_setting;
-    summary.git_branch = lite.git_branch;
-    summary.project_path = lite.project_path.or(summary.project_path);
-    summary.is_sidechain = lite.is_sidechain;
-    summary.team_name = lite.team_name;
-    summary.pr_number = lite.pr_number;
-    summary.pr_url = lite.pr_url;
-    summary.pr_repository = lite.pr_repository;
-    // CC `enrichLog` order (sessionStorage.ts:5049-5069): placeholder first,
-    // then the sidechain and team filters.
-    if summary.display.is_empty() && summary.custom_title.is_none() {
-        summary.display = "(session)".to_string();
+/// Maps to: CC `utils/sessionStorage.ts:5023-5070` `enrichLog`: the lite log
+/// with its head/tail metadata, or `None` for a sidechain or team session.
+/// Only these fields are read; a lite log carries no agent name or color.
+fn enrich_log(log: LogOption) -> Option<LogOption> {
+    if log.is_lite != Some(true) {
+        return Some(log);
     }
-    if summary.is_sidechain {
+    let Some(full_path) = log.full_path.as_deref() else {
+        return Some(log);
+    };
+    let lite = read_lite_metadata(full_path, log.file_size.unwrap_or(0));
+    let mut enriched = LogOption {
+        is_lite: Some(false),
+        first_prompt: lite.first_prompt,
+        git_branch: lite.git_branch,
+        is_sidechain: lite.is_sidechain,
+        team_name: lite.team_name,
+        custom_title: lite.custom_title,
+        summary: lite.summary,
+        tag: lite.tag,
+        agent_setting: lite.agent_setting,
+        pr_number: lite.pr_number,
+        pr_url: lite.pr_url,
+        pr_repository: lite.pr_repository,
+        project_path: lite.project_path.or(log.project_path.clone()),
+        ..log
+    };
+    // CC order (`:5049-5069`): placeholder first, then the sidechain and
+    // team filters.
+    if enriched.first_prompt.is_empty() && enriched.custom_title.as_deref().truthy().is_none() {
+        enriched.first_prompt = "(session)".to_string();
+    }
+    if enriched.is_sidechain {
         return None;
     }
-    // CC: `if (enriched.teamName) return null` — team sessions never enter
-    // the /resume picker (empty string is falsy there).
-    if summary
-        .team_name
-        .as_deref()
-        .is_some_and(|name| !name.is_empty())
-    {
+    if enriched.team_name.as_deref().truthy().is_some() {
         return None;
     }
-    Some(summary)
+    Some(enriched)
 }
 
-fn deduplicate_sessions_by_id(sessions: Vec<SessionSummary>) -> Vec<SessionSummary> {
-    let mut by_id = HashMap::<String, SessionSummary>::new();
+/// Maps to: CC `utils/sessionStorage.ts:4955-4968`
+/// `deduplicateLogsBySessionId`: the newest log of each session, by
+/// `sortLogs` and numbered. Equal keys keep the `Map`'s insertion order.
+fn deduplicate_logs_by_session_id(sessions: Vec<LogOption>) -> Vec<LogOption> {
+    let mut deduped = Vec::<LogOption>::new();
+    let mut index_by_id = HashMap::<String, usize>::new();
     for session in sessions {
-        match by_id.get(&session.session_id) {
-            Some(existing) if existing.modified >= session.modified => {}
-            _ => {
-                by_id.insert(session.session_id.clone(), session);
+        let Some(session_id) = session.session_id.as_deref().truthy().map(str::to_string) else {
+            continue;
+        };
+        match index_by_id.get(&session_id) {
+            Some(&index) => {
+                if session.modified > deduped[index].modified {
+                    deduped[index] = session;
+                }
+            }
+            None => {
+                index_by_id.insert(session_id, deduped.len());
+                deduped.push(session);
             }
         }
     }
-    let mut sessions = by_id.into_values().collect::<Vec<_>>();
-    sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
+    let mut sessions = deduped;
+    sort_logs(&mut sessions);
+    for (index, log) in sessions.iter_mut().enumerate() {
+        log.value = index as i64;
+    }
     sessions
 }
 
@@ -1761,7 +1740,6 @@ struct LiteMetadata {
     custom_title: Option<String>,
     summary: Option<String>,
     tag: Option<String>,
-    agent_name: Option<String>,
     agent_setting: Option<String>,
     git_branch: Option<String>,
     project_path: Option<String>,
@@ -1778,7 +1756,6 @@ fn empty_lite_metadata() -> LiteMetadata {
         custom_title: None,
         summary: None,
         tag: None,
-        agent_name: None,
         agent_setting: None,
         git_branch: None,
         project_path: None,
@@ -1846,10 +1823,6 @@ fn read_lite_metadata(path: &Path, file_size: u64) -> LiteMetadata {
         }),
     };
 
-    if result.first_prompt.is_empty() && result.custom_title.is_none() {
-        result.first_prompt = "(session)".to_string();
-    }
-
     result
 }
 
@@ -1883,11 +1856,11 @@ fn extract_first_prompt_from_chunk(chunk: &str) -> Option<String> {
         if !line.contains("\"type\":\"user\"") && !line.contains("\"type\": \"user\"") {
             continue;
         }
+        // CC `sessionStorage.ts:4831-4833`: unlike `extractFirstPromptFromHead`,
+        // the lite scan keeps compact summaries.
         if line.contains("\"tool_result\"")
             || line.contains("\"isMeta\":true")
             || line.contains("\"isMeta\": true")
-            || line.contains("\"isCompactSummary\":true")
-            || line.contains("\"isCompactSummary\": true")
         {
             continue;
         }
@@ -7165,7 +7138,7 @@ mod tests {
         assert_eq!(
             sessions
                 .iter()
-                .map(|session| session.session_id.as_str())
+                .map(|session| session.session_id.as_deref().unwrap())
                 .collect::<Vec<_>>(),
             vec![PLAIN],
             "team sessions must not enter the resume list"
@@ -7215,12 +7188,12 @@ mod tests {
         let initial_ids = initial
             .logs
             .iter()
-            .map(|log| log.session_id.as_str())
+            .map(|log| log.session_id.as_deref().unwrap())
             .collect::<HashSet<_>>();
         assert!(
             more.logs
                 .iter()
-                .all(|log| !initial_ids.contains(log.session_id.as_str()))
+                .all(|log| !initial_ids.contains(log.session_id.as_deref().unwrap()))
         );
         let _ = fs::remove_dir_all(root);
     }
@@ -10287,8 +10260,8 @@ mod tests {
         write(&sibling_dir, "blank", "\u{feff} ", 999, json!({}));
         let all = search_sessions_by_custom_title(" TOPIC ", None);
         assert_eq!(all.len(), 61);
-        assert_eq!(all[0].session_id, uuid("shared"));
-        assert_eq!(all.last().unwrap().session_id, uuid("s0"));
+        assert_eq!(all[0].session_id, Some(uuid("shared")));
+        assert_eq!(all.last().unwrap().session_id, Some(uuid("s0")));
         let exact = search_sessions_by_custom_title(
             " topic (branch) ",
             Some(SearchSessionsByCustomTitleOptions {
@@ -10298,8 +10271,8 @@ mod tests {
         );
         assert_eq!(exact.len(), 1);
         assert_eq!(
-            exact[0].file_path,
-            sibling_dir.join(format!("{}.jsonl", uuid("shared")))
+            exact[0].full_path,
+            Some(sibling_dir.join(format!("{}.jsonl", uuid("shared"))))
         );
         assert!(search_sessions_by_custom_title("Old title", None).is_empty());
         for (limit, expected) in [(0, 61), (2, 2), (-1, 60), (-100, 0)] {
@@ -10316,6 +10289,189 @@ mod tests {
             );
         }
         assert_eq!(search_sessions_by_custom_title("", None).len(), 61);
+    }
+
+    fn write_listed_session(dir: &Path, id: &str, line: Value, modified: std::time::SystemTime) {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("{id}.jsonl"));
+        fs::write(&path, format!("{line}\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    fn listed_id(index: u64) -> String {
+        format!("00000000-0000-4000-8000-{index:012}")
+    }
+
+    /// CC `getSessionFilesLite` + `getSessionFilesWithMtime`
+    /// (`sessionStorage.ts:4526-5016`): Node's `Stats.mtime` rounds the
+    /// millisecond value (`Math.round`), the newest files come first, a
+    /// truthy limit keeps that many, the lite logs are numbered, and only a
+    /// regular `<uuid>.jsonl` file is a session.
+    #[test]
+    fn session_files_lite_rounds_to_node_milliseconds_limits_and_numbers() {
+        let root = std::env::temp_dir().join(format!("cometix-files-lite-{}", Uuid::new_v4()));
+        let dir = root.join("project");
+        let line = json!({"type": "user", "message": {"content": "hi"}});
+        let at = |secs: u64, nanos: u32| {
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::new(secs, nanos)
+        };
+        write_listed_session(&dir, &listed_id(1), line.clone(), at(1000, 999_599_000));
+        write_listed_session(&dir, &listed_id(2), line.clone(), at(2000, 0));
+        write_listed_session(&dir, &listed_id(3), line.clone(), at(3000, 0));
+        write_listed_session(&dir, "not-a-uuid", line.clone(), at(4000, 0));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            dir.join(format!("{}.jsonl", listed_id(1))),
+            dir.join(format!("{}.jsonl", listed_id(9))),
+        )
+        .unwrap();
+
+        let all = get_session_files_lite(&dir, None, Some("/project"));
+        let limited = get_session_files_lite(&dir, Some(2), None);
+        let zero_limit = get_session_files_lite(&dir, Some(0), None);
+        fs::remove_dir_all(&root).ok();
+
+        let ids = |logs: &[LogOption]| {
+            logs.iter()
+                .map(|log| log.session_id.clone().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&all), vec![listed_id(3), listed_id(2), listed_id(1)]);
+        assert_eq!(
+            all.iter().map(|log| log.value).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        let oldest = &all[2];
+        assert_eq!(
+            oldest.modified,
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_001_000)
+        );
+        assert_eq!(oldest.date, "1970-01-01T00:16:41.000Z");
+        assert_eq!(oldest.is_lite, Some(true));
+        assert_eq!(oldest.file_size, Some(line.to_string().len() as u64 + 1));
+        assert_eq!(oldest.project_path.as_deref(), Some("/project"));
+        assert!(oldest.messages.is_empty());
+        assert_eq!(ids(&limited), vec![listed_id(3), listed_id(2)]);
+        assert_eq!(zero_limit.len(), 3);
+    }
+
+    /// CC `deduplicateLogsBySessionId` (`sessionStorage.ts:4955-4968`): a
+    /// falsy session ID is dropped, a newer log replaces the older one, the
+    /// result is by `sortLogs` (ties in `Map` insertion order) and numbered.
+    #[test]
+    fn deduplicate_logs_by_session_id_keeps_the_newest_in_map_order() {
+        let log = |id: Option<&str>, modified: u64, label: &str| LogOption {
+            session_id: id.map(str::to_string),
+            first_prompt: label.to_string(),
+            modified: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(modified),
+            ..LogOption::default()
+        };
+        let deduped = deduplicate_logs_by_session_id(vec![
+            log(Some("a"), 10, "a-old"),
+            log(Some("tie-1"), 5, "tie-1"),
+            log(Some("b"), 20, "b"),
+            log(Some("a"), 30, "a-new"),
+            log(Some("tie-2"), 5, "tie-2"),
+            log(Some("a"), 30, "a-equal"),
+            log(Some(""), 40, "blank"),
+            log(None, 50, "none"),
+        ]);
+
+        assert_eq!(
+            deduped
+                .iter()
+                .map(|log| log.first_prompt.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a-new", "b", "tie-1", "tie-2"]
+        );
+        assert_eq!(
+            deduped.iter().map(|log| log.value).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+    }
+
+    /// CC `enrichLog` (`sessionStorage.ts:5023-5025`) hands back a log that
+    /// is not lite, or has no file, as it is.
+    #[test]
+    fn enrich_log_returns_full_and_pathless_logs_as_they_are() {
+        let full = LogOption {
+            session_id: Some("full".to_string()),
+            is_lite: Some(false),
+            full_path: Some(PathBuf::from("/missing.jsonl")),
+            ..LogOption::default()
+        };
+        let pathless = LogOption {
+            session_id: Some("pathless".to_string()),
+            is_lite: Some(true),
+            ..LogOption::default()
+        };
+
+        assert_eq!(enrich_log(full.clone()), Some(full));
+        assert_eq!(enrich_log(pathless.clone()), Some(pathless));
+    }
+
+    /// CC `getSessionIdFromLog` (`sessionStorage.ts:2927-2934`).
+    #[test]
+    fn get_session_id_from_log_falls_back_to_the_first_message() {
+        let with_messages = |session_id: Option<&str>| LogOption {
+            session_id: session_id.map(str::to_string),
+            messages: vec![
+                json!({"sessionId": "first"}),
+                json!({"sessionId": "second"}),
+            ],
+            ..LogOption::default()
+        };
+
+        assert_eq!(
+            get_session_id_from_log(&with_messages(Some("own"))).as_deref(),
+            Some("own")
+        );
+        assert_eq!(
+            get_session_id_from_log(&with_messages(Some(""))).as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            get_session_id_from_log(&with_messages(None)).as_deref(),
+            Some("first")
+        );
+        assert_eq!(get_session_id_from_log(&LogOption::default()), None);
+    }
+
+    /// CC `loadSameRepoMessageLogs` (`sessionStorage.ts:4073-4110`): the
+    /// picker list is the first `INITIAL_ENRICH_COUNT` enriched logs; the rest
+    /// stay in `allStatLogs` for progressive loading.
+    #[test]
+    fn same_repo_message_logs_enrich_only_the_first_fifty() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("cometix-same-repo-50-{}", Uuid::new_v4()));
+        let cwd = root.join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let _projects = set_test_projects_dir_override(root.join("projects"));
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&cwd);
+        let dir = get_project_dir(&cwd.to_string_lossy());
+        for index in 0..52 {
+            write_listed_session(
+                &dir,
+                &listed_id(index),
+                json!({"type": "user", "message": {"content": format!("prompt {index}")}}),
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000 + index),
+            );
+        }
+        let worktrees = [cwd.to_string_lossy().into_owned()];
+
+        let logs = load_same_repo_message_logs(&worktrees);
+        let progressive = load_same_repo_message_logs_progressive(&worktrees);
+        fs::remove_dir_all(&root).ok();
+
+        assert_eq!(logs.len(), INITIAL_ENRICH_COUNT);
+        assert_eq!(logs[0].session_id, Some(listed_id(51)));
+        assert_eq!(progressive.all_stat_logs.len(), 52);
+        assert_eq!(progressive.next_index, INITIAL_ENRICH_COUNT);
     }
 
     #[test]

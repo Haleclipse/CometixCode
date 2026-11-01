@@ -116,6 +116,20 @@ impl FsStats {
     pub fn created(&self) -> io::Result<SystemTime> {
         time(self.birthtime_ms)
     }
+    /// Node `Stats.mtime`: `dateFromMs(mtimeMs)`, the `Date` of the value
+    /// rounded to a millisecond (`Math.round`).
+    pub fn mtime(&self) -> io::Result<SystemTime> {
+        time(date_from_ms(self.mtime_ms))
+    }
+    /// Node `Stats.birthtime`, as `mtime`.
+    pub fn birthtime(&self) -> io::Result<SystemTime> {
+        time(date_from_ms(self.birthtime_ms))
+    }
+}
+/// Node `internal/fs/utils` `dateFromMs`: `new Date(Math.round(ms))`; JS
+/// `Math.round` takes halves up.
+fn date_from_ms(ms: f64) -> f64 {
+    (ms + 0.5).floor()
 }
 fn time(ms: f64) -> io::Result<SystemTime> {
     if !ms.is_finite() {

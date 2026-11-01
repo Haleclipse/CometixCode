@@ -3,6 +3,7 @@
 pub mod command;
 pub mod hooks;
 pub mod ids;
+pub mod logs;
 pub mod message;
 pub mod notebook;
 pub mod permissions;

@@ -6,13 +6,8 @@
 //! separation between `feedConfigs.tsx` and `LogoV2.tsx`.
 
 use super::feed::{FeedConfig, FeedCustomContent, FeedCustomLineTone, FeedLine};
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecentActivityEntry {
-    pub summary: Option<String>,
-    pub first_prompt: Option<String>,
-    pub timestamp: Option<String>,
-}
+use crate::types::logs::LogOption;
+use crate::utils::process_env::JsTruthy;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectOnboardingStep {
@@ -21,20 +16,23 @@ pub struct ProjectOnboardingStep {
     pub is_complete: bool,
 }
 
-pub fn create_recent_activity_feed(activities: &[RecentActivityEntry]) -> FeedConfig {
+/// Maps to: CC `components/LogoV2/feedConfigs.tsx:15-33`
+/// `createRecentActivityFeed`.
+pub fn create_recent_activity_feed(activities: &[LogOption]) -> FeedConfig {
     let lines = activities
         .iter()
-        .map(|activity| {
-            let description = activity
+        .map(|log| {
+            let time = crate::utils::format::format_relative_time_ago(log.modified);
+            let description = log
                 .summary
                 .as_deref()
+                .truthy()
                 .filter(|summary| *summary != "No prompt")
-                .or(activity.first_prompt.as_deref())
-                .unwrap_or("")
+                .unwrap_or(&log.first_prompt)
                 .to_string();
             FeedLine {
                 text: description,
-                timestamp: activity.timestamp.clone(),
+                timestamp: Some(time),
             }
         })
         .collect::<Vec<_>>();
@@ -129,16 +127,25 @@ mod tests {
 
     #[test]
     fn recent_activity_feed_matches_official_summary_first_prompt_and_footer() {
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         let feed = create_recent_activity_feed(&[
-            RecentActivityEntry {
+            LogOption {
                 summary: Some("Fix parser".to_string()),
-                first_prompt: Some("ignored".to_string()),
-                timestamp: Some("1h ago".to_string()),
+                first_prompt: "ignored".to_string(),
+                modified: an_hour_ago,
+                ..LogOption::default()
             },
-            RecentActivityEntry {
+            LogOption {
                 summary: Some("No prompt".to_string()),
-                first_prompt: Some("Initial request".to_string()),
-                timestamp: None,
+                first_prompt: "Initial request".to_string(),
+                modified: an_hour_ago,
+                ..LogOption::default()
+            },
+            LogOption {
+                summary: Some(String::new()),
+                first_prompt: "Empty summary".to_string(),
+                modified: an_hour_ago,
+                ..LogOption::default()
             },
         ]);
 
@@ -146,6 +153,7 @@ mod tests {
         assert_eq!(feed.lines[0].text, "Fix parser");
         assert_eq!(feed.lines[0].timestamp.as_deref(), Some("1h ago"));
         assert_eq!(feed.lines[1].text, "Initial request");
+        assert_eq!(feed.lines[2].text, "Empty summary");
         assert_eq!(feed.footer.as_deref(), Some("/resume for more"));
         assert_eq!(feed.empty_message.as_deref(), Some("No recent activity"));
     }

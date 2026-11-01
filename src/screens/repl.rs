@@ -69,7 +69,6 @@ use crate::utils::process_user_input::process_slash_command::{
     LocalCommandUi, LocalSettingsTab, SlashCommandAction, SlashCommandInvocation,
 };
 use crate::utils::session_restore::ResumeRestoreStores;
-use crate::utils::session_storage::SessionSelection;
 use crate::utils::status_notice_definitions::StatusNoticeContext;
 use crate::utils::swarm::it2_setup_prompt::{It2SetupPrompt, It2SetupPromptRequest};
 use iocraft::prelude::*;
@@ -8258,7 +8257,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         initial_main_thread_agent_definition.clone();
     let main_thread_agent_definition_for_resume = main_thread_agent_definition;
     let resume_processing_tx_for_picker = resume_processing_tx.clone();
-    let on_resume_select = move |active: ActiveLocalCommandUi, selection: SessionSelection| {
+    let on_resume_select = move |active: ActiveLocalCommandUi,
+                                 log: crate::types::logs::LogOption| {
         let app_snapshot = app_store_for_resume.get();
         let agent_type = main_thread_agent_definition_for_resume
             .read()
@@ -8269,11 +8269,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let agent_definitions = app_snapshot.agent_definitions.clone();
         let sender = resume_processing_tx_for_picker.clone();
         std::thread::spawn(move || {
-            let result = resume::load_for_picker_selection(&selection)
-                .map_err(|error| error.to_string())
-                .and_then(|target| {
-                    resume(target, initial_agent, agent_definitions, agent_type, model)
-                });
+            let target = resume::load_for_picker_selection(&log);
+            let result = resume(target, initial_agent, agent_definitions, agent_type, model);
             let _ = sender.send_blocking((None, None, result, Some(active)));
         });
     };
@@ -11890,7 +11887,13 @@ mod tests {
         // CC loadFullLog:2988-2999 intentionally uses the last user/assistant
         // leaf. With a new user AFTER the receipts, they are ancestors of that
         // leaf and must survive picker/continue and indexed /resume too.
-        let picker = resume::load_for_picker(&temp.path().display().to_string(), &fork_id).unwrap();
+        // The picker resumes the lite log its listing produced.
+        let listed =
+            crate::utils::session_storage::list_sessions(&temp.path().display().to_string())
+                .into_iter()
+                .find(|log| log.session_id.as_deref() == Some(fork_id.as_str()))
+                .expect("the fork is listed");
+        let picker = resume::load_for_picker_selection(&listed);
         let slash = resume::load_for_arg(&temp.path().display().to_string(), &fork_id).unwrap();
         let continued = resume::load_for_continue().unwrap();
         assert_eq!(continued.session_id, fork_id);
@@ -13402,13 +13405,13 @@ mod tests {
         let main_screen_width = cols.max(1) as u32;
         let messages = hooks.use_const(|| {
             let path = write_bomb_fixture(560, 35);
-            let selection = SessionSelection {
-                session_id: "ffffffff-bomb-0000-0000-000000000001".to_string(),
-                project_path: None,
-                file_path: path,
+            let log = crate::types::logs::LogOption {
+                session_id: Some("ffffffff-bomb-0000-0000-000000000001".to_string()),
+                full_path: Some(path),
+                is_lite: Some(false),
+                ..crate::types::logs::LogOption::default()
             };
-            let target =
-                resume::load_for_picker_selection(&selection).expect("fixture should load");
+            let target = resume::load_for_picker_selection(&log);
             let loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
             let result = crate::utils::session_restore::process_resumed_conversation(
                 loaded,

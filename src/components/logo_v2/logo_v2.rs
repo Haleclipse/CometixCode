@@ -13,8 +13,8 @@ use crate::components::logo_v2::condensed_logo::CondensedLogo;
 use crate::components::logo_v2::emergency_tip::{EmergencyTip, TipOfFeed};
 use crate::components::logo_v2::feed_column::FeedColumn;
 use crate::components::logo_v2::feed_configs::{
-    ProjectOnboardingStep, RecentActivityEntry, create_guest_passes_feed,
-    create_project_onboarding_feed, create_recent_activity_feed, create_whats_new_feed,
+    ProjectOnboardingStep, create_guest_passes_feed, create_project_onboarding_feed,
+    create_recent_activity_feed, create_whats_new_feed,
 };
 use crate::components::logo_v2::guest_passes_upsell::should_show_guest_passes_upsell;
 use crate::components::logo_v2::opus_1m_merge_notice::{
@@ -86,7 +86,7 @@ pub struct LogoDisplayData {
     pub(crate) organization_name: Option<String>,
     pub(crate) show_project_onboarding: bool,
     pub(crate) project_onboarding_steps: Vec<ProjectOnboardingStep>,
-    pub(crate) recent_activity: Vec<RecentActivityEntry>,
+    pub(crate) recent_activity: Vec<crate::types::logs::LogOption>,
     pub(crate) has_release_notes: bool,
     pub(crate) release_notes: Vec<String>,
     pub(crate) show_guest_passes_upsell: bool,
@@ -163,18 +163,9 @@ impl LogoDisplayData {
             &changelog_content,
             3,
         );
-        // Maps to CC `utils/logoV2Utils.ts` `getRecentActivitySync()` and
-        // `components/LogoV2/feedConfigs.tsx` `createRecentActivityFeed`.
-        // Rust reads existing lite session metadata only; it does not load full
-        // transcripts, mutate session state, or generate titles.
-        let recent_activity = logo_v2_utils::get_recent_activity_readonly(&session_id)
-            .into_iter()
-            .map(|entry| RecentActivityEntry {
-                summary: entry.summary,
-                first_prompt: entry.first_prompt,
-                timestamp: Some(entry.timestamp),
-            })
-            .collect::<Vec<_>>();
+        // Maps to CC `utils/logoV2Utils.ts` `getRecentActivitySync()`: what
+        // setup preloaded (`setup.ts:383-393`), empty otherwise.
+        let recent_activity = logo_v2_utils::get_recent_activity_sync();
         // Maps to CC `components/LogoV2/LogoV2.tsx` company announcement
         // useState initializer. Cometix reads the already-merged settings only;
         // it does not mutate startup counters or emit analytics. `Math.random()`

@@ -1180,29 +1180,36 @@ impl TypeaheadDismissHandle {
     }
 }
 
-fn resume_title_item(
-    log: &crate::utils::session_storage::SessionSummary,
-) -> Option<SuggestionItem> {
+fn resume_title_item(log: &crate::types::logs::LogOption) -> Option<SuggestionItem> {
     let title = log
         .custom_title
         .as_deref()
         .filter(|title| !title.is_empty())?;
+    // CC `useTypeahead.tsx:891-897`: `getSessionIdFromLog`, which a template
+    // literal prints as `undefined` when missing.
+    let session_id = crate::utils::session_storage::get_session_id_from_log(log);
     Some(SuggestionItem {
-        id: format!("resume-title-{}", log.session_id),
+        id: format!(
+            "resume-title-{}",
+            session_id.as_deref().unwrap_or("undefined")
+        ),
         display_text: title.to_string(),
         tag: None,
         command_text: title.to_string(),
         description: crate::utils::format::format_log_metadata(
             log.modified,
-            None,
-            Some(log.file_size),
+            Some(log.message_count),
+            log.file_size,
             log.git_branch.as_deref(),
             log.tag.as_deref(),
             log.agent_setting.as_deref(),
             log.pr_number,
             log.pr_repository.as_deref(),
         ),
-        metadata: Some(serde_json::json!({"sessionId": log.session_id})),
+        metadata: Some(match session_id {
+            Some(session_id) => serde_json::json!({ "sessionId": session_id }),
+            None => serde_json::json!({}),
+        }),
         color: None,
     })
 }
