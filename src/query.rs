@@ -3858,7 +3858,11 @@ where
         );
         model_messages.extend(tool_result_attachments.into_iter());
         max_output_tokens_override = None;
-        stop_hook_active = None;
+        // CC `query.ts:1724` carries `stopHookActive` into the next turn: a
+        // Stop hook that blocked keeps seeing `stop_hook_active: true` after
+        // the tool calls its feedback led to, so a hook that lets the turn end
+        // once it is set does end it. Only the retry and budget transitions
+        // clear it (`:1107`, `:1160`, `:1215`, `:1243`, `:1336`).
         turn_count = next_turn_count;
         if transitions::Continue::with_reason("next_turn").should_continue_query_loop() {
             continue 'query_loop;
@@ -11599,6 +11603,119 @@ mod tests {
                         if text == "Stop hook feedback:\nStop hook requires one more answer"
                 ))
         )));
+    }
+
+    /// CC `query.ts:1300` sets `stopHookActive: true` on the blocking
+    /// continuation and `:1724` carries it through the tool turn that
+    /// follows, so the next Stop run reports it to the hooks: a hook that
+    /// ends the turn once it is set does end it. Clearing it on the tool turn
+    /// let such a hook block again for as long as the model called tools.
+    #[test]
+    fn stop_hook_active_survives_the_tool_turn_after_a_blocking_stop_like_official() {
+        #[derive(Clone, Debug)]
+        struct ToolTurnDeps {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl crate::query::deps::QueryDeps for ToolTurnDeps {
+            fn call_model(
+                &self,
+                _request: crate::query::deps::CallModelRequest,
+            ) -> crate::query::deps::CallModelStreamFuture {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(2);
+                    // End, then (after the Stop hook's feedback) a tool call,
+                    // then end again.
+                    let (content, stop_reason) = if call == 1 {
+                        (
+                            crate::types::message::AssistantContent::ToolUse(
+                                crate::types::message::ToolUseBlock {
+                                    id: crate::types::ids::ToolUseId(
+                                        "toolu_after_stop".to_string(),
+                                    ),
+                                    name: "NoSuchTool".to_string(),
+                                    input: serde_json::json!({}),
+                                },
+                            ),
+                            crate::types::message::StopReason::ToolUse,
+                        )
+                    } else {
+                        (
+                            crate::types::message::AssistantContent::Text(format!(
+                                "assistant {call}"
+                            )),
+                            crate::types::message::StopReason::EndTurn,
+                        )
+                    };
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            crate::types::message::AssistantMessage {
+                                uuid: uuid::Uuid::new_v4().to_string(),
+                                timestamp: chrono::Utc::now(),
+                                content: vec![content],
+                                model: None,
+                                stop_reason: Some(stop_reason),
+                                usage: None,
+                            },
+                        ),
+                    )
+                    .await
+                    .ok();
+                    Ok(rx)
+                })
+            }
+        }
+
+        let test_id = format!("stop-hook-active-{}", uuid::Uuid::new_v4());
+        crate::query::stop_hooks::push_test_stop_hook_results(
+            test_id.clone(),
+            vec![crate::services::hooks::HookResult {
+                blocking_error: Some(crate::services::hooks::HookBlockingError {
+                    blocking_error: "run the tests".to_string(),
+                    command: "check.sh".to_string(),
+                }),
+                ..Default::default()
+            }],
+        );
+        let mut system_context = std::collections::BTreeMap::new();
+        system_context.insert("__test_stop_hook_id".to_string(), test_id.clone());
+        let params = QueryParams {
+            turn_id: "turn-stop-hook-active".to_string(),
+            input: "finish".to_string(),
+            messages: vec![RenderableMessage::user("u1", "finish")],
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: std::collections::BTreeMap::new(),
+            system_context,
+            query_source: QuerySource::Prompt,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            tool_use_context: crate::tool::ToolUseContext::default(),
+        };
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_query_actor(
+                params,
+                ToolTurnDeps {
+                    calls: calls.clone(),
+                },
+                event_tx,
+                command_rx,
+            ));
+        crate::query::stop_hooks::clear_test_stop_hook_results(&test_id);
+        let seen = crate::query::stop_hooks::take_test_stop_hook_active_seen(&test_id);
+
+        assert_eq!(terminal.reason, "completed");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(seen, [None, Some(true)]);
     }
 
     #[test]

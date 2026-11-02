@@ -12853,22 +12853,39 @@ mod tests {
         crate::utils::session_storage::clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
 
-        let marker_rows = |rows: &[serde_json::Value]| {
+        let hook_rows = |rows: &[serde_json::Value]| {
             rows.iter()
-                .filter(|row| row.to_string().contains("resume-context-marker"))
+                .filter(|row| row["type"] == "attachment")
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        assert!(marker_rows(&at_mount).is_empty(), "{at_mount:?}");
-        let hooks = marker_rows(&after_prompt);
-        assert_eq!(hooks.len(), 1, "{after_prompt:?}");
-        assert_eq!(hooks[0]["type"], "attachment");
-        assert_eq!(hooks[0]["parentUuid"], "resume-assistant");
+        assert!(hook_rows(&at_mount).is_empty(), "{at_mount:?}");
+        // The JSON hook's `hook_success` and the context; an external build
+        // keeps the context alone (`isLoggableMessage`).
+        let hooks = hook_rows(&after_prompt);
+        let expected: &[&str] = if crate::utils::build_profile::build_audience().is_internal() {
+            &["hook_success", "hook_additional_context"]
+        } else {
+            &["hook_additional_context"]
+        };
+        assert_eq!(
+            hooks
+                .iter()
+                .map(|row| row["attachment"]["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "{after_prompt:?}"
+        );
+        // Chained in order between the loaded leaf and the new prompt.
         let prompt = after_prompt
             .iter()
             .find(|row| row["type"] == "user" && row.to_string().contains("next prompt"))
             .expect("the prompt is written");
-        assert_eq!(prompt["parentUuid"], hooks[0]["uuid"]);
+        let mut parent = serde_json::json!("resume-assistant");
+        for row in hooks.iter().chain(std::iter::once(prompt)) {
+            assert_eq!(row["parentUuid"], parent, "{after_prompt:?}");
+            parent = row["uuid"].clone();
+        }
     }
 
     /// CC `clearConversation` ends with `setMessages(() => hookMessages)`
@@ -12992,9 +13009,10 @@ mod tests {
         assert_eq!(
             written
                 .iter()
-                .filter(|row| row.to_string().contains("clear-context-marker"))
-                .count(),
-            1,
+                .filter(|row| row["attachment"]["type"] == "hook_additional_context")
+                .map(|row| row["attachment"]["content"].clone())
+                .collect::<Vec<_>>(),
+            [serde_json::json!(["clear-context-marker"])],
             "{written:?}"
         );
     }

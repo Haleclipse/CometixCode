@@ -49,6 +49,21 @@ pub(crate) fn clear_test_stop_hook_results(test_id: &str) {
         .remove(test_id);
 }
 
+/// The `stop_hook_active` each test-seam Stop run was handed, per test id.
+#[cfg(test)]
+static TEST_STOP_HOOK_ACTIVE_SEEN: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<Option<bool>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn take_test_stop_hook_active_seen(test_id: &str) -> Vec<Option<bool>> {
+    TEST_STOP_HOOK_ACTIVE_SEEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(test_id)
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StopHookResult {
     /// Non-blocking transcript messages yielded while Stop hooks run.
@@ -155,9 +170,8 @@ pub async fn handle_stop_hooks(params: StopHookParams) -> StopHookResult {
             });
         }
     }
-    if params.stop_hook_active.unwrap_or(false) {
-        return StopHookResult::default();
-    }
+    // No early return on `stop_hook_active`: CC only hands it to the hooks
+    // (`stopHooks.ts:184`, `hooks.ts:3674/3683`), and the hook decides.
 
     let config = stop_hooks_config(&params.tool_use_context);
     // The emptiness guard has to read the MERGED table: CC has no early return
@@ -176,8 +190,13 @@ pub async fn handle_stop_hooks(params: StopHookParams) -> StopHookResult {
 #[cfg(test)]
 pub async fn handle_stop_hooks(params: StopHookParams) -> StopHookResult {
     let _ = maybe_save_cache_safe_params(&params);
-    if params.stop_hook_active.unwrap_or(false) {
-        return StopHookResult::default();
+    if let Some(test_id) = params.system_context.get("__test_stop_hook_id") {
+        TEST_STOP_HOOK_ACTIVE_SEEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(test_id.clone())
+            .or_default()
+            .push(params.stop_hook_active);
     }
     let results = params
         .system_context
@@ -204,9 +223,6 @@ pub async fn handle_stop_hooks_with_config(
 ) -> StopHookResult {
     // Cache-safe params are saved by the public `handle_stop_hooks` owner.
     // This extracted executor must not duplicate the full-history snapshot.
-    if params.stop_hook_active.unwrap_or(false) {
-        return StopHookResult::default();
-    }
     let last_assistant_message = last_assistant_message_text(&params.assistant_messages);
     let abort_controller = params.tool_use_context.abort_controller.clone();
     let event_tx = params.event_tx.clone();
@@ -353,7 +369,7 @@ pub fn stop_hook_result_from_hook_results(
     let mut total_duration_ms = 0u64;
     let mut stop_reason = None;
 
-    for (index, result) in results.into_iter().enumerate() {
+    for result in results {
         if result
             .stdout
             .as_deref()
@@ -386,19 +402,27 @@ pub fn stop_hook_result_from_hook_results(
                 prevented_continuation: result.prevent_continuation,
             });
         }
-        if result.outcome == crate::services::hooks::HookOutcome::NonBlockingError {
-            if let Some(stderr) = result
-                .stderr
-                .as_ref()
-                .filter(|stderr| !stderr.trim().is_empty())
-            {
-                hook_errors.push(stderr.clone());
-            }
+        // CC `stopHooks.ts:224-229`: a non-blocking error's attachment text,
+        // or its exit code, joins the summary's errors and counts as output.
+        if let Some(crate::types::message::Attachment::HookNonBlockingError {
+            stderr,
+            exit_code,
+            ..
+        }) = result.message.as_ref().map(|message| &message.attachment)
+        {
+            hook_errors.push(if stderr.is_empty() {
+                format!("Exit code {exit_code}")
+            } else {
+                stderr.clone()
+            });
+            has_output = true;
         }
         if let Some(message) = result.system_message {
             has_output = true;
+            // A fresh id per row, as CC's attachment messages have: a fixed
+            // one made the next Stop's row replace this one in history.
             output.messages.push(RenderableMessage::system(
-                format!("stop-hook-message-{index}"),
+                uuid::Uuid::new_v4().to_string(),
                 message,
             ));
         }
@@ -439,11 +463,13 @@ pub fn stop_hook_result_from_hook_results(
     if !hook_infos.is_empty() {
         // Maps to: CC `createStopHookSummaryMessage(...)`
         // (utils/messages.ts:4398-4426); level 'info' like the query-loop
-        // caller.
+        // caller. `uuid: randomUUID()` (`:4421`); a fixed id made a later
+        // Stop's summary replace this one in place.
+        let uuid = uuid::Uuid::new_v4().to_string();
         output.messages.push(RenderableMessage {
-            uuid: "stop-hook-summary".to_string(),
+            uuid: uuid.clone(),
             kind: RenderableMessageKind::System(SystemMessage::StopHookSummary {
-                base: crate::types::message::SystemBase::with_uuid("stop-hook-summary"),
+                base: crate::types::message::SystemBase::with_uuid(&uuid),
                 hook_label: Some("Stop".to_string()),
                 hook_count: hook_infos.len(),
                 hook_infos,
@@ -645,24 +671,40 @@ mod tests {
         )));
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
-    async fn handle_stop_hooks_with_config_skips_when_stop_hook_active() {
+    async fn handle_stop_hooks_with_config_runs_the_hooks_when_stop_hook_active() {
+        // CC never skips the Stop hooks on `stopHookActive`: it hands the flag
+        // to them (`stopHooks.ts:184`, `hooks.ts:3674/3683`). The documented
+        // hook ends the turn once it reads `stop_hook_active: true`, and
+        // blocks otherwise.
         let config: HooksConfig = serde_json::from_value(serde_json::json!({
             "Stop": [{
                 "matcher": "*",
-                "hooks": [{"command": "printf should-not-run", "timeout": 5}]
+                "hooks": [{
+                    "command": "grep -q '\"stop_hook_active\":true' && exit 0; printf 'once more' >&2; exit 2",
+                    "timeout": 5
+                }]
             }]
         }))
         .unwrap();
         let config = registered_config(&config);
-        let mut params = stop_hook_params_for_tests();
-        params.stop_hook_active = Some(true);
 
-        let result = handle_stop_hooks_with_config(params, &config, vec![]).await;
-
-        assert!(result.messages.is_empty());
+        let mut active = stop_hook_params_for_tests();
+        active.stop_hook_active = Some(true);
+        let result = handle_stop_hooks_with_config(active, &config, vec![]).await;
         assert!(result.blocking_model_messages.is_empty());
-        assert!(!result.prevent_continuation);
+        assert!(
+            result.messages.iter().any(|message| matches!(
+                &message.kind,
+                RenderableMessageKind::System(SystemMessage::StopHookSummary { hook_count: 1, .. })
+            )),
+            "the hook ran"
+        );
+
+        let result =
+            handle_stop_hooks_with_config(stop_hook_params_for_tests(), &config, vec![]).await;
+        assert_eq!(result.blocking_model_messages.len(), 1);
     }
 
     #[tokio::test]
@@ -691,6 +733,90 @@ mod tests {
                 crate::types::message::UserContent::MetaText(text) if text == "Stop hook feedback:\nStop says no"
             ))
         ));
+    }
+
+    /// The exit-code convention: a Stop hook that exits 2 blocks with its
+    /// stderr (`hooks.ts:2648-2667`, `[${command}]: ${stderr}`), which goes
+    /// back to the model as Stop hook feedback (`stopHooks.ts:257-266`) — the
+    /// "keep working" hook. Exit 2 used to be reported as a non-blocking
+    /// error, so the turn simply ended.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_exit_two_stop_hook_feeds_its_stderr_back_like_official() {
+        let config: HooksConfig = serde_json::from_value(serde_json::json!({
+            "Stop": [{
+                "matcher": "*",
+                "hooks": [{
+                    "command": "printf 'tests still fail' >&2; exit 2",
+                    "timeout": 5
+                }]
+            }]
+        }))
+        .unwrap();
+        let config = registered_config(&config);
+
+        let result =
+            handle_stop_hooks_with_config(stop_hook_params_for_tests(), &config, vec![]).await;
+
+        assert!(!result.prevent_continuation);
+        assert_eq!(result.blocking_model_messages.len(), 1);
+        assert!(
+            matches!(
+                &result.blocking_model_messages[0],
+                Message::User(user) if user.content.iter().any(|content| matches!(
+                    content,
+                    crate::types::message::UserContent::MetaText(text)
+                        if text == "Stop hook feedback:\n[printf 'tests still fail' >&2; exit 2]: tests still fail"
+                ))
+            ),
+            "{:?}",
+            result.blocking_model_messages
+        );
+    }
+
+    /// CC `stopHooks.ts:224-229`: a non-blocking error's attachment text joins
+    /// the summary's errors and counts as output, whether it came from an
+    /// exit code or from JSON the schema rejects.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn non_blocking_stop_hook_errors_reach_the_summary_like_official() {
+        let config: HooksConfig = serde_json::from_value(serde_json::json!({
+            "Stop": [{
+                "matcher": "*",
+                "hooks": [
+                    {"command": "exit 1", "timeout": 5},
+                    {"command": "printf '%s' '{\"continue\":\"no\"}'", "timeout": 5}
+                ]
+            }]
+        }))
+        .unwrap();
+        let config = registered_config(&config);
+
+        let result =
+            handle_stop_hooks_with_config(stop_hook_params_for_tests(), &config, vec![]).await;
+
+        let summary = result
+            .messages
+            .iter()
+            .find_map(|message| match &message.kind {
+                RenderableMessageKind::System(SystemMessage::StopHookSummary {
+                    hook_errors,
+                    has_output,
+                    ..
+                }) => Some((hook_errors.clone(), *has_output)),
+                _ => None,
+            });
+        let (hook_errors, has_output) = summary.expect("a summary");
+        assert!(has_output);
+        assert_eq!(hook_errors.len(), 2, "{hook_errors:?}");
+        assert_eq!(
+            hook_errors[0],
+            "Failed with non-blocking status code: No stderr output"
+        );
+        assert!(
+            hook_errors[1].starts_with("JSON validation failed: "),
+            "{hook_errors:?}"
+        );
     }
 
     /// Maps to: CC `query/stopHooks.ts:283-294`. Same config as the blocking

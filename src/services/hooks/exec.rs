@@ -179,10 +179,13 @@ pub async fn exec_command_hook(
             }
         };
 
-        // Preserve the pre-Slice-5 process-I/O contract: write the exact JSON
-        // bytes and close stdin before draining output and waiting.
+        // CC `child.stdin.write(jsonInput + '\n', 'utf8')` (`hooks.ts:1210`),
+        // then close stdin before draining output and waiting. The newline is
+        // load-bearing (`:1001-1005`): without it a hook's `read -r line`
+        // returns 1 at EOF, so `if read -r line; then …` skips its branch.
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(json_input.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
             drop(stdin);
         }
 
@@ -286,6 +289,26 @@ mod tests {
         assert!(!result.aborted);
     }
 
+    /// CC writes the input with a trailing newline (`hooks.ts:1210`), so a
+    /// hook's `read -r line` succeeds (`:1001-1005`); without it `read`
+    /// returns 1 at EOF and the branch below would exit 7.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn the_input_ends_with_a_newline_so_read_succeeds() {
+        let result = exec_command_hook(
+            r#"if read -r line; then printf '%s' "$line"; else exit 7; fi"#,
+            r#"{"hook_event_name":"Stop"}"#,
+            Duration::from_secs(5),
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(result.status, 0, "{result:?}");
+        assert_eq!(result.stdout, r#"{"hook_event_name":"Stop"}"#);
+    }
+
     #[cfg(not(windows))]
     #[tokio::test]
     async fn drains_large_stdout_and_stderr_concurrently() {
@@ -366,6 +389,7 @@ mod tests {
         assert_eq!(result.stderr, "Hook cancelled");
     }
 
+    /// The exact bytes CC writes: the JSON and one newline (`hooks.ts:1210`).
     #[tokio::test]
     async fn json_input_piped_to_stdin_as_exact_bytes() {
         let json_input = r#"{"key":"value"}"#;
@@ -380,7 +404,7 @@ mod tests {
         )
         .await;
         assert_eq!(result.status, 0);
-        assert_eq!(result.stdout.as_bytes(), json_input.as_bytes());
+        assert_eq!(result.stdout, format!("{json_input}\n"));
     }
 
     #[tokio::test]

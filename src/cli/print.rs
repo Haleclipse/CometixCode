@@ -3213,13 +3213,19 @@ mod tests {
         let with_hooks = load_headless_resume(&config, "text").unwrap().unwrap();
 
         assert!(without_hooks.is_err());
+        // The JSON hook's own `hook_success` (`hooks.ts:710-735`), then the
+        // context (`sessionStart.ts:162-172`).
         let messages = &with_hooks.processed().unwrap().messages;
-        assert_eq!(messages.len(), 1);
-        assert!(matches!(
-            &messages[0],
-            crate::types::message::Message::Attachment(hook)
-                if hook.attachment_type() == "hook_additional_context"
-        ));
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| match message {
+                    crate::types::message::Message::Attachment(hook) => hook.attachment_type(),
+                    _ => "other",
+                })
+                .collect::<Vec<_>>(),
+            ["hook_success", "hook_additional_context"]
+        );
     }
 
     /// CC's first `ask` records the whole `mutableMessages`
@@ -3300,16 +3306,21 @@ mod tests {
                 .map(|(kind, label)| (kind.to_string(), label.to_string()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            shape,
-            owned(&[
-                ("user", "resume me"),
-                ("assistant", crate::utils::messages::NO_RESPONSE_REQUESTED),
-                ("hook_additional_context", ""),
-                ("user", "next question"),
-                ("assistant", "Done."),
-            ])
-        );
+        // An internal build also keeps the JSON hook's own `hook_success`
+        // (`isLoggableMessage` withholds only from external builds).
+        let mut expected = vec![
+            ("user", "resume me"),
+            ("assistant", crate::utils::messages::NO_RESPONSE_REQUESTED),
+        ];
+        if crate::utils::build_profile::build_audience().is_internal() {
+            expected.push(("hook_success", ""));
+        }
+        expected.extend([
+            ("hook_additional_context", ""),
+            ("user", "next question"),
+            ("assistant", "Done."),
+        ]);
+        assert_eq!(shape, owned(&expected));
         // Each row is chained to the one before it.
         for pair in rows.windows(2) {
             assert_eq!(pair[1]["parentUuid"], pair[0]["uuid"], "{:?}", pair[1]);

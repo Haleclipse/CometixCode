@@ -2639,8 +2639,9 @@ mod tests {
                 let frame = render_loop.next().await.expect("the REPL keeps rendering");
                 let text = frame.to_string();
                 // CC renders the hook's `hook_system_message` as
-                // `<hookName> says: <content>` (`AttachmentMessage.tsx:421-425`).
-                if text.contains("SessionStart says: startup notice") {
+                // `<hookName> says: <content>` (`AttachmentMessage.tsx:421-425`),
+                // hookName `SessionStart:startup` (`hooks.ts:1987`).
+                if text.contains("SessionStart:startup says: startup notice") {
                     break text;
                 }
             }

@@ -10,11 +10,20 @@
 
 use super::exec::{SESSION_END_TIMEOUT_MS, exec_command_hook};
 use super::matching::get_matching_hooks;
-use super::parsing::{ParsedHookOutput, parse_hook_output, process_hook_json_output};
-use super::{HookContext, HookEvent, HookInputBuilder, HookOutcome, HookResult, RegisteredHooks};
+use super::parsing::{
+    HookJsonOutput, ParsedHookOutput, parse_hook_output, process_hook_json_output,
+};
+use super::{
+    AggregatedHookResult, CommandExecResult, HookBlockingError, HookContext, HookEvent,
+    HookInputBuilder, HookOutcome, HookResult, PermissionBehavior, RegisteredHooks,
+};
+use crate::types::message::{Attachment, AttachmentMessage};
 use std::time::{Duration, Instant};
 
-const TOOL_HOOK_TIMEOUT_MS: u64 = 30_000;
+// CC `TOOL_HOOK_EXECUTION_TIMEOUT_MS` (`hooks.ts:166`, ten minutes), the
+// default every builder here takes (`:3576`, `:3597`, `:3642`, `:3873`,
+// `:3905`) and every caller leaves in place.
+use super::env::TOOL_HOOK_EXECUTION_TIMEOUT_MS;
 
 /// The progress a hook batch reports while it runs.
 ///
@@ -59,13 +68,18 @@ pub type HookProgressSink =
 /// The distinction is not cosmetic: it decides where the `toolUseID` a callback
 /// hook receives is minted, and whether progress is yielded at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Executor {
+enum Executor<'a> {
     /// CC `executeHooks` (hooks.ts:1955-2116): ONE `toolUseID: randomUUID()`
     /// per batch, minted by the builder — Stop (`:3690`), SessionStart
-    /// (`:3886`), Setup (`:3916`) — and shared by every hook in the batch and
-    /// by its progress messages (`:2110-2111`). This is the family that yields
-    /// progress.
-    InRepl,
+    /// (`:3886`), Setup (`:3916`) — and shared by every hook in the batch, by
+    /// its progress messages (`:2110-2111`) and by the messages it yields.
+    /// `hook_name` is built from the matchQuery the builder passes
+    /// ([`hook_name`]), which is not always the one hooks match on: Stop and
+    /// SubagentStop pass none. This is the family that yields progress.
+    InRepl {
+        tool_use_id: &'a str,
+        hook_name: &'a str,
+    },
     /// CC `executeHooksOutsideREPL` (hooks.ts:3002-3380): yields nothing, and
     /// mints a FRESH `randomUUID()` per callback hook (`:3095`). Notification
     /// (`:3587`), StopFailure (`:3621`) and SessionEnd (`:4119`) are its
@@ -81,7 +95,7 @@ struct EventExecution<'a> {
     match_query: &'a str,
     input: &'a serde_json::Value,
     base_env: Vec<(String, String)>,
-    executor: Executor,
+    executor: Executor<'a>,
     /// CC `signal?: AbortSignal`. Only the three builders CC gives one can
     /// supply it: Stop (`:3641`), SessionStart (`:3872`), Setup (`:3904`).
     /// `executeNotificationHooks` (`:3570-3577`) and `executeStopFailureHooks`
@@ -125,7 +139,7 @@ pub async fn execute_session_start_hooks(
     model: Option<&str>,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
-) -> Vec<HookResult> {
+) -> Vec<AggregatedHookResult> {
     // CC `createBaseHookInput(undefined, sessionId)`: the explicit session id
     // also drives `transcript_path`, and it is the ONLY builder that overrides
     // it (`hooks.ts:3877`). `agent_type: agentType` (`:3880`) replaces the
@@ -145,14 +159,21 @@ pub async fn execute_session_start_hooks(
         .set("source", source)
         .set_optional("model", model)
         .build();
-    execute_event(
+    // `executeHooks({hookInput, toolUseID: randomUUID(), matchQuery: source,
+    // …})` (`:3884-3891`).
+    let tool_use_id = uuid::Uuid::new_v4().to_string();
+    let name = hook_name(HookEvent::SessionStart, Some(source));
+    execute_hooks(
         config,
         EventExecution {
             event: HookEvent::SessionStart,
             match_query: source,
             input: &input,
             base_env,
-            executor: Executor::InRepl,
+            executor: Executor::InRepl {
+                tool_use_id: &tool_use_id,
+                hook_name: &name,
+            },
             abort,
             progress: None,
         },
@@ -166,19 +187,26 @@ pub async fn execute_setup_hooks(
     trigger: &str,
     base_env: Vec<(String, String)>,
     abort: Option<&crate::tool::AbortController>,
-) -> Vec<HookResult> {
+) -> Vec<AggregatedHookResult> {
     let input = lifecycle_base_input(None, None)
         .set("hook_event_name", "Setup")
         .set("trigger", trigger)
         .build();
-    execute_event(
+    // `executeHooks({hookInput, toolUseID: randomUUID(), matchQuery: trigger,
+    // …})` (`:3914-3921`).
+    let tool_use_id = uuid::Uuid::new_v4().to_string();
+    let name = hook_name(HookEvent::Setup, Some(trigger));
+    execute_hooks(
         config,
         EventExecution {
             event: HookEvent::Setup,
             match_query: trigger,
             input: &input,
             base_env,
-            executor: Executor::InRepl,
+            executor: Executor::InRepl {
+                tool_use_id: &tool_use_id,
+                hook_name: &name,
+            },
             abort,
             progress: None,
         },
@@ -247,6 +275,15 @@ pub async fn execute_stop_hooks(
             .set_optional("last_assistant_message", last_assistant_message)
             .build()
     };
+    // `executeHooks({hookInput, toolUseID: randomUUID(), signal, …})`
+    // (`:3688-3696`) passes no matchQuery, so `hookName` is the event even for
+    // SubagentStop, whose hooks still match on the agent type below.
+    //
+    // Seam: this returns the per-hook results, not `executeHooks`' yields,
+    // because `query/stop_hooks.rs` still aggregates them itself
+    // (docs/SESSION_START_HOOKS_CENSUS.md §2).
+    let tool_use_id = uuid::Uuid::new_v4().to_string();
+    let name = hook_name(event, None);
     execute_event(
         config,
         EventExecution {
@@ -258,7 +295,10 @@ pub async fn execute_stop_hooks(
             },
             input: &input,
             base_env,
-            executor: Executor::InRepl,
+            executor: Executor::InRepl {
+                tool_use_id: &tool_use_id,
+                hook_name: &name,
+            },
             abort,
             progress,
         },
@@ -457,9 +497,12 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
     // CC's `toolUseID`, which `executeHookCallback` types as a non-optional
     // `string` (`hooks.ts:4840-4856`). Old shape: `None` — an SDK callback hook
     // on Stop, SessionStart, Setup, StopFailure or Notification received `null`
-    // where CC guarantees an id. `Executor` decides the scope: one id for the
-    // whole batch here, a fresh one per callback hook below.
-    let batch_tool_use_id = uuid::Uuid::new_v4().to_string();
+    // where CC guarantees an id. `Executor` decides the scope: the builder's
+    // one id for the whole batch, or a fresh one per callback hook below.
+    let batch_tool_use_id = match executor {
+        Executor::InRepl { tool_use_id, .. } => tool_use_id.to_string(),
+        Executor::OutsideRepl => uuid::Uuid::new_v4().to_string(),
+    };
 
     // Maps to: CC `hooks.ts:2094-2116` — "Yield progress messages for each hook
     // before execution". The position is load-bearing: every matched hook is
@@ -487,25 +530,33 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
     let mut results = Vec::new();
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
-        let result = match &hook.hook {
-            crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                let tool_use_id = match executor {
-                    Executor::InRepl => batch_tool_use_id.clone(),
-                    Executor::OutsideRepl => uuid::Uuid::new_v4().to_string(),
-                };
-                let json =
-                    super::exec::exec_callback_hook(callback, &input_str, Some(tool_use_id)).await;
-                process_hook_json_output(&json, "callback")
-            }
+        let mut result = match &hook.hook {
+            crate::schemas::hooks::RegisteredHook::Callback(callback) => match executor {
+                Executor::InRepl { tool_use_id, .. } => {
+                    let json = super::exec::exec_callback_hook(
+                        callback,
+                        &input_str,
+                        Some(tool_use_id.to_string()),
+                    )
+                    .await;
+                    in_repl_callback_hook_result(event, tool_use_id, &json)
+                }
+                Executor::OutsideRepl => {
+                    let json = super::exec::exec_callback_hook(
+                        callback,
+                        &input_str,
+                        Some(uuid::Uuid::new_v4().to_string()),
+                    )
+                    .await;
+                    process_hook_json_output(&json, "callback")
+                }
+            },
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
+                let timeout = command.timeout_ms(TOOL_HOOK_EXECUTION_TIMEOUT_MS);
                 let start = Instant::now();
-                // Seam: CC combines `signal` with the per-hook timeout and
-                // passes it to `execCommandHook` (`:2196`, `:2453`), so an
-                // abort KILLS a running hook and reports it as `cancelled`
-                // (`:2473-2496`). This port stops starting further hooks
-                // instead; wiring the controller in without the `cancelled`
-                // outcome would report a killed hook as a non-blocking error.
+                // CC combines `signal` with the per-hook timeout and passes it
+                // to `execCommandHook` (`:2196`, `:2453`), so an abort kills a
+                // running hook, which reports as `cancelled` (`:2473-2497`).
                 let exec_result = exec_command_hook(
                     &command.command,
                     &input_str,
@@ -513,31 +564,58 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
                     base_env.clone(),
                     hook.plugin_root.as_deref(),
                     hook.plugin_id.as_deref(),
-                    None,
+                    abort,
                 )
                 .await;
 
-                let mut result = match parse_hook_output(&exec_result.stdout) {
-                    ParsedHookOutput::Json(json) => {
-                        process_hook_json_output(&json, &command.command)
+                match executor {
+                    Executor::InRepl {
+                        tool_use_id,
+                        hook_name,
+                    } => in_repl_command_hook_result(
+                        event,
+                        hook_name,
+                        tool_use_id,
+                        &command.command,
+                        &hook_display_text(&hook.hook),
+                        start.elapsed().as_millis() as u64,
+                        &exec_result,
+                    ),
+                    // Seam: not ported to `executeHooksOutsideREPL`'s own
+                    // result handling (`:3290-3380`).
+                    Executor::OutsideRepl => {
+                        let mut result = match parse_hook_output(&exec_result.stdout) {
+                            ParsedHookOutput::Json(json) => {
+                                process_hook_json_output(&json, &command.command)
+                            }
+                            ParsedHookOutput::PlainText(text) => HookResult {
+                                system_message: Some(text),
+                                ..Default::default()
+                            },
+                            ParsedHookOutput::ValidationError { error, .. } => HookResult {
+                                outcome: HookOutcome::NonBlockingError,
+                                system_message: Some(format!("Hook output error: {error}")),
+                                ..Default::default()
+                            },
+                            ParsedHookOutput::Empty => HookResult::default(),
+                        };
+                        attach_hook_execution_metadata(
+                            &mut result,
+                            &command.command,
+                            start,
+                            &exec_result,
+                        );
+                        result
                     }
-                    ParsedHookOutput::PlainText(text) => HookResult {
-                        system_message: Some(text),
-                        ..Default::default()
-                    },
-                    ParsedHookOutput::ValidationError { error, .. } => HookResult {
-                        outcome: HookOutcome::NonBlockingError,
-                        system_message: Some(format!("Hook output error: {error}")),
-                        ..Default::default()
-                    },
-                    ParsedHookOutput::Empty => HookResult::default(),
-                };
-                attach_hook_execution_metadata(&mut result, &command.command, start, &exec_result);
-                result
+                }
             }
         };
 
-        let should_stop = result.prevent_continuation || result.outcome == HookOutcome::Blocking;
+        // The outer loop's `matchingHooks.find(m => m.hook === result.hook)
+        // ?.hookSource` (`:2865`).
+        result.hook_source = hook.hook_source.clone();
+        // No early stop on a blocking or stopping result: CC starts every
+        // matched hook at once (`:2143`) and yields every result.
         results.push(result);
 
         if let Some(progress) = progress {
@@ -551,9 +629,6 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
             }
         }
 
-        if should_stop {
-            break;
-        }
         // CC's consumer checks the signal at the end of every iteration of its
         // `for await (const result of generator)` loop (`stopHooks.ts:283`).
         // CC's own hooks are already in flight by then (`:2143` maps them all
@@ -574,22 +649,428 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
     results
 }
 
+/// Maps to: CC `executeHooks` (`hooks.ts:1952-2930`) for the in-REPL family:
+/// [`execute_event`] runs the batch, and this is the loop that turns each
+/// settled hook into the values the generator yields (`:2744-2903`), in its
+/// order. The session hooks' `onHookSuccess` callback (`:2905-2927`) needs the
+/// app state of a `toolUseContext`, which the SessionStart and Setup builders
+/// do not pass (`:3884-3891`, `:3914-3921`), so it never runs for them.
+async fn execute_hooks(
+    config: &RegisteredHooks,
+    execution: EventExecution<'_>,
+) -> Vec<AggregatedHookResult> {
+    let Executor::InRepl {
+        tool_use_id,
+        hook_name,
+    } = execution.executor
+    else {
+        unreachable!("executeHooks is the in-REPL executor");
+    };
+    let hook_event = execution.event.as_str();
+    let mut yielded = Vec::new();
+    let mut permission_behavior: Option<PermissionBehavior> = None;
+    for result in execute_event(config, execution).await {
+        if result.prevent_continuation {
+            yielded.push(AggregatedHookResult {
+                prevent_continuation: true,
+                stop_reason: result.stop_reason.clone(),
+                ..Default::default()
+            });
+        }
+        if let Some(blocking_error) = result.blocking_error.clone() {
+            yielded.push(AggregatedHookResult {
+                blocking_error: Some(blocking_error),
+                ..Default::default()
+            });
+        }
+        if let Some(message) = result.message.clone() {
+            yielded.push(AggregatedHookResult {
+                message: Some(message),
+                ..Default::default()
+            });
+        }
+        // `:2769-2780` and below test the fields for JS truthiness, so an
+        // empty string yields nothing and whitespace does.
+        if let Some(content) = result
+            .system_message
+            .clone()
+            .filter(|content| !content.is_empty())
+        {
+            yielded.push(AggregatedHookResult {
+                message: Some(AttachmentMessage::new(Attachment::HookSystemMessage {
+                    content,
+                    hook_name: hook_name.to_string(),
+                    tool_use_id: tool_use_id.to_string(),
+                    hook_event: hook_event.to_string(),
+                })),
+                ..Default::default()
+            });
+        }
+        if let Some(context) = result
+            .additional_context
+            .clone()
+            .filter(|context| !context.is_empty())
+        {
+            yielded.push(AggregatedHookResult {
+                additional_contexts: Some(vec![context]),
+                ..Default::default()
+            });
+        }
+        if let Some(message) = result
+            .initial_user_message
+            .clone()
+            .filter(|message| !message.is_empty())
+        {
+            yielded.push(AggregatedHookResult {
+                initial_user_message: Some(message),
+                ..Default::default()
+            });
+        }
+        if let Some(paths) = result.watch_paths.clone().filter(|paths| !paths.is_empty()) {
+            yielded.push(AggregatedHookResult {
+                watch_paths: Some(paths),
+                ..Default::default()
+            });
+        }
+        if let Some(output) = result.updated_mcp_tool_output.clone().filter(is_truthy) {
+            yielded.push(AggregatedHookResult {
+                updated_mcp_tool_output: Some(output),
+                ..Default::default()
+            });
+        }
+        // `:2820-2866`: deny > ask > allow, accumulated across the batch.
+        match result.permission_behavior {
+            Some(PermissionBehavior::Deny) => permission_behavior = Some(PermissionBehavior::Deny),
+            Some(PermissionBehavior::Ask) => {
+                if permission_behavior != Some(PermissionBehavior::Deny) {
+                    permission_behavior = Some(PermissionBehavior::Ask);
+                }
+            }
+            Some(PermissionBehavior::Allow) => {
+                if permission_behavior.is_none() {
+                    permission_behavior = Some(PermissionBehavior::Allow);
+                }
+            }
+            Some(PermissionBehavior::Passthrough) | None => {}
+        }
+        if permission_behavior.is_some() {
+            yielded.push(AggregatedHookResult {
+                permission_behavior,
+                hook_permission_decision_reason: result.hook_permission_decision_reason.clone(),
+                hook_source: result.hook_source.clone(),
+                updated_input: result.updated_input.clone().filter(|_| {
+                    matches!(
+                        result.permission_behavior,
+                        Some(PermissionBehavior::Allow | PermissionBehavior::Ask)
+                    )
+                }),
+                ..Default::default()
+            });
+        }
+        if result.updated_input.is_some() && result.permission_behavior.is_none() {
+            yielded.push(AggregatedHookResult {
+                updated_input: result.updated_input.clone(),
+                ..Default::default()
+            });
+        }
+        if let Some(permission_request_result) = result.permission_request_result.clone() {
+            yielded.push(AggregatedHookResult {
+                permission_request_result: Some(permission_request_result),
+                ..Default::default()
+            });
+        }
+        if result.retry == Some(true) {
+            yielded.push(AggregatedHookResult {
+                retry: Some(true),
+                ..Default::default()
+            });
+        }
+        if let Some(response) = result.elicitation_response.clone() {
+            yielded.push(AggregatedHookResult {
+                elicitation_response: Some(response),
+                ..Default::default()
+            });
+        }
+        if let Some(response) = result.elicitation_result_response.clone() {
+            yielded.push(AggregatedHookResult {
+                elicitation_result_response: Some(response),
+                ..Default::default()
+            });
+        }
+    }
+    yielded
+}
+
+/// CC `executeHooks`'s `hookName` (`hooks.ts:1987`): the event, followed by
+/// the builder's matchQuery after a colon when that is truthy.
+fn hook_name(event: HookEvent, match_query: Option<&str>) -> String {
+    match match_query.filter(|query| !query.is_empty()) {
+        Some(query) => format!("{}:{query}", event.as_str()),
+        None => event.as_str().to_string(),
+    }
+}
+
+/// Maps to: CC `getHookDisplayText` (`utils/hooks/hooksSettings.ts:68-90`)
+/// over the two registered hook arms: a truthy `statusMessage`, else the
+/// command; `'callback'` for a callback.
+fn hook_display_text(hook: &crate::schemas::hooks::RegisteredHook) -> String {
+    match hook {
+        crate::schemas::hooks::RegisteredHook::Command(command) => command
+            .status
+            .clone()
+            .filter(|status| !status.is_empty())
+            .unwrap_or_else(|| command.command.clone()),
+        crate::schemas::hooks::RegisteredHook::Callback(_) => "callback".to_string(),
+    }
+}
+
+/// JS truthiness of a JSON value (ECMAScript `ToBoolean`).
+fn is_truthy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(value) => *value,
+        serde_json::Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
+    }
+}
+
+/// One command hook's result in the in-REPL family, once `execCommandHook`
+/// has returned.
+///
+/// Maps to: CC `executeHooks`' command branch (`hooks.ts:2446-2729`):
+/// cancelled, JSON that fails validation, JSON (async, mismatched event,
+/// processed), and plain text by exit code. `command` is the configured
+/// command (CC `hook.command`, the exit-2 blocking error's); `display_text` is
+/// CC's `hookCommand`, `getHookDisplayText(hook)` (`:2201`), which the
+/// messages carry. The port-side `command`/`duration_ms`/`stdout`/`stderr`
+/// fields stay set for the Stop summary.
+fn in_repl_command_hook_result(
+    event: HookEvent,
+    hook_name: &str,
+    tool_use_id: &str,
+    command: &str,
+    display_text: &str,
+    duration_ms: u64,
+    exec_result: &CommandExecResult,
+) -> HookResult {
+    use crate::utils::string_utils::JsTrim;
+    let hook_event = event.as_str();
+    let mut result = HookResult {
+        command: Some(command.to_string()),
+        duration_ms: Some(duration_ms),
+        stdout: Some(exec_result.stdout.clone()),
+        stderr: Some(exec_result.stderr.clone()),
+        ..Default::default()
+    };
+    let non_blocking_error = |stderr: String, stdout: String, exit_code: i64| {
+        AttachmentMessage::new(Attachment::HookNonBlockingError {
+            hook_name: hook_name.to_string(),
+            stderr,
+            stdout,
+            exit_code,
+            tool_use_id: tool_use_id.to_string(),
+            hook_event: hook_event.to_string(),
+            command: Some(display_text.to_string()),
+            duration_ms: Some(duration_ms),
+        })
+    };
+    let success = |content: String| {
+        AttachmentMessage::new(Attachment::HookSuccess {
+            content,
+            hook_name: hook_name.to_string(),
+            tool_use_id: tool_use_id.to_string(),
+            hook_event: hook_event.to_string(),
+            stdout: Some(exec_result.stdout.clone()),
+            stderr: Some(exec_result.stderr.clone()),
+            exit_code: Some(i64::from(exec_result.status)),
+            command: Some(display_text.to_string()),
+            duration_ms: Some(duration_ms),
+        })
+    };
+
+    // `:2473-2497`.
+    if exec_result.aborted {
+        result.outcome = HookOutcome::Cancelled;
+        result.message = Some(AttachmentMessage::new(Attachment::HookCancelled {
+            hook_name: hook_name.to_string(),
+            tool_use_id: tool_use_id.to_string(),
+            hook_event: hook_event.to_string(),
+            command: Some(display_text.to_string()),
+            duration_ms: Some(duration_ms),
+        }));
+        return result;
+    }
+
+    match parse_hook_output(&exec_result.stdout) {
+        // `:2504-2530`.
+        ParsedHookOutput::ValidationError { error, .. } => {
+            result.outcome = HookOutcome::NonBlockingError;
+            result.message = Some(non_blocking_error(
+                format!("JSON validation failed: {error}"),
+                exec_result.stdout.clone(),
+                1,
+            ));
+            result
+        }
+        ParsedHookOutput::Json(json) => {
+            // `:2534-2541`: an async response was backgrounded already.
+            if json.is_async == Some(true) {
+                return result;
+            }
+            // `processHookJSONOutput` throws on a mismatched event name
+            // (`:582-590`), which the branch's catch turns into a
+            // non-blocking error (`:2698-2729`).
+            if let Some(got) = json.hook_specific_output.as_ref().and_then(|specific| {
+                let got = specific.hook_event_name.as_deref().unwrap_or("undefined");
+                (got != hook_event).then(|| got.to_string())
+            }) {
+                let full_stdout =
+                    serde_json::from_str::<serde_json::Value>(exec_result.stdout.js_trim())
+                        .ok()
+                        .and_then(|value| {
+                            crate::utils::zod::safe_parse(
+                                crate::types::hooks::hook_json_output_schema(),
+                                &value,
+                            )
+                            .ok()
+                        })
+                        .map(|validated| {
+                            crate::utils::slow_operations::json_stringify(&validated, 2)
+                        })
+                        .unwrap_or_default();
+                result.outcome = HookOutcome::NonBlockingError;
+                result.message = Some(non_blocking_error(
+                    format!(
+                        "Failed to run: Hook returned incorrect event name: expected '{hook_event}' but got '{got}'. Full stdout: {full_stdout}"
+                    ),
+                    String::new(),
+                    1,
+                ));
+                return result;
+            }
+            // `:2543-2614`: the processed fields and their message; the
+            // outcome is `success` whatever the exit code. (`:2557-2597`'s
+            // plain-text arm cannot run: `parseHookOutput` returns no plain
+            // text with valid JSON.)
+            let processed = process_hook_json_output(&json, display_text);
+            let message = match &processed.blocking_error {
+                // `processHookJSONOutput` `:710-735`.
+                Some(blocking_error) => AttachmentMessage::new(Attachment::HookBlockingError {
+                    blocking_error: blocking_error.clone(),
+                    hook_name: hook_name.to_string(),
+                    tool_use_id: tool_use_id.to_string(),
+                    hook_event: hook_event.to_string(),
+                }),
+                None => success(String::new()),
+            };
+            HookResult {
+                message: Some(message),
+                outcome: HookOutcome::Success,
+                command: result.command,
+                duration_ms: result.duration_ms,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                ..processed
+            }
+        }
+        // `:2616-2696`: anything that is not JSON, the empty output included.
+        ParsedHookOutput::PlainText(_) | ParsedHookOutput::Empty => {
+            match exec_result.status {
+                0 => {
+                    result.message = Some(success(exec_result.stdout.js_trim().to_string()));
+                }
+                2 => {
+                    result.outcome = HookOutcome::Blocking;
+                    result.blocking_error = Some(HookBlockingError {
+                        blocking_error: format!(
+                            "[{command}]: {}",
+                            if exec_result.stderr.is_empty() {
+                                "No stderr output"
+                            } else {
+                                &exec_result.stderr
+                            }
+                        ),
+                        command: command.to_string(),
+                    });
+                }
+                status => {
+                    let stderr = exec_result.stderr.js_trim();
+                    result.outcome = HookOutcome::NonBlockingError;
+                    result.message = Some(non_blocking_error(
+                        format!(
+                            "Failed with non-blocking status code: {}",
+                            if stderr.is_empty() {
+                                "No stderr output"
+                            } else {
+                                stderr
+                            }
+                        ),
+                        exec_result.stdout.clone(),
+                        i64::from(status),
+                    ));
+                }
+            }
+            result
+        }
+    }
+}
+
+/// One callback hook's result in the in-REPL family.
+///
+/// Maps to: CC `executeHookCallback` (`hooks.ts:4840-4895`): an async
+/// response is a bare success; otherwise `processHookJSONOutput` with
+/// `command: 'callback'`, `hookName: `${hookEvent}:Callback`` and no
+/// stdout/stderr/exit code. Seam: CC lets a mismatched event name throw out of
+/// the whole batch; the port applies the fields as before.
+fn in_repl_callback_hook_result(
+    event: HookEvent,
+    tool_use_id: &str,
+    json: &HookJsonOutput,
+) -> HookResult {
+    if json.is_async == Some(true) {
+        return HookResult::default();
+    }
+    let hook_name = format!("{}:Callback", event.as_str());
+    let processed = process_hook_json_output(json, "callback");
+    let message = match &processed.blocking_error {
+        Some(blocking_error) => AttachmentMessage::new(Attachment::HookBlockingError {
+            blocking_error: blocking_error.clone(),
+            hook_name,
+            tool_use_id: tool_use_id.to_string(),
+            hook_event: event.as_str().to_string(),
+        }),
+        None => AttachmentMessage::new(Attachment::HookSuccess {
+            content: String::new(),
+            hook_name,
+            tool_use_id: tool_use_id.to_string(),
+            hook_event: event.as_str().to_string(),
+            stdout: None,
+            stderr: None,
+            exit_code: None,
+            command: Some("callback".to_string()),
+            duration_ms: None,
+        }),
+    };
+    HookResult {
+        message: Some(message),
+        outcome: HookOutcome::Success,
+        ..processed
+    }
+}
+
 /// The `command` and `statusMessage` fields of a progress message.
 ///
-/// Maps to: CC `hooks.ts:2103-2108`. Deviation: CC's `command` is
-/// `getHookDisplayText(hook)`, which returns the status message when one is set
-/// (`utils/hooks/hooksSettings.ts:72-73`) and `'callback'` for callback hooks
-/// (`:85-86`); the port sends the raw command and lets the consumer prefer the
-/// status message (`repl.rs#stop_hook_spinner_suffix`), which renders the same.
+/// Maps to: CC `hooks.ts:2103-2108`: `command` is `getHookDisplayText(hook)`
+/// ([`hook_display_text`]), the same text the hook's messages carry, which is
+/// what `stopHooks.ts:240-251` matches a duration to its hook by.
 fn hook_progress_text(hook: &crate::schemas::hooks::RegisteredHook) -> (String, Option<String>) {
-    match hook {
-        crate::schemas::hooks::RegisteredHook::Command(command) => {
-            (command.command.clone(), command.status.clone())
-        }
-        // `statusMessage` is a command-hook field; callbacks have no command
-        // string (CC `hooks.ts:4885` `command: 'callback'`).
-        crate::schemas::hooks::RegisteredHook::Callback(_) => ("callback".to_string(), None),
-    }
+    let status_message = match hook {
+        crate::schemas::hooks::RegisteredHook::Command(command) => command.status.clone(),
+        // `statusMessage` is a command-hook field.
+        crate::schemas::hooks::RegisteredHook::Callback(_) => None,
+    };
+    (hook_display_text(hook), status_message)
 }
 
 fn attach_hook_execution_metadata(
@@ -691,6 +1172,326 @@ mod tests {
         assert!(stdout.contains("Elicitation response for server"));
     }
 
+    /// One SessionStart('startup') batch of the given command hooks.
+    async fn session_start_batch(hooks: serde_json::Value) -> Vec<AggregatedHookResult> {
+        let config: HooksConfig = serde_json::from_value(serde_json::json!({
+            "SessionStart": [{"matcher": "startup", "hooks": hooks}]
+        }))
+        .unwrap();
+        execute_session_start_hooks(
+            &registered_config(&config),
+            "startup",
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+    }
+
+    /// What a batch yielded, one line per value.
+    fn yielded_shape(results: &[AggregatedHookResult]) -> Vec<String> {
+        results
+            .iter()
+            .map(|result| {
+                if let Some(message) = &result.message {
+                    return match &message.attachment {
+                        Attachment::HookSuccess {
+                            content,
+                            hook_name,
+                            exit_code,
+                            command,
+                            ..
+                        } => format!("success {content:?} {hook_name} {exit_code:?} {command:?}"),
+                        Attachment::HookNonBlockingError {
+                            stderr,
+                            stdout,
+                            exit_code,
+                            ..
+                        } => format!("non_blocking_error {stderr:?} {stdout:?} {exit_code}"),
+                        Attachment::HookCancelled { command, .. } => {
+                            format!("cancelled {command:?}")
+                        }
+                        Attachment::HookBlockingError { blocking_error, .. } => {
+                            format!("blocking_error_message {:?}", blocking_error.blocking_error)
+                        }
+                        Attachment::HookSystemMessage {
+                            content, hook_name, ..
+                        } => format!("system_message {content:?} {hook_name}"),
+                        other => format!("message {}", other.wire_type()),
+                    };
+                }
+                if result.prevent_continuation {
+                    return format!("prevent_continuation {:?}", result.stop_reason);
+                }
+                if let Some(blocking_error) = &result.blocking_error {
+                    return format!("blocking_error {:?}", blocking_error.blocking_error);
+                }
+                if let Some(contexts) = &result.additional_contexts {
+                    return format!("additional_contexts {contexts:?}");
+                }
+                if let Some(behavior) = result.permission_behavior {
+                    return format!("permission {behavior:?}");
+                }
+                format!("{result:?}")
+            })
+            .collect()
+    }
+
+    /// Maps to: CC `executeHooks`' command branch (`hooks.ts:2446-2729`),
+    /// one hook at a time: plain text by exit code, the empty output, an
+    /// async response, the display text a status message replaces, and
+    /// valid JSON (its `hook_success` with empty content and the outer
+    /// loop's `hook_system_message` named `SessionStart:startup`).
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn command_hook_results_match_official_execute_hooks() {
+        let _trust = SessionTrustGuard::accepted();
+        let cases: Vec<(serde_json::Value, Vec<&str>)> = vec![
+            (
+                serde_json::json!({"command": "printf '  plain \\n'", "timeout": 5}),
+                vec![
+                    r#"success "plain" SessionStart:startup Some(0) Some("printf '  plain \\n'")"#,
+                ],
+            ),
+            (
+                serde_json::json!({"command": "true", "timeout": 5}),
+                vec![r#"success "" SessionStart:startup Some(0) Some("true")"#],
+            ),
+            (
+                serde_json::json!({"command": "printf 'nope\\n' >&2; exit 2", "timeout": 5}),
+                vec![r#"blocking_error "[printf 'nope\\n' >&2; exit 2]: nope\n""#],
+            ),
+            (
+                serde_json::json!({"command": "exit 2", "timeout": 5}),
+                vec![r#"blocking_error "[exit 2]: No stderr output""#],
+            ),
+            (
+                serde_json::json!({"command": "printf out; printf ' bad \\n' >&2; exit 1", "timeout": 5}),
+                vec![r#"non_blocking_error "Failed with non-blocking status code: bad" "out" 1"#],
+            ),
+            (
+                serde_json::json!({"command": "exit 3", "timeout": 5}),
+                vec![
+                    r#"non_blocking_error "Failed with non-blocking status code: No stderr output" "" 3"#,
+                ],
+            ),
+            (
+                serde_json::json!({"command": "printf '%s' '{\"async\":true}'", "timeout": 5}),
+                vec![],
+            ),
+            // JSON output is a success whatever the exit code, 2 included
+            // (`:2543-2614`): only plain text follows the exit-code rules.
+            (
+                serde_json::json!({"command": "printf '{}'; exit 1", "timeout": 5}),
+                vec![r#"success "" SessionStart:startup Some(1) Some("printf '{}'; exit 1")"#],
+            ),
+            (
+                serde_json::json!({"command": "printf '{}'; exit 2", "timeout": 5}),
+                vec![r#"success "" SessionStart:startup Some(2) Some("printf '{}'; exit 2")"#],
+            ),
+            (
+                serde_json::json!({"command": "true", "statusMessage": "Checking", "timeout": 5}),
+                vec![r#"success "" SessionStart:startup Some(0) Some("Checking")"#],
+            ),
+            (
+                serde_json::json!({
+                    "command": "printf '%s' '{\"systemMessage\":\"note\"}'",
+                    "statusMessage": "Noting",
+                    "timeout": 5
+                }),
+                vec![
+                    r#"success "" SessionStart:startup Some(0) Some("Noting")"#,
+                    r#"system_message "note" SessionStart:startup"#,
+                ],
+            ),
+            (
+                serde_json::json!({
+                    "command": "printf '%s' '{\"decision\":\"block\",\"reason\":\"stop here\"}'",
+                    "statusMessage": "Guard",
+                    "timeout": 5
+                }),
+                vec![
+                    r#"blocking_error "stop here""#,
+                    r#"blocking_error_message "stop here""#,
+                    "permission Deny",
+                ],
+            ),
+        ];
+        for (hook, expected) in cases {
+            let results = session_start_batch(serde_json::json!([hook.clone()])).await;
+            assert_eq!(yielded_shape(&results), expected, "hook {hook}");
+        }
+    }
+
+    /// The two JSON failures CC reports as `hook_non_blocking_error` with
+    /// exit code 1: output that fails the schema (`:2504-2530`), and output
+    /// for another event, which `processHookJSONOutput` throws on (`:582-590`)
+    /// before applying any field, caught at `:2698-2729`.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn json_failures_are_non_blocking_errors_like_official() {
+        let _trust = SessionTrustGuard::accepted();
+        let invalid = session_start_batch(serde_json::json!([{
+            "command": "printf '%s' '{\"continue\":\"no\"}'",
+            "timeout": 5
+        }]))
+        .await;
+        assert!(
+            matches!(
+                invalid.as_slice(),
+                [AggregatedHookResult { message: Some(message), .. }] if matches!(
+                    &message.attachment,
+                    Attachment::HookNonBlockingError { stderr, stdout, exit_code: 1, .. }
+                        if stderr.starts_with("JSON validation failed: Hook JSON output validation failed:")
+                            && stdout == r#"{"continue":"no"}"#
+                )
+            ),
+            "{invalid:?}"
+        );
+
+        // Keys out of schema order plus one the schema does not know: CC
+        // prints the zod-validated object, in schema order and stripped
+        // (Node and Bun agree), not the hook's own text.
+        let mismatched = session_start_batch(serde_json::json!([{
+            "command": "printf '%s' '{\"hookSpecificOutput\":{\"additionalContext\":\"leaked\",\"hookEventName\":\"UserPromptSubmit\",\"extra\":1},\"systemMessage\":\"s\",\"continue\":true}'",
+            "timeout": 5
+        }]))
+        .await;
+        assert!(
+            matches!(
+                mismatched.as_slice(),
+                [AggregatedHookResult { message: Some(message), .. }] if matches!(
+                    &message.attachment,
+                    Attachment::HookNonBlockingError { stderr, stdout, exit_code: 1, .. }
+                        if stderr == "Failed to run: Hook returned incorrect event name: expected 'SessionStart' but got 'UserPromptSubmit'. Full stdout: {\n  \"continue\": true,\n  \"systemMessage\": \"s\",\n  \"hookSpecificOutput\": {\n    \"hookEventName\": \"UserPromptSubmit\",\n    \"additionalContext\": \"leaked\"\n  }\n}"
+                            && stdout.is_empty()
+                )
+            ),
+            "{mismatched:?}"
+        );
+    }
+
+    /// `:2473-2497`: a hook its timeout kills is `hook_cancelled`.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_timed_out_hook_is_cancelled_like_official() {
+        let _trust = SessionTrustGuard::accepted();
+        let results = session_start_batch(serde_json::json!([{
+            "command": "sleep 30",
+            "statusMessage": "Waiting",
+            "timeout": 0.1
+        }]))
+        .await;
+        assert_eq!(yielded_shape(&results), [r#"cancelled Some("Waiting")"#]);
+    }
+
+    /// CC starts every matched hook at once (`:2143`), so a blocking hook does
+    /// not keep the next one from running; the outer loop tests the text
+    /// fields for JS truthiness (`:2769-2790`), so an empty `systemMessage`
+    /// or `additionalContext` yields nothing and whitespace does.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn every_hook_runs_and_the_outer_loop_tests_truthiness_like_official() {
+        let _trust = SessionTrustGuard::accepted();
+        // A stopping hook does not stop the batch either (the old loop broke
+        // on `prevent_continuation` and on blocking).
+        let stopped = session_start_batch(serde_json::json!([
+            {"command": "printf '%s' '{\"continue\":false,\"stopReason\":\"halt\"}'", "timeout": 5},
+            {"command": "printf after", "timeout": 5}
+        ]))
+        .await;
+        let stopped = yielded_shape(&stopped);
+        assert_eq!(stopped.len(), 3, "{stopped:#?}");
+        assert_eq!(stopped[0], r#"prevent_continuation Some("halt")"#);
+        assert!(
+            stopped[1].starts_with(r#"success "" SessionStart:startup"#),
+            "{stopped:#?}"
+        );
+        assert!(
+            stopped[2].starts_with(r#"success "after" SessionStart:startup"#),
+            "{stopped:#?}"
+        );
+
+        let results = session_start_batch(serde_json::json!([
+            {"command": "exit 2", "timeout": 5},
+            {
+                "command": "printf '%s' '{\"systemMessage\":\"\",\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"\"}}'",
+                "timeout": 5
+            },
+            {
+                "command": "printf '%s' '{\"systemMessage\":\" \",\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\" \"}}'",
+                "timeout": 5
+            }
+        ]))
+        .await;
+        let shape = yielded_shape(&results);
+        assert_eq!(shape.len(), 5, "{shape:#?}");
+        assert_eq!(shape[0], r#"blocking_error "[exit 2]: No stderr output""#);
+        assert!(
+            shape[1].starts_with(r#"success "" SessionStart:startup"#),
+            "{shape:#?}"
+        );
+        assert!(
+            shape[2].starts_with(r#"success "" SessionStart:startup"#),
+            "{shape:#?}"
+        );
+        assert_eq!(shape[3], r#"system_message " " SessionStart:startup"#);
+        assert_eq!(shape[4], r#"additional_contexts [" "]"#);
+    }
+
+    /// `executeHookCallback` (`:4840-4895`) names a callback's message
+    /// `${hookEvent}:Callback` with command `callback`, and the outer loop
+    /// accumulates permission behavior across the batch, deny over allow
+    /// (`:2820-2866`).
+    #[tokio::test]
+    async fn callback_results_and_permission_precedence_match_official() {
+        let _trust = SessionTrustGuard::accepted();
+        let callback = |output: serde_json::Value| {
+            crate::schemas::hooks::RegisteredHook::Callback(crate::schemas::hooks::HookCallback {
+                callback: std::sync::Arc::new(move |_input: serde_json::Value, _tool_use_id| {
+                    let output = output.clone();
+                    Box::pin(async move { output })
+                }),
+                timeout: Some(5),
+            })
+        };
+        let config: RegisteredHooks = [(
+            HookEvent::SessionStart.as_str().to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: Some("startup".to_string()),
+                hooks: vec![
+                    callback(serde_json::json!({"decision": "approve"})),
+                    callback(serde_json::json!({"decision": "block", "reason": "no"})),
+                    callback(serde_json::json!({"decision": "approve"})),
+                ],
+                plugin_root: None,
+                plugin_name: None,
+                plugin_id: None,
+            }],
+        )]
+        .into_iter()
+        .collect();
+
+        let results =
+            execute_session_start_hooks(&config, "startup", None, None, None, Vec::new(), None)
+                .await;
+
+        assert_eq!(
+            yielded_shape(&results),
+            [
+                r#"success "" SessionStart:Callback None Some("callback")"#,
+                "permission Allow",
+                r#"blocking_error "no""#,
+                r#"blocking_error_message "no""#,
+                "permission Deny",
+                r#"success "" SessionStart:Callback None Some("callback")"#,
+                "permission Deny",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn execute_session_start_hooks_sends_official_resume_input_shape() {
         let _trust = SessionTrustGuard::accepted();
@@ -714,8 +1515,20 @@ mod tests {
         )
         .await;
 
+        // The `cat` hook echoes its input; the hook's one message carries it.
         assert_eq!(results.len(), 1);
-        let stdout = results[0].stdout.as_deref().unwrap_or_default();
+        let stdout = match results[0]
+            .message
+            .as_ref()
+            .map(|message| &message.attachment)
+        {
+            Some(Attachment::HookSuccess {
+                stdout: Some(stdout),
+                ..
+            })
+            | Some(Attachment::HookNonBlockingError { stdout, .. }) => stdout.clone(),
+            other => panic!("unexpected hook message {other:?}"),
+        };
         assert!(stdout.contains("\"hook_event_name\":\"SessionStart\""));
         assert!(stdout.contains("\"source\":\"resume\""));
         assert!(stdout.contains("\"session_id\":\"target-session\""));

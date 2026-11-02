@@ -463,6 +463,33 @@ impl<H> Default for HookResult<H> {
     }
 }
 
+/// One value `executeHooks` yields after a hook settles.
+///
+/// Maps to: CC `utils/hooks.ts:359-376`, the `AggregatedHookResult` that file
+/// declares locally (as with [`HookResult`], not the SDK-facing
+/// `types/hooks.ts:277` one). The outer loop (`:2744-2895`) yields one value
+/// per field a hook result carries, so each value usually sets one field;
+/// see `lifecycle::execute_hooks`.
+#[derive(Debug, Clone, Default)]
+pub struct AggregatedHookResult {
+    pub message: Option<crate::types::message::HookResultMessage>,
+    pub blocking_error: Option<HookBlockingError>,
+    pub prevent_continuation: bool,
+    pub stop_reason: Option<String>,
+    pub hook_permission_decision_reason: Option<String>,
+    pub hook_source: Option<String>,
+    pub permission_behavior: Option<PermissionBehavior>,
+    pub additional_contexts: Option<Vec<String>>,
+    pub initial_user_message: Option<String>,
+    pub updated_input: Option<serde_json::Value>,
+    pub updated_mcp_tool_output: Option<serde_json::Value>,
+    pub permission_request_result: Option<crate::types::hooks::PermissionRequestResult>,
+    pub watch_paths: Option<Vec<String>>,
+    pub elicitation_response: Option<HookElicitationResponse>,
+    pub elicitation_result_response: Option<HookElicitationResponse>,
+    pub retry: Option<bool>,
+}
+
 /// Blocking error from a hook.
 /// Maps to: CC `utils/hooks.ts:330-333` `HookBlockingError { blockingError:
 /// string; command: string }`. Serde mirrors the wire object CC embeds as the

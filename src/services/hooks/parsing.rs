@@ -75,7 +75,10 @@ pub struct HookSpecificOutput {
 /// If stdout doesn't start with '{', treat as plain text system message.
 /// Otherwise parse as JSON and validate.
 pub fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
-    let trimmed = stdout.trim();
+    use crate::utils::string_utils::JsTrim;
+    // CC `stdout.trim()` (`:404`): JS whitespace, U+FEFF included, so output
+    // that opens with a byte-order mark is still JSON.
+    let trimmed = stdout.js_trim();
     if trimmed.is_empty() {
         return ParsedHookOutput::Empty;
     }

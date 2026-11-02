@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use crate::services::hooks::HookResult;
+use crate::services::hooks::AggregatedHookResult;
 use crate::types::message::{Attachment, AttachmentMessage, HookResultMessage};
 
 static PENDING_INITIAL_USER_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
@@ -23,35 +23,30 @@ fn set_pending_initial_user_message(message: Option<String>) {
     }
 }
 
-fn hook_result_messages(results: &[HookResult]) -> Vec<HookResultMessage> {
+/// Maps to: CC `processSessionStartHooks`' loop over `executeSessionStartHooks`
+/// (`sessionStart.ts:132-172`): each yielded message in order — the per-hook
+/// `hook_success`/`hook_non_blocking_error`/`hook_cancelled`/
+/// `hook_blocking_error` and the `hook_system_message`s — then one
+/// `hook_additional_context` for all the contexts. A blocking error is
+/// ignored, as there.
+fn hook_result_messages(results: &[AggregatedHookResult]) -> Vec<HookResultMessage> {
     let mut messages = Vec::new();
     let mut additional_contexts = Vec::new();
     let mut watch_paths = Vec::new();
 
     for result in results {
-        if let Some(content) = result
-            .system_message
-            .as_ref()
-            .filter(|content| !content.trim().is_empty())
-        {
-            messages.push(AttachmentMessage::new(Attachment::HookSystemMessage {
-                content: content.clone(),
-                hook_name: "SessionStart".to_string(),
-                tool_use_id: "SessionStart".to_string(),
-                hook_event: "SessionStart".to_string(),
-            }));
+        if let Some(message) = &result.message {
+            messages.push(message.clone());
         }
-        if let Some(context) = result
-            .additional_context
-            .as_ref()
-            .filter(|context| !context.trim().is_empty())
-        {
-            additional_contexts.push(context.clone());
+        if let Some(contexts) = &result.additional_contexts {
+            additional_contexts.extend(contexts.iter().cloned());
         }
         if let Some(initial_user_message) = result.initial_user_message.clone() {
             set_pending_initial_user_message(Some(initial_user_message));
         }
-        watch_paths.extend(result.watch_paths.clone().unwrap_or_default());
+        if let Some(paths) = &result.watch_paths {
+            watch_paths.extend(paths.iter().cloned());
+        }
     }
 
     if !watch_paths.is_empty() {
@@ -128,26 +123,41 @@ pub fn process_session_start_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::hooks::{HookOutcome, HookResult};
     use crate::types::message::{Message, RenderableMessageKind, UserContent};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
+    fn system_message(content: &str) -> AggregatedHookResult {
+        AggregatedHookResult {
+            message: Some(AttachmentMessage::new(Attachment::HookSystemMessage {
+                content: content.to_string(),
+                hook_name: "SessionStart:startup".to_string(),
+                tool_use_id: "batch".to_string(),
+                hook_event: "SessionStart".to_string(),
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn context(content: &str) -> AggregatedHookResult {
+        AggregatedHookResult {
+            additional_contexts: Some(vec![content.to_string()]),
+            ..Default::default()
+        }
+    }
+
+    /// CC `sessionStart.ts:132-172`: the yielded messages in order, then the
+    /// contexts as one attachment; the initial user message is set aside.
     #[test]
     fn process_session_start_hook_results_collects_messages_and_context() {
         set_pending_initial_user_message(None);
         let results = vec![
-            HookResult {
-                outcome: HookOutcome::Success,
-                system_message: Some("hello from hook".into()),
-                additional_context: Some("ctx-a".into()),
-                initial_user_message: Some("auto prompt".into()),
+            system_message("hello from hook"),
+            context("ctx-a"),
+            AggregatedHookResult {
+                initial_user_message: Some("auto prompt".to_string()),
                 ..Default::default()
             },
-            HookResult {
-                outcome: HookOutcome::Success,
-                additional_context: Some("ctx-b".into()),
-                ..Default::default()
-            },
+            context("ctx-b"),
         ];
         let hook_messages = hook_result_messages(&results);
         assert_eq!(hook_messages.len(), 2);
@@ -161,6 +171,99 @@ mod tests {
         ));
         assert_eq!(take_initial_user_message().as_deref(), Some("auto prompt"));
         assert!(take_initial_user_message().is_none());
+    }
+
+    /// The original gap: a hook that prints plain text gets CC's
+    /// `hook_success` (`hooks.ts:2616-2646`), which reaches the model as
+    /// `<hookName> hook success: <stdout>` (`messages.ts:4099-4116`) and does
+    /// not render; a JSON hook's `systemMessage` and `additionalContext` are
+    /// yielded by the outer loop under the same hookName and batch id.
+    #[cfg(not(windows))]
+    #[test]
+    fn session_start_plain_output_reaches_the_model_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson {
+                hooks: Some(serde_json::json!({
+                    "SessionStart": [{"matcher": "startup", "hooks": [
+                        {"type": "command", "command": "printf '  plain context \\n'", "timeout": 5},
+                        {
+                            "type": "command",
+                            "command": r#"printf '%s' '{"systemMessage":"note","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"json context"}}'"#,
+                            "timeout": 5
+                        }
+                    ]}]
+                })),
+                ..Default::default()
+            },
+            None,
+            false,
+        );
+
+        let hook_messages = process_session_start_hooks("startup", None, None, None);
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+
+        let kinds = hook_messages
+            .iter()
+            .map(|message| message.attachment_type())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                "hook_success",
+                "hook_success",
+                "hook_system_message",
+                "hook_additional_context"
+            ]
+        );
+        assert!(matches!(
+            &hook_messages[0].attachment,
+            Attachment::HookSuccess { content, hook_name, .. }
+                if content == "plain context" && hook_name == "SessionStart:startup"
+        ));
+        let batch_ids = hook_messages[..3]
+            .iter()
+            .map(|message| match &message.attachment {
+                Attachment::HookSuccess { tool_use_id, .. }
+                | Attachment::HookSystemMessage { tool_use_id, .. } => tool_use_id.clone(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(batch_ids.len(), 1, "one toolUseID per batch");
+        assert!(uuid::Uuid::parse_str(batch_ids.iter().next().unwrap()).is_ok());
+        assert!(matches!(
+            &hook_messages[2].attachment,
+            Attachment::HookSystemMessage { content, hook_name, .. }
+                if content == "note" && hook_name == "SessionStart:startup"
+        ));
+
+        let messages = hook_messages
+            .into_iter()
+            .map(Message::Attachment)
+            .collect::<Vec<_>>();
+        let rendered = crate::utils::messages::normalize_messages(&messages)
+            .into_iter()
+            .filter(|row| {
+                !crate::components::messages::null_rendering_attachments::is_null_rendering_attachment(row)
+            })
+            .count();
+        assert_eq!(rendered, 1, "only the system message renders");
+        let for_api = format!(
+            "{:?}",
+            crate::utils::messages::normalize_messages_for_api(messages)
+        );
+        assert!(
+            for_api.contains("SessionStart:startup hook success: plain context"),
+            "{for_api}"
+        );
+        assert!(
+            for_api.contains("SessionStart hook additional context: json context"),
+            "{for_api}"
+        );
+        assert!(!for_api.contains("note"), "{for_api}");
     }
 
     #[test]
@@ -227,7 +330,7 @@ mod tests {
             process_session_start_hooks("resume", Some("plugin-resume-session"), None, None);
         assert!(messages.iter().any(|message| matches!(
             &message.attachment,
-            Attachment::HookSystemMessage { content, .. } if content.contains("plugin-session-start")
+            Attachment::HookSuccess { content, .. } if content == "plugin-session-start"
         )));
 
         crate::bootstrap::state::set_inline_plugins(previous_inline);
@@ -290,16 +393,8 @@ mod tests {
     /// system message.
     #[test]
     fn session_start_messages_render_and_reach_the_model_as_attachments() {
-        let hook_messages = hook_result_messages(&[
-            HookResult {
-                system_message: Some("resume system".to_string()),
-                ..HookResult::default()
-            },
-            HookResult {
-                additional_context: Some("resume context".to_string()),
-                ..HookResult::default()
-            },
-        ]);
+        let hook_messages =
+            hook_result_messages(&[system_message("resume system"), context("resume context")]);
         let messages = hook_messages
             .into_iter()
             .map(Message::Attachment)
