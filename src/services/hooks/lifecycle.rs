@@ -98,12 +98,12 @@ struct EventExecution<'a> {
 
 /// The `...createBaseHookInput(...)` spread every lifecycle builder opens with.
 ///
-/// Seam: CC's `agentInfo` argument is only ever `toolUseContext` (and only for
+/// CC's `agentInfo` argument is only ever `toolUseContext` (and only for
 /// PreToolUse/PostToolUse/PostToolUseFailure/PermissionDenied/StopFailure/
 /// PermissionRequest). Every lifecycle event this module owns passes NO agent
 /// info (`hooks.ts:3580`, `:3672`, `:3681`, `:3877`, `:3909`, `:4114`), so
-/// `agent_id` is correctly absent and `agent_type` is set only where the event
-/// itself declares one.
+/// `agent_id` is absent and `agent_type` is the main thread's (`hooks.ts:319`)
+/// unless the event declares its own.
 fn lifecycle_base_input(
     permission_mode: Option<&str>,
     session_id: Option<&str>,
@@ -128,11 +128,21 @@ pub async fn execute_session_start_hooks(
 ) -> Vec<HookResult> {
     // CC `createBaseHookInput(undefined, sessionId)`: the explicit session id
     // also drives `transcript_path`, and it is the ONLY builder that overrides
-    // it (`hooks.ts:3877`).
-    let input = lifecycle_base_input(None, session_id)
+    // it (`hooks.ts:3877`). `agent_type: agentType` (`:3880`) replaces the
+    // base slot's value, the main thread's included: an undefined one leaves
+    // no key. `processSessionStartHooks` has already resolved it against the
+    // main thread's type.
+    let mut base = super::create_base_hook_input_object(&HookContext {
+        session_id: session_id.unwrap_or_default().to_string(),
+        agent_type: agent_type.map(str::to_string),
+        ..Default::default()
+    });
+    if agent_type.is_none() {
+        base.shift_remove("agent_type");
+    }
+    let input = HookInputBuilder::from_base(base)
         .set("hook_event_name", "SessionStart")
         .set("source", source)
-        .set_optional("agent_type", agent_type)
         .set_optional("model", model)
         .build();
     execute_event(
@@ -209,20 +219,34 @@ pub async fn execute_stop_hooks(
     } else {
         HookEvent::Stop
     };
-    let mut input = lifecycle_base_input(permission_mode, None)
+    // The SubagentStop literal assigns `agent_id` and `agent_type` over the
+    // base slots and puts `agent_transcript_path` before
+    // `last_assistant_message` (`:3671-3679`).
+    let input = if event == HookEvent::SubagentStop {
+        let subagent_id = subagent_id.unwrap_or_default();
+        HookInputBuilder::from_base(super::create_base_hook_input_object(&HookContext {
+            permission_mode: permission_mode.map(str::to_string),
+            agent_id: Some(subagent_id.to_string()),
+            agent_type: Some(agent_type.unwrap_or("").to_string()),
+            ..Default::default()
+        }))
         .set("hook_event_name", event.as_str())
         .set("stop_hook_active", stop_hook_active)
-        .set_optional("last_assistant_message", last_assistant_message)
-        .build();
-    if event == HookEvent::SubagentStop {
-        input["agent_id"] = subagent_id.unwrap().into();
-        input["agent_transcript_path"] =
-            crate::utils::session_storage::get_agent_transcript_path(subagent_id.unwrap())
+        .set(
+            "agent_transcript_path",
+            crate::utils::session_storage::get_agent_transcript_path(subagent_id)
                 .display()
-                .to_string()
-                .into();
-        input["agent_type"] = agent_type.unwrap_or("").into();
-    }
+                .to_string(),
+        )
+        .set_optional("last_assistant_message", last_assistant_message)
+        .build()
+    } else {
+        lifecycle_base_input(permission_mode, None)
+            .set("hook_event_name", event.as_str())
+            .set("stop_hook_active", stop_hook_active)
+            .set_optional("last_assistant_message", last_assistant_message)
+            .build()
+    };
     execute_event(
         config,
         EventExecution {
@@ -244,24 +268,29 @@ pub async fn execute_stop_hooks(
 
 /// Maps to: CC `executeStopFailureHooks()` (hooks.ts:3594-3627).
 ///
-/// Seam: CC threads `toolUseContext` into the base here (`:3614`), which is the
-/// one lifecycle builder that carries `agent_id`/`agent_type`. The port's
-/// caller (`query.rs#execute_stop_failure_hooks_for_api_error`) holds only a
-/// `ToolPermissionContext`, so those two stay absent — the main-thread case,
-/// where CC also sends neither.
+/// CC threads `toolUseContext` into the base here (`:3614`), the one lifecycle
+/// builder that carries `agent_id`/`agent_type`: a subagent's query sends its
+/// own, the main thread's falls back to the main-thread type (`:319`).
+/// `agent_id`/`agent_type` are the querying context's.
 pub async fn execute_stop_failure_hooks(
     config: &RegisteredHooks,
     error: &str,
     error_details: Option<&str>,
     last_assistant_message: Option<&str>,
+    agent_id: Option<&str>,
+    agent_type: Option<&str>,
     base_env: Vec<(String, String)>,
 ) -> Vec<HookResult> {
-    let input = lifecycle_base_input(None, None)
-        .set("hook_event_name", "StopFailure")
-        .set("error", error)
-        .set_optional("error_details", error_details)
-        .set_optional("last_assistant_message", last_assistant_message)
-        .build();
+    let input = HookInputBuilder::from_base(super::create_base_hook_input_object(&HookContext {
+        agent_id: agent_id.map(str::to_string),
+        agent_type: agent_type.map(str::to_string),
+        ..Default::default()
+    }))
+    .set("hook_event_name", "StopFailure")
+    .set("error", error)
+    .set_optional("error_details", error_details)
+    .set_optional("last_assistant_message", last_assistant_message)
+    .build();
     execute_event(
         config,
         EventExecution {
@@ -735,6 +764,8 @@ mod tests {
             "API boom",
             Some("details"),
             Some("partial assistant"),
+            None,
+            None,
             Vec::new(),
         )
         .await;
@@ -857,7 +888,7 @@ mod tests {
         .await;
         execute_session_start_hooks(&config, "resume", None, None, None, Vec::new(), None).await;
         execute_setup_hooks(&config, "init", Vec::new(), None).await;
-        execute_stop_failure_hooks(&config, "API boom", None, None, Vec::new()).await;
+        execute_stop_failure_hooks(&config, "API boom", None, None, None, None, Vec::new()).await;
         execute_notification_hooks(&config, "hello", "permission", None, Vec::new()).await;
         execute_session_end_hooks(&config, "clear", Vec::new()).await;
 

@@ -15,11 +15,18 @@ const TOOL_HOOK_TIMEOUT_MS: u64 = 30_000;
 
 /// The `...createBaseHookInput(...)` spread the teammate/subagent builders open
 /// with. None of the three CC sites passes agent info (`hooks.ts:3717`,
-/// `:3672`, `:3939`), so `agent_id`/`agent_type` reach the wire only through
-/// each event's own required keys.
-fn teammate_base_input(permission_mode: Option<&str>) -> HookInputBuilder {
+/// `:3672`, `:3939`), so the base's `agent_type` is the main thread's
+/// (`hooks.ts:319`). SubagentStart and SubagentStop assign their own
+/// `agent_id`/`agent_type` over those base slots, so they pass them here.
+fn teammate_base_input(
+    permission_mode: Option<&str>,
+    agent_id: Option<&str>,
+    agent_type: Option<&str>,
+) -> HookInputBuilder {
     HookInputBuilder::from_base(super::create_base_hook_input_object(&HookContext {
         permission_mode: permission_mode.map(str::to_string),
+        agent_id: agent_id.map(str::to_string),
+        agent_type: agent_type.map(str::to_string),
         ..Default::default()
     }))
 }
@@ -43,7 +50,7 @@ pub async fn execute_teammate_idle_hooks(
         return Vec::new();
     }
 
-    let input_str = teammate_base_input(permission_mode)
+    let input_str = teammate_base_input(permission_mode, None, None)
         .set("hook_event_name", "TeammateIdle")
         .set("teammate_name", teammate_name)
         .set("team_name", team_name)
@@ -110,10 +117,8 @@ pub async fn execute_subagent_start_hooks(
     }
 
     // CC `createBaseHookInput(undefined)` (`hooks.ts:3939`) — no permissionMode.
-    let input_str = teammate_base_input(None)
+    let input_str = teammate_base_input(None, Some(agent_id), Some(agent_type))
         .set("hook_event_name", "SubagentStart")
-        .set("agent_id", agent_id)
-        .set("agent_type", agent_type)
         .build()
         .to_string();
 
@@ -198,12 +203,10 @@ pub async fn execute_subagent_stop_hooks(
     // Seam: CC's base here is `createBaseHookInput(permissionMode)`; the
     // runner-side caller (`tools/agent_tool/run_agent.rs`) does not forward one,
     // so `permission_mode` is absent.
-    let input_str = teammate_base_input(None)
+    let input_str = teammate_base_input(None, Some(agent_id), Some(agent_type))
         .set("hook_event_name", "SubagentStop")
         .set("stop_hook_active", false)
-        .set("agent_id", agent_id)
         .set("agent_transcript_path", agent_transcript_path)
-        .set("agent_type", agent_type)
         .set_optional("last_assistant_message", last_assistant_message)
         .build()
         .to_string();

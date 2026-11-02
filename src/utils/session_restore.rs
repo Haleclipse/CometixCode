@@ -215,7 +215,10 @@ impl ProcessedResume {
     }
 }
 
-/// Maps to: CC `utils/sessionRestore.ts:179-225` `restoreAgentFromSession`.
+/// Maps to: CC `utils/sessionRestore.ts:200-241` `restoreAgentFromSession`,
+/// including its `setMainThreadAgentType` writes. The resumed agent's model
+/// override is applied with the rest of the restore in
+/// `ProcessedResume::apply_to_app_state`.
 pub fn restore_agent_from_session(
     agent_setting: Option<&str>,
     current_agent_definition: Option<
@@ -229,7 +232,9 @@ pub fn restore_agent_from_session(
     if let Some(current) = current_agent_definition {
         return (Some(current), None);
     }
-    let Some(agent_setting) = agent_setting else {
+    // A session without an agent clears any stale main-thread type (`:213-217`).
+    let Some(agent_setting) = agent_setting.filter(|setting| !setting.is_empty()) else {
+        crate::bootstrap::state::set_main_thread_agent_type(None);
         return (None, None);
     };
     let restored = agent_definitions
@@ -244,6 +249,7 @@ pub fn restore_agent_from_session(
         ));
     }
     let restored_type = restored.as_ref().map(|agent| agent.agent_type.clone());
+    crate::bootstrap::state::set_main_thread_agent_type(restored_type.clone());
     (restored, restored_type)
 }
 
@@ -1030,6 +1036,44 @@ mod tests {
 
         assert_eq!(resolved.as_deref(), Some(current.as_ref()));
         assert_eq!(resumed_type, None);
+    }
+
+    /// CC `sessionRestore.ts:208-230`: the CLI agent leaves the main-thread
+    /// agent type alone; a session without an agent (falsy, so `""` too) or
+    /// with one no longer defined clears it; a defined one sets it.
+    #[test]
+    fn restore_agent_from_session_sets_the_main_thread_agent_type_like_official() {
+        let definitions = crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult {
+            active_agents: vec![test_agent("resume-agent", None)],
+            all_agents: vec![test_agent("resume-agent", None)],
+            failed_files: Vec::new(),
+            allowed_agent_types: None,
+        };
+        let restore = |setting: Option<&str>, current: Option<&str>| {
+            crate::bootstrap::state::set_main_thread_agent_type(Some("stale".to_string()));
+            let current = current.map(|agent_type| Arc::new(test_agent(agent_type, None)));
+            let (resolved, resumed_type) =
+                restore_agent_from_session(setting, current, &definitions);
+            (
+                resolved.map(|agent| agent.agent_type.clone()),
+                resumed_type,
+                crate::bootstrap::state::get_main_thread_agent_type(),
+            )
+        };
+        let stale = Some("stale".to_string());
+        let resume_agent = Some("resume-agent".to_string());
+
+        assert_eq!(
+            restore(Some("resume-agent"), Some("cli-agent")),
+            (Some("cli-agent".to_string()), None, stale)
+        );
+        assert_eq!(restore(None, None), (None, None, None));
+        assert_eq!(restore(Some(""), None), (None, None, None));
+        assert_eq!(restore(Some("gone-agent"), None), (None, None, None));
+        assert_eq!(
+            restore(Some("resume-agent"), None),
+            (resume_agent.clone(), resume_agent.clone(), resume_agent)
+        );
     }
 
     #[test]

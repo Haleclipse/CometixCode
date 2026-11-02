@@ -534,7 +534,7 @@ pub struct HookContext {
 ///
 /// Every hook type spreads these fields into its event-specific payload — all
 /// 27 of them, verified by `rg -n '\.\.\.createBaseHookInput\('` over
-/// `../rebuild/src/` (28 hits: 25 in `utils/hooks.ts`, plus StatusLine and
+/// `../rebuild/src/` (29 hits: 27 in `utils/hooks.ts`, plus StatusLine and
 /// fileSuggestions, which are not `HookInput` events).
 ///
 /// Key set is exactly six:
@@ -543,6 +543,12 @@ pub struct HookContext {
 ///   `JSON.stringify` drops a key whose value is `undefined`, so an absent one
 ///   sends NO key rather than `null`. The port therefore inserts an optional
 ///   only when it is `Some`.
+///
+/// The literal defines all six keys, so an event literal that assigns
+/// `agent_id` or `agent_type` after the spread (SubagentStart, SubagentStop,
+/// SessionStart) only changes the value in its base slot. Those builders pass
+/// the values in `HookContext` rather than setting them afterwards, which
+/// would move them behind the event's own keys.
 ///
 /// `project_dir` and `claude_code_version` were port-side additions and are
 /// removed: CC's only `project_dir` is nested under the StatusLine payload's
@@ -639,10 +645,14 @@ pub fn create_base_hook_input_object(
     if let Some(agent_id) = ctx.agent_id.as_ref() {
         object.insert("agent_id".to_string(), serde_json::json!(agent_id));
     }
-    // CC also falls back to `getMainThreadAgentType()` here (`:319`); the port
-    // has no process-level main-thread agent type (it lives on the REPL's
-    // `main_thread_agent_definition`), so only an explicit value is sent.
-    if let Some(agent_type) = ctx.agent_type.as_ref() {
+    // CC `:319`: a subagent's type takes precedence over the session's
+    // `--agent` type, so a main-thread hook in a `--agent` session carries
+    // `agent_type` without `agent_id`.
+    if let Some(agent_type) = ctx
+        .agent_type
+        .clone()
+        .or_else(crate::bootstrap::state::get_main_thread_agent_type)
+    {
         object.insert("agent_type".to_string(), serde_json::json!(agent_type));
     }
     object
@@ -1670,6 +1680,8 @@ mod tests {
         permission_request::execute_permission_request_hooks(
             &capture.config("PermissionRequest", Some("Read")),
             &request,
+            None,
+            None,
             capture.base_env(),
             None,
         )
@@ -1735,6 +1747,8 @@ mod tests {
             "API boom",
             Some("details"),
             Some("partial"),
+            None,
+            None,
             capture.base_env(),
         )
         .await;
@@ -1956,6 +1970,8 @@ mod tests {
             "API boom",
             None,
             None,
+            None,
+            None,
             capture.base_env(),
         )
         .await;
@@ -1966,6 +1982,207 @@ mod tests {
         // …and the base's own optionals behave the same way.
         assert!(input.get("agent_id").is_none(), "got {input}");
         assert!(input.get("permission_mode").is_none(), "got {input}");
+    }
+
+    /// CC `hooks.ts:319` gives a main-thread hook the session's `--agent`
+    /// type and a subagent's hook its own, and the literals that assign
+    /// `agent_id`/`agent_type` after the base spread keep the base's slots;
+    /// SessionStart's undefined `agentType` leaves no key. Expected orders
+    /// from `tests/fixtures/oracles/generators/hook_input_key_order_oracle.mjs`
+    /// (Node 24 = Bun). The teammate SubagentStop carries no
+    /// `permission_mode` (its runner forwards none).
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn hook_inputs_keep_the_official_agent_key_slots() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _managed = test_support::ManagedSettingsGuard::install(None);
+        let _trust = test_support::SessionTrustGuard::accepted();
+        let shape = |input: serde_json::Value| {
+            let keys = input
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",");
+            (keys, input.get("agent_type").cloned())
+        };
+
+        for main in [None, Some("main-agent")] {
+            crate::bootstrap::state::set_main_thread_agent_type(main.map(str::to_string));
+
+            let capture = test_support::HookInputCapture::new();
+            lifecycle::execute_stop_hooks(
+                &capture.config("SubagentStop", None),
+                Some("default"),
+                false,
+                Some("done"),
+                capture.base_env(),
+                None,
+                None,
+                Some("a1"),
+                Some("explorer"),
+            )
+            .await;
+            let lifecycle_subagent_stop = shape(capture.read());
+
+            let capture = test_support::HookInputCapture::new();
+            teammate::execute_subagent_stop_hooks(
+                &capture.config("SubagentStop", None),
+                "a1",
+                "explorer",
+                "/tmp/agent-a1.jsonl",
+                Some("done"),
+                capture.base_env(),
+            )
+            .await;
+            let teammate_subagent_stop = shape(capture.read());
+
+            let capture = test_support::HookInputCapture::new();
+            teammate::execute_subagent_start_hooks(
+                &capture.config("SubagentStart", None),
+                "a1",
+                "explorer",
+                capture.base_env(),
+            )
+            .await;
+            let subagent_start = shape(capture.read());
+
+            let capture = test_support::HookInputCapture::new();
+            lifecycle::execute_session_start_hooks(
+                &capture.config("SessionStart", None),
+                "resume",
+                Some("target"),
+                Some("explorer"),
+                Some("m"),
+                capture.base_env(),
+                None,
+            )
+            .await;
+            let session_start = shape(capture.read());
+
+            let capture = test_support::HookInputCapture::new();
+            lifecycle::execute_session_start_hooks(
+                &capture.config("SessionStart", None),
+                "resume",
+                Some("target"),
+                None,
+                Some("m"),
+                capture.base_env(),
+                None,
+            )
+            .await;
+            let session_start_without_agent_type = shape(capture.read());
+
+            let capture = test_support::HookInputCapture::new();
+            lifecycle::execute_stop_hooks(
+                &capture.config("Stop", None),
+                Some("default"),
+                false,
+                Some("done"),
+                capture.base_env(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            let stop = shape(capture.read());
+
+            let capture = test_support::HookInputCapture::new();
+            lifecycle::execute_stop_failure_hooks(
+                &capture.config("StopFailure", None),
+                "API boom",
+                None,
+                None,
+                Some("a1"),
+                Some("explorer"),
+                capture.base_env(),
+            )
+            .await;
+            let subagent_stop_failure = shape(capture.read());
+
+            let capture = test_support::HookInputCapture::new();
+            permission_request::execute_permission_request_hooks(
+                &capture.config("PermissionRequest", None),
+                &crate::utils::permissions::permissions::mock_permission_request_with_input(
+                    "perm-agent".to_string(),
+                    "toolu_agent".to_string(),
+                    "Read".to_string(),
+                    "/tmp/source.txt".to_string(),
+                    serde_json::json!({}),
+                    crate::types::permissions::PermissionMode::Default,
+                ),
+                Some("a1"),
+                Some("explorer"),
+                capture.base_env(),
+                None,
+            )
+            .await;
+            let subagent_permission_request = shape(capture.read());
+
+            let explorer = Some(serde_json::json!("explorer"));
+            assert_eq!(
+                [
+                    session_start_without_agent_type,
+                    subagent_stop_failure,
+                    subagent_permission_request,
+                ],
+                [
+                    (
+                        "session_id,transcript_path,cwd,hook_event_name,source,model".to_string(),
+                        None,
+                    ),
+                    (
+                        "session_id,transcript_path,cwd,agent_id,agent_type,hook_event_name,error".to_string(),
+                        explorer.clone(),
+                    ),
+                    (
+                        "session_id,transcript_path,cwd,permission_mode,agent_id,agent_type,hook_event_name,tool_name,tool_input".to_string(),
+                        explorer.clone(),
+                    ),
+                ],
+                "main-thread agent type {main:?}"
+            );
+            assert_eq!(
+                [
+                    lifecycle_subagent_stop,
+                    teammate_subagent_stop,
+                    subagent_start,
+                    session_start,
+                    stop,
+                ],
+                [
+                    (
+                        "session_id,transcript_path,cwd,permission_mode,agent_id,agent_type,hook_event_name,stop_hook_active,agent_transcript_path,last_assistant_message".to_string(),
+                        explorer.clone(),
+                    ),
+                    (
+                        "session_id,transcript_path,cwd,agent_id,agent_type,hook_event_name,stop_hook_active,agent_transcript_path,last_assistant_message".to_string(),
+                        explorer.clone(),
+                    ),
+                    (
+                        "session_id,transcript_path,cwd,agent_id,agent_type,hook_event_name".to_string(),
+                        explorer.clone(),
+                    ),
+                    (
+                        "session_id,transcript_path,cwd,agent_type,hook_event_name,source,model".to_string(),
+                        explorer,
+                    ),
+                    match main {
+                        None => (
+                            "session_id,transcript_path,cwd,permission_mode,hook_event_name,stop_hook_active,last_assistant_message".to_string(),
+                            None,
+                        ),
+                        Some(main) => (
+                            "session_id,transcript_path,cwd,permission_mode,agent_type,hook_event_name,stop_hook_active,last_assistant_message".to_string(),
+                            Some(serde_json::json!(main)),
+                        ),
+                    },
+                ],
+                "main-thread agent type {main:?}"
+            );
+        }
     }
 
     /// `createBaseHookInput` (`hooks.ts:301-328`) returns SIX keys.

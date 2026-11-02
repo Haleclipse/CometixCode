@@ -84,7 +84,14 @@ fn resolve_agent_launch(
     let definitions = Arc::new(
         crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides(&cwd),
     );
-    let setting = cli.agent.as_deref().or(settings.agent.as_deref());
+    // `agentCli ?? getInitialSettings().agent`, looked up only when truthy
+    // (`main.tsx:2983-2984`): `--agent ""` neither falls back to the settings
+    // agent nor looks anything up.
+    let setting = cli
+        .agent
+        .as_deref()
+        .or(settings.agent.as_deref())
+        .filter(|setting| !setting.is_empty());
     let main_thread_agent_definition = setting.and_then(|setting| {
         let resolved = definitions
             .active_agents
@@ -210,6 +217,13 @@ fn build_interactive_launch_with_system_prompts(
 ) -> anyhow::Result<InteractiveLaunch> {
     let thinking = resolve_thinking_launch(settings, cli);
     let agents = resolve_agent_launch(settings, cli);
+    // CC `main.tsx:3001-3002`, once per launch.
+    bootstrap::state::set_main_thread_agent_type(
+        agents
+            .main_thread_agent_definition
+            .as_ref()
+            .map(|agent| agent.agent_type.clone()),
+    );
     apply_launch_model_override(cli, &agents);
     let initial_state = build_initial_app_state_with_thinking(
         settings,
@@ -300,13 +314,22 @@ fn apply_launch_model_override(
 }
 
 /// [`apply_launch_model_override`] for the headless launch, before
-/// `runHeadless`. The result is `runHeadless`'s `userSpecifiedModel`
+/// `runHeadless`, after the main-thread agent type is stored as on the
+/// interactive launch. The result is `runHeadless`'s `userSpecifiedModel`
 /// (`main.tsx:3928,3952`).
 pub(crate) fn apply_headless_launch_model(
     settings: &SettingsJson,
     cli: &crate::cli::CliConfig,
 ) -> Option<String> {
-    apply_launch_model_override(cli, &resolve_agent_launch(settings, cli))
+    let agents = resolve_agent_launch(settings, cli);
+    // CC `main.tsx:3001-3002`, once per launch.
+    bootstrap::state::set_main_thread_agent_type(
+        agents
+            .main_thread_agent_definition
+            .as_ref()
+            .map(|agent| agent.agent_type.clone()),
+    );
+    apply_launch_model_override(cli, &agents)
 }
 
 fn build_initial_app_state_with_thinking(
@@ -3081,6 +3104,43 @@ mod tests {
             Some(crate::utils::model::model::DEFAULT_SONNET_MODEL)
         );
         assert_eq!(state.agent_definitions.active_agents.len(), 1);
+    }
+
+    /// CC `main.tsx:2983-3002` runs for both launches: the `--agent` (else
+    /// settings `agent`) definition's type is stored, and nothing when the
+    /// name matches no defined agent.
+    #[test]
+    fn launches_store_the_main_thread_agent_type_like_official() {
+        let launch_type =
+            |interactive: bool, cli_agent: Option<&str>, settings_agent: Option<&str>| {
+                crate::bootstrap::state::set_main_thread_agent_type(Some("stale".to_string()));
+                let mut cli = crate::cli::CliConfig::default();
+                cli.agent = cli_agent.map(str::to_string);
+                let settings = SettingsJson {
+                    agent: settings_agent.map(str::to_string),
+                    ..SettingsJson::default()
+                };
+                if interactive {
+                    build_interactive_launch(&settings, &[], true, &cli).unwrap();
+                } else {
+                    apply_headless_launch_model(&settings, &cli);
+                }
+                crate::bootstrap::state::get_main_thread_agent_type()
+            };
+        let general = Some("general-purpose".to_string());
+        for interactive in [true, false] {
+            assert_eq!(
+                [
+                    launch_type(interactive, Some("general-purpose"), None),
+                    launch_type(interactive, None, Some("general-purpose")),
+                    launch_type(interactive, Some("no-such-agent"), Some("general-purpose")),
+                    launch_type(interactive, Some(""), Some("general-purpose")),
+                    launch_type(interactive, None, None),
+                ],
+                [general.clone(), general.clone(), None, None, None],
+                "interactive: {interactive}"
+            );
+        }
     }
 
     #[test]

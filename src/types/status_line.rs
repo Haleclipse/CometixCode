@@ -8,12 +8,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusLineCommandInput {
     pub session_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_name: Option<String>,
     pub transcript_path: String,
     pub cwd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// The base's main-thread agent type (`hooks.ts:319`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// Spread after `createBaseHookInput()` (`StatusLine.tsx:110-111`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     pub model: StatusLineModel,
     pub workspace: StatusLineWorkspace,
     pub version: String,

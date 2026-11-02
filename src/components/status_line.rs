@@ -113,6 +113,7 @@ pub fn build_status_line_command_input(
     let (used_percentage, remaining_percentage) =
         calculate_context_percentages(current_usage.as_ref(), context_window_size);
 
+    let agent_type = crate::bootstrap::state::get_main_thread_agent_type();
     let session_id = crate::bootstrap::state::get_session_id();
     let session_name = crate::utils::session_storage::get_current_session_metadata()
         .custom_title
@@ -129,10 +130,11 @@ pub fn build_status_line_command_input(
     // for forward-compat with hook payloads that do pass it.
     let mut input = StatusLineCommandInput {
         session_id: session_id.clone(),
-        session_name,
         transcript_path: transcript_path_for_session(&session_id),
         cwd: cwd.clone(),
         permission_mode: None,
+        agent_type: agent_type.clone(),
+        session_name,
         model: StatusLineModel {
             id: runtime_model.clone(),
             display_name: render_model_name(&runtime_model),
@@ -176,14 +178,12 @@ pub fn build_status_line_command_input(
         });
     }
 
-    if let Some(agent) = crate::utils::session_storage::get_current_session_metadata().agent_setting
-    {
-        if !agent.trim().is_empty() {
-            input.agent = Some(StatusLineAgent {
-                name: agent,
-                r#type: None,
-            });
-        }
+    // CC `:75`, `:150-154`: the main thread's agent type, when truthy.
+    if let Some(agent) = agent_type.filter(|agent| !agent.is_empty()) {
+        input.agent = Some(StatusLineAgent {
+            name: agent,
+            r#type: None,
+        });
     }
 
     if crate::utils::env_utils::is_env_truthy(
@@ -656,6 +656,85 @@ mod tests {
         assert_eq!(input.context_window.used_percentage, Some(25));
         assert_eq!(input.context_window.remaining_percentage, Some(75));
         assert!(input.context_window.current_usage.is_some());
+    }
+
+    /// CC `StatusLine.tsx:75`, `:110`, `:150-154`: the main-thread agent type
+    /// is the base's `agent_type` and, when truthy, `agent.name`; the session
+    /// name follows the base keys.
+    #[test]
+    fn build_status_line_command_input_reports_the_main_thread_agent_type() {
+        let input = |agent_type: Option<&str>| {
+            crate::bootstrap::state::set_main_thread_agent_type(agent_type.map(str::to_string));
+            serde_json::to_value(build_status_line_command_input(
+                PermissionMode::Default,
+                false,
+                &SettingsJson::default(),
+                &[],
+                &[],
+                "claude-sonnet-4-6",
+                None,
+            ))
+            .unwrap()
+        };
+
+        let with_agent = input(Some("reviewer"));
+        assert_eq!(
+            (
+                with_agent.get("agent_type"),
+                with_agent.get("agent"),
+                with_agent
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .take(5)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                Some(&serde_json::json!("reviewer")),
+                Some(&serde_json::json!({"name": "reviewer"})),
+                vec![
+                    "session_id",
+                    "transcript_path",
+                    "cwd",
+                    "agent_type",
+                    "model"
+                ],
+            )
+        );
+        let without = input(None);
+        assert_eq!(
+            (without.get("agent_type"), without.get("agent")),
+            (None, None)
+        );
+
+        // The session name follows the base keys (oracle
+        // `hook_input_key_order_oracle.mjs`, `StatusLine(session name)`).
+        crate::utils::session_storage::restore_session_metadata(
+            &crate::utils::session_storage::SessionMetadataCache {
+                session_id: crate::bootstrap::state::get_session_id(),
+                custom_title: Some("Saved title".to_string()),
+                ..Default::default()
+            },
+        );
+        let named = input(Some("reviewer"));
+        assert_eq!(
+            named
+                .as_object()
+                .unwrap()
+                .keys()
+                .take(6)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "session_id",
+                "transcript_path",
+                "cwd",
+                "agent_type",
+                "session_name",
+                "model"
+            ]
+        );
     }
 
     /// CC `StatusLine.tsx:112/119`: base `cwd` and `workspace.current_dir`

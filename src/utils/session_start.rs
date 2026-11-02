@@ -136,11 +136,15 @@ pub async fn process_session_start_hooks_async(
     // Re-read after `load_plugin_hooks`: the settings snapshot is immutable,
     // while registered plugin matchers were atomically installed above.
     let hooks_config = crate::services::hooks::load_hooks_config().config;
+    // CC `:131`: the given agent type, else the main thread's.
+    let resolved_agent_type = agent_type
+        .map(str::to_string)
+        .or_else(crate::bootstrap::state::get_main_thread_agent_type);
     let results = crate::services::hooks::lifecycle::execute_session_start_hooks(
         &hooks_config,
         source,
         session_id,
-        agent_type,
+        resolved_agent_type.as_deref(),
         model,
         Vec::new(),
         // CC `processSessionStartHooks` passes `undefined` for the signal
@@ -297,6 +301,49 @@ mod tests {
         }
         crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `sessionStart.ts:131`: `agentType ?? getMainThreadAgentType()`, so
+    /// `/clear` and compact, which pass no agent type, report the `--agent`
+    /// session's; a given type still wins.
+    #[cfg(not(windows))]
+    #[test]
+    fn session_start_hooks_fall_back_to_the_main_thread_agent_type() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let marker = std::env::temp_dir().join(format!(
+            "cometix-session-start-agent-type-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        let path = marker.display().to_string().replace('\'', "'\\''");
+        let command = format!("cat >> '{path}'; printf '\\n' >> '{path}'");
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson {
+                hooks: Some(serde_json::json!({
+                    "SessionStart": [{"hooks": [{"type": "command", "command": command, "timeout": 5}]}]
+                })),
+                ..Default::default()
+            },
+            None,
+            false,
+        );
+        crate::bootstrap::state::set_main_thread_agent_type(Some("reviewer".to_string()));
+
+        process_session_start_hooks("clear", None, None, None);
+        process_session_start_hooks("compact", None, Some("explorer"), None);
+
+        let text = std::fs::read_to_string(&marker).unwrap();
+        let _ = std::fs::remove_file(&marker);
+        let agent_types = serde_json::Deserializer::from_str(&text)
+            .into_iter::<serde_json::Value>()
+            .map(|input| input.unwrap()["agent_type"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            agent_types,
+            [serde_json::json!("reviewer"), serde_json::json!("explorer")]
+        );
     }
 
     #[test]

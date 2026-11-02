@@ -8,22 +8,22 @@
 use super::{HookContext, HookEvent, HookResult, RegisteredHooks};
 use crate::types::permissions::PermissionRequest;
 
-/// Context-less entry point, kept for the two rails that have no threaded
-/// `HookContext` yet: the SDK permission-prompt race
-/// (`cli/structured_io.rs:553`, CC `structuredIO.ts:797-806`) and the
-/// headless-ask tail (`utils/permissions/permissions.rs:1314`, CC
-/// `permissions.ts:409-417`).
+/// Entry point for the two rails that hold no whole `ToolUseContext` here: the
+/// SDK permission-prompt race (`cli/structured_io.rs`, CC
+/// `structuredIO.ts:797-806`) and the headless-ask tail
+/// (`utils/permissions/permissions.rs`, CC `permissions.ts:409-417`).
 ///
-/// Both CC counterparts DO hand `executePermissionRequestHooks` a real
-/// `toolUseContext` plus an explicit `permissionMode`, so this is a port-side
-/// gap, not a CC shape: it reconstructs the `permission_mode` half from
-/// `request.mode` and still sends no `agent_id`/`agent_type`. The migration
-/// those two call sites need is to pass their own `ToolUseContext` (through
-/// `tool_execution.rs#tool_hook_context`) to
-/// [`execute_permission_request_hooks_with_context`].
+/// Both CC counterparts hand `executePermissionRequestHooks` the requesting
+/// `toolUseContext` plus an explicit `permissionMode`; the base reads
+/// `agentId`/`agentType` off it (`hooks.ts:4175`, `:319`). The callers pass
+/// those two from their context, and `permission_mode` comes from
+/// `request.mode`. Without an `agent_type` the base falls back to the main
+/// thread's.
 pub async fn execute_permission_request_hooks(
     config: &RegisteredHooks,
     request: &PermissionRequest,
+    agent_id: Option<&str>,
+    agent_type: Option<&str>,
     base_env: Vec<(String, String)>,
     abort_controller: Option<&crate::tool::AbortController>,
 ) -> Vec<HookResult> {
@@ -32,6 +32,8 @@ pub async fn execute_permission_request_hooks(
             crate::utils::permissions::permission_mode::to_external_permission_mode(request.mode)
                 .to_string(),
         ),
+        agent_id: agent_id.map(str::to_string),
+        agent_type: agent_type.map(str::to_string),
         ..Default::default()
     };
     execute_permission_request_hooks_with_context(
@@ -187,6 +189,8 @@ mod tests {
         execute_permission_request_hooks(
             &config,
             request,
+            None,
+            None,
             vec![(
                 "COMETIX_TEST_HOOK_INPUT_CAPTURE".to_string(),
                 capture.display().to_string(),
@@ -218,7 +222,8 @@ mod tests {
             )],
         }];
 
-        let results = execute_permission_request_hooks(&config, &request, vec![], None).await;
+        let results =
+            execute_permission_request_hooks(&config, &request, None, None, vec![], None).await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].outcome, HookOutcome::Success);
         assert_eq!(

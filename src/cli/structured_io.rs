@@ -738,9 +738,14 @@ async fn execute_permission_request_hooks_for_sdk(
     if !has_hooks {
         return None;
     }
+    // The QueryEngine hands the resolver its own context's `agent_id` and no
+    // `agent_type` (`query_engine.rs`), so the base carries the main
+    // thread's type; a subagent's request is not told apart here.
     let results = crate::services::hooks::permission_request::execute_permission_request_hooks(
         &config,
         request,
+        agent_id,
+        None,
         Vec::new(),
         Some(abort),
     )

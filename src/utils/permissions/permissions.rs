@@ -1508,11 +1508,13 @@ async fn resolve_headless_ask_async(
         request,
         tool_use_context.map(|context| context.abort_controller.clone()),
         // CC hands `runPermissionRequestHooksForHeadlessAgent` the whole
-        // `context` (`permissions.ts:933-940`, forwarded at `:409-417`) and
-        // `executeHooks` reads exactly one thing off it for the hook SET:
-        // `toolUseContext?.agentId ?? getSessionId()` (`hooks.ts:2003`). That
-        // projection is what crosses into the owned body.
+        // `context` (`permissions.ts:933-940`, forwarded at `:409-417`).
+        // `executeHooks` keys the hook SET on `toolUseContext?.agentId ??
+        // getSessionId()` (`hooks.ts:2003`), and the input's base reads its
+        // `agentId`/`agentType` (`:4175`, `:319`). Those projections are what
+        // cross into the owned body.
         tool_use_context.and_then(|context| context.agent_id.clone()),
+        tool_use_context.and_then(|context| context.agent_type.clone()),
         tool_use_context
             .map(|context| context.app_store.clone())
             .unwrap_or_default(),
@@ -1558,6 +1560,7 @@ async fn resolve_headless_ask_owned(
     mut request: PermissionRequest,
     abort_controller: Option<crate::tool::AbortController>,
     agent_id: Option<String>,
+    agent_type: Option<String>,
     app_store: crate::tool::AppStoreRef,
 ) -> HasPermissionsToUseToolResult {
     let loaded = crate::services::hooks::load_hooks_config();
@@ -1593,7 +1596,9 @@ async fn resolve_headless_ask_owned(
         // CC never skips the lookup when there is no agentId — `?? getSessionId()`
         // is the main-session arm, and it is what a `/hooks`-registered or
         // skill-registered PermissionRequest hook lives under.
-        let session_id = agent_id.unwrap_or_else(crate::bootstrap::state::get_session_id);
+        let session_id = agent_id
+            .clone()
+            .unwrap_or_else(crate::bootstrap::state::get_session_id);
         crate::utils::hooks::session_hooks::merge_session_hooks_into_config(
             &mut config,
             &session_id,
@@ -1609,6 +1614,8 @@ async fn resolve_headless_ask_owned(
         let results = crate::services::hooks::permission_request::execute_permission_request_hooks(
             &config,
             &request,
+            agent_id.as_deref(),
+            agent_type.as_deref(),
             Vec::new(),
             abort_controller.as_ref(),
         )
@@ -1747,9 +1754,11 @@ fn resolve_headless_ask_sync(
     // a handle: the clone still writes through to the same live store.
     let input = params.input.clone();
     let abort_controller = tool_use_context.map(|context| context.abort_controller.clone());
-    // Same projection as the async twin: CC `hooks.ts:2003`
-    // `toolUseContext?.agentId ?? getSessionId()` keys the hook set.
+    // Same projections as the async twin: CC `hooks.ts:2003`
+    // `toolUseContext?.agentId ?? getSessionId()` keys the hook set, and the
+    // input's base reads `agentId`/`agentType` (`:4175`, `:319`).
     let agent_id = tool_use_context.and_then(|context| context.agent_id.clone());
+    let agent_type = tool_use_context.and_then(|context| context.agent_type.clone());
     let app_store = tool_use_context
         .map(|context| context.app_store.clone())
         .unwrap_or_default();
@@ -1759,6 +1768,7 @@ fn resolve_headless_ask_sync(
         request,
         abort_controller,
         agent_id,
+        agent_type,
         app_store,
     ));
     match resolved {

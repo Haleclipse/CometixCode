@@ -458,32 +458,28 @@ fn resumed_seed(
         crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
     );
     // The resumed agent setting is applied only when neither `--agent` nor a
-    // settings agent chose the main-thread agent (`print.ts:707-726`).
+    // main-thread agent type is set (`print.ts:707-726`); both are
+    // truthiness tests, so `--agent ""` does not block it. The main-thread
+    // agent stays the current definition, as the launch state has it.
     let agent_definitions =
         crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides(
             &crate::utils::cwd::get_cwd(),
         );
-    let main_thread_agent = config
-        .agent
-        .as_deref()
-        .or(crate::utils::settings::get_settings_with_errors()
-            .settings
-            .agent
-            .as_deref())
-        .and_then(|setting| {
-            agent_definitions
-                .active_agents
-                .iter()
-                .find(|agent| agent.agent_type == setting)
-                .cloned()
-                .map(std::sync::Arc::new)
-        });
-    // `!options.agent` is a truthiness test: `--agent ""` does not block it.
+    let main_thread_agent_type = crate::bootstrap::state::get_main_thread_agent_type()
+        .filter(|agent_type| !agent_type.is_empty());
+    let main_thread_agent = main_thread_agent_type.as_deref().and_then(|agent_type| {
+        agent_definitions
+            .active_agents
+            .iter()
+            .find(|agent| agent.agent_type == agent_type)
+            .cloned()
+            .map(std::sync::Arc::new)
+    });
     if config
         .agent
         .as_deref()
         .is_some_and(|agent| !agent.is_empty())
-        || main_thread_agent.is_some()
+        || main_thread_agent_type.is_some()
     {
         loaded.agent_setting = None;
     }
@@ -942,16 +938,37 @@ async fn handle_control_request(
             {
                 engine.set_append_system_prompt(prompt.to_string());
             }
+            let mut stdin_agents = Vec::new();
             if let Some(agents) = control
                 .request
                 .get("agents")
                 .and_then(serde_json::Value::as_object)
             {
+                stdin_agents = crate::tools::agent_tool::load_agents_dir::parse_agents_from_json(
+                    &serde_json::Value::Object(agents.clone()),
+                    crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::FlagSettings,
+                );
                 let mut merged = crate::bootstrap::state::get_cli_agents_json()
                     .and_then(|agents| agents.as_object().cloned())
                     .unwrap_or_default();
                 merged.extend(agents.clone());
                 crate::bootstrap::state::set_cli_agents_json(Some(merged.into()));
+            }
+            // CC `print.ts:4385-4396`: `--agent` may name an agent only the SDK
+            // defines, which the launch lookup missed. An agent the launch
+            // found is already the main-thread type, so one not yet resolved
+            // can only be among these. The agent's system prompt, model and
+            // `initialPrompt` that CC applies with it are not ported.
+            if let Some(agent) = engine.agent().filter(|agent| !agent.is_empty()) {
+                let already_resolved =
+                    crate::bootstrap::state::get_main_thread_agent_type().as_deref() == Some(agent);
+                if !already_resolved
+                    && stdin_agents
+                        .iter()
+                        .any(|definition| definition.agent_type == agent)
+                {
+                    crate::bootstrap::state::set_main_thread_agent_type(Some(agent.to_string()));
+                }
             }
             // CC print.ts:4433-4448 — the initialize request registers SDK
             // callback hooks: each hookCallbackId becomes a HookCallback that
@@ -3141,8 +3158,9 @@ mod tests {
     }
 
     /// CC print applies the resumed agent setting only when neither `--agent`
-    /// nor a settings agent picked the main-thread agent (`print.ts:707-726`);
-    /// otherwise the launch agent stays.
+    /// nor a main-thread agent type (the launch's, `main.tsx:3002`) is set
+    /// (`print.ts:707-726`); otherwise the launch agent stays. Applying it
+    /// makes the resumed agent the main-thread type (`sessionRestore.ts:230`).
     #[test]
     fn headless_resume_keeps_the_launch_agent_like_official() {
         let _lock = TEST_ENV_LOCK
@@ -3164,25 +3182,94 @@ mod tests {
             &id,
             &[serde_json::json!({"type":"agent-setting","sessionId":id,"agentSetting":session_agent})],
         );
-        let restored = |agent: Option<&str>| {
-            let seed = load_headless_resume(
-                &CliConfig {
-                    resume: Some(id.clone()),
-                    agent: agent.map(str::to_string),
+        let restored = |agent: Option<&str>, settings_agent: Option<&str>| {
+            let config = CliConfig {
+                resume: Some(id.clone()),
+                agent: agent.map(str::to_string),
+                ..CliConfig::default()
+            };
+            // `print::run`'s launch step before the load.
+            crate::main::apply_headless_launch_model(
+                &crate::utils::settings::SettingsJson {
+                    agent: settings_agent.map(str::to_string),
+                    ..Default::default()
+                },
+                &config,
+            );
+            let seed = load_headless_resume(&config, "text").unwrap().unwrap();
+            (
+                seed.processed()
+                    .and_then(|processed| processed.restored_agent_def.as_ref())
+                    .map(|agent| agent.agent_type.clone()),
+                crate::bootstrap::state::get_main_thread_agent_type(),
+            )
+        };
+        let session = Some(session_agent.clone());
+        let launch = Some(launch_agent.clone());
+
+        assert_eq!(restored(None, None), (session.clone(), session));
+        assert_eq!(
+            restored(Some(&launch_agent), None),
+            (launch.clone(), launch.clone())
+        );
+        assert_eq!(
+            restored(None, Some(&launch_agent)),
+            (launch.clone(), launch.clone())
+        );
+        assert_eq!(restored(Some("no-such-agent"), None), (None, None));
+    }
+
+    /// CC `print.ts:4380-4396`: `--agent` naming an agent the initialize
+    /// request defines becomes the main-thread type; without `--agent`, or
+    /// when it names neither, the launch's type stays.
+    #[tokio::test]
+    async fn sdk_initialize_resolves_an_sdk_defined_main_thread_agent_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cases = [
+            (Some("sdk-reviewer"), None, Some("sdk-reviewer")),
+            (Some("other-agent"), None, None),
+            (None, Some("general-purpose"), Some("general-purpose")),
+            (None, None, None),
+        ];
+        for (cli_agent, launch_type, expected) in cases {
+            crate::bootstrap::state::set_main_thread_agent_type(launch_type.map(str::to_string));
+            crate::bootstrap::state::set_cli_agents_json(None);
+            let mut engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
+                cli_config: CliConfig {
+                    agent: cli_agent.map(str::to_string),
                     ..CliConfig::default()
                 },
-                "text",
+                schema: None,
+                resume_seed: None,
+                mcp_state: Some(crate::state::app_state_store::McpState::default()),
+                output_sink: None,
+                permission_resolver: None,
+                handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+                user_specified_model: None,
+            });
+            let mut initialized = false;
+            handle_control_request(
+                ControlInput {
+                    request_id: "init".to_string(),
+                    request: serde_json::json!({
+                        "subtype": "initialize",
+                        "agents": {"sdk-reviewer": {"description": "Reviews", "prompt": "Review."}}
+                    }),
+                },
+                &mut initialized,
+                &mut engine,
+                &SdkControlBridge::default(),
             )
-            .unwrap()
-            .unwrap();
-            seed.processed()
-                .and_then(|processed| processed.restored_agent_def.as_ref())
-                .map(|agent| agent.agent_type.clone())
-        };
-
-        assert_eq!(restored(None), Some(session_agent.clone()));
-        assert_eq!(restored(Some(&launch_agent)), Some(launch_agent.clone()));
-        assert_eq!(restored(Some("no-such-agent")), None);
+            .await;
+            assert_eq!(
+                crate::bootstrap::state::get_main_thread_agent_type().as_deref(),
+                expected,
+                "--agent {cli_agent:?}, launch type {launch_type:?}"
+            );
+        }
     }
 
     /// CC `restoreSessionStateFromLog` runs for `--fork-session` too

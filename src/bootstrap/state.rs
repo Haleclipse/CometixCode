@@ -56,9 +56,29 @@ static LAST_CLASSIFIER_REQUESTS: LazyLock<RwLock<Option<Vec<serde_json::Value>>>
 /// Maps to: CC `bootstrap/state.ts:123,347` `STATE.cachedClaudeMdContent`.
 static CACHED_CLAUDE_MD_CONTENT: LazyLock<RwLock<Option<String>>> =
     LazyLock::new(|| RwLock::new(None));
+/// Maps to: CC `bootstrap/state.ts:197,388` `STATE.mainThreadAgentType`.
+static MAIN_THREAD_AGENT_TYPE: LazyLock<RwLock<Option<String>>> =
+    LazyLock::new(|| RwLock::new(None));
 /// Maps to: CC `bootstrap/state.ts:198,389` `STATE.isRemoteMode`.
 /// Remote startup's setter caller is not yet ported; never infer it from env.
 static IS_REMOTE_MODE: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(false));
+
+/// Maps to: CC `bootstrap/state.ts:1623-1625` `getMainThreadAgentType`: the
+/// `--agent` (or settings `agent`) type of the main thread, or the resumed
+/// session's. Hooks fall back to it when no agent type is passed.
+pub fn get_main_thread_agent_type() -> Option<String> {
+    MAIN_THREAD_AGENT_TYPE
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+/// Maps to: CC `bootstrap/state.ts:1627-1629` `setMainThreadAgentType`.
+pub fn set_main_thread_agent_type(agent_type: Option<String>) {
+    *MAIN_THREAD_AGENT_TYPE
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = agent_type;
+}
 
 /// Maps to: CC `bootstrap/state.ts:1631-1633` `getIsRemoteMode`.
 pub fn get_is_remote_mode() -> bool {

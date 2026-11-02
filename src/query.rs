@@ -620,7 +620,11 @@ where
                 error: error_text.clone(),
                 error_details: Some(error_text.clone()),
             };
-            schedule_stop_failure_hooks_for_api_error(system_error.clone(), None);
+            schedule_stop_failure_hooks_for_api_error(
+                system_error.clone(),
+                None,
+                &params.tool_use_context,
+            );
             let _ = event_tx.send(QueryEvent::ApiError(system_error)).await;
             let _ = send_assistant_api_error_message(&event_tx, &params.turn_id, &error_text).await;
             let mut terminal = transitions::Terminal::new("model_error");
@@ -2344,6 +2348,7 @@ where
                     schedule_stop_failure_hooks_for_api_error(
                         error.clone(),
                         last_assistant_message.map(str::to_string),
+                        &params.tool_use_context,
                     );
                     let terminal_reason = terminal_reason_for_system_api_error(&error);
                     let _ = event_tx.send(QueryEvent::ApiError(error.clone())).await;
@@ -2701,6 +2706,7 @@ where
                 schedule_stop_failure_hooks_for_api_error(
                     error.clone(),
                     last_assistant_text(&assistant_messages),
+                    &params.tool_use_context,
                 );
                 let _ = event_tx.send(QueryEvent::ApiError(error.clone())).await;
                 if send_assistant_api_error_message(&event_tx, &params.turn_id, &error.content)
@@ -2792,6 +2798,7 @@ where
                     schedule_stop_failure_hooks_for_api_error(
                         error.clone(),
                         last_assistant_text(&assistant_messages),
+                        &params.tool_use_context,
                     );
                     let _ = event_tx.send(QueryEvent::ApiError(error.clone())).await;
                     if send_assistant_api_error_message(&event_tx, &params.turn_id, &error.content)
@@ -5049,21 +5056,31 @@ fn terminal_reason_for_system_api_error(
     "model_error"
 }
 
+/// `context` is CC's `toolUseContext` argument (`query.ts`
+/// `executeStopFailureHooks(lastMessage, toolUseContext)`); its agent
+/// identity is read at the call, before the fire-and-forget spawn.
 fn schedule_stop_failure_hooks_for_api_error(
     error: crate::types::message::SystemApiErrorMessage,
     last_assistant_message: Option<String>,
+    context: &crate::tool::ToolUseContext,
 ) {
+    let agent = (context.agent_id.clone(), context.agent_type.clone());
     // Maps to CC `query.ts` `void executeStopFailureHooks(...)`: fire-and-forget.
     #[cfg(not(test))]
     {
         tokio::spawn(async move {
-            execute_stop_failure_hooks_for_api_error(&error, last_assistant_message.as_deref())
-                .await;
+            execute_stop_failure_hooks_for_api_error(
+                &error,
+                last_assistant_message.as_deref(),
+                agent.0.as_deref(),
+                agent.1.as_deref(),
+            )
+            .await;
         });
     }
     #[cfg(test)]
     {
-        let _ = (error, last_assistant_message);
+        let _ = (error, last_assistant_message, agent);
     }
 }
 
@@ -5071,6 +5088,8 @@ fn schedule_stop_failure_hooks_for_api_error(
 async fn execute_stop_failure_hooks_for_api_error(
     error: &crate::types::message::SystemApiErrorMessage,
     last_assistant_message: Option<&str>,
+    agent_id: Option<&str>,
+    agent_type: Option<&str>,
 ) {
     // CC `executeStopFailureHooks` passes `getAppState: toolUseContext?.getAppState`
     // into `executeHooksOutsideREPL` (`utils/hooks.ts:3621-3626`), so session
@@ -5095,6 +5114,8 @@ async fn execute_stop_failure_hooks_for_api_error(
         error_match,
         error.error_details.as_deref().or(Some(&error.api_error)),
         last_assistant_message,
+        agent_id,
+        agent_type,
         Vec::new(),
     )
     .await;

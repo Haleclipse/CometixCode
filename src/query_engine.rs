@@ -372,6 +372,12 @@ impl QueryEngine {
         self.init_schema = Some(schema);
     }
 
+    /// CC print's `options.agent`: the `--agent` flag only (`main.tsx:3962`),
+    /// not the settings agent.
+    pub(crate) fn agent(&self) -> Option<&str> {
+        self.config.agent.as_deref()
+    }
+
     pub(crate) fn set_system_prompt(&mut self, prompt: String) {
         self.overrides.system_prompt = Some(prompt);
     }

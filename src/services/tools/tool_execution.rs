@@ -3699,9 +3699,8 @@ fn post_tool_hook_event(status: Option<ToolResultStatus>, aborted: bool) -> Post
 ///   `PermissionContext.ts:216-217` (PermissionRequest, where the last two
 ///   take it as a parameter).
 /// - `agent_id` / `agent_type`: `toolUseContext.agentId` / `agentType`
-///   (`:306`, `:319`, `:325-326`). `agent_type` has no
-///   `getMainThreadAgentType()` fallback in this port — see
-///   `create_base_hook_input_object`.
+///   (`:306`, `:319`, `:325-326`); on the main thread `agent_type` falls back
+///   to `getMainThreadAgentType()` in `create_base_hook_input_object`.
 ///
 /// `session_id` and `transcript_path` used to be left at `Default::default()`
 /// here; the JSON rail hid that (its `is_empty()` fallbacks re-derive both).

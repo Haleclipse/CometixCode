@@ -18,8 +18,9 @@ const TOOL_HOOK_TIMEOUT_MS: u64 = 30_000;
 /// Both CC call sites pass `undefined` for `permissionMode` — `TaskCreateTool.ts`
 /// `executeTaskCreatedHooks(taskId, subject, description, getAgentName(),
 /// getTeamName(), undefined, …)` and the identical `TaskUpdateTool.ts:235-245`
-/// — and neither passes any agent info, so `permission_mode`, `agent_id` and
-/// `agent_type` are all absent on the wire.
+/// — and neither passes any agent info, so `permission_mode` and `agent_id`
+/// are absent on the wire and `agent_type` is the main thread's
+/// (`hooks.ts:319`).
 fn task_base_input() -> HookInputBuilder {
     HookInputBuilder::from_base(super::create_base_hook_input_object(&HookContext::default()))
 }

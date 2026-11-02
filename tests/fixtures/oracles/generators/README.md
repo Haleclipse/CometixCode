@@ -175,6 +175,12 @@ them. Only the generators are kept here; the corpora are rebuilt on demand.
   UTF-16, so the Rust `&str` holds it unchanged. Characters whose case
   mapping Unicode 16 or 17 added are left out: Node 24 (16.0) and Bun (15.1)
   disagree on them, and regress's tables are 17.0.
+- `hook_input_key_order_oracle.mjs` prints the key order of the SubagentStop,
+  SubagentStart, SessionStart and Stop hook inputs (literals copied from
+  `utils/hooks.ts`) with and without a main-thread agent type: the agent keys
+  a literal assigns after the `createBaseHookInput` spread keep the base's
+  slots. Identical under Node 24 and Bun; the expected orders are written out
+  in `services::hooks` tests (`hook_inputs_keep_the_official_agent_key_slots`).
 
 ## Harness
 
