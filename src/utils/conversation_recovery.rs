@@ -154,18 +154,24 @@ pub fn load_conversation_for_resume(
         None,
         None,
     );
-    let (hook_messages, hook_rows) =
-        crate::utils::session_start::project_hook_result_messages(&hook_result_messages);
+    // CC `:565-568`: the hook messages are attachment messages appended to
+    // the one array, so both projections read them like any other.
     let mut typed = messages_from_entries(&deserialized.messages);
-    let mut renderable_messages = crate::utils::messages::normalize_messages(&typed);
-    typed.extend(hook_messages);
-    renderable_messages.extend(hook_rows);
     let mut entries = deserialized.messages;
-    entries.extend(
+    entries.extend(hook_result_messages.iter().map(|message| {
+        serde_json::json!({
+            "type": "attachment",
+            "uuid": message.uuid,
+            "timestamp": message.timestamp.to_rfc3339(),
+            "attachment": message.payload_for_transcript(),
+        })
+    }));
+    typed.extend(
         hook_result_messages
-            .iter()
-            .filter_map(|message| serde_json::to_value(message).ok()),
+            .into_iter()
+            .map(crate::types::message::Message::Attachment),
     );
+    let renderable_messages = crate::utils::messages::normalize_messages(&typed);
     let log = log.unwrap_or_default();
     Some(crate::utils::session_restore::ResumeLoadResult {
         messages: Arc::new(typed),
@@ -957,18 +963,28 @@ mod tests {
         assert_eq!(loaded.session_id.as_deref(), Some("startup-resume-session"));
         #[cfg(not(windows))]
         {
-            assert!(loaded.messages.iter().any(|message| matches!(
-                message,
-                crate::types::message::Message::HookResult(hook)
-                    if hook.attachment.get("content").and_then(serde_json::Value::as_str)
-                        == Some("start hook message")
-            )));
-            assert!(loaded.renderable_messages.iter().any(|message| matches!(
-                &message.kind,
-                RenderableMessageKind::System(
-                    crate::types::message::SystemMessage::Informational { content, .. }
-                ) if content == "start hook message"
-            )));
+            // CC `:565-568`: an attachment message appended to the one
+            // array, which both projections and the entries read.
+            let is_hook_message = |attachment: &crate::types::message::Attachment| {
+                matches!(
+                    attachment,
+                    crate::types::message::Attachment::HookSystemMessage { content, .. }
+                        if content == "start hook message"
+                )
+            };
+            assert!(matches!(
+                loaded.messages.last(),
+                Some(crate::types::message::Message::Attachment(hook))
+                    if is_hook_message(&hook.attachment)
+            ));
+            assert!(matches!(
+                loaded.renderable_messages.last().map(|message| &message.kind),
+                Some(RenderableMessageKind::Attachment(attachment)) if is_hook_message(attachment)
+            ));
+            let entry = loaded.entries.last().unwrap();
+            assert_eq!(entry["type"], "attachment");
+            assert_eq!(entry["attachment"]["type"], "hook_system_message");
+            assert_eq!(entry["uuid"], loaded.messages.last().unwrap().uuid());
         }
 
         crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();

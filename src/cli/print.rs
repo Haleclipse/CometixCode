@@ -3141,8 +3141,8 @@ mod tests {
         for seed in [&fork_seed, &seed] {
             assert!(matches!(
                 seed.processed().unwrap().messages.last(),
-                Some(crate::types::message::Message::HookResult(hook))
-                    if hook.attachment["type"] == "hook_additional_context"
+                Some(crate::types::message::Message::Attachment(hook))
+                    if hook.attachment_type() == "hook_additional_context"
             ));
         }
         drop(fork_seed);
@@ -3217,8 +3217,8 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert!(matches!(
             &messages[0],
-            crate::types::message::Message::HookResult(hook)
-                if hook.attachment["type"] == "hook_additional_context"
+            crate::types::message::Message::Attachment(hook)
+                if hook.attachment_type() == "hook_additional_context"
         ));
     }
 

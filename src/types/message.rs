@@ -29,7 +29,10 @@ use super::ids::ToolUseId;
 ///   - 'assistant' → AssistantMessage
 ///   - 'attachment' → AttachmentMessage (file/directory/skill/memory)
 ///   - 'progress' → ProgressMessage
-///   - 'hook_result' → HookResultMessage
+///
+/// The generated stub's `HookResultMessage` member (`type: 'hook_result'`,
+/// types/message.ts:119) has no producer or discriminant anywhere in the CC
+/// tree, so it is not a member here; see [`HookResultMessage`].
 ///
 /// No serde on the union itself: JSONL/session wire shapes are hand-written
 /// at the adapters, and the CC `Message` union (types/message.ts:120-125) is
@@ -42,7 +45,6 @@ pub enum Message {
     System(SystemMessage),
     Attachment(AttachmentMessage),
     Progress(ProgressMessage),
-    HookResult(HookResultMessage),
 }
 
 /// Maps to: CC `types/message.ts:114` `ProgressMessage<P> = MessageBase &
@@ -58,28 +60,23 @@ pub struct ProgressMessage {
     pub data: ToolUseProgressMessage,
 }
 
-/// Maps to: CC `types/message.ts` `HookResultMessage` returned by
-/// `processSessionStartHooks`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HookResultMessage {
-    #[serde(rename = "type")]
-    pub message_type: String,
-    pub uuid: String,
-    pub timestamp: DateTime<Utc>,
-    pub attachment: serde_json::Value,
-}
-
-impl HookResultMessage {
-    pub fn attachment(attachment: serde_json::Value) -> Self {
-        Self {
-            message_type: "hook_result".to_string(),
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
-            attachment,
-        }
-    }
-}
+/// Maps to: CC `HookResultMessage`, the type of `HookResult.message` and
+/// `AggregatedHookResult.message` (`utils/hooks.ts:339`, `:360`) and of what
+/// `processSessionStartHooks` returns (`utils/sessionStart.ts:43`).
+///
+/// The generated stub declares it as a `type: 'hook_result'` message
+/// (types/message.ts:119), but nothing in the CC tree produces or tests for
+/// that type: every value is a `createAttachmentMessage(…)` result — the
+/// per-hook messages (`hooks.ts:2168-2716`), the outer loop's
+/// `hook_system_message` (`:2772`), `sessionStart.ts:164-171` — or the
+/// progress message `executeHooks` yields before running (`hooks.ts:2094-2116`).
+/// The port carries the attachments. The progress half is not produced on
+/// these paths. CC does collect it (`sessionStart.ts:141-143`), so a matched
+/// hook that printed nothing still makes `/clear`'s and the deferred
+/// prepend's length checks true, but CC filters it from rendering
+/// (`Messages.tsx:590`), the transcript (`sessionStorage.ts:4352`) and the
+/// API, so it has no visible effect.
+pub type HookResultMessage = AttachmentMessage;
 
 /// Maps to: CC `types/message.ts` `StreamEvent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1827,19 +1824,6 @@ mod tests {
     }
 
     #[test]
-    fn hook_result_message_serializes_like_official_message() {
-        let message = HookResultMessage::attachment(serde_json::json!({
-            "type": "hook_additional_context",
-            "content": ["context"]
-        }));
-
-        let json = serde_json::to_value(&message).unwrap();
-        assert_eq!(json["type"], "hook_result");
-        assert_eq!(json["attachment"]["type"], "hook_additional_context");
-        assert!(json["uuid"].as_str().is_some_and(|uuid| !uuid.is_empty()));
-    }
-
-    #[test]
     fn tool_use_summary_serializes_like_official_message() {
         let message = ToolUseSummaryMessage::new(
             "Read manifest".to_string(),
@@ -1862,7 +1846,6 @@ impl Message {
             Message::System(m) => m.timestamp(),
             Message::Attachment(m) => m.timestamp,
             Message::Progress(m) => m.timestamp,
-            Message::HookResult(m) => m.timestamp,
         }
     }
 
@@ -1875,7 +1858,6 @@ impl Message {
             Message::System(m) => m.uuid(),
             Message::Attachment(m) => &m.uuid,
             Message::Progress(m) => &m.uuid,
-            Message::HookResult(m) => &m.uuid,
         }
     }
 }

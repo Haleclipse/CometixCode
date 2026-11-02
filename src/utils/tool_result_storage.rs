@@ -659,8 +659,7 @@ fn collect_tool_result_groups(
             crate::types::message::Message::Assistant(_) => flush(&mut groups, &mut current),
             crate::types::message::Message::System(_)
             | crate::types::message::Message::Attachment(_)
-            | crate::types::message::Message::Progress(_)
-            | crate::types::message::Message::HookResult(_) => {}
+            | crate::types::message::Message::Progress(_) => {}
         }
     }
     flush(&mut groups, &mut current);

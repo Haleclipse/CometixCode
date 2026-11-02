@@ -183,7 +183,7 @@ pub struct CompactionResult {
     pub boundary_marker: SystemMessage,
     pub summary_messages: Vec<UserMessage>,
     pub attachments: Vec<AttachmentMessage>,
-    pub hook_results: Vec<Message>,
+    pub hook_results: Vec<crate::types::message::HookResultMessage>,
     pub messages_to_keep: Option<Vec<Message>>,
     pub user_display_message: Option<String>,
     pub pre_compact_token_count: Option<i64>,
@@ -212,7 +212,7 @@ pub fn build_post_compact_messages(result: &CompactionResult) -> Vec<Message> {
         messages.extend(messages_to_keep.iter().cloned());
     }
     messages.extend(result.attachments.iter().cloned().map(Message::Attachment));
-    messages.extend(result.hook_results.iter().cloned());
+    messages.extend(result.hook_results.iter().cloned().map(Message::Attachment));
     messages
 }
 
@@ -680,10 +680,7 @@ pub async fn compact_conversation(
         None,
         context.main_loop_model.as_deref(),
     )
-    .await
-    .into_iter()
-    .map(Message::HookResult)
-    .collect::<Vec<_>>();
+    .await;
 
     // Maps to CC `compact.ts` `reAppendSessionMetadata()` after a successful
     // compact so custom title/tag stay inside the resume tail window.
@@ -872,10 +869,7 @@ pub async fn partial_compact_conversation(
         None,
         context.main_loop_model.as_deref(),
     )
-    .await
-    .into_iter()
-    .map(Message::HookResult)
-    .collect();
+    .await;
     let parent = if direction == PartialCompactDirection::UpTo {
         all_messages[..pivot]
             .iter()
@@ -1202,7 +1196,7 @@ fn finalize_compaction_result(
     compaction_usage: Option<crate::types::message::TokenUsage>,
     attachments: Vec<AttachmentMessage>,
     rebuilt_read_file_state: Vec<crate::utils::query_helpers::ReadFileStateEntry>,
-    hook_results: Vec<Message>,
+    hook_results: Vec<crate::types::message::HookResultMessage>,
     user_display_message: Option<String>,
 ) -> CompactionResult {
     let mut pre_compact_discovered_tools =
@@ -1504,10 +1498,13 @@ mod tests {
             "type": "file",
             "displayPath": "src/lib.rs"
         }));
-        let hook = Message::System(SystemMessage::informational(
-            "hook",
-            crate::types::message::SystemMessageLevel::Info,
-        ));
+        let hook = AttachmentMessage::new(serde_json::json!({
+            "type": "hook_system_message",
+            "content": "hook",
+            "hookName": "SessionStart",
+            "toolUseID": "SessionStart",
+            "hookEvent": "SessionStart"
+        }));
         let result = CompactionResult {
             boundary_marker: boundary,
             summary_messages: vec![summary],
@@ -1527,7 +1524,11 @@ mod tests {
         assert!(matches!(messages[1], Message::User(_)));
         assert!(matches!(messages[2], Message::Assistant(_)));
         assert!(matches!(messages[3], Message::Attachment(_)));
-        assert!(matches!(messages[4], Message::System(_)));
+        // CC `compact.ts:330-338`: the hook results come last.
+        assert!(matches!(
+            &messages[4],
+            Message::Attachment(message) if message.attachment_type() == "hook_system_message"
+        ));
     }
 
     #[test]

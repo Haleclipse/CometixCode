@@ -1167,8 +1167,7 @@ fn count_typed_message_media(message: &Message) -> usize {
         Message::Assistant(_)
         | Message::System(_)
         | Message::Attachment(_)
-        | Message::Progress(_)
-        | Message::HookResult(_) => 0,
+        | Message::Progress(_) => 0,
     }
 }
 
@@ -2085,10 +2084,7 @@ fn build_sdk_message_create_plan(
             Message::Assistant(assistant) => Some(MessageRef::Assistant(assistant)),
             // Progress never reaches the API payload (CC filters it out of
             // messagesForAPI alongside the other non-model members).
-            Message::System(_)
-            | Message::Attachment(_)
-            | Message::Progress(_)
-            | Message::HookResult(_) => None,
+            Message::System(_) | Message::Attachment(_) | Message::Progress(_) => None,
         })
         .collect::<Vec<_>>();
     let local_messages = add_cache_breakpoints(

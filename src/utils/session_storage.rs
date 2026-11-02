@@ -1126,51 +1126,18 @@ fn agent_transcript_entry_to_message(
                 transcript_entry_timestamp(&entry),
             ),
         )),
-        "hook_result" => Some(crate::types::message::Message::HookResult(
-            crate::types::message::HookResultMessage {
-                message_type: "hook_result".to_string(),
-                uuid: entry
-                    .get("uuid")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                timestamp: transcript_entry_timestamp(&entry),
-                attachment: entry.get("attachment")?.clone(),
-            },
+        "attachment" => Some(crate::types::message::Message::Attachment(
+            // Typed at the seam (batch D2); unrecognized payloads ride
+            // `Attachment::Unknown`, and the verbatim wire form is kept so
+            // fields the typed enum does not declare survive a round-trip the
+            // way CC's plain JS object does. Hook attachments are no
+            // exception: CC has no other carrier for them.
+            crate::types::message::AttachmentMessage::from_wire_payload(
+                transcript_entry_uuid(&entry),
+                transcript_entry_timestamp(&entry),
+                entry.get("attachment")?.clone(),
+            ),
         )),
-        "attachment" => {
-            let attachment_type = entry
-                .pointer("/attachment/type")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .to_string();
-            if attachment_type.starts_with("hook_") {
-                Some(crate::types::message::Message::HookResult(
-                    crate::types::message::HookResultMessage {
-                        message_type: "attachment".to_string(),
-                        uuid: entry
-                            .get("uuid")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                        timestamp: transcript_entry_timestamp(&entry),
-                        attachment: entry.get("attachment")?.clone(),
-                    },
-                ))
-            } else {
-                Some(crate::types::message::Message::Attachment(
-                    // Typed at the seam (batch D2); unrecognized payloads ride
-                    // `Attachment::Unknown`, and the verbatim wire form is kept
-                    // so fields the typed enum does not declare survive a
-                    // round-trip the way CC's plain JS object does.
-                    crate::types::message::AttachmentMessage::from_wire_payload(
-                        transcript_entry_uuid(&entry),
-                        transcript_entry_timestamp(&entry),
-                        entry.get("attachment")?.clone(),
-                    ),
-                ))
-            }
-        }
         _ => None,
     }
 }
@@ -4274,8 +4241,6 @@ pub struct TeamInfo {
 
 /// L1 incremental typed writer retained for headless callers. Interactive
 /// history uses `record_typed_messages_with_team` with an explicit parent hint.
-/// Pre-mount/resume SessionStart still uses this path (a documented existing
-/// deviation: CC REPL.tsx:2406-2413 only appends its hook messages to history).
 pub fn record_typed_messages(messages: &[crate::types::message::Message]) -> anyhow::Result<()> {
     if !is_session_write_enabled() {
         return Ok(());
@@ -5178,36 +5143,6 @@ fn typed_message_entry(
                 entry_uuid,
             ))
         }
-        // A hook result at CC runtime is an ATTACHMENT-typed row:
-        // `createAttachmentMessage` (utils/attachments.ts:3201-3210) is the
-        // only construction the hook pipeline uses (hooks.ts:2168-2683,
-        // sessionStart.ts:164-171/:221-228), and the `hook_result` union
-        // member (types/message.ts:119) has no runtime producer anywhere in
-        // the tree — CC's own consumers discriminate the values with
-        // `message?.type === 'attachment'` (hooks.ts:2241/:2281). So this arm
-        // keeps writing `"type":"attachment"` (CC's real wire shape) and
-        // takes the same `isLoggableMessage` withholding as the `Attachment`
-        // arm above, because CC keys that filter on the WIRE type
-        // (sessionStorage.ts:4357). Without the gate an external build wrote
-        // hook rows CC withholds. Latent today on the loop paths (#158's
-        // is_recordable_message stops the AgentTool sidechain, and query.rs
-        // has no HookResult send site), but the SessionStart projection
-        // (session_start.rs) mints these into REPL history, which lands here
-        // through `record_typed_message`.
-        Message::HookResult(message) => {
-            if attachment_row_is_withheld(&message.attachment) {
-                return None;
-            }
-            Some((
-                serde_json::json!({
-                    "type":"attachment",
-                    "uuid":message.uuid,
-                    "timestamp":message.timestamp.to_rfc3339(),
-                    "attachment":message.attachment
-                }),
-                message.uuid.clone(),
-            ))
-        }
         // CC never writes progress to any JSONL: both `insertMessageChain`
         // callers (`recordTranscript` sessionStorage.ts:1414/1433,
         // `recordSidechainTranscript` :1451-1462) run
@@ -5233,10 +5168,11 @@ fn typed_message_entry(
 /// is a compile-time feature rather than CC's runtime lookup, so the two
 /// audiences are covered by `just test-all-audiences`, not by one run.
 ///
-/// Shared by BOTH arms of `typed_message_entry` that emit
-/// `"type":"attachment"` rows (`Message::Attachment` and
-/// `Message::HookResult`), because CC keys the filter on the wire type,
-/// not on which union member carried the payload.
+/// Hook output takes it like every other attachment: a hook result at CC
+/// runtime is an attachment message (`createAttachmentMessage`,
+/// utils/attachments.ts:3201-3210; hooks.ts:2168-2716,
+/// sessionStart.ts:164-171), and CC keys the filter on the wire type
+/// (sessionStorage.ts:4357).
 fn attachment_row_is_withheld(payload: &serde_json::Value) -> bool {
     if crate::utils::build_profile::build_audience().is_internal() {
         return false;
@@ -6827,6 +6763,46 @@ mod tests {
                     crate::types::message::UserContent::MetaDocument { .. }
                 ])
         ));
+    }
+
+    /// The agent-transcript reader takes a hook row like any attachment row
+    /// (typed, payload kept verbatim); `hook_result` is no CC entry type
+    /// (`isTranscriptMessage`, sessionStorage.ts:139-145).
+    #[test]
+    fn agent_transcript_hook_rows_load_as_typed_attachments() {
+        let payload = serde_json::json!({
+            "type": "hook_system_message",
+            "content": "agent hook note",
+            "hookName": "SubagentStart",
+            "toolUseID": "batch",
+            "hookEvent": "SubagentStart"
+        });
+        let restored = agent_transcript_entry_to_message(serde_json::json!({
+            "type": "attachment",
+            "uuid": "agent-hook",
+            "timestamp": "2026-07-12T00:00:00.000Z",
+            "attachment": payload
+        }));
+        assert!(matches!(
+            &restored,
+            Some(crate::types::message::Message::Attachment(message))
+                if message.uuid == "agent-hook"
+                    && matches!(
+                        &message.attachment,
+                        crate::types::message::Attachment::HookSystemMessage { content, .. }
+                            if content == "agent hook note"
+                    )
+                    && message.payload_for_transcript() == payload
+        ));
+        assert!(
+            agent_transcript_entry_to_message(serde_json::json!({
+                "type": "hook_result",
+                "uuid": "agent-hook-result",
+                "timestamp": "2026-07-12T00:00:00.000Z",
+                "attachment": payload
+            }))
+            .is_none()
+        );
     }
 
     #[test]
@@ -10313,16 +10289,13 @@ mod tests {
 
     /// Maps to: CC `isLoggableMessage` (sessionStorage.ts:4351-4367).
     ///
-    /// A hook result at CC runtime is an attachment-typed row
-    /// (`createAttachmentMessage`, utils/attachments.ts:3201-3210 — the
-    /// `hook_result` union member of types/message.ts:119 has no runtime
-    /// producer), and the filter keys on that WIRE type. So the
-    /// `Message::HookResult` arm — which writes `"type":"attachment"` —
-    /// takes the same withholding as the `Attachment` arm: an external
-    /// build writes nothing, except `hook_additional_context` behind
-    /// `CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT`; an internal build
-    /// writes everything. Asserted against the CURRENT build audience;
-    /// both sides run under `just test-all-audiences`.
+    /// A hook result at CC runtime is an attachment message
+    /// (`createAttachmentMessage`, utils/attachments.ts:3201-3210), and the
+    /// filter keys on that wire type: an external build writes none of
+    /// them, except `hook_additional_context` behind
+    /// `CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT`; an internal build writes
+    /// everything. Asserted against the CURRENT build audience; both sides
+    /// run under `just test-all-audiences`.
     #[test]
     fn hook_results_take_the_attachment_withholding_like_official() {
         let _lock = TEST_ENV_LOCK
@@ -10330,10 +10303,10 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::utils::process_env::remove("CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT");
 
-        // The SessionStart projection's two payload shapes
+        // The SessionStart results' two payload shapes
         // (session_start.rs#hook_result_messages ↔ sessionStart.ts:164-171).
-        let context = crate::types::message::Message::HookResult(
-            crate::types::message::HookResultMessage::attachment(serde_json::json!({
+        let context = crate::types::message::Message::Attachment(
+            crate::types::message::AttachmentMessage::new(serde_json::json!({
                 "type": "hook_additional_context",
                 "content": ["hook output"],
                 "hookName": "SessionStart",
@@ -10341,8 +10314,8 @@ mod tests {
                 "hookEvent": "SessionStart"
             })),
         );
-        let system = crate::types::message::Message::HookResult(
-            crate::types::message::HookResultMessage::attachment(serde_json::json!({
+        let system = crate::types::message::Message::Attachment(
+            crate::types::message::AttachmentMessage::new(serde_json::json!({
                 "type": "hook_system_message",
                 "content": "a system note",
                 "hookName": "SessionStart",

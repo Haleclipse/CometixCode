@@ -345,17 +345,11 @@ pub fn process_resumed_conversation(
             },
         );
         restore_worktree_for_resume(result.worktree_session.as_ref())?;
+        // CC writes no message here (`:474-487`): the resume hooks' messages
+        // reach the file through the REPL's `useLogMessages`, once the
+        // conversation grows past the initial messages (`REPL.tsx:5107`).
         crate::utils::session_storage::adopt_resumed_session_file()
             .map_err(|error| format!("Failed to adopt resumed session {session_id}: {error}"))?;
-        let hook_messages = result
-            .messages
-            .iter()
-            .filter(|message| matches!(message, crate::types::message::Message::HookResult(_)))
-            .cloned()
-            .collect::<Vec<_>>();
-        crate::utils::session_storage::record_typed_messages(&hook_messages).map_err(|error| {
-            format!("Failed to record resumed SessionStart hooks for {session_id}: {error}")
-        })?;
     }
 
     // CC restores the read-file state and the bash tools when the REPL mounts
@@ -1230,6 +1224,93 @@ mod tests {
             read_paths,
             vec![worktree.join("rel.txt").display().to_string()]
         );
+    }
+
+    /// CC `processResumedConversation` writes no message
+    /// (`sessionRestore.ts:474-487`): the resume hooks' messages reach the
+    /// file through the REPL's `useLogMessages` once the conversation grows
+    /// (`REPL.tsx:5107`). A context the transcript may keep
+    /// (`CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT`) is among the resumed
+    /// messages but not yet in the file.
+    #[cfg(not(windows))]
+    #[test]
+    fn launch_resume_writes_no_hook_message_before_the_conversation_grows() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = [
+            EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
+            EnvVarGuard::set("CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT", "1"),
+            EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+        ];
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-resume-no-early-hook-write-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let session_id = "resume-no-early-hook-write";
+        let path = root.join(format!("{session_id}.jsonl"));
+        let entries = vec![json!({
+            "type":"user",
+            "uuid":"resume-user",
+            "parentUuid":null,
+            "timestamp":"2026-07-12T00:00:00Z",
+            "sessionId":session_id,
+            "message":{"role":"user","content":"resume me"}
+        })];
+        std::fs::write(&path, format!("{}\n", entries[0])).unwrap();
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson {
+                hooks: Some(json!({
+                    "SessionStart": [{"matcher": "resume", "hooks": [{
+                        "type": "command",
+                        "command": r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"resume-context-marker"}}'"#,
+                        "timeout": 5
+                    }]}]
+                })),
+                ..crate::utils::settings::SettingsJson::default()
+            },
+            None,
+            false,
+        );
+        crate::utils::session_storage::clear_session_metadata();
+
+        let loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+            Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                crate::types::logs::LogOption {
+                    session_id: Some(session_id.to_string()),
+                    messages: entries,
+                    full_path: Some(path.clone()),
+                    ..crate::types::logs::LogOption::default()
+                },
+            )),
+            None,
+        )
+        .unwrap();
+        let processed = process_resumed_conversation(
+            loaded,
+            None,
+            Arc::new(crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default()),
+        )
+        .unwrap();
+        futures::executor::block_on(crate::utils::session_storage::flush_session_storage())
+            .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        crate::utils::session_storage::clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(processed.messages.iter().any(|message| matches!(
+            message,
+            crate::types::message::Message::Attachment(hook)
+                if hook.attachment_type() == "hook_additional_context"
+        )));
+        assert!(!written.contains("resume-context-marker"), "{written}");
     }
 
     #[test]

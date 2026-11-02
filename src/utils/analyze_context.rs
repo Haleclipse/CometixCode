@@ -406,9 +406,6 @@ fn count_message_breakdown(messages: &[Message]) -> ContextMessageBreakdown {
                         system.content().unwrap_or(""),
                     ) as u64;
             }
-            Message::HookResult(hook) => {
-                breakdown.user_message_tokens += estimate_json(&hook.attachment);
-            }
             // Progress never reaches the model context (CC
             // tokenEstimation.ts:368 returns 0 for it).
             Message::Progress(_) => {}

@@ -198,23 +198,6 @@ fn rough_token_count_estimation_for_message(message: &Message) -> i64 {
             })
             .sum()
         }
-        Message::HookResult(hook)
-            if hook
-                .attachment
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                == Some("hook_additional_context") =>
-        {
-            hook.attachment
-                .get("content")
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .map(rough_token_count_estimation)
-                .sum()
-        }
-        Message::HookResult(_) => 0,
     }
 }
 

@@ -53,10 +53,7 @@ pub fn extract_conversation_text(messages: &[Message]) -> String {
                     }
                 }));
             }
-            Message::System(_)
-            | Message::Attachment(_)
-            | Message::Progress(_)
-            | Message::HookResult(_) => {}
+            Message::System(_) | Message::Attachment(_) | Message::Progress(_) => {}
         }
     }
     tail_utf16(&parts.join("\n"), MAX_CONVERSATION_TEXT_UTF16)

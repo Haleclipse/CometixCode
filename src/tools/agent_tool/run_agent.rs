@@ -1870,10 +1870,6 @@ fn record_query_event_to_agent_transcript(
 /// them and the file: on an `ant` build every attachment was persisted, and
 /// each one also took the parent cursor, so the chain CC writes as
 /// `assistant → user` was written as `assistant → attachment → user`.
-///
-/// `hook_result` has no CC counterpart in this union (it is the port's carrier
-/// for `processSessionStartHooks` output) and is rejected for the same reason
-/// its wire type — `attachment` — is.
 fn is_recordable_message(message: &Message) -> bool {
     match message {
         Message::Assistant(_) | Message::User(_) | Message::Progress(_) => true,
@@ -1881,7 +1877,7 @@ fn is_recordable_message(message: &Message) -> bool {
             system,
             crate::types::message::SystemMessage::CompactBoundary { .. }
         ),
-        Message::Attachment(_) | Message::HookResult(_) => false,
+        Message::Attachment(_) => false,
     }
 }
 
@@ -4883,12 +4879,6 @@ mod tests {
                     "content": ["SECRET-FROM-HOOK"],
                     "hookName": "SubagentStart",
                     "hookEvent": "SubagentStart",
-                })),
-            )),
-            crate::query::QueryEvent::Message(Message::HookResult(
-                crate::types::message::HookResultMessage::attachment(serde_json::json!({
-                    "type": "hook_additional_context",
-                    "content": ["SECRET-FROM-HOOK-RESULT"],
                 })),
             )),
             crate::query::QueryEvent::Message(Message::Assistant(AssistantMessage {

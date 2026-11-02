@@ -394,7 +394,7 @@ pub fn build_transcript_entries(messages: &[Message]) -> Vec<TranscriptEntry> {
                     });
                 }
             }
-            Message::System(_) | Message::Progress(_) | Message::HookResult(_) => {}
+            Message::System(_) | Message::Progress(_) => {}
         }
     }
     transcript

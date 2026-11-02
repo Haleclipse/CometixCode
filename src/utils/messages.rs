@@ -546,7 +546,6 @@ impl MessageNormalizer {
                     },
                 });
             }
-            Message::HookResult(_) => {}
         }
     }
 }
@@ -2132,8 +2131,7 @@ pub fn reorder_attachments_for_api(messages: Vec<Message>) -> Vec<Message> {
     let mut result = Vec::with_capacity(messages.len());
     let mut pending_attachments = Vec::new();
     for message in messages.into_iter().rev() {
-        // HookResult is the typed carrier for CC hook attachment messages.
-        if matches!(message, Message::Attachment(_) | Message::HookResult(_)) {
+        if matches!(message, Message::Attachment(_)) {
             pending_attachments.push(message);
         } else {
             let is_stopping_point = matches!(&message, Message::Assistant(_))
@@ -2177,9 +2175,6 @@ pub fn normalize_messages_for_api_with_model(
         );
     let mut result: Vec<Message> = Vec::new();
     for message in reorder_attachments_for_api(messages) {
-        // Existing HookResult transport carries CC hook attachments. Route
-        // additionalContext through its sole normalizeAttachmentForAPI owner
-        // (:4117-4128), including the source isMeta envelope.
         let message = match message {
             // CC messages.ts:2078-2093 converts local-command output to an
             // ordinary user envelope before the same adjacent-user merge.
@@ -2195,14 +2190,6 @@ pub fn normalize_messages_for_api_with_model(
                 user.timestamp = base.timestamp;
                 Message::User(user)
             }
-            Message::HookResult(hook) if hook.attachment["type"] == "hook_additional_context" => {
-                Message::Attachment(crate::types::message::AttachmentMessage::from_wire_payload(
-                    hook.uuid,
-                    hook.timestamp,
-                    hook.attachment,
-                ))
-            }
-            Message::HookResult(_) => continue,
             // CC :2201–2245 normalizes only actual matching tools, using the
             // canonical tool name. This owned request copy leaves history intact.
             Message::Assistant(mut assistant) => {
@@ -4306,7 +4293,7 @@ mod tests {
 
     #[test]
     fn normalize_messages_for_api_injects_hook_additional_context_like_official() {
-        let hook = crate::types::message::HookResultMessage::attachment(serde_json::json!({
+        let hook = crate::types::message::AttachmentMessage::new(serde_json::json!({
             "type": "hook_additional_context",
             "content": ["resume context", "second line"],
             "hookName": "SessionStart",
@@ -4316,7 +4303,7 @@ mod tests {
 
         let normalized = normalize_messages_for_api(vec![
             typed_user_message("resumed prompt"),
-            crate::types::message::Message::HookResult(hook),
+            crate::types::message::Message::Attachment(hook),
         ]);
 
         // CC :1481-1529 bubbles the hook attachment before the prompt;

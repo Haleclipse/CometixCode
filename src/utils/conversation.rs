@@ -34,8 +34,8 @@
 
 use crate::types::ids::ToolUseId;
 use crate::types::message::{
-    AssistantContent, AssistantMessage, AttachmentMessage, HookResultMessage, Message, StopReason,
-    TokenUsage, ToolResult, ToolUseBlock, UserContent, UserMessage,
+    AssistantContent, AssistantMessage, AttachmentMessage, Message, StopReason, TokenUsage,
+    ToolResult, ToolUseBlock, UserContent, UserMessage,
 };
 pub use crate::utils::messages::NO_RESPONSE_REQUESTED;
 
@@ -762,44 +762,15 @@ fn value_to_message(value: serde_json::Value) -> Option<Message> {
                 &value, entry_uuid, timestamp,
             ),
         )),
-        "hook_result" => Some(Message::HookResult(HookResultMessage {
-            message_type: "hook_result".to_string(),
-            uuid: value
-                .get("uuid")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        // Typed at the seam (batch D2); unrecognized payloads ride
+        // `Attachment::Unknown`, and the verbatim wire form is kept so fields
+        // the typed enum does not declare survive a round-trip. Hook output
+        // is an attachment like any other: CC has no other carrier for it.
+        "attachment" => Some(Message::Attachment(AttachmentMessage::from_wire_payload(
+            entry_uuid,
             timestamp,
-            attachment: value.get("attachment")?.clone(),
-        })),
-        "attachment" => {
-            let attachment = value.get("attachment")?;
-            let attachment_type = attachment
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            if attachment_type.starts_with("hook_") {
-                return Some(Message::HookResult(HookResultMessage {
-                    message_type: "attachment".to_string(),
-                    uuid: value
-                        .get("uuid")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                    timestamp,
-                    attachment: attachment.clone(),
-                }));
-            }
-            // Typed at the seam (batch D2); unrecognized payloads ride
-            // `Attachment::Unknown`, and the verbatim wire form is kept so
-            // fields the typed enum does not declare survive a round-trip.
-            Some(Message::Attachment(AttachmentMessage::from_wire_payload(
-                entry_uuid,
-                timestamp,
-                attachment.clone(),
-            )))
-        }
+            value.get("attachment")?.clone(),
+        ))),
         _ => None,
     }
 }
@@ -1138,26 +1109,92 @@ mod tests {
         );
     }
 
+    /// A hook row is an attachment row like any other, typed and kept
+    /// verbatim; `hook_result` is no CC entry type (`isTranscriptMessage`,
+    /// sessionStorage.ts:139-145), so such a row loads as nothing.
     #[test]
-    fn typed_messages_preserve_hook_result_attachment_payloads() {
-        let messages = into_typed_messages(vec![json!({
-            "type": "hook_result",
-            "uuid": "hook-1",
-            "timestamp": "2026-07-12T00:00:00.000Z",
-            "attachment": {
-                "type": "hook_additional_context",
-                "content": ["resume context"],
-                "hookName": "SessionStart"
-            }
-        })]);
+    fn hook_attachment_rows_load_as_typed_attachments() {
+        let payload = json!({
+            "type": "hook_additional_context",
+            "content": ["resume context"],
+            "hookName": "SessionStart",
+            "toolUseID": "SessionStart",
+            "hookEvent": "SessionStart"
+        });
+        let messages = into_typed_messages(vec![
+            json!({
+                "type": "attachment",
+                "uuid": "hook-1",
+                "timestamp": "2026-07-12T00:00:00.000Z",
+                "attachment": payload
+            }),
+            json!({
+                "type": "hook_result",
+                "uuid": "hook-2",
+                "timestamp": "2026-07-12T00:00:00.000Z",
+                "attachment": payload
+            }),
+        ]);
 
+        assert_eq!(messages.len(), 1);
         assert!(matches!(
             messages.first(),
-            Some(Message::HookResult(message))
+            Some(Message::Attachment(message))
                 if message.uuid == "hook-1"
-                    && message.attachment.pointer("/content/0")
-                        .and_then(serde_json::Value::as_str) == Some("resume context")
+                    && matches!(
+                        &message.attachment,
+                        crate::types::message::Attachment::HookAdditionalContext { content, .. }
+                            if content == &["resume context"]
+                    )
+                    && message.payload_for_transcript() == payload
         ));
+    }
+
+    /// A transcript keeps every hook row on an internal build
+    /// (`isLoggableMessage`, sessionStorage.ts:4351-4367); resumed, each
+    /// reaches the API the way `normalizeAttachmentForAPI` reads it
+    /// (`messages.ts:4090-4116`), not only the additional context.
+    #[test]
+    fn resumed_hook_rows_reach_the_model_like_official() {
+        let messages = into_typed_messages(vec![
+            json!({
+                "type": "attachment",
+                "uuid": "hook-success",
+                "timestamp": "2026-07-12T00:00:00.000Z",
+                "attachment": {
+                    "type": "hook_success",
+                    "content": "earlier output",
+                    "hookName": "SessionStart:startup",
+                    "toolUseID": "batch",
+                    "hookEvent": "SessionStart"
+                }
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "hook-blocking",
+                "timestamp": "2026-07-12T00:00:01.000Z",
+                "attachment": {
+                    "type": "hook_blocking_error",
+                    "blockingError": {"blockingError": "not allowed", "command": "guard.sh"},
+                    "hookName": "PreToolUse:Bash",
+                    "toolUseID": "toolu_1",
+                    "hookEvent": "PreToolUse"
+                }
+            }),
+        ]);
+
+        let for_api = crate::utils::messages::normalize_messages_for_api(messages);
+        let text = format!("{for_api:?}");
+        assert!(
+            text.contains("SessionStart:startup hook success: earlier output"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "PreToolUse:Bash hook blocking error from command: \\\"guard.sh\\\": not allowed"
+            ),
+            "{text}"
+        );
     }
 
     fn assistant_tool(

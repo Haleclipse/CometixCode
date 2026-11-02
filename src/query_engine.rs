@@ -755,9 +755,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
             )
             .await;
             if !hook_messages.is_empty() {
-                let (model_messages, _) =
-                    crate::utils::session_start::project_hook_result_messages(&hook_messages);
-                prior_history.extend(model_messages);
+                prior_history.extend(hook_messages.into_iter().map(Message::Attachment));
                 context.messages = prior_history.clone();
             }
         }

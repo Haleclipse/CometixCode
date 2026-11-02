@@ -94,10 +94,10 @@ fn settle(
 
 /// Maps to: CC `useDeferredHookMessages(pendingHookMessages, setMessages)`.
 ///
-/// Rust's conversation history carries model messages and rendered rows, so
-/// the caller supplies the prepend in place of `setMessages`; the empty check
-/// stays here. Only the first render's promise and callback are kept, like
-/// CC's refs.
+/// The caller supplies the prepend in place of `setMessages` (the REPL's
+/// history is a `State` of `HistoryEntry` values); the empty check stays
+/// here. Only the first render's promise and callback are kept, like CC's
+/// refs.
 pub fn use_deferred_hook_messages(
     hooks: &mut Hooks,
     pending_hook_messages: Option<PendingHookMessages>,
@@ -128,13 +128,12 @@ mod tests {
     use std::sync::Mutex;
 
     fn hook_message(content: &str) -> HookResultMessage {
-        HookResultMessage::attachment(serde_json::json!({
-            "type": "hook_additional_context",
-            "content": [content],
-            "hookName": "SessionStart",
-            "toolUseID": "SessionStart",
-            "hookEvent": "SessionStart"
-        }))
+        HookResultMessage::new(crate::types::message::Attachment::HookAdditionalContext {
+            content: vec![content.to_string()],
+            hook_name: "SessionStart".to_string(),
+            tool_use_id: "SessionStart".to_string(),
+            hook_event: "SessionStart".to_string(),
+        })
     }
 
     type Prepended = Arc<Mutex<Vec<Vec<String>>>>;
@@ -149,7 +148,13 @@ mod tests {
                 sink.lock().unwrap().push(
                     messages
                         .iter()
-                        .map(|message| message.attachment["content"][0].to_string())
+                        .flat_map(|message| match &message.attachment {
+                            crate::types::message::Attachment::HookAdditionalContext {
+                                content,
+                                ..
+                            } => content.clone(),
+                            _ => Vec::new(),
+                        })
                         .collect(),
                 );
             }),
@@ -199,10 +204,7 @@ mod tests {
         let waited = waiting.await;
         let waited_again = submit.call().await;
 
-        assert_eq!(
-            *prepended.lock().unwrap(),
-            vec![vec!["\"ctx\"".to_string()]]
-        );
+        assert_eq!(*prepended.lock().unwrap(), vec![vec!["ctx".to_string()]]);
         assert_eq!((waited, waited_again), (true, false));
         assert_eq!(pending, submit.pending.clone().unwrap());
     }

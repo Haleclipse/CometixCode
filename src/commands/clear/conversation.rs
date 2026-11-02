@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::state::app_state_store::{AppState, TaskState};
 use crate::state::store::AppStore;
-use crate::types::message::RenderableMessage;
+use crate::types::message::HookResultMessage;
 
 /// Result of [`clear_conversation`] for the REPL to apply to local UI bags
 /// (messages / query abort already owned by the caller, matching CC's
@@ -21,7 +21,7 @@ pub struct ClearConversationOutcome {
     pub new_session_id: String,
     /// SessionStart hook messages to append after the clear transcript rows
     /// (CC `setMessages(() => hookMessages)` when non-empty).
-    pub session_start_messages: Vec<RenderableMessage>,
+    pub session_start_messages: Vec<HookResultMessage>,
 }
 
 /// Maps to: CC `shouldKillTask` —
@@ -261,14 +261,12 @@ pub fn clear_conversation(store: &AppStore) -> ClearConversationOutcome {
     }
 
     // CC processSessionStartHooks('clear') → setMessages when non-empty.
-    let hook_messages = crate::utils::session_start::process_session_start_hooks(
+    let session_start_messages = crate::utils::session_start::process_session_start_hooks(
         "clear",
         Some(&new_session_id),
         None,
         None,
     );
-    let (_, session_start_messages) =
-        crate::utils::session_start::project_hook_result_messages(&hook_messages);
 
     ClearConversationOutcome {
         preserved_agent_ids,

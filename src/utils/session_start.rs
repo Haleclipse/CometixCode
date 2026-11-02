@@ -5,8 +5,7 @@
 use std::sync::Mutex;
 
 use crate::services::hooks::HookResult;
-use crate::types::message::{HookResultMessage, Message};
-use crate::types::message::{RenderableMessage, SystemMessageLevel};
+use crate::types::message::{Attachment, AttachmentMessage, HookResultMessage};
 
 static PENDING_INITIAL_USER_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -35,13 +34,12 @@ fn hook_result_messages(results: &[HookResult]) -> Vec<HookResultMessage> {
             .as_ref()
             .filter(|content| !content.trim().is_empty())
         {
-            messages.push(HookResultMessage::attachment(serde_json::json!({
-                "type": "hook_system_message",
-                "content": content,
-                "hookName": "SessionStart",
-                "toolUseID": "SessionStart",
-                "hookEvent": "SessionStart"
-            })));
+            messages.push(AttachmentMessage::new(Attachment::HookSystemMessage {
+                content: content.clone(),
+                hook_name: "SessionStart".to_string(),
+                tool_use_id: "SessionStart".to_string(),
+                hook_event: "SessionStart".to_string(),
+            }));
         }
         if let Some(context) = result
             .additional_context
@@ -59,58 +57,17 @@ fn hook_result_messages(results: &[HookResult]) -> Vec<HookResultMessage> {
     if !watch_paths.is_empty() {
         crate::utils::hooks::file_changed_watcher::update_watch_paths(watch_paths);
     }
+    // CC `:162-172`: one attachment for all of them, after the per-hook
+    // messages.
     if !additional_contexts.is_empty() {
-        messages.push(HookResultMessage::attachment(serde_json::json!({
-            "type": "hook_additional_context",
-            "content": additional_contexts,
-            "hookName": "SessionStart",
-            "toolUseID": "SessionStart",
-            "hookEvent": "SessionStart"
-        })));
+        messages.push(AttachmentMessage::new(Attachment::HookAdditionalContext {
+            content: additional_contexts,
+            hook_name: "SessionStart".to_string(),
+            tool_use_id: "SessionStart".to_string(),
+            hook_event: "SessionStart".to_string(),
+        }));
     }
     messages
-}
-
-/// Documented L1 projection of CC's shared `HookResultMessage[]` into the two
-/// strong Rust representations used by query history and retained rendering.
-pub fn project_hook_result_messages(
-    hook_messages: &[HookResultMessage],
-) -> (Vec<Message>, Vec<RenderableMessage>) {
-    let model_messages = hook_messages
-        .iter()
-        .cloned()
-        .map(Message::HookResult)
-        .collect();
-    let renderable_messages = hook_messages.iter().filter_map(|message| {
-        let attachment_type = message
-            .attachment
-            .get("type")
-            .and_then(serde_json::Value::as_str)?;
-        let text = match attachment_type {
-            "hook_system_message" => message
-                .attachment
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            "hook_additional_context" => {
-                let contexts = message
-                    .attachment
-                    .get("content")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<Vec<_>>();
-                format!("[SessionStart additional context]\n{}", contexts.join("\n"))
-            }
-            _ => return None,
-        };
-        (!text.is_empty()).then(|| {
-            RenderableMessage::system_notice(message.uuid.clone(), text, SystemMessageLevel::Info)
-        })
-    });
-    (model_messages, renderable_messages.collect())
 }
 
 /// Async owner for CC `processSessionStartHooks(source, …)` used from query
@@ -172,7 +129,7 @@ pub fn process_session_start_hooks(
 mod tests {
     use super::*;
     use crate::services::hooks::{HookOutcome, HookResult};
-    use crate::types::message::{RenderableMessageKind, SystemMessage};
+    use crate::types::message::{Message, RenderableMessageKind, UserContent};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
@@ -194,30 +151,13 @@ mod tests {
         ];
         let hook_messages = hook_result_messages(&results);
         assert_eq!(hook_messages.len(), 2);
-        assert_eq!(
-            hook_messages[0]
-                .attachment
-                .get("type")
-                .and_then(serde_json::Value::as_str),
-            Some("hook_system_message")
-        );
-        assert_eq!(
-            hook_messages[1]
-                .attachment
-                .get("type")
-                .and_then(serde_json::Value::as_str),
-            Some("hook_additional_context")
-        );
-        let (_, renderable_messages) = project_hook_result_messages(&hook_messages);
         assert!(matches!(
-            &renderable_messages[0].kind,
-            RenderableMessageKind::System(SystemMessage::Informational { content: text, .. })
-                if text == "hello from hook"
+            &hook_messages[0].attachment,
+            Attachment::HookSystemMessage { content, .. } if content == "hello from hook"
         ));
         assert!(matches!(
-            &renderable_messages[1].kind,
-            RenderableMessageKind::System(SystemMessage::Informational { content: text, .. })
-                if text.contains("ctx-a") && text.contains("ctx-b")
+            &hook_messages[1].attachment,
+            Attachment::HookAdditionalContext { content, .. } if content == &["ctx-a", "ctx-b"]
         ));
         assert_eq!(take_initial_user_message().as_deref(), Some("auto prompt"));
         assert!(take_initial_user_message().is_none());
@@ -285,13 +225,10 @@ mod tests {
 
         let messages =
             process_session_start_hooks("resume", Some("plugin-resume-session"), None, None);
-        assert!(messages.iter().any(|message| {
-            message
-                .attachment
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|content| content.contains("plugin-session-start"))
-        }));
+        assert!(messages.iter().any(|message| matches!(
+            &message.attachment,
+            Attachment::HookSystemMessage { content, .. } if content.contains("plugin-session-start")
+        )));
 
         crate::bootstrap::state::set_inline_plugins(previous_inline);
         crate::utils::plugins::load_plugin_hooks::clear_plugin_hook_cache();
@@ -346,8 +283,13 @@ mod tests {
         );
     }
 
+    /// The messages are plain attachment messages, so the conversation's
+    /// two readings of them are CC's: the render list keeps the system
+    /// message and drops the context (`nullRenderingAttachments.ts:16`), and
+    /// the API sees the context alone (`messages.ts:4117-4128`), never the
+    /// system message.
     #[test]
-    fn resume_hook_messages_seed_model_and_transcript_projections_identically() {
+    fn session_start_messages_render_and_reach_the_model_as_attachments() {
         let hook_messages = hook_result_messages(&[
             HookResult {
                 system_message: Some("resume system".to_string()),
@@ -358,26 +300,36 @@ mod tests {
                 ..HookResult::default()
             },
         ]);
-        let (model_messages, renderable_messages) = project_hook_result_messages(&hook_messages);
+        let messages = hook_messages
+            .into_iter()
+            .map(Message::Attachment)
+            .collect::<Vec<_>>();
 
-        assert_eq!(model_messages.len(), 2);
-        assert_eq!(renderable_messages.len(), 2);
+        let rendered = crate::utils::messages::normalize_messages(&messages)
+            .into_iter()
+            .filter(|row| {
+                !crate::components::messages::null_rendering_attachments::is_null_rendering_attachment(row)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rendered.len(), 1);
         assert!(matches!(
-            &model_messages[0],
-            Message::HookResult(message)
-                if message.attachment.get("content").and_then(serde_json::Value::as_str)
-                    == Some("resume system")
+            &rendered[0].kind,
+            RenderableMessageKind::Attachment(Attachment::HookSystemMessage { content, .. })
+                if content == "resume system"
         ));
-        assert!(matches!(
-            &model_messages[1],
-            Message::HookResult(message)
-                if message
-                    .attachment
-                    .get("content")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|contexts| contexts.iter().any(|context| {
-                        context.as_str() == Some("resume context")
-                    }))
-        ));
+
+        let for_api = crate::utils::messages::normalize_messages_for_api(messages);
+        assert_eq!(for_api.len(), 1);
+        assert!(
+            matches!(
+                &for_api[0],
+                Message::User(user) if matches!(
+                    user.content.as_slice(),
+                    [UserContent::MetaText(text)]
+                        if text.contains("SessionStart hook additional context: resume context")
+                )
+            ),
+            "{for_api:?}"
+        );
     }
 }
