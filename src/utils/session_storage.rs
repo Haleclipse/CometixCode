@@ -1386,6 +1386,370 @@ pub fn get_session_id_from_log(log: &LogOption) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Maps to: CC `utils/sessionStorage.ts:2940-2942` `isLiteLog`: no messages
+/// and a session ID; the `isLite` flag is not consulted.
+pub fn is_lite_log(log: &LogOption) -> bool {
+    log.messages.is_empty() && log.session_id.is_some()
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:2949-3056` `loadFullLog`: a lite
+/// log with its transcript chain and session-scoped metadata. A log that is
+/// already full, has no file, cannot be read, has no messages or no
+/// user/assistant leaf comes back as it is; otherwise the maps are read by
+/// the leaf's session ID, and a leaf without one keeps the log's own fields.
+pub fn load_full_log(log: &LogOption) -> LogOption {
+    if !is_lite_log(log) {
+        return log.clone();
+    }
+    let Some(session_file) = log.full_path.as_deref() else {
+        return log.clone();
+    };
+    let session = load_session_structured_from_path(session_file);
+    if session.messages.is_empty() {
+        return log.clone();
+    }
+    let Some(leaf_uuid) = get_latest_leaf_uuid(&session) else {
+        return log.clone();
+    };
+    let leaf = &session.messages[&leaf_uuid];
+    let transcript = build_conversation_chain(&session, &leaf_uuid);
+    // The leaf's session ID: forked sessions copy chain[0] from the source,
+    // but metadata entries are keyed by the current session.
+    let session_id = leaf
+        .get("sessionId")
+        .and_then(serde_json::Value::as_str)
+        .truthy();
+    let by_session = |map: &HashMap<String, String>, own: &Option<String>| match session_id {
+        Some(session_id) => map.get(session_id).cloned(),
+        None => own.clone(),
+    };
+    let first = transcript.first();
+    LogOption {
+        first_prompt: extract_first_prompt(&transcript),
+        message_count: count_visible_messages(&transcript),
+        summary: session.summaries.get(&leaf_uuid).cloned(),
+        custom_title: by_session(&session.custom_titles, &log.custom_title),
+        tag: by_session(&session.tags, &log.tag),
+        agent_name: by_session(&session.agent_names, &log.agent_name),
+        agent_color: by_session(&session.agent_colors, &log.agent_color),
+        agent_setting: by_session(&session.agent_settings, &log.agent_setting),
+        mode: by_session(&session.modes, &log.mode),
+        worktree_session: match session_id.and_then(|id| session.worktree_states.get(id)) {
+            Some(worktree) => Some(worktree.clone()),
+            None => log.worktree_session.clone(),
+        },
+        pr_number: match session_id {
+            Some(session_id) => session.pr_numbers.get(session_id).copied(),
+            None => log.pr_number,
+        },
+        pr_url: by_session(&session.pr_urls, &log.pr_url),
+        pr_repository: by_session(&session.pr_repositories, &log.pr_repository),
+        git_branch: leaf
+            .get("gitBranch")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| log.git_branch.clone()),
+        is_sidechain: first
+            .and_then(|message| message.get("isSidechain"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(log.is_sidechain),
+        team_name: first
+            .and_then(|message| message.get("teamName"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| log.team_name.clone()),
+        leaf_uuid: Some(leaf_uuid.clone()),
+        file_history_snapshots: Some(build_file_history_snapshot_chain(
+            &session.file_history_snapshots,
+            &transcript,
+        )),
+        attribution_snapshots: Some(session.attribution_snapshots.clone()),
+        content_replacements: match session_id {
+            Some(session_id) => Some(
+                session
+                    .content_replacements
+                    .get(session_id)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            None => log.content_replacements.clone(),
+        },
+        // Filtered to the resumed session's entries, in commit order.
+        context_collapse_commits: session_id.map(|session_id| {
+            session
+                .context_collapse_commits
+                .iter()
+                .filter(|entry| entry.get("sessionId").and_then(|v| v.as_str()) == Some(session_id))
+                .cloned()
+                .collect()
+        }),
+        context_collapse_snapshot: session_id.and_then(|session_id| {
+            session
+                .context_collapse_snapshot
+                .as_ref()
+                .filter(|entry| entry.get("sessionId").and_then(|v| v.as_str()) == Some(session_id))
+                .cloned()
+        }),
+        messages: remove_extra_fields(transcript),
+        ..log.clone()
+    }
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:2248-2272`
+/// `buildFileHistorySnapshotChain`: the snapshots of the chain's messages, a
+/// truthy `isSnapshotUpdate` replacing the earlier one of the same
+/// `messageId`. That ID is a `Map` key whatever its type, so it is keyed by
+/// its JSON text, a missing one as `undefined`. A missing or `null`
+/// `snapshot` throws in CC; it is skipped here.
+fn build_file_history_snapshot_chain(
+    file_history_snapshots: &HashMap<String, serde_json::Value>,
+    conversation: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    let mut snapshots = Vec::new();
+    let mut index_by_message_id: HashMap<Option<String>, usize> = HashMap::new();
+    for message in conversation {
+        let Some(snapshot_message) = message
+            .get("uuid")
+            .and_then(|value| value.as_str())
+            .and_then(|uuid| file_history_snapshots.get(uuid))
+        else {
+            continue;
+        };
+        let Some(snapshot) = snapshot_message
+            .get("snapshot")
+            .filter(|snapshot| !snapshot.is_null())
+        else {
+            continue;
+        };
+        let message_id = snapshot.get("messageId").map(serde_json::Value::to_string);
+        let existing_index = if snapshot_message
+            .get("isSnapshotUpdate")
+            .is_some_and(crate::utils::zod::js_to_boolean)
+        {
+            index_by_message_id.get(&message_id).copied()
+        } else {
+            None
+        };
+        match existing_index {
+            Some(index) => snapshots[index] = snapshot.clone(),
+            None => {
+                index_by_message_id.insert(message_id, snapshots.len());
+                snapshots.push(snapshot.clone());
+            }
+        }
+    }
+    snapshots
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:2479-2524` `convertToLogOption`: a
+/// full log of `transcript`, dated by its first and last messages. A
+/// timestamp that does not parse reads as the epoch (CC gets an invalid
+/// `Date`).
+#[allow(clippy::too_many_arguments)]
+fn convert_to_log_option(
+    transcript: Vec<serde_json::Value>,
+    value: i64,
+    summary: Option<String>,
+    custom_title: Option<String>,
+    file_history_snapshots: Option<Vec<serde_json::Value>>,
+    tag: Option<String>,
+    full_path: Option<PathBuf>,
+    attribution_snapshots: Option<Vec<serde_json::Value>>,
+    agent_setting: Option<String>,
+    content_replacements: Option<Vec<serde_json::Value>>,
+) -> LogOption {
+    let field = |message: Option<&serde_json::Value>, key: &str| {
+        message
+            .and_then(|message| message.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let first = transcript.first();
+    let last = transcript.last();
+    let date_of = |message: Option<&serde_json::Value>| {
+        field(message, "timestamp")
+            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(&timestamp).ok())
+            .map(std::time::SystemTime::from)
+            .unwrap_or(std::time::UNIX_EPOCH)
+    };
+    LogOption {
+        date: field(last, "timestamp").unwrap_or_default(),
+        full_path,
+        value,
+        created: date_of(first),
+        modified: date_of(last),
+        first_prompt: extract_first_prompt(&transcript),
+        message_count: count_visible_messages(&transcript),
+        is_sidechain: first
+            .and_then(|message| message.get("isSidechain"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        team_name: field(first, "teamName"),
+        agent_name: field(first, "agentName"),
+        agent_setting,
+        leaf_uuid: field(last, "uuid"),
+        summary,
+        custom_title,
+        tag,
+        file_history_snapshots,
+        attribution_snapshots,
+        content_replacements,
+        git_branch: field(last, "gitBranch"),
+        project_path: field(first, "cwd"),
+        messages: remove_extra_fields(transcript),
+        ..LogOption::default()
+    }
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:125-126` `SKIP_FIRST_PROMPT_PATTERN`.
+static SKIP_FIRST_PROMPT_PATTERN: LazyLock<regress::Regex> = LazyLock::new(|| {
+    regress::Regex::new(r"^(?:\s*<[a-z][\w-]*[\s>]|\[Request interrupted by user[^\]]*\])")
+        .expect("valid first-prompt skip pattern")
+});
+
+/// Maps to: CC `utils/sessionStorage.ts:1725-1740` `extractFirstPrompt`.
+fn extract_first_prompt(transcript: &[serde_json::Value]) -> String {
+    match get_first_meaningful_user_message_text_content(transcript) {
+        Some(text) => {
+            truncate_prompt_text(text.replace('\n', " ").js_trim(), MAX_FIRST_PROMPT_CHARS)
+        }
+        None => "No prompt".to_string(),
+    }
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:1746-1812`
+/// `getFirstMeaningfulUserMessageTextContent`: the first user text that is
+/// not meta, a compact summary, a built-in or argument-less slash command, or
+/// a skipped tag; a custom command with arguments reads as `"/cmd args"` and
+/// bash input as `"! input"`.
+fn get_first_meaningful_user_message_text_content(
+    transcript: &[serde_json::Value],
+) -> Option<String> {
+    let truthy = |message: &serde_json::Value, key: &str| {
+        message
+            .get(key)
+            .is_some_and(crate::utils::zod::js_to_boolean)
+    };
+    for message in transcript {
+        if message.get("type").and_then(|v| v.as_str()) != Some("user")
+            || truthy(message, "isMeta")
+            || truthy(message, "isCompactSummary")
+        {
+            continue;
+        }
+        let Some(content) = message
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .filter(|content| crate::utils::zod::js_to_boolean(content))
+        else {
+            continue;
+        };
+        let texts = match content {
+            serde_json::Value::String(text) => vec![text.clone()],
+            serde_json::Value::Array(blocks) => blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(|v| v.as_str()) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        for text in texts.into_iter().filter(|text| !text.is_empty()) {
+            // Each `extractTag` test is JS truthiness, so an empty tag
+            // falls through.
+            if let Some(command_name_tag) =
+                crate::utils::messages::extract_tag(&text, crate::constants::xml::COMMAND_NAME_TAG)
+                    .truthy()
+            {
+                let command_name = command_name_tag
+                    .strip_prefix('/')
+                    .unwrap_or(&command_name_tag);
+                if crate::commands::built_in_command_names().contains(command_name) {
+                    continue;
+                }
+                let command_args = crate::utils::messages::extract_tag(
+                    &text,
+                    crate::constants::xml::COMMAND_ARGS_TAG,
+                )
+                .map(|args| args.js_trim().to_string())
+                .unwrap_or_default();
+                if command_args.is_empty() {
+                    continue;
+                }
+                return Some(format!("{command_name_tag} {command_args}"));
+            }
+            if let Some(bash_input) =
+                crate::utils::messages::extract_tag(&text, crate::constants::xml::BASH_INPUT_TAG)
+                    .truthy()
+            {
+                return Some(format!("! {bash_input}"));
+            }
+            if SKIP_FIRST_PROMPT_PATTERN.find(&text).is_some() {
+                continue;
+            }
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:2453-2477` `countVisibleMessages`:
+/// user messages with visible content (not meta; text, image or document
+/// blocks, or non-blank string content) and assistant messages with
+/// non-blank text.
+fn count_visible_messages(transcript: &[serde_json::Value]) -> usize {
+    transcript
+        .iter()
+        .filter(
+            |message| match message.get("type").and_then(|v| v.as_str()) {
+                Some("user") => has_visible_user_content(message),
+                Some("assistant") => has_visible_assistant_content(message),
+                _ => false,
+            },
+        )
+        .count()
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:2399-2424` `hasVisibleUserContent`.
+fn has_visible_user_content(message: &serde_json::Value) -> bool {
+    if message
+        .get("isMeta")
+        .is_some_and(crate::utils::zod::js_to_boolean)
+    {
+        return false;
+    }
+    match message
+        .get("message")
+        .and_then(|message| message.get("content"))
+    {
+        Some(serde_json::Value::String(text)) => !text.js_trim().is_empty(),
+        Some(serde_json::Value::Array(blocks)) => blocks.iter().any(|block| {
+            matches!(
+                block.get("type").and_then(|v| v.as_str()),
+                Some("text" | "image" | "document")
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Maps to: CC `utils/sessionStorage.ts:2430-2443` `hasVisibleAssistantContent`.
+fn has_visible_assistant_content(message: &serde_json::Value) -> bool {
+    message
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                block.get("type").and_then(|v| v.as_str()) == Some("text")
+                    && block
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|text| !text.js_trim().is_empty())
+            })
+        })
+}
+
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
@@ -1781,10 +2145,26 @@ fn read_lite_metadata(path: &Path, file_size: u64) -> LiteMetadata {
     result.team_name = extract_json_string_field(&head, "teamName");
     result.agent_setting = extract_json_string_field(&head, "agentSetting");
 
+    // CC `:4760-4765` chains with `||`: an empty string moves on.
     result.first_prompt = extract_last_json_string_field(&tail, "lastPrompt")
-        .or_else(|| extract_first_prompt_from_chunk(&head))
-        .or_else(|| extract_json_string_field_prefix(&head, "content", MAX_FIRST_PROMPT_CHARS))
-        .or_else(|| extract_json_string_field_prefix(&head, "text", MAX_FIRST_PROMPT_CHARS))
+        .truthy()
+        .or_else(|| Some(extract_first_prompt_from_chunk(&head)).truthy())
+        .or_else(|| {
+            Some(extract_json_string_field_prefix(
+                &head,
+                "content",
+                MAX_FIRST_PROMPT_CHARS,
+            ))
+            .truthy()
+        })
+        .or_else(|| {
+            Some(extract_json_string_field_prefix(
+                &head,
+                "text",
+                MAX_FIRST_PROMPT_CHARS,
+            ))
+            .truthy()
+        })
         .unwrap_or_default();
 
     result.custom_title = extract_last_json_string_field(&tail, "customTitle")
@@ -1849,7 +2229,10 @@ fn read_head_and_tail_strings(path: &Path, file_size: u64) -> Option<(String, St
     Some((head, tail))
 }
 
-fn extract_first_prompt_from_chunk(chunk: &str) -> Option<String> {
+/// Maps to: CC `utils/sessionStorage.ts:4818-4914` `extractFirstPromptFromChunk`.
+/// A non-empty text that normalizes to nothing ends the scan with that empty
+/// string, while commands and skipped tags keep it going.
+fn extract_first_prompt_from_chunk(chunk: &str) -> String {
     let mut command_fallback: Option<String> = None;
 
     for line in chunk.lines() {
@@ -1880,21 +2263,25 @@ fn extract_first_prompt_from_chunk(chunk: &str) -> Option<String> {
         };
         let texts = user_text_blocks(content);
         for text in texts {
-            let normalized = text.replace('\n', " ").trim().to_string();
-            if normalized.is_empty() {
+            if text.is_empty() {
                 continue;
             }
+            let result = text.replace('\n', " ").js_trim().to_string();
 
             if let Some(command_name_tag) = crate::utils::messages::extract_tag(
-                &normalized,
+                &result,
                 crate::constants::xml::COMMAND_NAME_TAG,
-            ) {
-                let command_name = command_name_tag.trim_start_matches('/');
+            )
+            .truthy()
+            {
+                let command_name = command_name_tag
+                    .strip_prefix('/')
+                    .unwrap_or(&command_name_tag);
                 let command_args = crate::utils::messages::extract_tag(
-                    &normalized,
+                    &result,
                     crate::constants::xml::COMMAND_ARGS_TAG,
                 )
-                .map(|args| args.trim().to_string())
+                .map(|args| args.js_trim().to_string())
                 .unwrap_or_default();
                 if crate::commands::built_in_command_names().contains(command_name)
                     || command_args.is_empty()
@@ -1902,25 +2289,27 @@ fn extract_first_prompt_from_chunk(chunk: &str) -> Option<String> {
                     command_fallback.get_or_insert(command_name_tag);
                     continue;
                 }
-                return Some(format!("{command_name_tag} {command_args}"));
+                return format!("{command_name_tag} {command_args}");
             }
 
-            if let Some(bash_input) = crate::utils::messages::extract_tag(
-                &normalized,
-                crate::constants::xml::BASH_INPUT_TAG,
-            ) {
-                return Some(format!("! {}", bash_input.trim()));
+            if let Some(bash_input) =
+                crate::utils::messages::extract_tag(&result, crate::constants::xml::BASH_INPUT_TAG)
+                    .truthy()
+            {
+                return format!("! {bash_input}");
             }
 
-            if should_skip_first_prompt_text(&normalized) {
+            // The PROACTIVE/KAIROS tick-session fallback (`:4890-4894`,
+            // `:4911-4912`) is not ported.
+            if SKIP_FIRST_PROMPT_PATTERN.find(&result).is_some() {
                 continue;
             }
 
-            return Some(truncate_prompt_text(&normalized, MAX_FIRST_PROMPT_CHARS));
+            return truncate_prompt_text(&result, MAX_FIRST_PROMPT_CHARS);
         }
     }
 
-    command_fallback
+    command_fallback.unwrap_or_default()
 }
 
 fn user_text_blocks(content: &serde_json::Value) -> Vec<String> {
@@ -1939,31 +2328,6 @@ fn user_text_blocks(content: &serde_json::Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn should_skip_first_prompt_text(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    if trimmed.starts_with("[Request interrupted by user") {
-        return true;
-    }
-
-    let Some(rest) = trimmed.strip_prefix('<') else {
-        return false;
-    };
-    let mut chars = rest.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_lowercase() {
-        return false;
-    }
-    for ch in chars {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            continue;
-        }
-        return ch == '>' || ch.is_whitespace();
-    }
-    false
 }
 
 /// Maps to: CC `utils/sessionStoragePortable.ts:53-76` `extractJsonStringField`.
@@ -2023,51 +2387,55 @@ fn unescape_json_string(raw: &str) -> String {
     serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string())
 }
 
-fn extract_json_string_field_prefix(text: &str, key: &str, max_chars: usize) -> Option<String> {
-    let patterns = [format!("\"{key}\":\""), format!("\"{key}\": \"")];
-    for pattern in &patterns {
-        let Some(idx) = text.find(pattern) else {
+/// Maps to: CC `utils/sessionStorage.ts:4921-4949` `extractJsonStringFieldPrefix`:
+/// up to `max_len` UTF-16 units of the first pattern's raw value (an escape
+/// counts once and is kept as written), with the two-character `\n` and `\t`
+/// sequences turned into spaces, JS-trimmed. The first pattern found decides,
+/// even when its value is empty.
+fn extract_json_string_field_prefix(text: &str, key: &str, max_len: usize) -> String {
+    for pattern in [format!("\"{key}\":\""), format!("\"{key}\": \"")] {
+        let Some(idx) = text.find(&pattern) else {
             continue;
         };
-        let mut raw = String::new();
-        let mut chars = text[idx + pattern.len()..].chars();
-        let mut collected = 0usize;
-        while collected < max_chars {
-            let Some(ch) = chars.next() else {
-                break;
-            };
-            if ch == '\\' {
-                raw.push(ch);
-                if let Some(next) = chars.next() {
-                    raw.push(next);
-                }
+        let units = text[idx + pattern.len()..]
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let mut i = 0;
+        let mut collected = 0;
+        while i < units.len() && collected < max_len {
+            if units[i] == u16::from(b'\\') {
+                i += 2;
                 collected += 1;
                 continue;
             }
-            if ch == '"' {
+            if units[i] == u16::from(b'"') {
                 break;
             }
-            raw.push(ch);
+            i += 1;
             collected += 1;
         }
-        let value = unescape_json_string(&raw)
-            .replace('\n', " ")
-            .replace('\t', " ")
-            .trim()
+        let raw = String::from_utf16_lossy(&units[..i.min(units.len())]);
+        return raw
+            .replace("\\n", " ")
+            .replace("\\t", " ")
+            .js_trim()
             .to_string();
-        if !value.is_empty() {
-            return Some(value);
-        }
     }
-    None
+    String::new()
 }
 
-fn truncate_prompt_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+/// CC's `if (result.length > 200) result = result.slice(0, 200).trim() + '…'`:
+/// the length and the slice count UTF-16 units, and a surrogate pair cut in
+/// half leaves U+FFFD.
+fn truncate_prompt_text(text: &str, max_units: usize) -> String {
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    if units.len() <= max_units {
         return text.to_string();
     }
-    let truncated = text.chars().take(max_chars).collect::<String>();
-    format!("{}…", truncated.trim())
+    format!(
+        "{}…",
+        String::from_utf16_lossy(&units[..max_units]).js_trim()
+    )
 }
 
 // ════════════════════════════════════════════════════════════
@@ -2837,10 +3205,13 @@ fn load_transcript_entry(
 /// Maps to: CC `utils/sessionStorage.ts:3590-3610` and `:3658-3677`, the
 /// session-scoped entries both passes of `loadTranscriptFile` read: `summary`
 /// by a truthy `leafUuid`, the rest by a truthy `sessionId`. Each value is
-/// written as given, so a later entry without it clears the key (CC's
-/// `Map.set(id, undefined)` reads back absent; a `worktree-state` of `null`,
-/// "exited the worktree", is kept), and `pr-link` sets its three maps
-/// together. Returns whether `entry` was one of them.
+/// written as given, so a later entry without it clears the key (a
+/// `worktree-state` of `null`, "exited the worktree", is kept), and `pr-link`
+/// sets its three maps together. CC's `Map.set(id, undefined)` keeps the key
+/// and every `get` reads it back absent; the one `has` is `loadFullLog`'s
+/// worktree check, which then falls back to the lite log's `worktreeSession`,
+/// never set on a listed log, so the same absent value. Returns whether
+/// `entry` was one of them.
 fn apply_session_metadata_entry(session: &mut LoadedSession, entry: &serde_json::Value) -> bool {
     fn set_text(map: &mut HashMap<String, String>, key: &str, value: Option<&serde_json::Value>) {
         match value.and_then(|value| value.as_str()) {
@@ -3443,8 +3814,11 @@ pub fn does_message_exist_in_session(session_id: &str, message_uuid: &str) -> bo
         .contains(message_uuid)
 }
 
-/// Maps to: CC `utils/sessionStorage.ts#getLastSessionLog:3868-3930`.
-pub fn get_last_session_log(session_id: &str) -> Option<(LoadedSession, Vec<serde_json::Value>)> {
+/// Maps to: CC `utils/sessionStorage.ts:3869-3932` `getLastSessionLog`: a
+/// full log of the chain ending at the newest non-sidechain message, through
+/// `convertToLogOption`. Title and tag are keyed by that message's session
+/// ID, the rest by the requested one.
+pub fn get_last_session_log(session_id: &str) -> Option<LogOption> {
     let session = load_session_file(session_id);
     if session.messages.is_empty() {
         return None;
@@ -3468,8 +3842,46 @@ pub fn get_last_session_log(session_id: &str) -> Option<(LoadedSession, Vec<serd
         },
     )?;
     let uuid = last.get("uuid")?.as_str()?;
-    let transcript = remove_extra_fields(build_conversation_chain(&session, uuid));
-    Some((session, transcript))
+    let last_session_id = last.get("sessionId").and_then(serde_json::Value::as_str);
+    let transcript = build_conversation_chain(&session, uuid);
+    let file_history_snapshots =
+        build_file_history_snapshot_chain(&session.file_history_snapshots, &transcript);
+    let by_last_session = |map: &HashMap<String, String>| {
+        last_session_id.and_then(|last_session_id| map.get(last_session_id).cloned())
+    };
+    let mut log = convert_to_log_option(
+        transcript,
+        0,
+        session.summaries.get(uuid).cloned(),
+        by_last_session(&session.custom_titles),
+        Some(file_history_snapshots),
+        by_last_session(&session.tags),
+        Some(get_transcript_path_for_session(session_id)),
+        Some(session.attribution_snapshots.clone()),
+        session.agent_settings.get(session_id).cloned(),
+        Some(
+            session
+                .content_replacements
+                .get(session_id)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    );
+    log.worktree_session = session.worktree_states.get(session_id).cloned();
+    log.context_collapse_commits = Some(
+        session
+            .context_collapse_commits
+            .iter()
+            .filter(|entry| entry.get("sessionId").and_then(|v| v.as_str()) == Some(session_id))
+            .cloned()
+            .collect(),
+    );
+    log.context_collapse_snapshot = session
+        .context_collapse_snapshot
+        .as_ref()
+        .filter(|entry| entry.get("sessionId").and_then(|v| v.as_str()) == Some(session_id))
+        .cloned();
+    Some(log)
 }
 
 // ════════════════════════════════════════════════════════════
@@ -10442,6 +10854,418 @@ mod tests {
         assert_eq!(get_session_id_from_log(&LogOption::default()), None);
     }
 
+    /// CC `extractFirstPrompt` + `getFirstMeaningfulUserMessageTextContent`
+    /// (`sessionStorage.ts:1725-1812`) and `SKIP_FIRST_PROMPT_PATTERN`
+    /// (`:125-126`): meta and compact-summary messages, built-in and
+    /// argument-less commands and skipped tags are passed over; the
+    /// interrupted marker only counts at the very start and with its `]`; the
+    /// 200-unit cut counts UTF-16 units.
+    #[test]
+    fn extract_first_prompt_follows_cc_skips_and_utf16_truncation() {
+        let user = |content: Value| json!({"type": "user", "message": {"content": content}});
+        let first = |messages: Vec<Value>| extract_first_prompt(&messages);
+
+        assert_eq!(first(vec![]), "No prompt");
+        assert_eq!(
+            first(vec![
+                json!({"type": "user", "isMeta": true, "message": {"content": "meta"}}),
+                json!({"type": "user", "isCompactSummary": true, "message": {"content": "summary"}}),
+                user(json!("<command-name>/clear</command-name>")),
+                user(json!("<command-name>/reticulate</command-name>")),
+                user(json!("<local-command-stdout>out</local-command-stdout>")),
+                user(json!([{"type": "image"}, {"type": "text", "text": "real\nprompt"}])),
+            ]),
+            "real prompt"
+        );
+        assert_eq!(
+            first(vec![user(json!(
+                "<command-name>/reticulate</command-name><command-args> splines </command-args>"
+            ))]),
+            "/reticulate splines"
+        );
+        assert_eq!(
+            first(vec![user(json!("<bash-input>ls -la</bash-input>"))]),
+            "! ls -la"
+        );
+        assert_eq!(
+            first(vec![
+                user(json!("[Request interrupted by user]")),
+                user(json!(" [Request interrupted by user]")),
+            ]),
+            "[Request interrupted by user]"
+        );
+        assert_eq!(
+            first(vec![user(json!("[Request interrupted by user"))]),
+            "[Request interrupted by user"
+        );
+        // 199 ASCII units then an astral character: the cut lands inside the
+        // surrogate pair.
+        let long = format!("{}\u{1F600}tail", "a".repeat(199));
+        assert_eq!(
+            first(vec![user(json!(long))]),
+            format!("{}\u{FFFD}…", "a".repeat(199))
+        );
+    }
+
+    /// CC `getFirstMeaningfulUserMessageTextContent`
+    /// (`sessionStorage.ts:1746-1812`): one leading `/` comes off a command
+    /// name, bash input stays as typed until `extractFirstPrompt` trims the
+    /// line, and the skip pattern's `\s` and the trim are JS's (U+FEFF is
+    /// white space, U+0085 is not).
+    #[test]
+    fn first_prompt_strips_one_slash_and_uses_js_white_space() {
+        let user = |content: &str| json!({"type": "user", "message": {"content": content}});
+        let bash = [user("<bash-input>  ls  </bash-input>")];
+
+        assert_eq!(
+            get_first_meaningful_user_message_text_content(&[user(
+                "<command-name>//clear</command-name><command-args>x</command-args>"
+            )])
+            .as_deref(),
+            Some("//clear x")
+        );
+        assert_eq!(
+            get_first_meaningful_user_message_text_content(&bash).as_deref(),
+            Some("!   ls  ")
+        );
+        assert_eq!(extract_first_prompt(&bash), "!   ls");
+        assert_eq!(
+            extract_first_prompt(&[
+                user("\u{FEFF}<ide_selection>x</ide_selection>"),
+                user("\u{85}real\u{85}"),
+            ]),
+            "\u{85}real\u{85}"
+        );
+    }
+
+    /// CC `countVisibleMessages` (`sessionStorage.ts:2399-2477`).
+    #[test]
+    fn count_visible_messages_counts_user_and_assistant_text_only() {
+        let messages = vec![
+            json!({"type": "user", "message": {"content": "hi"}}),
+            json!({"type": "user", "message": {"content": "   "}}),
+            json!({"type": "user", "isMeta": true, "message": {"content": "meta"}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result"}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "document"}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": " "}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use"}]}}),
+            json!({"type": "system", "content": "note"}),
+        ];
+
+        assert_eq!(count_visible_messages(&messages), 3);
+    }
+
+    /// CC `loadFullLog` (`sessionStorage.ts:2951-2953`) and `isLiteLog`
+    /// (`:2940-2942`): a log with messages is full and comes back as it is,
+    /// whatever its `isLite` flag says.
+    #[test]
+    fn load_full_log_returns_a_full_log_as_it_is() {
+        let full = LogOption {
+            session_id: Some("full".to_string()),
+            is_lite: Some(true),
+            messages: vec![json!({"type": "user", "uuid": "u"})],
+            full_path: Some(PathBuf::from("/does/not/exist.jsonl")),
+            ..LogOption::default()
+        };
+        let no_session = LogOption {
+            session_id: None,
+            ..LogOption::default()
+        };
+
+        assert!(!is_lite_log(&full));
+        assert!(!is_lite_log(&no_session));
+        assert_eq!(load_full_log(&full), full);
+    }
+
+    /// CC `loadFullLog` (`sessionStorage.ts:2997-3051`): the chain's first
+    /// prompt and visible count, the leaf's summary and uuid, `gitBranch ??`
+    /// (an empty branch stays), `isSidechain`/`teamName` of `transcript[0]`,
+    /// a worktree `null` ("exited") over the log's own, the messages without
+    /// `isSidechain`/`parentUuid`; the rest is the listed log's (`...log`).
+    #[test]
+    fn load_full_log_reads_the_leaf_chain_over_the_listed_fields() {
+        let path = temp_jsonl_path("load-full-log-fields");
+        let entries = [
+            json!({"type":"user","uuid":"u1","parentUuid":null,"sessionId":"sess",
+                "isSidechain":false,"teamName":"chain-team","timestamp":"2026-09-12T01:00:00.000Z",
+                "message":{"role":"user","content":"question"}}),
+            json!({"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"sess",
+                "gitBranch":"","timestamp":"2026-09-12T01:00:01.000Z",
+                "message":{"role":"assistant","content":[{"type":"text","text":"answer"}]}}),
+            json!({"type":"summary","leafUuid":"a1","summary":"Summed"}),
+            json!({"type":"worktree-state","sessionId":"sess","worktreeSession":null}),
+        ];
+        fs::write(
+            &path,
+            entries.map(|entry| entry.to_string()).join("\n") + "\n",
+        )
+        .unwrap();
+        let created = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(2);
+        let listed = LogOption {
+            date: "listed-date".to_string(),
+            full_path: Some(path.clone()),
+            value: 7,
+            created,
+            modified,
+            first_prompt: "listed prompt".to_string(),
+            message_count: 99,
+            file_size: Some(123),
+            is_sidechain: true,
+            is_lite: Some(true),
+            session_id: Some("sess".to_string()),
+            team_name: Some("listed-team".to_string()),
+            leaf_uuid: Some("listed-leaf".to_string()),
+            summary: Some("listed summary".to_string()),
+            git_branch: Some("main".to_string()),
+            project_path: Some("/listed".to_string()),
+            worktree_session: Some(json!({"worktreePath": "/listed-worktree"})),
+            ..LogOption::default()
+        };
+
+        let full = load_full_log(&listed);
+        fs::remove_file(&path).ok();
+
+        assert_eq!(full.first_prompt, "question");
+        assert_eq!(full.message_count, 2);
+        assert_eq!(full.summary.as_deref(), Some("Summed"));
+        assert_eq!(full.leaf_uuid.as_deref(), Some("a1"));
+        assert_eq!(full.git_branch.as_deref(), Some(""));
+        assert!(!full.is_sidechain);
+        assert_eq!(full.team_name.as_deref(), Some("chain-team"));
+        assert_eq!(full.worktree_session, Some(Value::Null));
+        assert_eq!(
+            full.messages
+                .iter()
+                .map(|message| message["uuid"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["u1", "a1"]
+        );
+        assert!(full.messages.iter().all(|message| {
+            message.get("isSidechain").is_none() && message.get("parentUuid").is_none()
+        }));
+        assert_eq!(full.date, "listed-date");
+        assert_eq!(full.value, 7);
+        assert_eq!((full.created, full.modified), (created, modified));
+        assert_eq!(full.file_size, Some(123));
+        assert_eq!(full.is_lite, Some(true));
+        assert_eq!(full.session_id.as_deref(), Some("sess"));
+        assert_eq!(full.full_path, Some(path));
+        assert_eq!(full.project_path.as_deref(), Some("/listed"));
+    }
+
+    /// CC `convertToLogOption` (`sessionStorage.ts:2479-2524`): `created` and
+    /// `modified` are the first and last messages' dates (one that does not
+    /// parse is the epoch here, an invalid `Date` in CC), `isSidechain` and
+    /// `teamName` the first message's, `summary` as passed, no session ID.
+    #[test]
+    fn convert_to_log_option_dates_the_chain_by_its_ends() {
+        let transcript = vec![
+            json!({"type":"user","uuid":"u","isSidechain":true,"teamName":"team",
+                "timestamp":"1970-01-01T00:00:01.500Z","message":{"content":"q"}}),
+            json!({"type":"assistant","uuid":"a","timestamp":"2001-09-09T01:46:40.000Z",
+                "message":{"content":[{"type":"text","text":"r"}]}}),
+        ];
+
+        let log = convert_to_log_option(
+            transcript,
+            3,
+            Some("sum".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let undated = convert_to_log_option(
+            vec![json!({"type":"user","uuid":"u","timestamp":"not a date"})],
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        assert_eq!(
+            log.created,
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(1500)
+        );
+        assert_eq!(
+            log.modified,
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
+        );
+        assert_eq!(log.value, 3);
+        assert_eq!(log.summary.as_deref(), Some("sum"));
+        assert!(log.is_sidechain);
+        assert_eq!(log.team_name.as_deref(), Some("team"));
+        assert_eq!(log.session_id, None);
+        assert_eq!(undated.created, std::time::UNIX_EPOCH);
+        assert_eq!(undated.date, "not a date");
+    }
+
+    /// CC `buildFileHistorySnapshotChain` (`sessionStorage.ts:2248-2272`): a
+    /// truthy `isSnapshotUpdate` replaces the snapshot of the same `messageId`
+    /// `Map` key, which may be a number (distinct from its string) or missing.
+    #[test]
+    fn file_history_snapshot_chain_keys_by_any_message_id() {
+        let map: HashMap<String, Value> = [
+            ("u1", json!({"snapshot": {"messageId": 5, "v": 1}})),
+            (
+                "u2",
+                json!({"snapshot": {"messageId": 5, "v": 2}, "isSnapshotUpdate": 1}),
+            ),
+            ("u3", json!({"snapshot": {"v": 3}})),
+            (
+                "u4",
+                json!({"snapshot": {"v": 4}, "isSnapshotUpdate": true}),
+            ),
+            (
+                "u5",
+                json!({"snapshot": {"messageId": "5", "v": 5}, "isSnapshotUpdate": true}),
+            ),
+            ("u6", json!({"snapshot": null})),
+        ]
+        .into_iter()
+        .map(|(uuid, entry)| (uuid.to_string(), entry))
+        .collect();
+        let conversation = ["u1", "u2", "u3", "u4", "u5", "u6"].map(|uuid| json!({"uuid": uuid}));
+
+        let chain = build_file_history_snapshot_chain(&map, &conversation);
+
+        assert_eq!(
+            chain
+                .iter()
+                .map(|snapshot| snapshot["v"].clone())
+                .collect::<Vec<_>>(),
+            vec![json!(2), json!(4), json!(5)]
+        );
+    }
+
+    /// CC `extractFirstPromptFromChunk` (`sessionStorage.ts:4818-4913`) and
+    /// `readLiteMetadata`'s `||` chain (`:4760-4765`): the first non-empty
+    /// text ends the scan even when it trims to nothing (the later prompt is
+    /// never reached), and the empty result moves on to the raw `content`
+    /// prefix, which trims to nothing too (`:4921-4949`).
+    #[test]
+    fn lite_first_prompt_ends_on_a_blank_text_and_falls_through_on_empty() {
+        let head = [
+            json!({"type": "user", "message": {"content": "   "}}),
+            json!({"type": "user", "message": {"content": "later prompt"}}),
+        ]
+        .map(|line| line.to_string())
+        .join("\n");
+
+        assert_eq!(extract_first_prompt_from_chunk(&head), "");
+        let path = temp_jsonl_path("lite-first-prompt");
+        fs::write(&path, format!("{head}\n")).unwrap();
+        let lite = read_lite_metadata(&path, fs::metadata(&path).unwrap().len());
+        fs::remove_file(&path).ok();
+        assert_eq!(lite.first_prompt, "");
+        assert_eq!(
+            extract_json_string_field_prefix(r#"{"content":"a\"b\nc  "}"#, "content", 200),
+            r#"a\"b c"#
+        );
+    }
+
+    /// CC `readLiteMetadata`'s `||` chain (`sessionStorage.ts:4760-4765`):
+    /// when the chunk scan ends on a blank prompt, the first prompt is the
+    /// raw `content` prefix of the head (a system line, a tool result), else
+    /// its `text` prefix.
+    #[test]
+    fn lite_first_prompt_falls_through_to_the_content_and_text_prefixes() {
+        let first_prompt = |lines: [Value; 2]| {
+            let path = temp_jsonl_path("lite-prefix-fallback");
+            fs::write(&path, lines.map(|line| line.to_string()).join("\n") + "\n").unwrap();
+            let lite = read_lite_metadata(&path, fs::metadata(&path).unwrap().len());
+            fs::remove_file(&path).ok();
+            lite.first_prompt
+        };
+        let blank = json!({"type": "user", "message": {"content": "   "}});
+
+        assert_eq!(
+            first_prompt([
+                json!({"type": "system", "content": "sys text"}),
+                blank.clone()
+            ]),
+            "sys text"
+        );
+        assert_eq!(
+            first_prompt([
+                json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "content": "tool out"}
+                ]}}),
+                blank.clone(),
+            ]),
+            "tool out"
+        );
+        assert_eq!(
+            first_prompt([
+                json!({"type": "assistant", "message": {"content": [
+                    {"type": "text", "text": "asst text"}
+                ]}}),
+                blank,
+            ]),
+            "asst text"
+        );
+    }
+
+    /// CC `extractFirstPromptFromChunk` (`sessionStorage.ts:4818-4914`) and
+    /// `extractJsonStringFieldPrefix` (`:4921-4949`): an argument-less
+    /// `//clear` is the command fallback as written and lite bash input is
+    /// not trimmed; the prefix keeps the first pattern's value even when it
+    /// is empty, counts UTF-16 units (a cut surrogate pair leaves U+FFFD) and
+    /// turns `\t` into a space.
+    #[test]
+    fn lite_first_prompt_and_prefix_follow_cc_slash_bash_and_units() {
+        let chunk =
+            |content: &str| json!({"type": "user", "message": {"content": content}}).to_string();
+        let emoji = "\u{1F600}".repeat(150);
+
+        assert_eq!(
+            extract_first_prompt_from_chunk(&chunk("<command-name>//clear</command-name>")),
+            "//clear"
+        );
+        assert_eq!(
+            extract_first_prompt_from_chunk(&chunk("<bash-input>  ls  </bash-input>")),
+            "!   ls  "
+        );
+        assert_eq!(
+            extract_json_string_field_prefix(
+                r#"{"content":""} {"content": "spaced"}"#,
+                "content",
+                200
+            ),
+            ""
+        );
+        assert_eq!(
+            extract_json_string_field_prefix(
+                &format!(r#"{{"content":"{emoji}"}}"#),
+                "content",
+                200
+            ),
+            "\u{1F600}".repeat(100)
+        );
+        assert_eq!(
+            extract_json_string_field_prefix(
+                &format!(r#"{{"content":"a{emoji}"}}"#),
+                "content",
+                200
+            ),
+            format!("a{}\u{FFFD}", "\u{1F600}".repeat(99))
+        );
+        assert_eq!(
+            extract_json_string_field_prefix(r#"{"text":"a\tb"}"#, "text", 200),
+            "a b"
+        );
+    }
+
     /// CC `loadSameRepoMessageLogs` (`sessionStorage.ts:4073-4110`): the
     /// picker list is the first `INITIAL_ENRICH_COUNT` enriched logs; the rest
     /// stay in `allStatLogs` for progressive loading.
@@ -10547,7 +11371,8 @@ mod tests {
                 + "\n",
         )
         .unwrap();
-        let (loaded, transcript) = get_last_session_log(id).unwrap();
+        let log = get_last_session_log(id).unwrap();
+        let transcript = &log.messages;
         assert_eq!(
             transcript
                 .iter()
@@ -10560,6 +11385,15 @@ mod tests {
                 |entry| entry.get("parentUuid").is_none() && entry.get("isSidechain").is_none()
             )
         );
+        // `convertToLogOption`: dated by the chain's ends, the leaf is the
+        // last message, a visible count of user/assistant text.
+        assert_eq!(log.date, "2026-09-12T01:00:03.000Z");
+        assert_eq!(log.leaf_uuid.as_deref(), Some("out"));
+        assert_eq!(log.first_prompt, "seed");
+        assert_eq!(log.message_count, 2);
+        // The active session's path honors `sessionProjectDir` (`:220-222`).
+        assert_eq!(log.full_path.as_deref(), Some(restore.path.as_path()));
+        let loaded = load_session_file(id);
         // Source leaf policy remains separate: terminal local commands do not
         // turn into user/assistant leaves for picker/loadFullLog.
         assert!(!loaded.leaf_uuids.contains("out"));
@@ -10586,6 +11420,77 @@ mod tests {
         assert!(message_set.read().unwrap().contains("queued-not-on-disk"));
         clear_session_messages_cache();
     }
+
+    /// CC `getLastSessionLog` (`sessionStorage.ts:3869-3932`): title and tag
+    /// are looked up by the last message's `sessionId` (a last message
+    /// without one finds neither, since the maps only hold truthy IDs), agent
+    /// setting by the requested ID; another session's `fullPath` is guessed
+    /// from `originalCwd` (`getTranscriptPathForSession:223-224`) although the
+    /// file was read from `sessionProjectDir` (`loadSessionFile:3818-3836`).
+    #[test]
+    fn get_last_session_log_keys_title_by_the_last_message_and_guesses_other_paths() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        struct Restore {
+            id: String,
+            dir: Option<PathBuf>,
+            root: PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::bootstrap::state::switch_session(&self.id, self.dir.clone());
+                clear_session_messages_cache();
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+        let restore = Restore {
+            id: crate::bootstrap::state::get_session_id(),
+            dir: crate::bootstrap::state::get_session_project_dir(),
+            root: std::env::temp_dir().join(format!("cometix-last-log-keys-{}", Uuid::new_v4())),
+        };
+        fs::create_dir_all(&restore.root).unwrap();
+        crate::bootstrap::state::switch_session("unrelated-active", Some(restore.root.clone()));
+        clear_session_messages_cache();
+        let write = |id: &str, last_session_id: Option<&str>| {
+            let mut last = json!({"type":"assistant","uuid":format!("{id}-a"),
+                "parentUuid":format!("{id}-u"),"timestamp":"2026-09-12T01:00:01.000Z",
+                "message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}});
+            if let Some(last_session_id) = last_session_id {
+                last["sessionId"] = json!(last_session_id);
+            }
+            let entries = [
+                json!({"type":"user","uuid":format!("{id}-u"),"parentUuid":null,"sessionId":id,
+                    "timestamp":"2026-09-12T01:00:00.000Z","message":{"role":"user","content":"seed"}}),
+                last,
+                json!({"type":"custom-title","sessionId":id,"customTitle":"Mine"}),
+                json!({"type":"tag","sessionId":id,"tag":"mine"}),
+                json!({"type":"custom-title","sessionId":"forked","customTitle":"Theirs"}),
+                json!({"type":"agent-setting","sessionId":id,"agentSetting":"reviewer"}),
+            ];
+            fs::write(
+                restore.root.join(format!("{id}.jsonl")),
+                entries.map(|entry| entry.to_string()).join("\n") + "\n",
+            )
+            .unwrap();
+        };
+        write("forked-last", Some("forked"));
+        write("unowned-last", None);
+
+        let forked = get_last_session_log("forked-last").unwrap();
+        let unowned = get_last_session_log("unowned-last").unwrap();
+
+        assert_eq!(forked.custom_title.as_deref(), Some("Theirs"));
+        assert_eq!(forked.tag, None);
+        assert_eq!(forked.agent_setting.as_deref(), Some("reviewer"));
+        assert_eq!(unowned.custom_title, None);
+        assert_eq!(unowned.tag, None);
+        assert_eq!(unowned.agent_setting.as_deref(), Some("reviewer"));
+        let guessed =
+            get_project_dir(&crate::bootstrap::state::get_original_cwd().to_string_lossy())
+                .join("forked-last.jsonl");
+        assert_ne!(guessed, restore.root.join("forked-last.jsonl"));
+        assert_eq!(forked.full_path, Some(guessed));
+    }
+
     #[test]
     fn session_message_cache_matches_official_per_id_priming_and_clear() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
