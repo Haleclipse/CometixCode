@@ -2356,6 +2356,16 @@ static SENT_SKILL_NAMES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// Maps to: CC `utils/attachments.ts:2636` `suppressNext`.
+static SUPPRESS_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Maps to: CC `utils/attachments.ts:2617-2635` `suppressNextSkillListing`:
+/// the resume found a skill listing in the transcript, so the next listing
+/// marks every current skill as sent instead of announcing them again.
+pub fn suppress_next_skill_listing() {
+    SUPPRESS_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 const FILTERED_SKILL_LISTING_MAX: usize = 30;
 
 /// Maps to CC `filterToBundledAndMcp(...)`.
@@ -2431,15 +2441,9 @@ fn get_skill_listing_attachments(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let sent = sent_by_agent.entry(agent_key).or_default();
-    if tool_use_context
-        .resume_restore_stores
-        .skill_restore
-        .suppress_next_skill_listing
-    {
-        tool_use_context
-            .resume_restore_stores
-            .skill_restore
-            .suppress_next_skill_listing = false;
+    // `:2706-2715`: a resumed transcript already has a listing; only skills
+    // loaded after the resume get announced.
+    if SUPPRESS_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst) {
         sent.extend(commands.iter().map(|command| command.name.to_string()));
         return Vec::new();
     }
@@ -2472,14 +2476,20 @@ fn get_skill_listing_attachments(
     ))]
 }
 
-/// Maps to: CC `utils/attachments.ts:2612-2632` `resetSentSkillNames`.
+/// Maps to: CC `utils/attachments.ts:2612-2615` `resetSentSkillNames`.
 /// Called by `/clear` and skill-cache invalidation owners so a later turn can
-/// announce the refreshed registry.
+/// announce the refreshed registry; it also drops a pending suppression.
 pub(crate) fn reset_sent_skill_names() {
     SENT_SKILL_NAMES
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    SUPPRESS_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn is_skill_listing_suppressed_for_test() -> bool {
+    SUPPRESS_NEXT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(test)]

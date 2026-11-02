@@ -2,11 +2,10 @@
 //! Read-only `/resume` preview for the main-screen local command UI selector.
 //! Official Claude Code loads the full log with `loadFullLog()` and renders `Messages` in
 //! transcript mode. This Rust port keeps the same ownership boundary but stays
-//! native scrollback-safe: it reads the selected session, maps it through the
-//! existing transcript mapper, and renders a bounded transcript preview without
-//! writing session data or invoking tools.
+//! native scrollback-safe: it renders a bounded, keyboard-navigable window
+//! over the full log's messages without writing session data or invoking
+//! tools.
 
-use crate::commands::resume;
 use crate::components::messages_list::Messages;
 use crate::screens::repl::Screen;
 use crate::types::logs::LogOption;
@@ -33,8 +32,11 @@ enum PreviewNavigation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SessionPreviewData {
+    /// `fullLog ?? log` (`SessionPreview.tsx:44`): what the footer reads and
+    /// what Enter resumes.
+    log: LogOption,
+    /// The rows of the log's messages as they are, not deserialized.
     messages: Vec<RenderableMessage>,
-    message_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -143,21 +145,15 @@ fn session_preview_footer_hint(has_navigation: bool) -> &'static str {
     }
 }
 
-fn preview_data_from_entries(
-    entries: Vec<serde_json::Value>,
-    _max_height: usize,
-) -> SessionPreviewData {
-    let messages = renderable_messages_from_entries(&entries);
-    let message_count = messages.len();
-
+/// Maps to: CC `SessionPreview.tsx:36-44`: a lite log loaded through
+/// `loadFullLog`, a full one as it is; `<Messages>` gets `displayLog.messages`
+/// (`:81`).
+fn load_preview_data(log: &LogOption) -> SessionPreviewData {
+    let log = crate::utils::session_storage::load_full_log(log);
     SessionPreviewData {
-        messages,
-        message_count,
+        messages: renderable_messages_from_entries(&log.messages),
+        log,
     }
-}
-
-fn load_preview_data(log: &LogOption, max_height: usize) -> SessionPreviewData {
-    preview_data_from_entries(resume::load_for_picker_selection(log).entries, max_height)
 }
 
 #[component]
@@ -178,10 +174,7 @@ pub fn SessionPreview<'a>(
             .unwrap_or_default(),
         props.max_height,
     );
-    let data = hooks.use_memo(
-        || load_preview_data(&props.log, props.max_height),
-        deps.clone(),
-    );
+    let data = hooks.use_memo(|| load_preview_data(&props.log), deps.clone());
     // Maps to: CC `SessionPreview.tsx:47-48` — "Get all base tools for preview
     // (no permissions needed for read-only view)", handed to `<Messages>` at
     // `:82`. CC calls `getAllBaseTools()` inline on every render; this port's
@@ -283,15 +276,17 @@ pub fn SessionPreview<'a>(
     }
     if pending_select.get() {
         pending_select.set(false);
-        (props.on_select)(props.log.clone());
+        // `onSelect(fullLog ?? log)` (`:54`).
+        (props.on_select)(data.log.clone());
     }
 
+    // `:106-108`: the full log's date, visible count and branch.
     let footer = {
         let mut parts = vec![
-            format_relative_time_ago(props.log.modified),
-            format!("{} messages", data.message_count),
+            format_relative_time_ago(data.log.modified),
+            format!("{} messages", data.log.message_count),
         ];
-        if let Some(branch) = props.log.git_branch.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(branch) = data.log.git_branch.as_deref().filter(|s| !s.is_empty()) {
             parts.push(branch.to_string());
         }
         if preview_window.total > preview_window.messages.len() {
@@ -344,16 +339,71 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// CC `SessionPreview.tsx:36-44`, `:81`: a full log is shown as it is,
+    /// its own messages as rows. Deserializing them would add a synthetic
+    /// assistant after the interrupted prompt.
     #[test]
-    fn preview_data_counts_message_entries_and_maps_transcript() {
-        let entries = vec![
-            json!({"type":"user","uuid":"u1","message":{"role":"user","content":"hello"}}),
-            json!({"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":"world"}]}}),
-            json!({"type":"tag","tag":"bug"}),
-        ];
+    fn preview_data_shows_a_full_log_as_it_is() {
+        let log = LogOption {
+            session_id: Some("session".to_string()),
+            messages: vec![
+                json!({"type":"user","uuid":"u1","message":{"role":"user","content":"hello"}}),
+            ],
+            message_count: 1,
+            ..LogOption::default()
+        };
 
-        let data = preview_data_from_entries(entries, 12);
-        assert_eq!(data.message_count, 2);
+        let data = load_preview_data(&log);
+
+        assert_eq!(data.log, log);
+        assert_eq!(
+            data.messages
+                .iter()
+                .map(|message| message.uuid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1"]
+        );
+    }
+
+    /// CC `SessionPreview.tsx:36-44`, `:106-108`: a listed lite log is loaded
+    /// in full; the footer and Enter use the full log (its visible count and
+    /// the leaf's branch, not the listing's).
+    #[test]
+    fn preview_data_loads_a_lite_log_in_full() {
+        let path = std::env::temp_dir().join(format!(
+            "cometix-preview-lite-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        let rows = [
+            json!({"type":"user","uuid":"u1","parentUuid":null,"sessionId":"listed",
+                "timestamp":"2026-11-02T00:00:00.000Z","message":{"role":"user","content":"hello"}}),
+            json!({"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"listed",
+                "gitBranch":"leaf-branch","timestamp":"2026-11-02T00:00:01.000Z",
+                "message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}),
+        ];
+        std::fs::write(&path, rows.map(|row| row.to_string()).join("\n") + "\n").unwrap();
+        let lite = LogOption {
+            session_id: Some("listed".to_string()),
+            full_path: Some(path.clone()),
+            is_lite: Some(true),
+            message_count: 99,
+            git_branch: Some("listed-branch".to_string()),
+            ..LogOption::default()
+        };
+
+        let data = load_preview_data(&lite);
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(
+            data.log
+                .messages
+                .iter()
+                .map(|message| message["uuid"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["u1", "a1"]
+        );
+        assert_eq!(data.log.message_count, 2);
+        assert_eq!(data.log.git_branch.as_deref(), Some("leaf-branch"));
         assert_eq!(data.messages.len(), 2);
     }
 

@@ -13,10 +13,12 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// Native continuation carrier for CC `branch.ts#call`: REPL awaits resume
-/// before delivering the command-owned success text through onDone(system).
+/// Native continuation carrier for CC `branch.ts#call`: REPL awaits
+/// `context.resume(sessionId, forkLog, 'fork')` before delivering the
+/// command-owned success text through onDone(system).
 pub struct PreparedBranch {
-    pub target: crate::commands::resume::ResumeTarget,
+    pub session_id: String,
+    pub fork_log: crate::types::logs::LogOption,
     pub success_message: String,
 }
 
@@ -49,6 +51,25 @@ pub fn call(args: &str) -> Result<PreparedBranch, String> {
             "has_custom_title": fork.title.is_some(),
         }),
     );
+    // CC branch.ts:259-272: the fork log carries no worktree session.
+    let now = chrono::Utc::now();
+    let now_ms = now.timestamp_millis();
+    let created = std::time::UNIX_EPOCH + std::time::Duration::from_millis(now_ms.max(0) as u64);
+    let fork_log = crate::types::logs::LogOption {
+        date: now.format("%Y-%m-%d").to_string(),
+        message_count: fork.serialized_messages.len(),
+        messages: fork.serialized_messages,
+        full_path: Some(fork.fork_path),
+        value: now_ms,
+        created,
+        modified: created,
+        first_prompt,
+        is_sidechain: false,
+        session_id: Some(fork.session_id.clone()),
+        custom_title: Some(effective_title),
+        content_replacements: Some(fork.content_replacement_records),
+        ..crate::types::logs::LogOption::default()
+    };
     let title_info = fork
         .title
         .as_ref()
@@ -58,20 +79,8 @@ pub fn call(args: &str) -> Result<PreparedBranch, String> {
         success_message: format!(
             "Branched conversation{title_info}. You are now in the branch.\nTo resume the original: claude -r {original_session_id}"
         ),
-        target: crate::commands::resume::ResumeTarget {
-            session_id: fork.session_id.clone(),
-            project_path: None,
-            entries: fork.serialized_messages,
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: crate::commands::resume::ResumeMetadata {
-                session_id: Some(fork.session_id),
-                custom_title: Some(effective_title),
-                full_path: Some(fork.fork_path.to_string_lossy().into_owned()),
-                content_replacements: fork.content_replacement_records,
-                ..Default::default()
-            },
-            entrypoint: Some(crate::types::command::ResumeEntrypoint::Fork),
-        },
+        session_id: fork.session_id,
+        fork_log,
     })
 }
 
@@ -557,29 +566,46 @@ mod tests {
             json!({"type":"content-replacement","sessionId":original_id,"replacements":[{"toolUseId":"t","preview":"small"}]}),
         ]);
         let prepared = call("\u{feff} chosen \u{feff}").unwrap();
-        let target = prepared.target;
         assert_eq!(
             get_session_id(),
             original_id,
             "resume is awaited by the caller"
         );
-        assert_eq!(
-            target.entrypoint,
-            Some(crate::types::command::ResumeEntrypoint::Fork)
-        );
+        let fork_id = prepared.session_id.clone();
+        let fork_log = prepared.fork_log.clone();
         let mut expected_user = user;
-        expected_user["sessionId"] = json!(target.session_id);
-        assert_eq!(target.entries, vec![expected_user]);
-        let fork_path = get_transcript_path_for_session(&target.session_id);
+        expected_user["sessionId"] = json!(fork_id);
+        let fork_path = get_transcript_path_for_session(&fork_id);
+        // CC branch.ts:259-272: only these fields, no worktree session.
         assert_eq!(
-            target.metadata,
-            crate::commands::resume::ResumeMetadata {
-                session_id: Some(target.session_id.clone()),
+            fork_log,
+            crate::types::logs::LogOption {
+                date: fork_log.date.clone(),
+                messages: vec![expected_user],
+                full_path: Some(fork_path.clone()),
+                value: fork_log.value,
+                created: fork_log.created,
+                modified: fork_log.created,
+                first_prompt: "first prompt".to_string(),
+                message_count: 1,
+                is_sidechain: false,
+                session_id: Some(fork_id.clone()),
                 custom_title: Some("chosen (Branch)".to_string()),
-                full_path: Some(fork_path.to_string_lossy().into_owned()),
-                content_replacements: vec![json!({"toolUseId":"t","preview":"small"})],
-                ..Default::default()
+                content_replacements: Some(vec![json!({"toolUseId":"t","preview":"small"})]),
+                ..crate::types::logs::LogOption::default()
             }
+        );
+        // `now.toISOString().split('T')[0]` and `now.getTime()`.
+        assert_eq!(
+            fork_log.date,
+            chrono::DateTime::from_timestamp_millis(fork_log.value)
+                .unwrap()
+                .format("%Y-%m-%d")
+                .to_string()
+        );
+        assert_eq!(
+            fork_log.created,
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(fork_log.value as u64)
         );
         assert_eq!(
             prepared.success_message,
@@ -591,12 +617,12 @@ mod tests {
         assert_eq!(
             disk.last().unwrap(),
             &json!({
-                "type":"custom-title","sessionId":target.session_id,"customTitle":"chosen (Branch)"
+                "type":"custom-title","sessionId":fork_id,"customTitle":"chosen (Branch)"
             })
         );
         let default = call(" \t\u{feff}").unwrap();
         assert_eq!(
-            default.target.metadata.custom_title.as_deref(),
+            default.fork_log.custom_title.as_deref(),
             Some("first prompt (Branch)")
         );
         assert_eq!(
@@ -667,8 +693,8 @@ mod tests {
         for (args, has_custom_title) in [(" chosen ", true), (" \t\u{feff}", false)] {
             let prepared = call(args).unwrap();
             assert_eq!(get_session_id(), original_id, "event precedes resume");
-            assert_eq!(prepared.target.entries.len(), 3);
-            let rows = parse_jsonl(&fs::read(prepared.target.metadata.full_path.unwrap()).unwrap());
+            assert_eq!(prepared.fork_log.messages.len(), 3);
+            let rows = parse_jsonl(&fs::read(prepared.fork_log.full_path.unwrap()).unwrap());
             assert_eq!(rows.last().unwrap()["type"], "custom-title");
             assert_eq!(
                 crate::services::analytics::queued_events_for_test()

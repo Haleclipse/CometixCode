@@ -5,7 +5,6 @@
 //! Non-fork session-file adoption/write is live; telemetry, worktree mutation,
 //! cost restore, and fork attribution remain explicit owner seams.
 
-use crate::commands::resume;
 use crate::components::log_selector::LogSelector;
 use crate::components::spinner::Spinner;
 use crate::screens::repl::ReplProps;
@@ -527,15 +526,18 @@ pub fn ResumeConversation(
                         let agent_definitions =
                             app_store_for_select.get().agent_definitions.clone();
                         std::thread::spawn(move || {
-                            let target = resume::load_for_picker_selection(&log);
+                            // CC `ResumeConversation.tsx:236-240`.
                             let restored =
                                 crate::utils::conversation_recovery::load_conversation_for_resume(
-                                    &target,
+                                    Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                                        log,
+                                    )),
+                                    None,
                                 )
+                                .ok_or_else(|| "Failed to load conversation".to_string())
                                 .and_then(|loaded| {
                                     crate::utils::session_restore::process_resumed_conversation(
                                         loaded,
-                                        &target.entries,
                                         initial_agent,
                                         agent_definitions,
                                     )

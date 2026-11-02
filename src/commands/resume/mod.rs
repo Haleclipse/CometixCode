@@ -1,13 +1,14 @@
 //! Rust module root for CC `commands/resume/`.
 //!
 //! `resume.rs::ResumeCommand` owns the corresponding command UI and
-//! `filterResumableSessions`. This parent contains the typed Rust adapters that
-//! load a listed lite `LogOption` or a session ID and
-//! project persisted records into recovery;
-//! filesystem enumeration itself remains owned by `utils/session_storage.rs`.
-//! CLI resume is processed by `utils::session_restore` before REPL mount, while
-//! in-session resume is applied by `screens/repl.rs`. No launch props use
-//! Context and this module never writes session data.
+//! `filterResumableSessions`. This parent holds the CLI launch intent, the
+//! `/resume <arg>` resolution to a session ID and log, and print's loaders
+//! into `ResumeTarget`; filesystem enumeration remains owned by
+//! `utils/session_storage.rs` and the interactive load by
+//! `utils/conversation_recovery.rs`. CLI resume is processed by
+//! `utils::session_restore` before REPL mount, while in-session resume is
+//! applied by `screens/repl.rs`. No launch props use Context and this module
+//! never writes session data.
 
 pub mod resume;
 
@@ -46,7 +47,6 @@ pub struct ResumeMetadata {
     pub content_replacements: Vec<serde_json::Value>,
     pub context_collapse_commits: Vec<serde_json::Value>,
     pub context_collapse_snapshot: Option<serde_json::Value>,
-    pub skill_restore: conversation::SkillRestoreState,
     pub bash_tools: Vec<String>,
     pub todos: Vec<serde_json::Value>,
     pub agent_name: Option<String>,
@@ -107,40 +107,6 @@ pub fn current_project_path() -> String {
         .to_string()
 }
 
-pub fn load_for_arg(project_path: &str, arg: &str) -> Result<ResumeTarget, ResumeError> {
-    load_resolved_arg(resolve_arg(project_path, arg)?)
-}
-
-/// Rust carrier adaptation for the already-resolved LogOption versus direct
-/// getLastSessionLog source in CC commands/resume/resume.tsx:265-294 and
-/// utils/conversationRecovery.ts:520-523. The provenance must survive resolution:
-/// a matching lite log and the UUID fallback have the same analytics entrypoint
-/// but intentionally select different transcript leaves.
-fn load_resolved_arg(resolved: ResolvedResume) -> Result<ResumeTarget, ResumeError> {
-    let session_id = resolved.session_id;
-    // A listed lite log goes through `loadFullLog`; a session ID through
-    // `getLastSessionLog`, which keys most maps by the requested ID and whose
-    // `convertToLogOption` carries no agent color, mode or PR.
-    let log = match resolved.source {
-        ResumeLogSource::LogOption(log) => session_storage::load_full_log(&log),
-        ResumeLogSource::DirectLog(log) => log,
-        ResumeLogSource::SessionId => session_storage::get_last_session_log(&session_id)
-            .ok_or_else(|| ResumeError::EmptySession {
-                session_id: session_id.clone(),
-            })?,
-    };
-    let project_path = log.project_path.clone();
-    let loaded = deserialize_log(log, Some(&session_id));
-    Ok(ResumeTarget {
-        session_id,
-        project_path,
-        entries: loaded.entries,
-        turn_interruption_state: loaded.turn_interruption_state,
-        metadata: loaded.metadata,
-        entrypoint: Some(resolved.entrypoint),
-    })
-}
-
 /// CLI interactive launch intent for `-c` / `-r`.
 /// Consumed directly by main; never injected through Context.
 #[derive(Clone, Debug)]
@@ -181,8 +147,8 @@ pub fn resolve_cli_session_launch(
     }
 }
 
-/// Maps to: CC `-c/--continue`, `loadConversationForResume(undefined)`
-/// (`conversationRecovery.ts:487-506`): the newest log of
+/// Print's `-c/--continue`: CC `loadConversationForResume(undefined)`
+/// (`conversationRecovery.ts:487-506`), the newest log of
 /// `loadMessageLogs()`, which lists the original cwd's project directory only.
 /// Sessions of the repository's other worktrees are not candidates.
 pub fn load_for_continue() -> Result<ResumeTarget, ResumeError> {
@@ -190,11 +156,17 @@ pub fn load_for_continue() -> Result<ResumeTarget, ResumeError> {
     let Some(latest) = sessions.first() else {
         return Err(ResumeError::NoConversations);
     };
-    let mut target = load_for_picker_selection(latest);
-    // CC's continue branch does not use `ResumeEntrypoint`; that union is
-    // reserved for resume/fork analytics.
-    target.entrypoint = None;
-    Ok(target)
+    let loaded = deserialize_log(session_storage::load_full_log(latest), None);
+    Ok(ResumeTarget {
+        session_id: get_session_id_from_log(latest).unwrap_or_default(),
+        project_path: latest.project_path.clone(),
+        entries: loaded.entries,
+        turn_interruption_state: loaded.turn_interruption_state,
+        metadata: loaded.metadata,
+        // CC's continue branch does not use `ResumeEntrypoint`; that union is
+        // reserved for resume/fork analytics.
+        entrypoint: None,
+    })
 }
 
 /// Maps to: CC `conversationRecovery.ts:513-519`, the `.jsonl` source of
@@ -207,11 +179,10 @@ pub fn load_for_jsonl_file(path: &Path) -> ResumeTarget {
         crate::utils::conversation_recovery::load_messages_from_jsonl_path(path);
     // `restoreSkillStateFromMessages` runs for every source, before the
     // deserialization (`conversationRecovery.ts:556-558`).
-    let skill_restore = conversation::restore_skill_state_from_messages(&messages);
+    crate::utils::conversation_recovery::restore_skill_state_from_messages(&messages);
     let deserialized = conversation::deserialize_messages_with_interrupt_detection(messages);
     let metadata = ResumeMetadata {
         session_id: session_id.clone(),
-        skill_restore,
         bash_tools: query_helpers::extract_bash_tools_from_messages(&deserialized.messages),
         todos: session_restore::extract_todos_from_transcript(&deserialized.messages),
         ..ResumeMetadata::default()
@@ -226,66 +197,42 @@ pub fn load_for_jsonl_file(path: &Path) -> ResumeTarget {
     }
 }
 
-/// Maps to: CC `main.tsx` direct `--resume <uuid|custom-title>` resolution.
+/// Print's `--resume <uuid>`: a UUID is a string source of CC
+/// `loadConversationForResume` (`conversationRecovery.ts:520-523`), through
+/// `getLastSessionLog`; anything else resolves as `/resume <arg>` does.
 pub fn load_for_cli_resume(project_path: &str, arg: &str) -> Result<ResumeTarget, ResumeError> {
-    // `searchSessionsByCustomTitle` is same-repository/worktree aware, exactly
-    // like `resolve_arg`; non-unique/no-match values are sent to the chooser by
-    // `resolve_cli_session_launch` rather than treated as direct substring hits.
-    // CLI UUID input reaches getLastSessionLog without the slash command's
-    // prerequisite of a nonempty enriched list (conversationRecovery.ts:520).
-    let mut resolved = if Uuid::parse_str(arg.trim()).is_ok() {
-        ResolvedResume {
-            session_id: arg.trim().to_string(),
-            entrypoint: ResumeEntrypoint::SlashCommandSessionId,
-            source: ResumeLogSource::SessionId,
-        }
+    let (session_id, log) = if Uuid::parse_str(arg.trim()).is_ok() {
+        let session_id = arg.trim().to_string();
+        let log = session_storage::get_last_session_log(&session_id).ok_or_else(|| {
+            ResumeError::EmptySession {
+                session_id: session_id.clone(),
+            }
+        })?;
+        (session_id, log)
     } else {
-        resolve_arg(project_path, arg)?
+        let resolved = resolve_arg(project_path, arg)?;
+        (resolved.session_id, resolved.log)
     };
-    // CC utils/conversationRecovery.ts:520-523 receives a string for CLI UUID
-    // resumes and calls getLastSessionLog even when the picker index has a hit.
-    if resolved.entrypoint == ResumeEntrypoint::SlashCommandSessionId {
-        resolved.source = ResumeLogSource::SessionId;
-    }
-    let mut target = load_resolved_arg(resolved)?;
-    target.entrypoint = Some(ResumeEntrypoint::CliFlag);
-    Ok(target)
-}
-
-/// A listed log through `loadFullLog` (which never fails,
-/// `sessionStorage.ts:3052-3055`) and the deserialization of
-/// `loadConversationForResume`; shared by the in-session picker, the startup
-/// picker, `-c` and the preview. The session ID check of `handleSelect`
-/// (`resume.tsx:131-135`) is the in-session picker's own.
-pub fn load_for_picker_selection(log: &LogOption) -> ResumeTarget {
-    let loaded = deserialize_log(session_storage::load_full_log(log), None);
-    ResumeTarget {
-        session_id: get_session_id_from_log(log).unwrap_or_default(),
-        project_path: log.project_path.clone(),
+    let project_path = log.project_path.clone();
+    let loaded = deserialize_log(log, Some(&session_id));
+    Ok(ResumeTarget {
+        session_id,
+        project_path,
         entries: loaded.entries,
         turn_interruption_state: loaded.turn_interruption_state,
         metadata: loaded.metadata,
-        entrypoint: Some(ResumeEntrypoint::SlashCommandPicker),
-    }
+        entrypoint: Some(ResumeEntrypoint::CliFlag),
+    })
 }
 
+/// Rust carrier for the `onResume(sessionId, log, entrypoint)` arguments
+/// `/resume <arg>` resolves to (`resume.tsx:248-322`).
 #[derive(Clone, Debug)]
-struct ResolvedResume {
-    session_id: String,
-    entrypoint: ResumeEntrypoint,
-    source: ResumeLogSource,
-}
-
-/// Necessary Rust carrier for CC's string session ID versus LogOption source
-/// in utils/conversationRecovery.ts#loadConversationForResume:520-527.
-#[derive(Clone, Debug)]
-enum ResumeLogSource {
-    SessionId,
-    /// The slash fallback already awaited getLastSessionLog; transport that
-    /// result instead of rereading the file or confusing existence with a log.
-    DirectLog(LogOption),
-    /// A listed lite log, loaded through `loadFullLog`.
-    LogOption(LogOption),
+pub struct ResolvedResume {
+    pub session_id: String,
+    /// Already full: a listed log went through `loadFullLog`.
+    pub log: LogOption,
+    pub entrypoint: ResumeEntrypoint,
 }
 
 /// Maps to: CC `commands/resume/resume.tsx:248-322`, `/resume <arg>`: the
@@ -293,7 +240,7 @@ enum ResumeLogSource {
 /// listed log of that session, else `getLastSessionLog`; then the one exact
 /// custom-title match (`searchSessionsByCustomTitle(arg, {exact: true})`;
 /// `isCustomTitleEnabled()` is always true), several being an error.
-fn resolve_arg(project_path: &str, arg: &str) -> Result<ResolvedResume, ResumeError> {
+pub fn resolve_arg(project_path: &str, arg: &str) -> Result<ResolvedResume, ResumeError> {
     let query = arg.trim();
     if query.is_empty() {
         return Err(ResumeError::NoQuery);
@@ -319,16 +266,17 @@ fn resolve_arg(project_path: &str, arg: &str) -> Result<ResolvedResume, ResumeEr
         if let Some(log) = newest {
             return Ok(ResolvedResume {
                 session_id: query.to_string(),
+                log: session_storage::load_full_log(log),
                 entrypoint: ResumeEntrypoint::SlashCommandSessionId,
-                source: ResumeLogSource::LogOption(log.clone()),
             });
         }
 
+        // `:276-283`: a session the enriched list dropped, read directly.
         if let Some(log) = session_storage::get_last_session_log(query) {
             return Ok(ResolvedResume {
                 session_id: query.to_string(),
+                log,
                 entrypoint: ResumeEntrypoint::SlashCommandSessionId,
-                source: ResumeLogSource::DirectLog(log),
             });
         }
     }
@@ -344,8 +292,8 @@ fn resolve_arg(project_path: &str, arg: &str) -> Result<ResolvedResume, ResumeEr
         if let Some(session_id) = get_session_id_from_log(log).truthy() {
             return Ok(ResolvedResume {
                 session_id,
+                log: session_storage::load_full_log(log),
                 entrypoint: ResumeEntrypoint::SlashCommandTitle,
-                source: ResumeLogSource::LogOption(log.clone()),
             });
         }
     }
@@ -361,10 +309,11 @@ fn resolve_arg(project_path: &str, arg: &str) -> Result<ResolvedResume, ResumeEr
     })
 }
 
-/// Rust carrier adaptation for CC `conversationRecovery.ts:533-592`, the half
-/// of `loadConversationForResume` that reads a full log: its metadata goes
-/// into `ResumeMetadata` and its messages are deserialized. The session ID is
-/// the one the resume was asked for, else `getSessionIdFromLog`.
+/// Print's Rust carrier adaptation for CC `conversationRecovery.ts:533-592`,
+/// the half of `loadConversationForResume` that reads a full log: its
+/// metadata goes into `ResumeMetadata` and its messages are deserialized. The
+/// session ID is the one the resume was asked for, else `getSessionIdFromLog`.
+/// The interactive paths use `conversation_recovery::load_conversation_for_resume`.
 fn deserialize_log(log: LogOption, session_id: Option<&str>) -> ResumeLoad {
     let metadata = ResumeMetadata {
         session_id: session_id
@@ -394,19 +343,15 @@ fn deserialize_log(log: LogOption, session_id: Option<&str>) -> ResumeLoad {
 /// Rust carrier adaptation for CC utils/conversationRecovery.ts#loadConversationForResume:
 /// both the session-ID and LogOption branches feed the same deserialization
 /// and restore-state extraction after selecting their source transcript. The
-/// read-file state is not extracted here (CC's loader does not either); each
-/// consumer does it at CC's point and base: a launch resume after the worktree
-/// is restored (`REPL.tsx:2632`, `session_restore::process_resumed_conversation`),
-/// print with `process.cwd()` (`print.ts:1151`, `cli::print::resumed_seed`),
-/// an in-session `/resume` from the log's project path (`:2452`,
-/// `screens/repl.rs` `resume`).
+/// read-file state is not extracted here (CC's loader does not either): print
+/// does it with `process.cwd()` (`print.ts:1151`, `cli::print::resumed_seed`).
 fn deserialize_session_entries(
     entries: Vec<serde_json::Value>,
     mut metadata: ResumeMetadata,
 ) -> ResumeLoad {
     // `restoreSkillStateFromMessages` and the plan copy read the log's
     // messages before they are deserialized (`conversationRecovery.ts:540-558`).
-    metadata.skill_restore = conversation::restore_skill_state_from_messages(&entries);
+    crate::utils::conversation_recovery::restore_skill_state_from_messages(&entries);
     metadata.original_messages = Some(entries.clone());
     let deserialized = conversation::deserialize_messages_with_interrupt_detection(entries);
     metadata.bash_tools = query_helpers::extract_bash_tools_from_messages(&deserialized.messages);
@@ -423,6 +368,7 @@ fn deserialize_session_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::conversation_recovery::{ResumeSource, load_conversation_for_resume};
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
     use std::fs;
@@ -492,6 +438,7 @@ mod tests {
 
     #[test]
     fn resume_entries_recover_orphaned_parallel_tool_results() {
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         let path = std::env::temp_dir().join(format!(
             "cometix-resume-parallel-tools-{}.jsonl",
             Uuid::new_v4()
@@ -543,7 +490,9 @@ mod tests {
             .join("\n");
         fs::write(&path, format!("{contents}\n")).unwrap();
 
-        let loaded = load_for_picker_selection(&listed(&path, "session"));
+        let loaded =
+            load_conversation_for_resume(Some(ResumeSource::Log(listed(&path, "session"))), None)
+                .unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(
             loaded.turn_interruption_state,
@@ -585,6 +534,7 @@ mod tests {
     #[test]
     fn resume_load_preserves_official_restore_metadata_payloads() {
         let _env = TEST_ENV_LOCK.lock().unwrap();
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         struct RestoreProject(String, Option<PathBuf>, PathBuf);
         impl Drop for RestoreProject {
             fn drop(&mut self) {
@@ -726,32 +676,27 @@ mod tests {
             .join("\n");
         fs::write(&path, format!("{contents}\n")).unwrap();
 
-        let loaded = load_for_picker_selection(&listed(&path, session_id));
+        let loaded =
+            load_conversation_for_resume(Some(ResumeSource::Log(listed(&path, session_id))), None)
+                .unwrap();
         // getLastSessionLog -> convertToLogOption deliberately omits the
         // richer loadFullLog fields; preserve its first-message fields too.
-        let direct = load_resolved_arg(ResolvedResume {
-            session_id: session_id.to_string(),
-            entrypoint: ResumeEntrypoint::SlashCommandSessionId,
-            source: ResumeLogSource::SessionId,
-        })
+        let direct = load_conversation_for_resume(
+            Some(ResumeSource::SessionId(session_id.to_string())),
+            None,
+        )
         .unwrap();
         assert_eq!(direct.project_path.as_deref(), Some("/transcript-project"));
-        assert_eq!(
-            direct.metadata.agent_name.as_deref(),
-            Some("TranscriptAgent")
-        );
-        assert_eq!(direct.metadata.agent_color, None);
-        assert_eq!(direct.metadata.mode, None);
-        assert_eq!(direct.metadata.pr_number, None);
-        assert_eq!(direct.metadata.pr_url, None);
-        assert_eq!(direct.metadata.pr_repository, None);
-        assert_eq!(direct.metadata.agent_setting.as_deref(), Some("reviewer"));
-        assert_eq!(direct.metadata.custom_title.as_deref(), Some("Saved title"));
-        assert_eq!(direct.metadata.tag.as_deref(), Some("work"));
-        assert_eq!(
-            direct.metadata.worktree_session,
-            loaded.metadata.worktree_session
-        );
+        assert_eq!(direct.agent_name.as_deref(), Some("TranscriptAgent"));
+        assert_eq!(direct.agent_color, None);
+        assert_eq!(direct.mode, None);
+        assert_eq!(direct.pr_number, None);
+        assert_eq!(direct.pr_url, None);
+        assert_eq!(direct.pr_repository, None);
+        assert_eq!(direct.agent_setting.as_deref(), Some("reviewer"));
+        assert_eq!(direct.custom_title.as_deref(), Some("Saved title"));
+        assert_eq!(direct.tag.as_deref(), Some("work"));
+        assert_eq!(direct.worktree_session, loaded.worktree_session);
         // Absence remains absent even when the index and standalone metadata
         // contain values; it is not a request for fallback to those values.
         let mut without_first_fields = entries.clone();
@@ -780,40 +725,36 @@ mod tests {
         )
         .unwrap();
         fs::copy(&path, fixture_dir.join("requested-id.jsonl")).unwrap();
-        let absent = load_resolved_arg(ResolvedResume {
-            session_id: "requested-id".to_string(),
-            entrypoint: ResumeEntrypoint::SlashCommandSessionId,
-            source: ResumeLogSource::SessionId,
-        })
+        let absent = load_conversation_for_resume(
+            Some(ResumeSource::SessionId("requested-id".to_string())),
+            None,
+        )
         .unwrap();
         assert_eq!(absent.project_path, None);
-        assert_eq!(absent.metadata.agent_name, None);
-        assert_eq!(absent.metadata.session_id.as_deref(), Some("requested-id"));
+        assert_eq!(absent.agent_name, None);
+        assert_eq!(absent.session_id.as_deref(), Some("requested-id"));
+        assert_eq!(absent.agent_setting.as_deref(), Some("requested-agent"));
         assert_eq!(
-            absent.metadata.agent_setting.as_deref(),
-            Some("requested-agent")
-        );
-        assert_eq!(
-            absent.metadata.content_replacements[0]["toolUseId"],
+            absent.content_replacements[0]["toolUseId"],
             "requested-tool"
         );
         assert_eq!(
-            absent.metadata.worktree_session.as_ref().unwrap()["worktreePath"],
+            absent.worktree_session.as_ref().unwrap()["worktreePath"],
             "/requested-wt"
         );
-        assert_eq!(absent.metadata.context_collapse_commits.len(), 1);
+        assert_eq!(absent.context_collapse_commits.len(), 1);
         assert_eq!(
-            absent.metadata.context_collapse_commits[0]["commit"],
+            absent.context_collapse_commits[0]["commit"],
             "requested-commit"
         );
         assert_eq!(
-            absent.metadata.context_collapse_snapshot.as_ref().unwrap()["sessionId"],
+            absent.context_collapse_snapshot.as_ref().unwrap()["sessionId"],
             "requested-id"
         );
-        assert_eq!(absent.metadata.custom_title.as_deref(), Some("Saved title"));
-        assert_eq!(absent.metadata.tag.as_deref(), Some("work"));
+        assert_eq!(absent.custom_title.as_deref(), Some("Saved title"));
+        assert_eq!(absent.tag.as_deref(), Some("work"));
         let _ = fs::remove_file(&path);
-        let metadata = loaded.metadata;
+        let metadata = loaded;
 
         assert_eq!(metadata.session_id.as_deref(), Some(session_id));
         assert_eq!(metadata.file_history_snapshots.len(), 1);
@@ -853,28 +794,18 @@ mod tests {
             Some("kept")
         );
         assert!(metadata.context_collapse_snapshot.is_some());
-        assert!(metadata.skill_restore.suppress_next_skill_listing);
-        assert_eq!(metadata.skill_restore.invoked_skills.len(), 1);
-        assert_eq!(metadata.skill_restore.invoked_skills[0].name, "review");
-        assert_eq!(
-            metadata.skill_restore.invoked_skills[0].path,
-            "/skills/review"
+        // `restoreSkillStateFromMessages` ran during the load.
+        assert!(crate::utils::attachments::is_skill_listing_suppressed_for_test());
+        assert!(
+            crate::bootstrap::state::get_invoked_skills_for_agent(None)
+                .iter()
+                .any(|skill| skill.skill_name == "review" && skill.skill_path == "/skills/review")
         );
-        // The read-file state is extracted by each consumer, not here.
-        assert_eq!(metadata.bash_tools, vec!["git".to_string()]);
-        assert_eq!(metadata.todos.len(), 1);
-        assert_eq!(
-            metadata.todos[0]
-                .get("content")
-                .and_then(|value| value.as_str()),
-            Some("restore task")
-        );
-        assert_eq!(
-            metadata.todos[0]
-                .get("activeForm")
-                .and_then(|value| value.as_str()),
-            Some("Restoring task")
-        );
+        // The read-file state and the bash tools are restored when the REPL
+        // mounts, the todos by `restoreSessionStateFromLog`; not by the loader.
+        assert!(metadata.read_file_state.is_empty());
+        assert!(metadata.bash_tools.is_empty());
+        assert!(metadata.todos.is_empty());
         assert_eq!(metadata.custom_title.as_deref(), Some("Saved title"));
         assert_eq!(metadata.tag.as_deref(), Some("work"));
         assert_eq!(metadata.agent_name.as_deref(), Some("ReviewBot"));
@@ -900,6 +831,7 @@ mod tests {
     #[test]
     fn continue_reads_only_the_original_cwd_project_dir_like_official() {
         let _env = TEST_ENV_LOCK.lock().unwrap();
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         let root = std::env::temp_dir().join(format!("resume-continue-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
@@ -968,10 +900,12 @@ mod tests {
                 .first()
                 .and_then(|log| log.session_id.clone());
         let continued = load_for_continue().map(|target| target.session_id);
+        let interactive = load_conversation_for_resume(None, None).and_then(|r| r.session_id);
         let _ = fs::remove_dir_all(&root);
 
         assert_eq!(same_repo.as_deref(), Some(other.as_str()));
         assert_eq!(continued.unwrap(), own);
+        assert_eq!(interactive, Some(own));
     }
 
     #[test]
@@ -1006,7 +940,7 @@ mod tests {
         std::fs::write(active.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
         let cwd = original.to_str().unwrap();
         assert!(matches!(
-            load_for_arg(cwd, &id),
+            resolve_arg(cwd, &id),
             Err(ResumeError::NoConversations)
         ));
         let cli = load_for_cli_resume(cwd, &id).unwrap();
@@ -1020,33 +954,32 @@ mod tests {
             "sessionId":listed_id,"cwd":cwd,"timestamp":"2026-09-12T01:00:00Z",
             "message":{"role":"user","content":"indexed transcript"}});
         std::fs::write(listed, format!("{listed_row}\n")).unwrap();
-        let direct = load_for_arg(cwd, &id).unwrap();
-        assert_eq!(direct.entries[0]["uuid"], "direct-message");
+        let direct = resolve_arg(cwd, &id).unwrap();
+        assert_eq!(direct.session_id, id);
+        assert_eq!(direct.entrypoint, ResumeEntrypoint::SlashCommandSessionId);
+        assert_eq!(direct.log.messages[0]["uuid"], "direct-message");
         assert_eq!(
-            direct.metadata.full_path,
-            Some(
-                session_storage::get_session_file_path(cwd, &id)
-                    .display()
-                    .to_string()
-            )
+            direct.log.full_path,
+            Some(session_storage::get_session_file_path(cwd, &id))
         );
         assert_ne!(
-            direct.metadata.full_path,
-            Some(active.join(format!("{id}.jsonl")).display().to_string()),
+            direct.log.full_path,
+            Some(active.join(format!("{id}.jsonl"))),
             "CC sessionStorage.ts:3918 returns original-cwd fullPath separately from loadSessionFile's active directory"
         );
-        assert_eq!(direct.project_path.as_deref(), Some("/restored-cwd"));
+        assert_eq!(direct.log.project_path.as_deref(), Some("/restored-cwd"));
         let invalid_id = Uuid::new_v4().to_string();
         std::fs::write(active.join(format!("{invalid_id}.jsonl")), "{}\n").unwrap();
         assert!(
             matches!(
-                load_for_arg(cwd, &invalid_id),
+                resolve_arg(cwd, &invalid_id),
                 Err(ResumeError::SessionNotFound { .. })
             ),
             "a file without a resumable log continues to the title/not-found branch"
         );
-        let indexed = load_for_arg(cwd, &listed_id).unwrap();
-        assert_eq!(indexed.entries[0]["uuid"], "listed-message");
+        // A listed log comes back loaded in full (`resume.tsx:271`).
+        let indexed = resolve_arg(cwd, &listed_id).unwrap();
+        assert_eq!(indexed.log.messages[0]["uuid"], "listed-message");
     }
     #[test]
     fn resume_preserves_original_plan_messages_before_deserialization_matches_official() {
@@ -1107,7 +1040,9 @@ mod tests {
         );
         let plan_path = root.join("plans/interrupted-plan.md");
         assert!(!plan_path.exists());
-        crate::utils::conversation_recovery::load_conversation_for_resume(&target).unwrap();
+        let loaded =
+            load_conversation_for_resume(Some(ResumeSource::SessionId(id.clone())), None).unwrap();
+        assert!(!loaded.entries.iter().any(|row| row["uuid"] == "a"));
         assert_eq!(
             fs::read_to_string(plan_path).unwrap(),
             "must survive interrupted permission"
@@ -1136,6 +1071,7 @@ mod tests {
     /// the listing's title and no agent color, mode or worktree.
     #[test]
     fn load_full_log_without_a_leaf_keeps_only_the_listed_fields() {
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         let id = "listed-session";
         let path = write_rows(&[
             json!({"type": "custom-title", "sessionId": id, "customTitle": "File title"}),
@@ -1153,8 +1089,11 @@ mod tests {
         log.custom_title = Some("Listed title".to_string());
         log.tag = Some("listed-tag".to_string());
 
-        let loaded = load_for_picker_selection(&log);
-        let pathless = load_for_picker_selection(&LogOption {
+        let load = |log: LogOption| {
+            load_conversation_for_resume(Some(ResumeSource::Log(log)), None).unwrap()
+        };
+        let loaded = load(log.clone());
+        let pathless = load(LogOption {
             full_path: None,
             ..log.clone()
         });
@@ -1162,17 +1101,16 @@ mod tests {
 
         for loaded in [&loaded, &pathless] {
             assert!(loaded.entries.is_empty());
-            let metadata = &loaded.metadata;
-            assert_eq!(metadata.session_id.as_deref(), Some(id));
-            assert_eq!(metadata.custom_title.as_deref(), Some("Listed title"));
-            assert_eq!(metadata.tag.as_deref(), Some("listed-tag"));
-            assert_eq!(metadata.agent_color, None);
-            assert_eq!(metadata.mode, None);
-            assert_eq!(metadata.worktree_session, None);
-            assert!(metadata.content_replacements.is_empty());
+            assert_eq!(loaded.session_id.as_deref(), Some(id));
+            assert_eq!(loaded.custom_title.as_deref(), Some("Listed title"));
+            assert_eq!(loaded.tag.as_deref(), Some("listed-tag"));
+            assert_eq!(loaded.agent_color, None);
+            assert_eq!(loaded.mode, None);
+            assert_eq!(loaded.worktree_session, None);
+            assert!(loaded.content_replacements.is_empty());
         }
-        assert_eq!(loaded.metadata.full_path, Some(path.display().to_string()));
-        assert_eq!(pathless.metadata.full_path, None);
+        assert_eq!(loaded.full_path, Some(path.display().to_string()));
+        assert_eq!(pathless.full_path, None);
     }
 
     /// CC `loadFullLog` (`sessionStorage.ts:3002-3050`): the session-scoped
@@ -1181,6 +1119,7 @@ mod tests {
     /// listed log's own (`getSessionIdFromLog`).
     #[test]
     fn load_full_log_reads_metadata_by_the_leaf_session_id() {
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         let rows = |leaf_session: Option<&str>| {
             let mut user = json!({"type": "user", "uuid": "u1", "parentUuid": null,
                 "timestamp": "2026-11-02T00:00:00.000Z",
@@ -1195,27 +1134,30 @@ mod tests {
                 json!({"type": "marble-origami-commit", "sessionId": "leaf", "commit": "c"}),
             ]
         };
+        let load = |log: &LogOption| {
+            load_conversation_for_resume(Some(ResumeSource::Log(log.clone())), None).unwrap()
+        };
         let mut log = listed(&write_rows(&rows(Some("leaf"))), "listed");
         log.custom_title = Some("Listed title".to_string());
-        let by_leaf = load_for_picker_selection(&log);
+        let by_leaf = load(&log);
         fs::remove_file(log.full_path.as_ref().unwrap()).ok();
         log.full_path = Some(write_rows(&rows(None)));
-        let no_leaf_session = load_for_picker_selection(&log);
+        let no_leaf_session = load(&log);
         fs::remove_file(log.full_path.as_ref().unwrap()).ok();
 
         assert!(!by_leaf.entries.is_empty());
-        assert_eq!(by_leaf.metadata.session_id.as_deref(), Some("listed"));
-        assert_eq!(by_leaf.metadata.custom_title.as_deref(), Some("Leaf title"));
-        assert_eq!(by_leaf.metadata.agent_color.as_deref(), Some("blue"));
-        assert_eq!(by_leaf.metadata.context_collapse_commits.len(), 1);
+        assert_eq!(by_leaf.session_id.as_deref(), Some("listed"));
+        assert_eq!(by_leaf.custom_title.as_deref(), Some("Leaf title"));
+        assert_eq!(by_leaf.agent_color.as_deref(), Some("blue"));
+        assert_eq!(by_leaf.context_collapse_commits.len(), 1);
 
         assert!(!no_leaf_session.entries.is_empty());
         assert_eq!(
-            no_leaf_session.metadata.custom_title.as_deref(),
+            no_leaf_session.custom_title.as_deref(),
             Some("Listed title")
         );
-        assert_eq!(no_leaf_session.metadata.agent_color, None);
-        assert!(no_leaf_session.metadata.context_collapse_commits.is_empty());
+        assert_eq!(no_leaf_session.agent_color, None);
+        assert!(no_leaf_session.context_collapse_commits.is_empty());
     }
 
     /// CC `resume.tsx:285-312`: `/resume <title>` takes the one exact match of
@@ -1259,6 +1201,7 @@ mod tests {
         let resolved = resolved.unwrap();
         assert_eq!(resolved.session_id, unique);
         assert_eq!(resolved.entrypoint, ResumeEntrypoint::SlashCommandTitle);
-        assert!(matches!(resolved.source, ResumeLogSource::LogOption(_)));
+        // `resume.tsx:295`: the match is loaded in full.
+        assert_eq!(resolved.log.messages[0]["uuid"], "u3");
     }
 }

@@ -672,6 +672,17 @@ pub fn classify_exit_code(result: &CommandExecResult) -> HookOutcome {
 pub(crate) mod test_support {
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir};
 
+    /// Pins an empty settings hook snapshot, so a test that loads or resumes
+    /// a conversation runs no `SessionStart`/`SessionEnd` hook from the host's
+    /// settings layers (the policy layer included).
+    pub(crate) fn capture_no_settings_hooks() {
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson::default(),
+            None,
+            false,
+        );
+    }
+
     /// Fold a settings-shaped `HooksConfig` fixture into the execution-facing
     /// `RegisteredHooks` table, the same `from_config_entry` merge the loading
     /// chain performs before hooks reach `get_matching_hooks`.

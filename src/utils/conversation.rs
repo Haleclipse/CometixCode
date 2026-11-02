@@ -77,21 +77,6 @@ enum InternalInterruptionState {
     InterruptedPrompt,
 }
 
-/// Read-only counterpart of official `restoreSkillStateFromMessages()`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SkillRestoreState {
-    pub invoked_skills: Vec<InvokedSkill>,
-    pub suppress_next_skill_listing: bool,
-}
-
-/// Stored skill payload restored from `invoked_skills` attachments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvokedSkill {
-    pub name: String,
-    pub path: String,
-    pub content: String,
-}
-
 // ════════════════════════════════════════════════════════════
 // deserializeMessages / deserializeMessagesWithInterruptDetection
 // ════════════════════════════════════════════════════════════
@@ -230,50 +215,6 @@ fn with_single_content_block(
         }
     }
     output
-}
-
-/// Scans resumed transcript messages for skill state that official Claude Code
-/// restores before deserializing. This does not mutate global state in the
-/// Rust UI-only path; callers keep the payload on the resume target instead.
-pub fn restore_skill_state_from_messages(messages: &[serde_json::Value]) -> SkillRestoreState {
-    let mut state = SkillRestoreState::default();
-
-    for message in messages {
-        if message.get("type").and_then(|value| value.as_str()) != Some("attachment") {
-            continue;
-        }
-        let Some(attachment) = message.get("attachment") else {
-            continue;
-        };
-        match attachment.get("type").and_then(|value| value.as_str()) {
-            Some("invoked_skills") => {
-                let Some(skills) = attachment.get("skills").and_then(|value| value.as_array())
-                else {
-                    continue;
-                };
-                for skill in skills {
-                    let name = skill.get("name").and_then(|value| value.as_str());
-                    let path = skill.get("path").and_then(|value| value.as_str());
-                    let content = skill.get("content").and_then(|value| value.as_str());
-                    if let (Some(name), Some(path), Some(content)) = (name, path, content) {
-                        if !name.is_empty() && !path.is_empty() && !content.is_empty() {
-                            state.invoked_skills.push(InvokedSkill {
-                                name: name.to_string(),
-                                path: path.to_string(),
-                                content: content.to_string(),
-                            });
-                        }
-                    }
-                }
-            }
-            Some("skill_listing") => {
-                state.suppress_next_skill_listing = true;
-            }
-            _ => {}
-        }
-    }
-
-    state
 }
 
 // ════════════════════════════════════════════════════════════
@@ -1306,34 +1247,6 @@ mod tests {
                 .and_then(|message| message.get("context_management")),
             Some(&serde_json::Value::Null)
         );
-    }
-
-    #[test]
-    fn restore_skill_state_collects_invoked_skills_and_suppresses_listing() {
-        let state = restore_skill_state_from_messages(&[
-            json!({
-                "type": "attachment",
-                "uuid": "skills-1",
-                "attachment": {
-                    "type": "invoked_skills",
-                    "skills": [
-                        {"name": "review", "path": "/skills/review", "content": "Use review rules."},
-                        {"name": "missing-content", "path": "/skills/bad", "content": ""}
-                    ]
-                }
-            }),
-            json!({
-                "type": "attachment",
-                "uuid": "listing-1",
-                "attachment": {"type": "skill_listing", "content": "review"}
-            }),
-        ]);
-
-        assert!(state.suppress_next_skill_listing);
-        assert_eq!(state.invoked_skills.len(), 1);
-        assert_eq!(state.invoked_skills[0].name, "review");
-        assert_eq!(state.invoked_skills[0].path, "/skills/review");
-        assert_eq!(state.invoked_skills[0].content, "Use review rules.");
     }
 
     #[test]

@@ -34,7 +34,6 @@ pub struct ResumeRestoreStores {
     /// Always replaced on resume, including empty inputs, to avoid stale
     /// context-collapse state leaking from the previous session.
     pub context_collapse: RestoredContextCollapseState,
-    pub skill_restore: crate::utils::conversation::SkillRestoreState,
     pub read_file_state: Vec<crate::utils::query_helpers::ReadFileStateEntry>,
     pub bash_tools: Vec<String>,
     /// Official SDK/non-interactive restore stores TodoWrite state by session
@@ -84,6 +83,10 @@ pub struct RestoredStandaloneAgentContext {
 pub struct ResumeLoadResult {
     pub messages: Arc<Vec<crate::types::message::Message>>,
     pub renderable_messages: Arc<Vec<crate::types::message::RenderableMessage>>,
+    /// The same messages as transcript JSON. The read-file and bash-tool
+    /// extraction reads these: a round trip of the typed messages fills in
+    /// timestamps and tool-result content the transcript never had.
+    pub entries: Vec<Value>,
     pub turn_interruption_state: crate::utils::conversation::TurnInterruptionState,
     pub file_history_snapshots: Vec<Value>,
     pub attribution_snapshots: Vec<Value>,
@@ -106,7 +109,6 @@ pub struct ResumeLoadResult {
     pub pr_repository: Option<String>,
     pub full_path: Option<String>,
     /// Rust typed restore-store payloads derived at the same load boundary.
-    pub skill_restore: crate::utils::conversation::SkillRestoreState,
     pub read_file_state: Vec<crate::utils::query_helpers::ReadFileStateEntry>,
     pub bash_tools: Vec<String>,
     pub todos: Vec<Value>,
@@ -123,6 +125,7 @@ impl From<&crate::commands::resume::ResumeTarget> for ResumeLoadResult {
         Self {
             renderable_messages: Arc::new(crate::utils::messages::normalize_messages(&messages)),
             messages: Arc::new(messages),
+            entries: target.entries.clone(),
             turn_interruption_state: target.turn_interruption_state.clone(),
             file_history_snapshots: metadata.file_history_snapshots.clone(),
             attribution_snapshots: metadata.attribution_snapshots.clone(),
@@ -146,7 +149,6 @@ impl From<&crate::commands::resume::ResumeTarget> for ResumeLoadResult {
             pr_url: metadata.pr_url.clone(),
             pr_repository: metadata.pr_repository.clone(),
             full_path: metadata.full_path.clone(),
-            skill_restore: metadata.skill_restore.clone(),
             // Extracted by `process_resumed_conversation` once the worktree
             // restore has settled the original cwd.
             read_file_state: Vec::new(),
@@ -332,14 +334,8 @@ pub fn exit_restored_worktree() -> Result<(), String> {
 ///
 /// Rust-owned cost counters, session identity, metadata, worktree chdir, and
 /// file adoption are live; model-usage context enrichment and resume telemetry remain seams.
-///
-/// `entries` are the deserialized transcript values `result` was built from.
-/// The read-file state is extracted from them rather than from a round trip of
-/// the typed messages, which fills in timestamps and tool-result content that
-/// the transcript never had.
 pub fn process_resumed_conversation(
     mut result: ResumeLoadResult,
-    entries: &[Value],
     current_agent_definition: Option<
         Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinition>,
     >,
@@ -399,17 +395,20 @@ pub fn process_resumed_conversation(
         })?;
     }
 
-    // CC restores the read-file state when the REPL mounts (`REPL.tsx:2632`
-    // `restoreReadFileState(initialMessages, getOriginalCwd())`), after
-    // `restoreWorktreeForResume` above has moved the original cwd into the
-    // session's worktree (`sessionRestore.ts:352-353`).
+    // CC restores the read-file state and the bash tools when the REPL mounts
+    // (`REPL.tsx:2632` `restoreReadFileState(initialMessages,
+    // getOriginalCwd())`, `:2609-2624`), after `restoreWorktreeForResume`
+    // above has moved the original cwd into the session's worktree
+    // (`sessionRestore.ts:352-353`).
     result.read_file_state = crate::utils::query_helpers::extract_read_files_from_messages(
-        entries,
+        &result.entries,
         &crate::bootstrap::state::get_original_cwd()
             .display()
             .to_string(),
         crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
     );
+    result.bash_tools =
+        crate::utils::query_helpers::extract_bash_tools_from_messages(&result.entries);
 
     Ok(ProcessedResume::from_load_result(
         result,
@@ -448,7 +447,6 @@ impl ProcessedResume {
             result.agent_name.as_deref(),
             result.agent_color.as_deref(),
         );
-        crate::utils::conversation_recovery::restore_skill_state_from_messages(&result.messages);
 
         let session_id = result.session_id.clone().unwrap_or_default();
         let mut todos_by_session = BTreeMap::new();
@@ -470,7 +468,6 @@ impl ProcessedResume {
                 &result.context_collapse_commits,
                 result.context_collapse_snapshot.as_ref(),
             ),
-            skill_restore: result.skill_restore.clone(),
             read_file_state: result.read_file_state.clone(),
             bash_tools: result.bash_tools.clone(),
             todos_by_session,
@@ -486,10 +483,12 @@ impl ProcessedResume {
             full_path: result.full_path.clone(),
         });
 
+        // CC `restoreSessionStateFromLog` (`sessionRestore.ts:103-108`) sets the
+        // file history only from non-empty snapshots, so an in-session resume
+        // or fork without any keeps the live one. At launch an empty restore
+        // equals the initial state (`useFileHistorySnapshotInit`).
         let mut restored_file_history = None;
-        if result.entrypoint != Some(crate::types::command::ResumeEntrypoint::Fork)
-            || !file_history_snapshots.is_empty()
-        {
+        if !file_history_snapshots.is_empty() {
             crate::utils::file_history::file_history_restore_state_from_log(
                 &file_history_snapshots,
                 |state| restored_file_history = Some(Arc::new(state)),
@@ -1037,6 +1036,7 @@ mod tests {
     fn process_resumed_conversation_switches_and_adopts_the_selected_transcript() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
         let root = std::env::temp_dir().join(format!(
@@ -1057,24 +1057,22 @@ mod tests {
         });
         std::fs::write(&path, format!("{entry}\n")).unwrap();
         crate::utils::session_storage::clear_session_metadata();
-        let target = crate::commands::resume::ResumeTarget {
-            session_id: session_id.to_string(),
-            project_path: Some("/logical/project".to_string()),
-            entries: vec![entry],
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: crate::commands::resume::ResumeMetadata {
-                session_id: Some(session_id.to_string()),
-                custom_title: Some("Adopted through process".to_string()),
-                full_path: Some(path.display().to_string()),
-                ..crate::commands::resume::ResumeMetadata::default()
-            },
-            entrypoint: Some(crate::types::command::ResumeEntrypoint::CliFlag),
-        };
-
-        let loaded = ResumeLoadResult::from(&target);
+        let loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+            Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                crate::types::logs::LogOption {
+                    session_id: Some(session_id.to_string()),
+                    project_path: Some("/logical/project".to_string()),
+                    messages: vec![entry],
+                    custom_title: Some("Adopted through process".to_string()),
+                    full_path: Some(path.clone()),
+                    ..crate::types::logs::LogOption::default()
+                },
+            )),
+            None,
+        )
+        .unwrap();
         process_resumed_conversation(
             loaded,
-            &target.entries,
             None,
             Arc::new(crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default()),
         )
@@ -1107,6 +1105,7 @@ mod tests {
     fn launch_resume_read_file_state_follows_the_restored_worktree() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         let previous_session_id = crate::bootstrap::state::get_session_id();
         let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
         let previous_cwd = std::env::current_dir().unwrap();
@@ -1181,19 +1180,19 @@ mod tests {
         )
         .unwrap();
         crate::utils::session_storage::clear_session_metadata();
-        let target = crate::commands::resume::ResumeTarget {
-            session_id: session_id.to_string(),
-            project_path: Some(original.display().to_string()),
-            entries,
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: crate::commands::resume::ResumeMetadata {
-                session_id: Some(session_id.to_string()),
-                full_path: Some(path.display().to_string()),
-                ..crate::commands::resume::ResumeMetadata::default()
-            },
-            entrypoint: Some(crate::types::command::ResumeEntrypoint::CliFlag),
-        };
-        let mut loaded = ResumeLoadResult::from(&target);
+        let mut loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+            Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                crate::types::logs::LogOption {
+                    session_id: Some(session_id.to_string()),
+                    project_path: Some(original.display().to_string()),
+                    messages: entries,
+                    full_path: Some(path.clone()),
+                    ..crate::types::logs::LogOption::default()
+                },
+            )),
+            None,
+        )
+        .unwrap();
         loaded.worktree_session = Some(
             serde_json::to_value(crate::utils::worktree::WorktreeSession {
                 original_cwd: original.to_string_lossy().to_string(),
@@ -1207,7 +1206,6 @@ mod tests {
 
         let processed = process_resumed_conversation(
             loaded,
-            &target.entries,
             None,
             Arc::new(crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default()),
         )
@@ -1236,6 +1234,7 @@ mod tests {
     #[test]
     fn processed_resume_restores_agent_object_and_model_before_mount() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         let previous_override = crate::bootstrap::state::get_main_loop_model_override();
         crate::bootstrap::state::set_main_loop_model_override(None);
 
@@ -1248,27 +1247,26 @@ mod tests {
                 allowed_agent_types: None,
             },
         );
-        let target = crate::commands::resume::ResumeTarget {
-            session_id: "resume-agent-session".to_string(),
-            project_path: None,
-            entries: vec![json!({
-                "type": "user",
-                "timestamp": "2026-07-12T00:00:00.000Z",
-                "message": {"role": "user", "content": "resume me"}
-            })],
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: crate::commands::resume::ResumeMetadata {
-                agent_setting: Some("resume-agent".to_string()),
-                agent_name: Some("Restored Name".to_string()),
-                agent_color: Some("default".to_string()),
-                ..crate::commands::resume::ResumeMetadata::default()
-            },
-            entrypoint: Some(crate::types::command::ResumeEntrypoint::CliFlag),
-        };
-
-        let loaded = ResumeLoadResult::from(&target);
-        let processed = process_resumed_conversation(loaded, &target.entries, None, definitions)
-            .expect("resume should process");
+        let loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+            Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                crate::types::logs::LogOption {
+                    session_id: Some("resume-agent-session".to_string()),
+                    messages: vec![json!({
+                        "type": "user",
+                        "timestamp": "2026-07-12T00:00:00.000Z",
+                        "message": {"role": "user", "content": "resume me"}
+                    })],
+                    agent_setting: Some("resume-agent".to_string()),
+                    agent_name: Some("Restored Name".to_string()),
+                    agent_color: Some("default".to_string()),
+                    ..crate::types::logs::LogOption::default()
+                },
+            )),
+            None,
+        )
+        .unwrap();
+        let processed =
+            process_resumed_conversation(loaded, None, definitions).expect("resume should process");
         let mut state = crate::state::app_state_store::AppState {
             // Saved/env state does not have bootstrap-override identity and
             // therefore must not suppress the resumed agent model.

@@ -3333,13 +3333,19 @@ fn send_mailbox_permission_prompt_response(
     )
 }
 
-/// Maps to: CC `screens/REPL.tsx` `resume(sessionId, log, entrypoint)`.
+/// Maps to: CC `screens/REPL.tsx:2353-2580` `resume(sessionId, log,
+/// entrypoint)`: the in-session `/resume` and `/branch` hand it a full log,
+/// whose messages it deserializes and whose fields it restores. It does not
+/// go through `loadConversationForResume`, so it restores no skill state.
 ///
 /// The caller runs this on a worker thread: lifecycle hooks may wait for child
 /// processes, while retained state is replaced on the render thread only after
-/// this ordered transaction succeeds.
+/// this ordered transaction succeeds. `copyFileHistoryForResume`
+/// (`:2425-2427`) has no caller yet.
 fn resume(
-    mut target: crate::commands::resume::ResumeTarget,
+    session_id: String,
+    log: crate::types::logs::LogOption,
+    entrypoint: crate::types::command::ResumeEntrypoint,
     initial_main_thread_agent_definition: Option<
         Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinition>,
     >,
@@ -3347,45 +3353,20 @@ fn resume(
     agent_type: Option<String>,
     model: Option<String>,
 ) -> Result<crate::utils::session_restore::ProcessedResume, String> {
-    let session_id = target
-        .metadata
-        .session_id
-        .clone()
-        .unwrap_or_else(|| target.session_id.clone());
-    let is_fork = target.entrypoint == Some(crate::types::command::ResumeEntrypoint::Fork);
-    // CC REPL.tsx:2359 keeps the original log alongside deserializeMessages.
-    // Preserve serialized slug metadata for both copyPlanForResume and Fork.
-    let plan_messages = target
-        .metadata
-        .original_messages
-        .clone()
-        .unwrap_or_else(|| target.entries.clone());
-    if is_fork {
-        let deserialized =
-            crate::utils::conversation::deserialize_messages_with_interrupt_detection(
-                std::mem::take(&mut target.entries),
-            );
-        target.metadata.skill_restore =
-            crate::utils::conversation::restore_skill_state_from_messages(&deserialized.messages);
-        target.metadata.todos =
-            crate::utils::session_restore::extract_todos_from_transcript(&deserialized.messages);
-        target.entries = deserialized.messages;
-        target.turn_interruption_state = deserialized.turn_interruption_state;
-    }
-    let mut loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
+    let is_fork = entrypoint == crate::types::command::ResumeEntrypoint::Fork;
+    // `deserializeMessages(log.messages)` (:2359).
+    let mut entries = crate::utils::conversation::deserialize_messages(log.messages.clone());
+    let mut messages = crate::utils::conversation_recovery::messages_from_entries(&entries);
     if crate::utils::feature_flags::feature_enabled(
         crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
     ) {
         if let Some(warning) =
-            crate::coordinator::coordinator_mode::match_session_mode(loaded.mode.as_deref())
+            crate::coordinator::coordinator_mode::match_session_mode(log.mode.as_deref())
         {
-            let warning = Message::System(SystemMessage::informational(
+            messages.push(Message::System(SystemMessage::informational(
                 warning,
                 SystemMessageLevel::Warning,
-            ));
-            Arc::make_mut(&mut loaded.messages).push(warning);
-            loaded.renderable_messages =
-                Arc::new(crate::utils::messages::normalize_messages(&loaded.messages));
+            )));
             agent_definitions = Arc::new(
                 crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides(
                     &crate::bootstrap::state::get_original_cwd(),
@@ -3393,6 +3374,7 @@ fn resume(
             );
         }
     }
+    let mut renderable_messages = crate::utils::messages::normalize_messages(&messages);
     // CC `REPL.tsx:2398-2403` passes `getAppState: () => store.getState()` into
     // `executeSessionEndHooks`, so the session-derived hooks are merged
     // (`utils/hooks.ts:4119-4125` → `:3038-3046` → `getHooksConfig`). The key is
@@ -3420,23 +3402,23 @@ fn resume(
     );
     let (hook_messages, hook_rows) =
         crate::utils::session_start::project_hook_result_messages(&hook_result_messages);
-    let mut restored_entries = target.entries;
-    restored_entries.extend(
+    entries.extend(
         hook_result_messages
             .iter()
             .filter_map(|message| serde_json::to_value(message).ok()),
     );
-    Arc::make_mut(&mut loaded.messages).extend(hook_messages);
-    Arc::make_mut(&mut loaded.renderable_messages).extend(hook_rows);
+    messages.extend(hook_messages);
+    renderable_messages.extend(hook_rows);
     // Source calls are eager through slug assignment, then detached at await.
+    // Both read the log's own messages, before deserialization.
     let copying: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> = if is_fork {
         Box::pin(crate::utils::plans::copy_plan_for_fork(
-            &plan_messages,
+            &log.messages,
             &session_id,
         ))
     } else {
         Box::pin(crate::utils::plans::copy_plan_for_resume(
-            &plan_messages,
+            &log.messages,
             Some(&session_id),
         ))
     };
@@ -3449,54 +3431,95 @@ fn resume(
             let _ = crate::utils::process_runtime::block_on_from_sync(copying);
         });
     }
-    let cwd = loaded.project_path.clone().unwrap_or_else(|| {
+    // `restoreReadFileState(messages, log.projectPath ?? getOriginalCwd())`
+    // (:2452, :2609-2624); `apply_resume_restore_result` merges these into
+    // the live caches.
+    let cwd = log.project_path.clone().unwrap_or_else(|| {
         crate::bootstrap::state::get_original_cwd()
             .display()
             .to_string()
     });
-    loaded.read_file_state = crate::utils::query_helpers::extract_read_files_from_messages(
-        &restored_entries,
+    let read_file_state = crate::utils::query_helpers::extract_read_files_from_messages(
+        &entries,
         &cwd,
         crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
     );
-    loaded.bash_tools =
-        crate::utils::query_helpers::extract_bash_tools_from_messages(&restored_entries);
+    let bash_tools = crate::utils::query_helpers::extract_bash_tools_from_messages(&entries);
+    // `restoreSessionStateFromLog(log)` (:2424) reads the todos from the
+    // log's messages, only without todo v2 (`sessionRestore.ts:138-148`);
+    // an interactive session always has todo v2 (`isTodoV2Enabled`).
+    let todos = if crate::utils::tasks::is_todo_v2_enabled() {
+        Vec::new()
+    } else {
+        crate::utils::session_restore::extract_todos_from_transcript(&log.messages)
+    };
+    let loaded = crate::utils::session_restore::ResumeLoadResult {
+        messages: Arc::new(messages),
+        renderable_messages: Arc::new(renderable_messages),
+        entries,
+        turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
+        file_history_snapshots: log.file_history_snapshots.clone().unwrap_or_default(),
+        attribution_snapshots: log.attribution_snapshots.clone().unwrap_or_default(),
+        content_replacements: log.content_replacements.clone().unwrap_or_default(),
+        context_collapse_commits: log.context_collapse_commits.clone().unwrap_or_default(),
+        context_collapse_snapshot: log.context_collapse_snapshot.clone(),
+        session_id: Some(session_id.clone()),
+        project_path: log.project_path.clone(),
+        entrypoint: Some(entrypoint),
+        agent_name: log.agent_name.clone(),
+        agent_color: log.agent_color.clone(),
+        agent_setting: log.agent_setting.clone(),
+        custom_title: log.custom_title.clone(),
+        tag: log.tag.clone(),
+        mode: log.mode.clone(),
+        worktree_session: log.worktree_session.clone(),
+        pr_number: log.pr_number,
+        pr_url: log.pr_url.clone(),
+        pr_repository: log.pr_repository.clone(),
+        full_path: log
+            .full_path
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        read_file_state,
+        bash_tools,
+        todos,
+    };
     let processed = crate::utils::session_restore::ProcessedResume::from_load_result(
         loaded,
         initial_main_thread_agent_definition,
         agent_definitions,
     );
-    crate::utils::concurrent_sessions::update_session_name(target.metadata.agent_name.as_deref());
+    crate::utils::concurrent_sessions::update_session_name(log.agent_name.as_deref());
 
     // CC :2465-2489: read target before save/reset, switch, reset pointer,
     // then clear/restore metadata. Worktree restoration follows the switch.
     let target_session_costs = crate::cost_tracker::get_stored_session_costs(&session_id);
     let _ = crate::cost_tracker::save_current_session_costs();
     crate::cost_tracker::reset_cost_state();
-    let project_dir = target
-        .metadata
+    let project_dir = log
         .full_path
         .as_deref()
-        .and_then(|path| std::path::Path::new(path).parent())
+        .and_then(std::path::Path::parent)
         .map(std::path::Path::to_path_buf);
     crate::bootstrap::state::switch_session(session_id.clone(), project_dir);
     crate::utils::asciicast::rename_recording_for_session();
     crate::utils::session_storage::reset_session_file_pointer();
     crate::utils::session_storage::clear_session_metadata();
+    // `restoreSessionMetadata(log)` (:2490).
     crate::utils::session_storage::restore_session_metadata(
         &crate::utils::session_storage::SessionMetadataCache {
             session_id,
-            custom_title: target.metadata.custom_title,
-            tag: target.metadata.tag,
-            agent_name: target.metadata.agent_name,
-            agent_color: target.metadata.agent_color,
-            agent_setting: target.metadata.agent_setting,
-            mode: target.metadata.mode,
-            worktree_session: target.metadata.worktree_session.clone(),
+            custom_title: log.custom_title,
+            tag: log.tag,
+            agent_name: log.agent_name,
+            agent_color: log.agent_color,
+            agent_setting: log.agent_setting,
+            mode: log.mode,
+            worktree_session: log.worktree_session.clone(),
             last_prompt: None,
-            pr_number: target.metadata.pr_number,
-            pr_url: target.metadata.pr_url,
-            pr_repository: target.metadata.pr_repository,
+            pr_number: log.pr_number,
+            pr_url: log.pr_url,
+            pr_repository: log.pr_repository,
         },
     );
     if !is_fork {
@@ -3504,9 +3527,7 @@ fn resume(
         // session switch and metadata restore; startup's owner has a different
         // lifecycle and must not be called here as a second resume algorithm.
         crate::utils::session_restore::exit_restored_worktree()?;
-        crate::utils::session_restore::restore_worktree_for_resume(
-            target.metadata.worktree_session.as_ref(),
-        )?;
+        crate::utils::session_restore::restore_worktree_for_resume(log.worktree_session.as_ref())?;
         crate::utils::session_storage::adopt_resumed_session_file()
             .map_err(|error| format!("Failed to adopt resumed session: {error}"))?;
     } else if let Some(worktree) = crate::utils::worktree::get_current_worktree_session() {
@@ -3584,7 +3605,6 @@ fn apply_resume_restore_result(
         crate::utils::tool_result_storage::ContentReplacementState,
     >,
     resume_restore_stores: &mut State<ResumeRestoreStores>,
-    loaded_nested_memory_paths: &mut State<std::collections::HashSet<String>>,
     main_thread_agent_definition: &mut State<
         Option<Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinition>>,
     >,
@@ -3612,8 +3632,27 @@ fn apply_resume_restore_result(
         .unwrap_or_default()
     });
 
-    resume_restore_stores.set(result.resume_restore_stores.as_ref().clone());
-    loaded_nested_memory_paths.set(std::collections::HashSet::new());
+    // CC `restoreReadFileState` (`REPL.tsx:2609-2624`) merges the resumed
+    // read-file state into the live cache (newer timestamps win) and adds the
+    // bash tools. `resume` leaves `loadedNestedMemoryPathsRef` alone (only
+    // `/clear` and compact clear it).
+    let live = resume_restore_stores.read().clone();
+    let mut stores = result.resume_restore_stores.as_ref().clone();
+    stores.read_file_state = crate::utils::file_state_cache::merge_file_state_caches(
+        &crate::utils::file_state_cache::FileStateCache::from_entries(live.read_file_state),
+        &crate::utils::file_state_cache::FileStateCache::from_entries(std::mem::take(
+            &mut stores.read_file_state,
+        )),
+    )
+    .entries_lru_to_mru();
+    let mut bash_tools = live.bash_tools;
+    for tool in std::mem::take(&mut stores.bash_tools) {
+        if !bash_tools.contains(&tool) {
+            bash_tools.push(tool);
+        }
+    }
+    stores.bash_tools = bash_tools;
+    resume_restore_stores.set(stores);
     main_thread_agent_definition.set(result.restored_agent_def.clone());
     pending_responses.set(Vec::new());
     history_state.set(Arc::new(seed_history_entries(
@@ -4276,8 +4315,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let mut resume_restore_stores =
         hooks.use_state(move || initial_resume_restore_stores.as_ref().clone());
     // Maps to CC REPL's session-scoped `loadedNestedMemoryPathsRef`. Unlike
-    // readFileState's bounded LRU, this set is non-evicting until clear,
-    // compact, or an in-session resume switches the conversation.
+    // readFileState's bounded LRU, this set is non-evicting until `/clear` or
+    // compact; an in-session resume keeps it, as CC's `resume` does.
     let mut loaded_nested_memory_paths = hooks.use_state(std::collections::HashSet::<String>::new);
 
     // Maps to: CC `screens/REPL.tsx:2643` — REPL owns the hook-local status
@@ -4857,7 +4896,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             &mut pending_responses,
                             &mut content_replacement_state,
                             &mut resume_restore_stores,
-                            &mut loaded_nested_memory_paths,
                             &mut main_thread_agent_definition,
                             &app_store,
                             result,
@@ -6701,7 +6739,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             let (success_message, result) = match prepared {
                                 Ok(prepared) => (
                                     Some(prepared.success_message),
-                                    resume(prepared.target, initial_agent, agent_definitions, agent_type, model),
+                                    resume(
+                                        prepared.session_id,
+                                        prepared.fork_log,
+                                        crate::types::command::ResumeEntrypoint::Fork,
+                                        initial_agent,
+                                        agent_definitions,
+                                        agent_type,
+                                        model,
+                                    ),
                                 ),
                                 Err(error) => (None, Err(error)),
                             };
@@ -6727,10 +6773,25 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             .display()
                             .to_string();
                         std::thread::spawn(move || {
-                            let result = resume::load_for_arg(&project_path, &arg)
+                            let result = resume::resolve_arg(&project_path, &arg)
                                 .map_err(|error| error.to_string())
-                                .and_then(|target| {
-                                    resume(target, initial_agent, agent_definitions, agent_type, model)
+                                .and_then(|resolved| {
+                                    resume(
+                                        resolved.session_id,
+                                        resolved.log,
+                                        resolved.entrypoint,
+                                        initial_agent,
+                                        agent_definitions,
+                                        agent_type,
+                                        model,
+                                    )
+                                    // CC `resume.tsx:229-236` `onResume`.
+                                    .map_err(|error| {
+                                        crate::utils::log::log_error(
+                                            crate::utils::log::LogError::new(&error),
+                                        );
+                                        format!("Failed to resume: {error}")
+                                    })
                                 });
                             let _ = sender.send_blocking((Some(invocation), None, result, None));
                         });
@@ -7737,7 +7798,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 Ok(prepared) => (
                                     Some(prepared.success_message),
                                     resume(
-                                        prepared.target,
+                                        prepared.session_id,
+                                        prepared.fork_log,
+                                        crate::types::command::ResumeEntrypoint::Fork,
                                         initial_agent,
                                         agent_definitions,
                                         agent_type,
@@ -7774,16 +7837,25 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             .display()
                             .to_string();
                         std::thread::spawn(move || {
-                            let result = crate::commands::resume::load_for_arg(&project_path, &arg)
+                            let result = crate::commands::resume::resolve_arg(&project_path, &arg)
                                 .map_err(|error| error.to_string())
-                                .and_then(|target| {
+                                .and_then(|resolved| {
                                     resume(
-                                        target,
+                                        resolved.session_id,
+                                        resolved.log,
+                                        resolved.entrypoint,
                                         initial_agent,
                                         agent_definitions,
                                         agent_type,
                                         model,
                                     )
+                                    // CC `resume.tsx:229-236` `onResume`.
+                                    .map_err(|error| {
+                                        crate::utils::log::log_error(
+                                            crate::utils::log::LogError::new(&error),
+                                        );
+                                        format!("Failed to resume: {error}")
+                                    })
                                 });
                             let _ = sender.send_blocking((Some(invocation), None, result, None));
                         });
@@ -8269,8 +8341,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let agent_definitions = app_snapshot.agent_definitions.clone();
         let sender = resume_processing_tx_for_picker.clone();
         std::thread::spawn(move || {
-            let target = resume::load_for_picker_selection(&log);
-            let result = resume(target, initial_agent, agent_definitions, agent_type, model);
+            // CC `resume.tsx:130-175` `handleSelect`: the picker has checked the
+            // session ID; the lite log is loaded in full.
+            let session_id =
+                crate::utils::session_storage::get_session_id_from_log(&log).unwrap_or_default();
+            let result = resume(
+                session_id,
+                crate::utils::session_storage::load_full_log(&log),
+                crate::types::command::ResumeEntrypoint::SlashCommandPicker,
+                initial_agent,
+                agent_definitions,
+                agent_type,
+                model,
+            );
             let _ = sender.send_blocking((None, None, result, Some(active)));
         });
     };
@@ -11542,6 +11625,22 @@ mod tests {
         assert!(merged[first_mcp..].iter().all(|tool| tool.is_mcp));
     }
 
+    fn read_state_entry(
+        path: &str,
+        content: &str,
+        timestamp_ms: i64,
+    ) -> crate::utils::query_helpers::ReadFileStateEntry {
+        crate::utils::query_helpers::ReadFileStateEntry {
+            path: path.to_string(),
+            content: Some(content.to_string()),
+            timestamp_ms: Some(timestamp_ms),
+            offset: None,
+            limit: None,
+            is_partial_view: false,
+            source: crate::utils::query_helpers::ReadFileStateSource::Read,
+        }
+    }
+
     #[derive(Clone)]
     struct ForkRestoreCommitProbe {
         result: crate::utils::session_restore::ProcessedResume,
@@ -11564,8 +11663,14 @@ mod tests {
                     )]),
                 },
             );
-        let mut stores = hooks.use_state(ResumeRestoreStores::default);
-        let mut memory = hooks.use_state(std::collections::HashSet::new);
+        let mut stores = hooks.use_state(|| ResumeRestoreStores {
+            read_file_state: vec![
+                read_state_entry("/live.txt", "live", 5),
+                read_state_entry("/shared.txt", "live shared", 10),
+            ],
+            bash_tools: vec!["git".to_string()],
+            ..ResumeRestoreStores::default()
+        });
         let mut agent = hooks.use_state(|| None);
         let live_history = probe.store.get().file_history.clone();
         hooks.use_effect(
@@ -11575,7 +11680,6 @@ mod tests {
                     &mut pending,
                     &mut replacement,
                     &mut stores,
-                    &mut memory,
                     &mut agent,
                     &probe.store,
                     probe.result,
@@ -11591,6 +11695,26 @@ mod tests {
                 );
                 assert!(!replacement.read().seen_ids.contains("recorded-tool-id"));
                 assert!(Arc::ptr_eq(&probe.store.get().file_history, &live_history));
+                // CC `restoreReadFileState` (REPL.tsx:2609-2624) merges into
+                // the live caches.
+                let merged = stores.read();
+                assert_eq!(
+                    merged
+                        .read_file_state
+                        .iter()
+                        .map(|entry| (entry.path.as_str(), entry.content.as_deref().unwrap()))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        ("/live.txt", "live"),
+                        ("/resumed.txt", "resumed"),
+                        ("/shared.txt", "live shared"),
+                    ]
+                );
+                assert_eq!(
+                    merged.bash_tools,
+                    vec!["git".to_string(), "npm".to_string()]
+                );
+                drop(merged);
                 probe
                     .committed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -11605,23 +11729,33 @@ mod tests {
         // CC REPL.tsx:2548-2558 skips replacement reconstruction for Fork;
         // sessionRestore.ts:104-109 keeps fileHistory when log omits snapshots.
         let _env = TEST_ENV_LOCK.lock().unwrap();
-        let target = resume::ResumeTarget {
-            session_id: Uuid::new_v4().to_string(),
-            project_path: None,
-            entries: vec![
-                json!({"type": "user", "message": {"role": "user", "content": "forked"}}),
-            ],
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: resume::ResumeMetadata {
-                content_replacements: vec![
-                    json!({"kind": "tool-result", "toolUseId": "recorded-tool-id", "replacement": "recorded preview"}),
-                ],
-                ..Default::default()
-            },
-            entrypoint: Some(ResumeEntrypoint::Fork),
-        };
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let mut loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+            Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                crate::types::logs::LogOption {
+                    session_id: Some(Uuid::new_v4().to_string()),
+                    messages: vec![
+                        json!({"type": "user", "message": {"role": "user", "content": "forked"}}),
+                    ],
+                    content_replacements: Some(vec![
+                        json!({"kind": "tool-result", "toolUseId": "recorded-tool-id", "replacement": "recorded preview"}),
+                    ]),
+                    ..crate::types::logs::LogOption::default()
+                },
+            )),
+            None,
+        )
+        .unwrap();
+        loaded.entrypoint = Some(ResumeEntrypoint::Fork);
+        // What `resume` extracted; the harness's live stores hold a newer
+        // `/shared.txt` read and `git`.
+        loaded.read_file_state = vec![
+            read_state_entry("/shared.txt", "resumed shared", 3),
+            read_state_entry("/resumed.txt", "resumed", 1),
+        ];
+        loaded.bash_tools = vec!["npm".to_string(), "git".to_string()];
         let result = crate::utils::session_restore::ProcessedResume::from_load_result(
-            crate::utils::session_restore::ResumeLoadResult::from(&target),
+            loaded,
             None,
             Arc::new(Default::default()),
         );
@@ -11658,6 +11792,7 @@ mod tests {
     fn branch_command_matches_official_hot_resume_and_system_output() {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _env = TEST_ENV_LOCK.lock().unwrap();
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         let temp = BranchFixtureDirectory::new();
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", temp.path());
         let _project = PinnedProjectDir::at(temp.path());
@@ -11887,19 +12022,43 @@ mod tests {
         // CC loadFullLog:2988-2999 intentionally uses the last user/assistant
         // leaf. With a new user AFTER the receipts, they are ancestors of that
         // leaf and must survive picker/continue and indexed /resume too.
-        // The picker resumes the lite log its listing produced.
+        // The startup picker resumes the lite log its listing produced; the
+        // in-session one hands `resume` its `loadFullLog`, as `/resume <id>`
+        // does; `-c` loads the newest log interactively and in print.
         let listed =
             crate::utils::session_storage::list_sessions(&temp.path().display().to_string())
                 .into_iter()
                 .find(|log| log.session_id.as_deref() == Some(fork_id.as_str()))
                 .expect("the fork is listed");
-        let picker = resume::load_for_picker_selection(&listed);
-        let slash = resume::load_for_arg(&temp.path().display().to_string(), &fork_id).unwrap();
+        let in_session_picker = crate::utils::session_storage::load_full_log(&listed).messages;
+        let startup_picker = crate::utils::conversation_recovery::load_conversation_for_resume(
+            Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                listed,
+            )),
+            None,
+        )
+        .unwrap()
+        .entries;
+        let slash = resume::resolve_arg(&temp.path().display().to_string(), &fork_id)
+            .unwrap()
+            .log
+            .messages;
+        let interactive_continue =
+            crate::utils::conversation_recovery::load_conversation_for_resume(None, None).unwrap();
+        assert_eq!(
+            interactive_continue.session_id.as_deref(),
+            Some(fork_id.as_str())
+        );
         let continued = resume::load_for_continue().unwrap();
         assert_eq!(continued.session_id, fork_id);
-        for restored in [&picker, &slash, &continued] {
+        for restored in [
+            &in_session_picker,
+            &startup_picker,
+            &slash,
+            &interactive_continue.entries,
+            &continued.entries,
+        ] {
             let receipts = restored
-                .entries
                 .iter()
                 .filter(|entry| entry["type"] == "system" && entry["subtype"] == "local_command")
                 .map(|entry| {
@@ -11910,12 +12069,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(receipts, typed_receipts);
-            assert!(
-                restored
-                    .entries
-                    .iter()
-                    .any(|entry| entry["uuid"] == next_user_id)
-            );
+            assert!(restored.iter().any(|entry| entry["uuid"] == next_user_id));
         }
         let cold_api = crate::utils::messages::normalize_messages_for_api(cold_messages);
         assert_eq!(std::fs::read(&source_file).unwrap(), before);
@@ -12013,22 +12167,26 @@ mod tests {
         );
         let target_id = Uuid::new_v4().to_string();
         let target_path = temp.path().join("forks").join(format!("{target_id}.jsonl"));
-        let target = resume::ResumeTarget {
-            session_id: target_id.clone(),
-            project_path: None,
-            entries: vec![json!({
+        let fork_log = crate::types::logs::LogOption {
+            session_id: Some(target_id.clone()),
+            messages: vec![json!({
                 "type": "user", "uuid": Uuid::new_v4().to_string(),
                 "message": {"role": "user", "content": "preserve worktree"}
             })],
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: resume::ResumeMetadata {
-                custom_title: Some("Preserved (Branch)".into()),
-                full_path: Some(target_path.display().to_string()),
-                ..Default::default()
-            },
-            entrypoint: Some(ResumeEntrypoint::Fork),
+            custom_title: Some("Preserved (Branch)".into()),
+            full_path: Some(target_path.clone()),
+            ..Default::default()
         };
-        let processed = resume(target, None, Arc::new(Default::default()), None, None).unwrap();
+        let processed = resume(
+            target_id.clone(),
+            fork_log,
+            ResumeEntrypoint::Fork,
+            None,
+            Arc::new(Default::default()),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(crate::bootstrap::state::get_session_id(), target_id);
         assert_eq!(
             crate::bootstrap::state::get_session_project_dir(),
@@ -12091,21 +12249,26 @@ mod tests {
         crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
             &settings, None, false,
         );
-        let target = resume::ResumeTarget {
-            session_id: target_id.clone(),
-            project_path: None,
-            entries: vec![
+        let fork_log = crate::types::logs::LogOption {
+            session_id: Some(target_id.clone()),
+            messages: vec![
                 json!({"type": "user", "uuid": Uuid::new_v4().to_string(), "message": {"role": "user", "content": "fork lifecycle"}}),
             ],
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: resume::ResumeMetadata::default(),
-            entrypoint: Some(ResumeEntrypoint::Fork),
+            ..Default::default()
         };
         assert!(!crate::services::hooks::should_skip_hook_execution(
             crate::services::hooks::HookEvent::SessionEnd,
             "resume",
         ));
-        let result = resume(target, None, Arc::new(Default::default()), None, None);
+        let result = resume(
+            target_id.clone(),
+            fork_log,
+            ResumeEntrypoint::Fork,
+            None,
+            Arc::new(Default::default()),
+            None,
+            None,
+        );
         crate::bootstrap::state::switch_session(old_id.clone(), old_project);
         crate::utils::session_storage::clear_session_metadata();
         crate::utils::session_storage::reset_session_file_pointer();
@@ -12155,21 +12318,20 @@ mod tests {
         crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
             &settings, None, false,
         );
-        let target = resume::ResumeTarget {
-            session_id: "repl-resume-session".to_string(),
-            project_path: None,
-            entries: vec![json!({
+        let log = crate::types::logs::LogOption {
+            session_id: Some("repl-resume-session".to_string()),
+            messages: vec![json!({
                 "type": "user",
                 "timestamp": "2026-07-12T00:00:00.000Z",
                 "message": {"role": "user", "content": "resume hooks"}
             })],
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: resume::ResumeMetadata::default(),
-            entrypoint: Some(ResumeEntrypoint::SlashCommandPicker),
+            ..Default::default()
         };
 
         let processed = resume(
-            target,
+            "repl-resume-session".to_string(),
+            log,
+            ResumeEntrypoint::SlashCommandPicker,
             None,
             Arc::new(crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default()),
             Some("reviewer".to_string()),
@@ -12200,6 +12362,43 @@ mod tests {
 
         crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
         let _ = std::fs::remove_file(marker_path);
+    }
+
+    /// CC `REPL.resume` (`REPL.tsx:2353-2580`) does not go through
+    /// `loadConversationForResume`, whose `restoreSkillStateFromMessages`
+    /// (`conversationRecovery.ts:558`) is the only one: an in-session resume
+    /// invokes no skills again and sets no skill-listing latch.
+    #[test]
+    fn in_session_resume_restores_no_skill_state() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _simple = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "1");
+        crate::bootstrap::state::clear_invoked_skills(None);
+        let log = crate::types::logs::LogOption {
+            session_id: Some("in-session-skills".to_string()),
+            messages: vec![
+                json!({"type": "attachment", "uuid": "skills", "attachment": {
+                    "type": "invoked_skills",
+                    "skills": [{"name": "review", "path": "/skills/review", "content": "rules"}]
+                }}),
+                json!({"type": "attachment", "uuid": "listing",
+                    "attachment": {"type": "skill_listing", "content": "review"}}),
+            ],
+            ..Default::default()
+        };
+
+        resume(
+            "in-session-skills".to_string(),
+            log,
+            ResumeEntrypoint::SlashCommandPicker,
+            None,
+            Arc::new(Default::default()),
+            None,
+            None,
+        )
+        .expect("resume should succeed");
+
+        assert!(crate::bootstrap::state::get_invoked_skills_for_agent(None).is_empty());
+        assert!(!crate::utils::attachments::is_skill_listing_suppressed_for_test());
     }
 
     #[test]
@@ -13411,11 +13610,13 @@ mod tests {
                 is_lite: Some(false),
                 ..crate::types::logs::LogOption::default()
             };
-            let target = resume::load_for_picker_selection(&log);
-            let loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
+            let loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+                Some(crate::utils::conversation_recovery::ResumeSource::Log(log)),
+                None,
+            )
+            .expect("fixture should load");
             let result = crate::utils::session_restore::process_resumed_conversation(
                 loaded,
-                &target.entries,
                 None,
                 Arc::new(
                     crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default(),
@@ -13459,6 +13660,7 @@ mod tests {
 
     #[test]
     fn resume_write_bomb_canvas_has_no_min_content_bloat() {
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         let canvases = futures::executor::block_on(
             element!(WriteBombProbe)
                 .mock_terminal_render_loop(MockTerminalConfig::default().with_size(125, 40))
@@ -16385,13 +16587,15 @@ mod tests {
 
     #[test]
     fn processed_resume_matches_official_initial_props_and_outer_restore_stores() {
-        let target = resume::ResumeTarget {
-            session_id: "session-1".to_string(),
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let log = crate::types::logs::LogOption {
+            session_id: Some("session-1".to_string()),
             project_path: Some("/tmp/project".to_string()),
-            // The read-file state is extracted from these messages after the
-            // worktree is restored (`REPL.tsx:2632`), not carried from the
-            // load: the Read call and its result below are its source.
-            entries: vec![
+            // The read-file state and the bash tools are extracted from these
+            // messages after the worktree is restored (`REPL.tsx:2632`), not
+            // carried from the load: the Read and Bash calls and their
+            // results below are their source.
+            messages: vec![
                 json!({
                     "type": "user",
                     "uuid": "user-1",
@@ -16401,7 +16605,8 @@ mod tests {
                     "type": "assistant",
                     "uuid": "assistant-1",
                     "message": {"role": "assistant", "content": [
-                        {"type": "tool_use", "id": "read-1", "name": "Read", "input": {"file_path": "/tmp/project/src/lib.rs"}}
+                        {"type": "tool_use", "id": "read-1", "name": "Read", "input": {"file_path": "/tmp/project/src/lib.rs"}},
+                        {"type": "tool_use", "id": "bash-1", "name": "Bash", "input": {"command": "git status"}}
                     ]}
                 }),
                 json!({
@@ -16409,51 +16614,48 @@ mod tests {
                     "uuid": "user-2",
                     "timestamp": "2026-06-29T00:00:00.000Z",
                     "message": {"role": "user", "content": [
-                        {"type": "tool_result", "tool_use_id": "read-1", "content": "     1→fn main() {}"}
+                        {"type": "tool_result", "tool_use_id": "read-1", "content": "     1→fn main() {}"},
+                        {"type": "tool_result", "tool_use_id": "bash-1", "content": "clean"}
                     ]}
                 }),
             ],
-            turn_interruption_state:
-                crate::utils::conversation::TurnInterruptionState::InterruptedPrompt,
-            metadata: resume::ResumeMetadata {
-                file_history_snapshots: vec![json!({
-                    "messageId": "user-1",
-                    "trackedFileBackups": {
-                        "/tmp/project/src/lib.rs": {
-                            "backupFileName": "src-lib-v1",
-                            "version": 1,
-                            "backupTime": "2026-06-29T00:00:00.000Z"
-                        }
-                    },
-                    "timestamp": "2026-06-29T00:00:00.000Z"
-                })],
-                attribution_snapshots: vec![json!({"type": "attribution_snapshot"})],
-                content_replacements: vec![json!({
-                    "kind": "tool-result",
-                    "toolUseId": "toolu_replace",
-                    "replacement": "stored preview"
-                })],
-                context_collapse_commits: vec![json!({"type": "context_collapse_commit"})],
-                context_collapse_snapshot: Some(json!({"type": "context_collapse_snapshot"})),
-                todos: vec![
-                    json!({"content": "resume", "status": "pending", "activeForm": "Resuming"}),
-                ],
-                agent_name: Some("worker".to_string()),
-                agent_color: Some("green".to_string()),
-                agent_setting: Some("reviewer".to_string()),
-                custom_title: Some("Saved title".to_string()),
-                tag: Some("demo".to_string()),
-                mode: Some("normal".to_string()),
-                bash_tools: vec!["git".to_string()],
-                ..resume::ResumeMetadata::default()
-            },
-            entrypoint: Some(ResumeEntrypoint::SlashCommandPicker),
+            file_history_snapshots: Some(vec![json!({
+                "messageId": "user-1",
+                "trackedFileBackups": {
+                    "/tmp/project/src/lib.rs": {
+                        "backupFileName": "src-lib-v1",
+                        "version": 1,
+                        "backupTime": "2026-06-29T00:00:00.000Z"
+                    }
+                },
+                "timestamp": "2026-06-29T00:00:00.000Z"
+            })]),
+            attribution_snapshots: Some(vec![json!({"type": "attribution_snapshot"})]),
+            content_replacements: Some(vec![json!({
+                "kind": "tool-result",
+                "toolUseId": "toolu_replace",
+                "replacement": "stored preview"
+            })]),
+            context_collapse_commits: Some(vec![json!({"type": "context_collapse_commit"})]),
+            context_collapse_snapshot: Some(json!({"type": "context_collapse_snapshot"})),
+            agent_name: Some("worker".to_string()),
+            agent_color: Some("green".to_string()),
+            agent_setting: Some("reviewer".to_string()),
+            custom_title: Some("Saved title".to_string()),
+            tag: Some("demo".to_string()),
+            mode: Some("normal".to_string()),
+            ..crate::types::logs::LogOption::default()
         };
 
-        let loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
+        let mut loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+            Some(crate::utils::conversation_recovery::ResumeSource::Log(log)),
+            None,
+        )
+        .expect("the log has messages");
+        // As `-r <uuid>` sets it.
+        loaded.entrypoint = Some(ResumeEntrypoint::CliFlag);
         let result = crate::utils::session_restore::process_resumed_conversation(
             loaded,
-            &target.entries,
             None,
             Arc::new(crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default()),
         )
@@ -16462,10 +16664,9 @@ mod tests {
 
         assert_eq!(stores.session_id.as_deref(), Some("session-1"));
         assert_eq!(stores.project_path.as_deref(), Some("/tmp/project"));
-        assert_eq!(
-            stores.entrypoint,
-            Some(ResumeEntrypoint::SlashCommandPicker)
-        );
+        assert_eq!(stores.entrypoint, Some(ResumeEntrypoint::CliFlag));
+        // The transcript ends on a tool result: an interrupted turn, which
+        // deserialization continues and reports as an interrupted prompt.
         assert_eq!(
             stores.turn_interruption_state,
             Some(crate::utils::conversation::TurnInterruptionState::InterruptedPrompt)
@@ -16492,15 +16693,9 @@ mod tests {
                 .tracked_files,
             vec!["src/lib.rs".to_string()]
         );
-        assert_eq!(
-            stores
-                .todos_by_session
-                .get("session-1")
-                .and_then(|todos| todos.first())
-                .and_then(|todo| todo.get("content"))
-                .and_then(serde_json::Value::as_str),
-            Some("resume")
-        );
+        // Only `restoreSessionStateFromLog` restores todos, and the
+        // interactive launch does not call it.
+        assert!(stores.todos_by_session.is_empty());
         assert_eq!(
             stores
                 .standalone_agent_context
@@ -16528,16 +16723,18 @@ mod tests {
     fn resume_load_result_keeps_an_empty_conversation() {
         // CC `conversationRecovery.ts:553-589` returns the result whatever the
         // deserialized messages are; only a missing log is `null`.
-        let target = resume::ResumeTarget {
-            session_id: "empty-session".to_string(),
-            project_path: None,
-            entries: vec![json!({"type": "unknown"})],
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: resume::ResumeMetadata::default(),
-            entrypoint: Some(ResumeEntrypoint::SlashCommandSessionId),
-        };
-
-        let loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+            Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                crate::types::logs::LogOption {
+                    session_id: Some("empty-session".to_string()),
+                    messages: vec![json!({"type": "unknown"})],
+                    ..crate::types::logs::LogOption::default()
+                },
+            )),
+            None,
+        )
+        .expect("a log is not null");
         assert!(loaded.messages.is_empty());
         assert!(loaded.renderable_messages.is_empty());
         assert_eq!(loaded.session_id.as_deref(), Some("empty-session"));
@@ -19478,30 +19675,33 @@ mod tests {
             entries.iter().map(|r| format!("{r}\n")).collect::<String>(),
         )
         .unwrap();
-        // REPL.tsx:2359/2420 retains raw log.messages for plan recovery even
+        // REPL.tsx:2359/2420 recovers the plan from the raw log.messages even
         // when deserializeMessages removes an interrupted ExitPlanMode call.
         crate::utils::plans::clear_plans_directory_cache();
-        let mut original_messages = entries.clone();
-        original_messages[0]["slug"] = json!("hot-interrupted-plan");
-        original_messages.push(json!({"type":"assistant","uuid":"pending-plan",
+        let mut log_messages = entries.clone();
+        log_messages[0]["slug"] = json!("hot-interrupted-plan");
+        log_messages.push(json!({"type":"assistant","uuid":"pending-plan",
             "message":{"role":"assistant","content":[{"type":"tool_use","id":"pending",
                 "name":"ExitPlanMode","input":{"plan":"hot plan survives cleanup"}}]}}));
         let recovered_plan_path =
             crate::utils::plans::get_plans_directory().join("hot-interrupted-plan.md");
-        let target = resume::ResumeTarget {
-            session_id: target_id.clone(),
+        let log = crate::types::logs::LogOption {
+            session_id: Some(target_id.clone()),
             project_path: Some("/log-cwd".into()),
-            entries,
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: resume::ResumeMetadata {
-                original_messages: Some(original_messages),
-                session_id: Some(target_id.clone()),
-                full_path: Some(full_path.display().to_string()),
-                ..Default::default()
-            },
-            entrypoint: Some(ResumeEntrypoint::SlashCommandPicker),
+            messages: log_messages,
+            full_path: Some(full_path.clone()),
+            ..Default::default()
         };
-        let processed = resume(target, None, Arc::new(Default::default()), None, None).unwrap();
+        let processed = resume(
+            target_id.clone(),
+            log,
+            ResumeEntrypoint::SlashCommandPicker,
+            None,
+            Arc::new(Default::default()),
+            None,
+            None,
+        )
+        .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !recovered_plan_path.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));

@@ -210,6 +210,31 @@ impl FileStateCache {
     }
 }
 
+/// Maps to: CC `utils/fileStateCache.ts:129-142` `mergeFileStateCaches`: a
+/// copy of `first` (its limits too) where each entry of `second`, most
+/// recently used first as lru-cache's `entries()` yields them, is set when
+/// `first` has none for that path or an older one. The lookup promotes an
+/// entry of `first`, as `get` does.
+pub fn merge_file_state_caches(first: &FileStateCache, second: &FileStateCache) -> FileStateCache {
+    let mut merged = first.clone();
+    for file_state in second.entries.iter().rev() {
+        let path = PathBuf::from(&file_state.path);
+        let is_newer = match merged.get(&path) {
+            None => true,
+            // `fileState.timestamp > existing.timestamp`: an absent one
+            // compares false.
+            Some(existing) => matches!(
+                (file_state.timestamp_ms, existing.timestamp_ms),
+                (Some(new), Some(old)) if new > old
+            ),
+        };
+        if is_newer {
+            merged.set(&path, file_state.clone());
+        }
+    }
+    merged
+}
+
 /// Maps to: CC `normalize(key)` at each `FileStateCache` operation
 /// (`fileStateCache.ts:40-55`).
 fn normalize_key(path: &Path) -> String {
@@ -261,6 +286,40 @@ mod tests {
             is_partial_view: false,
             source: ReadFileStateSource::Read,
         }
+    }
+
+    /// CC `mergeFileStateCaches` (`fileStateCache.ts:129-142`); the expected
+    /// order is CC's algorithm run on lru-cache 11.2.7 under Node and Bun:
+    /// `second` is walked most recent first, a newer entry replaces, and the
+    /// lookup promotes an older one that stays.
+    #[test]
+    fn merge_file_state_caches_matches_official_recency_and_timestamps() {
+        let timed = |path: &str, content: &str, timestamp: i64| ReadFileStateEntry {
+            timestamp_ms: Some(timestamp),
+            ..entry(path, content)
+        };
+        let mut first = FileStateCache::default();
+        first.set_entry(timed("/a", "a1", 1));
+        first.set_entry(timed("/b", "b5", 5));
+        let mut second = FileStateCache::default();
+        second.set_entry(timed("/b", "b3", 3));
+        second.set_entry(timed("/c", "c2", 2));
+        second.set_entry(timed("/a", "a9", 9));
+
+        let merged = merge_file_state_caches(&first, &second);
+
+        assert_eq!(
+            merged
+                .entries_lru_to_mru()
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.content.as_deref().unwrap()))
+                .collect::<Vec<_>>(),
+            vec![("/a", "a9"), ("/c", "c2"), ("/b", "b5")]
+        );
+        assert_eq!(
+            (merged.max_entries(), merged.max_size_bytes()),
+            (first.max_entries(), first.max_size_bytes())
+        );
     }
 
     #[test]

@@ -986,6 +986,64 @@ impl Default for MainProps {
     }
 }
 
+/// Maps to: CC `main.tsx:4240-4310` (`--continue`) and `:4570-4626`,
+/// `:5000-5052` (`--resume <value>`), inline in main's action handler: the
+/// conversation a CLI launch resumes, processed for the REPL. A UUID is the
+/// session ID; otherwise the one exact custom-title match is the log, and
+/// anything else is `Ok(None)`, the picker searching for the value. `Err` is
+/// the `exitWithError` message.
+fn restore_cli_session_launch(
+    launch: commands::resume::CliSessionLaunch,
+    initial_agent: Option<Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinition>>,
+    agent_definitions: Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult>,
+) -> Result<Option<utils::session_restore::ProcessedResume>, String> {
+    use utils::conversation_recovery::{ResumeSource, load_conversation_for_resume};
+    let (result, resumed_id) = match launch {
+        // CC `main.tsx:4250-4262`.
+        commands::resume::CliSessionLaunch::Continue => (
+            load_conversation_for_resume(None, None)
+                .ok_or_else(|| "No conversation found to continue".to_string())?,
+            None,
+        ),
+        commands::resume::CliSessionLaunch::Resume { value } => {
+            let (session_id, source) = if utils::session_storage::validate_uuid(&value) {
+                (value.clone(), ResumeSource::SessionId(value))
+            } else {
+                let matches = utils::session_storage::search_sessions_by_custom_title(
+                    &value,
+                    Some(utils::session_storage::SearchSessionsByCustomTitleOptions {
+                        exact: true,
+                        limit: None,
+                    }),
+                );
+                let [log] = matches.as_slice() else {
+                    return Ok(None);
+                };
+                // Unreachable: the search only returns logs with a session ID.
+                let Some(session_id) = utils::session_storage::get_session_id_from_log(log) else {
+                    return Ok(None);
+                };
+                (session_id, ResumeSource::Log(log.clone()))
+            };
+            let mut result = load_conversation_for_resume(Some(source), None)
+                .ok_or_else(|| format!("No conversation found with session ID: {session_id}"))?;
+            result.entrypoint = Some(crate::types::command::ResumeEntrypoint::CliFlag);
+            (result, Some(session_id))
+        }
+        _ => unreachable!("only continue/direct resume reaches restore worker"),
+    };
+    utils::session_restore::process_resumed_conversation(result, initial_agent, agent_definitions)
+        .map(Some)
+        // CC `main.tsx:5045-5052`.
+        .map_err(|error| match resumed_id {
+            Some(session_id) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error));
+                format!("Failed to resume session {session_id}")
+            }
+            None => error,
+        })
+}
+
 /// Retained-mode mapping of the awaited interactive tail in CC `main.tsx`:
 /// `showSetupScreens → loadConversationForResume/processResumedConversation
 /// → replLauncher.launchRepl` (or `dialogLaunchers.launchResumeChooser`).
@@ -1225,80 +1283,11 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             let agent_definitions = props.app_store.get().agent_definitions.clone();
                             let restore_tx = restore_tx.clone();
                             std::thread::spawn(move || {
-                                let restored = (|| {
-                                    let project = crate::bootstrap::state::get_original_cwd()
-                                        .display()
-                                        .to_string();
-                                    let target = match launch {
-                                        commands::resume::CliSessionLaunch::Continue => {
-                                            commands::resume::load_for_continue().map_err(
-                                                |error| match error {
-                                                    commands::resume::ResumeError::NoConversations => {
-                                                        "No conversation found to continue".to_string()
-                                                    }
-                                                    other => other.to_string(),
-                                                },
-                                            )?
-                                        }
-                                        commands::resume::CliSessionLaunch::Resume { value } => {
-                                            let is_uuid = uuid::Uuid::parse_str(&value).is_ok();
-                                            match commands::resume::load_for_cli_resume(
-                                                &project, &value,
-                                            ) {
-                                                Ok(target) => target,
-                                                Err(error)
-                                                    if !is_uuid
-                                                        && matches!(
-                                                            &error,
-                                                            commands::resume::ResumeError::NoConversations
-                                                                | commands::resume::ResumeError::SessionNotFound { .. }
-                                                                | commands::resume::ResumeError::MultipleMatches { .. }
-                                                        ) =>
-                                                {
-                                                    return Ok(None);
-                                                }
-                                                Err(commands::resume::ResumeError::EmptySession {
-                                                    session_id,
-                                                }) => {
-                                                    return Err(format!(
-                                                        "No conversation found with session ID: {session_id}"
-                                                    ));
-                                                }
-                                                Err(error)
-                                                    if is_uuid
-                                                        && matches!(
-                                                            error,
-                                                            commands::resume::ResumeError::NoConversations
-                                                                | commands::resume::ResumeError::SessionNotFound { .. }
-                                                        ) =>
-                                                {
-                                                    return Err(format!(
-                                                        "No conversation found with session ID: {value}"
-                                                    ));
-                                                }
-                                                Err(_) => {
-                                                    return Err(format!(
-                                                        "Failed to resume session {value}"
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                        _ => unreachable!(
-                                            "only continue/direct resume reaches restore worker"
-                                        ),
-                                    };
-                                    let loaded =
-                                        utils::conversation_recovery::load_conversation_for_resume(
-                                            &target,
-                                        )?;
-                                    utils::session_restore::process_resumed_conversation(
-                                        loaded,
-                                        &target.entries,
-                                        initial_agent,
-                                        agent_definitions,
-                                    )
-                                    .map(Some)
-                                })();
+                                let restored = restore_cli_session_launch(
+                                    launch,
+                                    initial_agent,
+                                    agent_definitions,
+                                );
                                 let _ = restore_tx.send_blocking(restored);
                             });
                         }
@@ -2640,6 +2629,155 @@ mod tests {
         );
     }
 
+    /// Restores the session identity, cwd and worktree a CLI resume moves.
+    struct CliResumeRestore {
+        session_id: String,
+        project_dir: Option<std::path::PathBuf>,
+        cwd: std::path::PathBuf,
+        worktree: Option<crate::utils::worktree::WorktreeSession>,
+        root: std::path::PathBuf,
+    }
+
+    impl CliResumeRestore {
+        fn enter(label: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("cometix-{label}-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let restore = Self {
+                session_id: crate::bootstrap::state::get_session_id(),
+                project_dir: crate::bootstrap::state::get_session_project_dir(),
+                cwd: std::env::current_dir().unwrap(),
+                worktree: crate::utils::worktree::get_current_worktree_session(),
+                root: fs::canonicalize(root).unwrap(),
+            };
+            crate::utils::worktree::restore_worktree_session(None);
+            crate::services::hooks::test_support::capture_no_settings_hooks();
+            restore
+        }
+
+        /// A session file of `root`'s project with one user message and `rows`.
+        fn write_session(&self, rows: &[serde_json::Value]) -> String {
+            let id = uuid::Uuid::new_v4().to_string();
+            let path = utils::session_storage::get_session_file_path(
+                &self.root.display().to_string(),
+                &id,
+            );
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let user = serde_json::json!({"type": "user", "uuid": uuid::Uuid::new_v4().to_string(),
+                "parentUuid": null, "sessionId": id, "timestamp": "2026-11-02T00:00:00.000Z",
+                "message": {"role": "user", "content": "hello"}});
+            let mut text = format!("{user}\n");
+            for row in rows {
+                let mut row = row.clone();
+                row["sessionId"] = serde_json::json!(id);
+                text.push_str(&format!("{row}\n"));
+            }
+            fs::write(path, text).unwrap();
+            id
+        }
+    }
+
+    impl Drop for CliResumeRestore {
+        fn drop(&mut self) {
+            crate::bootstrap::state::switch_session(
+                self.session_id.clone(),
+                self.project_dir.clone(),
+            );
+            let _ = std::env::set_current_dir(&self.cwd);
+            crate::utils::worktree::restore_worktree_session(self.worktree.clone());
+            utils::session_storage::clear_session_metadata();
+            utils::session_storage::reset_session_file_pointer();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// CC `main.tsx:4586-4626`, `:5000-5034`: `--resume <value>` is a session
+    /// ID only when `validateUuid` says so (a dashless hex string is a title);
+    /// otherwise the one exact custom-title match resumes, and no match or
+    /// several open the picker (`Ok(None)`).
+    #[test]
+    fn cli_resume_value_resolves_like_official_main() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let fixture = CliResumeRestore::enter("cli-resume-route");
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", fixture.root.join("config"));
+        let _project = PinnedProjectDir::at(&fixture.root);
+        let titled = |title: &str| {
+            fixture
+                .write_session(&[serde_json::json!({"type": "custom-title", "customTitle": title})])
+        };
+        let unique = titled("Unique Title");
+        titled("Twice");
+        titled("Twice");
+        let route = |value: &str| {
+            restore_cli_session_launch(
+                commands::resume::CliSessionLaunch::Resume {
+                    value: value.to_string(),
+                },
+                None,
+                Arc::new(Default::default()),
+            )
+        };
+        let missing = uuid::Uuid::new_v4().to_string();
+
+        assert_eq!(
+            route(&missing).err(),
+            Some(format!("No conversation found with session ID: {missing}"))
+        );
+        assert!(matches!(
+            route("550e8400e29b41d4a716446655440000"),
+            Ok(None)
+        ));
+        assert!(matches!(route("Twice"), Ok(None)));
+        let processed = route("unique title")
+            .unwrap()
+            .expect("the one exact title match resumes");
+        assert_eq!(
+            processed.resume_restore_stores.session_id.as_deref(),
+            Some(unique.as_str())
+        );
+        assert_eq!(
+            processed.resume_restore_stores.entrypoint,
+            Some(crate::types::command::ResumeEntrypoint::CliFlag)
+        );
+    }
+
+    /// CC `main.tsx:5045-5052`: a `--resume` whose processing throws (here
+    /// `setCwd` on a worktree path that is not absolute) exits with "Failed to
+    /// resume session <id>"; `--continue` with nothing to continue exits with
+    /// "No conversation found to continue".
+    #[test]
+    fn cli_resume_failures_use_official_messages() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let fixture = CliResumeRestore::enter("cli-resume-failure");
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", fixture.root.join("config"));
+        let _project = PinnedProjectDir::at(&fixture.root);
+        let continued = restore_cli_session_launch(
+            commands::resume::CliSessionLaunch::Continue,
+            None,
+            Arc::new(Default::default()),
+        );
+        fs::create_dir_all(fixture.root.join("rel-wt")).unwrap();
+        std::env::set_current_dir(&fixture.root).unwrap();
+        let id = fixture.write_session(&[serde_json::json!({"type": "worktree-state",
+            "worktreeSession": {"originalCwd": fixture.root, "worktreePath": "rel-wt",
+                "worktreeName": "rel-wt", "sessionId": "rel-wt"}})]);
+
+        let resumed = restore_cli_session_launch(
+            commands::resume::CliSessionLaunch::Resume { value: id.clone() },
+            None,
+            Arc::new(Default::default()),
+        );
+
+        assert_eq!(
+            continued.err().as_deref(),
+            Some("No conversation found to continue")
+        );
+        assert_eq!(
+            resumed.err(),
+            Some(format!("Failed to resume session {id}"))
+        );
+    }
+
     #[test]
     fn extract_teammate_options_matches_official_hidden_cli_shape() {
         let options = extract_teammate_options(&argv(&[
@@ -2974,30 +3112,30 @@ mod tests {
 
     #[test]
     fn processed_resume_is_applied_to_app_state_and_repl_initial_props_before_mount() {
+        crate::services::hooks::test_support::capture_no_settings_hooks();
         let cli = crate::cli::CliConfig::default();
         let mut launch =
             build_interactive_launch(&SettingsJson::default(), &[], true, &cli).unwrap();
-        let target = crate::commands::resume::ResumeTarget {
-            session_id: "startup-resume".to_string(),
+        let log = crate::types::logs::LogOption {
+            session_id: Some("startup-resume".to_string()),
             project_path: Some("/tmp/project".to_string()),
-            entries: vec![serde_json::json!({
+            messages: vec![serde_json::json!({
                 "type": "user",
                 "uuid": "resume-user",
                 "timestamp": "2026-07-12T00:00:00.000Z",
                 "message": {"role": "user", "content": "startup restored"}
             })],
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: crate::commands::resume::ResumeMetadata {
-                agent_name: Some("Restored".to_string()),
-                agent_color: Some("blue".to_string()),
-                ..crate::commands::resume::ResumeMetadata::default()
-            },
-            entrypoint: None,
+            agent_name: Some("Restored".to_string()),
+            agent_color: Some("blue".to_string()),
+            ..crate::types::logs::LogOption::default()
         };
-        let loaded = crate::utils::session_restore::ResumeLoadResult::from(&target);
+        let loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+            Some(crate::utils::conversation_recovery::ResumeSource::Log(log)),
+            None,
+        )
+        .expect("the log has messages");
         let processed = crate::utils::session_restore::process_resumed_conversation(
             loaded,
-            &target.entries,
             launch.repl_props.main_thread_agent_definition.clone(),
             launch.initial_state.agent_definitions.clone(),
         )

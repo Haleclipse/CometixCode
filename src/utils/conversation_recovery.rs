@@ -1,6 +1,6 @@
 //! Resume-load orchestration for the cold session transcript.
 //! Maps to: CC `utils/conversationRecovery.ts` — `loadConversationForResume`
-//! (:456), `restoreSkillStateFromMessages` (:376), and the render-facing
+//! (:456), `restoreSkillStateFromMessages` (:382), and the render-facing
 //! composition over `deserializeMessages` (:154).
 //!
 //! Batch D3 (item 6): the dual-parser split died. There is ONE cold parser —
@@ -16,12 +16,14 @@
 //! `components/messages/assistant_tool_use_message`, matching the CC Message
 //! component ownership. The deserialize-stage filters/sentinels
 //! (conversationRecovery.ts:164-245) live in `utils/conversation.rs` and run
-//! once in `commands/resume`. This module also owns the official resumed
+//! once per load: in `load_conversation_for_resume`, in the in-session
+//! `screens/repl.rs` `resume`, and in print's `commands/resume` loaders.
+//! This module also owns the official resumed
 //! `SessionStart` hook boundary; file adoption/writes occur afterward in
 //! `session_restore`/`session_storage`, never in the render projection.
 
 use crate::components::messages::user_tool_result_message::utils::first_string;
-use crate::types::message::{Attachment, RenderableMessage, StopHookInfo, SystemMessageLevel};
+use crate::types::message::{RenderableMessage, StopHookInfo, SystemMessageLevel};
 use std::sync::Arc;
 
 /// Maps to: CC `utils/conversationRecovery.ts:416-440`
@@ -73,66 +75,168 @@ pub fn load_messages_from_jsonl_path(
     (session_storage::remove_extra_fields(chain), session_id)
 }
 
-/// Maps to: CC `utils/conversationRecovery.ts:456-589`
-/// `loadConversationForResume`.
+/// Rust discriminant carrier for the `source: string | LogOption` parameter of
+/// CC `loadConversationForResume`; `undefined` is `None`.
+#[derive(Clone, Debug)]
+pub enum ResumeSource {
+    /// A session ID, loaded through `getLastSessionLog`.
+    SessionId(String),
+    /// A log already in hand, loaded in full when it is lite.
+    Log(crate::types::logs::LogOption),
+}
+
+/// Maps to: CC `utils/conversationRecovery.ts:456-597`
+/// `loadConversationForResume`: the newest log of `loadMessageLogs()` for
+/// `--continue` (`None`), a `.jsonl` file, the last chain of a session ID or
+/// the given log. A log is loaded in full when lite, takes its session ID
+/// from `getSessionIdFromLog` when none was asked for, and has its plan
+/// copied; then, for every source, the skill state is restored, the messages
+/// are deserialized and `SessionStart('resume')` is appended. `None` when no
+/// log and no messages were found.
 ///
-/// `ResumeTarget` already owns the selected/deserialized JSONL chain in the
-/// current storage layer. This step constructs the official `ResumeLoadResult`
-/// and appends `SessionStart('resume')` messages before
-/// `process_resumed_conversation` runs.
+/// Not ported: the live `--bg` session skip (`BG_SESSIONS`, `:490-506`),
+/// `copyFileHistoryForResume` (`:550`, no caller yet) and
+/// `checkResumeConsistency` (`:553`, an analytics event only).
 pub fn load_conversation_for_resume(
-    target: &crate::commands::resume::ResumeTarget,
-) -> Result<crate::utils::session_restore::ResumeLoadResult, String> {
-    let mut result = crate::utils::session_restore::ResumeLoadResult::from(target);
-    // CC :540-546 establishes the original target identity before restoring its plan.
-    if let Some(session_id) = result.session_id.as_deref() {
-        let _ = crate::utils::process_runtime::block_on_from_sync(
-            crate::utils::plans::copy_plan_for_resume(
-                target
-                    .metadata
-                    .original_messages
-                    .as_deref()
-                    .unwrap_or(&target.entries),
-                Some(session_id),
-            ),
-        );
+    source: Option<ResumeSource>,
+    source_jsonl_file: Option<&std::path::Path>,
+) -> Option<crate::utils::session_restore::ResumeLoadResult> {
+    use crate::utils::process_env::JsTruthy;
+    use crate::utils::session_storage;
+    let mut log = None;
+    let mut messages = None;
+    let mut session_id = None;
+    match (source, source_jsonl_file) {
+        (None, _) => log = session_storage::load_message_logs(None).into_iter().next(),
+        (Some(_), Some(path)) => {
+            let (loaded, leaf_session_id) = load_messages_from_jsonl_path(path);
+            messages = Some(loaded);
+            session_id = leaf_session_id;
+        }
+        (Some(ResumeSource::SessionId(id)), None) => {
+            log = session_storage::get_last_session_log(&id);
+            session_id = Some(id);
+        }
+        (Some(ResumeSource::Log(given)), None) => log = Some(given),
     }
-    let hook_messages = crate::utils::session_start::process_session_start_hooks(
+    if log.is_none() && messages.is_none() {
+        return None;
+    }
+    if let Some(given) = log.take() {
+        let mut full = if session_storage::is_lite_log(&given) {
+            session_storage::load_full_log(&given)
+        } else {
+            given
+        };
+        session_id = session_id
+            .truthy()
+            .or_else(|| session_storage::get_session_id_from_log(&full));
+        // The plan slug goes with the session being resumed, not the
+        // temporary one (`:540-546`).
+        if let Some(id) = session_id.as_deref().filter(|id| !id.is_empty()) {
+            let _ = crate::utils::process_runtime::block_on_from_sync(
+                crate::utils::plans::copy_plan_for_resume(&full.messages, Some(id)),
+            );
+        }
+        // Only the log's metadata is read below.
+        messages = Some(std::mem::take(&mut full.messages));
+        log = Some(full);
+    }
+    let messages = messages.unwrap_or_default();
+    // `:556-558`: before the deserialization, so the skills survive another
+    // compaction after the resume.
+    restore_skill_state_from_messages(&messages);
+    let deserialized =
+        crate::utils::conversation::deserialize_messages_with_interrupt_detection(messages);
+    let hook_result_messages = crate::utils::session_start::process_session_start_hooks(
         "resume",
-        result.session_id.as_deref(),
+        session_id.as_deref(),
         None,
         None,
     );
-    let (messages, renderable_messages) =
-        crate::utils::session_start::project_hook_result_messages(&hook_messages);
-    Arc::make_mut(&mut result.messages).extend(messages);
-    Arc::make_mut(&mut result.renderable_messages).extend(renderable_messages);
-    Ok(result)
+    let (hook_messages, hook_rows) =
+        crate::utils::session_start::project_hook_result_messages(&hook_result_messages);
+    let mut typed = messages_from_entries(&deserialized.messages);
+    let mut renderable_messages = crate::utils::messages::normalize_messages(&typed);
+    typed.extend(hook_messages);
+    renderable_messages.extend(hook_rows);
+    let mut entries = deserialized.messages;
+    entries.extend(
+        hook_result_messages
+            .iter()
+            .filter_map(|message| serde_json::to_value(message).ok()),
+    );
+    let log = log.unwrap_or_default();
+    Some(crate::utils::session_restore::ResumeLoadResult {
+        messages: Arc::new(typed),
+        renderable_messages: Arc::new(renderable_messages),
+        entries,
+        turn_interruption_state: deserialized.turn_interruption_state,
+        file_history_snapshots: log.file_history_snapshots.unwrap_or_default(),
+        attribution_snapshots: log.attribution_snapshots.unwrap_or_default(),
+        content_replacements: log.content_replacements.unwrap_or_default(),
+        context_collapse_commits: log.context_collapse_commits.unwrap_or_default(),
+        context_collapse_snapshot: log.context_collapse_snapshot,
+        session_id,
+        project_path: log.project_path,
+        entrypoint: None,
+        agent_name: log.agent_name,
+        agent_color: log.agent_color,
+        agent_setting: log.agent_setting,
+        custom_title: log.custom_title,
+        tag: log.tag,
+        mode: log.mode,
+        worktree_session: log.worktree_session,
+        pr_number: log.pr_number,
+        pr_url: log.pr_url,
+        pr_repository: log.pr_repository,
+        full_path: log.full_path.map(|path| path.display().to_string()),
+        read_file_state: Vec::new(),
+        bash_tools: Vec::new(),
+        todos: Vec::new(),
+    })
 }
 
-/// Maps to CC `utils/conversationRecovery.ts:376-400`
-/// `restoreSkillStateFromMessages(...)`.
-pub fn restore_skill_state_from_messages(messages: &[crate::types::message::Message]) {
+/// Maps to: CC `utils/conversationRecovery.ts:382-403`
+/// `restoreSkillStateFromMessages`: every `invoked_skills` attachment's skill
+/// with a name, path and content goes back into the invoked skills (main
+/// session, no agent ID); a `skill_listing` attachment sets the fire-once
+/// `suppressNextSkillListing` latch. A malformed attachment (no `attachment`,
+/// `skills` not iterable) is skipped where CC throws, and only string fields
+/// count where CC takes any truthy value.
+pub fn restore_skill_state_from_messages(messages: &[serde_json::Value]) {
     for message in messages {
-        let crate::types::message::Message::Attachment(crate::types::message::AttachmentMessage {
-            attachment: Attachment::InvokedSkills { skills },
-            ..
-        }) = message
-        else {
+        if message.get("type").and_then(serde_json::Value::as_str) != Some("attachment") {
+            continue;
+        }
+        let Some(attachment) = message.get("attachment") else {
             continue;
         };
-        for skill in skills {
-            if !skill.name.is_empty() && !skill.path.is_empty() && !skill.content.is_empty() {
-                crate::bootstrap::state::add_invoked_skill(
-                    &skill.name,
-                    &skill.path,
-                    &skill.content,
-                    None,
-                );
+        match attachment.get("type").and_then(serde_json::Value::as_str) {
+            Some("invoked_skills") => {
+                let skills = attachment
+                    .get("skills")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                for skill in skills {
+                    let field = |key: &str| {
+                        skill
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|value| !value.is_empty())
+                    };
+                    let (Some(name), Some(path), Some(content)) =
+                        (field("name"), field("path"), field("content"))
+                    else {
+                        continue;
+                    };
+                    crate::bootstrap::state::add_invoked_skill(name, path, content, None);
+                }
             }
+            Some("skill_listing") => crate::utils::attachments::suppress_next_skill_listing(),
+            _ => {}
         }
-        // `suppressNextSkillListing()` has no production skill-listing latch
-        // in this tree; do not fabricate one here.
     }
 }
 
@@ -173,9 +277,9 @@ pub fn renderable_messages_from_entries(entries: &[serde_json::Value]) -> Vec<Re
 /// The deserialize-stage filters (`filterUnresolvedToolUses`, orphan
 /// thinking, whitespace assistants, sentinel insertion —
 /// conversationRecovery.ts:187-245) are NOT applied here: they run once in
-/// `conversation::deserialize_messages_with_interrupt_detection`, which
-/// produces `ResumeTarget.entries` (`commands/resume`), exactly like CC's
-/// single-application pipeline.
+/// `conversation::deserialize_messages_with_interrupt_detection`, whose output
+/// the resume loaders hand here, exactly like CC's single-application
+/// pipeline.
 ///
 /// Rows carry only CC's wire fields; every tool renders at render time from
 /// the raw `toolUseResult` via its own `parse_output`
@@ -485,7 +589,9 @@ fn system_level(entry: &serde_json::Value, subtype: &str) -> SystemMessageLevel 
 mod tests {
     use super::*;
     use crate::components::messages::user_tool_result_message::utils::ToolRenderOptions;
-    use crate::types::message::{RenderableMessageKind, ToolResultStatus, ToolUseStatus};
+    use crate::types::message::{
+        Attachment, RenderableMessageKind, ToolResultStatus, ToolUseStatus,
+    };
     use crate::utils::messages::{
         CANCEL_MESSAGE, NO_RESPONSE_REQUESTED, PLAN_REJECTION_PREFIX, REJECT_MESSAGE,
         REJECT_MESSAGE_WITH_REASON_PREFIX,
@@ -677,8 +783,8 @@ mod tests {
 
         // `filterUnresolvedToolUses` runs once at the deserialize stage
         // (CC conversationRecovery.ts:187-189), which produces the entries the
-        // parser receives (`commands/resume` → ResumeTarget.entries). The
-        // parser itself no longer re-filters (batch D3 item 6).
+        // parser receives from the resume loaders. The parser itself no
+        // longer re-filters (batch D3 item 6).
         let deserialized = crate::utils::conversation::deserialize_messages(entries);
         assert!(renderable_messages_from_entries(&deserialized).is_empty());
     }
@@ -829,20 +935,18 @@ mod tests {
         crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
             &settings, None, false,
         );
-        let target = crate::commands::resume::ResumeTarget {
-            session_id: "startup-resume-session".to_string(),
-            project_path: None,
-            entries: vec![json!({
+        let log = crate::types::logs::LogOption {
+            session_id: Some("startup-resume-session".to_string()),
+            messages: vec![json!({
                 "type": "user",
                 "timestamp": "2026-07-12T00:00:00.000Z",
                 "message": {"role": "user", "content": "resume hooks"}
             })],
-            turn_interruption_state: crate::utils::conversation::TurnInterruptionState::None,
-            metadata: crate::commands::resume::ResumeMetadata::default(),
-            entrypoint: Some(crate::types::command::ResumeEntrypoint::CliFlag),
+            ..crate::types::logs::LogOption::default()
         };
 
-        let loaded = load_conversation_for_resume(&target).expect("conversation should load");
+        let loaded = load_conversation_for_resume(Some(ResumeSource::Log(log)), None)
+            .expect("conversation should load");
         assert_eq!(
             std::fs::read_to_string(&marker_path)
                 .unwrap()
@@ -869,6 +973,129 @@ mod tests {
 
         crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
         let _ = std::fs::remove_file(marker_path);
+    }
+
+    /// CC `restoreSkillStateFromMessages` (`conversationRecovery.ts:382-403`):
+    /// a skill needs a name, path and content to be invoked again; a skill
+    /// listing sets the process-wide `suppressNextSkillListing` latch.
+    #[test]
+    fn restore_skill_state_invokes_complete_skills_and_latches_the_listing() {
+        crate::bootstrap::state::clear_invoked_skills(None);
+        assert!(!crate::utils::attachments::is_skill_listing_suppressed_for_test());
+        restore_skill_state_from_messages(&[
+            json!({
+                "type": "attachment",
+                "uuid": "skills-1",
+                "attachment": {
+                    "type": "invoked_skills",
+                    "skills": [
+                        {"name": "review", "path": "/skills/review", "content": "Use review rules."},
+                        {"name": "missing-content", "path": "/skills/bad", "content": ""}
+                    ]
+                }
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "listing-1",
+                "attachment": {"type": "skill_listing", "content": "review"}
+            }),
+        ]);
+
+        assert!(crate::utils::attachments::is_skill_listing_suppressed_for_test());
+        let invoked = crate::bootstrap::state::get_invoked_skills_for_agent(None);
+        assert_eq!(
+            invoked
+                .iter()
+                .map(|skill| (
+                    skill.skill_name.as_str(),
+                    skill.skill_path.as_str(),
+                    skill.content.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![("review", "/skills/review", "Use review rules.")]
+        );
+    }
+
+    /// CC `loadConversationForResume` (`conversationRecovery.ts:456-597`): a
+    /// session ID without a transcript is `null`; a lite log whose file holds
+    /// only metadata comes back from `loadFullLog` as it is, so the resume
+    /// has no messages and only the listed fields (a `/color` without a
+    /// message restores no color); a `.jsonl` source takes the leaf's
+    /// session ID and has no log metadata.
+    #[test]
+    fn load_conversation_for_resume_follows_cc_for_each_source() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        // No SessionStart hook from any settings layer joins the messages.
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let root =
+            std::env::temp_dir().join(format!("cometix-load-for-resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let colored_id = uuid::Uuid::new_v4().to_string();
+        let colored = root.join(format!("{colored_id}.jsonl"));
+        std::fs::write(
+            &colored,
+            format!(
+                "{}\n",
+                json!({"type": "agent-color", "sessionId": colored_id, "agentColor": "red"})
+            ),
+        )
+        .unwrap();
+        let jsonl = root.join("elsewhere.jsonl");
+        std::fs::write(
+            &jsonl,
+            [
+                json!({"type": "user", "uuid": "u", "parentUuid": null, "sessionId": "leaf-session",
+                    "timestamp": "2026-09-12T01:00:00.000Z", "message": {"role": "user", "content": "q"}}),
+                json!({"type": "assistant", "uuid": "a", "parentUuid": "u", "sessionId": "leaf-session",
+                    "timestamp": "2026-09-12T01:00:01.000Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "r"}]}}),
+            ]
+            .map(|entry| entry.to_string())
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let lite = crate::types::logs::LogOption {
+            session_id: Some(colored_id.clone()),
+            full_path: Some(colored.clone()),
+            is_lite: Some(true),
+            custom_title: Some("Listed".to_string()),
+            ..crate::types::logs::LogOption::default()
+        };
+
+        let missing = load_conversation_for_resume(
+            Some(ResumeSource::SessionId(uuid::Uuid::new_v4().to_string())),
+            None,
+        );
+        let empty_chain = load_conversation_for_resume(Some(ResumeSource::Log(lite)), None)
+            .expect("an empty chain resumes");
+        let from_file = load_conversation_for_resume(
+            Some(ResumeSource::SessionId("ignored".to_string())),
+            Some(&jsonl),
+        )
+        .expect("the file has a chain");
+        std::fs::remove_dir_all(&root).ok();
+
+        assert!(missing.is_none());
+        assert!(empty_chain.messages.is_empty() && empty_chain.entries.is_empty());
+        assert_eq!(empty_chain.session_id.as_deref(), Some(colored_id.as_str()));
+        assert_eq!(empty_chain.agent_color, None);
+        assert_eq!(empty_chain.custom_title.as_deref(), Some("Listed"));
+        assert_eq!(
+            empty_chain.full_path.as_deref(),
+            Some(colored.display().to_string().as_str())
+        );
+        assert_eq!(from_file.session_id.as_deref(), Some("leaf-session"));
+        assert_eq!(
+            from_file
+                .entries
+                .iter()
+                .map(|entry| entry["uuid"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["u", "a"]
+        );
+        assert_eq!(from_file.custom_title, None);
+        assert_eq!(from_file.full_path, None);
     }
 
     #[test]
