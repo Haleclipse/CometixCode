@@ -56,6 +56,9 @@ use std::sync::{Arc, Mutex};
 struct InteractiveLaunch {
     initial_state: AppState,
     repl_props: ReplProps,
+    /// CC `main.tsx:3069-3071` `resolvedInitialModel`, the SessionStart
+    /// ('startup') hooks' model.
+    resolved_initial_model: String,
 }
 
 /// Atomic result of CC `main.tsx`'s paired `thinkingEnabled` /
@@ -225,6 +228,11 @@ fn build_interactive_launch_with_system_prompts(
             .map(|agent| agent.agent_type.clone()),
     );
     apply_launch_model_override(cli, &agents);
+    // CC `main.tsx:3066-3071`, right after `setInitialMainLoopModel`.
+    let resolved_initial_model = crate::utils::model::model::parse_user_specified_model(
+        &bootstrap::state::get_initial_main_loop_model()
+            .unwrap_or_else(crate::utils::model::model::get_default_main_loop_model),
+    );
     let initial_state = build_initial_app_state_with_thinking(
         settings,
         settings_errors,
@@ -244,6 +252,7 @@ fn build_interactive_launch_with_system_prompts(
             thinking_config: thinking.config,
             ..ReplProps::default()
         },
+        resolved_initial_model,
     })
 }
 
@@ -983,6 +992,9 @@ struct MainProps {
     /// resolved before the retained root mounts, never from `Main::update`.
     setup_snapshot: Arc<SetupScreensSnapshot>,
     repl_props: ReplProps,
+    /// CC `main.tsx:3069-3071` `resolvedInitialModel`, computed with the
+    /// launch: the SessionStart('startup') hooks' model.
+    resolved_initial_model: Option<String>,
     session_launch: commands::resume::CliSessionLaunch,
     resume_filter_by_pr: Option<crate::screens::resume_conversation::ResumeFilterByPr>,
     mcp_startup: Arc<McpStartupConfig>,
@@ -1001,6 +1013,7 @@ impl Default for MainProps {
             }),
             setup_snapshot: Arc::new(SetupScreensSnapshot::default()),
             repl_props: ReplProps::default(),
+            resolved_initial_model: None,
             session_launch: commands::resume::CliSessionLaunch::None,
             resume_filter_by_pr: None,
             mcp_startup: Arc::new(McpStartupConfig::default()),
@@ -1086,6 +1099,10 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let setup_snapshot = (*props.setup_snapshot).clone();
     let mut setup_complete = hooks.use_state(|| false);
     let mut plugin_hooks_loaded = hooks.use_state(|| false);
+    // CC `main.tsx:3486` `hooksPromise`, kicked once.
+    let mut session_start_hooks = hooks.use_state(|| {
+        Option::<Option<crate::hooks::use_deferred_hook_messages::PendingHookMessages>>::None
+    });
     let mut resolved_commands =
         hooks.use_state(|| Option::<Arc<Vec<crate::commands::Command>>>::None);
     let mut resolved_initial_tools =
@@ -1150,6 +1167,52 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
         crate::utils::plugins::load_plugin_hooks::setup_plugin_hook_hot_reload();
         plugin_hooks_loaded.set(true);
+    }
+
+    // Maps to CC `main.tsx:3481-3497`: after setup a fresh session starts its
+    // SessionStart('startup') hooks with the main-thread agent's type and the
+    // launch model, in parallel with the rest of the launch, and the REPL
+    // gets them still pending (`:5126-5131`). `--continue` and `--resume`
+    // (the picker included) run 'resume' in the loader instead; print and
+    // `--init`/`--init-only`/`--maintenance` never reach this launch.
+    if setup_complete.get() && plugin_hooks_loaded.get() && session_start_hooks.read().is_none() {
+        let pending = matches!(
+            &props.session_launch,
+            commands::resume::CliSessionLaunch::None
+        )
+        .then(|| {
+            let agent_type = props
+                .repl_props
+                .main_thread_agent_definition
+                .as_ref()
+                .map(|agent| agent.agent_type.clone());
+            let model = props.resolved_initial_model.clone();
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            let run =
+                crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
+                    let _ = sender.send(
+                        crate::utils::session_start::process_session_start_hooks_async(
+                            "startup",
+                            None,
+                            agent_type.as_deref(),
+                            model.as_deref(),
+                        )
+                        .await,
+                    );
+                });
+            // CC's promise runs on Node's one process loop; detached work
+            // goes to the process runtime here (PORTING A3).
+            if let Some(handle) = crate::utils::process_runtime::runtime_handle_for_detached_work()
+            {
+                handle.spawn(run);
+            } else {
+                std::thread::spawn(move || crate::services::hooks::block_on_hook_future(run));
+            }
+            crate::hooks::use_deferred_hook_messages::PendingHookMessages::new(async move {
+                receiver.await.unwrap_or_default()
+            })
+        });
+        session_start_hooks.set(Some(pending));
     }
 
     // Maps to CC `getCommands(currentCwd)` after setup/plugin registration and
@@ -1270,11 +1333,15 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             )
         } else {
             match &props.session_launch {
-                commands::resume::CliSessionLaunch::None => launch_repl(
-                    props.app_store.clone(),
-                    props.startup_settings.clone(),
-                    launch_repl_props.clone(),
-                ),
+                commands::resume::CliSessionLaunch::None => {
+                    let mut repl_props = launch_repl_props.clone();
+                    repl_props.pending_hook_messages = session_start_hooks.read().clone().flatten();
+                    launch_repl(
+                        props.app_store.clone(),
+                        props.startup_settings.clone(),
+                        repl_props,
+                    )
+                }
                 commands::resume::CliSessionLaunch::Continue
                 | commands::resume::CliSessionLaunch::Resume { .. } => {
                     if let Some(mut repl_props) = resumed_repl_props.read().clone() {
@@ -1768,6 +1835,7 @@ pub fn run(config: crate::cli::CliConfig) {
     //     pre-provider adoption work lands.
     let store = AppStore::new(launch.initial_state, None);
     let repl_props = launch.repl_props;
+    let resolved_initial_model = launch.resolved_initial_model;
     initialize_lsp_if_trusted(workspace_trusted);
     seed_mcp_and_channel_permissions(&store, &mcp_startup);
     register_mcp_connection_handlers(&store);
@@ -1814,6 +1882,7 @@ pub fn run(config: crate::cli::CliConfig) {
                 startup_settings: startup_settings.clone(),
                 setup_snapshot: setup_snapshot.clone(),
                 repl_props: repl_props.clone(),
+                resolved_initial_model: Some(resolved_initial_model.clone()),
                 session_launch: session_launch.clone(),
                 resume_filter_by_pr: resume_filter_by_pr.clone(),
                 mcp_startup: mcp_startup.clone(),
@@ -2333,6 +2402,10 @@ mod tests {
         let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
 
         let marker_path = cwd.join("resume-hook-order.txt");
+        // A resumed launch runs 'resume' in the loader and no 'startup'
+        // (`main.tsx:3486-3492`, gh-30825). The startup marker only catches a
+        // wrong startup run that finishes before the loop below stops.
+        let startup_marker = cwd.join("startup-hook-ran.txt");
         let settings = SettingsJson {
             hooks: Some(serde_json::json!({
                 "SessionStart": [{
@@ -2340,6 +2413,13 @@ mod tests {
                     "hooks": [{
                         "type": "command",
                         "command": append_hook_marker_command(&marker_path),
+                        "timeout": 5
+                    }]
+                }, {
+                    "matcher": "startup",
+                    "hooks": [{
+                        "type": "command",
+                        "command": append_hook_marker_command(&startup_marker),
                         "timeout": 5
                     }]
                 }]
@@ -2473,10 +2553,109 @@ mod tests {
             frames.join("\n--- frame ---\n")
         );
         assert_eq!(fs::read_to_string(&marker_path).unwrap().trim(), "start");
+        assert!(
+            !startup_marker.exists(),
+            "a resumed launch ran SessionStart('startup')"
+        );
         assert_eq!(
             crate::interactive_helpers::default_setup_snapshot_call_count(),
             0,
             "setup completion/resume frames re-ran startup auth/config probes"
+        );
+    }
+
+    /// CC `main.tsx:3481-3497`: after setup a fresh session runs
+    /// SessionStart('startup') with the main-thread agent's type and the
+    /// launch's `resolvedInitialModel`, and the REPL shows its messages when
+    /// it finishes (`:5126-5131`, `useDeferredHookMessages`). The hook's
+    /// `systemMessage` is one CC renders (`AttachmentMessage.tsx:421-425`).
+    #[cfg(not(windows))]
+    #[test]
+    fn fresh_launch_runs_the_session_start_startup_hooks_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let cwd = std::env::temp_dir().join(format!(
+            "cometix-main-startup-hooks-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd = fs::canonicalize(&cwd).unwrap();
+        let _process_state =
+            MainProcessStateGuard::enter(&cwd, &["CLAUDE_CODE_SIMPLE", "CLAUBBIT"]);
+        let _projects_guard =
+            utils::session_storage::set_test_projects_dir_override(cwd.join("projects"));
+        crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
+        crate::utils::process_env::set("CLAUBBIT", "1");
+        utils::config::set_test_global_config(Some(utils::config::GlobalConfig::default()));
+        utils::config::reset_trust_dialog_accepted_cache_for_testing();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let marker = cwd.join("startup-hook-input.jsonl");
+        let path = marker.display().to_string().replace('\'', "'\\''");
+        let output = r#"{"systemMessage":"startup notice"}"#;
+        let settings = SettingsJson {
+            hooks: Some(serde_json::json!({
+                "SessionStart": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("cat >> '{path}'; printf '%s' '{output}'"),
+                    }]
+                }]
+            })),
+            ..SettingsJson::default()
+        };
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &settings, None, false,
+        );
+        let model = crate::utils::model::model::parse_user_specified_model("sonnet");
+        let agent = crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
+            "reviewer",
+            "Reviews",
+            crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::ProjectSettings,
+        );
+        let mut app = element! {
+            Main(
+                app_store: AppStore::new(AppState::default(), None),
+                startup_settings: Arc::new(SettingsWithErrors {
+                    settings,
+                    errors: Vec::new(),
+                    policy_settings: None,
+                }),
+                setup_snapshot: Arc::new(SetupScreensSnapshot::default()),
+                repl_props: ReplProps {
+                    main_thread_agent_definition: Some(Arc::new(agent)),
+                    ..ReplProps::default()
+                },
+                resolved_initial_model: Some(model.clone()),
+                session_launch: commands::resume::CliSessionLaunch::None,
+            )
+        };
+
+        let frame = futures::executor::block_on(async {
+            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(stream::empty()).with_size(120, 30),
+            ));
+            loop {
+                let frame = render_loop.next().await.expect("the REPL keeps rendering");
+                let text = frame.to_string();
+                if text.contains("startup notice") {
+                    break text;
+                }
+            }
+        });
+
+        let inputs = serde_json::Deserializer::from_str(&fs::read_to_string(&marker).unwrap())
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(inputs.len(), 1, "frame:\n{frame}");
+        assert_eq!(
+            (
+                inputs[0]["source"].as_str(),
+                inputs[0]["agent_type"].as_str(),
+                inputs[0]["model"].as_str()
+            ),
+            (Some("startup"), Some("reviewer"), Some(model.as_str()))
         );
     }
 

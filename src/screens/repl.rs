@@ -111,6 +111,10 @@ pub struct ReplProps {
     pub disable_slash_commands: bool,
     /// Maps to: CC `Props.initialMessages`.
     pub initial_messages: Option<Arc<Vec<Message>>>,
+    /// Maps to: CC `Props.pendingHookMessages` (`REPL.tsx:865`): a fresh
+    /// session's SessionStart('startup') hooks, still running at mount.
+    pub pending_hook_messages:
+        Option<crate::hooks::use_deferred_hook_messages::PendingHookMessages>,
     /// Rich transcript rows of the loaded conversation — the render half of
     /// the dual-carrier history seed (batch-D seam residue).
     pub initial_renderable_messages: Option<Arc<Vec<RenderableMessage>>>,
@@ -149,6 +153,7 @@ impl Default for ReplProps {
             debug: false,
             disable_slash_commands: false,
             initial_messages: None,
+            pending_hook_messages: None,
             initial_renderable_messages: None,
             initial_file_history_snapshots: None,
             initial_content_replacements: None,
@@ -189,6 +194,7 @@ impl ReplProps {
                 debug: self.debug,
                 disable_slash_commands: self.disable_slash_commands,
                 initial_messages: self.initial_messages,
+                pending_hook_messages: self.pending_hook_messages,
                 initial_renderable_messages: self.initial_renderable_messages,
                 initial_file_history_snapshots: self.initial_file_history_snapshots,
                 initial_content_replacements: self.initial_content_replacements,
@@ -3849,6 +3855,22 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             ))
         }
     });
+    // Maps to CC `REPL.tsx:1793-1798` `useDeferredHookMessages(
+    // pendingHookMessages, setMessages)`: a fresh session's
+    // SessionStart('startup') messages go in front of the conversation once
+    // the hooks finish; the first query waits for them.
+    let await_pending_hooks = crate::hooks::use_deferred_hook_messages::use_deferred_hook_messages(
+        &mut hooks,
+        props.pending_hook_messages.clone(),
+        move |messages| {
+            let (model_messages, rows) =
+                crate::utils::session_start::project_hook_result_messages(&messages);
+            let mut history_state = history_state;
+            let mut entries = seed_history_entries(&model_messages, &rows);
+            entries.extend(history_state.read().iter().cloned());
+            history_state.set(Arc::new(entries));
+        },
+    );
     // Maps to CC `REPL.tsx:2017` `const [conversationId, setConversationId] =
     // useState(randomUUID())`. CC mints a fresh UUID so `Messages.tsx:793`
     // row keys (`${msg.uuid}-${conversationId}`) change and stale memoized
@@ -5882,6 +5904,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let has_interruptible_tool_in_progress =
             Arc::clone(&has_interruptible_tool_in_progress);
         let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+        let await_pending_hooks_for_mcp = await_pending_hooks.clone();
         move |submit: McpPromptSlashCommandSubmit| {
             let runtime_mcp_context = runtime_mcp_context.clone();
             let prompt_submit_for_mcp = prompt_submit_for_mcp.clone();
@@ -5896,7 +5919,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let has_interruptible_tool_in_progress =
                 Arc::clone(&has_interruptible_tool_in_progress);
             let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+            let await_pending_hooks = await_pending_hooks_for_mcp.clone();
             async move {
+                // CC `REPL.tsx:4664-4665`: SessionStart hook context is in
+                // before the first API call. CC's `getToolUseContext` reads
+                // the store after the wait, so a wait refreshes what the
+                // submit read before it.
+                let mut submit = submit;
+                if await_pending_hooks.call().await {
+                    submit.tool_permission_context = app_store_for_mcp.tool_permission_context();
+                }
                 // `find_mcp_prompt_command` only yields bound commands.
                 let Some(binding) = submit.command.mcp_prompt.clone() else {
                     return;
@@ -6380,9 +6412,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let ide_selection_for_submit = ide_selection;
         let has_interruptible_tool_in_progress = Arc::clone(&has_interruptible_tool_in_progress);
         let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+        let await_pending_hooks_for_submit = await_pending_hooks.clone();
         move |request: PromptQuerySubmit| {
             #[cfg(test)]
             let query_probe = query_probe.clone();
+            let await_pending_hooks = await_pending_hooks_for_submit.clone();
             let app_store_for_submit = app_store_for_submit.clone();
             let prompt_submit_for_submit = prompt_submit_for_submit.clone();
             let haiku_title_attempted_for_submit =
@@ -6421,10 +6455,23 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     image_paste_ids: submitted_image_ids,
                     from_keybinding,
                     is_query_active_for_immediate,
-                    tool_permission_context: tool_permission_context_for_submit,
-                    runtime_mcp_state: runtime_mcp_state_for_submit,
+                    tool_permission_context: mut tool_permission_context_for_submit,
+                    runtime_mcp_state: mut runtime_mcp_state_for_submit,
                     completed_local_command,
                 } = request;
+                // CC `REPL.tsx:4664-4665`: SessionStart hook context is in
+                // before `handlePromptSubmit`, so before the first API call
+                // and before the history below is read. CC's
+                // `getToolUseContext` reads the store after the wait (MCP
+                // servers connect while the hooks run), so a wait refreshes
+                // what the submit read before it.
+                if await_pending_hooks.call().await {
+                    tool_permission_context_for_submit = app_store_for_submit.tool_permission_context();
+                    runtime_mcp_state_for_submit = runtime_mcp_context_for_submit
+                        .as_ref()
+                        .map(|context| context.current())
+                        .unwrap_or_default();
+                }
                 // Rebuilt rather than passed: the callback's version closes over
                 // the same `ide_selection` State, which is Copy.
                 let mut clear_ide_selection_for_submit = {
@@ -6973,15 +7020,52 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         }
     });
 
+    // CC runs a `!` command through `handlePromptSubmit`, after
+    // `awaitPendingHooks()` (`REPL.tsx:4664-4665`), so it runs once the
+    // SessionStart hooks' messages are in. The wait happens here, on the
+    // render thread; the command itself on its own thread.
+    let prompt_shell_action = hooks.use_async_handler({
+        let sender = prompt_shell_channel.0.clone();
+        let shell_store = app_store.clone();
+        let await_pending_hooks = await_pending_hooks.clone();
+        move |command: String| {
+            let sender = sender.clone();
+            let shell_store = shell_store.clone();
+            let await_pending_hooks = await_pending_hooks.clone();
+            async move {
+                await_pending_hooks.call().await;
+                #[cfg(test)]
+                tests::PROMPT_SHELL_COMMANDS_STARTED
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let args = serde_json::json!({
+                        "command": command,
+                        "dangerouslyDisableSandbox": true,
+                    });
+                    let context =
+                        crate::tool::ToolUseContext::default().with_app_store(shell_store);
+                    let result = crate::tools::bash_tool::bash_output(&args, &context, None, None);
+                    let command = args
+                        .get("command")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let _ = sender.send_blocking((command, result));
+                });
+            }
+        }
+    });
+
     // Maps to: CC REPL.tsx onSubmit -> handlePromptSubmit.
     // Repl owns UI state and executes typed local command UI actions returned
     // by the handle_prompt_submit/process_user_input/process_slash_command seam.
+    let prompt_shell_action_for_submit = prompt_shell_action.clone();
+    let pending_hooks_for_submit = await_pending_hooks.clone();
     let app_store_for_submit = app_store.clone();
     let mut prompt_input_generation_for_submit = prompt_input_generation;
     let mut restored_input_for_submit = restored_input;
     let permission_context_for_submit_handler = permission_store.clone();
     let runtime_mcp_context_for_submit = runtime_mcp_context.clone();
-    let prompt_shell_sender_for_submit = prompt_shell_channel.0.clone();
     let mut active_prompt_shell_for_submit = active_prompt_shell_command;
     let speculation_acceptance_tx_for_submit = speculation_acceptance_tx.clone();
     let commands_for_submit = commands.clone();
@@ -7018,6 +7102,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let query_guard_active = !pending_responses_for_submit.read().is_empty()
             || active_query_for_submit.read().is_some()
             || !permission_queue_for_submit.read().is_empty();
+        // CC decides queueing in `handlePromptSubmit`, after
+        // `awaitPendingHooks()` (`handlePromptSubmit.ts:313`), when the first
+        // submit made during the SessionStart hooks has reserved the guard
+        // (`:437`), so every later one is queued. A submit still waiting for
+        // them counts as the guard here. The immediate-command test stays on
+        // the guard alone: CC makes it before the wait (`REPL.tsx:4302`).
+        let waiting_on_session_start_hooks = !pending_hooks_for_submit.is_resolved()
+            && (user_input_on_processing_for_submit.read().is_some()
+                || active_prompt_shell_for_submit.read().is_some());
         let is_bash_mode = text.trim_start().starts_with('!');
         let input_mode = if is_bash_mode { "bash" } else { "prompt" };
         let immediate_local_ui =
@@ -7029,7 +7122,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             );
         if crate::utils::handle_prompt_submit::should_queue_submitted_input(
             input_mode,
-            query_guard_active,
+            query_guard_active || waiting_on_session_start_hooks,
             false,
             immediate_local_ui,
         ) {
@@ -7056,7 +7149,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             restored_input_for_submit.set(None);
             prompt_input_generation_for_submit
                 .set(prompt_input_generation_for_submit.get().wrapping_add(1));
-            user_input_on_processing_for_submit.set(None);
+            // A queued submit leaves `userInputOnProcessing` alone: CC sets
+            // it only when the input `submitsNow` (`REPL.tsx:4522-4544`), and
+            // the one there may be a submit still waiting for the
+            // SessionStart hooks.
             return;
         }
         user_input_on_processing_for_submit.set(Some(text.clone()));
@@ -7088,23 +7184,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             clear_ide_selection_for_submit();
             let command = command.to_string();
             active_prompt_shell_for_submit.set(Some(command.clone()));
-            let sender = prompt_shell_sender_for_submit.clone();
-            let shell_store = app_store_for_submit.clone();
             user_input_on_processing_for_submit.set(None);
-            std::thread::spawn(move || {
-                let args = serde_json::json!({
-                    "command": command,
-                    "dangerouslyDisableSandbox": true,
-                });
-                let context = crate::tool::ToolUseContext::default().with_app_store(shell_store);
-                let result = crate::tools::bash_tool::bash_output(&args, &context, None, None);
-                let command = args
-                    .get("command")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let _ = sender.send_blocking((command, result));
-            });
+            prompt_shell_action_for_submit(command);
             return;
         }
         let accepted_speculation = {
@@ -7578,6 +7659,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let mut message_selector_visible = message_selector_visible;
             let mut exit_flow_active = exit_flow_active;
             let mut active_prompt_shell_for_cron = active_prompt_shell_command;
+            let user_input_on_processing_for_cron = user_input_on_processing;
             let has_interruptible_tool_in_progress =
                 Arc::clone(&has_interruptible_tool_in_progress);
             let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
@@ -7628,11 +7710,22 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // Maps to: CC `useQueueProcessor` / `processQueueIfReady` — drain
                 // main-thread queued commands when idle (cron fires and task
                 // notifications use `later`).
+                // A submit being processed holds the queue too: CC's
+                // `handlePromptSubmit` reserves the guard before processing
+                // (`handlePromptSubmit.ts:437`) and `useQueueProcessor` waits
+                // on it. During the SessionStart hooks wait CC has not
+                // reserved yet, dequeues, and queues the submit instead
+                // (`:313`); here the submit goes first. One query runs at a
+                // time either way.
                 let still_loading = !pending_responses.read().is_empty()
                     || active_query.read().is_some()
                     || !permission_queue.read().is_empty()
                     || active_local_command_ui.read().is_some()
-                    || active_prompt_shell_for_cron.read().is_some();
+                    || active_prompt_shell_for_cron.read().is_some()
+                    || user_input_on_processing_for_cron
+                        .read()
+                        .as_ref()
+                        .is_some_and(|input| !input.is_empty());
                 if still_loading {
                     return;
                 }
@@ -8691,6 +8784,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             model_messages: model_messages.as_ref().clone(),
             query_id: active_query.read().as_ref().map(|handle| handle.id.clone()),
             local_command_open: active_local_command_ui.read().is_some(),
+            input_processing: user_input_on_processing.read().clone(),
+            prompt_shell_command: active_prompt_shell_command.read().clone(),
         });
     }
     // Maps to: CC `REPL.tsx:5107`
@@ -10378,11 +10473,19 @@ mod tests {
         pub(super) snapshot: Arc<Mutex<Option<ReplActiveQuerySnapshot>>>,
     }
 
+    /// `!` commands whose shell thread has started.
+    pub(super) static PROMPT_SHELL_COMMANDS_STARTED: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
     pub(super) struct ReplActiveQuerySnapshot {
         pub(super) rows: Vec<RenderableMessage>,
         pub(super) model_messages: Vec<Message>,
         pub(super) query_id: Option<String>,
         pub(super) local_command_open: bool,
+        /// `user_input_on_processing`: the input of the submit in flight.
+        pub(super) input_processing: Option<String>,
+        /// The `!` command submitted and not yet finished.
+        pub(super) prompt_shell_command: Option<String>,
     }
 
     fn append_resume_hook_marker_command(path: &std::path::Path, marker: &str) -> String {
@@ -12286,6 +12389,308 @@ mod tests {
         assert_eq!(inputs[1]["session_id"], target_id);
     }
 
+    /// A REPL whose SessionStart('startup') hooks are still running: the
+    /// probe, the sender that finishes the hooks with one context message,
+    /// that message, the mounted app, and the started query's other channel
+    /// ends. Holding those keeps that query in flight: a closed event channel
+    /// ends it, which frees the guard and lets the queue drain.
+    fn repl_with_pending_startup_hooks() -> (
+        ReplActiveQueryProbe,
+        futures::channel::oneshot::Sender<Vec<crate::types::message::HookResultMessage>>,
+        crate::types::message::HookResultMessage,
+        AnyElement<'static>,
+        (
+            async_channel::Sender<QueryEvent>,
+            async_channel::Receiver<crate::query::QueryCommand>,
+        ),
+    ) {
+        let (hooks_done, hooks_result) =
+            futures::channel::oneshot::channel::<Vec<crate::types::message::HookResultMessage>>();
+        let pending =
+            crate::hooks::use_deferred_hook_messages::PendingHookMessages::new(async move {
+                hooks_result.await.unwrap_or_default()
+            });
+        let (query_events, query_event_rx) = async_channel::unbounded();
+        let (query_commands, query_command_rx) = async_channel::unbounded();
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: QueryHandle {
+                id: "after-startup-hooks".to_string(),
+                events: Arc::new(query_event_rx),
+                commands: Arc::new(query_commands),
+                abort_controller: crate::tool::AbortController::default(),
+                resume: None,
+            },
+            snapshot: Arc::new(Mutex::new(None)),
+        };
+        let hook_context = crate::types::message::HookResultMessage::attachment(json!({
+            "type": "hook_additional_context",
+            "content": ["startup context"],
+            "hookName": "SessionStart",
+            "toolUseID": "SessionStart",
+            "hookEvent": "SessionStart"
+        }));
+        let app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(pending_hook_messages: Some(pending))
+                }
+            }
+        }
+        .into_any();
+        (
+            probe,
+            hooks_done,
+            hook_context,
+            app,
+            (query_events, query_command_rx),
+        )
+    }
+
+    fn probe_input_processing(probe: &ReplActiveQueryProbe) -> Option<String> {
+        probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|snapshot| snapshot.input_processing.clone())
+    }
+
+    /// The hook's messages appear exactly once, at the front.
+    fn opens_with_one_hook_message(
+        messages: &[Message],
+        hook: &crate::types::message::HookResultMessage,
+    ) -> bool {
+        matches!(messages.first(), Some(Message::HookResult(first)) if first.uuid == hook.uuid)
+            && messages
+                .iter()
+                .filter(|message| matches!(message, Message::HookResult(_)))
+                .count()
+                == 1
+    }
+
+    /// CC `useDeferredHookMessages` (`REPL.tsx:1793-1798`) with the submit's
+    /// `awaitPendingHooks()` (`:4664-4665`): a prompt submitted while the
+    /// startup hooks still run starts no query until they finish, and the
+    /// conversation, the first query's included, opens with their messages
+    /// once.
+    #[test]
+    fn first_query_waits_for_the_session_start_hooks_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let (probe, hooks_done, hook_context, mut app, _query_channels) =
+            repl_with_pending_startup_hooks();
+        let mut hooks_done = Some(hooks_done);
+        let waited_for_hooks = futures::executor::block_on(async {
+            let (keys, events) = async_channel::unbounded();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(160, 40),
+            ));
+            let mut stage = 0;
+            let mut waited_for_hooks = false;
+            while let Some(frame) = frames.next().await {
+                let text = canvas_lines(&frame).join("\n");
+                let started = probe.started_queries.lock().unwrap().len();
+                match stage {
+                    0 => {
+                        for event in text_input_events("hello after hooks") {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 1;
+                    }
+                    // Submitted; one more input event lets the submit run up
+                    // to its wait before it is checked.
+                    1 if probe_input_processing(&probe).is_some() => {
+                        for ch in "zq".chars() {
+                            keys.try_send(key(KeyCode::Char(ch))).unwrap();
+                        }
+                        stage = 2;
+                    }
+                    2 if text.contains("zq") => {
+                        waited_for_hooks = started == 0;
+                        hooks_done
+                            .take()
+                            .unwrap()
+                            .send(vec![hook_context.clone()])
+                            .unwrap();
+                        stage = 3;
+                    }
+                    3 if started == 1 => break,
+                    _ => {}
+                }
+            }
+            waited_for_hooks
+        });
+
+        assert!(
+            waited_for_hooks,
+            "the query started before the hooks finished"
+        );
+        let started = probe.started_queries.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert!(
+            opens_with_one_hook_message(&started[0].model_messages, &hook_context),
+            "{:?}",
+            started[0].model_messages
+        );
+        let snapshot = probe.snapshot.lock().unwrap();
+        assert!(opens_with_one_hook_message(
+            &snapshot.as_ref().unwrap().model_messages,
+            &hook_context
+        ));
+    }
+
+    /// CC queues after the wait (`handlePromptSubmit.ts:313`, the first
+    /// submit having reserved the guard at `:437`): a second prompt submitted
+    /// while the first waits for the startup hooks is queued, and only one
+    /// query starts when they finish.
+    #[test]
+    fn a_second_submit_during_the_session_start_hooks_is_queued_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        crate::utils::message_queue_manager::clear_command_queue();
+        let (probe, hooks_done, hook_context, mut app, _query_channels) =
+            repl_with_pending_startup_hooks();
+        let mut hooks_done = Some(hooks_done);
+        // The in-flight input when the second prompt is queued: still the
+        // first's, or the queue would drain into a second wait.
+        let mut in_flight_when_queued = None;
+        futures::executor::block_on(async {
+            let (keys, events) = async_channel::unbounded();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(160, 40),
+            ));
+            let mut stage = 0;
+            while frames.next().await.is_some() {
+                let started = probe.started_queries.lock().unwrap().len();
+                let processing = probe_input_processing(&probe);
+                match stage {
+                    0 => {
+                        for event in text_input_events("first prompt") {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 1;
+                    }
+                    1 if processing.is_some() => {
+                        for event in text_input_events("second prompt") {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 2;
+                    }
+                    // The second submit was handled: queued, or (without the
+                    // queueing) in flight itself. The hooks finish now.
+                    2 if !crate::utils::message_queue_manager::get_command_queue().is_empty()
+                        || processing.as_deref() == Some("second prompt") =>
+                    {
+                        in_flight_when_queued = processing.clone();
+                        hooks_done
+                            .take()
+                            .unwrap()
+                            .send(vec![hook_context.clone()])
+                            .unwrap();
+                        stage = 3;
+                    }
+                    3 if started >= 1 => break,
+                    _ => {}
+                }
+            }
+        });
+
+        assert_eq!(in_flight_when_queued.as_deref(), Some("first prompt"));
+        let queued = crate::utils::message_queue_manager::get_command_queue();
+        assert_eq!(
+            queued
+                .iter()
+                .map(|command| command.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["second prompt"]
+        );
+        let started = probe.started_queries.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert!(opens_with_one_hook_message(
+            &started[0].model_messages,
+            &hook_context
+        ));
+    }
+
+    /// CC runs `!` commands through `handlePromptSubmit`, after
+    /// `awaitPendingHooks()` (`REPL.tsx:4664-4665`): a command submitted
+    /// while the startup hooks run does not start until they finish.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_bash_command_waits_for_the_session_start_hooks_like_official() {
+        use std::sync::atomic::Ordering;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        PROMPT_SHELL_COMMANDS_STARTED.store(0, Ordering::SeqCst);
+        let (probe, hooks_done, hook_context, mut app, _query_channels) =
+            repl_with_pending_startup_hooks();
+        let mut hooks_done = Some(hooks_done);
+        let started_before_hooks = futures::executor::block_on(async {
+            let (keys, events) = async_channel::unbounded();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(160, 40),
+            ));
+            let mut stage = 0;
+            let mut started_before_hooks = 0;
+            while let Some(frame) = frames.next().await {
+                let text = canvas_lines(&frame).join("\n");
+                match stage {
+                    0 => {
+                        for event in text_input_events("!echo $((20+3))-bash") {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 1;
+                    }
+                    // Submitted; one more input event lets the submit's
+                    // handler run before the check.
+                    1 if probe
+                        .snapshot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.prompt_shell_command.is_some()) =>
+                    {
+                        for ch in "zq".chars() {
+                            keys.try_send(key(KeyCode::Char(ch))).unwrap();
+                        }
+                        stage = 2;
+                    }
+                    2 if text.contains("zq") => {
+                        started_before_hooks = PROMPT_SHELL_COMMANDS_STARTED.load(Ordering::SeqCst);
+                        hooks_done
+                            .take()
+                            .unwrap()
+                            .send(vec![hook_context.clone()])
+                            .unwrap();
+                        stage = 3;
+                    }
+                    3 if text.contains("23-bash") => break,
+                    _ => {}
+                }
+            }
+            started_before_hooks
+        });
+
+        assert_eq!(
+            (
+                started_before_hooks,
+                PROMPT_SHELL_COMMANDS_STARTED.load(Ordering::SeqCst)
+            ),
+            (0, 1),
+            "the command must start only once the hooks finished"
+        );
+        let snapshot = probe.snapshot.lock().unwrap();
+        assert!(opens_with_one_hook_message(
+            &snapshot.as_ref().unwrap().model_messages,
+            &hook_context
+        ));
+    }
+
     #[test]
     fn resume_runs_session_end_before_session_start_like_official_repl_callback() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
@@ -13691,6 +14096,8 @@ mod tests {
     struct IsolatedReplProps {
         initial_messages: Option<Arc<Vec<Message>>>,
         initial_renderable_messages: Option<Arc<Vec<RenderableMessage>>>,
+        pending_hook_messages:
+            Option<crate::hooks::use_deferred_hook_messages::PendingHookMessages>,
         /// Contract B clause 2: harnesses mount the real `AppStateProvider`
         /// instead of injecting a raw `AppStore` context, so the store travels
         /// as a prop. `None` keeps the previous provider-less default (a store
@@ -13725,6 +14132,7 @@ mod tests {
         let app_store = props.app_store.clone().unwrap_or(default_store);
         let initial_messages = props.initial_messages.clone();
         let initial_renderable_messages = props.initial_renderable_messages.clone();
+        let pending_hook_messages = props.pending_hook_messages.clone();
         element! {
             crate::state::app_state::AppStateProvider(
                 prebuilt_store: Some(app_store),
@@ -13733,6 +14141,7 @@ mod tests {
                         Repl(
                             initial_messages: initial_messages.clone(),
                             initial_renderable_messages: initial_renderable_messages.clone(),
+                            pending_hook_messages: pending_hook_messages.clone(),
                         )
                     }
                     .into_any()
