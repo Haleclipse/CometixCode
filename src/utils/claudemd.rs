@@ -808,7 +808,8 @@ fn memory_rule_globs_match(globs: &[String], base_dir: &Path, target_path: &Path
     let mut ig = crate::utils::ignore::ignore();
     ig.add(globs);
     // What node-ignore still throws on — a relative input it rejects (`./x`)
-    // or a glob whose regex is invalid — throws in CC; here it does not match.
+    // or a glob whose regex is invalid — throws in CC; here it does not match,
+    // and neither does a path past the matcher's depth or length bound.
     ig.ignores(&relative_path).unwrap_or(false)
 }
 

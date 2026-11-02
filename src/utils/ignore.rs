@@ -385,14 +385,24 @@ impl std::fmt::Display for PathError {
 
 impl std::error::Error for PathError {}
 
-/// What `test`/`ignores`/`filter` throw: `checkPath`'s errors, or the
+/// What `test`/`ignores`/`filter` throw: `checkPath`'s errors, the
 /// `SyntaxError` of a rule whose regex source is invalid, raised when the
-/// state machine first tests that rule.
+/// state machine first tests that rule, or a path past Rust's bounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IgnoreError {
     Path(PathError),
     /// The rule's pattern as added.
     InvalidRegex(String),
+    /// Rust-only: a path of more than [`MAX_PATH_DEPTH`] segments, thrown
+    /// before any rule is tested, with the message of the `RangeError`
+    /// node-ignore's one recursion per directory level throws once the
+    /// engine's stack runs out (measured cold: Node 24 between 5,000 and
+    /// 6,000 levels, Bun 1.4 between 30,000 and 40,000, both lower once
+    /// warm). The bound is not that limit: see [`MAX_PATH_DEPTH`].
+    TooDeep,
+    /// Rust-only: a path longer than [`MAX_PATH_UNITS`] UTF-16 units. CC
+    /// tests such a path when it is shallow.
+    TooLong,
 }
 
 impl std::fmt::Display for IgnoreError {
@@ -402,11 +412,26 @@ impl std::fmt::Display for IgnoreError {
             Self::InvalidRegex(pattern) => {
                 write!(f, "Invalid regular expression for pattern {pattern:?}")
             }
+            Self::TooDeep => f.write_str("Maximum call stack size exceeded"),
+            Self::TooLong => write!(f, "path is longer than {MAX_PATH_UNITS} UTF-16 units"),
         }
     }
 }
 
 impl std::error::Error for IgnoreError {}
+
+/// The most segments a path tested by [`Ignore::test`] may have. Testing
+/// takes time proportional to the depth times the length (every parent is
+/// matched), and no path with more segments can be opened through one path:
+/// Windows' longest path, 32,767 units, holds at most 16,384 segments, and
+/// macOS and Linux `PATH_MAX` far fewer. Between Node's stack limit (about
+/// 5,000) and this bound Node's CC throws and Rust tests the path, as Bun's CC
+/// does (listed under PORTING Honest seams).
+pub const MAX_PATH_DEPTH: usize = 16_384;
+
+/// The longest path, in UTF-16 units, [`Ignore::test`] tests: Windows'
+/// longest path. It bounds the time a deep path of long segments takes.
+pub const MAX_PATH_UNITS: usize = 32_767;
 
 impl From<PathError> for IgnoreError {
     fn from(error: PathError) -> Self {
@@ -544,27 +569,47 @@ impl Ignore {
         Ok(path)
     }
 
-    /// `_t`: the parent directory first; an ignored parent decides.
+    /// `_t`: the parent directories first, outermost first, each as its
+    /// non-empty slices joined with a trailing `/`; the first ignored one
+    /// decides, else the path itself as given. node-ignore recurses once per
+    /// directory level and evaluates the outermost parent first; this walks
+    /// the levels in that order, so the depth of a path costs no stack, and
+    /// the parents are prefixes of one encoding of the joined slices (CC
+    /// throws a `RangeError` once the engine's stack runs out, which its tool
+    /// executor reports as a failed call; Rust throws past [`MAX_PATH_DEPTH`]
+    /// segments or [`MAX_PATH_UNITS`] units instead).
     fn t(&self, path: &str, check_unignored: bool) -> Result<TestResult<'_>, IgnoreError> {
-        let mut slices = path
+        let slices = path
             .split('/')
             .filter(|slice| !slice.is_empty())
+            .take(MAX_PATH_DEPTH + 1)
             .collect::<Vec<_>>();
-        slices.pop();
-        if slices.is_empty() {
-            return self.rules_test(path, check_unignored);
+        if slices.len() > MAX_PATH_DEPTH {
+            return Err(IgnoreError::TooDeep);
         }
-        let parent = self.t(&format!("{}/", slices.join("/")), check_unignored)?;
-        if parent.ignored {
-            Ok(parent)
-        } else {
-            self.rules_test(path, check_unignored)
+        let path_units = units(path);
+        if path_units.len() > MAX_PATH_UNITS {
+            return Err(IgnoreError::TooLong);
         }
+        let mut parent = Vec::with_capacity(path_units.len());
+        for slice in &slices[..slices.len().saturating_sub(1)] {
+            parent.extend(slice.encode_utf16());
+            parent.push(u16::from(b'/'));
+            let result = self.rules_test(&parent, check_unignored)?;
+            if result.ignored {
+                return Ok(result);
+            }
+        }
+        self.rules_test(&path_units, check_unignored)
     }
 
-    /// `RuleManager.test(path, checkUnignored, MODE_IGNORE)`.
-    fn rules_test(&self, path: &str, check_unignored: bool) -> Result<TestResult<'_>, IgnoreError> {
-        let path = units(path);
+    /// `RuleManager.test(path, checkUnignored, MODE_IGNORE)` on the path's
+    /// UTF-16 units.
+    fn rules_test(
+        &self,
+        path: &[u16],
+        check_unignored: bool,
+    ) -> Result<TestResult<'_>, IgnoreError> {
         let mut ignored = false;
         let mut unignored = false;
         let mut matched_rule = None;
@@ -575,7 +620,7 @@ impl Ignore {
             {
                 continue;
             }
-            if !rule.matches(&path)? {
+            if !rule.matches(path)? {
                 continue;
             }
             ignored = !negative;
@@ -780,6 +825,112 @@ mod tests {
         }
     }
 
+    /// `_t` on a path 1000 directories deep, on a 64 KiB stack that one
+    /// recursion per level would overflow (the matchers are built and warmed
+    /// first, so the small stack carries only the test): the outermost ignored
+    /// parent decides (a file under it cannot be re-included), else the path
+    /// itself. The expected values are node-ignore 7.0.5's under Node 24 and
+    /// Bun 1.4 (the same at 5000 directories).
+    #[test]
+    fn deep_paths_are_tested_parent_first_without_recursion() {
+        let deep = "a/".repeat(1000) + "b.txt";
+        let matchers = [
+            &["secrets"][..],
+            &["a/a/a/", "!**/b.txt"][..],
+            &["a/a/a/", "a/a/a/a/a/"][..],
+            &["b.txt"][..],
+            &["*.txt", "!b.txt"][..],
+        ]
+        .map(|patterns| {
+            let mut ig = ignore();
+            ig.add(patterns);
+            ig.test("a/b.txt").unwrap();
+            ig
+        });
+
+        let results = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024)
+                .spawn_scoped(scope, || {
+                    matchers.each_ref().map(|ig| {
+                        let result = ig.test(&deep).unwrap();
+                        (
+                            result.ignored,
+                            result.unignored,
+                            result.rule.map(|rule| rule.pattern.clone()),
+                        )
+                    })
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+
+        assert_eq!(
+            results,
+            [
+                (false, false, None),
+                (true, false, Some("a/a/a/".to_string())),
+                (true, false, Some("a/a/a/".to_string())),
+                (true, false, Some("b.txt".to_string())),
+                (false, true, None),
+            ]
+        );
+    }
+
+    /// `_t`'s parents are the non-empty slices joined (`"b//"` has no parent
+    /// `b/`), and they are tested with the caller's `checkUnignored`: `test`
+    /// reaches the invalid negative rule at the parent `x/` and throws. Node
+    /// and Bun give the same.
+    #[test]
+    fn parents_skip_empty_slices_and_keep_check_unignored() {
+        let mut single = ignore();
+        single.add(&["?"][..]);
+        let mut negative = ignore();
+        negative.add(&["!b", "![\u{e9}-a]"][..]);
+
+        let result = single.test("b//").unwrap();
+
+        assert_eq!((result.ignored, result.unignored), (false, false));
+        assert!(result.rule.is_none());
+        assert_eq!(
+            negative.test("x/b").err(),
+            Some(IgnoreError::InvalidRegex("![\u{e9}-a]".to_string()))
+        );
+    }
+
+    /// A path of [`MAX_PATH_DEPTH`] segments, or of [`MAX_PATH_UNITS`] units,
+    /// is tested; one more segment throws with V8's `RangeError` message and
+    /// one more unit throws too, before any rule is tested (a rule that would
+    /// match the first parent does not).
+    #[test]
+    fn paths_past_the_bounds_throw_instead_of_being_tested() {
+        let mut ig = ignore();
+        ig.add(&["a"][..]);
+        let at_depth = "a/".repeat(MAX_PATH_DEPTH - 1) + "b";
+        let past_depth = "a/".repeat(MAX_PATH_DEPTH) + "b";
+        let at_length = "a/".to_string() + &"c".repeat(MAX_PATH_UNITS - 2);
+        let past_length = at_length.clone() + "c";
+
+        let deep = ig.test(&at_depth).unwrap();
+        let long = ig.test(&at_length).unwrap();
+
+        assert_eq!(
+            (deep.ignored, deep.rule.map(|rule| rule.pattern.as_str())),
+            (true, Some("a"))
+        );
+        assert_eq!(
+            (long.ignored, long.rule.map(|rule| rule.pattern.as_str())),
+            (true, Some("a"))
+        );
+        assert_eq!(ig.test(&past_depth).err(), Some(IgnoreError::TooDeep));
+        assert_eq!(ig.test(&past_length).err(), Some(IgnoreError::TooLong));
+        assert_eq!(
+            IgnoreError::TooDeep.to_string(),
+            "Maximum call stack size exceeded"
+        );
+    }
+
     /// `checkPath` under the strict default, with node-ignore's messages.
     #[test]
     fn check_path_matches_node_ignore_errors() {
@@ -791,6 +942,7 @@ mod tests {
                 IgnoreError::Path(PathError::Empty) => format!("TypeError: {error}"),
                 IgnoreError::Path(PathError::NotRelative(_)) => format!("RangeError: {error}"),
                 IgnoreError::InvalidRegex(_) => format!("SyntaxError: {error}"),
+                IgnoreError::TooDeep | IgnoreError::TooLong => format!("RangeError: {error}"),
             });
             assert_eq!(error.as_deref(), row["error"].as_str(), "{path:?}");
         }

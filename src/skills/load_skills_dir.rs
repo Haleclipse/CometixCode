@@ -664,7 +664,8 @@ pub fn activate_conditional_skills_for_paths(file_paths: &[PathBuf], cwd: &Path)
             }
             // What node-ignore still throws on — an input it rejects (`./x`)
             // or a path pattern whose regex is invalid — throws in CC; here it
-            // does not match.
+            // does not match, and neither does a path past the matcher's depth
+            // or length bound.
             skill_ignore
                 .ignores(&relative_path)
                 .unwrap_or(false)

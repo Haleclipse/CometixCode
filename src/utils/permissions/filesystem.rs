@@ -419,8 +419,10 @@ pub fn normalize_patterns_to_path(
 /// path ([`fold_private_alias`]), one more pair for each; and where CC's
 /// `ig.test` throws the rule takes effect (a folded pair can make the path the
 /// root's parent, `..`, which throws; CC has no such pair, and the rule
-/// reported then is the root's first, not one about the path). Listed under
-/// PORTING Honest seams.
+/// reported then is the root's first, not one about the path; so does a path
+/// past [`crate::utils::ignore::MAX_PATH_DEPTH`] segments or
+/// [`crate::utils::ignore::MAX_PATH_UNITS`] units, which no path that can be
+/// opened reaches). Listed under PORTING Honest seams.
 pub(crate) fn matching_rule_for_input(
     path: &str,
     context: &ToolPermissionContext,
@@ -504,15 +506,19 @@ pub(crate) fn matching_rule_for_input(
                     }
                 }
                 // DEVIATION(SECURITY): where CC's `ig.test` throws (a bare
-                // `..`, or a rule whose regex source is invalid) the tool call
-                // fails; a deny or ask rule takes effect here instead of being
-                // skipped. Allow rules are skipped.
+                // `..`, a rule whose regex source is invalid, a path too deep
+                // for the engine's stack) the tool call fails; a deny or ask
+                // rule takes effect here instead of being skipped, as it does
+                // for a path past Rust's depth or length bound. Allow rules are
+                // skipped.
                 Err(error) if deny_or_ask => {
                     return match error {
                         crate::utils::ignore::IgnoreError::InvalidRegex(pattern) => {
                             lookup(&pattern)
                         }
-                        crate::utils::ignore::IgnoreError::Path(_) => {
+                        crate::utils::ignore::IgnoreError::Path(_)
+                        | crate::utils::ignore::IgnoreError::TooDeep
+                        | crate::utils::ignore::IgnoreError::TooLong => {
                             pattern_map.values().next().cloned()
                         }
                     };
@@ -534,7 +540,9 @@ pub(crate) fn matching_rule_for_input(
 /// plus the rest; `None` when it is spelled that way already, nothing on the
 /// way exists, or it is a UNC path (resolving one would reach the network
 /// before approval, which CC never does: `fsOperations.ts:142`). Rust-only,
-/// for the deny/ask matching in [`matching_rule_for_input`].
+/// for the deny/ask matching in [`matching_rule_for_input`]. An ancestor too
+/// long to open ([`can_open_path_this_long`]) is not resolved but kept in the
+/// rest, so a very long path costs no `realpath` per level.
 fn on_disk_spelling(absolute_path: &str) -> Option<String> {
     if absolute_path.starts_with("//") || absolute_path.starts_with("\\\\") {
         return None;
@@ -542,8 +550,10 @@ fn on_disk_spelling(absolute_path: &str) -> Option<String> {
     let mut current = Path::new(absolute_path);
     let mut rest = Vec::new();
     let resolved = loop {
-        if let Ok(resolved) = crate::utils::fs_operations::native::realpath(current) {
-            break resolved;
+        if can_open_path_this_long(current) {
+            if let Ok(resolved) = crate::utils::fs_operations::native::realpath(current) {
+                break resolved;
+            }
         }
         rest.push(current.file_name()?);
         current = current.parent()?;
@@ -556,6 +566,22 @@ fn on_disk_spelling(absolute_path: &str) -> Option<String> {
     }
     let spelling = spelling.to_string_lossy().into_owned();
     (spelling != absolute_path).then_some(spelling)
+}
+
+/// Whether a path this long can be opened, so that resolving it can name a
+/// readable file. Unix: under `PATH_MAX` bytes (macOS `realpath` refuses a
+/// longer input with ENAMETOOLONG; glibc may resolve one through links, but
+/// no syscall opens a path that long). Windows: a WTF-8 length over three
+/// bytes per unit of the 32,767-unit longest path holds more units than that.
+fn can_open_path_this_long(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.as_os_str().len() < libc::PATH_MAX as usize
+    }
+    #[cfg(not(unix))]
+    {
+        path.as_os_str().len() <= 3 * crate::utils::ignore::MAX_PATH_UNITS
+    }
 }
 
 /// Maps to CC `pathInWorkingPath(path, workingPath)`.
@@ -1725,6 +1751,90 @@ mod tests {
                 .is_some(),
                 "{path}"
             );
+        }
+    }
+
+    /// A Read path 1000 directories deep (the file need not exist) under
+    /// deny rules, matched on a 64 KiB stack: the rule matching walks the
+    /// parent directories without one stack frame per level, a rule on none
+    /// of them leaves the path alone and a rule on a parent still denies it.
+    #[test]
+    fn deny_rules_match_a_very_deep_path_without_exhausting_the_stack() {
+        let results = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let cwd = PathBuf::from("/workspace/project");
+                let deep = format!("/workspace/project/{}b.txt", "a/".repeat(1000));
+                ["secrets/**", "a/a/**"].map(|pattern| {
+                    matching_rule_for_input(
+                        &deep,
+                        &session_deny("Read", pattern),
+                        FilePermissionType::Read,
+                        PermissionBehavior::Deny,
+                        &cwd,
+                    )
+                    .and_then(|rule| rule.rule_value.rule_content)
+                })
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        assert_eq!(results, [None, Some("a/a/**".to_string())]);
+    }
+
+    /// Past [`crate::utils::ignore::MAX_PATH_DEPTH`] segments, or
+    /// [`crate::utils::ignore::MAX_PATH_UNITS`] units, the matching throws: a
+    /// deny or ask rule takes effect, reported as the root's first (the
+    /// `ig.test`-throws DEVIATION(SECURITY)), an allow rule does not.
+    #[test]
+    fn paths_past_the_bounds_meet_deny_and_ask_rules_but_not_allow_rules() {
+        let cwd = PathBuf::from("/workspace/project");
+        let deep = format!(
+            "/workspace/project/{}b.txt",
+            "a/".repeat(crate::utils::ignore::MAX_PATH_DEPTH)
+        );
+        let long = format!(
+            "/workspace/project/a/{}",
+            "c".repeat(crate::utils::ignore::MAX_PATH_UNITS)
+        );
+        let rules = |behavior: PermissionBehavior| {
+            let mut context = ToolPermissionContext::default();
+            let map = match behavior {
+                PermissionBehavior::Allow => &mut context.always_allow_rules,
+                PermissionBehavior::Deny => &mut context.always_deny_rules,
+                PermissionBehavior::Ask => &mut context.always_ask_rules,
+            };
+            map.insert(
+                PermissionRuleSource::Session,
+                vec![
+                    PermissionRuleValue::new("Read", Some("secrets/**".to_string())),
+                    PermissionRuleValue::new("Read", Some("**".to_string())),
+                ],
+            );
+            context
+        };
+        let matched = |path: &str, behavior: PermissionBehavior| {
+            matching_rule_for_input(
+                path,
+                &rules(behavior),
+                FilePermissionType::Read,
+                behavior,
+                &cwd,
+            )
+            .and_then(|rule| rule.rule_value.rule_content)
+        };
+
+        for path in [&deep, &long] {
+            assert_eq!(
+                matched(path, PermissionBehavior::Deny),
+                Some("secrets/**".to_string())
+            );
+            assert_eq!(
+                matched(path, PermissionBehavior::Ask),
+                Some("secrets/**".to_string())
+            );
+            assert_eq!(matched(path, PermissionBehavior::Allow), None);
         }
     }
 
