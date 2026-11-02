@@ -12002,8 +12002,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(stored_receipts, typed_receipts);
-        let cold =
-            resume::load_for_cli_resume(&temp.path().display().to_string(), &fork_id).unwrap();
+        let cold = crate::utils::conversation_recovery::load_conversation_for_resume(
+            Some(crate::utils::conversation_recovery::ResumeSource::SessionId(fork_id.clone())),
+            None,
+        )
+        .unwrap();
         let cold_messages =
             crate::utils::conversation_recovery::messages_from_entries(&cold.entries);
         let cold_receipts = cold_messages
@@ -12024,7 +12027,8 @@ mod tests {
         // leaf and must survive picker/continue and indexed /resume too.
         // The startup picker resumes the lite log its listing produced; the
         // in-session one hands `resume` its `loadFullLog`, as `/resume <id>`
-        // does; `-c` loads the newest log interactively and in print.
+        // does; `-c` loads the newest log, through the same loader
+        // interactively and in print.
         let listed =
             crate::utils::session_storage::list_sessions(&temp.path().display().to_string())
                 .into_iter()
@@ -12049,14 +12053,11 @@ mod tests {
             interactive_continue.session_id.as_deref(),
             Some(fork_id.as_str())
         );
-        let continued = resume::load_for_continue().unwrap();
-        assert_eq!(continued.session_id, fork_id);
         for restored in [
             &in_session_picker,
             &startup_picker,
             &slash,
             &interactive_continue.entries,
-            &continued.entries,
         ] {
             let receipts = restored
                 .iter()

@@ -114,50 +114,6 @@ pub struct ResumeLoadResult {
     pub todos: Vec<Value>,
 }
 
-impl From<&crate::commands::resume::ResumeTarget> for ResumeLoadResult {
-    fn from(target: &crate::commands::resume::ResumeTarget) -> Self {
-        // ONE cold parse (batch D3 item 6, CC conversationRecovery.ts:154):
-        // the render half is the normalize projection of the same messages
-        // (CC Messages.tsx via utils/messages.ts:741 normalizeMessages). An
-        // empty conversation is resumed as such (`conversationRecovery.ts:553-589`).
-        let messages = crate::utils::conversation_recovery::messages_from_entries(&target.entries);
-        let metadata = &target.metadata;
-        Self {
-            renderable_messages: Arc::new(crate::utils::messages::normalize_messages(&messages)),
-            messages: Arc::new(messages),
-            entries: target.entries.clone(),
-            turn_interruption_state: target.turn_interruption_state.clone(),
-            file_history_snapshots: metadata.file_history_snapshots.clone(),
-            attribution_snapshots: metadata.attribution_snapshots.clone(),
-            content_replacements: metadata.content_replacements.clone(),
-            context_collapse_commits: metadata.context_collapse_commits.clone(),
-            context_collapse_snapshot: metadata.context_collapse_snapshot.clone(),
-            session_id: metadata
-                .session_id
-                .clone()
-                .or_else(|| Some(target.session_id.clone())),
-            project_path: target.project_path.clone(),
-            entrypoint: target.entrypoint,
-            agent_name: metadata.agent_name.clone(),
-            agent_color: metadata.agent_color.clone(),
-            agent_setting: metadata.agent_setting.clone(),
-            custom_title: metadata.custom_title.clone(),
-            tag: metadata.tag.clone(),
-            mode: metadata.mode.clone(),
-            worktree_session: metadata.worktree_session.clone(),
-            pr_number: metadata.pr_number,
-            pr_url: metadata.pr_url.clone(),
-            pr_repository: metadata.pr_repository.clone(),
-            full_path: metadata.full_path.clone(),
-            // Extracted by `process_resumed_conversation` once the worktree
-            // restore has settled the original cwd.
-            read_file_state: Vec::new(),
-            bash_tools: metadata.bash_tools.clone(),
-            todos: metadata.todos.clone(),
-        }
-    }
-}
-
 /// Maps to: CC `utils/sessionRestore.ts:267-286` `ProcessedResume`.
 /// Large immutable launch arrays are Arc-backed and cloned by reference.
 #[derive(Clone, Debug, PartialEq)]
@@ -361,7 +317,8 @@ pub fn process_resumed_conversation(
         );
     }
 
-    if let Some(session_id) = result.session_id.as_deref() {
+    // `if (sid)` (`sessionRestore.ts:441-442`): a truthy session ID.
+    if let Some(session_id) = result.session_id.as_deref().filter(|id| !id.is_empty()) {
         let session_project_dir = result
             .full_path
             .as_deref()

@@ -4573,6 +4573,13 @@ fn record_typed_message(
     let project_path = crate::bootstrap::state::get_original_cwd()
         .display()
         .to_string();
+    // CC `recordTranscript` skips a message the file already has before any
+    // of it is written or materializes the session (`sessionStorage.ts:1420-1431`),
+    // so a whole resumed history is not serialized again row by row.
+    let message_uuid = message.uuid();
+    if !message_uuid.is_empty() && does_message_exist_in_session(&session_id, message_uuid) {
+        return Ok(());
+    }
     // CC `recordTranscript` → `cleanMessagesForLogging` → `isLoggableMessage`
     // (sessionStorage.ts:1414, 4351-4352): progress never reaches the JSONL.
     let Some((entry, uuid)) = typed_message_entry(message) else {
@@ -5652,9 +5659,10 @@ pub fn restore_session_metadata(cache: &SessionMetadataCache) {
 /// already in the session file, or none.
 ///
 /// Rust-only seam: CC's QueryEngine hands `recordTranscript` the whole
-/// history (`QueryEngine.ts:451`), which finds that prefix itself. The print
-/// QueryEngine here records only the rows after the loaded history from this
-/// cursor, which a print resume has just reset (`resetSessionFilePointer`).
+/// history (`QueryEngine.ts:451`), which tracks that prefix as it skips it.
+/// The print QueryEngine here also hands over the whole resumed history, but
+/// records it row by row from a cursor that skipping does not move; a print
+/// resume has just reset it (`resetSessionFilePointer`), so this sets it.
 pub fn set_transcript_cursor_after_recorded_prefix(messages: &[serde_json::Value]) {
     let session_id = crate::bootstrap::state::get_session_id();
     let recorded = get_session_messages(&session_id);

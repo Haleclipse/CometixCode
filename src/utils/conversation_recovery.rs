@@ -16,8 +16,8 @@
 //! `components/messages/assistant_tool_use_message`, matching the CC Message
 //! component ownership. The deserialize-stage filters/sentinels
 //! (conversationRecovery.ts:164-245) live in `utils/conversation.rs` and run
-//! once per load: in `load_conversation_for_resume`, in the in-session
-//! `screens/repl.rs` `resume`, and in print's `commands/resume` loaders.
+//! once per load: in `load_conversation_for_resume` (the interactive launch
+//! and print) and in the in-session `screens/repl.rs` `resume`.
 //! This module also owns the official resumed
 //! `SessionStart` hook boundary; file adoption/writes occur afterward in
 //! `session_restore`/`session_storage`, never in the render projection.
@@ -1096,6 +1096,664 @@ mod tests {
         );
         assert_eq!(from_file.custom_title, None);
         assert_eq!(from_file.full_path, None);
+    }
+
+    /// The lite log the listing hands the picker for `path`.
+    fn listed(path: &std::path::Path, session_id: &str) -> crate::types::logs::LogOption {
+        crate::types::logs::LogOption {
+            session_id: Some(session_id.to_string()),
+            full_path: Some(path.to_path_buf()),
+            is_lite: Some(false),
+            ..crate::types::logs::LogOption::default()
+        }
+    }
+
+    fn write_rows(rows: &[serde_json::Value]) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("cometix-full-log-{}.jsonl", uuid::Uuid::new_v4()));
+        let lines = rows
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{lines}\n")).unwrap();
+        path
+    }
+
+    #[test]
+    fn resume_entries_recover_orphaned_parallel_tool_results() {
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let path = std::env::temp_dir().join(format!(
+            "cometix-resume-parallel-tools-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        let entries = vec![
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": null,
+                "isSidechain": false,
+                "message": {
+                    "id": "msg_parallel",
+                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "first"}}]
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "parentUuid": "a1",
+                "isSidechain": false,
+                "message": {
+                    "id": "msg_parallel",
+                    "content": [{"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "second"}}]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "r1",
+                "parentUuid": "a1",
+                "isSidechain": false,
+                "timestamp": "2026-06-13T13:40:32.798Z",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "first output", "is_error": false}]},
+                "toolUseResult": {"stdout": "first output", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": false}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "r2",
+                "parentUuid": "a2",
+                "isSidechain": false,
+                "timestamp": "2026-06-13T13:40:34.410Z",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "second output", "is_error": false}]},
+                "toolUseResult": {"stdout": "second output", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": false}
+            }),
+        ];
+        let contents = entries
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{contents}\n")).unwrap();
+
+        let loaded =
+            load_conversation_for_resume(Some(ResumeSource::Log(listed(&path, "session"))), None)
+                .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            loaded.turn_interruption_state,
+            crate::utils::conversation::TurnInterruptionState::InterruptedPrompt
+        );
+        let uuids = loaded
+            .entries
+            .iter()
+            .filter_map(|entry| entry.get("uuid").and_then(|value| value.as_str()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(&uuids[..4], &["a1", "a2", "r1", "r2"]);
+        assert!(loaded.entries.iter().any(|entry| {
+            entry.get("isMeta").and_then(|value| value.as_bool()) == Some(true)
+                && entry
+                    .get("message")
+                    .and_then(|message| message.get("content"))
+                    .and_then(|content| content.as_array())
+                    .and_then(|blocks| blocks.first())
+                    .and_then(|block| block.get("text"))
+                    .and_then(|text| text.as_str())
+                    == Some(crate::utils::conversation::CONTINUATION_MESSAGE)
+        }));
+        assert!(loaded.entries.iter().any(|entry| {
+            entry
+                .get("message")
+                .and_then(|message| message.get("content"))
+                .and_then(|content| content.as_array())
+                .is_some_and(|blocks| {
+                    blocks.iter().any(|block| {
+                        block.get("type").and_then(|value| value.as_str()) == Some("text")
+                            && block.get("text").and_then(|value| value.as_str())
+                                == Some(crate::utils::conversation::NO_RESPONSE_REQUESTED)
+                    })
+                })
+        }));
+    }
+
+    #[test]
+    fn resume_load_preserves_official_restore_metadata_payloads() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        struct RestoreProject(String, Option<std::path::PathBuf>, std::path::PathBuf);
+        impl Drop for RestoreProject {
+            fn drop(&mut self) {
+                crate::bootstrap::state::switch_session(self.0.clone(), self.1.clone());
+                let _ = std::fs::remove_dir_all(&self.2);
+            }
+        }
+        let fixture_dir =
+            std::env::temp_dir().join(format!("resume-metadata-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+        let _restore = RestoreProject(
+            crate::bootstrap::state::get_session_id(),
+            crate::bootstrap::state::get_session_project_dir(),
+            fixture_dir.clone(),
+        );
+        crate::bootstrap::state::switch_session(
+            uuid::Uuid::new_v4().to_string(),
+            Some(fixture_dir.clone()),
+        );
+        let session_id = "session-meta";
+        let path = fixture_dir.join(format!("{session_id}.jsonl"));
+        let entries = vec![
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": session_id,
+                "cwd": "/transcript-project",
+                "agentName": "TranscriptAgent",
+                "timestamp": "2026-06-13T13:40:30.000Z",
+                "message": {"role": "user", "content": "hello"}
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "skill-state-1",
+                "parentUuid": "u1",
+                "sessionId": session_id,
+                "timestamp": "2026-06-13T13:40:30.250Z",
+                "attachment": {
+                    "type": "invoked_skills",
+                    "skills": [{"name": "review", "path": "/skills/review", "content": "Use review rules."}]
+                }
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "skill-listing-1",
+                "parentUuid": "skill-state-1",
+                "sessionId": session_id,
+                "timestamp": "2026-06-13T13:40:30.500Z",
+                "attachment": {"type": "skill_listing", "content": "review"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "skill-listing-1",
+                "sessionId": session_id,
+                "timestamp": "2026-06-13T13:40:31.000Z",
+                "message": {"id": "msg-1", "role": "assistant", "content": [{"type": "text", "text": "hi"}]}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "parentUuid": "a1",
+                "sessionId": session_id,
+                "timestamp": "2026-06-13T13:40:32.000Z",
+                "message": {"id": "msg-tools", "role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "src/lib.rs"}},
+                    {"type": "tool_use", "id": "toolu_write", "name": "Write", "input": {"file_path": "README.md", "content": "updated readme"}},
+                    {"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {"command": "FOO=bar sudo git status"}},
+                    {"type": "tool_use", "id": "toolu_todo", "name": "TodoWrite", "input": {"todos": [{"content": "restore task", "status": "pending", "activeForm": "Restoring task"}]}}
+                ]}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u-tools",
+                "parentUuid": "a2",
+                "sessionId": session_id,
+                "timestamp": "2026-06-13T13:40:33.000Z",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_read", "content": "     1→fn main() {}\n<system-reminder>ignore</system-reminder>     2\tprintln!();", "is_error": false},
+                    {"type": "tool_result", "tool_use_id": "toolu_write", "content": "ok", "is_error": false},
+                    {"type": "tool_result", "tool_use_id": "toolu_bash", "content": "git status", "is_error": false},
+                    {"type": "tool_result", "tool_use_id": "toolu_todo", "content": "ok", "is_error": false}
+                ]}
+            }),
+            json!({
+                "type": "file-history-snapshot",
+                "messageId": "u1",
+                "snapshot": {"messageId": "file-state", "paths": ["old.rs"]}
+            }),
+            json!({
+                "type": "file-history-snapshot",
+                "messageId": "a1",
+                "isSnapshotUpdate": true,
+                "snapshot": {"messageId": "file-state", "paths": ["new.rs"]}
+            }),
+            json!({
+                "type": "attribution-snapshot",
+                "messageId": "attr-1",
+                "snapshot": {"entries": [{"path": "src/lib.rs", "author": "dev"}]}
+            }),
+            json!({
+                "type": "attribution-snapshot",
+                "messageId": "attr-1",
+                "snapshot": {"entries": [{"path": "src/lib.rs", "author": "dev-latest"}]}
+            }),
+            json!({
+                "type": "content-replacement",
+                "sessionId": session_id,
+                "replacements": [{"toolUseId": "toolu_1", "path": "big.txt"}]
+            }),
+            json!({
+                "type": "marble-origami-commit",
+                "sessionId": "other-session",
+                "commit": "ignored"
+            }),
+            json!({
+                "type": "marble-origami-commit",
+                "sessionId": session_id,
+                "commit": "kept"
+            }),
+            json!({
+                "type": "marble-origami-snapshot",
+                "sessionId": session_id,
+                "snapshot": {"state": "current"}
+            }),
+            json!({"type": "custom-title", "sessionId": session_id, "customTitle": "Saved title"}),
+            json!({"type": "tag", "sessionId": session_id, "tag": "work"}),
+            json!({"type": "agent-name", "sessionId": session_id, "agentName": "ReviewBot"}),
+            json!({"type": "agent-color", "sessionId": session_id, "agentColor": "blue"}),
+            json!({"type": "agent-setting", "sessionId": session_id, "agentSetting": "reviewer"}),
+            json!({"type": "mode", "sessionId": session_id, "mode": "normal"}),
+            json!({"type": "worktree-state", "sessionId": session_id, "worktreeSession": {"worktreePath": "/repo-wt", "originalCwd": "/repo"}}),
+            json!({"type": "pr-link", "sessionId": session_id, "prNumber": 42, "prUrl": "https://example.test/pr/42", "prRepository": "repo"}),
+        ];
+        let contents = entries
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{contents}\n")).unwrap();
+
+        let loaded =
+            load_conversation_for_resume(Some(ResumeSource::Log(listed(&path, session_id))), None)
+                .unwrap();
+        // getLastSessionLog -> convertToLogOption deliberately omits the
+        // richer loadFullLog fields; preserve its first-message fields too.
+        let direct = load_conversation_for_resume(
+            Some(ResumeSource::SessionId(session_id.to_string())),
+            None,
+        )
+        .unwrap();
+        assert_eq!(direct.project_path.as_deref(), Some("/transcript-project"));
+        assert_eq!(direct.agent_name.as_deref(), Some("TranscriptAgent"));
+        assert_eq!(direct.agent_color, None);
+        assert_eq!(direct.mode, None);
+        assert_eq!(direct.pr_number, None);
+        assert_eq!(direct.pr_url, None);
+        assert_eq!(direct.pr_repository, None);
+        assert_eq!(direct.agent_setting.as_deref(), Some("reviewer"));
+        assert_eq!(direct.custom_title.as_deref(), Some("Saved title"));
+        assert_eq!(direct.tag.as_deref(), Some("work"));
+        assert_eq!(direct.worktree_session, loaded.worktree_session);
+        // Absence remains absent even when the index and standalone metadata
+        // contain values; it is not a request for fallback to those values.
+        let mut without_first_fields = entries.clone();
+        without_first_fields[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("cwd");
+        without_first_fields[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("agentName");
+        without_first_fields.extend([
+            json!({"type":"agent-setting","sessionId":"requested-id","agentSetting":"requested-agent"}),
+            json!({"type":"content-replacement","sessionId":"requested-id","replacements":[{"toolUseId":"requested-tool","path":"requested.txt"}]}),
+            json!({"type":"worktree-state","sessionId":"requested-id","worktreeSession":{"worktreePath":"/requested-wt"}}),
+            json!({"type":"marble-origami-commit","sessionId":"requested-id","commit":"requested-commit"}),
+            json!({"type":"marble-origami-snapshot","sessionId":"requested-id","snapshot":{"state":"requested"}}),
+        ]);
+        std::fs::write(
+            &path,
+            without_first_fields
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        std::fs::copy(&path, fixture_dir.join("requested-id.jsonl")).unwrap();
+        let absent = load_conversation_for_resume(
+            Some(ResumeSource::SessionId("requested-id".to_string())),
+            None,
+        )
+        .unwrap();
+        assert_eq!(absent.project_path, None);
+        assert_eq!(absent.agent_name, None);
+        assert_eq!(absent.session_id.as_deref(), Some("requested-id"));
+        assert_eq!(absent.agent_setting.as_deref(), Some("requested-agent"));
+        assert_eq!(
+            absent.content_replacements[0]["toolUseId"],
+            "requested-tool"
+        );
+        assert_eq!(
+            absent.worktree_session.as_ref().unwrap()["worktreePath"],
+            "/requested-wt"
+        );
+        assert_eq!(absent.context_collapse_commits.len(), 1);
+        assert_eq!(
+            absent.context_collapse_commits[0]["commit"],
+            "requested-commit"
+        );
+        assert_eq!(
+            absent.context_collapse_snapshot.as_ref().unwrap()["sessionId"],
+            "requested-id"
+        );
+        assert_eq!(absent.custom_title.as_deref(), Some("Saved title"));
+        assert_eq!(absent.tag.as_deref(), Some("work"));
+        let _ = std::fs::remove_file(&path);
+        let metadata = loaded;
+
+        assert_eq!(metadata.session_id.as_deref(), Some(session_id));
+        assert_eq!(metadata.file_history_snapshots.len(), 1);
+        assert_eq!(
+            metadata.file_history_snapshots[0]
+                .get("paths")
+                .and_then(|value| value.as_array())
+                .and_then(|paths| paths.first())
+                .and_then(|value| value.as_str()),
+            Some("new.rs")
+        );
+        assert_eq!(metadata.attribution_snapshots.len(), 1);
+        assert_eq!(
+            metadata.attribution_snapshots[0]
+                .get("messageId")
+                .and_then(|value| value.as_str()),
+            Some("attr-1")
+        );
+        assert_eq!(
+            metadata.attribution_snapshots[0]
+                .pointer("/snapshot/entries/0/author")
+                .and_then(|value| value.as_str()),
+            Some("dev-latest")
+        );
+        assert_eq!(metadata.content_replacements.len(), 1);
+        assert_eq!(
+            metadata.content_replacements[0]
+                .get("toolUseId")
+                .and_then(|value| value.as_str()),
+            Some("toolu_1")
+        );
+        assert_eq!(metadata.context_collapse_commits.len(), 1);
+        assert_eq!(
+            metadata.context_collapse_commits[0]
+                .get("commit")
+                .and_then(|value| value.as_str()),
+            Some("kept")
+        );
+        assert!(metadata.context_collapse_snapshot.is_some());
+        // `restoreSkillStateFromMessages` ran during the load.
+        assert!(crate::utils::attachments::is_skill_listing_suppressed_for_test());
+        assert!(
+            crate::bootstrap::state::get_invoked_skills_for_agent(None)
+                .iter()
+                .any(|skill| skill.skill_name == "review" && skill.skill_path == "/skills/review")
+        );
+        // The read-file state and the bash tools are restored when the REPL
+        // mounts, the todos by `restoreSessionStateFromLog`; not by the loader.
+        assert!(metadata.read_file_state.is_empty());
+        assert!(metadata.bash_tools.is_empty());
+        assert!(metadata.todos.is_empty());
+        assert_eq!(metadata.custom_title.as_deref(), Some("Saved title"));
+        assert_eq!(metadata.tag.as_deref(), Some("work"));
+        assert_eq!(metadata.agent_name.as_deref(), Some("ReviewBot"));
+        assert_eq!(metadata.agent_color.as_deref(), Some("blue"));
+        assert_eq!(metadata.agent_setting.as_deref(), Some("reviewer"));
+        assert_eq!(metadata.mode.as_deref(), Some("normal"));
+        assert!(metadata.worktree_session.is_some());
+        assert_eq!(metadata.pr_number, Some(42));
+        assert_eq!(
+            metadata.pr_url.as_deref(),
+            Some("https://example.test/pr/42")
+        );
+        assert_eq!(metadata.pr_repository.as_deref(), Some("repo"));
+        assert_eq!(
+            metadata.full_path.as_deref(),
+            Some(path.to_string_lossy().as_ref())
+        );
+    }
+
+    /// CC `--continue` (`conversationRecovery.ts:487-512` → `loadMessageLogs`,
+    /// `sessionStorage.ts:2560-2561`) lists only the original cwd's project
+    /// directory: a newer session from another worktree of the same repository
+    /// is not continued. Interactive and print `-c` both load through here.
+    #[test]
+    fn continue_reads_only_the_original_cwd_project_dir_like_official() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let root = std::env::temp_dir().join(format!("resume-continue-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let main = root.join("main");
+        let worktree = root.join("wt");
+        std::fs::create_dir_all(&main).unwrap();
+        // Keep the host's git configuration, hooks and repository variables out.
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&main)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "init"]);
+        git(&[
+            "worktree",
+            "add",
+            "--quiet",
+            worktree.to_str().unwrap(),
+            "-b",
+            "wt",
+        ]);
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
+        let _project = PinnedProjectDir::at(&main);
+
+        let write = |project: &std::path::Path, id: &str, seconds: u64| {
+            let path =
+                crate::utils::session_storage::get_session_file_path(project.to_str().unwrap(), id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let row = json!({"type":"user","uuid":format!("{id}-user"),"parentUuid":null,
+                "sessionId":id,"cwd":project,"timestamp":"2026-10-29T01:00:00Z",
+                "message":{"role":"user","content":"continue me"}});
+            std::fs::write(&path, format!("{row}\n")).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+                )
+                .unwrap();
+        };
+        let own = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        write(&main, &own, 1_700_000_000);
+        write(&worktree, &other, 1_800_000_000);
+
+        let main_path = main.to_str().unwrap();
+        // The same-repo listing the picker uses (`loadSameRepoMessageLogs`)
+        // does see the other worktree's newer session.
+        let same_repo = crate::utils::session_storage::load_same_repo_message_logs(
+            &crate::utils::get_worktree_paths::get_worktree_paths(main_path),
+        )
+        .first()
+        .and_then(|log| log.session_id.clone());
+        let continued = load_conversation_for_resume(None, None).and_then(|r| r.session_id);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(same_repo.as_deref(), Some(other.as_str()));
+        assert_eq!(continued, Some(own));
+    }
+
+    /// `conversationRecovery.ts:540-562`: the plan is recovered from
+    /// `log.messages` before `deserializeMessages` filters the unresolved
+    /// ExitPlanMode tool_use out of the resumed conversation.
+    #[test]
+    fn resume_preserves_original_plan_messages_before_deserialization_matches_official() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let root = std::env::temp_dir().join(format!("resume-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _project = PinnedProjectDir::at(&root);
+        let _remote = EnvVarGuard::set("CLAUDE_CODE_ENVIRONMENT_KIND", "byoc");
+        let _simple = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "1");
+        struct Restore(String, Option<std::path::PathBuf>, std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::bootstrap::state::switch_session(self.0.clone(), self.1.clone());
+                crate::utils::plans::clear_plans_directory_cache();
+                let _ = std::fs::remove_dir_all(&self.2);
+            }
+        }
+        let _restore = Restore(
+            crate::bootstrap::state::get_session_id(),
+            crate::bootstrap::state::get_session_project_dir(),
+            root.clone(),
+        );
+        crate::bootstrap::state::switch_session(uuid::Uuid::new_v4().to_string(), None);
+        crate::utils::plans::clear_plans_directory_cache();
+        let id = uuid::Uuid::new_v4().to_string();
+        let path =
+            crate::utils::session_storage::get_session_file_path(root.to_str().unwrap(), &id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let entries = [
+            json!({"type":"user","uuid":"u","sessionId":id,"slug":"interrupted-plan",
+                "cwd":root,"parentUuid":null,"timestamp":"2026-09-12T01:00:00Z",
+                "message":{"role":"user","content":"plan"}}),
+            json!({"type":"assistant","uuid":"a","sessionId":id,"slug":"interrupted-plan",
+                "cwd":root,"parentUuid":"u","timestamp":"2026-09-12T01:00:01Z",
+                "message":{"role":"assistant","content":[{"type":"tool_use","id":"pending",
+                    "name":"ExitPlanMode","input":{"plan":"must survive interrupted permission"}}]}}),
+        ];
+        std::fs::write(
+            path,
+            entries
+                .iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let plan_path = root.join("plans/interrupted-plan.md");
+        assert!(!plan_path.exists());
+        let loaded =
+            load_conversation_for_resume(Some(ResumeSource::SessionId(id.clone())), None).unwrap();
+        assert!(!loaded.entries.iter().any(|row| row["uuid"] == "a"));
+        assert_eq!(
+            std::fs::read_to_string(plan_path).unwrap(),
+            "must survive interrupted permission"
+        );
+        assert_eq!(
+            crate::utils::plans::get_plan_slug(Some(&id)),
+            "interrupted-plan"
+        );
+        crate::utils::plans::clear_plan_slug(Some(&id));
+    }
+
+    /// CC `loadFullLog` (`sessionStorage.ts:2982-2996`): with no
+    /// user/assistant leaf the listed lite log comes back as it is, so a
+    /// session holding only metadata (`/color red`, then exit) resumes with
+    /// the listing's title and no agent color, mode or worktree.
+    #[test]
+    fn load_full_log_without_a_leaf_keeps_only_the_listed_fields() {
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let id = "listed-session";
+        let path = write_rows(&[
+            json!({"type": "custom-title", "sessionId": id, "customTitle": "File title"}),
+            json!({"type": "agent-color", "sessionId": id, "agentColor": "red"}),
+            json!({"type": "mode", "sessionId": id, "mode": "coordinator"}),
+            json!({"type": "worktree-state", "sessionId": id,
+                "worktreeSession": {"worktreePath": "/wt", "originalCwd": "/repo"}}),
+            json!({"type": "content-replacement", "sessionId": id,
+                "replacements": [{"toolUseId": "t", "path": "p"}]}),
+            json!({"type": "system", "uuid": "s1", "parentUuid": null, "sessionId": id,
+                "subtype": "informational", "content": "note",
+                "timestamp": "2026-11-02T00:00:00.000Z"}),
+        ]);
+        let mut log = listed(&path, id);
+        log.custom_title = Some("Listed title".to_string());
+        log.tag = Some("listed-tag".to_string());
+
+        let load = |log: crate::types::logs::LogOption| {
+            load_conversation_for_resume(Some(ResumeSource::Log(log)), None).unwrap()
+        };
+        let loaded = load(log.clone());
+        let pathless = load(crate::types::logs::LogOption {
+            full_path: None,
+            ..log.clone()
+        });
+        std::fs::remove_file(&path).ok();
+
+        for loaded in [&loaded, &pathless] {
+            assert!(loaded.entries.is_empty());
+            assert_eq!(loaded.session_id.as_deref(), Some(id));
+            assert_eq!(loaded.custom_title.as_deref(), Some("Listed title"));
+            assert_eq!(loaded.tag.as_deref(), Some("listed-tag"));
+            assert_eq!(loaded.agent_color, None);
+            assert_eq!(loaded.mode, None);
+            assert_eq!(loaded.worktree_session, None);
+            assert!(loaded.content_replacements.is_empty());
+        }
+        assert_eq!(loaded.full_path, Some(path.display().to_string()));
+        assert_eq!(pathless.full_path, None);
+    }
+
+    /// CC `loadFullLog` (`sessionStorage.ts:3002-3050`): the session-scoped
+    /// maps are read by the leaf's session ID; a leaf without one keeps the
+    /// listed fields and drops the collapse state. The resumed ID is the
+    /// listed log's own (`getSessionIdFromLog`).
+    #[test]
+    fn load_full_log_reads_metadata_by_the_leaf_session_id() {
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let rows = |leaf_session: Option<&str>| {
+            let mut user = json!({"type": "user", "uuid": "u1", "parentUuid": null,
+                "timestamp": "2026-11-02T00:00:00.000Z",
+                "message": {"role": "user", "content": "hello"}});
+            if let Some(session) = leaf_session {
+                user["sessionId"] = json!(session);
+            }
+            vec![
+                user,
+                json!({"type": "custom-title", "sessionId": "leaf", "customTitle": "Leaf title"}),
+                json!({"type": "agent-color", "sessionId": "leaf", "agentColor": "blue"}),
+                json!({"type": "marble-origami-commit", "sessionId": "leaf", "commit": "c"}),
+            ]
+        };
+        let load = |log: &crate::types::logs::LogOption| {
+            load_conversation_for_resume(Some(ResumeSource::Log(log.clone())), None).unwrap()
+        };
+        let mut log = listed(&write_rows(&rows(Some("leaf"))), "listed");
+        log.custom_title = Some("Listed title".to_string());
+        let by_leaf = load(&log);
+        std::fs::remove_file(log.full_path.as_ref().unwrap()).ok();
+        log.full_path = Some(write_rows(&rows(None)));
+        let no_leaf_session = load(&log);
+        std::fs::remove_file(log.full_path.as_ref().unwrap()).ok();
+
+        assert!(!by_leaf.entries.is_empty());
+        assert_eq!(by_leaf.session_id.as_deref(), Some("listed"));
+        assert_eq!(by_leaf.custom_title.as_deref(), Some("Leaf title"));
+        assert_eq!(by_leaf.agent_color.as_deref(), Some("blue"));
+        assert_eq!(by_leaf.context_collapse_commits.len(), 1);
+
+        assert!(!no_leaf_session.entries.is_empty());
+        assert_eq!(
+            no_leaf_session.custom_title.as_deref(),
+            Some("Listed title")
+        );
+        assert_eq!(no_leaf_session.agent_color, None);
+        assert!(no_leaf_session.context_collapse_commits.is_empty());
     }
 
     #[test]

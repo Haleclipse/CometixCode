@@ -670,6 +670,10 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     .await?;
     let mut prior_history = Vec::new();
     let mut persist_full_history = false;
+    // A resumed conversation, as `loadInitialMessages` loaded it.
+    let resumed = resume_seed
+        .as_ref()
+        .is_some_and(|seed| seed.processed.is_some());
     if let Some(seed) = resume_seed {
         prior_history = seed.history;
         persist_full_history = seed.persist_full_history;
@@ -737,27 +741,28 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     for seed in &overrides.read_state_seeds {
         context.read_file_state.set_entry(seed.clone());
     }
-    let mut prior_persist_start = prior_history.len();
+    let prior_persist_start = prior_history.len();
     if run_session_start_hooks {
-        let source = if prior_history.is_empty() {
-            "startup"
-        } else {
-            "resume"
-        };
-        let hook_messages = crate::utils::session_start::process_session_start_hooks_async(
-            source,
-            Some(&crate::bootstrap::state::get_session_id()),
-            initial_state.agent.as_deref(),
-            context.main_loop_model.as_deref(),
-        )
-        .await;
-        if !hook_messages.is_empty() {
-            prior_persist_start = prior_history.len();
-            let (model_messages, _) =
-                crate::utils::session_start::project_hook_result_messages(&hook_messages);
-            prior_history.extend(model_messages);
-            context.messages = prior_history.clone();
+        // CC runs SessionStart in `loadInitialMessages`, never in the
+        // QueryEngine. A resumed conversation's 'resume' hooks ran in
+        // `loadConversationForResume` and their messages are in the seed;
+        // otherwise 'startup' runs with no agent type and no model
+        // (`print.ts:5193-5196`, `main.tsx:3674-3677`), here at the first
+        // submit.
+        if !resumed {
+            let hook_messages = crate::utils::session_start::process_session_start_hooks_async(
+                "startup", None, None, None,
+            )
+            .await;
+            if !hook_messages.is_empty() {
+                let (model_messages, _) =
+                    crate::utils::session_start::project_hook_result_messages(&hook_messages);
+                prior_history.extend(model_messages);
+                context.messages = prior_history.clone();
+            }
         }
+        // `takeInitialUserMessage()` once after `loadInitialMessages`
+        // (`print.ts:697-705`), whichever hooks set it.
         if let Some(initial_user_message) = crate::utils::session_start::take_initial_user_message()
         {
             prompt = format!("{initial_user_message}\n{prompt}");
