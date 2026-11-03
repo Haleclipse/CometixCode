@@ -583,8 +583,9 @@ fn render_system(
         }
         .into_any(),
         // CC Message.tsx:228-237: local_command system rows render through
-        // UserTextMessage (same tag dispatch as user text) and never enter
-        // model history.
+        // UserTextMessage (same tag dispatch as user text). They are history
+        // entries; normalizeMessagesForAPI sends them to the model as user
+        // text (`messages.ts:2059-2093`).
         SystemMessage::LocalCommand { content, .. } => element! {
             UserTextMessage(
                 content: content.clone(),

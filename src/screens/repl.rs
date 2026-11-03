@@ -2772,40 +2772,6 @@ fn model_visible_local_command_invocation_result_messages(
     ]
 }
 
-fn explicit_local_model_messages(messages: &[RenderableMessage]) -> Vec<Message> {
-    // Extract the explicit user rows of the compact command's prefix. This
-    // does not decide API visibility: local_command system entries enter the
-    // shared typed history and normalizeMessagesForAPI converts them to User.
-    messages
-        .iter()
-        .filter_map(|message| match &message.kind {
-            RenderableMessageKind::User {
-                message: user_message,
-            } => match user_message.first_content_block() {
-                Some(crate::types::message::UserContent::Text(content)) => {
-                    Some(Message::User(crate::types::message::UserMessage {
-                        // Model projection of this row: reuse the row uuid.
-                        uuid: message.uuid.clone(),
-                        timestamp: chrono::Utc::now(),
-                        content: vec![crate::types::message::UserContent::Text(content.clone())],
-                        is_compact_summary: false,
-                        plan_content: None,
-                        image_paste_ids: None,
-                        is_visible_in_transcript_only: false,
-                        mcp_meta: None,
-                        source_tool_assistant_uuid: None,
-                        permission_mode: None,
-                        origin: None,
-                        summarize_metadata: None,
-                    }))
-                }
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
-}
-
 fn append_model_visible_local_command_result(
     history_state: &mut State<Arc<Vec<HistoryEntry>>>,
     invocation: &SlashCommandInvocation,
@@ -4657,16 +4623,18 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             ide_selection.set(Some(selection));
         }
     });
+    // `/compact` is a `type: 'local'` command: the command row is built at
+    // dispatch (`processSlashCommand.tsx:862`), the rest here.
     let compact_processing_channel = hooks.use_const(|| {
         std::sync::Arc::new(async_channel::unbounded::<(
-            SlashCommandInvocation,
+            crate::types::message::UserMessage,
             Result<crate::commands::compact::compact::CompactCommandResult, String>,
         )>())
     });
     let compact_processing_tx = compact_processing_channel.0.clone();
     let compact_processing_rx = compact_processing_channel.1.clone();
     hooks.use_future(async move {
-        while let Ok((invocation, result)) = compact_processing_rx.recv().await {
+        while let Ok((user_message, result)) = compact_processing_rx.recv().await {
             match result {
                 Ok(command_result) => {
                     let crate::commands::compact::compact::CompactCommandResult {
@@ -4677,11 +4645,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     restored.read_file_state = result.rebuilt_read_file_state.clone();
                     resume_restore_stores.set(restored);
                     loaded_nested_memory_paths.set(std::collections::HashSet::new());
-                    let rows = model_visible_local_command_invocation_result_messages(
-                        &invocation,
-                        &output,
-                    );
-                    let command_messages = explicit_local_model_messages(&rows);
+                    // CC `processSlashCommand.tsx:885-918`: the command's
+                    // messages are kept after the summary.
+                    let command_messages =
+                        crate::utils::process_user_input::process_slash_command::compact_slash_command_messages(
+                            user_message,
+                            &output,
+                        );
                     result
                         .messages_to_keep
                         .get_or_insert_with(Vec::new)
@@ -4713,15 +4683,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // change and stale memoized rows remount.
                     conversation_id += 1;
                 }
+                // What `compact.ts` threw (`commands::compact::compact::call`
+                // maps it), through the local catch's `String(e)` (`:935-946`).
                 Err(error) => {
-                    append_local_command_invocation_result(
+                    append_history_rows(
                         &mut history_state,
-                        &LocalCommandInvocation {
-                            slash_command: invocation,
-                            dismiss_result: None,
-                        },
-                        &format!("Error during compaction: {error}"),
-                        true,
+                        crate::utils::process_user_input::process_slash_command::local_text_command_result(
+                            user_message,
+                            Err(format!("Error: {error}")),
+                        )
+                        .messages,
                     );
                 }
             }
@@ -4758,24 +4729,24 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             user_input_on_processing.set(None);
         }
     });
+    // `/keybindings` is a `type: 'local'` command: the command row is built at
+    // dispatch, its text result (`processSlashCommand.tsx:924-946`) here.
     let keybindings_processing_channel = hooks.use_const(|| {
         std::sync::Arc::new(async_channel::unbounded::<(
-            SlashCommandInvocation,
+            crate::types::message::UserMessage,
             Result<crate::commands::keybindings::keybindings::KeybindingsFileResult, String>,
         )>())
     });
     let keybindings_processing_tx = keybindings_processing_channel.0.clone();
     let keybindings_processing_rx = keybindings_processing_channel.1.clone();
     hooks.use_future(async move {
-        while let Ok((invocation, prepared)) = keybindings_processing_rx.recv().await {
-            let (output, is_error) = match prepared {
-                Ok(crate::commands::keybindings::keybindings::KeybindingsFileResult::Disabled) => (
-                    crate::commands::keybindings::keybindings::DISABLED_MESSAGE.to_string(),
-                    false,
-                ),
-                Ok(crate::commands::keybindings::keybindings::KeybindingsFileResult::WriteDisabled { path }) => (
+        while let Ok((user_message, prepared)) = keybindings_processing_rx.recv().await {
+            let output = match prepared {
+                Ok(crate::commands::keybindings::keybindings::KeybindingsFileResult::Disabled) => {
+                    Ok(crate::commands::keybindings::keybindings::DISABLED_MESSAGE.to_string())
+                }
+                Ok(crate::commands::keybindings::keybindings::KeybindingsFileResult::WriteDisabled { path }) => Err(
                     crate::commands::keybindings::keybindings::write_disabled_message(&path),
-                    true,
                 ),
                 Ok(crate::commands::keybindings::keybindings::KeybindingsFileResult::Ready {
                     path,
@@ -4790,25 +4761,23 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // (loadUserBindings.ts:424-437); the new bindings and
                     // their warnings land there, not in this REPL body.
                     crate::keybindings::load_user_bindings::reload_keybindings_and_notify();
-                    (
-                        crate::commands::keybindings::keybindings::editor_result_message(
-                            &path,
-                            file_exists,
-                            editor_result.error.as_deref(),
-                        ),
-                        false,
-                    )
+                    Ok(crate::commands::keybindings::keybindings::editor_result_message(
+                        &path,
+                        file_exists,
+                        editor_result.error.as_deref(),
+                    ))
                 }
-                Err(error) => (error, true),
+                // `keybindings.ts` rethrows a non-EEXIST mkdir/write error,
+                // which the local catch turns into `String(e)`.
+                Err(error) => Err(format!("Error: {error}")),
             };
-            append_local_command_invocation_result(
+            append_history_rows(
                 &mut history_state,
-                &LocalCommandInvocation {
-                    slash_command: invocation,
-                    dismiss_result: None,
-                },
-                &output,
-                is_error,
+                crate::utils::process_user_input::process_slash_command::local_text_command_result(
+                    user_message,
+                    output,
+                )
+                .messages,
             );
             user_input_on_processing.set(None);
         }
@@ -6612,7 +6581,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 }
                 let query_params = result.query_params.clone();
 
-                if matches!(local_action, Some(SlashCommandAction::ClearConversation)) {
+                if let Some(SlashCommandAction::ClearConversation { user_message }) =
+                    local_action.clone()
+                {
                     // Official `/clear` first clears conversation state, then emits the
                     // local command transcript rows.
                     pending_responses.set(Vec::new());
@@ -6636,13 +6607,23 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // `setMessages(old => [...old, ...newMessages])`) — so the
                     // new conversation is the SessionStart('clear') messages,
                     // then the command rows. The transcript chain follows that
-                    // order, which keeps the hook rows on it.
+                    // order, which keeps the hook rows on it. The caveat and
+                    // the stdout row are built once `call` returns (`:924-934`,
+                    // `:672-681`), after the hooks.
                     let mut cleared_entries = clear_outcome
                         .session_start_messages
                         .into_iter()
                         .map(|message| HistoryEntry::Message(Message::Attachment(message)))
                         .collect::<Vec<_>>();
-                    cleared_entries.extend(result.messages.into_iter().map(history_entry_from_row));
+                    cleared_entries.extend(
+                        crate::utils::process_user_input::process_slash_command::local_text_command_result(
+                            user_message,
+                            Ok(String::new()),
+                        )
+                        .messages
+                        .into_iter()
+                        .map(history_entry_from_row),
+                    );
                     history_state.set(Arc::new(cleared_entries));
                     content_replacement_state
                         .set(crate::utils::tool_result_storage::ContentReplacementState::new());
@@ -6878,7 +6859,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     Some(SlashCommandAction::CompactConversation {
                         custom_instructions,
                         context,
-                        invocation,
+                        user_message,
+                        ..
                     }) => {
                         let context = Arc::unwrap_or_clone(context);
                         let messages = context.messages.clone();
@@ -6890,7 +6872,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         response_length_ref_for_submit.set(0);
                         let sender = compact_processing_tx_for_submit.clone();
                         let worker_sender = sender.clone();
-                        let worker_invocation = invocation.clone();
+                        let worker_user_message = user_message.clone();
                         let spawn_result = std::thread::Builder::new()
                             .name("cometix-compact".to_string())
                             .stack_size(8 * 1024 * 1024)
@@ -6951,21 +6933,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                         &custom_instructions,
                                     )
                                     .await
-                                    .map_err(|error| {
-                                        if context.abort_controller.is_aborted() {
-                                            "Compaction canceled.".to_string()
-                                        } else {
-                                            error
-                                        }
-                                    })
                                 }),
                                 Err(error) => Err(format!("Failed to start compact runtime: {error}")),
                             };
-                            let _ = worker_sender.send_blocking((worker_invocation, result));
+                            let _ = worker_sender.send_blocking((worker_user_message, result));
                         });
                         if let Err(error) = spawn_result {
                             let _ = sender.send_blocking((
-                                invocation,
+                                user_message,
                                 Err(format!("Failed to start compact worker: {error}")),
                             ));
                         }
@@ -6984,15 +6959,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             let _ = sender.send_blocking((invocation, result));
                         });
                     }
-                    Some(SlashCommandAction::EditKeybindings { invocation }) => {
+                    Some(SlashCommandAction::EditKeybindings { user_message, .. }) => {
                         let sender = keybindings_processing_tx_for_submit.clone();
                         std::thread::spawn(move || {
                             let result =
                                 crate::commands::keybindings::keybindings::prepare_keybindings_file();
-                            let _ = sender.send_blocking((invocation, result));
+                            let _ = sender.send_blocking((user_message, result));
                         });
                     }
-                    Some(SlashCommandAction::ClearConversation) => {
+                    Some(SlashCommandAction::ClearConversation { .. }) => {
                         let current = active_local_command_ui.read().clone();
                         active_local_command_ui.set(clear_local_command_ui(current));
                     }
@@ -7804,13 +7779,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // branch. `processUserInputBase` returns the action envelope;
                 // the REPL owns the stateful UI side effect, even when the
                 // command arrived through the queue rather than the keyboard.
-                let is_clear_conversation = matches!(
-                    result.local_action,
+                let clear_command_row = match &result.local_action {
                     Some(
-                        crate::utils::process_user_input::process_slash_command::SlashCommandAction::ClearConversation,
-                    )
-                );
-                if is_clear_conversation {
+                        crate::utils::process_user_input::process_slash_command::SlashCommandAction::ClearConversation {
+                            user_message,
+                        },
+                    ) => Some(user_message.clone()),
+                    _ => None,
+                };
+                let is_clear_conversation = clear_command_row.is_some();
+                if let Some(user_message) = clear_command_row {
                     // Keep `/clear`'s owner and ordering identical to the
                     // direct submit path: clear the one history projection,
                     // restore stores, pending responses, and session state;
@@ -7827,18 +7805,21 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     let clear_outcome =
                         crate::commands::clear::clear_conversation(&app_store_for_cron);
                     // The SessionStart('clear') messages, then the command
-                    // rows (`conversation.ts:245-250`), as on the direct path.
+                    // rows built now (`conversation.ts:245-250`, `:924-934`),
+                    // as on the direct path.
                     let mut cleared_entries = clear_outcome
                         .session_start_messages
                         .into_iter()
                         .map(|message| HistoryEntry::Message(Message::Attachment(message)))
                         .collect::<Vec<_>>();
                     cleared_entries.extend(
-                        result
-                            .messages
-                            .clone()
-                            .into_iter()
-                            .map(history_entry_from_row),
+                        crate::utils::process_user_input::process_slash_command::local_text_command_result(
+                            user_message,
+                            Ok(String::new()),
+                        )
+                        .messages
+                        .into_iter()
+                        .map(history_entry_from_row),
                     );
                     history_state.set(Arc::new(cleared_entries));
                     content_replacement_state
@@ -7998,7 +7979,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     Some(SlashCommandAction::CompactConversation {
                         custom_instructions,
                         context,
-                        invocation,
+                        user_message,
+                        ..
                     }) => {
                         let context = Arc::unwrap_or_clone(context);
                         let messages = context.messages.clone();
@@ -8010,7 +7992,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         response_length_ref.set(0);
                         let sender = compact_processing_tx_for_cron.clone();
                         let worker_sender = sender.clone();
-                        let worker_invocation = invocation.clone();
+                        let worker_user_message = user_message.clone();
                         let spawn_result = std::thread::Builder::new()
                             .name("cometix-compact".to_string())
                             .stack_size(8 * 1024 * 1024)
@@ -8066,23 +8048,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                             &custom_instructions,
                                         )
                                         .await
-                                        .map_err(|error| {
-                                            if context.abort_controller.is_aborted() {
-                                                "Compaction canceled".to_string()
-                                            } else {
-                                                error
-                                            }
-                                        })
                                     }),
                                     Err(error) => Err(format!(
                                         "Failed to start compact runtime: {error}"
                                     )),
                                 };
-                                let _ = worker_sender.send_blocking((worker_invocation, result));
+                                let _ = worker_sender.send_blocking((worker_user_message, result));
                             });
                         if let Err(error) = spawn_result {
                             let _ = sender.send_blocking((
-                                invocation,
+                                user_message,
                                 Err(format!("Failed to start compact worker: {error}")),
                             ));
                         }
@@ -8094,11 +8069,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             let _ = sender.send_blocking((invocation, result));
                         });
                     }
-                    Some(SlashCommandAction::EditKeybindings { invocation }) => {
+                    Some(SlashCommandAction::EditKeybindings { user_message, .. }) => {
                         let sender = keybindings_processing_tx_for_cron.clone();
                         std::thread::spawn(move || {
                             let result = crate::commands::keybindings::keybindings::prepare_keybindings_file();
-                            let _ = sender.send_blocking((invocation, result));
+                            let _ = sender.send_blocking((user_message, result));
                         });
                     }
                     Some(SlashCommandAction::ApplyPlanMode { .. }) => {
@@ -8110,7 +8085,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // carry `if !is_clear_conversation`, which every `/clear`
                     // fails, so a queued `/clear` never ran it.
                     Some(
-                        crate::utils::process_user_input::process_slash_command::SlashCommandAction::ClearConversation,
+                        crate::utils::process_user_input::process_slash_command::SlashCommandAction::ClearConversation { .. },
                     ) => {
                         let current = active_local_command_ui.read().clone();
                         active_local_command_ui.set(clear_local_command_ui(current));
@@ -13020,6 +12995,36 @@ mod tests {
             "{written:?}"
         );
         assert_cleared_transcript_opens_with_the_hook_rows(&written);
+        // The caveat and the stdout row are built once `call` returns, after
+        // the hooks (`:924-934`, `:672-681`), so `--resume <id>`'s
+        // latest-timestamp pick (`getLastSessionLog`, `findLatestMessage`)
+        // can land past the hook rows, as in CC. Built before them, both
+        // were older than every hook row and the pick was a hook row.
+        let time = |row: &serde_json::Value| {
+            chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str().unwrap()).unwrap()
+        };
+        let latest_hook = written
+            .iter()
+            .filter(|row| row["type"] == "attachment")
+            .map(time)
+            .max()
+            .expect("a hook row");
+        let caveat = written
+            .iter()
+            .find(|row| {
+                row["isMeta"] == true
+                    && row.to_string().contains(&format!(
+                        "<{}>",
+                        crate::constants::xml::LOCAL_COMMAND_CAVEAT_TAG
+                    ))
+            })
+            .expect("the caveat row");
+        let stdout = written
+            .iter()
+            .find(|row| row["subtype"] == "local_command")
+            .expect("the stdout row");
+        assert!(time(caveat) >= latest_hook, "{written:?}");
+        assert!(time(stdout) >= latest_hook, "{written:?}");
     }
 
     /// CC's order after `/clear` (`conversation.ts:245-250`, then
@@ -13047,6 +13052,14 @@ mod tests {
             assert_eq!(row["parentUuid"], parent, "{chain:?}");
             parent = row["uuid"].clone();
         }
+        // The stdout row is CC's `system/local_command`
+        // (`processSlashCommand.tsx:924-934`), last on the chain.
+        assert!(
+            chain.last().is_some_and(|row| row["type"] == "system"
+                && row["subtype"] == "local_command"
+                && row["content"] == "<local-command-stdout></local-command-stdout>"),
+            "{chain:?}"
+        );
     }
 
     /// The queued path (`/clear` submitted while a query runs, dispatched once
@@ -15935,7 +15948,6 @@ mod tests {
             "<blue>",
             &crate::utils::xml::escape_xml(output),
         );
-        assert!(explicit_local_model_messages(&messages).is_empty());
     }
 
     type PluginCompletionFactory =
@@ -16369,17 +16381,15 @@ mod tests {
     fn repl_compact_command_has_production_owner_and_reports_empty_history() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        // Waits for the error row with the restored prompt.
+        // Waits for the error row with the restored prompt. `compact.ts:48-50`
+        // throws "No messages to compact" outside its try, and the local catch
+        // shows `String(e)` (`processSlashCommand.tsx:935-946`).
         let canvases = run_repl_script(
             element!(ReplHarness).into_any(),
             vec![
                 script_step(&[], text_input_events("/compact")),
                 script_step(
-                    &[
-                        "/compact",
-                        "Error during compaction: No messages to compact",
-                        "❯",
-                    ],
+                    &["/compact", "Error: No messages to compact", "❯"],
                     Vec::new(),
                 ),
             ],
@@ -16388,8 +16398,12 @@ mod tests {
 
         assert!(text.contains("/compact"), "canvas=\n{text}");
         assert!(
-            text.contains("Error during compaction: No messages to compact"),
+            text.contains("Error: No messages to compact"),
             "canvas=\n{text}"
+        );
+        assert!(
+            !text.contains("Error during compaction"),
+            "CC wraps only the compaction's own failures; canvas=\n{text}"
         );
         assert!(
             text.contains("❯"),

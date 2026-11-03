@@ -43,6 +43,29 @@ pub fn build_display_text(
     format!("Compacted {}", details.join("\n"))
 }
 
+/// The message of what `call` throws when the compaction fails.
+///
+/// Maps to: CC `commands/compact/compact.ts:125-135` — the catch around the
+/// compaction: canceled when the signal is aborted, the two known messages
+/// as they are, anything else logged and wrapped as `Error during
+/// compaction: ${error}` (an `Error` stringifies as `Error: <message>`).
+/// "No messages to compact" is thrown before that try (`:48-50`).
+fn compaction_error_message(context: &crate::tool::ToolUseContext, error: String) -> String {
+    use crate::services::compact::compact::{
+        ERROR_MESSAGE_INCOMPLETE_RESPONSE, ERROR_MESSAGE_NOT_ENOUGH_MESSAGES,
+    };
+    if context.abort_controller.is_aborted() {
+        "Compaction canceled.".to_string()
+    } else if error == ERROR_MESSAGE_NOT_ENOUGH_MESSAGES
+        || error == ERROR_MESSAGE_INCOMPLETE_RESPONSE
+    {
+        error
+    } else {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(&error));
+        format!("Error during compaction: Error: {error}")
+    }
+}
+
 /// Maps to CC `commands/compact/compact.ts:40-127` `call(...)`, excluding the
 /// still-explicit SessionMemory/reactive alternatives. This is the traditional
 /// model-backed branch: boundary projection → microcompact → compact → cleanup.
@@ -82,7 +105,8 @@ where
         instructions,
         false,
     )
-    .await?;
+    .await
+    .map_err(|error| compaction_error_message(context, error))?;
 
     crate::services::compact::post_compact_cleanup::run_post_compact_cleanup(None);
     let shortcut = crate::keybindings::shortcut_format::get_shortcut_display(
@@ -105,6 +129,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CC `compact.ts:125-135`: aborted → canceled; the two known messages
+    /// as they are; anything else wrapped, with the `Error` stringified.
+    #[test]
+    fn compaction_errors_carry_cc_messages() {
+        use crate::services::compact::compact::{
+            ERROR_MESSAGE_INCOMPLETE_RESPONSE, ERROR_MESSAGE_NOT_ENOUGH_MESSAGES,
+        };
+        let context = crate::tool::ToolUseContext::default();
+        for known in [
+            ERROR_MESSAGE_NOT_ENOUGH_MESSAGES,
+            ERROR_MESSAGE_INCOMPLETE_RESPONSE,
+        ] {
+            assert_eq!(compaction_error_message(&context, known.to_string()), known);
+        }
+        assert_eq!(
+            compaction_error_message(&context, "boom".to_string()),
+            "Error during compaction: Error: boom"
+        );
+
+        let aborted = crate::tool::ToolUseContext::default();
+        aborted.abort_controller.abort();
+        assert_eq!(
+            compaction_error_message(&aborted, ERROR_MESSAGE_NOT_ENOUGH_MESSAGES.to_string()),
+            "Compaction canceled.",
+            "the abort is checked first"
+        );
+    }
 
     #[tokio::test]
     async fn call_rejects_empty_history_before_building_cache_context() {

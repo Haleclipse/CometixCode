@@ -196,15 +196,24 @@ pub enum SlashCommandAction {
         custom_instructions: String,
         context: std::sync::Arc<crate::tool::ToolUseContext>,
         invocation: SlashCommandInvocation,
+        /// CC `processSlashCommand.tsx:862`: the command row, built before
+        /// `call` and retained across it.
+        user_message: crate::types::message::UserMessage,
     },
     /// Creates/preserves keybindings.json, hands terminal ownership to the
     /// external editor, then reloads the live keybinding runtime off-frame.
     EditKeybindings {
         invocation: SlashCommandInvocation,
+        /// The command row, built before `call` (`:862`).
+        user_message: crate::types::message::UserMessage,
     },
-    /// REPL-owned, UI-only in-memory clear. Mirrors official `/clear` local
-    /// command without invoking sessionStorage writes or hook execution.
-    ClearConversation,
+    /// CC `commands/clear/clear.ts`: the REPL runs `clearConversation`
+    /// (`commands::clear::clear_conversation`), then builds the text result
+    /// rows around this command row (`:924-934`, caveat `:672-681`), so they
+    /// follow the SessionStart('clear') messages.
+    ClearConversation {
+        user_message: crate::types::message::UserMessage,
+    },
     Exit,
     /// Maps to: CC `commands/rewind/rewind.ts` — `context.openMessageSelector()`
     /// then `{type: 'skip'}` (no messages appended).
@@ -597,10 +606,13 @@ pub(crate) fn local_text_command_input(
     ))
 }
 
-/// Maps to: CC `processSlashCommand.tsx:859-947` local text result/catch.
-/// A3/A6: completion of a deferred local call retains its preceding blocks;
-/// unlike local-JSX display:'system', its input row remains a user message.
-pub(crate) fn local_text_command_result(
+/// Maps to: CC `processSlashCommand.tsx:924-946` — a `type: 'local'`
+/// command's text result (`<local-command-stdout>`) or thrown error
+/// (`<local-command-stderr>String(e)`): the command row, then a
+/// `createCommandInputMessage` system row ("use system message so it doesn't
+/// render as a user bubble"). No caveat: `process_slash_command_with_context`
+/// adds it on the way out (`:672-681`), as CC does after `call` returns.
+pub(crate) fn local_text_command_messages(
     user_message: crate::types::message::UserMessage,
     output: Result<String, String>,
 ) -> ProcessUserInputBaseResult {
@@ -608,7 +620,7 @@ pub(crate) fn local_text_command_result(
         Ok(output) => (crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG, output),
         Err(error) => (crate::constants::xml::LOCAL_COMMAND_STDERR_TAG, error),
     };
-    let mut result = ProcessUserInputBaseResult {
+    ProcessUserInputBaseResult {
         messages: vec![
             RenderableMessage {
                 uuid: user_message.uuid.clone(),
@@ -627,7 +639,45 @@ pub(crate) fn local_text_command_result(
         allowed_tools: None,
         local_action: None,
         query_source: QuerySource::Prompt,
-    };
+    }
+}
+
+/// CC `slashCommandMessages` for a `compact` result
+/// (`processSlashCommand.tsx:887-904`): the caveat, the command row and, when
+/// there is display text, its stdout as a user row timed 100 ms ahead ("--resume
+/// looks at latest timestamp message to determine which message to resume
+/// from"). They are kept after the summary (`messagesToKeep`), which is why
+/// the caveat is not left to `prepend_local_command_caveat` (`isCompactResult`).
+pub(crate) fn compact_slash_command_messages(
+    user_message: crate::types::message::UserMessage,
+    display_text: &str,
+) -> Vec<crate::types::message::Message> {
+    use crate::types::message::Message;
+    let mut messages = vec![
+        Message::User(crate::utils::messages::create_synthetic_user_caveat_message()),
+        Message::User(user_message),
+    ];
+    if !display_text.is_empty() {
+        let mut stdout = crate::utils::messages::create_user_message(format!(
+            "<{tag}>{display_text}</{tag}>",
+            tag = crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG
+        ));
+        stdout.timestamp = chrono::Utc::now() + chrono::Duration::milliseconds(100);
+        messages.push(Message::User(stdout));
+    }
+    messages
+}
+
+/// [`local_text_command_messages`] with the caveat CC prepends after `call`
+/// returns (`:672-681`), for a deferred `type: 'local'` command: its rows
+/// are built when it completes, past `process_slash_command_with_context`.
+/// A3/A6: the command row was built before the await and kept its preceding
+/// blocks.
+pub(crate) fn local_text_command_result(
+    user_message: crate::types::message::UserMessage,
+    output: Result<String, String>,
+) -> ProcessUserInputBaseResult {
+    let mut result = local_text_command_messages(user_message, output);
     prepend_local_command_caveat(&mut result);
     result
 }
@@ -845,10 +895,30 @@ pub(crate) fn call_resume(
     }
 }
 
+/// The command row of a `type: 'local'` command, built before `call`
+/// (CC `processSlashCommand.tsx:862`): `prepareUserContent({inputString,
+/// precedingInputBlocks})`. `precedingInputBlocks` only comes from array
+/// input (`processUserInput.ts:301-345`); the REPL submits a string, so it is
+/// empty, and the pasted images (`imageContentBlocks`) never reach this row.
+/// The port has no carrier for it, so the row is the text alone. Seam: the
+/// submitted turn's id stays on it, as on the other command rows here; CC's
+/// `createUserMessage` mints a fresh one.
+pub(crate) fn local_command_input_row(
+    command: &Command,
+    args: &str,
+    uuid: Option<String>,
+) -> crate::types::message::UserMessage {
+    let mut user_message = local_text_command_input(&invocation(command, args));
+    if let Some(uuid) = uuid {
+        user_message.uuid = uuid;
+    }
+    user_message
+}
+
 pub(crate) fn call_compact(
     command: &Command,
     args: &str,
-    _uuid: Option<String>,
+    uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
@@ -859,25 +929,29 @@ pub(crate) fn call_compact(
             custom_instructions: args.trim().to_string(),
             context: std::sync::Arc::new(context.clone()),
             invocation: invocation(command, args),
+            user_message: local_command_input_row(command, args, uuid),
         }),
         query_source: QuerySource::Prompt,
     }
 }
 
+/// Maps to: CC `commands/clear/clear.ts`. The rows come after the clear: the
+/// REPL runs `clearConversation` and then the text result.
 pub(crate) fn call_clear(
     command: &Command,
     args: &str,
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
-    local_command_result(
-        uuid,
-        commands::get_command_name(command),
-        args,
-        "",
-        false,
-        Some(SlashCommandAction::ClearConversation),
-    )
+    ProcessUserInputBaseResult {
+        messages: Vec::new(),
+        should_query: false,
+        allowed_tools: None,
+        local_action: Some(SlashCommandAction::ClearConversation {
+            user_message: local_command_input_row(command, args, uuid),
+        }),
+        query_source: QuerySource::Prompt,
+    }
 }
 
 pub(crate) fn call_version(
@@ -886,13 +960,9 @@ pub(crate) fn call_version(
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
-    local_command_result(
-        uuid,
-        commands::get_command_name(command),
-        args,
-        product::VERSION,
-        false,
-        None,
+    local_text_command_messages(
+        local_command_input_row(command, args, uuid),
+        Ok(product::VERSION.to_string()),
     )
 }
 
@@ -902,13 +972,9 @@ pub(crate) fn call_cost(
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
-    local_command_result(
-        uuid,
-        commands::get_command_name(command),
-        args,
-        format_cost_summary(),
-        false,
-        None,
+    local_text_command_messages(
+        local_command_input_row(command, args, uuid),
+        Ok(format_cost_summary()),
     )
 }
 
@@ -941,13 +1007,9 @@ pub(crate) fn call_context_noninteractive(
     context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
     let request = commands::context::ContextCommandRequest::new(context);
-    local_command_result(
-        uuid,
-        commands::get_command_name(command),
-        args,
-        commands::context::context_noninteractive::call(&request),
-        false,
-        None,
+    local_text_command_messages(
+        local_command_input_row(command, args, uuid),
+        Ok(commands::context::context_noninteractive::call(&request)),
     )
 }
 
@@ -1066,24 +1128,16 @@ pub(crate) fn call_vim(
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
-    match commands::vim::call() {
-        Ok(change) => local_command_result(
-            uuid,
-            commands::get_command_name(command),
-            args,
-            change.output,
-            false,
-            None,
-        ),
-        Err(error) => local_command_result(
-            uuid,
-            commands::get_command_name(command),
-            args,
-            format!("Failed to change editor mode: {error}"),
-            true,
-            None,
-        ),
-    }
+    // The command row before `call` (`:862`, `:872`).
+    let user_message = local_command_input_row(command, args, uuid);
+    // Seam: CC's `saveGlobalConfig` logs a failed write and returns
+    // (`utils/config.ts:810-835`), so `vim.ts` never throws; the port's
+    // `save_global_config` returns the error, which lands where CC's catch
+    // would put a thrown one (`:935-946`, `String(e)`).
+    let output = commands::vim::call()
+        .map(|change| change.output)
+        .map_err(|error| format!("Error: {error}"));
+    local_text_command_messages(user_message, output)
 }
 
 pub(crate) fn call_terminal_setup(
@@ -1477,7 +1531,11 @@ mod tests {
     /// (CC utils/messages.ts:598 shape). Returns it verbatim so tests pin the
     /// wire shape, tags included.
     fn local_output(result: &ProcessUserInputBaseResult) -> &str {
-        user_text(&rows_after_caveat(result)[1])
+        match &rows_after_caveat(result)[1].kind {
+            // A `type: 'local'` text result (`:924-946`).
+            RenderableMessageKind::System(SystemMessage::LocalCommand { content, .. }) => content,
+            _ => user_text(&rows_after_caveat(result)[1]),
+        }
     }
 
     /// Reads the row's Text block the way the renderer does
@@ -1967,24 +2025,135 @@ mod tests {
         assert!(warning_text(&result).contains("currently disabled"));
     }
 
+    /// `/clear` carries its command row out (CC builds it before `call`,
+    /// `processSlashCommand.tsx:862`); the caveat and the stdout row come once
+    /// the clear has run, so dispatch yields none.
     #[test]
-    fn process_slash_command_clear_returns_ui_only_clear_action_with_transcript_rows() {
+    fn process_slash_command_clear_carries_its_command_row_to_the_clear() {
         let result = process_slash_command("/reset", Some("cmd-1".to_string()), get_commands());
 
         assert!(!result.should_query);
+        assert!(result.messages.is_empty(), "{:?}", result.messages);
+        let Some(SlashCommandAction::ClearConversation { user_message }) = &result.local_action
+        else {
+            panic!("expected the clear action, got {:?}", result.local_action);
+        };
+        // The command's name, not the alias typed; `<command-args>` is
+        // present even when empty.
         assert_eq!(
-            result.local_action,
-            Some(SlashCommandAction::ClearConversation)
+            user_message.content,
+            vec![crate::types::message::UserContent::Text(
+                "<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>".to_string()
+            )]
         );
-        assert_eq!(rows_after_caveat(&result).len(), 2);
-        // Wire pin: `<command-args>` is present even when empty.
-        assert_eq!(
-            user_text(&rows_after_caveat(&result)[0]),
-            "<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>"
+        let rows = local_text_command_result(user_message.clone(), Ok(String::new()));
+        assert_eq!(rows_after_caveat(&rows).len(), 2, "the caveat comes first");
+        assert!(matches!(
+            &rows_after_caveat(&rows)[1].kind,
+            RenderableMessageKind::System(SystemMessage::LocalCommand { content, .. })
+                if content == "<local-command-stdout></local-command-stdout>"
+        ));
+    }
+
+    /// CC builds a `type: 'local'` command row from `precedingInputBlocks`
+    /// (`:862-866`), which a typed command never has; pasted images are
+    /// `imageContentBlocks`, used by prompt commands only (`:969`). They must
+    /// not reach the command row, where the model would read them.
+    #[test]
+    fn pasted_images_stay_off_local_command_rows_like_official() {
+        let image = UserContent::Image {
+            media_type: "image/png".to_string(),
+            data: "aGVsbG8=".to_string(),
+        };
+        let text_only = |message: &crate::types::message::UserMessage| {
+            message
+                .content
+                .iter()
+                .all(|block| matches!(block, UserContent::Text(_)))
+        };
+
+        let cost = process_slash_command_with_context(
+            "/cost",
+            None,
+            get_commands(),
+            &crate::tool::ToolUseContext::default(),
+            vec![image.clone()],
         );
+        assert!(matches!(
+            &rows_after_caveat(&cost)[0].kind,
+            RenderableMessageKind::User { message } if text_only(message)
+        ));
+
+        let clear = process_slash_command_with_context(
+            "/clear",
+            None,
+            get_commands(),
+            &crate::tool::ToolUseContext::default(),
+            vec![image],
+        );
+        assert!(matches!(
+            &clear.local_action,
+            Some(SlashCommandAction::ClearConversation { user_message }) if text_only(user_message)
+        ));
+    }
+
+    /// CC `processSlashCommand.tsx:887-904`: a compact result keeps the caveat,
+    /// the command row and, when there is display text, a user stdout row
+    /// timed 100 ms ahead so `--resume` lands on it.
+    #[test]
+    fn compact_keeps_the_caveat_command_and_a_later_stdout_like_official() {
+        use crate::types::message::{Message, UserContent};
+        let command = local_text_command_input(&SlashCommandInvocation::new("compact", ""));
+        let before = chrono::Utc::now();
+        let messages = compact_slash_command_messages(command.clone(), "Compacted (ctrl+o)");
+
+        assert_eq!(messages.len(), 3);
+        assert!(matches!(
+            &messages[0],
+            Message::User(caveat) if matches!(
+                caveat.first_content_block(),
+                Some(UserContent::MetaText(text))
+                    if text.starts_with(&format!("<{}>", crate::constants::xml::LOCAL_COMMAND_CAVEAT_TAG))
+            )
+        ));
+        assert!(matches!(&messages[1], Message::User(row) if row.uuid == command.uuid));
+        let Message::User(stdout) = &messages[2] else {
+            panic!("expected the stdout row, got {:?}", messages[2]);
+        };
         assert_eq!(
-            local_output(&result),
-            "<local-command-stdout></local-command-stdout>"
+            stdout.content,
+            vec![UserContent::Text(
+                "<local-command-stdout>Compacted (ctrl+o)</local-command-stdout>".to_string()
+            )]
+        );
+        assert!(stdout.timestamp >= before + chrono::Duration::milliseconds(100));
+
+        assert_eq!(compact_slash_command_messages(command, "").len(), 2);
+    }
+
+    /// CC `processSlashCommand.tsx:924-934`: a `type: 'local'` command's text
+    /// result is the command row, then a `system/local_command` stdout row
+    /// ("use system message so it doesn't render as a user bubble"), with the
+    /// caveat in front.
+    #[test]
+    fn local_commands_answer_with_a_system_stdout_row_like_official() {
+        crate::cost_tracker::reset_cost_state_for_tests();
+        let result = process_slash_command("/cost", Some("cmd-1".to_string()), get_commands());
+        let rows = rows_after_caveat(&result);
+        assert_eq!(rows.len(), 2, "{:?}", result.messages);
+        assert_eq!(result.messages.len(), 3, "the caveat comes first");
+        assert!(matches!(
+            &rows[0].kind,
+            RenderableMessageKind::User { message } if message.uuid == "cmd-1"
+        ));
+        assert!(
+            matches!(
+                &rows[1].kind,
+                RenderableMessageKind::System(SystemMessage::LocalCommand { content, .. })
+                    if content.starts_with("<local-command-stdout>")
+            ),
+            "{:?}",
+            rows[1]
         );
     }
 
@@ -2569,8 +2738,9 @@ mod tests {
             _ => None,
         };
 
-        // Default branch (CC :792-806): user messages, so the caveat applies.
-        let user_rows = process_slash_command("/reset", Some("c1".to_string()), get_commands());
+        // A `type: 'local'` text result (CC :924-934): its command row is a
+        // user message, so the caveat applies.
+        let user_rows = process_slash_command("/cost", Some("c1".to_string()), get_commands());
         let caveat = caveat_of(&user_rows).expect("user-row command results get the caveat");
         assert!(caveat.contains("DO NOT respond to these messages"));
 

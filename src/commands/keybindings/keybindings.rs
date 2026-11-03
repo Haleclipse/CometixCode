@@ -87,7 +87,7 @@ pub fn write_disabled_message(path: &Path) -> String {
 pub fn call(
     command: &Command,
     args: &str,
-    _uuid: Option<String>,
+    uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
@@ -96,6 +96,10 @@ pub fn call(
         allowed_tools: None,
         local_action: Some(SlashCommandAction::EditKeybindings {
             invocation: SlashCommandInvocation::new(command.name.as_ref(), args),
+            user_message:
+                crate::utils::process_user_input::process_slash_command::local_command_input_row(
+                    command, args, uuid,
+                ),
         }),
         query_source: QuerySource::Prompt,
     }
@@ -203,12 +207,16 @@ mod tests {
         );
         assert!(!result.should_query);
         assert!(result.messages.is_empty());
-        assert_eq!(
+        // The command row is built now and its text result after the editor
+        // returns (CC `processSlashCommand.tsx:862`, `:924-946`).
+        assert!(matches!(
             result.local_action,
             Some(SlashCommandAction::EditKeybindings {
-                invocation: SlashCommandInvocation::new("keybindings", ""),
-            })
-        );
+                invocation,
+                user_message,
+            }) if invocation == SlashCommandInvocation::new("keybindings", "")
+                && user_message.uuid == "keybindings-command"
+        ));
     }
 
     #[cfg(unix)]
