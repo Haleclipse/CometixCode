@@ -93,7 +93,8 @@ enum Action {
 #[derive(Default, Props)]
 pub struct ShellDetailDialogProps<'a> {
     pub shell: Option<ShellDetailData>,
-    pub on_done: HandlerMut<'a, String>,
+    /// CC `onDone(result?, { display? })`.
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
     pub on_kill_shell: HandlerMut<'a, ()>,
     pub on_back: HandlerMut<'a, ()>,
 }
@@ -184,7 +185,12 @@ pub fn ShellDetailDialog<'a>(
     if let Some(action) = action {
         pending.set(None);
         match action {
-            Action::Done => (props.on_done)("Shell details dismissed".to_string()),
+            // CC `ShellDetailDialog.tsx:91/:105`.
+            Action::Done => (props.on_done)(crate::types::command::LocalCommandUiDone {
+                result: Some("Shell details dismissed".to_string()),
+                display: Some(crate::types::command::CommandResultDisplay::System),
+                ..Default::default()
+            }),
             Action::Back if !props.on_back.is_default() => (props.on_back)(()),
             Action::Stop
                 if shell.status == TaskStatus::Running && !props.on_kill_shell.is_default() =>

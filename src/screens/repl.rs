@@ -2599,21 +2599,20 @@ fn local_command_ui_dismiss_result(panel: &LocalCommandPanel) -> Option<String> 
         | LocalCommandPanel::Memory
         | LocalCommandPanel::Skills
         | LocalCommandPanel::Diff
-        | LocalCommandPanel::Sandbox => None,
-        LocalCommandPanel::AddDir { .. } => Some("Did not add a working directory.".to_string()),
-        LocalCommandPanel::Tasks { .. } => Some("Background tasks dialog dismissed".to_string()),
+        | LocalCommandPanel::Sandbox
+        | LocalCommandPanel::Help
+        | LocalCommandPanel::Doctor
+        | LocalCommandPanel::Stats
+        | LocalCommandPanel::Tasks { .. }
+        | LocalCommandPanel::Agents
+        | LocalCommandPanel::Btw { .. }
+        | LocalCommandPanel::AddDir { .. }
+        | LocalCommandPanel::Login { .. }
+        | LocalCommandPanel::Logout { .. } => None,
         LocalCommandPanel::Resume => Some("Resume cancelled".to_string()),
-        LocalCommandPanel::Help => Some("Help dialog dismissed".to_string()),
         LocalCommandPanel::Export(..) => Some("Export cancelled".to_string()),
-        LocalCommandPanel::Agents => Some("Agents dialog dismissed".to_string()),
-        LocalCommandPanel::Stats => Some("Stats dialog dismissed".to_string()),
-        LocalCommandPanel::Doctor => Some("Claude Code diagnostics dismissed".to_string()),
-        // Official `/btw` dismisses with `display: 'skip'` (no transcript row).
-        LocalCommandPanel::Btw { .. } => None,
         LocalCommandPanel::Copy(_) => Some("Copy cancelled".to_string()),
         LocalCommandPanel::Mcp { .. } => Some("MCP dialog dismissed".to_string()),
-        LocalCommandPanel::Login { .. } => Some("Login interrupted".to_string()),
-        LocalCommandPanel::Logout { .. } => Some("Logout cancelled".to_string()),
         LocalCommandPanel::Ide { .. } => Some("IDE dialog dismissed".to_string()),
         LocalCommandPanel::It2Setup { .. } => {
             Some("Teammate spawn cancelled - iTerm2 setup required".to_string())
@@ -8288,7 +8287,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         should_exit.set(true);
     };
 
-    let mut on_local_command_ui_close = move |_: ()| {
+    let on_local_command_ui_close = move |_: ()| {
         if let Some(active) = active_local_command_ui.read().clone() {
             append_local_command_ui_dismiss_result(&mut history_state, &active);
         }
@@ -8339,23 +8338,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     };
 
     // Transitional adapter for the panels that still report a bare String
-    // instead of CC's onDone options: Export and AddDir only ever use the
-    // default display, the rest keep their system rows until each panel
-    // reports its own display and joins `on_local_command_ui_done`.
+    // instead of CC's onDone options (MCP's results, IDE): they keep their
+    // system rows until each reports its own display and joins
+    // `on_local_command_ui_done`.
     let on_local_command_ui_result = move |output: String| {
         if let Some(active) = active_local_command_ui.read().clone() {
             if let Some(invocation) = active.invocation.as_ref() {
-                if matches!(
-                    active.panel,
-                    LocalCommandPanel::Export(_) | LocalCommandPanel::AddDir { .. }
-                ) {
-                    let result = crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
-                        &invocation.slash_command.command_name, &invocation.slash_command.args, Some(&output), None,
-                        false, &[]);
-                    append_history_rows(&mut history_state, result.messages);
-                } else {
-                    append_local_command_invocation_result(&mut history_state, invocation, &output);
-                }
+                append_local_command_invocation_result(&mut history_state, invocation, &output);
             }
         }
         let current = active_local_command_ui.read().clone();
@@ -8459,16 +8448,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 is_immediate,
             ),
         );
-    };
-
-    let on_agents_done = move |result: String| {
-        if let Some(active) = active_local_command_ui.read().clone() {
-            if let Some(invocation) = active.invocation.as_ref() {
-                append_local_command_invocation_result(&mut history_state, invocation, &result);
-            }
-        }
-        let current = active_local_command_ui.read().clone();
-        active_local_command_ui.set(clear_local_command_ui(current));
     };
 
     let app_store_for_resume = app_store.clone();
@@ -9792,7 +9771,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }.into_any()),
                     LocalCommandPanel::Help => Some(element! {
-                        HelpV2(on_close: on_local_command_ui_close, commands: Some(commands.clone()))
+                        HelpV2(on_close: on_local_command_ui_done.clone(), commands: Some(commands.clone()))
                     }.into_any()),
                     LocalCommandPanel::Model => Some(element! {
                         model::ModelPickerWrapper(on_done: on_local_command_ui_done.clone())
@@ -9852,7 +9831,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Doctor => Some(element! {
                         doctor::Doctor(
-                            on_close: on_local_command_ui_close,
+                            on_done: on_local_command_ui_done.clone(),
                             keybinding_customization_enabled: crate::keybindings::load_user_bindings::is_keybinding_customization_enabled(),
                             keybindings_path: crate::keybindings::load_user_bindings::get_keybindings_path().display().to_string(),
                             keybinding_warnings: crate::keybindings::load_user_bindings::get_cached_keybinding_warnings(),
@@ -9874,16 +9853,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 BtwSideQuestion(
                                     question: question,
                                     context: context,
-                                    on_done: move |_| on_local_command_ui_close(()),
+                                    on_done: on_local_command_ui_done.clone(),
                                 )
                             }
                         }.into_any())
                     }
                     LocalCommandPanel::AddDir { args } => Some(element! {
-                        crate::commands::add_dir::add_dir::AddDirCommand(args: args, app_store: Some(app_store.clone()), on_done: on_local_command_ui_result, on_error: move |_| active_local_command_ui.set(None))
+                        crate::commands::add_dir::add_dir::AddDirCommand(args: args, app_store: Some(app_store.clone()), on_done: on_local_command_ui_done.clone(), on_error: move |_| active_local_command_ui.set(None))
                     }.into_any()),
                     LocalCommandPanel::Tasks { context } => Some(element! {
-                        crate::components::tasks::background_tasks_dialog::BackgroundTasksDialog(tool_use_context: Some(context), on_done: on_local_command_ui_result)
+                        crate::components::tasks::background_tasks_dialog::BackgroundTasksDialog(tool_use_context: Some(context), on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Copy(data) => Some(element! {
                         CopyPicker(command_stdout: Some(command_stdout.clone()), data: Some(data), on_done: clipboard_result.clone())
@@ -9897,12 +9876,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Login { .. } => Some(element! {
                         crate::commands::login::login::LoginCommand(
-                            on_done: on_local_command_ui_result,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::Logout { .. } => Some(element! {
                         crate::commands::logout::logout::LogoutCommand(
-                            on_done: on_local_command_ui_result,
+                            on_done: on_local_command_ui_done.clone(),
+                            on_error: move |_| active_local_command_ui.set(None),
                         )
                     }.into_any()),
                     LocalCommandPanel::Ide { args } => Some(element! {
@@ -9919,13 +9899,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )
                     }.into_any()),
                     LocalCommandPanel::Agents => Some(element! {
-                        AgentsCommand(tools: agents_tools.clone(), on_done: on_agents_done)
+                        AgentsCommand(tools: agents_tools.clone(), on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Skills => Some(element! {
                         SkillsCommand(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Stats => Some(element! {
-                        Stats(on_close: on_local_command_ui_result)
+                        Stats(on_close: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::It2Setup { request } => {
                         let request_for_done = request.clone();
@@ -10007,7 +9987,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }.into_any()),
                     LocalCommandPanel::Help => Some(element! {
-                        HelpV2(on_close: on_local_command_ui_close, commands: Some(commands.clone()))
+                        HelpV2(on_close: on_local_command_ui_done.clone(), commands: Some(commands.clone()))
                     }.into_any()),
                     LocalCommandPanel::Model => Some(element! {
                         model::ModelPickerWrapper(on_done: on_local_command_ui_done.clone())
@@ -10067,7 +10047,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Doctor => Some(element! {
                         doctor::Doctor(
-                            on_close: on_local_command_ui_close,
+                            on_done: on_local_command_ui_done.clone(),
                             keybinding_customization_enabled: crate::keybindings::load_user_bindings::is_keybinding_customization_enabled(),
                             keybindings_path: crate::keybindings::load_user_bindings::get_keybindings_path().display().to_string(),
                             keybinding_warnings: crate::keybindings::load_user_bindings::get_cached_keybinding_warnings(),
@@ -10089,16 +10069,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 BtwSideQuestion(
                                     question: question,
                                     context: context,
-                                    on_done: move |_| on_local_command_ui_close(()),
+                                    on_done: on_local_command_ui_done.clone(),
                                 )
                             }
                         }.into_any())
                     }
                     LocalCommandPanel::AddDir { args } => Some(element! {
-                        crate::commands::add_dir::add_dir::AddDirCommand(args: args, app_store: Some(app_store.clone()), on_done: on_local_command_ui_result, on_error: move |_| active_local_command_ui.set(None))
+                        crate::commands::add_dir::add_dir::AddDirCommand(args: args, app_store: Some(app_store.clone()), on_done: on_local_command_ui_done.clone(), on_error: move |_| active_local_command_ui.set(None))
                     }.into_any()),
                     LocalCommandPanel::Tasks { context } => Some(element! {
-                        crate::components::tasks::background_tasks_dialog::BackgroundTasksDialog(tool_use_context: Some(context), on_done: on_local_command_ui_result)
+                        crate::components::tasks::background_tasks_dialog::BackgroundTasksDialog(tool_use_context: Some(context), on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Copy(data) => Some(element! {
                         CopyPicker(command_stdout: Some(command_stdout.clone()), data: Some(data), on_done: clipboard_result.clone())
@@ -10117,20 +10097,36 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )
                     }.into_any()),
                     LocalCommandPanel::Agents => Some(element! {
-                        AgentsCommand(tools: agents_tools.clone(), on_done: on_agents_done)
+                        AgentsCommand(tools: agents_tools.clone(), on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Skills => Some(element! {
                         SkillsCommand(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Stats => Some(element! {
-                        Stats(on_close: on_local_command_ui_result)
+                        Stats(on_close: on_local_command_ui_done.clone())
                     }.into_any()),
-                    // These commands are regular bottom-slot dialogs. They
-                    // are mounted by the non-immediate branch above so they
-                    // do not get duplicated in the immediate slot.
-                    LocalCommandPanel::Login { .. }
-                    | LocalCommandPanel::Logout { .. }
-                    | LocalCommandPanel::Ide { .. } => None,
+                    // Not immediate by metadata, but a command keybinding
+                    // during a query runs them through the immediate path
+                    // too (REPL.tsx:4302-4304), and the slot above skips
+                    // every immediate panel.
+                    LocalCommandPanel::Login { .. } => Some(element! {
+                        crate::commands::login::login::LoginCommand(
+                            on_done: on_local_command_ui_done.clone(),
+                        )
+                    }.into_any()),
+                    LocalCommandPanel::Logout { .. } => Some(element! {
+                        crate::commands::logout::logout::LogoutCommand(
+                            on_done: on_local_command_ui_done.clone(),
+                            on_error: move |_| active_local_command_ui.set(None),
+                        )
+                    }.into_any()),
+                    LocalCommandPanel::Ide { args } => Some(element! {
+                        crate::commands::ide::ide::IdeCommand(
+                            args: args,
+                            mcp_state: (*app_store.get().mcp).clone(),
+                            on_done: on_local_command_ui_result,
+                        )
+                    }.into_any()),
                     LocalCommandPanel::It2Setup { .. } => None,
                 }
             }))
@@ -16513,6 +16509,10 @@ mod tests {
         let _projects = crate::utils::session_storage::set_test_projects_dir_override(&root);
         let _cache =
             crate::utils::stats_cache::set_test_stats_cache_path(root.join("stats-cache.json"));
+        // Fullscreen (the internal audience's default) drops a " dismissed"
+        // row from the transcript (processSlashCommand.tsx:773-782); this
+        // test reads the scrollback one.
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
         // Esc goes out only once the loaded panel is on screen: the stats
         // load runs off the render thread, and an Esc that lands before the
         // panel mounts is consumed by PromptInput instead.
@@ -18128,6 +18128,69 @@ mod tests {
     }
 
     #[test]
+    fn help_and_doctor_dismissals_answer_with_their_system_on_done_like_official() {
+        // CC HelpV2.tsx:35 and Doctor.tsx:232 close with `{ display:
+        // 'system' }`: two system rows each, no caveat
+        // (processSlashCommand.tsx:783-791).
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+        let (probe, _query_channels) = held_query_probe("unused");
+        let current_theme = *theme::current();
+        let app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(
+                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                )) {
+                    ContextProvider(value: Context::owned(current_theme)) {
+                        IsolatedRepl
+                    }
+                }
+            }
+        }
+        .into_any();
+        run_repl_script_to_exit(
+            app,
+            vec![
+                script_step(&[], text_input_events("/help")),
+                script_step(&["general", "commands"], vec![key(KeyCode::Esc)]),
+                script_step(
+                    &["Help dialog dismissed", "? for shortcuts"],
+                    text_input_events("/doctor"),
+                ),
+                script_step(&["Diagnostics"], vec![key(KeyCode::Esc)]),
+                script_step(
+                    &["Claude Code diagnostics dismissed", "? for shortcuts"],
+                    Vec::new(),
+                ),
+            ],
+        );
+        let model_messages = probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("rendered snapshot")
+            .model_messages
+            .clone();
+        for stdout in ["Help dialog dismissed", "Claude Code diagnostics dismissed"] {
+            assert!(
+                model_messages.iter().any(|message| matches!(
+                    message,
+                    Message::System(SystemMessage::LocalCommand { content, .. })
+                        if content == &format!("<local-command-stdout>{stdout}</local-command-stdout>")
+                )),
+                "{model_messages:?}"
+            );
+        }
+        assert!(
+            !format!("{model_messages:?}")
+                .contains(crate::constants::xml::LOCAL_COMMAND_CAVEAT_TAG),
+            "{model_messages:?}"
+        );
+    }
+
+    #[test]
     fn resume_by_arg_failure_completes_with_the_default_on_done_rows_like_official() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -18182,34 +18245,14 @@ mod tests {
     }
 
     #[test]
-    fn local_command_ui_dismiss_messages_append_command_and_output_rows() {
-        let active = ActiveLocalCommandUi::from_slash_command(
-            LocalCommandUi::Help,
-            slash_invocation("help", ""),
-            false,
-        );
-        let messages = local_command_ui_dismiss_messages(&active);
-
-        assert_local_command_rows(&messages, "help", "", "Help dialog dismissed");
-    }
-
-    #[test]
     fn command_panel_dismiss_strings_match_official_on_done_outputs() {
-        let cases = [
-            (LocalCommandUi::Help, "help", "Help dialog dismissed"),
-            (
-                LocalCommandUi::Doctor,
-                "doctor",
-                "Claude Code diagnostics dismissed",
-            ),
-            (
-                LocalCommandUi::Mcp {
-                    args: String::new(),
-                },
-                "mcp",
-                "MCP dialog dismissed",
-            ),
-        ];
+        let cases = [(
+            LocalCommandUi::Mcp {
+                args: String::new(),
+            },
+            "mcp",
+            "MCP dialog dismissed",
+        )];
 
         for (command_ui, expected_command, expected_output) in cases {
             let active = ActiveLocalCommandUi::from_slash_command(

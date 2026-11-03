@@ -15,6 +15,7 @@ use crate::components::design_system::dialog::Dialog;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
+use crate::types::command::LocalCommandUiDone;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use std::collections::BTreeMap;
@@ -272,6 +273,16 @@ fn selectable_items(
         .collect()
 }
 
+/// `onDone(text, { display: 'system' })`, the shape of every close the
+/// dialog itself makes.
+fn system_done(text: &str) -> LocalCommandUiDone {
+    LocalCommandUiDone {
+        result: Some(text.to_string()),
+        display: Some(crate::types::command::CommandResultDisplay::System),
+        ..Default::default()
+    }
+}
+
 #[derive(Default, Props)]
 pub struct BackgroundTasksDialogProps<'a> {
     /// Maps to CC `Props.toolUseContext`; Some selects the live task store.
@@ -283,7 +294,8 @@ pub struct BackgroundTasksDialogProps<'a> {
     pub foregrounded_task_id: Option<String>,
     pub show_spinner_tree: bool,
     pub initial_detail_task_id: Option<String>,
-    pub on_done: HandlerMut<'a, String>,
+    /// CC `onDone: LocalJSXCommandOnDone`.
+    pub on_done: HandlerMut<'a, LocalCommandUiDone>,
     pub on_action: HandlerMut<'a, BackgroundTasksDialogAction>,
 }
 
@@ -383,16 +395,16 @@ pub fn BackgroundTasksDialog<'a>(
     let mut selected = hooks.use_state(|| 0usize);
     let mut pending = hooks.use_state(|| None::<InputAction>);
     let mut pending_action = hooks.use_state(|| None::<BackgroundTasksDialogAction>);
-    let mut pending_done = hooks.use_state(|| None::<String>);
+    let mut pending_done = hooks.use_state(|| None::<LocalCommandUiDone>);
     let owner_action = { pending_action.read().clone() };
     if let Some(action) = owner_action {
         pending_action.set(None);
         dispatch_action(props, action, live_store.as_ref());
     }
     let done = { pending_done.read().clone() };
-    if let Some(message) = done {
+    if let Some(done) = done {
         pending_done.set(None);
-        (props.on_done)(message);
+        (props.on_done)(done);
     }
     if selected.get() >= items.len() && !items.is_empty() {
         selected.set(items.len() - 1);
@@ -414,7 +426,7 @@ pub fn BackgroundTasksDialog<'a>(
                             BackgroundTasksDialogAction::ViewLeader,
                             live_store.as_ref(),
                         );
-                        (props.on_done)("Viewing leader".to_string());
+                        (props.on_done)(system_done("Viewing leader"));
                     } else {
                         view.set(ViewState::Detail(item.id.clone()));
                     }
@@ -424,10 +436,10 @@ pub fn BackgroundTasksDialog<'a>(
                 let back_view = { view.read().clone() };
                 match back_view {
                     ViewState::List => {
-                        (props.on_done)("Background tasks dialog dismissed".to_string())
+                        (props.on_done)(system_done("Background tasks dialog dismissed"))
                     }
                     ViewState::Detail(_) if skipped_list_on_mount.get() && items.len() <= 1 => {
-                        (props.on_done)("Background tasks dialog dismissed".to_string())
+                        (props.on_done)(system_done("Background tasks dialog dismissed"))
                     }
                     ViewState::Detail(_) => {
                         skipped_list_on_mount.set(false);
@@ -449,20 +461,23 @@ pub fn BackgroundTasksDialog<'a>(
             }
             InputAction::Foreground => {
                 if let Some(item) = current {
-                    if item.category == BackgroundTaskCategory::Teammate {
+                    // CC :379-391: only a running teammate is foregrounded.
+                    if item.category == BackgroundTaskCategory::Teammate
+                        && item.status == TaskStatus::Running
+                    {
                         dispatch_action(
                             props,
                             BackgroundTasksDialogAction::Foreground(item.id.clone()),
                             live_store.as_ref(),
                         );
-                        (props.on_done)("Viewing teammate".to_string());
+                        (props.on_done)(system_done("Viewing teammate"));
                     } else if item.category == BackgroundTaskCategory::Leader {
                         dispatch_action(
                             props,
                             BackgroundTasksDialogAction::ViewLeader,
                             live_store.as_ref(),
                         );
-                        (props.on_done)("Viewing leader".to_string());
+                        (props.on_done)(system_done("Viewing leader"));
                     }
                 }
             }
@@ -531,7 +546,7 @@ pub fn BackgroundTasksDialog<'a>(
             // CC :419-445: vanished/finished details return to the original
             // list unless the caller entered directly into a single detail.
             if skipped_list_on_mount.get() {
-                pending_done.set(Some("Background tasks dialog dismissed".to_string()));
+                pending_done.set(Some(system_done("Background tasks dialog dismissed")));
             } else {
                 view.set(ViewState::List);
             }
@@ -541,16 +556,22 @@ pub fn BackgroundTasksDialog<'a>(
         let mut back = pending;
         let mut stop = pending_action;
         let item_id = item.id.clone();
+        // CC :467-583. Shell, agent, remote and teammate details get the
+        // command's own onDone (the agent and teammate ones call it bare,
+        // `onDone()`, which is the default display with no result); dream's
+        // is wrapped in the dismissal.
         return match &item.detail {
-            BackgroundTaskDetailData::Shell(data) => element! { ShellDetailDialog(key: format!("shell-{}", item.id), shell: Some(data.clone()), on_done: move |message| done.set(Some(message)), on_back: move |_| back.set(Some(InputAction::Back)), on_kill_shell: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
-            BackgroundTaskDetailData::Agent(data) => element! { AsyncAgentDetailDialog(key: format!("agent-{}", item.id), agent: Some(data.clone()), on_done: move |_| done.set(Some("Background tasks dialog dismissed".to_string())), on_back: move |_| back.set(Some(InputAction::Back)), on_kill_agent: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
-            BackgroundTaskDetailData::Remote(data) => element! { RemoteSessionDetailDialog(session: Some(data.clone()), on_done: move |message| done.set(Some(message)), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone()))), on_action: move |action| stop.set(Some(BackgroundTasksDialogAction::Remote(action)))) }.into_any(),
+            BackgroundTaskDetailData::Shell(data) => element! { ShellDetailDialog(key: format!("shell-{}", item.id), shell: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.set(Some(InputAction::Back)), on_kill_shell: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
+            BackgroundTaskDetailData::Agent(data) => element! { AsyncAgentDetailDialog(key: format!("agent-{}", item.id), agent: Some(data.clone()), on_done: move |_| done.set(Some(LocalCommandUiDone::default())), on_back: move |_| back.set(Some(InputAction::Back)), on_kill_agent: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
+            BackgroundTaskDetailData::Remote(data) => element! { RemoteSessionDetailDialog(session: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone()))), on_action: move |action| stop.set(Some(BackgroundTasksDialogAction::Remote(action)))) }.into_any(),
             BackgroundTaskDetailData::Teammate(data) => {
                 let kill_id = item_id.clone();
                 let foreground_id = item_id.clone();
-                element! { InProcessTeammateDetailDialog(teammate: Some(data.clone()), on_done: move |_| done.set(Some("Background tasks dialog dismissed".to_string())), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(kill_id.clone()))), on_foreground: move |_| stop.set(Some(BackgroundTasksDialogAction::Foreground(foreground_id.clone())))) }.into_any()
+                // CC :517-523: foregrounding enters the teammate view, then
+                // `onDone('Viewing teammate', { display: 'system' })`.
+                element! { InProcessTeammateDetailDialog(teammate: Some(data.clone()), on_done: move |_| done.set(Some(LocalCommandUiDone::default())), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(kill_id.clone()))), on_foreground: move |_| { stop.set(Some(BackgroundTasksDialogAction::Foreground(foreground_id.clone()))); done.set(Some(system_done("Viewing teammate"))); }) }.into_any()
             },
-            BackgroundTaskDetailData::Dream(data) => element! { DreamDetailDialog(task: Some(data.clone()), on_done: move |_| done.set(Some("Background tasks dialog dismissed".to_string())), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
+            BackgroundTaskDetailData::Dream(data) => element! { DreamDetailDialog(task: Some(data.clone()), on_done: move |_| done.set(Some(system_done("Background tasks dialog dismissed"))), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
             BackgroundTaskDetailData::Unsupported => { view.set(ViewState::List); element! { Fragment }.into_any() }
         };
     }
@@ -768,6 +789,7 @@ mod tests {
     struct DialogProbeProps {
         items: Vec<BackgroundTasksDialogItem>,
         cancellations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        dones: std::sync::Arc<std::sync::Mutex<Vec<LocalCommandUiDone>>>,
     }
 
     #[component]
@@ -820,9 +842,16 @@ mod tests {
         });
         element! { View(flex_direction: FlexDirection::Column) {
             Text(content: if open.get() { "probe-open" } else { "probe-closed" })
-            #(open.get().then(|| element! { BackgroundTasksDialog(
-                items: items.read().clone(), on_done: move |_| open.set(false),
-            ) }))
+            #(open.get().then(|| {
+                let dones = props.dones.clone();
+                element! { BackgroundTasksDialog(
+                    items: items.read().clone(),
+                    on_done: move |done| {
+                        dones.lock().unwrap().push(done);
+                        open.set(false);
+                    },
+                ) }
+            }))
         }}
     }
 
@@ -873,6 +902,7 @@ mod tests {
             for initial_count in [1, 2] {
                 let store = crate::state::store::AppStore::new(Default::default(), None);
                 let cancellations = Arc::new(AtomicUsize::new(0));
+                let dones = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let runtime = KeybindingRuntime::with_default_bindings();
                 let mut items = vec![shell_item("a")];
                 if initial_count == 2 {
@@ -882,7 +912,7 @@ mod tests {
                 let mut app = element! { ContextProvider(value: Context::owned(store.clone())) {
                     ContextProvider(value: Context::owned(runtime)) {
                         ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                            DialogProbe(items: items, cancellations: cancellations.clone())
+                            DialogProbe(items: items, cancellations: cancellations.clone(), dones: dones.clone())
                         }
                     }
                 }};
@@ -927,6 +957,18 @@ mod tests {
                 }
                 send(KeyCode::Esc);
                 wait_probe_frame(&mut frames, "probe-closed").await;
+                // A single shell opens straight into its details, whose
+                // dismissal is the shell dialog's own (ShellDetailDialog.tsx:91);
+                // the list's is `handleCancel` (BackgroundTasksDialog.tsx:660-661).
+                // Both are system.
+                assert_eq!(
+                    *dones.lock().unwrap(),
+                    vec![system_done(if initial_count == 1 {
+                        "Shell details dismissed"
+                    } else {
+                        "Background tasks dialog dismissed"
+                    })]
+                );
                 assert_eq!(
                     cancellations.load(Ordering::SeqCst),
                     0,
@@ -942,6 +984,57 @@ mod tests {
                 .await;
                 assert_eq!(cancellations.load(Ordering::SeqCst), 1);
             }
+        });
+    }
+
+    #[test]
+    fn agent_detail_completion_is_the_bare_on_done_like_official() {
+        // CC AsyncAgentDetailDialog.tsx:48/:61/:130 hand the command's onDone
+        // no arguments: the default display with no result, not a dismissal.
+        use futures::StreamExt;
+        futures::executor::block_on(async {
+            let store = crate::state::store::AppStore::new(Default::default(), None);
+            let dones = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut agent = item(
+                "agent-a",
+                BackgroundTaskCategory::LocalAgent,
+                TaskStatus::Running,
+                1,
+            );
+            agent.detail = BackgroundTaskDetailData::Agent(AsyncAgentDetailData {
+                description: "agent-a-task".to_string(),
+                status: TaskStatus::Running,
+                ..Default::default()
+            });
+            let (tx, rx) = async_channel::unbounded();
+            let mut app = element! { ContextProvider(value: Context::owned(store)) {
+                ContextProvider(value: Context::owned(KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                        DialogProbe(items: vec![agent], dones: dones.clone())
+                    }
+                }
+            }};
+            let mut frames =
+                Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(rx).with_size(100, 30),
+                ));
+            // A single task opens straight into its details.
+            while let Some(canvas) = frames.next().await {
+                if canvas.to_string().contains("agent-a-task") {
+                    break;
+                }
+            }
+            tx.try_send(TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Esc,
+            )))
+            .unwrap();
+            while let Some(canvas) = frames.next().await {
+                if canvas.to_string().contains("probe-closed") {
+                    break;
+                }
+            }
+            assert_eq!(*dones.lock().unwrap(), vec![LocalCommandUiDone::default()]);
         });
     }
 

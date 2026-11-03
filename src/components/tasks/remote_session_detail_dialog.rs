@@ -147,7 +147,8 @@ enum StopConfirmAction {
 #[derive(Default, Props)]
 pub struct RemoteSessionDetailDialogProps<'a> {
     pub session: Option<RemoteSessionDetailData>,
-    pub on_done: HandlerMut<'a, String>,
+    /// CC `onDone(result?, { display? })`.
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
     pub on_back: HandlerMut<'a, ()>,
     pub on_kill: HandlerMut<'a, ()>,
     pub on_action: HandlerMut<'a, RemoteSessionDetailAction>,
@@ -160,6 +161,13 @@ pub fn RemoteSessionDetailDialog<'a>(
 ) -> impl Into<AnyElement<'static>> {
     let Some(session) = props.session.clone() else {
         return element! { Fragment }.into_any();
+    };
+    // CC's dismissals are `onDone('Remote session details dismissed',
+    // { display: 'system' })`; opening the URL is a bare `onDone()`.
+    let dismissed = || crate::types::command::LocalCommandUiDone {
+        result: Some("Remote session details dismissed".to_string()),
+        display: Some(crate::types::command::CommandResultDisplay::System),
+        ..Default::default()
     };
     let mut pending = hooks.use_state(|| None::<InputAction>);
     let mut pending_menu = hooks.use_state(|| None::<MenuAction>);
@@ -177,7 +185,7 @@ pub fn RemoteSessionDetailDialog<'a>(
                 }
                 (props.on_action)(RemoteSessionDetailAction::Stop(session.session_id.clone()));
                 if props.on_back.is_default() {
-                    (props.on_done)("Remote session details dismissed".to_string());
+                    (props.on_done)(dismissed());
                 } else {
                     (props.on_back)(());
                 }
@@ -192,26 +200,26 @@ pub fn RemoteSessionDetailDialog<'a>(
                 (props.on_action)(RemoteSessionDetailAction::OpenUrl(
                     session.session_url.clone(),
                 ));
-                (props.on_done)(String::new());
+                (props.on_done)(Default::default());
             }
             MenuAction::Stop => confirming_stop.set(true),
             MenuAction::Back => {
                 if props.on_back.is_default() {
-                    (props.on_done)("Remote session details dismissed".to_string());
+                    (props.on_done)(dismissed());
                 } else {
                     (props.on_back)(());
                 }
             }
-            MenuAction::Dismiss => (props.on_done)("Remote session details dismissed".to_string()),
+            MenuAction::Dismiss => (props.on_done)(dismissed()),
         }
     }
     let action = { *pending.read() };
     if let Some(action) = action {
         pending.set(None);
         match action {
-            InputAction::Done => (props.on_done)("Remote session details dismissed".to_string()),
+            InputAction::Done => (props.on_done)(dismissed()),
             InputAction::Back if !props.on_back.is_default() => (props.on_back)(()),
-            InputAction::Back => (props.on_done)("Remote session details dismissed".to_string()),
+            InputAction::Back => (props.on_done)(dismissed()),
             InputAction::Teleport => (props.on_action)(RemoteSessionDetailAction::Teleport(
                 session.session_id.clone(),
             )),
@@ -226,7 +234,9 @@ pub fn RemoteSessionDetailDialog<'a>(
         ("task:back", ContextName::Task, InputAction::Back),
         ("task:teleport", ContextName::Task, InputAction::Teleport),
     ] {
-        let active = name != "task:teleport" || session.kind == RemoteDetailKind::Generic;
+        // CC: only the plain view has these keys (`:510-526`); the ultraplan
+        // (`:98-317`) and review (`:322-455`) views close through their menu.
+        let active = session.kind == RemoteDetailKind::Generic;
         let mut pending = pending;
         use_keybinding(
             &mut hooks,

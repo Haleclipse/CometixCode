@@ -135,7 +135,11 @@ pub fn AgentEditor<'a>(
         match result {
             Ok(_) => {
                 error.set(None);
-                (props.on_saved)(format!("Updated agent: {}", agent.agent_type));
+                // CC AgentEditor.tsx:122.
+                (props.on_saved)(format!(
+                    "Updated agent: {}",
+                    chalk::Chalk::new().bold().apply(&agent.agent_type)
+                ));
             }
             Err(message) => error.set(Some(message)),
         }

@@ -2,6 +2,7 @@
 
 use crate::commands::Command;
 use crate::components::design_system::dialog::Dialog;
+use crate::constants::oauth::OAuthCredentialSideEffectsUnavailable;
 use crate::tool::ToolUseContext;
 use crate::utils::process_user_input::ProcessUserInputBaseResult;
 use crate::utils::process_user_input::process_slash_command::{
@@ -67,12 +68,19 @@ pub fn clear_auth_related_caches() {
 
 #[derive(Default, Props)]
 pub struct LogoutCommandProps<'a> {
-    pub on_done: HandlerMut<'a, String>,
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
+    /// A `performLogout` throw rejects CC's `call`; the local-jsx `.catch`
+    /// logs it and resolves with no rows (`processSlashCommand.tsx:843-855`).
+    pub on_error: HandlerMut<'a, ()>,
 }
 
-/// Maps to CC `commands/logout/logout.tsx#call`'s completion text. The source
-/// schedules process shutdown after completion; REPL owns that lifecycle and
-/// keeps the current process alive while the OAuth side-effect gate is closed.
+/// Maps to CC `commands/logout/logout.tsx:77-89` `call`. CC never calls
+/// onDone: it renders the success text and exits the process 200 ms later.
+/// Cometix-specific deviation: process shutdown is not ported, so the success
+/// text is reported as a system result instead and the panel does not stay
+/// mounted; while the OAuth side-effect gate is closed, its refusal is
+/// reported the same way. Either way the outcome is known on the first
+/// render, so the dialog never waits for a key.
 #[component]
 pub fn LogoutCommand<'a>(
     props: &mut LogoutCommandProps<'a>,
@@ -81,24 +89,39 @@ pub fn LogoutCommand<'a>(
     let theme = hooks.use_context::<Theme>();
     let mut started = hooks.use_state(|| false);
     let mut result = hooks.use_state(|| Option::<String>::None);
+    let mut failed = hooks.use_state(|| false);
     if !started.get() {
         started.set(true);
-        let output = match perform_logout(true) {
-            Ok(()) => "Successfully logged out from your Anthropic account.".to_string(),
-            Err(error) => format!("Logout unavailable: {error}"),
-        };
-        result.set(Some(output));
+        match perform_logout(true) {
+            Ok(()) => result.set(Some(
+                "Successfully logged out from your Anthropic account.".to_string(),
+            )),
+            Err(error) if error.is::<OAuthCredentialSideEffectsUnavailable>() => {
+                result.set(Some(format!("Logout unavailable: {error}")))
+            }
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                failed.set(true);
+            }
+        }
+    }
+    if failed.get() {
+        failed.set(false);
+        (props.on_error)(());
     }
     let output = result.read().clone();
     if let Some(output) = output {
         result.set(None);
-        (props.on_done)(output);
+        (props.on_done)(crate::types::command::LocalCommandUiDone {
+            result: Some(output),
+            display: Some(crate::types::command::CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
     element! {
         Dialog(
             title: "Logout".to_string(),
             color: Some(theme.permission),
-            on_cancel: move |_| result.set(Some("Logout cancelled".to_string())),
         ) {
             Text(content: "Signing out from your Anthropic account…".to_string(), wrap: TextWrap::Wrap)
         }

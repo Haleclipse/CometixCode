@@ -32,6 +32,7 @@ use crate::components::help_v2::general::General;
 use crate::constants::product;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
+use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -40,7 +41,8 @@ const DOCS_URL: &str = "https://code.claude.com/docs/en/overview";
 
 #[derive(Default, Props)]
 pub struct HelpV2Props<'a> {
-    pub on_close: HandlerMut<'a, ()>,
+    /// CC `onClose: LocalJSXCommandOnDone`.
+    pub on_close: HandlerMut<'a, LocalCommandUiDone>,
     pub commands: Option<Arc<Vec<Command>>>,
 }
 
@@ -93,7 +95,11 @@ pub fn HelpV2<'a>(props: &mut HelpV2Props<'a>, mut hooks: Hooks) -> impl Into<An
 
     if should_close.get() {
         should_close.set(false);
-        (props.on_close)(());
+        (props.on_close)(LocalCommandUiDone {
+            result: Some("Help dialog dismissed".to_string()),
+            display: Some(CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
 
     let commands = hooks.use_const({
@@ -194,7 +200,7 @@ mod tests {
 
     #[derive(Default, Props)]
     struct HelpHarnessProps {
-        closes: Option<Arc<Mutex<usize>>>,
+        closes: Option<Arc<Mutex<Vec<LocalCommandUiDone>>>>,
     }
 
     /// HelpV2 under the keybinding runtime and theme it mounts with, and a
@@ -207,19 +213,19 @@ mod tests {
             KeybindingRuntime::with_default_bindings(),
         );
         let closes = props.closes.clone().unwrap_or_default();
-        let counted = closes.clone();
+        let recorded = closes.clone();
         let mut keys = hooks.use_state(|| 0usize);
         hooks.use_terminal_events(move |event| {
             if matches!(event, TerminalEvent::Key(key) if key.kind == KeyEventKind::Press) {
                 keys.set(keys.get() + 1);
             }
         });
-        let close_count = *closes.lock().unwrap();
+        let close_count = closes.lock().unwrap().len();
         element! {
             ContextProvider(value: Context::owned(runtime)) {
                 ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                     View(flex_direction: FlexDirection::Column, width: 100u32) {
-                        HelpV2(on_close: move |_| *counted.lock().unwrap() += 1)
+                        HelpV2(on_close: move |done| recorded.lock().unwrap().push(done))
                         Text(content: format!("keys={} closes={close_count}", keys.get()))
                     }
                 }
@@ -241,14 +247,15 @@ mod tests {
     /// an unbound F12 to settle; returns the last frame and the close count.
     fn drive(batches: Vec<Vec<KeyEvent>>) -> (String, usize) {
         let (frames, closes) = drive_frames(batches);
-        (frames.last().cloned().unwrap_or_default(), closes)
+        (frames.last().cloned().unwrap_or_default(), closes.len())
     }
 
     /// As [`drive`], returning the frame each batch settled on (the last is
-    /// the F12 one). Panics if a frame takes over ten seconds, or if the
-    /// render loop ends (the app exited) before the last batch settled.
-    fn drive_frames(batches: Vec<Vec<KeyEvent>>) -> (Vec<String>, usize) {
-        let closes = Arc::new(Mutex::new(0usize));
+    /// the F12 one) and each `onClose` call. Panics if a frame takes over ten
+    /// seconds, or if the render loop ends (the app exited) before the last
+    /// batch settled.
+    fn drive_frames(batches: Vec<Vec<KeyEvent>>) -> (Vec<String>, Vec<LocalCommandUiDone>) {
+        let closes = Arc::new(Mutex::new(Vec::new()));
         let counted = closes.clone();
         let frames = futures::executor::block_on(async move {
             let (keys, events) = async_channel::unbounded();
@@ -293,7 +300,7 @@ mod tests {
             }
             settled
         });
-        let closes = *closes.lock().unwrap();
+        let closes = closes.lock().unwrap().clone();
         (frames, closes)
     }
 
@@ -388,8 +395,16 @@ mod tests {
         // (module doc), with the same single close.
         let (_, closes) = drive(keys(&[KeyCode::Tab, KeyCode::Down, KeyCode::Esc]));
         assert_eq!(closes, 1);
-        let (_, closes) = drive(keys(&[KeyCode::Esc]));
-        assert_eq!(closes, 1);
+        // CC :35 `onClose('Help dialog dismissed', { display: 'system' })`.
+        let (_, closes) = drive_frames(keys(&[KeyCode::Esc]));
+        assert_eq!(
+            closes,
+            vec![LocalCommandUiDone {
+                result: Some("Help dialog dismissed".to_string()),
+                display: Some(CommandResultDisplay::System),
+                ..Default::default()
+            }]
+        );
     }
 
     #[test]
@@ -404,7 +419,7 @@ mod tests {
             "canvas=\n{text}"
         );
         assert!(!text.contains("to cancel"), "canvas=\n{text}");
-        assert_eq!(closes, 0);
+        assert!(closes.is_empty());
     }
 
     #[test]

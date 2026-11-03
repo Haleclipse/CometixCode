@@ -315,7 +315,8 @@ fn BtwSideQuestionView<'a>(
 pub struct BtwSideQuestionProps<'a> {
     pub question: String,
     pub context: Arc<crate::tool::ToolUseContext>,
-    pub on_done: HandlerMut<'a, ()>,
+    /// CC `onDone(result?, options?)`.
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 /// Maps to: CC `BtwSideQuestion` (`btw.tsx:43-151`).
@@ -357,9 +358,13 @@ pub fn BtwSideQuestion<'a>(
         spinner_interval(finished),
     );
 
+    // CC `:58-68`: `onDone(undefined, { display: 'skip' })`.
     if pending_done.get() {
         pending_done.set(false);
-        (props.on_done)(());
+        (props.on_done)(crate::types::command::LocalCommandUiDone {
+            display: Some(crate::types::command::CommandResultDisplay::Skip),
+            ..Default::default()
+        });
     }
     let mut pending_done_for_view = pending_done;
     element! {

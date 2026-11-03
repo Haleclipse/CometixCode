@@ -8,7 +8,7 @@ use iocraft::prelude::*;
 #[derive(Default, Props)]
 pub struct AgentsCommandProps<'a> {
     pub tools: Vec<AgentToolOption>,
-    pub on_done: HandlerMut<'a, String>,
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 #[component]
@@ -19,7 +19,7 @@ pub fn AgentsCommand<'a>(
     let definitions = hooks.use_state(|| {
         get_agent_definitions_with_overrides(&crate::bootstrap::state::get_original_cwd())
     });
-    let mut pending = hooks.use_state(|| None::<String>);
+    let mut pending = hooks.use_state(|| None::<crate::types::command::LocalCommandUiDone>);
     let done = { pending.read().clone() };
     if let Some(done) = done {
         pending.set(None);
@@ -30,7 +30,7 @@ pub fn AgentsCommand<'a>(
     element! {
         AgentsMenu(
             tools: props.tools.clone(), all_agents: snapshot.all_agents, active_agents: snapshot.active_agents,
-            on_exit: move |message| exit.set(Some(message)),
+            on_exit: move |done| exit.set(Some(done)),
         )
     }
 }

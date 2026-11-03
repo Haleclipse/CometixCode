@@ -92,8 +92,10 @@ pub fn ConfirmStepWrapper<'a>(
     let completed_editor = { editor_result.read().clone() };
     if let Some((agent_type, _result)) = completed_editor {
         editor_result.set(None);
+        // CC ConfirmStepWrapper.tsx:85-88.
         (props.on_complete)(format!(
-            "Created agent: {agent_type} and opened in editor. If you made edits, restart to load the latest version."
+            "Created agent: {} and opened in editor. If you made edits, restart to load the latest version.",
+            chalk::Chalk::new().bold().apply(&agent_type)
         ));
     }
     let action = { *pending.read() };
@@ -115,7 +117,10 @@ pub fn ConfirmStepWrapper<'a>(
                             Err(error) => save_error.set(Some(error)),
                         }
                     } else {
-                        (props.on_complete)(format!("Created agent: {}", agent.agent_type));
+                        (props.on_complete)(format!(
+                            "Created agent: {}",
+                            chalk::Chalk::new().bold().apply(&agent.agent_type)
+                        ));
                     }
                 }
                 Err(error) => save_error.set(Some(error)),

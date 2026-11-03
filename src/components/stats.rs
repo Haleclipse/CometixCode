@@ -802,7 +802,8 @@ fn spawn_stats_load(sender: async_channel::Sender<StatsAsyncEvent>, range: Stats
 
 #[derive(Default, Props)]
 pub struct StatsProps<'a> {
-    pub on_close: HandlerMut<'a, String>,
+    /// CC `onClose: LocalJSXCommandOnDone`.
+    pub on_close: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 /// Maps to: CC `components/Stats.tsx#Stats` / `StatsContent`.
@@ -891,6 +892,23 @@ pub fn Stats<'a>(props: &mut StatsProps<'a>, mut hooks: Hooks) -> impl Into<AnyE
         },
     );
 
+    // CC `:176-180`: `useKeybinding('confirm:no', handleClose, { context:
+    // 'Confirmation' })` (Esc and `n` by default).
+    let runtime = hooks
+        .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
+        .map(|runtime| runtime.clone());
+    crate::keybindings::use_keybinding::use_keybinding(
+        &mut hooks,
+        runtime,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Confirmation,
+        || true,
+        move || {
+            pending_close.set(Some("Stats dialog dismissed".to_string()));
+            true
+        },
+    );
+
     hooks.use_propagated_terminal_events({
         let current_result = result.read().clone();
         move |event| {
@@ -908,7 +926,9 @@ pub fn Stats<'a>(props: &mut StatsProps<'a>, mut hooks: Hooks) -> impl Into<AnyE
             }
             let ctrl = modifiers.contains(KeyModifiers::CONTROL);
             match code {
-                KeyCode::Esc | KeyCode::Char('c' | 'd') if *code == KeyCode::Esc || ctrl => {
+                // CC `:182-186`: Ctrl+C/D close from the raw input; Esc is
+                // `confirm:no` below.
+                KeyCode::Char('c' | 'd') if ctrl => {
                     pending_close.set(Some("Stats dialog dismissed".to_string()));
                     event.stop_propagation();
                 }
@@ -977,7 +997,12 @@ pub fn Stats<'a>(props: &mut StatsProps<'a>, mut hooks: Hooks) -> impl Into<AnyE
     let close_message = { pending_close.read().clone() };
     if let Some(message) = close_message {
         pending_close.set(None);
-        (props.on_close)(message);
+        // CC `:176-186`: both closes are `{ display: 'system' }`.
+        (props.on_close)(crate::types::command::LocalCommandUiDone {
+            result: Some(message),
+            display: Some(crate::types::command::CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
 
     let display_result = result.read().clone();

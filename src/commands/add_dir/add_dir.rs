@@ -78,19 +78,23 @@ pub fn handle_add_directory(path: &str, remember: bool, app_store: &AppStore) ->
         set_additional_directories_for_claude_md(current_dirs);
     }
     crate::utils::sandbox::sandbox_adapter::refresh_config();
-    // Same no-color Chalk projection as validation.rs. The shared Chalk
-    // force-color/environment owner remains unavailable; text is source exact.
+    let bold_path = chalk::Chalk::new().bold().apply(path);
     let message = if remember {
         match persist_permission_update(&permission_update) {
-            Ok(_) => format!("Added {path} as a working directory and saved to local settings"),
+            Ok(_) => {
+                format!("Added {bold_path} as a working directory and saved to local settings")
+            }
             Err(error) => format!(
-                "Added {path} as a working directory. Failed to save to local settings: {error}"
+                "Added {bold_path} as a working directory. Failed to save to local settings: {error}"
             ),
         }
     } else {
-        format!("Added {path} as a working directory for this session")
+        format!("Added {bold_path} as a working directory for this session")
     };
-    format!("{message} · /permissions to manage")
+    format!(
+        "{message} {}",
+        chalk::Chalk::new().dim().apply("· /permissions to manage")
+    )
 }
 
 #[derive(Default, Props)]
@@ -136,7 +140,8 @@ enum AddDirOutcome {
 pub struct AddDirCommandProps<'a> {
     pub args: String,
     pub app_store: Option<AppStore>,
-    pub on_done: HandlerMut<'a, String>,
+    /// CC `onDone`; every add-dir.tsx call is the default display.
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
     pub on_error: HandlerMut<'a, ()>,
 }
 
@@ -215,7 +220,10 @@ pub fn AddDirCommand<'a>(
     let completed = pending_done.read().clone();
     if let Some(message) = completed {
         pending_done.set(None);
-        (props.on_done)(message);
+        (props.on_done)(crate::types::command::LocalCommandUiDone {
+            result: Some(message),
+            ..Default::default()
+        });
     }
     let Some(prepared) = prepared.read().clone() else {
         return element! { View }.into_any();
@@ -226,9 +234,15 @@ pub fn AddDirCommand<'a>(
             AddDirError(message: message, args: props.args.clone(), on_done: move |_| pending_done.set(Some(done_message.clone())))
         }.into_any();
     }
+    // CC `:119` / `:148-150`.
     let cancel_message = prepared.directory_path.as_ref().map_or_else(
         || "Did not add a working directory.".to_string(),
-        |path| format!("Did not add {path} as a working directory."),
+        |path| {
+            format!(
+                "Did not add {} as a working directory.",
+                chalk::Chalk::new().bold().apply(path)
+            )
+        },
     );
     let sender = requests.0.clone();
     element! {
@@ -250,6 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn call_matches_official_empty_input_and_help_branch() {
+        chalk::set_stdout_level(0);
         let store = AppStore::new(AppState::default(), None);
         for args in ["", " \t\u{feff}"] {
             let result = call(args, &store).await.unwrap();
@@ -271,6 +286,13 @@ mod tests {
         let prior_dirs = get_additional_directories_for_claude_md();
         set_additional_directories_for_claude_md(vec![PathBuf::from("/first")]);
         let store = AppStore::new(AppState::default(), None);
+        // CC `:104-108`: the path in `chalk.bold`, the hint in `chalk.dim`.
+        chalk::set_stdout_level(3);
+        assert_eq!(
+            handle_add_directory("/second", false, &store),
+            "Added \u{1b}[1m/second\u{1b}[22m as a working directory for this session \u{1b}[2m· /permissions to manage\u{1b}[22m"
+        );
+        chalk::set_stdout_level(0);
         let message = handle_add_directory("/second", false, &store);
         assert_eq!(
             message,
@@ -296,6 +318,7 @@ mod tests {
         let prior_dirs = get_additional_directories_for_claude_md();
         let previous = crate::bootstrap::state::is_session_persistence_disabled();
         crate::bootstrap::state::set_session_persistence_disabled(true);
+        chalk::set_stdout_level(0);
         let store = AppStore::new(AppState::default(), None);
         let message = handle_add_directory("/remember-failure", true, &store);
         assert_eq!(
@@ -333,6 +356,7 @@ mod tests {
         let _skip = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
         let _project = PinnedProjectDir::at(&workdir);
         crate::utils::settings::settings_cache::reset_settings_cache();
+        chalk::set_stdout_level(0);
         let store = AppStore::new(AppState::default(), None);
         assert_eq!(
             handle_add_directory("/saved-extra", true, &store),

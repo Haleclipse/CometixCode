@@ -35,7 +35,8 @@ pub fn dispatch(
 
 #[derive(Default, Props)]
 pub struct LoginCommandProps<'a> {
-    pub on_done: HandlerMut<'a, String>,
+    /// CC `onDone`; `login.tsx:77` reports with the default display.
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 /// Render-only login flow backed by the existing ConsoleOAuthFlow. The final
@@ -46,7 +47,11 @@ pub fn LoginCommand<'a>(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
-    let mut pending = hooks.use_state(|| Option::<String>::None);
+    let interrupted = || crate::types::command::LocalCommandUiDone {
+        result: Some("Login interrupted".to_string()),
+        ..Default::default()
+    };
+    let mut pending = hooks.use_state(|| None::<crate::types::command::LocalCommandUiDone>);
     hooks.use_terminal_events({
         let mut pending = pending;
         move |event| {
@@ -57,11 +62,18 @@ pub fn LoginCommand<'a>(
                 return;
             }
             match code {
-                KeyCode::Enter => pending.set(Some(
-                    "OAuth login is unavailable in this build (credential side effects are disabled)."
-                        .to_string(),
-                )),
-                KeyCode::Esc => pending.set(Some("Login interrupted".to_string())),
+                // Cometix-specific deviation: the OAuth flow is gated off.
+                // CC never says this, so it stays a system row, out of the
+                // model's context (as /logout's refusal).
+                KeyCode::Enter => pending.set(Some(crate::types::command::LocalCommandUiDone {
+                    result: Some(
+                        "OAuth login is unavailable in this build (credential side effects are disabled)."
+                            .to_string(),
+                    ),
+                    display: Some(crate::types::command::CommandResultDisplay::System),
+                    ..Default::default()
+                })),
+                KeyCode::Esc => pending.set(Some(interrupted())),
                 _ => {}
             }
         }
@@ -75,7 +87,7 @@ pub fn LoginCommand<'a>(
         Dialog(
             title: "Login".to_string(),
             color: Some(theme.permission),
-            on_cancel: move |_| pending.set(Some("Login interrupted".to_string())),
+            on_cancel: move |_| pending.set(Some(interrupted())),
         ) {
             ConsoleOAuthFlow(
                 oauth_status: OAuthStatus::Idle,

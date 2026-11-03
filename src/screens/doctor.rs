@@ -152,8 +152,8 @@ fn doctor_search_status(diagnostic: &DiagnosticInfo) -> String {
 /// Maps to: CC `screens/Doctor.tsx` `Props`.
 #[derive(Default, Props)]
 pub struct DoctorProps<'a> {
-    /// Rust-side equivalent of official `onDone(...)` dismissal callback.
-    pub on_close: HandlerMut<'a, ()>,
+    /// CC `onDone: LocalJSXCommandOnDone`.
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
     /// Maps to CC `screens/Doctor.tsx` `<KeybindingWarnings />`, with the
     /// runtime keybinding loader snapshot supplied by the caller. Keeping this
     /// explicit avoids filesystem reads in the safe Doctor screen.
@@ -205,9 +205,14 @@ pub fn Doctor<'a>(props: &mut DoctorProps<'a>, mut hooks: Hooks) -> impl Into<An
         || true,
     );
 
+    // CC `:231-233` `handleDismiss`.
     if should_close.get() {
         should_close.set(false);
-        (props.on_close)(());
+        (props.on_done)(crate::types::command::LocalCommandUiDone {
+            result: Some("Claude Code diagnostics dismissed".to_string()),
+            display: Some(crate::types::command::CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
 
     let diagnostic = get_doctor_diagnostic();
@@ -527,7 +532,7 @@ mod tests {
                 )) {
                     ContextProvider(value: Context::owned(current_theme)) {
                         Doctor(
-                        on_close: move |_| {
+                        on_done: move |_| {
                             *close_for_handler.lock().expect("close mutex") += 1;
                         },
                         )

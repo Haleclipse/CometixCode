@@ -48,7 +48,8 @@ pub struct AgentsMenuProps<'a> {
     pub tools: Vec<AgentToolOption>,
     pub all_agents: Vec<AgentDefinition>,
     pub active_agents: Vec<AgentDefinition>,
-    pub on_exit: HandlerMut<'a, String>,
+    /// CC `onExit: (result?, options?) => void`, the command's onDone.
+    pub on_exit: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 #[component]
@@ -63,12 +64,12 @@ pub fn AgentsMenu<'a>(
     let mut pending_menu = hooks.use_state(|| None::<String>);
     let mut pending_delete = hooks.use_state(|| None::<AgentDefinition>);
     let mut pending_created = hooks.use_state(|| None::<String>);
-    let mut pending_exit = hooks.use_state(|| None::<String>);
+    let mut pending_exit = hooks.use_state(|| None::<crate::types::command::LocalCommandUiDone>);
 
     let exit = { pending_exit.read().clone() };
-    if let Some(message) = exit {
+    if let Some(done) = exit {
         pending_exit.set(None);
-        (props.on_exit)(message);
+        (props.on_exit)(done);
     }
 
     let menu_action = { pending_menu.read().clone() };
@@ -104,15 +105,18 @@ pub fn AgentsMenu<'a>(
                     .cloned()
                     .collect::<Vec<_>>();
                 all_agents.set(next);
+                // CC AgentsMenu.tsx:97-100.
                 let mut next_changes = changes.read().clone();
-                next_changes.push(format!("Deleted agent: {}", agent.agent_type));
+                next_changes.push(format!(
+                    "Deleted agent: {}",
+                    chalk::Chalk::new().bold().apply(&agent.agent_type)
+                ));
                 changes.set(next_changes);
                 mode.set(MenuMode::List);
             }
+            // CC :102-104: logged only, not a change; the confirmation stays.
             Err(error) => {
-                let mut next_changes = changes.read().clone();
-                next_changes.push(format!("Failed to delete {}: {error}", agent.agent_type));
-                changes.set(next_changes);
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
             }
         }
     }
@@ -153,9 +157,15 @@ pub fn AgentsMenu<'a>(
             return element! { Fragment {
                 AgentsList(
                     source: Some(AgentsListSource::All), agents: resolved, changes: changes_snapshot,
+                    // CC AgentsMenu.tsx:135-143: the changes take the default
+                    // display, a plain dismissal is system.
                     on_back: move |_| {
                         let message = if exit_changes.is_empty() { "Agents dialog dismissed".to_string() } else { format!("Agent changes:\n{}", exit_changes.join("\n")) };
-                        exit.set(Some(message));
+                        exit.set(Some(crate::types::command::LocalCommandUiDone {
+                            result: Some(message),
+                            display: exit_changes.is_empty().then_some(crate::types::command::CommandResultDisplay::System),
+                            ..Default::default()
+                        }));
                     },
                     on_select: move |agent| open_agent.set(MenuMode::Agent(agent)),
                     on_create_new: move |_| create.set(MenuMode::Create),

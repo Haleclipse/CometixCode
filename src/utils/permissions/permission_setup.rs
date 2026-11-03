@@ -1735,7 +1735,9 @@ mod directory_tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let fixture = DirectoryFixture::new();
         let _pwd = EnvVarGuard::unset("PWD");
-        let _color = EnvVarGuard::set("FORCE_COLOR", "0");
+        // The warnings carry addDirHelpMessage's `chalk.bold`; chalk reads its
+        // level from the real terminal, not the env carrier.
+        chalk::set_stdout_level(0);
         let first_file = fixture.file("first.txt");
         let second_file = fixture.file("second.txt");
         let missing = fixture.root.join("missing").to_string_lossy().into_owned();

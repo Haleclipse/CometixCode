@@ -83,14 +83,14 @@ pub async fn validate_directory_for_workspace(
     Ok(AddDirectoryResult::Success { absolute_path })
 }
 
-/// Maps to CC `commands/add-dir/validation.ts:95-111` `addDirHelpMessage`.
-/// Exact text for Chalk's no-color output. Partial seam: the shared Chalk color
-/// detection/styling owner is not ported, so TTY/forced-color bold is not applied.
+/// Maps to CC `commands/add-dir/validation.ts:95-111` `addDirHelpMessage`,
+/// paths in `chalk.bold`.
 pub fn add_dir_help_message(result: &AddDirectoryResult) -> String {
+    let bold = |text: &str| chalk::Chalk::new().bold().apply(text);
     match result {
         AddDirectoryResult::EmptyPath => "Please provide a directory path.".to_string(),
         AddDirectoryResult::PathNotFound { absolute_path, .. } => {
-            format!("Path {absolute_path} was not found.")
+            format!("Path {} was not found.", bold(absolute_path))
         }
         AddDirectoryResult::NotADirectory {
             directory_path,
@@ -101,7 +101,9 @@ pub fn add_dir_help_message(result: &AddDirectoryResult) -> String {
                 .unwrap_or(std::path::Path::new("."))
                 .to_string_lossy();
             format!(
-                "{directory_path} is not a directory. Did you mean to add the parent directory {parent_dir}?"
+                "{} is not a directory. Did you mean to add the parent directory {}?",
+                bold(directory_path),
+                bold(&parent_dir)
             )
         }
         AddDirectoryResult::AlreadyInWorkingDirectory {
@@ -109,11 +111,13 @@ pub fn add_dir_help_message(result: &AddDirectoryResult) -> String {
             working_dir,
         } => {
             format!(
-                "{directory_path} is already accessible within the existing working directory {working_dir}."
+                "{} is already accessible within the existing working directory {}.",
+                bold(directory_path),
+                bold(working_dir)
             )
         }
         AddDirectoryResult::Success { absolute_path } => {
-            format!("Added {absolute_path} as a working directory.")
+            format!("Added {} as a working directory.", bold(absolute_path))
         }
     }
 }
@@ -366,10 +370,20 @@ mod tests {
                 "Added /extra as a working directory.",
             ),
         ];
+        chalk::set_stdout_level(0);
         for (value, expected) in cases {
             let result: AddDirectoryResult = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(add_dir_help_message(&result), expected);
             assert_eq!(serde_json::to_value(result).unwrap(), value);
         }
+        // With colors the paths are bold.
+        chalk::set_stdout_level(3);
+        let result = AddDirectoryResult::Success {
+            absolute_path: "/extra".to_string(),
+        };
+        assert_eq!(
+            add_dir_help_message(&result),
+            "Added \u{1b}[1m/extra\u{1b}[22m as a working directory."
+        );
     }
 }
