@@ -25,7 +25,7 @@ pub enum AgentServerMenuAction {
 pub struct MCPAgentServerMenuProps<'a> {
     pub agent_server: Option<AgentMcpServerInfo>,
     pub on_cancel: HandlerMut<'a, ()>,
-    pub on_complete: Handler<String>,
+    pub on_complete: Handler<crate::types::command::LocalCommandUiDone>,
 }
 
 /// Maps to: CC `MCPAgentServerMenu.tsx` `useEffect(() => () =>
@@ -267,7 +267,10 @@ pub fn MCPAgentServerMenu<'a>(
     let pending_auth_result_value = { pending_auth_result.read().clone() };
     if let Some(result) = pending_auth_result_value {
         pending_auth_result.set(None);
-        (props.on_complete)(result);
+        (props.on_complete)(crate::types::command::LocalCommandUiDone {
+            result: Some(result),
+            ..Default::default()
+        });
     }
     let pending_action_value = { pending_action.read().clone() };
     if let Some(action) = pending_action_value {

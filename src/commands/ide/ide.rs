@@ -37,7 +37,31 @@ pub fn dispatch(
 pub struct IdeCommandProps<'a> {
     pub args: String,
     pub mcp_state: McpState,
-    pub on_done: HandlerMut<'a, String>,
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
+}
+
+fn is_open(args: &str) -> bool {
+    use crate::utils::string_utils::JsTrim;
+    args.js_trim() == "open"
+}
+
+/// The cancel each CC path answers with: `/ide open`'s selection is wrapped
+/// in `onDone('Exited without opening IDE', …)` (`ide.tsx:381-383`), the
+/// IDE screen's in `onDone('IDE selection cancelled', …)` (`:576`); both
+/// system.
+fn cancelled_done(args: &str) -> crate::types::command::LocalCommandUiDone {
+    crate::types::command::LocalCommandUiDone {
+        result: Some(
+            if is_open(args) {
+                "Exited without opening IDE"
+            } else {
+                "IDE selection cancelled"
+            }
+            .to_string(),
+        ),
+        display: Some(crate::types::command::CommandResultDisplay::System),
+        ..Default::default()
+    }
 }
 
 fn connected_ide_labels(mcp_state: &McpState) -> Vec<String> {
@@ -56,23 +80,42 @@ fn connected_ide_labels(mcp_state: &McpState) -> Vec<String> {
         .collect()
 }
 
-fn status_message(args: &str, mcp_state: &McpState) -> String {
+/// The panel's Enter result. Only `/ide open` with no IDE is a CC onDone
+/// (`ide.tsx:338-340`, the default display); the rest is this build's status
+/// surface (Cometix-specific deviation: detection, selection and the open flow
+/// are not ported), kept out of the model's context as system rows.
+fn status_done(args: &str, mcp_state: &McpState) -> crate::types::command::LocalCommandUiDone {
+    let system = Some(crate::types::command::CommandResultDisplay::System);
     let clients = connected_ide_labels(mcp_state);
-    let has_open = args.trim() == "open";
-    if clients.is_empty() {
+    let has_open = is_open(args);
+    let (result, display) = if clients.is_empty() {
         if has_open {
-            "No IDEs with Claude Code extension detected.".to_string()
+            (
+                "No IDEs with Claude Code extension detected.".to_string(),
+                None,
+            )
         } else {
-            "No connected IDE detected. Start an IDE with the Claude Code extension and run /ide again."
-                .to_string()
+            (
+                "No connected IDE detected. Start an IDE with the Claude Code extension and run /ide again."
+                    .to_string(),
+                system,
+            )
         }
     } else if has_open {
-        format!(
-            "Connected IDE: {}\nOpening the project is not available in this build.",
-            clients.join(", ")
+        (
+            format!(
+                "Connected IDE: {}\nOpening the project is not available in this build.",
+                clients.join(", ")
+            ),
+            system,
         )
     } else {
-        format!("Connected IDEs:\n{}", clients.join("\n"))
+        (format!("Connected IDEs:\n{}", clients.join("\n")), system)
+    };
+    crate::types::command::LocalCommandUiDone {
+        result: Some(result),
+        display,
+        ..Default::default()
     }
 }
 
@@ -85,9 +128,11 @@ pub fn IdeCommand<'a>(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
-    let mut pending = hooks.use_state(|| Option::<String>::None);
-    let summary = status_message(&props.args, &props.mcp_state);
-    let summary_for_event = summary.clone();
+    let mut pending = hooks.use_state(|| None::<crate::types::command::LocalCommandUiDone>);
+    let done_for_enter = status_done(&props.args, &props.mcp_state);
+    let summary = done_for_enter.result.clone().unwrap_or_default();
+    let cancelled = cancelled_done(&props.args);
+    let cancelled_for_dialog = cancelled.clone();
     hooks.use_terminal_events({
         let mut pending = pending;
         move |event| {
@@ -98,8 +143,8 @@ pub fn IdeCommand<'a>(
                 return;
             }
             match code {
-                KeyCode::Enter => pending.set(Some(summary_for_event.clone())),
-                KeyCode::Esc => pending.set(Some("IDE dialog dismissed".to_string())),
+                KeyCode::Enter => pending.set(Some(done_for_enter.clone())),
+                KeyCode::Esc => pending.set(Some(cancelled.clone())),
                 _ => {}
             }
         }
@@ -113,7 +158,7 @@ pub fn IdeCommand<'a>(
         Dialog(
             title: "IDE integrations".to_string(),
             color: Some(theme.ide),
-            on_cancel: move |_| pending.set(Some("IDE dialog dismissed".to_string())),
+            on_cancel: move |_| pending.set(Some(cancelled_for_dialog.clone())),
         ) {
             Text(content: summary, wrap: TextWrap::Wrap)
             Text(
@@ -130,16 +175,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_message_matches_no_connection_source_branches() {
+    fn status_done_matches_no_connection_source_branches() {
+        use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
         let state = McpState::default();
+        // The status surface is this build's own: a system row.
         assert_eq!(
-            status_message("", &state),
-            "No connected IDE detected. Start an IDE with the Claude Code extension and run /ide again."
+            status_done("", &state),
+            LocalCommandUiDone {
+                result: Some(
+                    "No connected IDE detected. Start an IDE with the Claude Code extension and run /ide again."
+                        .to_string()
+                ),
+                display: Some(CommandResultDisplay::System),
+                ..Default::default()
+            }
         );
+        // CC `ide.tsx:338-340`: the default display.
         assert_eq!(
-            status_message("open", &state),
-            "No IDEs with Claude Code extension detected."
+            status_done(" open ", &state),
+            LocalCommandUiDone {
+                result: Some("No IDEs with Claude Code extension detected.".to_string()),
+                ..Default::default()
+            }
         );
+    }
+
+    #[test]
+    fn cancel_matches_the_official_wrapper_of_each_path() {
+        use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
+        let system = |text: &str| LocalCommandUiDone {
+            result: Some(text.to_string()),
+            display: Some(CommandResultDisplay::System),
+            ..Default::default()
+        };
+        // CC `ide.tsx:381-383` and `:576`.
+        assert_eq!(cancelled_done("open"), system("Exited without opening IDE"));
+        assert_eq!(cancelled_done(""), system("IDE selection cancelled"));
     }
 
     #[test]

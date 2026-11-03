@@ -5,6 +5,7 @@
 
 use crate::components::log_selector::LogSelector;
 use crate::components::spinner::Spinner;
+use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
 use crate::types::logs::LogOption;
 use crate::utils::cross_project_resume::{CrossProjectResumeResult, check_cross_project_resume};
 use crate::utils::get_worktree_paths::get_worktree_paths;
@@ -18,9 +19,20 @@ pub struct ResumeCommandProps<'a> {
     /// L1 source process.stdout carrier retained outside this command panel.
     pub command_stdout: Option<StdoutHandle>,
     pub current_session_id: Option<String>,
-    pub on_close: HandlerMut<'a, ()>,
+    /// CC `onDone`. Owned, because the cross-project branch answers after an
+    /// awaited clipboard write that can outlive the panel.
+    pub on_done: Handler<LocalCommandUiDone>,
+    /// CC `onResume`.
     pub on_select: HandlerMut<'a, LogOption>,
-    pub on_result: Handler<String>,
+}
+
+/// `onDone(text)`: every resume.tsx notice but the cancel is the default
+/// display.
+fn notice(text: &str) -> LocalCommandUiDone {
+    LocalCommandUiDone {
+        result: Some(text.to_string()),
+        ..Default::default()
+    }
 }
 
 const NO_CONVERSATIONS_NOTICE: &str = "No conversations found to resume";
@@ -114,10 +126,10 @@ pub fn ResumeCommand<'a>(
     let mut pending_result = hooks.use_state(|| Option::<String>::None);
     // Maps to: CC resume.tsx:154-174 handleSelect's awaited cross-project branch.
     // The owned callback survives child unmount like the source async function.
-    let on_result = props.on_result.clone();
+    let on_done = props.on_done.clone();
     let handle_select_cross_project = Handler::from(move |command: String| {
         let stdout = stdout.clone();
-        let on_result = on_result.clone();
+        let on_done = on_done.clone();
         let copy = stdout.prepare_clipboard(&command);
         crate::utils::process_runtime::runtime_handle_for_detached_work()
             .expect("clipboard requires the initialized process runtime")
@@ -129,7 +141,12 @@ pub fn ResumeCommand<'a>(
                         return;
                     }
                 }
-                on_result(cross_project_message(&command));
+                // CC :170 `onDone(message, { display: 'user' })`.
+                on_done(LocalCommandUiDone {
+                    result: Some(cross_project_message(&command)),
+                    display: Some(CommandResultDisplay::User),
+                    ..Default::default()
+                });
             });
     });
     let load_channel = hooks.use_const(|| std::sync::Arc::new(async_channel::unbounded::<bool>()));
@@ -207,14 +224,19 @@ pub fn ResumeCommand<'a>(
     // terminal scrollback, which is what makes mouse-wheel history scrolling work.
     let max_height = rows.saturating_add(1).max(1) as usize;
 
+    // CC `:179-181` `handleCancel`.
     if pending_close.get() {
         pending_close.set(false);
-        (props.on_close)(());
+        (props.on_done)(LocalCommandUiDone {
+            result: Some("Resume cancelled".to_string()),
+            display: Some(CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
     let result = { pending_result.read().clone() };
     if let Some(message) = result {
         pending_result.set(None);
-        (props.on_result)(message);
+        (props.on_done)(notice(&message));
     }
     let selected = { pending_select.read().clone() };
     if let Some(log) = selected {
@@ -224,7 +246,7 @@ pub fn ResumeCommand<'a>(
         if !get_session_id_from_log(&log)
             .is_some_and(|session_id| crate::utils::session_storage::validate_uuid(&session_id))
         {
-            (props.on_result)(RESUME_FAILED_NOTICE.to_string());
+            (props.on_done)(notice(RESUME_FAILED_NOTICE));
         } else {
             match check_cross_project_resume(&log, show_all_projects.get(), &worktree_paths.read())
             {

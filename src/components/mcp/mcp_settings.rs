@@ -74,7 +74,8 @@ pub const NO_MCP_SERVERS_CONFIGURED: &str = "No MCP servers configured. Please r
 
 #[derive(Default, Props)]
 pub struct MCPSettingsProps {
-    pub on_complete: Handler<String>,
+    /// CC `onComplete`, the command's onDone, handed down to every panel.
+    pub on_complete: Handler<crate::types::command::LocalCommandUiDone>,
 }
 
 fn remote_server_authentication_state_for_settings(
@@ -235,7 +236,10 @@ pub fn MCPSettings(props: &MCPSettingsProps, mut hooks: Hooks) -> impl Into<AnyE
                 // of rendering a no-client management panel.
                 if no_servers && !did_complete_empty.get() {
                     did_complete_empty.set(true);
-                    on_complete(NO_MCP_SERVERS_CONFIGURED.to_string());
+                    on_complete(crate::types::command::LocalCommandUiDone {
+                        result: Some(NO_MCP_SERVERS_CONFIGURED.to_string()),
+                        ..Default::default()
+                    });
                 } else if !no_servers && did_complete_empty.get() {
                     did_complete_empty.set(false);
                 }
@@ -383,29 +387,22 @@ mod tests {
     use super::*;
     use crate::services::mcp::types::{ConfigScope, ServerResource};
     use futures::StreamExt;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     #[test]
     fn mcp_settings_no_servers_completes_instead_of_rendering_no_client_panel() {
-        let results = Arc::new(Mutex::new(Vec::<String>::new()));
-        let results_for_handler = Arc::clone(&results);
-        let last = Arc::new(Mutex::new(String::new()));
-        let last_for_loop = Arc::clone(&last);
-
-        futures::executor::block_on(async move {
+        use futures::future::{Either, select};
+        let (done_tx, done_rx) = async_channel::unbounded();
+        let (done, frames) = futures::executor::block_on(async move {
             let mut app = element! {
                 // Reads `state.mcp`. Default state IS the fixture here — this
                 // test asserts the empty-server path completes instead of
                 // rendering a panel, and default AppState has no MCP clients.
                 crate::state::app_state::AppStateProvider(
                     children: crate::state::app_state::ProviderChildren::new(move || {
-                        let results_for_handler = Arc::clone(&results_for_handler);
+                        let done_tx = done_tx.clone();
                         element! {
                             MCPSettings(
-                                on_complete: move |result: String| {
-                                    results_for_handler.lock().expect("results mutex").push(result);
-                                }
+                                on_complete: move |done| done_tx.try_send(done).expect("done channel open"),
                             )
                         }.into_any()
                     }),
@@ -414,29 +411,32 @@ mod tests {
             let mut render_loop = Box::pin(
                 app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(120, 24)),
             );
-            for _ in 0..4 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                *last_for_loop.lock().expect("last canvas mutex") = canvas.to_string();
+            // The onDone ends the wait: it need not change the frame.
+            let mut frames = Vec::new();
+            loop {
+                match select(render_loop.next(), Box::pin(done_rx.recv())).await {
+                    Either::Right((done, _)) => break (done.ok(), frames),
+                    Either::Left((None, _)) => break (None, frames),
+                    Either::Left((Some(canvas), _)) => frames.push(canvas.to_string()),
+                }
             }
         });
 
-        let text = last.lock().expect("last canvas mutex").clone();
+        // CC MCPSettings.tsx:140: the default display.
         assert_eq!(
-            results.lock().expect("results mutex").as_slice(),
-            &[NO_MCP_SERVERS_CONFIGURED.to_string()]
+            done,
+            Some(crate::types::command::LocalCommandUiDone {
+                result: Some(NO_MCP_SERVERS_CONFIGURED.to_string()),
+                ..Default::default()
+            })
         );
-        assert!(!text.contains("Manage MCP servers"), "canvas=\n{text}");
-        assert!(
-            !text.contains("No MCP servers configured"),
-            "canvas=\n{text}"
-        );
+        for text in &frames {
+            assert!(!text.contains("Manage MCP servers"), "canvas=\n{text}");
+            assert!(
+                !text.contains("No MCP servers configured"),
+                "canvas=\n{text}"
+            );
+        }
     }
 
     #[test]

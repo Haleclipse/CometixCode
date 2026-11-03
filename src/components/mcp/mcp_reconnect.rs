@@ -13,7 +13,7 @@ use iocraft::prelude::*;
 #[derive(Default, Props)]
 pub struct MCPReconnectProps {
     pub server_name: String,
-    pub on_complete: Handler<String>,
+    pub on_complete: Handler<crate::types::command::LocalCommandUiDone>,
 }
 
 pub fn reconnect_result_from_status(
@@ -90,7 +90,10 @@ pub fn MCPReconnect(props: &MCPReconnectProps, mut hooks: Hooks) -> impl Into<An
     let pending_result_value = { pending_result.read().clone() };
     if let Some(result) = pending_result_value {
         pending_result.set(None);
-        (props.on_complete)(result);
+        (props.on_complete)(crate::types::command::LocalCommandUiDone {
+            result: Some(result),
+            ..Default::default()
+        });
     }
 
     if is_reconnecting.get() {

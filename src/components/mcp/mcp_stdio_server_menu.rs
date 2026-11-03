@@ -32,7 +32,7 @@ pub struct MCPStdioServerMenuProps<'a> {
     pub server: Option<ServerInfo>,
     pub on_view_tools: HandlerMut<'a, ()>,
     pub on_cancel: HandlerMut<'a, ()>,
-    pub on_complete: Handler<String>,
+    pub on_complete: Handler<crate::types::command::LocalCommandUiDone>,
     pub borderless: bool,
 }
 
@@ -214,7 +214,10 @@ pub fn MCPStdioServerMenu<'a>(
     let pending_runtime_result_value = { pending_runtime_result.read().clone() };
     if let Some(result) = pending_runtime_result_value {
         pending_runtime_result.set(None);
-        (props.on_complete)(result);
+        (props.on_complete)(crate::types::command::LocalCommandUiDone {
+            result: Some(result),
+            ..Default::default()
+        });
     }
     if pending_runtime_cancel.get() {
         pending_runtime_cancel.set(false);

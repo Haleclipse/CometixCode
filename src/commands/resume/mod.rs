@@ -35,10 +35,16 @@ impl fmt::Display for ResumeError {
         match self {
             Self::NoQuery => write!(f, "No conversation id or search term provided"),
             Self::NoConversations => write!(f, "No conversations found to resume."),
-            Self::SessionNotFound { arg } => write!(f, "Session {arg} was not found."),
+            // CC resume.tsx:36-43 `resumeHelpMessage`, the arg in `chalk.bold`.
+            Self::SessionNotFound { arg } => write!(
+                f,
+                "Session {} was not found.",
+                chalk::Chalk::new().bold().apply(arg)
+            ),
             Self::MultipleMatches { arg, count } => write!(
                 f,
-                "Found {count} sessions matching {arg}. Please use /resume to pick a specific session."
+                "Found {count} sessions matching {}. Please use /resume to pick a specific session.",
+                chalk::Chalk::new().bold().apply(arg)
             ),
         }
     }

@@ -471,7 +471,16 @@ pub struct CopyPickerProps {
     /// L1 carrier for source process.stdout; the REPL owns its output lifetime.
     pub command_stdout: Option<StdoutHandle>,
     pub data: Option<CopyPickerData>,
-    pub on_done: Handler<String>,
+    /// CC `onDone`: the copy and write results are the default display
+    /// (`copy.tsx:192-218`), the cancel system (`:249`).
+    pub on_done: Handler<crate::types::command::LocalCommandUiDone>,
+}
+
+fn default_done(result: String) -> crate::types::command::LocalCommandUiDone {
+    crate::types::command::LocalCommandUiDone {
+        result: Some(result),
+        ..Default::default()
+    }
 }
 
 /// Maps to: CC `commands/copy/copy.tsx:122-262` `CopyPicker`.
@@ -555,7 +564,7 @@ pub fn CopyPicker(props: &mut CopyPickerProps, mut hooks: Hooks) -> impl Into<An
                         } else {
                             result
                         };
-                        on_done(result);
+                        on_done(default_done(result));
                     });
                 }
                 CopyPickerAction::Write(selection) => {
@@ -567,7 +576,7 @@ pub fn CopyPicker(props: &mut CopyPickerProps, mut hooks: Hooks) -> impl Into<An
                             Ok(path) => format!("Written to {}", path.display()),
                             Err(error) => format!("Failed to write file: {error}"),
                         };
-                        on_done(result);
+                        on_done(default_done(result));
                     });
                 }
             }
@@ -602,7 +611,11 @@ pub fn CopyPicker(props: &mut CopyPickerProps, mut hooks: Hooks) -> impl Into<An
         }
     }
     if select_events.take_cancelled() {
-        (props.on_done)("Copy cancelled".to_string());
+        (props.on_done)(crate::types::command::LocalCommandUiDone {
+            result: Some("Copy cancelled".to_string()),
+            display: Some(crate::types::command::CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
 
     let navigation = select_state.navigation.snapshot();
@@ -954,6 +967,66 @@ mod tests {
         assert!(text.contains("enter to copy"), "canvas=\n{text}");
         assert!(text.contains("w to write to file"), "canvas=\n{text}");
         assert!(text.contains("esc to cancel"), "canvas=\n{text}");
+    }
+
+    #[test]
+    fn copy_picker_cancel_is_the_system_on_done_like_official() {
+        // CC copy.tsx:248-250: `onDone('Copy cancelled', { display: 'system' })`.
+        use futures::StreamExt;
+        use futures::future::{Either, select};
+        let data = CopyPickerData {
+            full_text: "answer\n```rust\nfn main() {}\n```".to_string(),
+            code_blocks: vec![CodeBlock {
+                code: "fn main() {}".to_string(),
+                lang: Some("rust".to_string()),
+            }],
+            message_age: 0,
+        };
+        let (done_tx, done_rx) = async_channel::unbounded();
+        let done = futures::executor::block_on(async move {
+            let (tx, rx) = async_channel::unbounded();
+            let mut app = element! {
+                ContextProvider(value: Context::owned(KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                        CopyPicker(
+                            data: Some(data),
+                            on_done: move |done| done_tx.try_send(done).expect("done channel open"),
+                        )
+                    }
+                }
+            };
+            let mut frames =
+                Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(rx).with_size(100, 20),
+                ));
+            // Esc once the picker is on screen; the onDone ends the wait (it
+            // need not change the frame).
+            let mut sent = false;
+            loop {
+                match select(frames.next(), Box::pin(done_rx.recv())).await {
+                    Either::Right((done, _)) => break done.ok(),
+                    Either::Left((None, _)) => break None,
+                    Either::Left((Some(canvas), _)) => {
+                        if !sent && canvas.to_string().contains("Select content to copy:") {
+                            sent = true;
+                            tx.try_send(TerminalEvent::Key(KeyEvent::new(
+                                KeyEventKind::Press,
+                                KeyCode::Esc,
+                            )))
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            done,
+            Some(crate::types::command::LocalCommandUiDone {
+                result: Some("Copy cancelled".to_string()),
+                display: Some(crate::types::command::CommandResultDisplay::System),
+                ..Default::default()
+            })
+        );
     }
 
     #[tokio::test]

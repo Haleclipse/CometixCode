@@ -442,8 +442,8 @@ fn dispatch_mcp_toggle_plan(
 #[derive(Default, Props)]
 pub struct McpCommandPanelProps<'a> {
     pub args: String,
-    pub on_close: HandlerMut<'a, ()>,
-    pub on_result: HandlerMut<'a, String>,
+    /// CC `onDone`, which `call` hands to every panel as `onComplete`.
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 #[component]
@@ -458,13 +458,14 @@ pub fn McpCommandPanel<'a>(
         crate::state::app_state::use_app_state(&mut hooks, |state| state.mcp.clients.clone());
     let toggle_mcp_server =
         crate::services::mcp::mcp_connection_manager::use_mcp_toggle_enabled(&mut hooks);
-    let mut pending_result = hooks.use_state(|| Option::<String>::None);
+    let mut pending_result =
+        hooks.use_state(|| Option::<crate::types::command::LocalCommandUiDone>::None);
     let mut did_run_effect = hooks.use_state(|| false);
 
     let pending_result_value = { pending_result.read().clone() };
     if let Some(result) = pending_result_value {
         pending_result.set(None);
-        (props.on_result)(result);
+        (props.on_done)(result);
     }
 
     let args = props.args.trim().to_string();
@@ -473,9 +474,9 @@ pub fn McpCommandPanel<'a>(
     if arg_parts.is_empty() || arg_parts == ["no-redirect"] {
         let complete_state = pending_result;
         return element! {
-            MCPSettings(on_complete: move |result: String| {
+            MCPSettings(on_complete: move |done| {
                 let mut complete_state = complete_state;
-                complete_state.set(Some(result));
+                complete_state.set(Some(done));
             })
         }
         .into_any();
@@ -487,9 +488,9 @@ pub fn McpCommandPanel<'a>(
             return element! {
                 MCPReconnect(
                     server_name: rest.join(" "),
-                    on_complete: move |result: String| {
+                    on_complete: move |done| {
                         let mut complete_state = complete_state;
-                        complete_state.set(Some(result));
+                        complete_state.set(Some(done));
                     },
                 )
             }
@@ -508,16 +509,20 @@ pub fn McpCommandPanel<'a>(
         if !did_run_effect.get() {
             did_run_effect.set(true);
             dispatch_mcp_toggle_plan(&plan, toggle_mcp_server);
-            (props.on_result)(plan.result.clone());
+            // CC mcp.tsx:38-54: both results are the default display.
+            (props.on_done)(crate::types::command::LocalCommandUiDone {
+                result: Some(plan.result.clone()),
+                ..Default::default()
+            });
         }
         return element! { View {} }.into_any();
     }
 
     let complete_state = pending_result;
     element! {
-        MCPSettings(on_complete: move |result: String| {
+        MCPSettings(on_complete: move |done| {
             let mut complete_state = complete_state;
-            complete_state.set(Some(result));
+            complete_state.set(Some(done));
         })
     }
     .into_any()
@@ -526,12 +531,12 @@ pub fn McpCommandPanel<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::command::LocalCommandUiDone;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
+    use futures::StreamExt;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -742,53 +747,73 @@ mod tests {
         );
     }
 
-    /// Renders `/mcp <args>` over the default AppState, which has no MCP
-    /// clients, and returns what it completed with and the last canvas.
-    fn render_panel_without_clients(args: &str) -> (Vec<String>, String) {
-        let results = Arc::new(Mutex::new(Vec::<String>::new()));
-        let results_for_handler = Arc::clone(&results);
-        let last = Arc::new(Mutex::new(String::new()));
-        let last_for_loop = Arc::clone(&last);
-        let args = args.to_string();
-
+    /// Drives `app` until its panel calls onDone, sending Esc once a frame
+    /// shows `esc_after` (when given). Returns the onDone and every frame
+    /// rendered before it; the onDone ends the wait because it need not
+    /// change the frame (iocraft skips identical ones).
+    fn drive_to_on_done(
+        app: impl FnOnce(async_channel::Sender<LocalCommandUiDone>) -> AnyElement<'static>,
+        esc_after: Option<&str>,
+    ) -> (Option<LocalCommandUiDone>, Vec<String>) {
+        use futures::future::{Either, select};
+        let (done_tx, done_rx) = async_channel::unbounded();
+        let (keys, events) = async_channel::unbounded();
+        let mut app = app(done_tx);
         futures::executor::block_on(async move {
-            let current_theme = *theme::current();
-            let mut app = element! {
-                ContextProvider(value: Context::owned(current_theme)) {
-                    crate::state::app_state::AppStateProvider(
-                        children: crate::state::app_state::ProviderChildren::new(move || {
-                            let results_for_handler = Arc::clone(&results_for_handler);
-                            element! {
-                                crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
-                                    McpCommandPanel(
-                                        args: args.clone(),
-                                        on_result: move |result: String| results_for_handler.lock().expect("results mutex").push(result),
-                                    )
-                                }
-                            }.into_any()
-                        }),
-                    )
+            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 24),
+            ));
+            let mut frames = Vec::new();
+            let mut esc_after = esc_after;
+            loop {
+                match select(render_loop.next(), Box::pin(done_rx.recv())).await {
+                    Either::Right((done, _)) => break (done.ok(), frames),
+                    Either::Left((None, _)) => break (None, frames),
+                    Either::Left((Some(canvas), _)) => {
+                        let text = canvas.to_string();
+                        if esc_after.is_some_and(|needle| text.contains(needle)) {
+                            esc_after = None;
+                            keys.try_send(TerminalEvent::Key(KeyEvent::new(
+                                KeyEventKind::Press,
+                                KeyCode::Esc,
+                            )))
+                            .expect("event channel open");
+                        }
+                        frames.push(text);
+                    }
                 }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(120, 24)),
-            );
-            for _ in 0..6 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                *last_for_loop.lock().expect("last canvas mutex") = canvas.to_string();
             }
-        });
+        })
+    }
 
-        let results = results.lock().expect("results mutex").clone();
-        let last = last.lock().expect("last canvas mutex").clone();
-        (results, last)
+    /// Renders `/mcp <args>` over the default AppState, which has no MCP
+    /// clients, and returns what it completed with and the frames before.
+    fn render_panel_without_clients(args: &str) -> (Option<LocalCommandUiDone>, Vec<String>) {
+        let args = args.to_string();
+        drive_to_on_done(
+            move |done_tx| {
+                let current_theme = *theme::current();
+                element! {
+                    ContextProvider(value: Context::owned(current_theme)) {
+                        crate::state::app_state::AppStateProvider(
+                            children: crate::state::app_state::ProviderChildren::new(move || {
+                                let done_tx = done_tx.clone();
+                                element! {
+                                    crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
+                                        McpCommandPanel(
+                                            args: args.clone(),
+                                            on_done: move |done| done_tx.try_send(done).expect("done channel open"),
+                                        )
+                                    }
+                                }.into_any()
+                            }),
+                        )
+                    }
+                }
+                .into_any()
+            },
+            None,
+        )
     }
 
     #[test]
@@ -800,20 +825,36 @@ mod tests {
         global_config.mcp_servers = Some(serde_json::json!({"docs":{"command":"docs-mcp"}}));
         crate::utils::config::set_test_global_config(Some(global_config));
 
-        let (results, last) = render_panel_without_clients("");
+        let (done, frames) = render_panel_without_clients("");
         crate::utils::config::set_test_global_config(None);
 
-        assert_eq!(results, [NO_MCP_SERVERS_CONFIGURED.to_string()]);
-        assert!(!last.contains("UI-only build"), "canvas=\n{last}");
-        assert!(!last.contains("Manage MCP servers"), "canvas=\n{last}");
+        // CC MCPSettings.tsx:140: the default display.
+        assert_eq!(
+            done,
+            Some(LocalCommandUiDone {
+                result: Some(NO_MCP_SERVERS_CONFIGURED.to_string()),
+                ..Default::default()
+            })
+        );
+        for frame in &frames {
+            assert!(!frame.contains("UI-only build"), "canvas=\n{frame}");
+            assert!(!frame.contains("Manage MCP servers"), "canvas=\n{frame}");
+        }
     }
 
     /// CC `commands/mcp/mcp.tsx:20`: `/mcp enable|disable` reads
-    /// `s.mcp.clients` and nothing else.
+    /// `s.mcp.clients` and nothing else; its result is the default display
+    /// (`:38-54`).
     #[test]
     fn mcp_toggle_without_clients_reports_the_server_not_found() {
-        let (results, _) = render_panel_without_clients("disable docs");
-        assert_eq!(results, ["MCP server \"docs\" not found".to_string()]);
+        let (done, _) = render_panel_without_clients("disable docs");
+        assert_eq!(
+            done,
+            Some(LocalCommandUiDone {
+                result: Some("MCP server \"docs\" not found".to_string()),
+                ..Default::default()
+            })
+        );
     }
 
     #[test]
@@ -878,72 +919,51 @@ mod tests {
 
     #[test]
     fn mcp_panel_esc_completes_through_mcp_settings_without_outer_footer_or_cancel_owner() {
-        let current_theme = *theme::current();
-        let close_count = Arc::new(Mutex::new(0usize));
-        let close_for_handler = Arc::clone(&close_count);
-        let results = Arc::new(Mutex::new(Vec::<String>::new()));
-        let results_for_handler = Arc::clone(&results);
         let initial_state = app_state_with_mcp_clients(vec![McpServerConnection::pending(
             "docs",
             crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("docs-mcp"),
         )]);
-
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        // The pending client this test drives Esc against is
-                        // a `mcp.clients` record, which is all the settings
-                        // view reads (CC `MCPSettings.tsx:32-34`).
-                        crate::state::app_state::AppStateProvider(
-                            initial_state: Some(initial_state),
-                            children: crate::state::app_state::ProviderChildren::new(move || {
-                                let close_for_handler = Arc::clone(&close_for_handler);
-                                let results_for_handler = Arc::clone(&results_for_handler);
-                                element! {
-                                    crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
-                                        McpCommandPanel(
-                                        args: String::new(),
-                                        on_close: move |_| {
-                                            *close_for_handler.lock().expect("close mutex") += 1;
-                                        },
-                                        on_result: move |result| {
-                                            results_for_handler.lock().expect("result mutex").push(result);
-                                        },
-                                        )
-                                    }
-                                }.into_any()
-                            }),
-                        )
+        let (done, _) = drive_to_on_done(
+            move |done_tx| {
+                let current_theme = *theme::current();
+                element! {
+                    ContextProvider(value: Context::owned(
+                        crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                    )) {
+                        ContextProvider(value: Context::owned(current_theme)) {
+                            // The pending client this test drives Esc against
+                            // is a `mcp.clients` record, which is all the
+                            // settings view reads (CC `MCPSettings.tsx:32-34`).
+                            crate::state::app_state::AppStateProvider(
+                                initial_state: Some(initial_state),
+                                children: crate::state::app_state::ProviderChildren::new(move || {
+                                    let done_tx = done_tx.clone();
+                                    element! {
+                                        crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
+                                            McpCommandPanel(
+                                                args: String::new(),
+                                                on_done: move |done| done_tx.try_send(done).expect("done channel open"),
+                                            )
+                                        }
+                                    }.into_any()
+                                }),
+                            )
+                        }
                     }
                 }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![TerminalEvent::Key(
-                        KeyEvent::new(KeyEventKind::Press, KeyCode::Esc),
-                    )]))
-                    .with_size(100, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+                .into_any()
+            },
+            Some("Manage MCP servers"),
+        );
 
-        assert_eq!(*close_count.lock().expect("close mutex"), 0);
+        // CC MCPListPanel.tsx:134-138: the list's cancel is system.
         assert_eq!(
-            results.lock().expect("result mutex").as_slice(),
-            &["MCP dialog dismissed".to_string()]
+            done,
+            Some(LocalCommandUiDone {
+                result: Some("MCP dialog dismissed".to_string()),
+                display: Some(crate::types::command::CommandResultDisplay::System),
+                ..Default::default()
+            })
         );
     }
 }

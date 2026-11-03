@@ -40,7 +40,7 @@ pub struct MCPRemoteServerMenuProps<'a> {
     pub server: Option<ServerInfo>,
     pub on_view_tools: HandlerMut<'a, ()>,
     pub on_cancel: HandlerMut<'a, ()>,
-    pub on_complete: Handler<String>,
+    pub on_complete: Handler<crate::types::command::LocalCommandUiDone>,
     pub borderless: bool,
 }
 
@@ -272,6 +272,8 @@ pub fn MCPRemoteServerMenu<'a>(
     let url_copied = hooks.use_state(|| false);
     let mut auth_error = hooks.use_state(|| Option::<String>::None);
     let mut pending_runtime_result = hooks.use_state(|| Option::<String>::None);
+    // A result CC has no exit for; it is reported as a system row.
+    let mut pending_runtime_notice = hooks.use_state(|| Option::<String>::None);
     let mut pending_runtime_cancel = hooks.use_state(|| false);
     let handle_claude_ai_auth_action = hooks.use_async_handler({
         let config = server.config.clone();
@@ -307,6 +309,7 @@ pub fn MCPRemoteServerMenu<'a>(
         let mut claude_ai_clear_auth_browser_opened = claude_ai_clear_auth_browser_opened;
         let mut auth_error = auth_error;
         let mut pending_runtime_result = pending_runtime_result;
+        let mut pending_runtime_notice = pending_runtime_notice;
         let mut pending_runtime_cancel = pending_runtime_cancel;
         move |action: RemoteServerMenuAction| {
             let server = server.clone();
@@ -355,8 +358,14 @@ pub fn MCPRemoteServerMenu<'a>(
                         )
                         .await
                         {
+                            // Cometix-specific deviation: CC's `revokeServerTokens`
+                            // is best-effort and never throws (`auth.ts:467-570`),
+                            // so `handleClearAuth` (`MCPRemoteServerMenu.tsx:428-472`)
+                            // has no failure exit. Rust's local token clear can
+                            // fail; that is reported, as a system row out of
+                            // the model's context.
                             tracing::debug!(server = %server.name, error = %error, "MCP OAuth clear authentication failed");
-                            pending_runtime_result.set(Some(format!(
+                            pending_runtime_notice.set(Some(format!(
                                 "Failed to clear authentication for {}: {error}",
                                 server.name
                             )));
@@ -702,7 +711,19 @@ pub fn MCPRemoteServerMenu<'a>(
     let pending_runtime_result_value = { pending_runtime_result.read().clone() };
     if let Some(result) = pending_runtime_result_value {
         pending_runtime_result.set(None);
-        (props.on_complete)(result);
+        (props.on_complete)(crate::types::command::LocalCommandUiDone {
+            result: Some(result),
+            ..Default::default()
+        });
+    }
+    let pending_runtime_notice_value = { pending_runtime_notice.read().clone() };
+    if let Some(notice) = pending_runtime_notice_value {
+        pending_runtime_notice.set(None);
+        (props.on_complete)(crate::types::command::LocalCommandUiDone {
+            result: Some(notice),
+            display: Some(crate::types::command::CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
     if pending_runtime_cancel.get() {
         pending_runtime_cancel.set(false);

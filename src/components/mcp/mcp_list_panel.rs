@@ -31,7 +31,7 @@ pub struct MCPListPanelProps<'a> {
     pub agent_servers: Vec<AgentMcpServerInfo>,
     pub on_select_server: HandlerMut<'a, ServerInfo>,
     pub on_select_agent_server: HandlerMut<'a, AgentMcpServerInfo>,
-    pub on_complete: Handler<String>,
+    pub on_complete: Handler<crate::types::command::LocalCommandUiDone>,
     /// Maps to official prop; currently retained for the state round-trip when
     /// returning from a server menu. The official component accepts it but does
     /// not use it in the visible list render.
@@ -340,9 +340,15 @@ pub fn MCPListPanel<'a>(
     }
 
     let pending_complete_value = { pending_complete.read().clone() };
+    // CC MCPListPanel.tsx:134-138 `handleCancel`: `{ display: 'system' }`.
+    // The list's only completion is that cancel (both of its setters).
     if let Some(message) = pending_complete_value {
         pending_complete.set(None);
-        (props.on_complete)(message);
+        (props.on_complete)(crate::types::command::LocalCommandUiDone {
+            result: Some(message),
+            display: Some(crate::types::command::CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
     let pending_selection_value = { pending_selection.read().clone() };
     if let Some(selection) = pending_selection_value {

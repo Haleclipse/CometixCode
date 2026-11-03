@@ -1096,12 +1096,6 @@ enum LocalCommandPanel {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LocalCommandInvocation {
-    slash_command: SlashCommandInvocation,
-    dismiss_result: Option<String>,
-}
-
 /// Rust-side state for official CC `toolJSX` / local-jsx command UI.
 #[derive(Debug, Clone, PartialEq)]
 struct ActiveLocalCommandUi {
@@ -1109,7 +1103,7 @@ struct ActiveLocalCommandUi {
     // invocation. Maps to processSlashCommand.tsx:733 local-jsx Promise.
     completion: Arc<std::sync::OnceLock<()>>,
     panel: LocalCommandPanel,
-    invocation: Option<LocalCommandInvocation>,
+    invocation: Option<SlashCommandInvocation>,
     should_hide_prompt_input: bool,
     is_local_command_ui: bool,
     is_immediate: bool,
@@ -2581,45 +2575,6 @@ fn local_command_ui_is_immediate(panel: &LocalCommandPanel) -> bool {
     ) && crate::utils::immediate_command::should_inference_config_command_be_immediate())
 }
 
-fn local_command_ui_dismiss_result(panel: &LocalCommandPanel) -> Option<String> {
-    match panel {
-        // ValidatePlugin has no source Escape/dismiss callback.
-        LocalCommandPanel::PluginSettings { .. } => None,
-        // These report their own dismissal, with the display their CC onDone
-        // gives it: through `on_local_command_ui_done` (`on_permissions_done`
-        // for /permissions).
-        LocalCommandPanel::Settings(_)
-        | LocalCommandPanel::Hooks
-        | LocalCommandPanel::Model
-        | LocalCommandPanel::SetModel { .. }
-        | LocalCommandPanel::Effort { .. }
-        | LocalCommandPanel::Fast
-        | LocalCommandPanel::Theme
-        | LocalCommandPanel::Permissions
-        | LocalCommandPanel::Memory
-        | LocalCommandPanel::Skills
-        | LocalCommandPanel::Diff
-        | LocalCommandPanel::Sandbox
-        | LocalCommandPanel::Help
-        | LocalCommandPanel::Doctor
-        | LocalCommandPanel::Stats
-        | LocalCommandPanel::Tasks { .. }
-        | LocalCommandPanel::Agents
-        | LocalCommandPanel::Btw { .. }
-        | LocalCommandPanel::AddDir { .. }
-        | LocalCommandPanel::Login { .. }
-        | LocalCommandPanel::Logout { .. } => None,
-        LocalCommandPanel::Resume => Some("Resume cancelled".to_string()),
-        LocalCommandPanel::Export(..) => Some("Export cancelled".to_string()),
-        LocalCommandPanel::Copy(_) => Some("Copy cancelled".to_string()),
-        LocalCommandPanel::Mcp { .. } => Some("MCP dialog dismissed".to_string()),
-        LocalCommandPanel::Ide { .. } => Some("IDE dialog dismissed".to_string()),
-        LocalCommandPanel::It2Setup { .. } => {
-            Some("Teammate spawn cancelled - iTerm2 setup required".to_string())
-        }
-    }
-}
-
 impl ActiveLocalCommandUi {
     fn from_slash_command(
         command: LocalCommandUi,
@@ -2648,10 +2603,7 @@ impl ActiveLocalCommandUi {
             local_command_ui_is_immediate(&panel) || (from_keybinding && is_query_active);
         Self {
             completion: Arc::new(std::sync::OnceLock::new()),
-            invocation: Some(LocalCommandInvocation {
-                slash_command: invocation,
-                dismiss_result: local_command_ui_dismiss_result(&panel),
-            }),
+            invocation: Some(invocation),
             panel,
             // Official processSlashCommand sets shouldHidePromptInput: true
             // for ordinary local command UI slash commands. When an immediate
@@ -2810,45 +2762,6 @@ fn local_command_ui_on_done_rows(
         )
         .messages
     }
-}
-
-fn local_command_invocation_result_messages(
-    invocation: &LocalCommandInvocation,
-    output: &str,
-) -> Vec<RenderableMessage> {
-    local_command_result_messages(
-        &invocation.slash_command.command_name,
-        &invocation.slash_command.args,
-        output,
-    )
-}
-
-fn local_command_ui_dismiss_messages(active: &ActiveLocalCommandUi) -> Vec<RenderableMessage> {
-    let Some(invocation) = active.invocation.as_ref() else {
-        return Vec::new();
-    };
-    let Some(result) = invocation.dismiss_result.as_deref() else {
-        return Vec::new();
-    };
-    local_command_invocation_result_messages(invocation, result)
-}
-
-fn append_local_command_invocation_result(
-    history_state: &mut State<Arc<Vec<HistoryEntry>>>,
-    invocation: &LocalCommandInvocation,
-    output: &str,
-) {
-    append_history_rows(
-        history_state,
-        local_command_invocation_result_messages(invocation, output),
-    );
-}
-
-fn append_local_command_ui_dismiss_result(
-    history_state: &mut State<Arc<Vec<HistoryEntry>>>,
-    active: &ActiveLocalCommandUi,
-) {
-    append_history_rows(history_state, local_command_ui_dismiss_messages(active));
 }
 
 /// Maps to: CC REPL `sandboxPermissionRequestQueue` entry (REPL.tsx:1537-1543).
@@ -4396,7 +4309,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let mut active_local_command_ui = hooks.use_state(|| Option::<ActiveLocalCommandUi>::None);
     let resume_processing_channel = hooks.use_const(|| {
         std::sync::Arc::new(async_channel::unbounded::<(
-            Option<LocalCommandInvocation>,
+            Option<SlashCommandInvocation>,
             Option<String>,
             Result<crate::utils::session_restore::ProcessedResume, String>,
             Option<ActiveLocalCommandUi>,
@@ -4951,8 +4864,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             // local_command input/stdout projection.
                             let output = crate::utils::process_user_input::process_slash_command::system_display_local_command_result(
                                 None,
-                                &invocation.slash_command.command_name,
-                                &invocation.slash_command.args,
+                                &invocation.command_name,
+                                &invocation.args,
                                 &message,
                             );
                             append_history_rows(&mut history_state, output.messages);
@@ -4962,10 +4875,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // Every failure onDone of resume.tsx (:235, :257,
                         // :312, :321) and branch.ts (:293) uses the default
                         // display.
-                        let failure_rows = |invocation: &LocalCommandInvocation, output: &str| {
+                        let failure_rows = |invocation: &SlashCommandInvocation, output: &str| {
                             crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
-                                &invocation.slash_command.command_name,
-                                &invocation.slash_command.args,
+                                &invocation.command_name,
+                                &invocation.args,
                                 Some(output), None, false, &[],
                             )
                             .messages
@@ -6848,10 +6761,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         ));
                     }
                     Some(SlashCommandAction::BranchConversation { args, invocation }) => {
-                        let invocation = LocalCommandInvocation {
-                            slash_command: invocation,
-                            dismiss_result: None,
-                        };
                         let app_snapshot = app_store_for_submit.get();
                         let agent_type = main_thread_agent_definition_for_submit
                             .read().as_ref().map(|agent| agent.agent_type.clone());
@@ -6881,10 +6790,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         });
                     }
                     Some(SlashCommandAction::ResumeByArg { arg, invocation }) => {
-                        let invocation = LocalCommandInvocation {
-                            slash_command: invocation,
-                            dismiss_result: None,
-                        };
                         let app_snapshot = app_store_for_submit.get();
                         let agent_type = main_thread_agent_definition_for_submit
                             .read()
@@ -7958,10 +7863,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         ));
                     }
                     Some(SlashCommandAction::BranchConversation { args, invocation }) => {
-                        let invocation = LocalCommandInvocation {
-                            slash_command: invocation,
-                            dismiss_result: None,
-                        };
                         let app_snapshot = app_store_for_cron.get();
                         let agent_type = main_thread_agent_definition
                             .read()
@@ -7999,10 +7900,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         });
                     }
                     Some(SlashCommandAction::ResumeByArg { arg, invocation }) => {
-                        let invocation = LocalCommandInvocation {
-                            slash_command: invocation,
-                            dismiss_result: None,
-                        };
                         let app_snapshot = app_store_for_cron.get();
                         let agent_type = main_thread_agent_definition
                             .read()
@@ -8287,68 +8184,60 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         should_exit.set(true);
     };
 
-    let on_local_command_ui_close = move |_: ()| {
-        if let Some(active) = active_local_command_ui.read().clone() {
-            append_local_command_ui_dismiss_result(&mut history_state, &active);
-        }
-        let current = active_local_command_ui.read().clone();
-        active_local_command_ui.set(clear_local_command_ui(current));
-    };
-
     // Maps to processSlashCommand.tsx:733 onward: each local-jsx Promise
     // captures its invocation. A late completion never reads a newer panel's
     // invocation or settles it. Only the clipboard-capable owners need an
     // owned Handler because their source async work survives child unmount.
+    // On the immediate path it is REPL's own onDone instead (REPL.tsx:4336-
+    // 4395): no single-resolve guard, and it clears the shown local JSX.
     #[cfg(test)]
     let clipboard_callback_observer = hooks
         .try_use_context::<tests::ClipboardCallbackObserver>()
         .map(|observer| observer.clone());
+    let clipboard_notification_store = app_store.clone();
     let on_clipboard_command_result = move |active: ActiveLocalCommandUi| {
         #[cfg(test)]
         let clipboard_callback_observer = clipboard_callback_observer.clone();
-        Handler::from(move |output: String| {
+        let notification_store = clipboard_notification_store.clone();
+        Handler::from(move |done: LocalCommandUiDone| {
             #[cfg(test)]
             let _callback_return = clipboard_callback_observer
                 .as_ref()
-                .and_then(|observer| observer.observe(&output));
+                .and_then(|observer| observer.observe(done.result.as_deref().unwrap_or_default()));
             let mut history_state = history_state;
             let mut active_local_command_ui = active_local_command_ui;
-            if active.completion.set(()).is_err() {
+            let is_immediate = active.should_treat_as_immediate();
+            // The dispatched Promise resolves once; REPL's immediate onDone has
+            // no such guard (REPL.tsx:4340), as `plugin_completion_factory`.
+            if !is_immediate && active.completion.set(()).is_err() {
                 return;
             }
             if let Some(invocation) = active.invocation.as_ref() {
-                let rows = if let LocalCommandPanel::Export(_) = &active.panel {
-                    crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
-                        &invocation.slash_command.command_name, &invocation.slash_command.args,
-                        Some(&output), None, false, &[]).messages
-                } else {
-                    local_command_invocation_result_messages(invocation, &output)
-                };
-                append_history_rows(&mut history_state, rows);
+                append_history_rows(
+                    &mut history_state,
+                    local_command_ui_on_done_rows(
+                        &notification_store,
+                        invocation,
+                        &done,
+                        is_immediate,
+                    ),
+                );
             }
             if let Some(mut current) = active_local_command_ui.try_write() {
-                if current
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(&current.completion, &active.completion))
-                {
+                // REPL.tsx:4346-4351: the immediate onDone clears whatever
+                // local JSX is shown; a dispatched completion only its own.
+                let clear = current.as_ref().is_some_and(|current| {
+                    if is_immediate {
+                        current.is_local_command_ui
+                    } else {
+                        Arc::ptr_eq(&current.completion, &active.completion)
+                    }
+                });
+                if clear {
                     *current = None;
                 }
             }
         })
-    };
-
-    // Transitional adapter for the panels that still report a bare String
-    // instead of CC's onDone options (MCP's results, IDE): they keep their
-    // system rows until each reports its own display and joins
-    // `on_local_command_ui_done`.
-    let on_local_command_ui_result = move |output: String| {
-        if let Some(active) = active_local_command_ui.read().clone() {
-            if let Some(invocation) = active.invocation.as_ref() {
-                append_local_command_invocation_result(&mut history_state, invocation, &output);
-            }
-        }
-        let current = active_local_command_ui.read().clone();
-        active_local_command_ui.set(clear_local_command_ui(current));
     };
 
     // CC commands/permissions/permissions.tsx:10-16 calls context.setMessages
@@ -8369,14 +8258,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         active_local_command_ui.set(clear_local_command_ui(current.clone()));
         if let Some(active) = current {
             if let Some(invocation) = active.invocation.as_ref() {
-                let command = &invocation.slash_command.command_name;
-                let args = &invocation.slash_command.args;
+                let command = &invocation.command_name;
+                let args = &invocation.args;
                 if active.should_treat_as_immediate() {
                     append_history_rows(
                         &mut history_state,
                         immediate_local_command_ui_done_messages(
                             &permission_notification_store,
-                            &invocation.slash_command,
+                            invocation,
                             &done,
                         ),
                     );
@@ -8443,7 +8332,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             &mut history_state,
             local_command_ui_on_done_rows(
                 &local_command_ui_notification_store,
-                &invocation.slash_command,
+                invocation,
                 &done,
                 is_immediate,
             ),
@@ -8891,26 +8780,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     result: output,
                     ..Default::default()
                 };
-                let rows = if *immediate_execution {
-                    immediate_local_command_ui_done_messages(
+                // ValidatePlugin never requests shouldQuery, so the ordinary
+                // processUserInput hook tail returns these rows unchanged.
+                append_history_rows(
+                    &mut history_state,
+                    local_command_ui_on_done_rows(
                         &notification_store,
-                        &invocation.slash_command,
+                        invocation,
                         &done,
-                    )
-                } else {
-                    // ValidatePlugin never requests shouldQuery, so the ordinary
-                    // processUserInput hook tail returns these rows unchanged.
-                    crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
-                        &invocation.slash_command.command_name,
-                        &invocation.slash_command.args,
-                        done.result.as_deref(),
-                        None,
-                        false,
-                        &[],
-                    )
-                    .messages
-                };
-                append_history_rows(&mut history_state, rows);
+                        *immediate_execution,
+                    ),
+                );
             })
         }
     };
@@ -9760,13 +9640,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             ResumeCommand(
                                 command_stdout: Some(command_stdout.clone()),
                                 current_session_id: current_resume_session_id.clone(),
-                                on_close: { let done = clipboard_result.clone(); move |()| done("Resume cancelled".to_string()) },
+                                on_done: clipboard_result.clone(),
                                 on_select: {
                                     let on_resume_select = on_resume_select.clone();
                                     let active = active.clone();
                                     move |selection| on_resume_select(active.clone(), selection)
                                 },
-                                on_result: clipboard_result.clone(),
                             )
                         }
                     }.into_any()),
@@ -9814,8 +9693,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 command_stdout: Some(command_stdout.clone()),
                                 content: data.content.clone(),
                                 default_filename: data.default_filename.clone(),
+                                // CC export.tsx:117 `onDone(result.message)`,
+                                // the default display ("Export cancelled" too).
                                 on_done: move |result: ExportDialogResult| {
-                                    on_result(result.message);
+                                    on_result(LocalCommandUiDone {
+                                        result: Some(result.message),
+                                        ..Default::default()
+                                    });
                                 },
                             )
                         }.into_any())
@@ -9870,8 +9754,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Mcp { args } => Some(element! {
                         mcp::McpCommandPanel(
                             args: args,
-                            on_close: on_local_command_ui_close,
-                            on_result: on_local_command_ui_result,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::Login { .. } => Some(element! {
@@ -9889,7 +9772,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         crate::commands::ide::ide::IdeCommand(
                             args: args,
                             mcp_state: (*app_store.get().mcp).clone(),
-                            on_done: on_local_command_ui_result,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::Hooks => Some(element! {
@@ -9976,13 +9859,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             ResumeCommand(
                                 command_stdout: Some(command_stdout.clone()),
                                 current_session_id: current_resume_session_id.clone(),
-                                on_close: { let done = clipboard_result.clone(); move |()| done("Resume cancelled".to_string()) },
+                                on_done: clipboard_result.clone(),
                                 on_select: {
                                     let on_resume_select = on_resume_select.clone();
                                     let active = active.clone();
                                     move |selection| on_resume_select(active.clone(), selection)
                                 },
-                                on_result: clipboard_result.clone(),
                             )
                         }
                     }.into_any()),
@@ -10030,8 +9912,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 command_stdout: Some(command_stdout.clone()),
                                 content: data.content.clone(),
                                 default_filename: data.default_filename.clone(),
+                                // CC export.tsx:117 `onDone(result.message)`,
+                                // the default display ("Export cancelled" too).
                                 on_done: move |result: ExportDialogResult| {
-                                    on_result(result.message);
+                                    on_result(LocalCommandUiDone {
+                                        result: Some(result.message),
+                                        ..Default::default()
+                                    });
                                 },
                             )
                         }.into_any())
@@ -10086,8 +9973,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Mcp { args } => Some(element! {
                         mcp::McpCommandPanel(
                             args: args,
-                            on_close: on_local_command_ui_close,
-                            on_result: on_local_command_ui_result,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::Hooks => Some(element! {
@@ -10124,7 +10010,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         crate::commands::ide::ide::IdeCommand(
                             args: args,
                             mcp_state: (*app_store.get().mcp).clone(),
-                            on_done: on_local_command_ui_result,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::It2Setup { .. } => None,
@@ -17649,7 +17535,7 @@ mod tests {
             status_idle
                 .invocation
                 .as_ref()
-                .map(|inv| inv.slash_command.command_name.as_str()),
+                .map(|inv| inv.command_name.as_str()),
             Some("status")
         );
 
@@ -18242,65 +18128,6 @@ mod tests {
             .model_messages
             .clone();
         assert_default_on_done_rows(&model_messages, "resume", stdout);
-    }
-
-    #[test]
-    fn command_panel_dismiss_strings_match_official_on_done_outputs() {
-        let cases = [(
-            LocalCommandUi::Mcp {
-                args: String::new(),
-            },
-            "mcp",
-            "MCP dialog dismissed",
-        )];
-
-        for (command_ui, expected_command, expected_output) in cases {
-            let active = ActiveLocalCommandUi::from_slash_command(
-                command_ui,
-                slash_invocation(expected_command, ""),
-                false,
-            );
-            let messages = local_command_ui_dismiss_messages(&active);
-
-            assert_local_command_rows(&messages, expected_command, "", expected_output);
-        }
-
-        // These panels report their own dismissal with its CC display, so
-        // the shared close path has nothing to add for them.
-        for (command_ui, command) in [
-            (
-                LocalCommandUi::Settings {
-                    default_tab: LocalSettingsTab::Config,
-                },
-                "config",
-            ),
-            (LocalCommandUi::Hooks, "hooks"),
-            (LocalCommandUi::Model, "model"),
-            (
-                LocalCommandUi::Effort {
-                    args: None,
-                    has_conversation_messages: false,
-                },
-                "effort",
-            ),
-            (LocalCommandUi::Fast, "fast"),
-            (LocalCommandUi::Theme, "theme"),
-            (LocalCommandUi::Permissions, "permissions"),
-            (LocalCommandUi::Memory, "memory"),
-            (LocalCommandUi::Skills, "skills"),
-            (LocalCommandUi::Diff, "diff"),
-            (LocalCommandUi::Sandbox, "sandbox"),
-        ] {
-            let active = ActiveLocalCommandUi::from_slash_command(
-                command_ui,
-                slash_invocation(command, ""),
-                false,
-            );
-            assert!(
-                local_command_ui_dismiss_messages(&active).is_empty(),
-                "/{command}"
-            );
-        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -19328,18 +19155,41 @@ mod tests {
         );
         let _write_guard = EnvVarGuard::unset("COMETIX_WRITE_ENABLED");
 
+        let (probe, _query_channels) = held_query_probe("unused");
+        let app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ReplHarness
+            }
+        }
+        .into_any();
         // The picker loads on worker threads now (CC awaits it), so wait for
         // the onDone output instead of an idle window the load can outlast.
         // The script then exits, so the checks below see every frame.
         let final_needles = ["/resume", "No conversations found to resume", "❯"];
         let rendered = script_frame_texts(&run_repl_script_to_exit(
-            element!(ReplHarness).into_any(),
+            app,
             vec![
                 script_step(&[], text_input_events("/resume")),
                 script_step(&final_needles, Vec::new()),
             ],
         ));
         let _ = std::fs::remove_dir_all(&config_home);
+        // CC resume.tsx:100-103 `onDone('No conversations found to resume')`,
+        // the default display, through the owned (clipboard-capable)
+        // completion.
+        let model_messages = probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("rendered snapshot")
+            .model_messages
+            .clone();
+        assert_default_on_done_rows(
+            &model_messages,
+            "resume",
+            "No conversations found to resume",
+        );
         let done_at = first_frame_index_with(&rendered, &final_needles);
         let text = &rendered[done_at];
 

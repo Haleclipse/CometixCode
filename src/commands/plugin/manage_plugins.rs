@@ -1630,10 +1630,12 @@ pub fn ManagePlugins(
         ViewState::McpDetail(client) => {
             let selected = client.clone();
             let complete = props.set_result.clone();
+            // CC ManagePlugins.tsx:2478-2483 `handleMcpComplete(result?)`: only
+            // the result is read, the display options are not.
             let on_complete = Handler::from({
                 let state = state.clone();
-                move |message: String| {
-                    if !message.is_empty() {
+                move |done: crate::types::command::LocalCommandUiDone| {
+                    if let Some(message) = done.result.filter(|message| !message.is_empty()) {
                         complete(Some(message));
                     }
                     change(&state, |s| s.view = ViewState::PluginList);
