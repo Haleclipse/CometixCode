@@ -45,6 +45,12 @@ pub enum LocalCommandUi {
     Help,
     Hooks,
     Model,
+    /// Maps to CC `commands/model/model.tsx` `SetModelAndClose`: `/model
+    /// <name>`'s checks and `validateModel` run before its onDone. `None` is
+    /// `default`.
+    SetModel {
+        model: Option<String>,
+    },
     Fast,
     Theme,
     Export {
@@ -152,6 +158,14 @@ pub enum SlashCommandAction {
     OpenLocalCommandUi {
         command: LocalCommandUi,
         invocation: SlashCommandInvocation,
+    },
+    /// A local command UI whose `call` ended in `onDone` before rendering
+    /// anything. The result's rows are processSlashCommand's
+    /// (`processSlashCommand.tsx:735-813`); REPL replaces them with its
+    /// immediate path's (`REPL.tsx:4336-4388`) when the command ran there.
+    LocalCommandUiDone {
+        invocation: SlashCommandInvocation,
+        done: crate::types::command::LocalCommandUiDone,
     },
     ResumeByArg {
         arg: String,
@@ -698,7 +712,7 @@ pub(crate) fn local_command_ui_done_result(
     should_query: bool,
     meta_messages: &[String],
 ) -> ProcessUserInputBaseResult {
-    let mut result = local_command_ui_done_messages(
+    let mut result = local_command_ui_done_rows(
         None,
         command,
         args,
@@ -713,9 +727,29 @@ pub(crate) fn local_command_ui_done_result(
 
 /// [`local_command_ui_done_result`] without the caveat, for an `onDone` called
 /// inside `call` (an early exit): `process_slash_command_with_context` adds
-/// it on the way out (`:672-681`). Seam: `uuid` keeps the submitted turn's
-/// id on the command row, as on the other synchronous command rows here.
+/// it on the way out (`:672-681`). The result also carries the onDone as
+/// [`SlashCommandAction::LocalCommandUiDone`], so REPL can answer through its
+/// immediate path instead. Seam: `uuid` keeps the submitted turn's id on the
+/// command row, as on the other synchronous command rows here.
 pub(crate) fn local_command_ui_done_messages(
+    uuid: Option<String>,
+    invocation: SlashCommandInvocation,
+    done: crate::types::command::LocalCommandUiDone,
+) -> ProcessUserInputBaseResult {
+    let mut result = local_command_ui_done_rows(
+        uuid,
+        &invocation.command_name,
+        &invocation.args,
+        done.result.as_deref(),
+        done.display,
+        done.should_query,
+        &done.meta_messages,
+    );
+    result.local_action = Some(SlashCommandAction::LocalCommandUiDone { invocation, done });
+    result
+}
+
+fn local_command_ui_done_rows(
     uuid: Option<String>,
     command: &str,
     args: &str,
@@ -861,7 +895,37 @@ define_local_ui_call!(
 );
 define_local_ui_call!(call_help, LocalCommandUi::Help);
 define_local_ui_call!(call_hooks, LocalCommandUi::Hooks);
-define_local_ui_call!(call_fast, LocalCommandUi::Fast);
+/// Maps to: CC `commands/fast/fast.tsx:227-260` `call`. The org status CC
+/// awaits first (`prefetchFastModeStatus`, :239) is the cached one here, as
+/// at the picker's mount.
+pub(crate) fn call_fast(
+    command: &Command,
+    args: &str,
+    uuid: Option<String>,
+    context: &crate::tool::ToolUseContext,
+) -> ProcessUserInputBaseResult {
+    use crate::utils::string_utils::JsTrim;
+    let arg = args.js_trim().to_lowercase();
+    // A headless session never reaches CC's `call`: `main.tsx:3693-3699`
+    // keeps only `supportsNonInteractive` commands, which leaves local-jsx
+    // out. That filter is not ported yet, so the shortcut's settings write is
+    // held back here instead.
+    if context.is_non_interactive_session {
+        return open_local_command_ui(LocalCommandUi::Fast, invocation(command, args));
+    }
+    if let (Some(store), "on" | "off") = (context.app_store.store.as_ref(), arg.as_str()) {
+        let result = commands::fast::handle_fast_mode_shortcut(arg == "on", store);
+        return local_command_ui_done_messages(
+            uuid,
+            invocation(command, args),
+            crate::types::command::LocalCommandUiDone {
+                result: Some(result),
+                ..Default::default()
+            },
+        );
+    }
+    open_local_command_ui(LocalCommandUi::Fast, invocation(command, args))
+}
 define_local_ui_call!(call_theme, LocalCommandUi::Theme);
 pub(crate) fn call_export(
     command: &Command,
@@ -1062,46 +1126,50 @@ pub(crate) fn call_plan(
     }
 }
 
+/// Maps to: CC `commands/model/model.tsx:305-330` `call`.
 pub(crate) fn call_model(
     command: &Command,
     args: &str,
     uuid: Option<String>,
-    _context: &crate::tool::ToolUseContext,
+    context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
-    if let Some(done) = commands::model::inline_output_for_args(args) {
-        local_command_ui_done_messages(
-            uuid,
-            &commands::get_command_name(command),
-            args,
-            done.result.as_deref(),
-            done.display,
-            false,
-            &[],
-        )
-    } else {
-        open_local_command_ui(LocalCommandUi::Model, invocation(command, args))
+    let state = context.get_app_state();
+    match commands::model::call(args, state.as_deref()) {
+        commands::model::ModelCall::Done(done) => {
+            local_command_ui_done_messages(uuid, invocation(command, args), done)
+        }
+        // `SetModelAndClose` renders nothing; its onDone follows the async
+        // validation.
+        commands::model::ModelCall::SetModel(model) => open_local_command_ui(
+            LocalCommandUi::SetModel { model },
+            invocation(command, args),
+        ),
+        commands::model::ModelCall::Picker => {
+            open_local_command_ui(LocalCommandUi::Model, invocation(command, args))
+        }
     }
 }
 
+/// Maps to: CC `commands/sandbox-toggle/sandbox-toggle.tsx:17-125` `call`.
 pub(crate) fn call_sandbox(
     command: &Command,
     args: &str,
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
-    if args.is_empty() {
-        open_local_command_ui(LocalCommandUi::Sandbox, invocation(command, args))
-    } else {
+    match commands::sandbox::call(args) {
         // Every sandbox-toggle.tsx onDone, errors included, is `onDone(message)`.
-        local_command_ui_done_messages(
+        commands::sandbox::SandboxCall::Done(message) => local_command_ui_done_messages(
             uuid,
-            &commands::get_command_name(command),
-            args,
-            Some(&commands::sandbox::local_output_for_args(args)),
-            None,
-            false,
-            &[],
-        )
+            invocation(command, args),
+            crate::types::command::LocalCommandUiDone {
+                result: Some(message),
+                ..Default::default()
+            },
+        ),
+        commands::sandbox::SandboxCall::Settings => {
+            open_local_command_ui(LocalCommandUi::Sandbox, invocation(command, args))
+        }
     }
 }
 
@@ -1130,12 +1198,11 @@ pub(crate) fn call_effort(
         // effort.tsx:138/:158/:171 `onDone(message)`.
         commands::effort::effort::EffortCall::Result(result) => local_command_ui_done_messages(
             uuid,
-            &commands::get_command_name(command),
-            args,
-            Some(&result.message),
-            None,
-            false,
-            &[],
+            invocation(command, args),
+            crate::types::command::LocalCommandUiDone {
+                result: Some(result.message),
+                ..Default::default()
+            },
         ),
     }
 }
@@ -1202,12 +1269,11 @@ pub(crate) fn call_copy(
         crate::commands::copy::copy::CopyCall::Output { text, .. } => {
             local_command_ui_done_messages(
                 uuid,
-                &commands::get_command_name(command),
-                args,
-                Some(&text),
-                None,
-                false,
-                &[],
+                invocation(command, args),
+                crate::types::command::LocalCommandUiDone {
+                    result: Some(text),
+                    ..Default::default()
+                },
             )
         }
         crate::commands::copy::copy::CopyCall::Direct(content) => ProcessUserInputBaseResult {
@@ -1239,11 +1305,14 @@ pub(crate) fn call_rename(
         crate::commands::rename::RenameCall::Output {
             text,
             is_error: false,
-        } => system_display_local_command_result(
+        } => local_command_ui_done_messages(
             uuid,
-            &commands::get_command_name(command),
-            args,
-            &text,
+            invocation(command, args),
+            crate::types::command::LocalCommandUiDone {
+                result: Some(text),
+                display: Some(crate::types::command::CommandResultDisplay::System),
+                ..Default::default()
+            },
         ),
         crate::commands::rename::RenameCall::Output {
             text,
@@ -2222,8 +2291,15 @@ mod tests {
             )
         );
         assert!(local_output(&help).contains("Run /model to open"));
-        assert!(info.local_action.is_none());
-        assert!(help.local_action.is_none());
+        // An onDone inside `call` also travels as the action REPL's
+        // immediate path reads.
+        for result in [&info, &help] {
+            assert!(matches!(
+                &result.local_action,
+                Some(SlashCommandAction::LocalCommandUiDone { invocation, .. })
+                    if invocation.command_name == "model"
+            ));
+        }
         // model.tsx:315 help is `{display: 'system'}`: two system rows and
         // therefore no caveat; the info path (:296/:300) is the default.
         assert_eq!(help.messages.len(), 2, "no caveat over system rows");
@@ -2247,7 +2323,10 @@ mod tests {
         );
 
         assert!(!result.should_query);
-        assert!(result.local_action.is_none());
+        assert!(matches!(
+            result.local_action,
+            Some(SlashCommandAction::LocalCommandUiDone { .. })
+        ));
         assert_eq!(
             local_output(&result),
             format!(
@@ -2464,6 +2543,12 @@ mod tests {
 
     #[test]
     fn process_slash_command_sandbox_matches_official_local_output_paths() {
+        // An unsupported platform answers every args with its platform error
+        // (`sandbox.rs` covers it); the message checks below are uncolored.
+        if !crate::utils::sandbox::sandbox_adapter::is_supported_platform() {
+            return;
+        }
+        chalk::set_stdout_level(0);
         let panel =
             process_slash_command("/sandbox", Some("cmd-panel".to_string()), get_commands());
         assert!(!panel.should_query);
@@ -2481,7 +2566,10 @@ mod tests {
             get_commands(),
         );
         assert!(!missing.should_query);
-        assert!(missing.local_action.is_none());
+        assert!(matches!(
+            missing.local_action,
+            Some(SlashCommandAction::LocalCommandUiDone { .. })
+        ));
         assert!(local_output(&missing).contains("Please provide a command pattern"));
         // sandbox-toggle.tsx reports its errors through plain `onDone(message)`:
         // the default display, a user stdout row after the caveat.
@@ -2634,7 +2722,10 @@ mod tests {
                 Vec::new(),
             );
             assert!(!result.should_query);
-            assert!(result.local_action.is_none());
+            assert!(matches!(
+                result.local_action,
+                Some(SlashCommandAction::LocalCommandUiDone { .. })
+            ));
             assert_eq!(result.messages.len(), 2);
             assert_eq!(result.messages[0].uuid, "rename-source-id");
             assert!(

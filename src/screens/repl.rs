@@ -1056,6 +1056,9 @@ enum LocalCommandPanel {
     Help,
     Hooks,
     Model,
+    SetModel {
+        model: Option<String>,
+    },
     Fast,
     Theme,
     Export(crate::commands::export::export::ExportDialogData),
@@ -2528,6 +2531,7 @@ fn local_command_panel_from_command(command: LocalCommandUi) -> LocalCommandPane
         LocalCommandUi::Help => LocalCommandPanel::Help,
         LocalCommandUi::Hooks => LocalCommandPanel::Hooks,
         LocalCommandUi::Model => LocalCommandPanel::Model,
+        LocalCommandUi::SetModel { model } => LocalCommandPanel::SetModel { model },
         LocalCommandUi::Fast => LocalCommandPanel::Fast,
         LocalCommandUi::Theme => LocalCommandPanel::Theme,
         LocalCommandUi::Export { data } => LocalCommandPanel::Export(data),
@@ -2570,7 +2574,10 @@ fn local_command_ui_is_immediate(panel: &LocalCommandPanel) -> bool {
             | LocalCommandPanel::Btw { .. }
     ) || (matches!(
         panel,
-        LocalCommandPanel::Model | LocalCommandPanel::Effort { .. } | LocalCommandPanel::Fast
+        LocalCommandPanel::Model
+            | LocalCommandPanel::SetModel { .. }
+            | LocalCommandPanel::Effort { .. }
+            | LocalCommandPanel::Fast
     ) && crate::utils::immediate_command::should_inference_config_command_be_immediate())
 }
 
@@ -2584,6 +2591,7 @@ fn local_command_ui_dismiss_result(panel: &LocalCommandPanel) -> Option<String> 
         LocalCommandPanel::Settings(_)
         | LocalCommandPanel::Hooks
         | LocalCommandPanel::Model
+        | LocalCommandPanel::SetModel { .. }
         | LocalCommandPanel::Effort { .. }
         | LocalCommandPanel::Fast
         | LocalCommandPanel::Theme
@@ -2779,6 +2787,30 @@ fn immediate_local_command_ui_done_messages(
         }
     }));
     messages
+}
+
+/// The rows a local-JSX `onDone` lands, on the path its command ran: the
+/// REPL's own onDone (REPL.tsx:4336-4388) for an immediate command, otherwise
+/// processSlashCommand's (`processSlashCommand.tsx:735-813`).
+fn local_command_ui_on_done_rows(
+    notification_store: &crate::state::store::AppStore,
+    invocation: &SlashCommandInvocation,
+    done: &crate::types::command::LocalCommandUiDone,
+    is_immediate: bool,
+) -> Vec<RenderableMessage> {
+    if is_immediate {
+        immediate_local_command_ui_done_messages(notification_store, invocation, done)
+    } else {
+        crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
+            &invocation.command_name,
+            &invocation.args,
+            done.result.as_deref(),
+            done.display,
+            done.should_query,
+            &done.meta_messages,
+        )
+        .messages
+    }
 }
 
 fn local_command_invocation_result_messages(
@@ -6031,12 +6063,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mock_pump_tx_for_copy = mock_pump_tx.clone();
         let mut history_state_for_copy = history_state;
         let mut user_input_on_processing_for_copy = user_input_on_processing;
-        move |(content, invocation): (
+        let mut local_ui = active_local_command_ui;
+        let notification_store = app_store.clone();
+        move |(content, invocation, is_immediate): (
             crate::commands::copy::CopyContent,
             SlashCommandInvocation,
+            bool,
         )| {
             let stdout_for_copy = stdout_for_copy.clone();
             let mock_pump_tx_for_copy = mock_pump_tx_for_copy.clone();
+            let notification_store = notification_store.clone();
             async move {
                 let output = crate::commands::copy::copy::copy_or_write_to_file(
                     &stdout_for_copy,
@@ -6045,17 +6081,33 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 )
                 .await;
                 match output {
-                    // CC copy.tsx:300-301 `onDone(result)`.
+                    // CC copy.tsx:300-301 `onDone(result)`, on the path the
+                    // command ran (a keybinding makes it immediate).
                     Ok(output) => {
-                        let result = crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
-                            &invocation.command_name, &invocation.args, Some(&output), None, false, &[],
+                        let done = LocalCommandUiDone {
+                            result: Some(output),
+                            ..Default::default()
+                        };
+                        if is_immediate {
+                            let current = local_ui.read().clone();
+                            local_ui.set(clear_local_command_ui(current));
+                        }
+                        append_history_rows(
+                            &mut history_state_for_copy,
+                            local_command_ui_on_done_rows(
+                                &notification_store,
+                                &invocation,
+                                &done,
+                                is_immediate,
+                            ),
                         );
-                        append_history_rows(&mut history_state_for_copy, result.messages);
                     }
                     // A rejection never reaches onDone: processSlashCommand.tsx:843-855
                     // logs it and resolves the command with no rows.
                     Err(error) => {
-                        crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                        crate::utils::log::log_error(crate::utils::log::LogError::new(
+                            error.to_string(),
+                        ));
                     }
                 }
                 user_input_on_processing_for_copy.set(None);
@@ -6234,7 +6286,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut processing = user_input_on_processing;
         let mut local_ui = active_local_command_ui;
         let notification_store = app_store.clone();
-        move |(args, context, invocation, is_immediate): (String, Arc<crate::tool::ToolUseContext>, SlashCommandInvocation, bool)| {
+        move |(args, context, invocation, is_immediate): (
+            String,
+            Arc<crate::tool::ToolUseContext>,
+            SlashCommandInvocation,
+            bool,
+        )| {
             let mock_pump = mock_pump.clone();
             let notification_store = notification_store.clone();
             async move {
@@ -6251,21 +6308,24 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             // local JSX before its rows.
                             let current = local_ui.read().clone();
                             local_ui.set(clear_local_command_ui(current));
-                            append_history_rows(&mut history, immediate_local_command_ui_done_messages(
-                                &notification_store, &invocation, &done,
-                            ));
-                        } else {
-                            let result = crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
-                                &invocation.command_name, &invocation.args, done.result.as_deref(), done.display, false, &[],
-                            );
-                            append_history_rows(&mut history, result.messages);
                         }
+                        append_history_rows(
+                            &mut history,
+                            local_command_ui_on_done_rows(
+                                &notification_store,
+                                &invocation,
+                                &done,
+                                is_immediate,
+                            ),
+                        );
                     }
                     Err(error) => {
                         // CC processSlashCommand.tsx:843-855 resolves with
                         // no transcript rows on a local-jsx failure. The
                         // REPL immediate path has no onDone on rejection.
-                        crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                        crate::utils::log::log_error(crate::utils::log::LogError::new(
+                            error.to_string(),
+                        ));
                         if !is_immediate {
                             let current = local_ui.read().clone();
                             local_ui.set(clear_local_command_ui(current));
@@ -6280,18 +6340,22 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
     // Maps to: CC `commands/rename/rename.ts` awaiting
     // `generateSessionName(...)`. The future is component-bound so model I/O
-    // never blocks the retained update frame.
+    // never blocks the retained update frame. Its onDone answers on the path
+    // the command ran, like `/color`'s.
     let rename_generation_action = hooks.use_async_handler({
         let app_store_for_rename = app_store.clone();
         let mock_pump_tx_for_rename = mock_pump_tx.clone();
         let mut history_state_for_rename = history_state;
         let mut user_input_on_processing_for_rename = user_input_on_processing;
+        let mut local_ui = active_local_command_ui;
         move |(
             request,
             invocation,
+            is_immediate,
         ): (
             crate::commands::rename::RenameGenerationRequest,
             SlashCommandInvocation,
+            bool,
         )| {
             let app_store_for_rename = app_store_for_rename.clone();
             let mock_pump_tx_for_rename = mock_pump_tx_for_rename.clone();
@@ -6316,13 +6380,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     None => Some("Could not generate a name: no conversation context yet. Usage: /rename <name>".to_string()),
                 };
                 if let Some(output) = output {
-                    let invocation = LocalCommandInvocation {
-                        slash_command: invocation,
-                        dismiss_result: None,
+                    // Both rename.ts onDone calls here are `{display: 'system'}`.
+                    let done = LocalCommandUiDone {
+                        result: Some(output),
+                        display: Some(crate::types::command::CommandResultDisplay::System),
+                        ..Default::default()
                     };
-                    append_local_command_invocation_result(
-                        &mut history_state_for_rename, &invocation, &output,
-                    );
+                    if is_immediate {
+                        let current = local_ui.read().clone();
+                        local_ui.set(clear_local_command_ui(current));
+                    }
+                    append_history_rows(&mut history_state_for_rename, local_command_ui_on_done_rows(
+                        &app_store_for_rename, &invocation, &done, is_immediate,
+                    ));
                 }
                 user_input_on_processing_for_rename.set(None);
                 let _ = mock_pump_tx_for_rename.try_send(());
@@ -6558,19 +6628,29 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 }
                 let local_action = result.local_action.clone();
                 // CC REPL.tsx:4302-4310: the live-query gate combines the
-                // descriptor's immediate flag with an explicit keybinding.
-                let color_is_immediate = is_query_active_for_immediate
+                // descriptor's immediate flag with an explicit keybinding. A
+                // local command UI that answers without rendering a panel
+                // (an onDone inside `call`, or after its async work) takes
+                // the immediate path's rows then.
+                let action_is_immediate = is_query_active_for_immediate
                     && match &local_action {
-                        Some(SlashCommandAction::SetSessionColor { invocation, .. }) =>
-                            from_keybinding || crate::commands::find_command(&invocation.command_name, &commands_for_submit)
-                                .is_some_and(|command| command.immediate),
+                        Some(
+                            SlashCommandAction::SetSessionColor { invocation, .. }
+                            | SlashCommandAction::CopyToClipboard { invocation, .. }
+                            | SlashCommandAction::GenerateSessionName { invocation, .. }
+                            | SlashCommandAction::LocalCommandUiDone { invocation, .. },
+                        ) => {
+                            from_keybinding
+                                || crate::commands::find_command(&invocation.command_name, &commands_for_submit)
+                                    .is_some_and(|command| command.immediate)
+                        }
                         _ => false,
                     };
                 // Maps to: CC REPL.tsx:4429 vs :4525 — opening a local command UI while
                 // a query is active is the immediate local-jsx command path, which
                 // returns early WITHOUT `setIDESelection(undefined)`; every other
                 // resolution processes the submission now and clears.
-                if !(color_is_immediate || (is_query_active_for_immediate
+                if !(action_is_immediate || (is_query_active_for_immediate
                     && matches!(
                         local_action,
                         Some(SlashCommandAction::OpenLocalCommandUi { .. })
@@ -6626,6 +6706,22 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     history_state.set(Arc::new(cleared_entries));
                     content_replacement_state
                         .set(crate::utils::tool_result_storage::ContentReplacementState::new());
+                } else if let Some(SlashCommandAction::LocalCommandUiDone { invocation, done }) =
+                    local_action.as_ref().filter(|_| action_is_immediate)
+                {
+                    // CC REPL.tsx:4336-4395: the immediate path calls the
+                    // command itself, so processSlashCommand's rows never
+                    // exist; its onDone clears the local UI and adds its own.
+                    let current = active_local_command_ui.read().clone();
+                    active_local_command_ui.set(clear_local_command_ui(current));
+                    append_history_rows(
+                        &mut history_state,
+                        immediate_local_command_ui_done_messages(
+                            &app_store_for_submit,
+                            invocation,
+                            done,
+                        ),
+                    );
                 } else {
                     append_prompt_submit_result(&mut history_state, &mut pending_responses, result);
                     if let Some(mut params) = query_params {
@@ -6826,18 +6922,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             let _ = sender.send_blocking((Some(invocation), None, result, None));
                         });
                     }
-                    Some(SlashCommandAction::SetSessionColor { args, context, invocation }) => { color_action_for_submit((args, context, invocation, color_is_immediate)); }
+                    Some(SlashCommandAction::SetSessionColor { args, context, invocation }) => { color_action_for_submit((args, context, invocation, action_is_immediate)); }
+                    // Its rows went into history above, by the path it ran on.
+                    Some(SlashCommandAction::LocalCommandUiDone { .. }) => {}
                     Some(SlashCommandAction::CopyToClipboard {
                         content,
                         invocation,
                     }) => {
-                        copy_direct_action_for_submit((content, invocation));
+                        copy_direct_action_for_submit((content, invocation, action_is_immediate));
                     }
                     Some(SlashCommandAction::GenerateSessionName {
                         request,
                         invocation,
                     }) => {
-                        rename_generation_action_for_submit((request, invocation));
+                        rename_generation_action_for_submit((request, invocation, action_is_immediate));
                     }
                     Some(SlashCommandAction::AnalyzeContext {
                         mut request,
@@ -7953,10 +8051,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         content,
                         invocation,
                     }) => {
-                        copy_direct_action_for_cron((content, invocation));
+                        copy_direct_action_for_cron((content, invocation, false));
                     }
                     Some(SlashCommandAction::GenerateSessionName { request, invocation }) => {
-                        rename_generation_action_for_cron((request, invocation));
+                        rename_generation_action_for_cron((request, invocation, false));
                     }
                     Some(SlashCommandAction::AnalyzeContext {
                         mut request,
@@ -8347,25 +8445,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let Some(invocation) = active.invocation.as_ref() else {
             return;
         };
-        let rows = if active.should_treat_as_immediate() {
-            immediate_local_command_ui_done_messages(
+        let is_immediate = active.should_treat_as_immediate();
+        debug_assert!(
+            is_immediate || !done.should_query,
+            "only the /permissions retry queries"
+        );
+        append_history_rows(
+            &mut history_state,
+            local_command_ui_on_done_rows(
                 &local_command_ui_notification_store,
                 &invocation.slash_command,
                 &done,
-            )
-        } else {
-            debug_assert!(!done.should_query, "only the /permissions retry queries");
-            crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
-                &invocation.slash_command.command_name,
-                &invocation.slash_command.args,
-                done.result.as_deref(),
-                done.display,
-                done.should_query,
-                &done.meta_messages,
-            )
-            .messages
-        };
-        append_history_rows(&mut history_state, rows);
+                is_immediate,
+            ),
+        );
     };
 
     let on_agents_done = move |result: String| {
@@ -9704,6 +9797,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Model => Some(element! {
                         model::ModelPickerWrapper(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
+                    LocalCommandPanel::SetModel { model } => Some(element! {
+                        model::SetModelAndClose(model: model.clone(), on_done: on_local_command_ui_done.clone())
+                    }.into_any()),
                     LocalCommandPanel::Effort {
                         args,
                         has_conversation_messages,
@@ -9915,6 +10011,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Model => Some(element! {
                         model::ModelPickerWrapper(on_done: on_local_command_ui_done.clone())
+                    }.into_any()),
+                    LocalCommandPanel::SetModel { model } => Some(element! {
+                        model::SetModelAndClose(model: model.clone(), on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Effort {
                         args,
@@ -17871,9 +17970,125 @@ mod tests {
     }
 
     #[test]
+    fn immediate_command_answering_inside_call_takes_the_immediate_path_like_official() {
+        // CC REPL.tsx:4302-4395: during a query an `immediate` local-jsx
+        // command runs through REPL's own onDone even when `call` answers at
+        // once (sandbox-toggle.tsx:111-120): a notification and two system
+        // rows, no caveat and no processSlashCommand user rows.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _managed = EnvVarGuard::set(
+            "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+            std::env::temp_dir().join(format!("cometix-missing-managed-{}", Uuid::new_v4())),
+        );
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+        chalk::set_stdout_level(0);
+        // Every `onDone(message)` in `call` answers the same way; an
+        // unsupported platform answers with its platform error.
+        let stdout = if crate::utils::sandbox::sandbox_adapter::is_supported_platform() {
+            "Error: Unknown subcommand \"wat\". Available subcommand: exclude"
+        } else if crate::utils::platform::get_platform() == crate::utils::platform::Platform::Wsl {
+            "Error: Sandboxing requires WSL2. WSL1 is not supported."
+        } else {
+            "Error: Sandboxing is currently only supported on macOS, Linux, and WSL2."
+        };
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        // Record the notification when it is added: it is timed and may be
+        // gone by the time the script exits.
+        let notified = Arc::new(Mutex::new(None::<String>));
+        let unsubscribe = store.subscribe(Arc::new({
+            let store = store.clone();
+            let notified = Arc::clone(&notified);
+            move || {
+                let state = store.get();
+                if let Some(notification) = state
+                    .notifications
+                    .current
+                    .iter()
+                    .chain(state.notifications.queue.iter())
+                    .find(|notification| notification.key == "immediate-sandbox")
+                {
+                    notified
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(|| notification.text.clone());
+                }
+            }
+        }));
+        let (mut probe, _query_channels) = held_query_probe("held-immediate-sandbox");
+        probe.start_active = true;
+        let app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        }
+        .into_any();
+        run_repl_script_to_exit(
+            app,
+            vec![
+                script_step(&[], text_input_events("/sandbox wat")),
+                script_step(&[stdout], Vec::new()),
+            ],
+        );
+
+        unsubscribe.unsubscribe();
+        assert_eq!(
+            notified.lock().unwrap().as_deref(),
+            Some(stdout),
+            "the immediate onDone notifies"
+        );
+        let snapshot = probe.snapshot.lock().unwrap();
+        let model_messages = &snapshot.as_ref().expect("rendered snapshot").model_messages;
+        let command_rows = model_messages
+            .iter()
+            .filter(|message| format!("{message:?}").contains("/sandbox"))
+            .collect::<Vec<_>>();
+        assert_eq!(command_rows.len(), 1, "{model_messages:?}");
+        assert!(
+            matches!(
+                command_rows[0],
+                Message::System(SystemMessage::LocalCommand { .. })
+            ),
+            "{model_messages:?}"
+        );
+        assert!(
+            model_messages.iter().any(|message| matches!(
+                message,
+                Message::System(SystemMessage::LocalCommand { content, .. })
+                    if content == &format!("<local-command-stdout>{}</local-command-stdout>",
+                        crate::utils::xml::escape_xml(stdout))
+            )),
+            "{model_messages:?}"
+        );
+        assert!(
+            !format!("{model_messages:?}")
+                .contains(crate::constants::xml::LOCAL_COMMAND_CAVEAT_TAG),
+            "{model_messages:?}"
+        );
+    }
+
+    #[test]
     fn sandbox_escape_leaves_no_rows_like_official_display_skip() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
+        // The panel only opens past `call`'s platform and policy checks.
+        if !crate::utils::sandbox::sandbox_adapter::is_supported_platform() {
+            return;
+        }
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _managed = EnvVarGuard::set(
+            "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+            std::env::temp_dir().join(format!("cometix-missing-managed-{}", Uuid::new_v4())),
+        );
+        crate::utils::settings::settings_cache::reset_settings_cache();
         let (probe, _query_channels) = held_query_probe("unused");
         let current_theme = *theme::current();
         let app = element! {
@@ -18332,6 +18547,47 @@ mod tests {
                 "model picker should be cleared after selection; canvas=\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn model_command_with_a_name_answers_through_set_model_and_close_like_official() {
+        // CC model.tsx:136-253: `/model <name>` mounts SetModelAndClose, which
+        // renders nothing and calls its onDone once handleModelChange has
+        // settled. Dispatched, that onDone is processSlashCommand's default
+        // display (:209-249 `setModel` passes no options).
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (probe, _query_channels) = held_query_probe("unused");
+        let app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        }
+        .into_any();
+        let final_needles = ["Set model to Sonnet 4.6", "❯"];
+        run_repl_script_to_exit(
+            app,
+            vec![
+                script_step(&[], text_input_events("/model sonnet")),
+                script_step(&final_needles, Vec::new()),
+            ],
+        );
+
+        assert_eq!(store.get().main_loop_model.as_deref(), Some("sonnet"));
+        let model_messages = probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("rendered snapshot")
+            .model_messages
+            .clone();
+        assert_default_on_done_rows(&model_messages, "model", "Set model to");
     }
 
     #[test]

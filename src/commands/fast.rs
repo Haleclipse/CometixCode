@@ -42,6 +42,38 @@ fn apply_fast_mode(enable: bool, store: &AppStore) {
     });
 }
 
+/// Maps to: CC `fast.tsx:197-225` `handleFastModeShortcut`, the `/fast on`
+/// / `/fast off` path of `call` (`:241-250`).
+pub fn handle_fast_mode_shortcut(enable: bool, store: &AppStore) -> String {
+    if let Some(reason) = crate::utils::fast_mode::get_fast_mode_unavailable_reason() {
+        return format!("Fast mode unavailable: {reason}");
+    }
+    let main_loop_model = store.get().main_loop_model.clone();
+    apply_fast_mode(enable, store);
+    if enable {
+        // CC `getFastIconString(true)` resolves the theme from the global
+        // config (`FastIcon.tsx:28`), outside any React tree.
+        let fast_icon = crate::components::fast_icon::get_fast_icon_string(
+            true,
+            false,
+            crate::utils::theme::get_theme(
+                crate::components::design_system::theme_provider::initial_theme_name(),
+            ),
+        );
+        let model_updated = if is_fast_mode_supported_by_model(main_loop_model.as_deref()) {
+            String::new()
+        } else {
+            format!(" · model set to {FAST_MODE_MODEL_DISPLAY}")
+        };
+        let pricing = crate::utils::model_cost::format_model_pricing(
+            crate::utils::model_cost::get_opus_46_cost_tier(true),
+        );
+        format!("{fast_icon} Fast mode ON{model_updated} · {pricing}")
+    } else {
+        "Fast mode OFF".to_string()
+    }
+}
+
 #[derive(Default, Props)]
 pub struct FastModePickerProps<'a> {
     pub unavailable_reason: Option<String>,
@@ -303,6 +335,42 @@ mod tests {
         let state = store.get();
         assert!(state.fast_mode);
         assert_eq!(state.main_loop_model, Some(get_fast_mode_model()));
+    }
+
+    #[test]
+    fn fast_mode_shortcut_matches_official_on_off_and_unavailable() {
+        // CC `fast.tsx:197-225`.
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let config_home =
+            std::env::temp_dir().join(format!("cometix-fast-shortcut-{}", uuid::Uuid::new_v4()));
+        let _config = crate::utils::test_env::EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
+        chalk::set_stdout_level(0);
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.main_loop_model = Some("sonnet".to_string());
+        let store = AppStore::new(initial, None);
+        let on = handle_fast_mode_shortcut(true, &store);
+        match crate::utils::fast_mode::get_fast_mode_unavailable_reason() {
+            Some(reason) => {
+                assert_eq!(on, format!("Fast mode unavailable: {reason}"));
+                assert!(!store.get().fast_mode, "nothing applied");
+            }
+            None => {
+                assert_eq!(
+                    on,
+                    format!(
+                        "{} Fast mode ON · model set to {FAST_MODE_MODEL_DISPLAY} · {}",
+                        crate::constants::figures::LIGHTNING_BOLT,
+                        crate::utils::model_cost::format_model_pricing(
+                            crate::utils::model_cost::get_opus_46_cost_tier(true)
+                        )
+                    )
+                );
+                assert!(store.get().fast_mode);
+                assert_eq!(handle_fast_mode_shortcut(false, &store), "Fast mode OFF");
+                assert!(!store.get().fast_mode);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&config_home);
     }
 
     #[test]

@@ -1957,12 +1957,21 @@ fn sandbox_excluded_command_pattern(
     command_pattern
 }
 
-/// Maps to: CC `addToExcludedCommands(...)`.
+/// Maps to: CC `addToExcludedCommands(...)` (`sandbox-adapter.ts:828-874`).
+/// It never throws: CC's `updateSettingsForSource` logs a failed write and
+/// returns `{error}` (`settings.ts:515-520`), which this function ignores.
 pub fn add_to_excluded_commands(
     command: &str,
     permission_updates: Option<&[PermissionUpdate]>,
-) -> anyhow::Result<String> {
+) -> String {
     let command_pattern = sandbox_excluded_command_pattern(command, permission_updates);
+    if let Err(error) = write_excluded_command(&command_pattern) {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+    }
+    command_pattern
+}
+
+fn write_excluded_command(command_pattern: &str) -> anyhow::Result<()> {
     let mut value = read_local_settings_value()?;
     if !value.is_object() {
         value = serde_json::json!({});
@@ -1986,12 +1995,12 @@ pub fn add_to_excluded_commands(
         })
         .unwrap_or_default();
 
-    if !existing.iter().any(|value| value == &command_pattern) {
+    if !existing.iter().any(|value| value == command_pattern) {
         let mut updated = existing
             .into_iter()
             .map(serde_json::Value::String)
             .collect::<Vec<_>>();
-        updated.push(serde_json::Value::String(command_pattern.clone()));
+        updated.push(serde_json::Value::String(command_pattern.to_string()));
         sandbox_object.insert(
             "excludedCommands".to_string(),
             serde_json::Value::Array(updated),
@@ -1999,7 +2008,7 @@ pub fn add_to_excluded_commands(
         write_local_settings_value(&value)?;
     }
 
-    Ok(command_pattern)
+    Ok(())
 }
 
 /// Maps to: CC `areSandboxSettingsLockedByPolicy()`.
