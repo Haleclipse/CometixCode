@@ -8,7 +8,7 @@
 //! transcripts, open deep links, or terminate the process.
 
 use crate::components::design_system::loading_state::LoadingState;
-use crate::utils::worktree::CommandResultDisplay;
+use crate::types::command::CommandResultDisplay;
 use iocraft::prelude::*;
 
 pub const DESKTOP_DOCS_URL: &str = "https://clau.de/desktop";

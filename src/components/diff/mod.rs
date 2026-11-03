@@ -7,5 +7,5 @@ pub mod diff_dialog;
 pub mod diff_file_list;
 
 pub use diff_detail_view::DiffDetailView;
-pub use diff_dialog::{DiffDialog, DiffDialogDone};
+pub use diff_dialog::DiffDialog;
 pub use diff_file_list::DiffFileList;

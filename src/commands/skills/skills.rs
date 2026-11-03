@@ -1,12 +1,13 @@
 //! Maps to: CC `commands/skills/skills.tsx:1-11`.
 
-use crate::components::skills::skills_menu::{SkillMenuCommand, SkillsMenu, SkillsMenuDone};
+use crate::components::skills::skills_menu::{SkillMenuCommand, SkillsMenu};
 use crate::skills::load_skills_dir::{get_dynamic_skills, get_skill_dir_commands};
+use crate::types::command::LocalCommandUiDone;
 use iocraft::prelude::*;
 
 #[derive(Default, Props)]
 pub struct SkillsCommandProps<'a> {
-    pub on_done: HandlerMut<'a, SkillsMenuDone>,
+    pub on_done: HandlerMut<'a, LocalCommandUiDone>,
 }
 
 /// Thin command boundary: command loading stays outside `SkillsMenu`.
@@ -32,7 +33,7 @@ pub fn SkillsCommand<'a>(
             .map(SkillMenuCommand::from)
             .collect::<Vec<_>>()
     });
-    let mut pending_done = hooks.use_state(|| Option::<SkillsMenuDone>::None);
+    let mut pending_done = hooks.use_state(|| Option::<LocalCommandUiDone>::None);
     let done = { pending_done.read().clone() };
     if let Some(done) = done {
         pending_done.set(None);

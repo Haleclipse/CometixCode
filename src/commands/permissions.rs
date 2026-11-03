@@ -6,16 +6,15 @@
 //! rendering and interaction remain owned by
 //! `components/permissions/rules/permission_rule_list.rs`.
 
-use crate::components::permissions::rules::permission_rule_list::{
-    PermissionRuleList, PermissionRuleListExit,
-};
+use crate::components::permissions::rules::permission_rule_list::PermissionRuleList;
 use crate::tool::ToolPermissionContext;
+use crate::types::command::LocalCommandUiDone;
 use iocraft::prelude::*;
 
 #[derive(Default, Props)]
 pub struct PermissionsCommandPanelProps<'a> {
     pub context: ToolPermissionContext,
-    pub on_result: HandlerMut<'a, PermissionRuleListExit>,
+    pub on_result: HandlerMut<'a, LocalCommandUiDone>,
     /// CC context.setMessages: append the canonical retry system message.
     pub on_message: HandlerMut<'a, crate::types::message::Message>,
 }
@@ -24,7 +23,7 @@ pub struct PermissionsCommandPanelProps<'a> {
 #[derive(Clone)]
 enum PermissionsCommandEvent {
     Message(crate::types::message::Message),
-    Done(PermissionRuleListExit),
+    Done(LocalCommandUiDone),
 }
 
 /// Maps to: CC `commands/permissions/permissions.tsx` `call(...)`, which mounts
@@ -58,7 +57,7 @@ pub fn PermissionsCommandPanel<'a>(
                 )));
                 pending.set(events);
             },
-            on_exit: move |result: PermissionRuleListExit| {
+            on_exit: move |result: LocalCommandUiDone| {
                 let mut events = pending.read().clone();
                 events.push(PermissionsCommandEvent::Done(result));
                 pending.set(events);

@@ -5,6 +5,7 @@
 use super::{SelectEventMode, SelectHookMode, SelectMatcherMode, ViewHookMode};
 use crate::components::design_system::dialog::Dialog;
 use crate::services::hooks::HookEvent;
+use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
 use crate::utils::hooks::hooks_config_manager::{
     get_hook_event_metadata, get_hooks_for_matcher, get_matcher_metadata,
     get_sorted_matchers_for_event, group_hooks_by_event_and_matcher,
@@ -14,16 +15,9 @@ use crate::utils::hooks::hooks_settings::IndividualHookConfig;
 use crate::utils::settings;
 use crate::utils::settings::constants::SettingSource;
 use crate::utils::string_utils::plural;
-use crate::utils::worktree::CommandResultDisplay;
 use iocraft::prelude::*;
 use std::collections::HashMap;
 use std::time::Duration;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HooksConfigMenuDone {
-    pub result: String,
-    pub display: CommandResultDisplay,
-}
 
 #[derive(Clone, Debug, Default)]
 pub struct HooksConfigMenuOverride {
@@ -52,7 +46,7 @@ enum ModeState {
 #[derive(Default, Props)]
 pub struct HooksConfigMenuProps<'a> {
     pub tool_names: Vec<String>,
-    pub on_exit: HandlerMut<'a, HooksConfigMenuDone>,
+    pub on_exit: HandlerMut<'a, LocalCommandUiDone>,
 }
 
 fn load_policy_state() -> (bool, bool, bool) {
@@ -76,7 +70,7 @@ pub fn HooksConfigMenu<'a>(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let mode_state = hooks.use_state(|| ModeState::SelectEvent);
-    let mut pending_done = hooks.use_state(|| Option::<HooksConfigMenuDone>::None);
+    let mut pending_done = hooks.use_state(|| Option::<LocalCommandUiDone>::None);
     // Official useSettingsChange invalidates cached policy/settings data while
     // the dialog is open. Until that shared hook is ported, a short read-only
     // poll gives this browser the same live-refresh behavior without executing
@@ -143,9 +137,10 @@ pub fn HooksConfigMenu<'a>(
             Dialog(
                 title: "Hook Configuration - Disabled".to_string(),
                 input_guide: Some("Esc to close".to_string()),
-                on_cancel: move |_| pending_done_for_cancel.set(Some(HooksConfigMenuDone {
-                    result: "Hooks dialog dismissed".to_string(),
-                    display: CommandResultDisplay::System,
+                on_cancel: move |_| pending_done_for_cancel.set(Some(LocalCommandUiDone {
+                    result: Some("Hooks dialog dismissed".to_string()),
+                    display: Some(CommandResultDisplay::System),
+                    ..Default::default()
                 })),
             ) {
                 View(flex_direction: FlexDirection::Column, gap: 1u32) {
@@ -195,9 +190,10 @@ pub fn HooksConfigMenu<'a>(
                             });
                         }
                     },
-                    on_cancel: move |_| pending_done_for_cancel.set(Some(HooksConfigMenuDone {
-                        result: "Hooks dialog dismissed".to_string(),
-                        display: CommandResultDisplay::System,
+                    on_cancel: move |_| pending_done_for_cancel.set(Some(LocalCommandUiDone {
+                        result: Some("Hooks dialog dismissed".to_string()),
+                        display: Some(CommandResultDisplay::System),
+                        ..Default::default()
                     })),
                 )
             }
@@ -269,9 +265,8 @@ mod tests {
     use super::*;
     use crate::utils::hooks::hooks_settings::{HookConfigKind, HookDisplayConfig, HookSource};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
+    use futures::StreamExt;
     use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
 
     fn configured_hook() -> IndividualHookConfig {
         IndividualHookConfig {
@@ -338,30 +333,26 @@ mod tests {
 
     #[test]
     fn menu_navigation_drills_down_backs_out_and_dismisses() {
+        use futures::future::{Either, select};
         let mut hook = configured_hook();
         hook.matcher = Some("Bash".to_string());
-        let done = Arc::new(Mutex::new(Vec::<HooksConfigMenuDone>::new()));
-        let done_for_handler = Arc::clone(&done);
-        let done_for_wait = Arc::clone(&done);
-        let events = VecDeque::from(vec![
-            KeyCode::Enter,
-            KeyCode::Enter,
-            KeyCode::Enter,
-            KeyCode::Esc,
-            KeyCode::Esc,
-            KeyCode::Esc,
-            KeyCode::Esc,
+        // The dismissal is its own event: the render that reports it draws
+        // the same event list, so no further frame need follow it.
+        let (done_tx, done_rx) = async_channel::unbounded::<LocalCommandUiDone>();
+        // Each key waits for the frame of the mode it targets: sent earlier,
+        // it would reach the previous mode's still-mounted handler.
+        let mut steps = VecDeque::from([
+            ("1 hook configured", KeyCode::Enter),
+            ("PreToolUse - Matchers", KeyCode::Enter),
+            ("PreToolUse - Matcher: Bash", KeyCode::Enter),
+            ("Hook details", KeyCode::Esc),
+            ("PreToolUse - Matcher: Bash", KeyCode::Esc),
+            ("PreToolUse - Matchers", KeyCode::Esc),
+            ("1 hook configured", KeyCode::Esc),
         ]);
-        let event_stream = stream::unfold(events, |mut events| async move {
-            let code = events.pop_front()?;
-            futures_timer::Delay::new(Duration::from_millis(35)).await;
-            Some((
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code)),
-                events,
-            ))
-        });
+        let (keys, event_stream) = async_channel::unbounded();
 
-        futures::executor::block_on(async move {
+        let done = futures::executor::block_on(async {
             let mut app = element! {
                 ContextProvider(value: Context::owned(
                     crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
@@ -373,7 +364,7 @@ mod tests {
                         })) {
                             HooksConfigMenu(
                                 tool_names: vec!["Bash".to_string()],
-                                on_exit: move |result| done_for_handler.lock().expect("done mutex").push(result),
+                                on_exit: move |result| done_tx.try_send(result).expect("done channel open"),
                             )
                         }
                     }
@@ -382,24 +373,37 @@ mod tests {
             let mut render_loop = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(event_stream).with_size(110, 30),
             ));
-            for _ in 0..80 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if next.is_none() || !done_for_wait.lock().expect("done mutex").is_empty() {
-                    break;
+            loop {
+                match select(render_loop.next(), Box::pin(done_rx.recv())).await {
+                    Either::Right((done, _)) => break done.ok(),
+                    Either::Left((None, _)) => break None,
+                    Either::Left((Some(canvas), _)) => {
+                        let text = canvas.to_string();
+                        if steps
+                            .front()
+                            .is_some_and(|(needle, _)| text.contains(needle))
+                        {
+                            let (_, code) = steps.pop_front().expect("front step");
+                            keys.try_send(TerminalEvent::Key(KeyEvent::new(
+                                KeyEventKind::Press,
+                                code,
+                            )))
+                            .expect("event channel open");
+                        }
+                    }
                 }
             }
         });
 
+        assert!(steps.is_empty(), "every mode was visited: {steps:?}");
         assert_eq!(
-            *done.lock().expect("done mutex"),
-            vec![HooksConfigMenuDone {
-                result: "Hooks dialog dismissed".to_string(),
-                display: CommandResultDisplay::System,
-            }]
+            done,
+            Some(LocalCommandUiDone {
+                result: Some("Hooks dialog dismissed".to_string()),
+                display: Some(CommandResultDisplay::System),
+                ..Default::default()
+            })
         );
+        assert!(done_rx.try_recv().is_err(), "dismissed once");
     }
 }

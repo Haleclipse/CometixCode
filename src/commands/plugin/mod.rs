@@ -33,7 +33,6 @@ fn dispatch(
         local_action: Some(SlashCommandAction::OpenLocalCommandUi {
             command: LocalCommandUi::PluginSettings {
                 data: plugin::call(Some(args)),
-                preceding_input_blocks: Vec::new(),
             },
             invocation: SlashCommandInvocation::new(
                 crate::commands::get_command_name(command),

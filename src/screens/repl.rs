@@ -19,12 +19,10 @@ use crate::components::desktop_upsell::{
     DesktopUpsellDone, DesktopUpsellStartup, DesktopUpsellStartupSnapshot,
     get_desktop_upsell_config, should_show_desktop_upsell_startup,
 };
-use crate::components::diff::DiffDialogDone;
 use crate::components::effort_picker::EffortPicker;
 use crate::components::exit_flow::{ExitFlow, ExitFlowDone};
 use crate::components::export_dialog::{ExportDialog, ExportDialogResult};
 use crate::components::help_v2::HelpV2;
-use crate::components::hooks::HooksConfigMenuDone;
 use crate::components::mcp::elicitation_dialog::ElicitationDialog;
 use crate::components::messages_list::Messages;
 use crate::components::permissions::{
@@ -36,7 +34,6 @@ use crate::components::remote_callout::{
 };
 use crate::components::sandbox::SandboxSettings;
 use crate::components::settings::{Settings, SettingsTab};
-use crate::components::skills::skills_menu::SkillsMenuDone;
 use crate::components::spinner::{SpinnerMode, SpinnerWithVerb};
 use crate::components::stats::Stats;
 use crate::hooks::tool_permission::handlers::interactive_handler::tool_use_confirm_for_request;
@@ -54,8 +51,8 @@ use crate::services::tools::tool_execution::check_permissions_and_call_tool_with
 use crate::services::tools::tool_orchestration::run_tools_for_message;
 use crate::tool::ToolPermissionContext;
 use crate::tool::ToolUseContext;
+use crate::types::command::LocalCommandUiDone;
 use crate::types::message::Message;
-use crate::types::message::UserContent;
 use crate::types::message::{
     HistoryEntry, RenderableMessage, RenderableMessageKind, SystemMessage, SystemMessageLevel,
 };
@@ -1045,7 +1042,6 @@ fn get_focused_input_dialog(input: &FocusedInputDialogInput) -> Option<FocusedIn
 enum LocalCommandPanel {
     PluginSettings {
         data: crate::commands::plugin::plugin::PluginSettingsData,
-        preceding_input_blocks: Vec<UserContent>,
         /// Actual REPL immediate execution, not the display-slot classification.
         immediate_execution: bool,
     },
@@ -1062,10 +1058,7 @@ enum LocalCommandPanel {
     Model,
     Fast,
     Theme,
-    Export(
-        crate::commands::export::export::ExportDialogData,
-        Vec<crate::types::message::UserContent>,
-    ),
+    Export(crate::commands::export::export::ExportDialogData),
     Permissions,
     Memory,
     Agents,
@@ -1651,7 +1644,6 @@ struct PromptQuerySubmit {
 /// Native capture of CC processUserInput's suspended local-JSX invocation.
 #[derive(Clone)]
 struct LocalCommandContinuation {
-    preceding_input_blocks: Vec<UserContent>,
     input: String,
     context: ToolUseContext,
     hook_session_id: String,
@@ -2523,12 +2515,8 @@ fn settings_tab_from_command(tab: LocalSettingsTab) -> SettingsTab {
 
 fn local_command_panel_from_command(command: LocalCommandUi) -> LocalCommandPanel {
     match command {
-        LocalCommandUi::PluginSettings {
+        LocalCommandUi::PluginSettings { data } => LocalCommandPanel::PluginSettings {
             data,
-            preceding_input_blocks,
-        } => LocalCommandPanel::PluginSettings {
-            data,
-            preceding_input_blocks,
             immediate_execution: false,
         },
         LocalCommandUi::Settings { default_tab } => {
@@ -2542,10 +2530,7 @@ fn local_command_panel_from_command(command: LocalCommandUi) -> LocalCommandPane
         LocalCommandUi::Model => LocalCommandPanel::Model,
         LocalCommandUi::Fast => LocalCommandPanel::Fast,
         LocalCommandUi::Theme => LocalCommandPanel::Theme,
-        LocalCommandUi::Export {
-            data,
-            preceding_input_blocks,
-        } => LocalCommandPanel::Export(data, preceding_input_blocks),
+        LocalCommandUi::Export { data } => LocalCommandPanel::Export(data),
         LocalCommandUi::Permissions => LocalCommandPanel::Permissions,
         LocalCommandUi::Memory => LocalCommandPanel::Memory,
         LocalCommandUi::Agents => LocalCommandPanel::Agents,
@@ -2585,7 +2570,7 @@ fn local_command_ui_is_immediate(panel: &LocalCommandPanel) -> bool {
             | LocalCommandPanel::Btw { .. }
     ) || (matches!(
         panel,
-        LocalCommandPanel::Model | LocalCommandPanel::Effort { .. }
+        LocalCommandPanel::Model | LocalCommandPanel::Effort { .. } | LocalCommandPanel::Fast
     ) && crate::utils::immediate_command::should_inference_config_command_be_immediate())
 }
 
@@ -2688,6 +2673,17 @@ impl ActiveLocalCommandUi {
     fn is_resume(&self) -> bool {
         matches!(self.panel, LocalCommandPanel::Resume)
     }
+
+    /// CC `REPL.tsx:4302-4304` `shouldTreatAsImmediate`
+    /// (`queryGuard.isActive && (immediate || fromKeybinding)`): the command
+    /// ran through REPL's direct path (`:4336-4427`) instead of
+    /// processSlashCommand. `is_immediate` alone only picks the render slot
+    /// (the descriptor's flag, or a keybinding during a query), which an idle
+    /// `/hooks` also has; only the direct path keeps the prompt mounted
+    /// (`shouldHidePromptInput: false`, `:4421-4425`).
+    fn should_treat_as_immediate(&self) -> bool {
+        self.is_immediate && !self.should_hide_prompt_input
+    }
 }
 
 fn set_local_command_ui(
@@ -2723,17 +2719,13 @@ fn local_command_result_messages(
     command_name: &str,
     args: &str,
     output: &str,
-    is_error: bool,
 ) -> Vec<RenderableMessage> {
     // CC processSlashCommand.tsx display:'system' branch: two
     // `createCommandInputMessage` rows (system subtype local_command) —
     // typed transcript entries. normalizeMessagesForAPI later converts these
     // to User text (messages.ts:2059-2093), retaining their UUID/timestamp.
-    let output_tag = if is_error {
-        crate::constants::xml::LOCAL_COMMAND_STDERR_TAG
-    } else {
-        crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG
-    };
+    // A local command UI's onDone has no stderr.
+    let output_tag = crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG;
     vec![
         RenderableMessage {
             uuid: Uuid::new_v4().to_string(),
@@ -2750,50 +2742,55 @@ fn local_command_result_messages(
     ]
 }
 
-fn model_visible_local_command_invocation_result_messages(
+/// Maps to: CC `REPL.tsx:4336-4388`, the `onDone` of a local-JSX command
+/// run through the immediate path. No processSlashCommand result is built:
+/// no caveat, `shouldQuery` is not read, and `display` only matters as
+/// `'skip'`. A non-empty result notifies as `immediate-<name>` and, outside
+/// fullscreen, leaves two system rows with the escaped result; metaMessages
+/// append either way.
+fn immediate_local_command_ui_done_messages(
+    notification_store: &crate::state::store::AppStore,
     invocation: &SlashCommandInvocation,
-    output: &str,
+    done: &crate::types::command::LocalCommandUiDone,
 ) -> Vec<RenderableMessage> {
-    // CC processSlashCommand.tsx model-turn branch: both rows are USER
-    // messages carrying the wire text (formatCommandInputTags breadcrumb,
-    // then the tagged stdout) — model-visible by type.
-    vec![
-        RenderableMessage::user(
-            Uuid::new_v4().to_string(),
-            crate::utils::messages::format_command_input_tags(
+    let mut messages = Vec::new();
+    if let Some(result) = done.result.as_deref().filter(|result| !result.is_empty())
+        && done.display != Some(crate::types::command::CommandResultDisplay::Skip)
+    {
+        crate::context::notifications::NotificationsWriter::new(notification_store.clone())
+            .add_notification(crate::context::notifications::Notification::text(
+                format!("immediate-{}", invocation.command_name),
+                result.to_string(),
+                crate::context::notifications::NotificationPriority::Immediate,
+            ));
+        if !crate::utils::fullscreen::is_fullscreen_env_enabled() {
+            // `commandArgs` is the trimmed rest of the input (`:4274-4275`).
+            use crate::utils::string_utils::JsTrim;
+            messages = local_command_result_messages(
                 &invocation.command_name,
-                &invocation.args,
-            ),
-        ),
-        RenderableMessage::user(
-            Uuid::new_v4().to_string(),
-            format!("<local-command-stdout>{output}</local-command-stdout>"),
-        ),
-    ]
-}
-
-fn append_model_visible_local_command_result(
-    history_state: &mut State<Arc<Vec<HistoryEntry>>>,
-    invocation: &SlashCommandInvocation,
-    output: &str,
-) {
-    // Both rows are USER messages — `history_entry_from_row` makes them
-    // `Message` entries, so the one history carries render and model at once
-    // (the old explicit model-history dual write collapsed here).
-    let rows = model_visible_local_command_invocation_result_messages(invocation, output);
-    append_history_rows(history_state, rows);
+                invocation.args.js_trim(),
+                &crate::utils::xml::escape_xml(result),
+            );
+        }
+    }
+    messages.extend(done.meta_messages.iter().map(|content| {
+        let message = crate::utils::messages::create_user_message_with_meta(content.clone(), true);
+        RenderableMessage {
+            uuid: message.uuid.clone(),
+            kind: RenderableMessageKind::User { message },
+        }
+    }));
+    messages
 }
 
 fn local_command_invocation_result_messages(
     invocation: &LocalCommandInvocation,
     output: &str,
-    is_error: bool,
 ) -> Vec<RenderableMessage> {
     local_command_result_messages(
         &invocation.slash_command.command_name,
         &invocation.slash_command.args,
         output,
-        is_error,
     )
 }
 
@@ -2804,18 +2801,17 @@ fn local_command_ui_dismiss_messages(active: &ActiveLocalCommandUi) -> Vec<Rende
     let Some(result) = invocation.dismiss_result.as_deref() else {
         return Vec::new();
     };
-    local_command_invocation_result_messages(invocation, result, false)
+    local_command_invocation_result_messages(invocation, result)
 }
 
 fn append_local_command_invocation_result(
     history_state: &mut State<Arc<Vec<HistoryEntry>>>,
     invocation: &LocalCommandInvocation,
     output: &str,
-    is_error: bool,
 ) {
     append_history_rows(
         history_state,
-        local_command_invocation_result_messages(invocation, output, is_error),
+        local_command_invocation_result_messages(invocation, output),
     );
 }
 
@@ -4389,19 +4385,18 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let context_processing_rx = context_processing_channel.1.clone();
     hooks.use_future(async move {
         while let Ok((invocation, result)) = context_processing_rx.recv().await {
-            let (output, is_error) = match result {
-                Ok(output) => (output, false),
-                Err(error) => (format!("Failed to analyze context: {error}"), true),
-            };
-            append_local_command_invocation_result(
-                &mut history_state,
-                &LocalCommandInvocation {
-                    slash_command: invocation,
-                    dismiss_result: None,
-                },
-                &output,
-                is_error,
-            );
+            match result {
+                // CC commands/context/context.tsx:66 `onDone(output)`.
+                Ok(output) => {
+                    let result = crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
+                        &invocation.command_name, &invocation.args, Some(&output), None, false, &[],
+                    );
+                    append_history_rows(&mut history_state, result.messages);
+                }
+                // A throw from `analyzeContextUsage` never reaches onDone:
+                // processSlashCommand.tsx:843-855 logs it and resolves no rows.
+                Err(error) => crate::utils::log::log_error(crate::utils::log::LogError::new(error)),
+            }
             user_input_on_processing.set(None);
         }
     });
@@ -4725,7 +4720,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }
                 }
             };
-            append_model_visible_local_command_result(&mut history_state, &invocation, &output);
+            // plan.tsx:76/:85/:87/:105 `onDone(...)`, all default.
+            let result =
+                crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
+                    &invocation.command_name,
+                    &invocation.args,
+                    Some(&output),
+                    None,
+                    false,
+                    &[],
+                );
+            append_history_rows(&mut history_state, result.messages);
             user_input_on_processing.set(None);
         }
     });
@@ -4925,16 +4930,26 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }
                     Err(message) => {
+                        // Every failure onDone of resume.tsx (:235, :257,
+                        // :312, :321) and branch.ts (:293) uses the default
+                        // display.
+                        let failure_rows = |invocation: &LocalCommandInvocation, output: &str| {
+                            crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
+                                &invocation.slash_command.command_name,
+                                &invocation.slash_command.args,
+                                Some(output), None, false, &[],
+                            )
+                            .messages
+                        };
                         if let Some(picker) = picker.as_ref() {
                             // CC resume.tsx:233-235: resume failure settles this
                             // invocation only after context.resume rejects.
                             crate::utils::log::log_error(crate::utils::log::LogError::new(&message));
                             if picker.completion.set(()).is_ok() {
                                 if let Some(invocation) = picker.invocation.as_ref() {
-                                    append_local_command_invocation_result(
-                                        &mut history_state, invocation,
-                                        &format!("Failed to resume: {message}"), false,
-                                    );
+                                    append_history_rows(&mut history_state, failure_rows(
+                                        invocation, &format!("Failed to resume: {message}"),
+                                    ));
                                 }
                             }
                         } else if let Some(invocation) = invocation.as_ref().or_else(|| {
@@ -4942,12 +4957,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 .as_ref()
                                 .and_then(|active| active.invocation.as_ref())
                         }) {
-                            append_local_command_invocation_result(
-                                &mut history_state,
-                                invocation,
-                                &message,
-                                false,
-                            );
+                            append_history_rows(&mut history_state, failure_rows(invocation, &message));
                         } else {
                             push_system_notice(
                                 &mut history_state,
@@ -6036,23 +6046,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     &content.filename,
                 )
                 .await;
-                let output = match output {
-                    Ok(output) => output,
-                    Err(error) => {
-                        crate::utils::debug::log_for_debugging(&error.to_string());
-                        return;
+                match output {
+                    // CC copy.tsx:300-301 `onDone(result)`.
+                    Ok(output) => {
+                        let result = crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
+                            &invocation.command_name, &invocation.args, Some(&output), None, false, &[],
+                        );
+                        append_history_rows(&mut history_state_for_copy, result.messages);
                     }
-                };
-                let invocation = LocalCommandInvocation {
-                    slash_command: invocation,
-                    dismiss_result: None,
-                };
-                append_local_command_invocation_result(
-                    &mut history_state_for_copy,
-                    &invocation,
-                    &output,
-                    false,
-                );
+                    // A rejection never reaches onDone: processSlashCommand.tsx:843-855
+                    // logs it and resolves the command with no rows.
+                    Err(error) => {
+                        crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                    }
+                }
                 user_input_on_processing_for_copy.set(None);
                 let _ = mock_pump_tx_for_copy.try_send(());
             }
@@ -6066,7 +6073,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut history = history_state;
         let mut processing = user_input_on_processing;
         let mut local_ui = active_local_command_ui;
-        move |(args, context, invocation, preceding_input_blocks): (String, Arc<crate::tool::ToolUseContext>, SlashCommandInvocation, Vec<crate::types::message::UserContent>)| {
+        move |(args, context, invocation): (String, Arc<crate::tool::ToolUseContext>, SlashCommandInvocation)| {
             let mock_pump = mock_pump.clone();
             async move {
                 // Construct and render non-Send iocraft elements entirely on
@@ -6079,16 +6086,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 };
                 match result {
                     Ok(crate::commands::export::export::ExportResult::Done(output)) => {
-                        let result = crate::utils::process_user_input::process_slash_command::local_jsx_command_result(
+                        let result = crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
                             &invocation.command_name, &invocation.args, Some(&output), None,
-                            false, &[], preceding_input_blocks);
+                            false, &[]);
                         append_history_rows(&mut history, result.messages);
                     },
                     Ok(crate::commands::export::export::ExportResult::Dialog(data)) => {
                         let current = local_ui.read().clone();
                         local_ui.set(set_local_command_ui(current,
                             ActiveLocalCommandUi::from_slash_command_with_source(
-                                LocalCommandUi::Export { data, preceding_input_blocks }, invocation, false, false)));
+                                LocalCommandUi::Export { data }, invocation, false, false)));
                     },
                     Err(error) => crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string())),
                 }
@@ -6203,14 +6210,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     )),
                 };
                 match result {
-                    Ok(output) => append_local_command_invocation_result(
+                    // CC terminalSetup.tsx:183/:215/:220 `onDone(...)`, all default.
+                    Ok(output) => append_history_rows(
                         &mut history,
-                        &LocalCommandInvocation {
-                            slash_command: invocation,
-                            dismiss_result: None,
-                        },
-                        &output,
-                        false,
+                        crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
+                            &invocation.command_name, &invocation.args, Some(&output), None, false, &[],
+                        )
+                        .messages,
                     ),
                     // CC local-jsx rejection logs and resolves without rows;
                     // it must never become a successful command receipt.
@@ -6236,28 +6242,24 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             async move {
                 match crate::commands::color::color::call(&context, &args).await {
                     Ok(output) => {
+                        // Every color.ts onDone is `{display: 'system'}`.
+                        let done = LocalCommandUiDone {
+                            result: Some(output),
+                            display: Some(crate::types::command::CommandResultDisplay::System),
+                            ..Default::default()
+                        };
                         if is_immediate {
                             // CC REPL.tsx:4346-4381: immediate onDone clears
-                            // local JSX, notifies, and escapes the output only
-                            // in the non-fullscreen system transcript rows.
+                            // local JSX before its rows.
                             let current = local_ui.read().clone();
                             local_ui.set(clear_local_command_ui(current));
-                            let mut notifications = crate::context::notifications::NotificationsWriter::new(notification_store);
-                            notifications.add_notification(crate::context::notifications::Notification::text(
-                                format!("immediate-{}", invocation.command_name),
-                                output.clone(),
-                                crate::context::notifications::NotificationPriority::Immediate,
+                            append_history_rows(&mut history, immediate_local_command_ui_done_messages(
+                                &notification_store, &invocation, &done,
                             ));
-                            if !crate::utils::fullscreen::is_fullscreen_env_enabled() {
-                                append_history_rows(&mut history, local_command_result_messages(
-                                    &invocation.command_name,
-                                    &invocation.args,
-                                    &crate::utils::xml::escape_xml(&output),
-                                    false,
-                                ));
-                            }
                         } else {
-                            let result = crate::utils::process_user_input::process_slash_command::system_display_local_command_result(None, &invocation.command_name, &invocation.args, &output);
+                            let result = crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
+                                &invocation.command_name, &invocation.args, done.result.as_deref(), done.display, false, &[],
+                            );
                             append_history_rows(&mut history, result.messages);
                         }
                     }
@@ -6321,7 +6323,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         dismiss_result: None,
                     };
                     append_local_command_invocation_result(
-                        &mut history_state_for_rename, &invocation, &output, false,
+                        &mut history_state_for_rename, &invocation, &output,
                     );
                 }
                 user_input_on_processing_for_rename.set(None);
@@ -6480,7 +6482,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // distributing the paste ids by image position), not from separately
                 // pushed placeholder rows.
                 let opening_continuation = LocalCommandContinuation {
-                    preceding_input_blocks: submitted_image_contents.clone(),
                     input: text.clone(),
                     hook_session_id: command_context.agent_id.clone().unwrap_or_else(crate::bootstrap::state::get_session_id),
                     context: command_context.clone(),
@@ -6732,8 +6733,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     Some(SlashCommandAction::ReloadPlugins { user_message, .. }) => {
                         reload_plugins_action_for_submit(user_message);
                     }
-                    Some(SlashCommandAction::ExportConversation { args, context, invocation, preceding_input_blocks }) => {
-                        export_action_for_submit((args, context, invocation, preceding_input_blocks));
+                    Some(SlashCommandAction::ExportConversation { args, context, invocation }) => {
+                        export_action_for_submit((args, context, invocation));
                     }
                     Some(SlashCommandAction::SetupTerminal { invocation }) => {
                         terminal_setup_action_for_submit(invocation);
@@ -7838,12 +7839,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         reload_plugins_action_for_cron(user_message);
                     }
                     Some(SlashCommandAction::ExportConversation {
-                        preceding_input_blocks,
                         args,
                         context,
                         invocation,
                     }) => {
-                        export_action_for_cron((args, context, invocation, preceding_input_blocks));
+                        export_action_for_cron((args, context, invocation));
                     }
                     Some(SlashCommandAction::SetupTerminal { invocation }) => {
                         terminal_setup_action_for_cron(invocation);
@@ -8222,12 +8222,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 return;
             }
             if let Some(invocation) = active.invocation.as_ref() {
-                let rows = if let LocalCommandPanel::Export(_, preceding) = &active.panel {
-                    crate::utils::process_user_input::process_slash_command::local_jsx_command_result(
+                let rows = if let LocalCommandPanel::Export(_) = &active.panel {
+                    crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
                         &invocation.slash_command.command_name, &invocation.slash_command.args,
-                        Some(&output), None, false, &[], preceding.clone()).messages
+                        Some(&output), None, false, &[]).messages
                 } else {
-                    local_command_invocation_result_messages(invocation, &output, false)
+                    local_command_invocation_result_messages(invocation, &output)
                 };
                 append_history_rows(&mut history_state, rows);
             }
@@ -8242,25 +8242,23 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         })
     };
 
+    // Transitional adapter for the panels that still report a bare String
+    // instead of CC's onDone options: Export and AddDir only ever use the
+    // default display, the rest keep their system rows until each panel
+    // reports its own display and joins `on_local_command_ui_done`.
     let mut on_local_command_ui_result = move |output: String| {
         if let Some(active) = active_local_command_ui.read().clone() {
             if let Some(invocation) = active.invocation.as_ref() {
-                if let LocalCommandPanel::Export(_, preceding_input_blocks) = &active.panel {
-                    let result = crate::utils::process_user_input::process_slash_command::local_jsx_command_result(
+                if matches!(
+                    active.panel,
+                    LocalCommandPanel::Export(_) | LocalCommandPanel::AddDir { .. }
+                ) {
+                    let result = crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
                         &invocation.slash_command.command_name, &invocation.slash_command.args, Some(&output), None,
-                        false, &[], preceding_input_blocks.clone());
-                    append_history_rows(&mut history_state, result.messages);
-                } else if matches!(active.panel, LocalCommandPanel::AddDir { .. }) {
-                    let mut result = crate::utils::process_user_input::process_slash_command::model_visible_local_command_result(None, &invocation.slash_command.command_name, &invocation.slash_command.args, &output, false, None);
-                    crate::utils::process_user_input::process_slash_command::prepend_local_command_caveat(&mut result);
+                        false, &[]);
                     append_history_rows(&mut history_state, result.messages);
                 } else {
-                    append_local_command_invocation_result(
-                        &mut history_state,
-                        invocation,
-                        &output,
-                        false,
-                    );
+                    append_local_command_invocation_result(&mut history_state, invocation, &output);
                 }
             }
         }
@@ -8279,8 +8277,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let permission_notification_store = app_store.clone();
     let permission_query_action = prompt_query_action.clone();
     let permission_mcp_context = runtime_mcp_context.clone();
-    let on_permissions_done = move |done: crate::components::permissions::rules::permission_rule_list::PermissionRuleListExit| {
-        use crate::utils::worktree::CommandResultDisplay;
+    let on_permissions_done = move |done: LocalCommandUiDone| {
         let current = active_local_command_ui.read().clone();
         let continuation = permissions_continuation.read().clone();
         permissions_continuation.set(None);
@@ -8289,32 +8286,18 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             if let Some(invocation) = active.invocation.as_ref() {
                 let command = &invocation.slash_command.command_name;
                 let args = &invocation.slash_command.args;
-                if active.is_immediate {
-                    // CC REPL.tsx:4346-4388: shouldQuery is intentionally not
-                    // read here. Meta messages still append even for display:skip.
-                    if let Some(output) = done.result.as_deref().filter(|text| !text.is_empty()) {
-                        if done.display != Some(CommandResultDisplay::Skip) {
-                            let mut notifications = crate::context::notifications::NotificationsWriter::new(permission_notification_store.clone());
-                            notifications.add_notification(crate::context::notifications::Notification::text(
-                                format!("immediate-{command}"), output.to_string(),
-                                crate::context::notifications::NotificationPriority::Immediate,
-                            ));
-                            if !crate::utils::fullscreen::is_fullscreen_env_enabled() {
-                                append_history_rows(&mut history_state, local_command_result_messages(
-                                    command, args, &crate::utils::xml::escape_xml(output), false,
-                                ));
-                            }
-                        }
-                    }
-                    let mut entries = history_state.read().as_ref().clone();
-                    entries.extend(done.meta_messages.into_iter().map(|text| HistoryEntry::Message(Message::User(
-                        crate::utils::messages::create_user_message_with_meta(text, true),
-                    ))));
-                    history_state.set(Arc::new(entries));
+                if active.should_treat_as_immediate() {
+                    append_history_rows(
+                        &mut history_state,
+                        immediate_local_command_ui_done_messages(
+                            &permission_notification_store,
+                            &invocation.slash_command,
+                            &done,
+                        ),
+                    );
                 } else {
-                    let result = crate::utils::process_user_input::process_slash_command::local_jsx_command_result(
+                    let result = crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
                         command, args, done.result.as_deref(), done.display, done.should_query, &done.meta_messages,
-                        continuation.as_ref().map(|value| value.preceding_input_blocks.clone()).unwrap_or_default(),
                     );
                     if let Some(continuation) = continuation {
                         // Resume the awaited processUserInput result, including
@@ -8323,16 +8306,28 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // /permissions a second time.
                         permission_query_action(PromptQuerySubmit {
                             text: continuation.input.clone(),
-                            image_contents: Vec::new(), image_paste_ids: Vec::new(),
-                            from_keybinding: false, is_query_active_for_immediate: false,
-                            tool_permission_context: permission_notification_store.tool_permission_context(),
-                            runtime_mcp_state: permission_mcp_context.as_ref().map(|context| context.current()).unwrap_or_default(),
-                            completed_local_command: Some(CompletedLocalCommand { continuation, processed: result }),
+                            image_contents: Vec::new(),
+                            image_paste_ids: Vec::new(),
+                            from_keybinding: false,
+                            is_query_active_for_immediate: false,
+                            tool_permission_context: permission_notification_store
+                                .tool_permission_context(),
+                            runtime_mcp_state: permission_mcp_context
+                                .as_ref()
+                                .map(|context| context.current())
+                                .unwrap_or_default(),
+                            completed_local_command: Some(CompletedLocalCommand {
+                                continuation,
+                                processed: result,
+                            }),
                         });
                     } else {
                         // Only non-query fixture panels can lack a suspended
                         // invocation; every production OpenLocalCommandUi stores it.
-                        debug_assert!(!result.should_query, "permissions retry requires its dispatch context");
+                        debug_assert!(
+                            !result.should_query,
+                            "permissions retry requires its dispatch context"
+                        );
                         append_history_rows(&mut history_state, result.messages);
                     }
                 }
@@ -8340,66 +8335,45 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         }
     };
 
-    let on_diff_done = move |done: DiffDialogDone| {
-        if done.display != crate::utils::worktree::CommandResultDisplay::Skip {
-            if let Some(active) = active_local_command_ui.read().clone() {
-                if let Some(invocation) = active.invocation.as_ref() {
-                    append_local_command_invocation_result(
-                        &mut history_state,
-                        invocation,
-                        &done.result,
-                        false,
-                    );
-                }
-            }
-        }
+    // CC local-JSX `onDone(result, options)` for a panel that reports CC's
+    // options: processSlashCommand.tsx:735-813 when dispatched, REPL.tsx:4336-4388
+    // on the immediate path. /permissions keeps its own handler for the one
+    // panel retry that requests shouldQuery.
+    let local_command_ui_notification_store = app_store.clone();
+    let on_local_command_ui_done = move |done: LocalCommandUiDone| {
         let current = active_local_command_ui.read().clone();
-        active_local_command_ui.set(clear_local_command_ui(current));
-    };
-
-    let on_hooks_done = move |done: HooksConfigMenuDone| {
-        if done.display != crate::utils::worktree::CommandResultDisplay::Skip {
-            if let Some(active) = active_local_command_ui.read().clone() {
-                if let Some(invocation) = active.invocation.as_ref() {
-                    append_local_command_invocation_result(
-                        &mut history_state,
-                        invocation,
-                        &done.result,
-                        false,
-                    );
-                }
-            }
-        }
-        let current = active_local_command_ui.read().clone();
-        active_local_command_ui.set(clear_local_command_ui(current));
+        active_local_command_ui.set(clear_local_command_ui(current.clone()));
+        let Some(active) = current else {
+            return;
+        };
+        let Some(invocation) = active.invocation.as_ref() else {
+            return;
+        };
+        let rows = if active.should_treat_as_immediate() {
+            immediate_local_command_ui_done_messages(
+                &local_command_ui_notification_store,
+                &invocation.slash_command,
+                &done,
+            )
+        } else {
+            debug_assert!(!done.should_query, "only the /permissions retry queries");
+            crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
+                &invocation.slash_command.command_name,
+                &invocation.slash_command.args,
+                done.result.as_deref(),
+                done.display,
+                done.should_query,
+                &done.meta_messages,
+            )
+            .messages
+        };
+        append_history_rows(&mut history_state, rows);
     };
 
     let on_agents_done = move |result: String| {
         if let Some(active) = active_local_command_ui.read().clone() {
             if let Some(invocation) = active.invocation.as_ref() {
-                append_local_command_invocation_result(
-                    &mut history_state,
-                    invocation,
-                    &result,
-                    false,
-                );
-            }
-        }
-        let current = active_local_command_ui.read().clone();
-        active_local_command_ui.set(clear_local_command_ui(current));
-    };
-
-    let on_skills_done = move |done: SkillsMenuDone| {
-        if done.display != crate::utils::worktree::CommandResultDisplay::Skip {
-            if let Some(active) = active_local_command_ui.read().clone() {
-                if let Some(invocation) = active.invocation.as_ref() {
-                    append_local_command_invocation_result(
-                        &mut history_state,
-                        invocation,
-                        &done.result,
-                        false,
-                    );
-                }
+                append_local_command_invocation_result(&mut history_state, invocation, &result);
             }
         }
         let current = active_local_command_ui.read().clone();
@@ -8827,7 +8801,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     return;
                 };
                 let LocalCommandPanel::PluginSettings {
-                    preceding_input_blocks,
                     immediate_execution,
                     ..
                 } = &active.panel
@@ -8844,38 +8817,30 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // CC REPL.tsx:4347-4351 + handlePromptSubmit.ts:547-552: no
                 // invocation-identity check. Late completion clears a newer UI.
                 active_local_command_ui.set(None);
-                let command = &invocation.slash_command.command_name;
-                let args = &invocation.slash_command.args;
-                if *immediate_execution {
-                    if let Some(output) = output.as_deref().filter(|text| !text.is_empty()) {
-                        crate::context::notifications::NotificationsWriter::new(
-                            notification_store.clone(),
-                        )
-                        .add_notification(
-                            crate::context::notifications::Notification::text(
-                                format!("immediate-{command}"),
-                                output.to_string(),
-                                crate::context::notifications::NotificationPriority::Immediate,
-                            ),
-                        );
-                        if !crate::utils::fullscreen::is_fullscreen_env_enabled() {
-                            append_history_rows(
-                                &mut history_state,
-                                local_command_result_messages(
-                                    command,
-                                    args,
-                                    &crate::utils::xml::escape_xml(output),
-                                    false,
-                                ),
-                            );
-                        }
-                    }
+                let done = LocalCommandUiDone {
+                    result: output,
+                    ..Default::default()
+                };
+                let rows = if *immediate_execution {
+                    immediate_local_command_ui_done_messages(
+                        &notification_store,
+                        &invocation.slash_command,
+                        &done,
+                    )
                 } else {
                     // ValidatePlugin never requests shouldQuery, so the ordinary
                     // processUserInput hook tail returns these rows unchanged.
-                    let result = crate::utils::process_user_input::process_slash_command::local_jsx_command_result(command, args, output.as_deref(), None, false, &[], preceding_input_blocks.clone());
-                    append_history_rows(&mut history_state, result.messages);
-                }
+                    crate::utils::process_user_input::process_slash_command::local_command_ui_done_result(
+                        &invocation.slash_command.command_name,
+                        &invocation.slash_command.args,
+                        done.result.as_deref(),
+                        None,
+                        false,
+                        &[],
+                    )
+                    .messages
+                };
+                append_history_rows(&mut history_state, rows);
             })
         }
     };
@@ -9434,8 +9399,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let on_exit_flow_done = move |done: ExitFlowDone| {
         if let Some(message) = done.message {
             match done.display {
-                Some(crate::utils::worktree::CommandResultDisplay::Skip) => {}
-                Some(crate::utils::worktree::CommandResultDisplay::User) => {
+                Some(crate::types::command::CommandResultDisplay::Skip) => {}
+                Some(crate::types::command::CommandResultDisplay::User) => {
                     // display:'user' → a user message in CC's single array.
                     let mut history_state = history_state;
                     append_history_rows(
@@ -9446,7 +9411,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )],
                     );
                 }
-                Some(crate::utils::worktree::CommandResultDisplay::System) => {
+                Some(crate::types::command::CommandResultDisplay::System) => {
                     let mut history_state = history_state;
                     push_system_notice(&mut history_state, SystemMessageLevel::Info, message);
                 }
@@ -9828,7 +9793,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             on_select: on_local_command_ui_result,
                         )
                     }.into_any()),
-                    LocalCommandPanel::Export(data, _) => {
+                    LocalCommandPanel::Export(data) => {
                         let on_result = clipboard_result.clone();
                         Some(element! {
                             ExportDialog(
@@ -9864,7 +9829,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Diff => Some(element! {
                         DiffCommand(
                             messages: Arc::clone(&model_messages),
-                            on_done: on_diff_done,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::Sandbox => Some(element! {
@@ -9924,14 +9889,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Hooks => Some(element! {
                         HooksCommand(
                             tool_names: hooks_tool_names.clone(),
-                            on_done: on_hooks_done,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::Agents => Some(element! {
                         AgentsCommand(tools: agents_tools.clone(), on_done: on_agents_done)
                     }.into_any()),
                     LocalCommandPanel::Skills => Some(element! {
-                        SkillsCommand(on_done: on_skills_done)
+                        SkillsCommand(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Stats => Some(element! {
                         Stats(on_close: on_local_command_ui_result)
@@ -10108,7 +10073,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             on_select: on_local_command_ui_result,
                         )
                     }.into_any()),
-                    LocalCommandPanel::Export(data, _) => {
+                    LocalCommandPanel::Export(data) => {
                         let on_result = clipboard_result.clone();
                         Some(element! {
                             ExportDialog(
@@ -10144,7 +10109,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Diff => Some(element! {
                         DiffCommand(
                             messages: Arc::clone(&model_messages),
-                            on_done: on_diff_done,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::Sandbox => Some(element! {
@@ -10187,14 +10152,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Hooks => Some(element! {
                         HooksCommand(
                             tool_names: hooks_tool_names.clone(),
-                            on_done: on_hooks_done,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::Agents => Some(element! {
                         AgentsCommand(tools: agents_tools.clone(), on_done: on_agents_done)
                     }.into_any()),
                     LocalCommandPanel::Skills => Some(element! {
-                        SkillsCommand(on_done: on_skills_done)
+                        SkillsCommand(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Stats => Some(element! {
                         Stats(on_close: on_local_command_ui_result)
@@ -10443,6 +10408,7 @@ mod tests {
     }
     use super::*;
     use crate::types::command::ResumeEntrypoint;
+    use crate::types::message::UserContent;
     use crate::utils::test_env::{
         CLIPBOARD_OFF_SYSTEM, EnvVarGuard, IsolatedProjectSettings, PinnedProjectDir,
         TEST_ENV_LOCK, TestEnvLock, in_child_process,
@@ -15429,13 +15395,6 @@ mod tests {
         SlashCommandInvocation::new(command_name, args)
     }
 
-    fn local_invocation(command_name: &str, args: &str) -> LocalCommandInvocation {
-        LocalCommandInvocation {
-            slash_command: slash_invocation(command_name, args),
-            dismiss_result: None,
-        }
-    }
-
     fn env_lock() -> &'static TestEnvLock {
         &TEST_ENV_LOCK
     }
@@ -15940,7 +15899,6 @@ mod tests {
             "color",
             "<blue>",
             &crate::utils::xml::escape_xml(output),
-            false,
         );
         assert_local_command_rows(
             &messages,
@@ -15992,7 +15950,6 @@ mod tests {
                 let captured = ActiveLocalCommandUi::from_slash_command(
                     LocalCommandUi::PluginSettings {
                         data: crate::commands::plugin::plugin::call(Some("validate old")),
-                        preceding_input_blocks: Vec::new(),
                     },
                     SlashCommandInvocation::new("plugin", "validate old"),
                     busy,
@@ -16040,7 +15997,6 @@ mod tests {
             let active = ActiveLocalCommandUi::from_slash_command(
                 LocalCommandUi::PluginSettings {
                     data: crate::commands::plugin::plugin::call(Some("validate")),
-                    preceding_input_blocks: Vec::new(),
                 },
                 SlashCommandInvocation::new("plugin", "validate"),
                 busy,
@@ -16347,9 +16303,23 @@ mod tests {
     fn repl_context_command_completes_async_worker_into_local_command_transcript() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
+        let (probe, _query_channels) = held_query_probe("unused");
+        let current_theme = *theme::current();
+        let app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(
+                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                )) {
+                    ContextProvider(value: Context::owned(current_theme)) {
+                        IsolatedRepl
+                    }
+                }
+            }
+        }
+        .into_any();
         // Waits for the worker's grid row with the restored prompt.
         let canvases = run_repl_script(
-            element!(ReplHarness).into_any(),
+            app,
             vec![
                 script_step(&[], text_input_events("/context")),
                 script_step(
@@ -16375,6 +16345,16 @@ mod tests {
             text.contains("❯"),
             "PromptInput should be restored; canvas=\n{text}"
         );
+        // context.tsx:66 `onDone(output)`: the default display.
+        let model_messages = probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("rendered snapshot")
+            .model_messages
+            .clone();
+        assert_default_on_done_rows(&model_messages, "context", "Context Usage");
     }
 
     #[test]
@@ -17757,6 +17737,165 @@ mod tests {
     }
 
     #[test]
+    fn should_treat_as_immediate_matches_official_query_guard_gate() {
+        // CC REPL.tsx:4302-4304: an idle `/hooks` renders in the immediate
+        // slot (`isImmediate: command.immediate`) yet is dispatched through
+        // processSlashCommand; only an active query takes the direct path.
+        for busy in [false, true] {
+            let hooks = ActiveLocalCommandUi::from_slash_command(
+                LocalCommandUi::Hooks,
+                slash_invocation("hooks", ""),
+                busy,
+            );
+            assert!(hooks.is_immediate, "busy={busy}");
+            assert_eq!(hooks.should_treat_as_immediate(), busy, "busy={busy}");
+        }
+        let config_during_query = ActiveLocalCommandUi::from_slash_command(
+            LocalCommandUi::Settings {
+                default_tab: LocalSettingsTab::Config,
+            },
+            slash_invocation("config", ""),
+            true,
+        );
+        assert!(!config_during_query.should_treat_as_immediate());
+        for (busy, from_keybinding) in [(true, true), (false, true)] {
+            let help = ActiveLocalCommandUi::from_slash_command_with_source(
+                LocalCommandUi::Help,
+                slash_invocation("help", ""),
+                busy,
+                from_keybinding,
+            );
+            assert_eq!(help.should_treat_as_immediate(), busy, "busy={busy}");
+        }
+    }
+
+    #[test]
+    fn local_command_ui_is_immediate_matches_the_command_descriptors() {
+        // The panel list restates `Command.immediate` (CC `get immediate()`);
+        // `/fast` shares `/model` and `/effort`'s inference-config gate.
+        let commands = crate::commands::declared_commands_for_tests();
+        let descriptor_immediate = |name: &str| {
+            commands
+                .iter()
+                .find(|command| command.name == name)
+                .unwrap_or_else(|| panic!("/{name} is declared"))
+                .immediate
+        };
+        for (panel, name) in [
+            (LocalCommandPanel::Model, "model"),
+            (
+                LocalCommandPanel::Effort {
+                    args: None,
+                    has_conversation_messages: false,
+                },
+                "effort",
+            ),
+            (LocalCommandPanel::Fast, "fast"),
+            (LocalCommandPanel::Hooks, "hooks"),
+            (LocalCommandPanel::Sandbox, "sandbox"),
+            (
+                LocalCommandPanel::Mcp {
+                    args: String::new(),
+                },
+                "mcp",
+            ),
+            (LocalCommandPanel::Settings(SettingsTab::Status), "status"),
+            (LocalCommandPanel::Settings(SettingsTab::Config), "config"),
+            (LocalCommandPanel::Help, "help"),
+            (LocalCommandPanel::Theme, "theme"),
+            (LocalCommandPanel::Permissions, "permissions"),
+        ] {
+            assert_eq!(
+                local_command_ui_is_immediate(&panel),
+                descriptor_immediate(name),
+                "/{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn immediate_local_command_ui_done_messages_match_official_direct_on_done() {
+        use crate::types::command::CommandResultDisplay;
+        // Notification timers run on the process-lifetime runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+        let notification_keys = |store: &crate::state::store::AppStore| {
+            let state = store.get();
+            state
+                .notifications
+                .current
+                .iter()
+                .chain(state.notifications.queue.iter())
+                .map(|notification| notification.key.clone())
+                .collect::<Vec<_>>()
+        };
+        let invocation = slash_invocation("hooks", "");
+
+        // REPL.tsx:4353-4381: notification, then two system rows carrying the
+        // escaped result; no caveat; metaMessages follow.
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let rows = immediate_local_command_ui_done_messages(
+            &store,
+            &invocation,
+            &LocalCommandUiDone {
+                result: Some("a <b> & c".into()),
+                display: Some(CommandResultDisplay::System),
+                meta_messages: vec!["meta".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            notification_keys(&store),
+            vec!["immediate-hooks".to_string()]
+        );
+        assert_eq!(rows.len(), 3, "command, stdout, meta");
+        assert!(matches!(
+            &rows[0].kind,
+            RenderableMessageKind::System(SystemMessage::LocalCommand { content, .. })
+                if content == &crate::utils::messages::format_command_input_tags("hooks", "")
+        ));
+        assert!(matches!(
+            &rows[1].kind,
+            RenderableMessageKind::System(SystemMessage::LocalCommand { content, .. })
+                if content == "<local-command-stdout>a &lt;b&gt; &amp; c</local-command-stdout>"
+        ));
+        assert!(matches!(
+            &rows[2].kind,
+            RenderableMessageKind::User { message }
+                if message.content == vec![UserContent::MetaText("meta".into())]
+        ));
+
+        // `display: 'skip'` and an empty result both skip the notification and
+        // the rows, but never the metaMessages (:4383-4388).
+        for done in [
+            LocalCommandUiDone {
+                result: Some("hidden".into()),
+                display: Some(CommandResultDisplay::Skip),
+                meta_messages: vec!["meta".into()],
+                ..Default::default()
+            },
+            LocalCommandUiDone {
+                result: Some(String::new()),
+                meta_messages: vec!["meta".into()],
+                ..Default::default()
+            },
+        ] {
+            let store = crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            );
+            let rows = immediate_local_command_ui_done_messages(&store, &invocation, &done);
+            assert!(notification_keys(&store).is_empty(), "{done:?}");
+            assert_eq!(rows.len(), 1, "{done:?}");
+            assert!(matches!(&rows[0].kind, RenderableMessageKind::User { .. }));
+        }
+    }
+
+    #[test]
     fn local_command_ui_state_preserves_official_tooljsx_clear_and_overwrite_semantics() {
         let active = ActiveLocalCommandUi::from_slash_command(
             LocalCommandUi::Settings {
@@ -17827,21 +17966,100 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn resume_by_arg_error_messages_match_official_on_done_shape() {
-        let invocation = local_invocation("resume", "missing-session");
-        let messages = local_command_invocation_result_messages(
-            &invocation,
-            "Session missing-session was not found.",
-            false,
+    /// CC `processSlashCommand.tsx:792-801` with `:668-681`: a local command
+    /// UI's default-display onDone leaves the caveat, then a user command row
+    /// and a user stdout row; none of the three is a system `local_command`.
+    fn assert_default_on_done_rows(model_messages: &[Message], command: &str, stdout: &str) {
+        let text = |message: &Message| match message {
+            Message::User(user) => match user.first_content_block() {
+                Some(UserContent::Text(text) | UserContent::MetaText(text)) => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let stdout_at = model_messages
+            .iter()
+            .position(|message| {
+                text(message).is_some_and(|text| {
+                    text.starts_with("<local-command-stdout>") && text.contains(stdout)
+                })
+            })
+            .unwrap_or_else(|| panic!("no user stdout row: {model_messages:?}"));
+        assert!(stdout_at >= 2, "{model_messages:?}");
+        assert!(
+            text(&model_messages[stdout_at - 1]).is_some_and(
+                |text| text.contains(&format!("<command-name>/{command}</command-name>"))
+            ),
+            "{model_messages:?}"
         );
+        assert!(
+            text(&model_messages[stdout_at - 2]).is_some_and(|text| text.contains(&format!(
+                "<{}>",
+                crate::constants::xml::LOCAL_COMMAND_CAVEAT_TAG
+            ))),
+            "{model_messages:?}"
+        );
+        assert!(
+            !model_messages.iter().any(|message| matches!(
+                message,
+                Message::System(SystemMessage::LocalCommand { .. })
+            )),
+            "{model_messages:?}"
+        );
+    }
 
-        assert_local_command_rows(
-            &messages,
-            "resume",
-            "missing-session",
-            "Session missing-session was not found.",
+    #[test]
+    fn resume_by_arg_failure_completes_with_the_default_on_done_rows_like_official() {
+        // Mirror the process runtime published by the production entrypoint.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().expect("env lock should not be poisoned");
+        let config_home = std::env::temp_dir().join(format!(
+            "cometix-repl-resume-arg-failure-{}",
+            Uuid::new_v4()
+        ));
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
+        let _projects_guard = crate::utils::session_storage::set_test_projects_dir_override(
+            config_home.join("projects"),
         );
+        let _write_guard = EnvVarGuard::unset("COMETIX_WRITE_ENABLED");
+        // The `/resume <arg>` typeahead searches session titles on tokio's
+        // blocking pool.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+        let (probe, _query_channels) = held_query_probe("unused");
+        let current_theme = *theme::current();
+        let app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(
+                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                )) {
+                    ContextProvider(value: Context::owned(current_theme)) {
+                        IsolatedRepl
+                    }
+                }
+            }
+        }
+        .into_any();
+        // No session exists, so `/resume <arg>` ends in resume.tsx:250-257's
+        // `ResumeError` → `onDone(message)`, the default display.
+        let stdout = "No conversations found to resume.";
+        run_repl_script_to_exit(
+            app,
+            vec![
+                script_step(&[], text_input_events("/resume missing-session")),
+                script_step(&[stdout, "❯"], Vec::new()),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&config_home);
+        let model_messages = probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("rendered snapshot")
+            .model_messages
+            .clone();
+        assert_default_on_done_rows(&model_messages, "resume", stdout);
     }
 
     #[test]

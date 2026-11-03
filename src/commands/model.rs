@@ -137,15 +137,27 @@ pub fn handle_cancel_output() -> String {
     handle_cancel_output_for(None)
 }
 
-pub fn inline_output_for_args(args: &str) -> Option<String> {
+/// Maps to: CC `model.tsx:305-330` `call` for non-empty args, as the
+/// `onDone` it ends in: help is `{display: 'system'}` (:315), the info path
+/// (`ShowModelAndClose` :296/:300) the default display. Seam: the set path
+/// only reports `SetModelAndClose`'s success text (:248, default display);
+/// its allow-list, 1M-context and `validateModel` checks with their
+/// system-display failures (:153-203) and the `mainLoopModel` write
+/// (:206-212) are not ported, so `/model <name>` does not switch the model.
+pub fn inline_output_for_args(args: &str) -> Option<crate::types::command::LocalCommandUiDone> {
+    use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
     let args = args.trim();
     if matches!(args, "help" | "-h" | "--help") {
-        return Some(
-            "Run /model to open the model selection menu, or /model [modelName] to set the model."
-                .to_string(),
-        );
+        return Some(LocalCommandUiDone {
+            result: Some(
+                "Run /model to open the model selection menu, or /model [modelName] to set the model."
+                    .to_string(),
+            ),
+            display: Some(CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
-    if matches!(
+    let result = if matches!(
         args,
         "list"
             | "show"
@@ -161,14 +173,17 @@ pub fn inline_output_for_args(args: &str) -> Option<String> {
             | "status"
             | "?"
     ) {
-        return Some(format!("Current model: {}", render_model_label(None)));
-    }
-    if args.is_empty() {
+        format!("Current model: {}", render_model_label(None))
+    } else if args.is_empty() {
         return None;
-    }
-
-    let model = if args == "default" { None } else { Some(args) };
-    Some(handle_select_message(model, None, false))
+    } else {
+        let model = if args == "default" { None } else { Some(args) };
+        handle_select_message(model, None, false)
+    };
+    Some(LocalCommandUiDone {
+        result: Some(result),
+        ..Default::default()
+    })
 }
 
 #[derive(Default, Props)]

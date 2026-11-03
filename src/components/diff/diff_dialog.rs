@@ -10,22 +10,16 @@ use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::shortcut_format::get_shortcut_display;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
+use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
 use crate::types::message::Message;
 use crate::utils::theme::Theme;
-use crate::utils::worktree::CommandResultDisplay;
 use iocraft::prelude::*;
 use std::sync::Arc;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiffDialogDone {
-    pub result: String,
-    pub display: CommandResultDisplay,
-}
 
 #[derive(Default, Props)]
 pub struct DiffDialogProps<'a> {
     pub messages: Arc<Vec<Message>>,
-    pub on_done: HandlerMut<'a, DiffDialogDone>,
+    pub on_done: HandlerMut<'a, LocalCommandUiDone>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,7 +94,7 @@ pub fn DiffDialog<'a>(
     let mut selected_index = hooks.use_state(|| 0usize);
     let mut source_index = hooks.use_state(|| 0usize);
     let mut previous_source_index = hooks.use_state(|| 0usize);
-    let mut pending_done = hooks.use_state(|| Option::<DiffDialogDone>::None);
+    let mut pending_done = hooks.use_state(|| Option::<LocalCommandUiDone>::None);
 
     let source_count = turn_diffs.len() + 1;
     if source_index.get() >= source_count {
@@ -400,9 +394,10 @@ pub fn DiffDialog<'a>(
                 if view_mode_for_cancel.get() == ViewMode::Detail {
                     view_mode_for_cancel.set(ViewMode::List);
                 } else {
-                    pending_done_for_cancel.set(Some(DiffDialogDone {
-                        result: "Diff dialog dismissed".to_string(),
-                        display: CommandResultDisplay::System,
+                    pending_done_for_cancel.set(Some(LocalCommandUiDone {
+                        result: Some("Diff dialog dismissed".to_string()),
+                        display: Some(CommandResultDisplay::System),
+                        ..Default::default()
                     }));
                 }
             },
@@ -533,7 +528,7 @@ mod tests {
     #[test]
     fn diff_dialog_navigation_and_cancel_match_official_detail_then_dismiss_flow() {
         let current_theme = *theme::current();
-        let done = Arc::new(Mutex::new(Vec::<DiffDialogDone>::new()));
+        let done = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
         let done_for_handler = Arc::clone(&done);
         let mut current = data(vec![DiffFile {
             path: "src/lib.rs".to_string(),
@@ -614,9 +609,10 @@ mod tests {
         let done = done.lock().unwrap();
         assert_eq!(
             done.as_slice(),
-            &[DiffDialogDone {
-                result: "Diff dialog dismissed".to_string(),
-                display: CommandResultDisplay::System,
+            &[LocalCommandUiDone {
+                result: Some("Diff dialog dismissed".to_string()),
+                display: Some(CommandResultDisplay::System),
+                ..Default::default()
             }]
         );
     }

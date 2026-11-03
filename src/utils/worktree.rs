@@ -538,22 +538,6 @@ pub fn cleanup_worktree() {
     });
 }
 
-/// Maps to: CC `components/WorktreeExitDialog.tsx` `CommandResultDisplay`
-/// usage for the no-session branch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CommandResultDisplay {
-    Skip,
-    System,
-    User,
-}
-
-/// Rust representation of official `LocalJSXCommandOnDone` result/options.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WorktreeExitDone {
-    pub result: Option<String>,
-    pub display: Option<CommandResultDisplay>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorktreeExitAction {
     Keep,

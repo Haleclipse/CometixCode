@@ -8,7 +8,7 @@ pub mod select_hook_mode;
 pub mod select_matcher_mode;
 pub mod view_hook_mode;
 
-pub use hooks_config_menu::{HooksConfigMenu, HooksConfigMenuDone};
+pub use hooks_config_menu::HooksConfigMenu;
 pub use prompt_dialog::PromptDialog;
 pub use select_event_mode::SelectEventMode;
 pub use select_hook_mode::SelectHookMode;

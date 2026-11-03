@@ -32,6 +32,7 @@ use crate::hooks::use_search_input::use_search_input;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
 use crate::tool::ToolPermissionContext;
+use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
 use crate::types::permissions::{PermissionBehavior, PermissionRule, PermissionRuleSource};
 use crate::types::permissions::{PermissionUpdate, PermissionUpdateDestination};
 use crate::utils::auto_mode_denials::{AutoModeDenial, get_auto_mode_denials};
@@ -44,7 +45,6 @@ use crate::utils::permissions::permissions::{
     delete_permission_rule, get_allow_rules, get_ask_rules, get_deny_rules,
 };
 use crate::utils::theme::Theme;
-use crate::utils::worktree::CommandResultDisplay;
 use chalk::Chalk;
 use indexmap::IndexMap;
 use iocraft::prelude::*;
@@ -331,16 +331,6 @@ pub fn RuleDetails<'a>(
     }
 }
 
-/// Maps to: CC PermissionRuleList.tsx Props.onExit result/options arguments.
-/// Native callback payload; `None` display keeps the command's user default.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PermissionRuleListExit {
-    pub result: Option<String>,
-    pub display: Option<CommandResultDisplay>,
-    pub should_query: bool,
-    pub meta_messages: Vec<String>,
-}
-
 #[derive(Default, Props)]
 pub struct PermissionRuleListProps<'a> {
     /// Isolated fixture carrier; production subscribes to AppStore.
@@ -348,7 +338,7 @@ pub struct PermissionRuleListProps<'a> {
     pub denials_override: Option<Arc<Vec<AutoModeDenial>>>,
     pub initial_tab: Option<RulesTabType>,
     pub on_retry_denials: HandlerMut<'a, Vec<String>>,
-    pub on_exit: HandlerMut<'a, PermissionRuleListExit>,
+    pub on_exit: HandlerMut<'a, LocalCommandUiDone>,
 }
 
 /// Maps to: CC PermissionRuleList.tsx:319-344,568-574 jsonStringify(rule).
@@ -416,7 +406,7 @@ fn handle_rules_cancel(
     snapshot: &RecentDenialsSnapshot,
     changes: &[String],
     chalk: &Chalk,
-) -> (Option<Vec<String>>, PermissionRuleListExit) {
+) -> (Option<Vec<String>>, LocalCommandUiDone) {
     let commands: Vec<_> = snapshot
         .retry
         .iter()
@@ -435,7 +425,7 @@ fn handle_rules_cancel(
         );
         return (
             Some(commands),
-            PermissionRuleListExit {
+            LocalCommandUiDone {
                 should_query: true,
                 meta_messages: vec![meta],
                 ..Default::default()
@@ -456,13 +446,13 @@ fn handle_rules_cancel(
     (
         None,
         if messages.is_empty() {
-            PermissionRuleListExit {
+            LocalCommandUiDone {
                 result: Some("Permissions dialog dismissed".into()),
                 display: Some(CommandResultDisplay::System),
                 ..Default::default()
             }
         } else {
-            PermissionRuleListExit {
+            LocalCommandUiDone {
                 result: Some(messages.join("\n")),
                 ..Default::default()
             }
@@ -820,7 +810,7 @@ pub fn PermissionRuleList<'a>(
             header_focused.set(!has_denials);
         }
     }
-    let mut pending_exit_result = hooks.use_state(|| Option::<PermissionRuleListExit>::None);
+    let mut pending_exit_result = hooks.use_state(|| Option::<LocalCommandUiDone>::None);
     let mut pending_cancel = hooks.use_state(|| false);
 
     // Maps to: CC PermissionRuleList.tsx:653-680 `<Tabs defaultTab=...>` and
@@ -1174,7 +1164,7 @@ pub fn PermissionRuleList<'a>(
                                 header_focused: is_header_focused,
                                 on_request_add_directory: move |_| is_adding_workspace_directory.set(true),
                                 on_request_remove_directory: move |path: String| removing_directory.set(Some(path)),
-                                on_cancel: move |_| pending_exit_result.set(Some(PermissionRuleListExit {
+                                on_cancel: move |_| pending_exit_result.set(Some(LocalCommandUiDone {
                                     result: Some("Workspace dialog dismissed".to_string()), display: Some(CommandResultDisplay::System), ..Default::default()
                                 })),
                                 on_focus_header: move |_| header_focused.set(true),
@@ -1460,7 +1450,7 @@ mod tests {
         );
         assert_eq!(
             *exits.lock().unwrap(),
-            vec![PermissionRuleListExit {
+            vec![LocalCommandUiDone {
                 result: Some(format!(
                     "Added directory \x1b[1m{path}\x1b[22m to workspace for this session\nRemoved directory \x1b[1m{path}\x1b[22m from workspace"
                 )),
@@ -1517,7 +1507,7 @@ mod tests {
         }
         assert_eq!(
             *exits.lock().unwrap(),
-            vec![PermissionRuleListExit {
+            vec![LocalCommandUiDone {
                 result: Some("Permissions dialog dismissed".to_string()),
                 display: Some(CommandResultDisplay::System),
                 ..Default::default()
@@ -1561,7 +1551,7 @@ mod tests {
         };
         let (retry, result) = handle_rules_cancel(&snapshot, &["earlier change".into()], &chalk);
         assert_eq!(retry, Some(vec!["second".into(), "first".into()]));
-        assert_eq!(result, PermissionRuleListExit {
+        assert_eq!(result, LocalCommandUiDone {
             should_query: true,
             meta_messages: vec!["Permission granted for: second, first. You may now retry these commands if you would like.".into()],
             ..Default::default()
@@ -1651,7 +1641,7 @@ mod tests {
             );
             assert_eq!(
                 *exits.lock().unwrap(),
-                vec![PermissionRuleListExit {
+                vec![LocalCommandUiDone {
                     result: Some("Deleted allow rule \x1b[1mBash(echo parity:*)\x1b[22m".into()),
                     ..Default::default()
                 }]
@@ -1713,7 +1703,7 @@ mod tests {
         assert_eq!(step, steps.len(), "phase={step}; canvas=\n{last_canvas}");
         assert_eq!(
             *exits.lock().unwrap(),
-            vec![PermissionRuleListExit {
+            vec![LocalCommandUiDone {
                 result: Some("Permissions dialog dismissed".into()),
                 display: Some(CommandResultDisplay::System),
                 ..Default::default()

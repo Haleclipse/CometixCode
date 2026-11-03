@@ -31,7 +31,6 @@ pub enum LocalCommandUi {
     /// Maps to CC commands/plugin/plugin.tsx's returned PluginSettings JSX.
     PluginSettings {
         data: crate::commands::plugin::plugin::PluginSettingsData,
-        preceding_input_blocks: Vec<UserContent>,
     },
     AddDir {
         args: String,
@@ -50,7 +49,6 @@ pub enum LocalCommandUi {
     Theme,
     Export {
         data: crate::commands::export::export::ExportDialogData,
-        preceding_input_blocks: Vec<UserContent>,
     },
     Permissions,
     Memory,
@@ -132,7 +130,6 @@ pub enum SlashCommandAction {
     },
     /// Maps to CC commands/export/export.tsx call promise.
     ExportConversation {
-        preceding_input_blocks: Vec<UserContent>,
         args: String,
         context: std::sync::Arc<crate::tool::ToolUseContext>,
         invocation: SlashCommandInvocation,
@@ -685,16 +682,49 @@ pub(crate) fn local_text_command_result(
 /// Maps to: CC `processSlashCommand.tsx:735-813` local-JSX `onDone`.
 /// Reuses the canonical message/tag constructors; the native UI continuation
 /// calls this after its component callback, before the ordinary hook tail.
-pub(crate) fn local_jsx_command_result(
+///
+/// The default branch's command row is `prepareUserContent({inputString,
+/// precedingInputBlocks})` (`:792-797`). As on `local_command_input_row`,
+/// `precedingInputBlocks` only comes from array input
+/// (`processUserInput.ts:301-345`), which the port has no caller for; the
+/// pasted images (`imageContentBlocks`) are for prompt commands only
+/// (`:969`). The row is the text alone; array input would prepend its blocks
+/// here.
+pub(crate) fn local_command_ui_done_result(
     command: &str,
     args: &str,
     output: Option<&str>,
-    display: Option<crate::utils::worktree::CommandResultDisplay>,
+    display: Option<crate::types::command::CommandResultDisplay>,
     should_query: bool,
     meta_messages: &[String],
-    preceding_input_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
-    use crate::utils::worktree::CommandResultDisplay;
+    let mut result = local_command_ui_done_messages(
+        None,
+        command,
+        args,
+        output,
+        display,
+        should_query,
+        meta_messages,
+    );
+    prepend_local_command_caveat(&mut result);
+    result
+}
+
+/// [`local_command_ui_done_result`] without the caveat, for an `onDone` called
+/// inside `call` (an early exit): `process_slash_command_with_context` adds
+/// it on the way out (`:672-681`). Seam: `uuid` keeps the submitted turn's
+/// id on the command row, as on the other synchronous command rows here.
+pub(crate) fn local_command_ui_done_messages(
+    uuid: Option<String>,
+    command: &str,
+    args: &str,
+    output: Option<&str>,
+    display: Option<crate::types::command::CommandResultDisplay>,
+    should_query: bool,
+    meta_messages: &[String],
+) -> ProcessUserInputBaseResult {
+    use crate::types::command::CommandResultDisplay;
     if display == Some(CommandResultDisplay::Skip) {
         return ProcessUserInputBaseResult {
             messages: Vec::new(),
@@ -707,10 +737,10 @@ pub(crate) fn local_jsx_command_result(
     let mut result = if display == Some(CommandResultDisplay::System) {
         // JavaScript interpolation preserves undefined for explicit system
         // output, whereas the default user branch uses NO_CONTENT_MESSAGE.
-        system_display_local_command_result(None, command, args, output.unwrap_or("undefined"))
+        system_display_local_command_result(uuid, command, args, output.unwrap_or("undefined"))
     } else {
         model_visible_local_command_result(
-            None,
+            uuid,
             command,
             args,
             output
@@ -720,18 +750,6 @@ pub(crate) fn local_jsx_command_result(
             None,
         )
     };
-    if display != Some(CommandResultDisplay::System) && !preceding_input_blocks.is_empty() {
-        if let Some(RenderableMessage {
-            kind: RenderableMessageKind::User { message },
-            ..
-        }) = result.messages.first_mut()
-        {
-            message.content = crate::utils::messages::prepare_user_content(
-                format_command_input_tags(command, args),
-                preceding_input_blocks,
-            );
-        }
-    }
     result.should_query = should_query;
     result.messages.extend(meta_messages.iter().map(|text| {
         let message = crate::utils::messages::create_user_message_with_meta(text.clone(), true);
@@ -740,7 +758,6 @@ pub(crate) fn local_jsx_command_result(
             kind: RenderableMessageKind::User { message },
         }
     }));
-    prepend_local_command_caveat(&mut result);
     result
 }
 
@@ -854,7 +871,6 @@ pub(crate) fn call_export(
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         local_action: Some(SlashCommandAction::ExportConversation {
-            preceding_input_blocks: Vec::new(),
             args: args.to_string(),
             context: std::sync::Arc::new(context.clone()),
             invocation: invocation(command, args),
@@ -1052,14 +1068,15 @@ pub(crate) fn call_model(
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
-    if let Some(output) = commands::model::inline_output_for_args(args) {
-        local_command_result(
+    if let Some(done) = commands::model::inline_output_for_args(args) {
+        local_command_ui_done_messages(
             uuid,
-            commands::get_command_name(command),
+            &commands::get_command_name(command),
             args,
-            output,
+            done.result.as_deref(),
+            done.display,
             false,
-            None,
+            &[],
         )
     } else {
         open_local_command_ui(LocalCommandUi::Model, invocation(command, args))
@@ -1075,15 +1092,15 @@ pub(crate) fn call_sandbox(
     if args.is_empty() {
         open_local_command_ui(LocalCommandUi::Sandbox, invocation(command, args))
     } else {
-        let output = commands::sandbox::local_output_for_args(args);
-        let is_error = commands::sandbox::local_output_is_error(&output);
-        local_command_result(
+        // Every sandbox-toggle.tsx onDone, errors included, is `onDone(message)`.
+        local_command_ui_done_messages(
             uuid,
-            commands::get_command_name(command),
+            &commands::get_command_name(command),
             args,
-            output,
-            is_error,
+            Some(&commands::sandbox::local_output_for_args(args)),
             None,
+            false,
+            &[],
         )
     }
 }
@@ -1110,13 +1127,15 @@ pub(crate) fn call_effort(
             },
             invocation(command, args),
         ),
-        commands::effort::effort::EffortCall::Result(result) => local_command_result(
+        // effort.tsx:138/:158/:171 `onDone(message)`.
+        commands::effort::effort::EffortCall::Result(result) => local_command_ui_done_messages(
             uuid,
-            commands::get_command_name(command),
+            &commands::get_command_name(command),
             args,
-            result.message,
-            false,
+            Some(&result.message),
             None,
+            false,
+            &[],
         ),
     }
 }
@@ -1179,14 +1198,18 @@ pub(crate) fn call_copy(
     context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
     match crate::commands::copy::copy::call(&context.messages, args) {
-        crate::commands::copy::copy::CopyCall::Output { text, is_error } => local_command_result(
-            uuid,
-            commands::get_command_name(command),
-            args,
-            text,
-            is_error,
-            None,
-        ),
+        // copy.tsx:268/:278/:282 `onDone(...)`, all default.
+        crate::commands::copy::copy::CopyCall::Output { text, .. } => {
+            local_command_ui_done_messages(
+                uuid,
+                &commands::get_command_name(command),
+                args,
+                Some(&text),
+                None,
+                false,
+                &[],
+            )
+        }
         crate::commands::copy::copy::CopyCall::Direct(content) => ProcessUserInputBaseResult {
             messages: Vec::new(),
             should_query: false,
@@ -1431,41 +1454,10 @@ fn process_slash_command_inner(
             )
         });
     }
+    // CC :969 hands `imageContentBlocks` to prompt commands only; local and
+    // local-JSX command rows are text (see `local_command_input_row`).
     if let Some(call) = command.call {
-        let mut result = call(command, args, uuid, context);
-        match result.local_action.as_mut() {
-            Some(SlashCommandAction::Advisor { user_message, .. }) => {
-                user_message.content = crate::utils::messages::prepare_user_content(
-                    format_command_input_tags(&parsed.name, args),
-                    image_content_blocks,
-                );
-            }
-            Some(SlashCommandAction::ReloadPlugins {
-                invocation,
-                user_message,
-            }) => {
-                user_message.content = crate::utils::messages::prepare_user_content(
-                    format_command_input_tags(&invocation.command_name, &invocation.args),
-                    image_content_blocks,
-                );
-            }
-            Some(SlashCommandAction::ExportConversation {
-                preceding_input_blocks,
-                ..
-            })
-            | Some(SlashCommandAction::OpenLocalCommandUi {
-                command:
-                    LocalCommandUi::PluginSettings {
-                        preceding_input_blocks,
-                        ..
-                    },
-                ..
-            }) => {
-                *preceding_input_blocks = image_content_blocks;
-            }
-            _ => {}
-        }
-        return result;
+        return call(command, args, uuid, context);
     }
 
     let kind = match command.kind {
@@ -2232,6 +2224,18 @@ mod tests {
         assert!(local_output(&help).contains("Run /model to open"));
         assert!(info.local_action.is_none());
         assert!(help.local_action.is_none());
+        // model.tsx:315 help is `{display: 'system'}`: two system rows and
+        // therefore no caveat; the info path (:296/:300) is the default.
+        assert_eq!(help.messages.len(), 2, "no caveat over system rows");
+        assert!(help.messages.iter().all(|row| matches!(
+            row.kind,
+            RenderableMessageKind::System(SystemMessage::LocalCommand { .. })
+        )));
+        assert_eq!(info.messages.len(), 3, "caveat, command, stdout");
+        assert!(matches!(
+            rows_after_caveat(&info)[1].kind,
+            RenderableMessageKind::User { .. }
+        ));
     }
 
     #[test]
@@ -2479,8 +2483,14 @@ mod tests {
         assert!(!missing.should_query);
         assert!(missing.local_action.is_none());
         assert!(local_output(&missing).contains("Please provide a command pattern"));
-        // The error flag lives in the wire tag choice now.
-        assert!(local_output(&missing).starts_with("<local-command-stderr>"));
+        // sandbox-toggle.tsx reports its errors through plain `onDone(message)`:
+        // the default display, a user stdout row after the caveat.
+        assert!(local_output(&missing).starts_with("<local-command-stdout>Error: "));
+        assert!(matches!(
+            rows_after_caveat(&missing)[1].kind,
+            RenderableMessageKind::User { .. }
+        ));
+        assert_eq!(missing.messages.len(), 3, "caveat, command, stdout");
 
         let unknown = process_slash_command(
             "/sandbox unknown",
@@ -2870,21 +2880,23 @@ mod local_jsx_completion_tests {
             dispatch.messages.is_empty(),
             "deferred dispatch cannot mint a receipt early"
         );
+        // CC :969: pasted images reach prompt commands only.
         assert!(matches!(dispatch.local_action,
-            Some(SlashCommandAction::ReloadPlugins { user_message, .. })
-            if user_message.content.first() == Some(&UserContent::Text("before".into()))));
+        Some(SlashCommandAction::ReloadPlugins { user_message, .. })
+        if user_message.content == vec![UserContent::Text(
+            format_command_input_tags("reload-plugins", "ignored args"),
+        )]));
     }
     #[test]
     fn local_jsx_retry_completion_matches_official_optional_result_meta_and_skip() {
-        use crate::utils::worktree::CommandResultDisplay;
-        let result = local_jsx_command_result(
+        use crate::types::command::CommandResultDisplay;
+        let result = local_command_ui_done_result(
             "allowed-tools",
             "",
             None,
             None,
             true,
             &["Permission granted for: b, a".into()],
-            Vec::new(),
         );
         assert!(result.should_query);
         assert_eq!(result.messages.len(), 3, "retry has no synthetic caveat");
@@ -2897,38 +2909,13 @@ mod local_jsx_completion_tests {
         assert!(
             matches!(&result.messages[2].kind, RenderableMessageKind::User { message } if message.content == vec![UserContent::MetaText("Permission granted for: b, a".into())])
         );
-        let image = UserContent::Image {
-            media_type: "image/png".into(),
-            data: "controlled-base64".into(),
-        };
-        let with_image = local_jsx_command_result(
-            "permissions",
-            "",
-            None,
-            None,
-            true,
-            &[],
-            vec![image.clone()],
-        );
-        let RenderableMessageKind::User { message } = &with_image.messages[0].kind else {
-            panic!("command user message");
-        };
-        assert_eq!(message.content[0], image);
-        assert!(
-            matches!(&message.content[1], UserContent::Text(text) if text.contains("/permissions"))
-        );
-        assert!(
-            message.image_paste_ids.is_none(),
-            "source local-JSX createUserMessage supplies preceding blocks, not imagePasteIds"
-        );
-        let system = local_jsx_command_result(
+        let system = local_command_ui_done_result(
             "permissions",
             "",
             Some("status"),
             Some(CommandResultDisplay::System),
             false,
             &[],
-            vec![image],
         );
         assert!(
             system
@@ -2936,14 +2923,13 @@ mod local_jsx_completion_tests {
                 .iter()
                 .all(|row| matches!(row.kind, RenderableMessageKind::System(_)))
         );
-        let skipped = local_jsx_command_result(
+        let skipped = local_command_ui_done_result(
             "permissions",
             "",
             None,
             Some(CommandResultDisplay::Skip),
             true,
             &["hidden".into()],
-            Vec::new(),
         );
         assert!(!skipped.should_query);
         assert!(skipped.messages.is_empty());

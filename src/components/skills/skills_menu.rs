@@ -6,9 +6,9 @@ use crate::skills::load_skills_dir::{
     SkillCommand, SkillLoadedFrom, SkillSource, SkillsPathSource,
     estimate_skill_frontmatter_tokens, get_skills_path,
 };
+use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
 use crate::utils::file::get_display_path;
 use crate::utils::format::format_tokens;
-use crate::utils::worktree::CommandResultDisplay;
 use iocraft::prelude::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -73,12 +73,6 @@ impl From<&SkillCommand> for SkillMenuCommand {
             plugin_name: None,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SkillsMenuDone {
-    pub result: String,
-    pub display: CommandResultDisplay,
 }
 
 fn source_title(source: SkillMenuSource) -> &'static str {
@@ -184,7 +178,7 @@ fn grouped_skills(
 #[derive(Default, Props)]
 pub struct SkillsMenuProps<'a> {
     pub commands: Vec<SkillMenuCommand>,
-    pub on_exit: HandlerMut<'a, SkillsMenuDone>,
+    pub on_exit: HandlerMut<'a, LocalCommandUiDone>,
 }
 
 /// Maps to: CC `SkillsMenu`.
@@ -193,7 +187,7 @@ pub fn SkillsMenu<'a>(
     props: &mut SkillsMenuProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let mut pending_done = hooks.use_state(|| Option::<SkillsMenuDone>::None);
+    let mut pending_done = hooks.use_state(|| Option::<LocalCommandUiDone>::None);
     let done = { pending_done.read().clone() };
     if let Some(done) = done {
         pending_done.set(None);
@@ -204,9 +198,10 @@ pub fn SkillsMenu<'a>(
     let count = skills.len();
     let mut pending_done_for_cancel = pending_done;
     let cancel = move |_: ()| {
-        pending_done_for_cancel.set(Some(SkillsMenuDone {
-            result: "Skills dialog dismissed".to_string(),
-            display: CommandResultDisplay::System,
+        pending_done_for_cancel.set(Some(LocalCommandUiDone {
+            result: Some("Skills dialog dismissed".to_string()),
+            display: Some(CommandResultDisplay::System),
+            ..Default::default()
         }));
     };
 
@@ -378,7 +373,7 @@ mod tests {
 
     #[test]
     fn escape_action_returns_official_system_dismissal() {
-        let done = Arc::new(Mutex::new(Vec::<SkillsMenuDone>::new()));
+        let done = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
         let done_for_handler = Arc::clone(&done);
         let done_for_wait = Arc::clone(&done);
         let events = stream::once(async {
@@ -416,9 +411,10 @@ mod tests {
 
         assert_eq!(
             *done.lock().expect("done mutex"),
-            vec![SkillsMenuDone {
-                result: "Skills dialog dismissed".to_string(),
-                display: CommandResultDisplay::System,
+            vec![LocalCommandUiDone {
+                result: Some("Skills dialog dismissed".to_string()),
+                display: Some(CommandResultDisplay::System),
+                ..Default::default()
             }]
         );
     }

@@ -7,7 +7,8 @@
 //! shutdown when that slice is explicitly allowed.
 
 use crate::components::worktree_exit_dialog::{WorktreeExitDialog, WorktreeExitStatus};
-use crate::utils::worktree::{CommandResultDisplay, WorktreeExitDone, WorktreeSession};
+use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
+use crate::utils::worktree::WorktreeSession;
 use iocraft::prelude::*;
 
 pub const GOODBYE_MESSAGES: &[&str] = &["Goodbye!", "See ya!", "Bye!", "Catch you later!"];
@@ -70,7 +71,7 @@ pub fn ExitFlow<'a>(
         let mut pending_cancel_for_dialog = pending_cancel;
         return element! {
             WorktreeExitDialog(
-                on_done: move |done: WorktreeExitDone| {
+                on_done: move |done: LocalCommandUiDone| {
                     pending_done_for_dialog.set(Some(ExitFlowDone {
                         message: Some(exit_flow_result_message(done.result)),
                         display: done.display,

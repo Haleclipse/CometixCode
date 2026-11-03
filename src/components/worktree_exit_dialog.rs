@@ -11,10 +11,10 @@
 use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
 use crate::components::design_system::dialog::Dialog;
 use crate::components::spinner::Spinner;
+use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
 use crate::utils::worktree::{
-    CommandResultDisplay, WorktreeExitAction, WorktreeExitDone, WorktreeSession,
-    worktree_exit_action_from_value, worktree_exit_options, worktree_exit_result_message,
-    worktree_exit_subtitle,
+    WorktreeExitAction, WorktreeSession, worktree_exit_action_from_value, worktree_exit_options,
+    worktree_exit_result_message, worktree_exit_subtitle,
 };
 use iocraft::prelude::*;
 
@@ -30,7 +30,7 @@ pub enum WorktreeExitStatus {
 
 #[derive(Default, Props)]
 pub struct WorktreeExitDialogProps<'a> {
-    pub on_done: HandlerMut<'a, WorktreeExitDone>,
+    pub on_done: HandlerMut<'a, LocalCommandUiDone>,
     pub on_cancel: HandlerMut<'a, ()>,
     pub session: Option<WorktreeSession>,
     pub status: WorktreeExitStatus,
@@ -64,9 +64,10 @@ pub fn WorktreeExitDialog<'a>(
     let Some(session) = props.session.clone() else {
         if !reported_no_session.get() {
             reported_no_session.set(true);
-            (props.on_done)(WorktreeExitDone {
+            (props.on_done)(LocalCommandUiDone {
                 result: Some("No active worktree session found".to_string()),
                 display: Some(CommandResultDisplay::System),
+                ..Default::default()
             });
         }
         return element! { View() }.into_any();
@@ -148,9 +149,10 @@ pub fn WorktreeExitDialog<'a>(
         pending_action.set(None);
         let result =
             worktree_exit_result_message(&session, changed_file_count, commit_count, action);
-        (props.on_done)(WorktreeExitDone {
+        (props.on_done)(LocalCommandUiDone {
             result: Some(result),
             display: None,
+            ..Default::default()
         });
     }
 
@@ -303,7 +305,7 @@ mod tests {
 
     #[test]
     fn worktree_exit_dialog_no_session_calls_on_done_with_system_display() {
-        let dones = Arc::new(Mutex::new(Vec::<WorktreeExitDone>::new()));
+        let dones = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
         let dones_for_handler = Arc::clone(&dones);
 
         futures::executor::block_on(async move {
@@ -334,16 +336,17 @@ mod tests {
 
         assert_eq!(
             dones.lock().expect("dones mutex").as_slice(),
-            &[WorktreeExitDone {
+            &[LocalCommandUiDone {
                 result: Some("No active worktree session found".to_string()),
                 display: Some(CommandResultDisplay::System),
+                ..Default::default()
             }]
         );
     }
 
     #[test]
     fn worktree_exit_dialog_default_enter_keeps_worktree() {
-        let dones = Arc::new(Mutex::new(Vec::<WorktreeExitDone>::new()));
+        let dones = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
         let dones_for_handler = Arc::clone(&dones);
 
         futures::executor::block_on(async move {
@@ -379,19 +382,20 @@ mod tests {
 
         assert_eq!(
             dones.lock().expect("dones mutex").as_slice(),
-            &[WorktreeExitDone {
+            &[LocalCommandUiDone {
                 result: Some(
                     "Worktree kept. Your work is saved at /repo-feature on branch cometix/feature"
                         .to_string(),
                 ),
                 display: None,
+                ..Default::default()
             }]
         );
     }
 
     #[test]
     fn worktree_exit_dialog_down_enter_removes_worktree_without_runtime_side_effects() {
-        let dones = Arc::new(Mutex::new(Vec::<WorktreeExitDone>::new()));
+        let dones = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
         let dones_for_handler = Arc::clone(&dones);
 
         futures::executor::block_on(async move {
@@ -430,12 +434,13 @@ mod tests {
 
         assert_eq!(
             dones.lock().expect("dones mutex").as_slice(),
-            &[WorktreeExitDone {
+            &[LocalCommandUiDone {
                 result: Some(
                     "Worktree removed. 2 commits and uncommitted changes were discarded."
                         .to_string(),
                 ),
                 display: None,
+                ..Default::default()
             }]
         );
     }

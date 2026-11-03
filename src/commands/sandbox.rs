@@ -132,10 +132,6 @@ pub fn local_output_for_args(args: &str) -> String {
     format!("Error: Unknown subcommand \"{subcommand}\". Available subcommand: exclude")
 }
 
-pub fn local_output_is_error(output: &str) -> bool {
-    output.starts_with("Error:")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,7 +168,6 @@ mod tests {
             missing,
             "Error: Please provide a command pattern to exclude (e.g., /sandbox exclude \"npm run test:*\")"
         );
-        assert!(local_output_is_error(&missing));
 
         let unknown = local_output_for_args("wat now");
         assert_eq!(

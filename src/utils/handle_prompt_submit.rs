@@ -584,14 +584,13 @@ mod tests {
             },
         );
         let processed =
-            super::super::process_user_input::process_slash_command::local_jsx_command_result(
+            super::super::process_user_input::process_slash_command::local_command_ui_done_result(
                 "allowed-tools",
                 "",
                 None,
                 None,
                 true,
                 &["Permission granted for: echo test".into()],
-                Vec::new(),
             );
         let mut context = crate::tool::ToolUseContext::default();
         let store = crate::state::store::AppStore::new(
