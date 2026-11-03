@@ -19,8 +19,9 @@ pub struct ClearConversationOutcome {
     pub preserved_agent_ids: HashSet<String>,
     /// New session id after [`crate::bootstrap::state::regenerate_session_id`].
     pub new_session_id: String,
-    /// SessionStart hook messages to append after the clear transcript rows
-    /// (CC `setMessages(() => hookMessages)` when non-empty).
+    /// SessionStart hook messages the new conversation starts with (CC
+    /// `setMessages(() => hookMessages)` when non-empty); the command's own
+    /// rows follow them.
     pub session_start_messages: Vec<HookResultMessage>,
 }
 

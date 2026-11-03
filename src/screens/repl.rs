@@ -6628,23 +6628,21 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     loaded_nested_memory_paths_for_submit.set(std::collections::HashSet::new());
                     // Maps to CC `clearConversation` (AppState + caches + session regen + hooks).
                     let clear_outcome = crate::commands::clear::clear_conversation(&app_store_for_submit);
-                    // The command rows (user messages) and the SessionStart
-                    // messages (attachment messages; CC: if
-                    // (hookMessages.length > 0) setMessages(() => hookMessages))
-                    // both enter the one history. CC orders the hook messages
-                    // first (`conversation.ts:245-250`, then the command
-                    // messages are appended): a registered difference.
-                    let mut cleared_entries = result
-                        .messages
+                    // CC: `clearConversation` ends with `if (hookMessages.length
+                    // > 0) setMessages(() => hookMessages)` while the command
+                    // runs (`conversation.ts:245-250`), and the command's own
+                    // messages are appended after it returns
+                    // (`handlePromptSubmit.ts:555-565` → `REPL.tsx:3901`,
+                    // `setMessages(old => [...old, ...newMessages])`) — so the
+                    // new conversation is the SessionStart('clear') messages,
+                    // then the command rows. The transcript chain follows that
+                    // order, which keeps the hook rows on it.
+                    let mut cleared_entries = clear_outcome
+                        .session_start_messages
                         .into_iter()
-                        .map(history_entry_from_row)
+                        .map(|message| HistoryEntry::Message(Message::Attachment(message)))
                         .collect::<Vec<_>>();
-                    cleared_entries.extend(
-                        clear_outcome
-                            .session_start_messages
-                            .into_iter()
-                            .map(|message| HistoryEntry::Message(Message::Attachment(message))),
-                    );
+                    cleared_entries.extend(result.messages.into_iter().map(history_entry_from_row));
                     history_state.set(Arc::new(cleared_entries));
                     content_replacement_state
                         .set(crate::utils::tool_result_storage::ContentReplacementState::new());
@@ -7828,17 +7826,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     loaded_nested_memory_paths.set(std::collections::HashSet::new());
                     let clear_outcome =
                         crate::commands::clear::clear_conversation(&app_store_for_cron);
-                    let mut cleared_entries = result
-                        .messages
-                        .clone()
+                    // The SessionStart('clear') messages, then the command
+                    // rows (`conversation.ts:245-250`), as on the direct path.
+                    let mut cleared_entries = clear_outcome
+                        .session_start_messages
                         .into_iter()
-                        .map(history_entry_from_row)
+                        .map(|message| HistoryEntry::Message(Message::Attachment(message)))
                         .collect::<Vec<_>>();
                     cleared_entries.extend(
-                        clear_outcome
-                            .session_start_messages
+                        result
+                            .messages
+                            .clone()
                             .into_iter()
-                            .map(|message| HistoryEntry::Message(Message::Attachment(message))),
+                            .map(history_entry_from_row),
                     );
                     history_state.set(Arc::new(cleared_entries));
                     content_replacement_state
@@ -8105,9 +8105,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // The command callback already committed the AppStore
                         // update; the query context carries the new mode.
                     }
+                    // CC `handlePromptSubmit.ts:541-551`: a submit that yields
+                    // messages clears the local command UI. The arm used to
+                    // carry `if !is_clear_conversation`, which every `/clear`
+                    // fails, so a queued `/clear` never ran it.
                     Some(
                         crate::utils::process_user_input::process_slash_command::SlashCommandAction::ClearConversation,
-                    ) if !is_clear_conversation => {
+                    ) => {
                         let current = active_local_command_ui.read().clone();
                         active_local_command_ui.set(clear_local_command_ui(current));
                     }
@@ -13014,6 +13018,179 @@ mod tests {
                 .collect::<Vec<_>>(),
             [serde_json::json!(["clear-context-marker"])],
             "{written:?}"
+        );
+        assert_cleared_transcript_opens_with_the_hook_rows(&written);
+    }
+
+    /// CC's order after `/clear` (`conversation.ts:245-250`, then
+    /// `REPL.tsx:3901`): the hook messages, then the command rows — one chain
+    /// from the hook row to the last command row, so a `-c` after `/clear`
+    /// still reaches the hook row. The old order put it after the leaf.
+    fn assert_cleared_transcript_opens_with_the_hook_rows(written: &[serde_json::Value]) {
+        let chain = written
+            .iter()
+            .filter(|row| row.get("parentUuid").is_some())
+            .collect::<Vec<_>>();
+        let first_command = chain
+            .iter()
+            .position(|row| row["type"] != "attachment")
+            .expect("the command rows are written");
+        assert!(first_command > 0, "the hook row comes first: {chain:?}");
+        assert!(
+            chain[first_command..]
+                .iter()
+                .all(|row| row["type"] != "attachment"),
+            "{chain:?}"
+        );
+        let mut parent = serde_json::Value::Null;
+        for row in &chain {
+            assert_eq!(row["parentUuid"], parent, "{chain:?}");
+            parent = row["uuid"].clone();
+        }
+    }
+
+    /// The queued path (`/clear` submitted while a query runs, dispatched once
+    /// it ends) applies the same order as the direct one, and `-c` — the
+    /// leaf-walking loader — opens the cleared session at the hook row.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_queued_clear_opens_the_new_conversation_with_the_hook_messages_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = env_lock().lock().unwrap();
+        crate::utils::message_queue_manager::clear_command_queue();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-queued-clear-hook-messages-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _env = install_keybindings_test_env(root.clone());
+        let _vars = [
+            EnvVarGuard::set("CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT", "1"),
+            EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+        ];
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson {
+                hooks: Some(json!({
+                    "SessionStart": [{"matcher": "clear", "hooks": [{
+                        "type": "command",
+                        "command": r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"queued-clear-marker"}}'"#,
+                        "timeout": 5
+                    }]}]
+                })),
+                ..crate::utils::settings::SettingsJson::default()
+            },
+            None,
+            false,
+        );
+        let (probe, query_channels) = held_query_probe("before-clear");
+        // Dropping the started query's channel ends that query, which frees the
+        // guard and lets the queued `/clear` run.
+        let mut query_channels = Some(query_channels);
+        let theme = *theme::current();
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(theme)) {
+                        IsolatedRepl
+                    }
+                }
+            }
+        }
+        .into_any();
+        let mut queued_while_running = false;
+        // Multi-threaded: the clear handler waits for the hook synchronously.
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (keys, events) = async_channel::unbounded();
+                let mut frames = Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(events).with_size(100, 32),
+                ));
+                let mut stage = 0;
+                while let Some(canvas) = frames.next().await {
+                    let text = canvas_lines(&canvas).join("\n");
+                    let started = probe.started_queries.lock().unwrap().len();
+                    match stage {
+                        0 => {
+                            for event in text_input_events("first prompt") {
+                                keys.try_send(event).unwrap();
+                            }
+                            stage = 1;
+                        }
+                        1 if started >= 1 => {
+                            for c in "/clear".chars() {
+                                keys.try_send(key(KeyCode::Char(c))).unwrap();
+                            }
+                            stage = 2;
+                        }
+                        2 if text.contains("Clear conversation history") => {
+                            keys.try_send(key(KeyCode::Enter)).unwrap();
+                            stage = 3;
+                        }
+                        3 if !crate::utils::message_queue_manager::get_command_queue()
+                            .is_empty() =>
+                        {
+                            queued_while_running = true;
+                            query_channels = None;
+                            stage = 4;
+                        }
+                        4 if text.contains("(no content)") => break,
+                        _ => {}
+                    }
+                }
+                crate::utils::session_storage::flush_session_storage()
+                    .await
+                    .unwrap();
+            });
+        drop(query_channels);
+        let cleared_session_id = crate::bootstrap::state::get_session_id();
+        let written = crate::utils::json::parse_jsonl(
+            &std::fs::read(
+                crate::utils::session_storage::get_transcript_path_for_session(&cleared_session_id),
+            )
+            .unwrap_or_default(),
+        );
+        let log = crate::utils::session_storage::load_message_logs(None)
+            .into_iter()
+            .find(|log| log.session_id.as_deref() == Some(cleared_session_id.as_str()));
+        let resumed = log.and_then(|log| {
+            crate::utils::conversation_recovery::load_conversation_for_resume(
+                Some(crate::utils::conversation_recovery::ResumeSource::Log(log)),
+                None,
+            )
+        });
+
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        crate::utils::session_storage::clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id.clone(), previous_project_dir);
+
+        assert!(queued_while_running, "the /clear went through the queue");
+        assert_ne!(cleared_session_id, previous_session_id);
+        assert_cleared_transcript_opens_with_the_hook_rows(&written);
+        // The session opens with its hook rows: `hook_additional_context`
+        // alone in the external build, after `hook_success` in the internal
+        // one, which persists every attachment (`isLoggableMessage`).
+        let resumed = resumed.expect("the cleared session loads");
+        let opening_hooks = resumed
+            .messages
+            .iter()
+            .take_while(|message| matches!(message, Message::Attachment(_)))
+            .collect::<Vec<_>>();
+        assert!(
+            opening_hooks.iter().any(|message| matches!(
+                message,
+                Message::Attachment(hook) if matches!(
+                    &hook.attachment,
+                    crate::types::message::Attachment::HookAdditionalContext { content, .. }
+                        if content == &["queued-clear-marker"]
+                )
+            )),
+            "{:?}",
+            resumed.messages
         );
     }
 
