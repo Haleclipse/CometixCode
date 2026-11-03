@@ -5855,6 +5855,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 let Some(binding) = submit.command.mcp_prompt.clone() else {
                     return;
                 };
+                // CC `processSlashCommand.tsx:705-708`: a user-invocable prompt
+                // command's use is recorded before its prompt is fetched.
+                if submit.command.user_invocable {
+                    crate::utils::suggestions::skill_usage_tracking::record_skill_usage(
+                        &submit.command.name,
+                    );
+                }
                 let arg_names = submit
                     .command
                     .arg_names
@@ -5878,7 +5885,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         Some(submit.turn_id.clone()),
                         &submit.command,
                         &submit.args,
-                        &error.to_string(),
+                        &error,
                     );
                     apply_repl_command_allowed_tools(&app_store_for_mcp, &[]);
                     append_history_rows(&mut history_state, processed.messages);

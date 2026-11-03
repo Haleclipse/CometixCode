@@ -305,31 +305,39 @@ pub fn mcp_prompt_slash_command_result(
 }
 
 /// Builds the transcript result for an MCP prompt slash-command error.
-/// Maps to CC `processSlashCommand.tsx` prompt-command catch branch, which
-/// returns the formatted command input plus `<local-command-stderr>` and does
-/// not query the model.
+/// Maps to CC `processSlashCommand.tsx:989-1003`, the prompt-command catch:
+/// `formatCommandInput(command, args)` (the command's user-facing name) plus
+/// `<local-command-stderr>String(e)`, no query; and, since that resolves
+/// outside `process_slash_command_with_context`, the caveat its exit
+/// prepends (`:675-681`).
 pub fn mcp_prompt_slash_command_error_result(
     uuid: Option<String>,
     command: &Command,
     submitted_args: &str,
-    error: &str,
+    error: &anyhow::Error,
 ) -> ProcessUserInputBaseResult {
     let command_id = next_id(uuid);
     let output_id = Uuid::new_v4().to_string();
-    ProcessUserInputBaseResult {
+    let mut result = ProcessUserInputBaseResult {
         messages: vec![
             command_message(
                 command_id,
-                command.name.to_string(),
+                commands::get_command_name(command),
                 submitted_args.to_string(),
             ),
-            local_command_output_message(output_id, error.to_string(), true),
+            local_command_output_message(
+                output_id,
+                crate::utils::errors::js_error_string(error),
+                true,
+            ),
         ],
         should_query: false,
         allowed_tools: None,
         local_action: None,
         query_source: QuerySource::Prompt,
-    }
+    };
+    prepend_local_command_caveat(&mut result);
+    result
 }
 
 /// Maps to: CC `processSlashCommand.tsx` `formatSkillLoadingMetadata(...)`.
@@ -1512,12 +1520,17 @@ fn process_slash_command_inner(
             image_content_blocks,
             uuid.clone(),
         )
+        // CC :989-1003: `<local-command-stderr>String(e)`. Most prompt
+        // builders throw plain `Error`s (a skill's malformed shell
+        // substitution is `MalformedCommandError`, which keeps the `Error`
+        // name); a bad argument name's `new RegExp` is a `SyntaxError` the
+        // port does not name (LOCAL_COMMAND_OUTPUT_CENSUS §13).
         .unwrap_or_else(|error| {
             local_command_result(
                 uuid,
                 commands::get_command_name(command),
                 args,
-                error.to_string(),
+                crate::utils::errors::js_error_string(&error),
                 true,
                 None,
             )
@@ -1850,7 +1863,30 @@ mod tests {
             }],
         );
         assert!(!result.should_query);
-        assert!(local_output(&result).contains("fixture prompt failure"));
+        // CC :989-1003: the command row and `<local-command-stderr>String(e)`
+        // (an `Error` keeps its `Error: ` prefix); the exit prepends the
+        // caveat (:675-681).
+        let row_text = |row: &RenderableMessage| match &row.kind {
+            RenderableMessageKind::User { message } => match message.first_content_block() {
+                Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.clone(),
+                other => panic!("expected a text block, got {other:?}"),
+            },
+            other => panic!("expected a user row, got {other:?}"),
+        };
+        let caveat = crate::utils::messages::create_synthetic_user_caveat_message();
+        let caveat_text = match caveat.first_content_block() {
+            Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.clone(),
+            other => panic!("caveat text, got {other:?}"),
+        };
+        assert_eq!(
+            result.messages.iter().map(row_text).collect::<Vec<_>>(),
+            vec![
+                caveat_text,
+                format_command_input_tags("init", ""),
+                "<local-command-stderr>Error: fixture prompt failure</local-command-stderr>"
+                    .to_string(),
+            ]
+        );
         assert!(crate::bootstrap::state::get_invoked_skills_for_agent(Some(agent)).is_empty());
         let rows = rows_after_caveat(&result);
         assert!(
@@ -1952,24 +1988,40 @@ mod tests {
             Some("Summarize docs"),
             &["path"],
         );
+        // The most common failure: the server cannot be reached
+        // (`client.ts:1697-1701`).
         let result = mcp_prompt_slash_command_error_result(
             Some("cmd-1".to_string()),
             &command,
             "README.md",
-            "Error: prompt failed",
+            &anyhow::Error::new(crate::utils::errors::TelemetrySafeError::new(
+                "MCP server \"docs\" is not connected",
+            )),
         );
 
         assert!(!result.should_query);
         assert!(result.local_action.is_none());
-        assert_eq!(result.messages.len(), 2);
+        // CC :989-1003 with the exit's caveat (:675-681). The command row is
+        // `formatCommandInput`, so the command's user-facing name.
+        let row_text = |row: &RenderableMessage| match &row.kind {
+            RenderableMessageKind::User { message } => match message.first_content_block() {
+                Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.clone(),
+                other => panic!("expected a text block, got {other:?}"),
+            },
+            other => panic!("expected a user row, got {other:?}"),
+        };
+        let caveat = crate::utils::messages::create_synthetic_user_caveat_message();
+        let caveat_text = match caveat.first_content_block() {
+            Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.clone(),
+            other => panic!("caveat text, got {other:?}"),
+        };
         assert_eq!(
-            user_text(&result.messages[0]),
-            "<command-name>/mcp__docs__summarize</command-name>\n            <command-message>mcp__docs__summarize</command-message>\n            <command-args>README.md</command-args>"
-        );
-        // `is_error` routes to the stderr tag on the wire.
-        assert_eq!(
-            local_output(&result),
-            "<local-command-stderr>Error: prompt failed</local-command-stderr>"
+            result.messages.iter().map(row_text).collect::<Vec<_>>(),
+            vec![
+                caveat_text,
+                "<command-name>/docs:summarize (MCP)</command-name>\n            <command-message>docs:summarize (MCP)</command-message>\n            <command-args>README.md</command-args>".to_string(),
+                "<local-command-stderr>TelemetrySafeError: MCP server \"docs\" is not connected</local-command-stderr>".to_string(),
+            ]
         );
     }
 

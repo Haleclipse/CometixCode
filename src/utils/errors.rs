@@ -260,6 +260,75 @@ impl std::fmt::Display for ConfigParseError {
 
 impl std::error::Error for ConfigParseError {}
 
+/// Maps to: CC `utils/errors.ts:93-100`
+/// `TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS`, whose
+/// `name` is `'TelemetrySafeError'`. `telemetry_message` defaults to the
+/// message, as CC's constructor does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelemetrySafeError {
+    pub message: String,
+    pub telemetry_message: String,
+}
+
+impl TelemetrySafeError {
+    pub fn new(message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self {
+            telemetry_message: message.clone(),
+            message,
+        }
+    }
+}
+
+impl std::fmt::Display for TelemetrySafeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for TelemetrySafeError {}
+
+/// JS `String(e)` of a thrown `Error`: `${e.name}: ${e.message}`, for the
+/// error classes the port carries as types; anything else is a plain
+/// `Error`.
+///
+/// - The MCP SDK's `McpError` is named `McpError` and says `MCP error
+///   ${code}: ${message}` (`@modelcontextprotocol/sdk` `types.js:2029-2035`;
+///   its `UrlElicitationRequiredError` subclass keeps the name). It is also
+///   what the SDK rejects a timed-out request (-32001, `Request timed out`)
+///   and a closed connection (-32000, `Connection closed`) with
+///   (`shared/protocol.js` `timeoutHandler`, `_onclose`).
+/// - [`TelemetrySafeError`] and `ImageResizeError` (`imageResizer.ts:37-42`)
+///   set their own names.
+pub fn js_error_string(error: &anyhow::Error) -> String {
+    use rmcp::service::ServiceError;
+    let mcp_error = error.downcast_ref::<rmcp::ErrorData>().or_else(|| {
+        match error.downcast_ref::<ServiceError>() {
+            Some(ServiceError::McpError(error)) => Some(error),
+            _ => None,
+        }
+    });
+    if let Some(error) = mcp_error {
+        return format!("McpError: MCP error {}: {}", error.code.0, error.message);
+    }
+    match error.downcast_ref::<ServiceError>() {
+        Some(ServiceError::Timeout { .. }) => {
+            return "McpError: MCP error -32001: Request timed out".to_string();
+        }
+        Some(ServiceError::TransportClosed) => {
+            return "McpError: MCP error -32000: Connection closed".to_string();
+        }
+        _ => {}
+    }
+    if let Some(error) = error.downcast_ref::<TelemetrySafeError>() {
+        return format!("TelemetrySafeError: {error}");
+    }
+    if let Some(error) = error.downcast_ref::<crate::utils::image_resizer::ImageResizeError>() {
+        return format!("ImageResizeError: {error}");
+    }
+    format!("Error: {error}")
+}
+
 /// Maps to: CC `utils/errors.ts:111-113` `toError`.
 /// L1 preserves existing Error fields; other JS values become a built-in Error
 /// using the canonical String conversion and a native stack carrier.
@@ -361,5 +430,58 @@ mod tests {
                 .starts_with("Error: [object Object]")
         );
         assert_eq!(to_error(McpLogError::Undefined).message, "undefined");
+    }
+
+    #[test]
+    fn js_error_string_matches_official_string_of_the_thrown_errors() {
+        // `String(e)` of what Node and Bun print for the same errors.
+        use rmcp::service::ServiceError;
+        let invalid = || rmcp::ErrorData::invalid_params("Unknown prompt", None);
+        let cases = [
+            (
+                anyhow::Error::new(invalid()),
+                "McpError: MCP error -32602: Unknown prompt",
+            ),
+            (
+                anyhow::Error::new(ServiceError::McpError(invalid())),
+                "McpError: MCP error -32602: Unknown prompt",
+            ),
+            (
+                anyhow::Error::new(ServiceError::Timeout {
+                    timeout: std::time::Duration::from_secs(60),
+                }),
+                "McpError: MCP error -32001: Request timed out",
+            ),
+            (
+                anyhow::Error::new(ServiceError::TransportClosed),
+                "McpError: MCP error -32000: Connection closed",
+            ),
+            (
+                // CC `client.ts:1697-1701`.
+                anyhow::Error::new(TelemetrySafeError::new(
+                    "MCP server \"docs\" is not connected",
+                )),
+                "TelemetrySafeError: MCP server \"docs\" is not connected",
+            ),
+            (
+                // CC `imageResizer.ts:174-180`.
+                anyhow::Error::new(
+                    crate::utils::image_resizer::maybe_resize_and_downsample_image_buffer(
+                        &[],
+                        0,
+                        "png",
+                    )
+                    .unwrap_err(),
+                ),
+                "ImageResizeError: Image file is empty (0 bytes)",
+            ),
+            (
+                anyhow::anyhow!("prompt expansion failed"),
+                "Error: prompt expansion failed",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(js_error_string(&error), expected);
+        }
     }
 }

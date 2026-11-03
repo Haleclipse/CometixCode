@@ -3451,7 +3451,12 @@ mod runtime {
         }
         match connect_to_server(&client.name, &client.config).await {
             McpServerConnection::Connected(connected) => Ok(connected),
-            _ => anyhow::bail!("MCP server \"{}\" is not connected", client.name),
+            // CC `client.ts:1697-1701`.
+            _ => Err(crate::utils::errors::TelemetrySafeError::new(format!(
+                "MCP server \"{}\" is not connected",
+                client.name
+            ))
+            .into()),
         }
     }
 
@@ -3844,8 +3849,19 @@ mod runtime {
     ) -> anyhow::Result<Vec<Value>> {
         let params = GetPromptRequestParams::new(prompt_name.to_string())
             .with_arguments(super::mcp_prompt_arguments_from_args(arg_names, args));
-        let result = match client.peer()?.get_prompt(params).await {
-            Ok(result) => result,
+        // SDK `Client.getPrompt` with no options: `Protocol.request`'s
+        // default timeout applies.
+        let request = rmcp::model::ClientRequest::GetPromptRequest(
+            rmcp::model::GetPromptRequest::new(params),
+        );
+        let result = match request_with_default_timeout(client.peer()?, request).await {
+            Ok(rmcp::model::ServerResult::GetPromptResult(result)) => result,
+            Ok(_) => {
+                return Err(request_failed(
+                    client,
+                    anyhow::Error::new(ServiceError::UnexpectedResponse),
+                ));
+            }
             Err(error) => return Err(request_failed(client, anyhow::Error::new(error))),
         };
         let mut blocks = Vec::new();
@@ -3859,32 +3875,46 @@ mod runtime {
     /// Maps to: CC MCP prompt command `getPromptForCommand(args)` from
     /// `fetchCommandsForClient(...)` (`client.ts:2073-2093`): the prompt is
     /// fetched over `ensureConnectedClient(client)`, `client` being the
-    /// connection the command was fetched from.
+    /// connection the command was fetched from; a failure is logged and
+    /// rethrown.
     pub async fn get_mcp_prompt_for_command(
         client: &ConnectedMcpServer,
         prompt_name: &str,
         arg_names: &[String],
         args: &str,
     ) -> anyhow::Result<Vec<Value>> {
-        let connected = ensure_connected_client(client).await?;
-        let server_name = connected.name.as_str();
-        match get_mcp_prompt_once(&connected.client, prompt_name, arg_names, args).await {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                if is_auth_error(&error)
-                    && let Some(retry_client) = handle_remote_call_auth_failure_and_retry_connect(
-                        server_name,
-                        &connected.config,
-                        &error,
-                    )
-                    .await?
-                {
-                    get_mcp_prompt_once(&retry_client, prompt_name, arg_names, args).await
-                } else {
-                    Err(error)
+        let result = async {
+            let connected = ensure_connected_client(client).await?;
+            let server_name = connected.name.as_str();
+            match get_mcp_prompt_once(&connected.client, prompt_name, arg_names, args).await {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    if is_auth_error(&error)
+                        && let Some(retry_client) =
+                            handle_remote_call_auth_failure_and_retry_connect(
+                                server_name,
+                                &connected.config,
+                                &error,
+                            )
+                            .await?
+                    {
+                        get_mcp_prompt_once(&retry_client, prompt_name, arg_names, args).await
+                    } else {
+                        Err(error)
+                    }
                 }
             }
         }
+        .await;
+        if let Err(error) = &result {
+            crate::utils::log::log_mcp_error(
+                &client.name,
+                serde_json::Value::String(format!(
+                    "Error running command '{prompt_name}': {error}"
+                )),
+            );
+        }
+        result
     }
 
     async fn read_mcp_resource_once(client: &McpClient, uri: &str) -> anyhow::Result<Value> {
