@@ -1235,6 +1235,13 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                         .sum();
                     agent_tool_use_context.response_length_sink.add(delta);
                 }
+                // CC `runAgent.ts:770-806`: attachments and the recordable
+                // messages are the only values `runAgent` yields; any other
+                // system message — the subagent's Stop hook summary, an API
+                // retry notice — stays inside its query.
+                if !matches!(message, Message::Attachment(_)) && !is_recordable_message(&message) {
+                    continue;
+                }
                 forward_subagent_progress_from_message(
                     &message,
                     input.parent_tool_use_id,
@@ -1324,20 +1331,16 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         "runAgent[{agent_id}]: agent stream ended, terminal={terminal_reason:?}, messages={}",
         agent_messages.len()
     ));
-    // The stream ended. Any record still parked belongs on disk before the
-    // SubagentStop hooks run — they hand the agent's transcript path to
-    // user commands (`services/hooks/teammate.rs`), and CC's queue would have
-    // drained it on its own timer.
+    // The stream ended. Any record still parked belongs on disk; CC's queue
+    // would have drained it on its own timer.
     sidechain.flush();
 
     agent_mcp.cleanup.run();
 
-    execute_subagent_stop_hooks_from_settings(
-        &agent_id,
-        &input.agent_definition.agent_type,
-        last_assistant_text_from_messages(&agent_messages).as_deref(),
-    )
-    .await;
+    // No SubagentStop here: CC's only run is the subagent's own query
+    // (`query/stopHooks.ts:180-189` → `executeStopHooks` with the agent id),
+    // which `query.rs` already made. A second pass here ran every SubagentStop
+    // hook twice per subagent.
 
     // Maps to CC `runAgent.ts` finally-block order (:834-847):
     // clearAgentTranscriptSubdir → todos release → killShellTasksForAgent.
@@ -1604,32 +1607,6 @@ async fn execute_subagent_start_hooks_from_settings(
     .await
 }
 
-/// Maps to: CC `executeStopHooks(...)` SubagentStop branch invoked at the end
-/// of `runAgent.ts` subagent lifecycle. Blocking behavior and progress rows are
-/// still transitional; this slice executes configured hooks and records metadata
-/// while preserving the foreground Agent result flow.
-async fn execute_subagent_stop_hooks_from_settings(
-    agent_id: &str,
-    agent_type: &str,
-    last_assistant_message: Option<&str>,
-) -> Vec<crate::services::hooks::HookResult> {
-    let Some(config) = subagent_hook_config(agent_id) else {
-        return Vec::new();
-    };
-    let transcript_path = crate::utils::session_storage::get_agent_transcript_path(agent_id)
-        .display()
-        .to_string();
-    crate::services::hooks::teammate::execute_subagent_stop_hooks(
-        &config,
-        agent_id,
-        agent_type,
-        &transcript_path,
-        last_assistant_message,
-        Vec::new(),
-    )
-    .await
-}
-
 fn subagent_hook_config(agent_id: &str) -> Option<crate::services::hooks::RegisteredHooks> {
     let loaded_hooks = crate::services::hooks::load_hooks_config();
     let mut config = loaded_hooks.config;
@@ -1637,24 +1614,6 @@ fn subagent_hook_config(agent_id: &str) -> Option<crate::services::hooks::Regist
         crate::utils::hooks::session_hooks::merge_session_hooks_into_config(&mut config, agent_id);
     }
     (!config.is_empty()).then_some(config)
-}
-
-fn last_assistant_text_from_messages(messages: &[Message]) -> Option<String> {
-    messages.iter().rev().find_map(|message| match message {
-        Message::Assistant(assistant) => {
-            let text: Vec<String> = assistant
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    AssistantContent::Text(text) => Some(text.clone()),
-                    _ => None,
-                })
-                .collect();
-            let text = text.join("\n");
-            (!text.trim().is_empty()).then_some(text)
-        }
-        _ => None,
-    })
 }
 
 /// Maps to: CC `AgentTool.tsx:833-845` — the `workerTools` the caller computes
@@ -5348,6 +5307,184 @@ mod input_contract_tests {
         .expect("mock server completion deadline")
         .unwrap();
     }
+
+    /// CC `runAgent.ts:770-806`: the subagent's query yields its SubagentStop
+    /// attachment and summary, and `runAgent` passes on only attachments and
+    /// recordable messages — the summary, a system message, stays inside.
+    #[tokio::test]
+    // Keep the process-wide fixture environment pinned until the run ends.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_subagent_passes_on_its_stop_hook_attachment_but_not_the_summary_like_official() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::utils::tls_provider::install_crypto_provider();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("cometix-agent-stop-yield-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _project = PinnedProjectDir::at(&root);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _env = [
+            ("ANTHROPIC_BASE_URL", format!("http://{address}")),
+            ("ANTHROPIC_API_KEY", "sk-ant-test-agent-stop".to_string()),
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1".to_string()),
+            ("DISABLE_AUTO_COMPACT", "1".to_string()),
+            ("NODE_ENV", String::new()),
+        ]
+        .iter()
+        .map(|(key, value)| EnvVarGuard::set(*key, value))
+        .collect::<Vec<_>>();
+        // One turn: the subagent answers and stops.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let header_end = loop {
+                let mut buffer = [0; 4096];
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
+            while request.len() - header_end < length {
+                let mut buffer = [0; 4096];
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let events = [
+                serde_json::json!({"type":"message_start","message":{"id":"msg_agent_stop","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}),
+                serde_json::json!({"type":"content_block_stop","index":0}),
+                serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                serde_json::json!({"type":"message_stop"}),
+            ];
+            let response = events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}\ndata: {}\n\n",
+                        event["type"].as_str().unwrap(),
+                        event
+                    )
+                })
+                .collect::<String>();
+            stream
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes())
+                .await
+                .unwrap();
+        });
+
+        // What the subagent's SubagentStop yields: one failing hook.
+        let test_id = format!("agent-stop-yield-{}", uuid::Uuid::new_v4());
+        crate::query::stop_hooks::push_test_stop_hook_results(
+            test_id.clone(),
+            vec![crate::services::hooks::lifecycle::HookProgress::Started {
+                tool_use_id: "toolu-agent-stop".to_string(),
+                hook_event: "SubagentStop".to_string(),
+                command: "exit 1".to_string(),
+                status_message: None,
+                total: 1,
+            }],
+            vec![crate::services::hooks::AggregatedHookResult {
+                message: Some(crate::types::message::AttachmentMessage::new(
+                    crate::types::message::Attachment::HookNonBlockingError {
+                        hook_name: "SubagentStop".to_string(),
+                        stderr: String::new(),
+                        stdout: String::new(),
+                        exit_code: 1,
+                        tool_use_id: "toolu-agent-stop".to_string(),
+                        hook_event: "SubagentStop".to_string(),
+                        command: Some("exit 1".to_string()),
+                        duration_ms: Some(1),
+                    },
+                )),
+                ..Default::default()
+            }],
+        );
+
+        let mut agent = AgentDefinition::new(
+            "reviewer",
+            "Test agent",
+            AgentDefinitionSource::ProjectSettings,
+        );
+        agent.system_prompt = Some("SYSTEM_PROMPT_SENTINEL".to_string());
+        agent.omit_claude_md = true;
+        agent.max_turns = Some(1);
+        let context = ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
+        let seen = std::sync::Mutex::new(Vec::<Message>::new());
+        let on_message = |message: &Message| seen.lock().unwrap().push(message.clone());
+        let input = RunAgentInput {
+            agent_definition: &agent,
+            prompt: "Inspect.",
+            description: None,
+            model_override: None,
+            context: &context,
+            query_source: QuerySource::AgentCustom,
+            is_async: false,
+            can_show_permission_prompts: None,
+            available_tools: Some(Vec::new()),
+            fork_context_messages: None,
+            preserve_tool_use_results: false,
+            r#override: RunAgentOverride {
+                user_context: Some(BTreeMap::new()),
+                system_context: Some(BTreeMap::from([(
+                    "__test_stop_hook_id".to_string(),
+                    test_id.clone(),
+                )])),
+                ..Default::default()
+            },
+            use_exact_tools: false,
+            transcript_subdir: None,
+            allowed_tools: None,
+            worktree_path: None,
+            cwd_registration: None,
+            parent_tool_use_id: None,
+            on_progress: None,
+            background_task_id: None,
+            content_replacement_state: None,
+            background_signal: None,
+            on_message: Some(&on_message),
+            prompt_messages: None,
+        };
+        let outcome = crate::utils::cwd::run_with_cwd_override(root.clone(), run_agent(input))
+            .await
+            .unwrap();
+        crate::query::stop_hooks::clear_test_stop_hook_results(&test_id);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(matches!(outcome, RunAgentOutcome::Completed(_)));
+        let seen = seen.into_inner().unwrap();
+        assert!(
+            seen.iter().any(|message| matches!(
+                message,
+                Message::Attachment(attachment) if matches!(
+                    attachment.attachment,
+                    crate::types::message::Attachment::HookNonBlockingError { .. }
+                )
+            )),
+            "attachments are yielded: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|message| matches!(message, Message::System(_))),
+            "the summary is not: {seen:?}"
+        );
+    }
+
     #[test]
     fn skill_preload_calls_command_callback_and_preserves_metadata_block_order() {
         fn callback(

@@ -1173,6 +1173,9 @@ pub enum SystemMessageLevel {
     Info,
     Warning,
     Error,
+    /// CC `'suggestion'`: the Stop hook summary (`query/stopHooks.ts:306`),
+    /// "Session resumed" (`utils/teleport.tsx:93`).
+    Suggestion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

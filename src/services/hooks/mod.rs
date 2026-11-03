@@ -1005,7 +1005,6 @@ mod tests {
         "prompt::execute_user_prompt_submit_hooks",
         "teammate::execute_teammate_idle_hooks",
         "teammate::execute_subagent_start_hooks",
-        "teammate::execute_subagent_stop_hooks",
         "worktree::execute_worktree_create_hook",
         "worktree::execute_worktree_remove_hook",
         "elicitation::execute_elicitation_hooks",
@@ -1150,19 +1149,6 @@ mod tests {
                 .is_empty(),
             ),
             (
-                "teammate::execute_subagent_stop_hooks",
-                !teammate::execute_subagent_stop_hooks(
-                    &config,
-                    "agent-1",
-                    "general-purpose",
-                    "/tmp/agent-agent-1.jsonl",
-                    None,
-                    vec![],
-                )
-                .await
-                .is_empty(),
-            ),
-            (
                 "worktree::execute_worktree_create_hook",
                 worktree::execute_worktree_create_hook(
                     &config,
@@ -1217,13 +1203,12 @@ mod tests {
             (
                 "lifecycle::execute_event (query::stop_hooks progress path)",
                 {
-                    // An `event_tx` is what supplies the progress sink, and it
-                    // is the branch the REPL always takes. The receiver has to
-                    // stay alive: the executor returns an empty result set when
-                    // a progress send fails, which would make an UNGATED family
-                    // read as gated.
-                    let (event_tx, _event_rx) = async_channel::unbounded();
-                    !crate::query::stop_hooks::handle_stop_hooks_with_config(
+                    // The REPL always passes an `event_tx`, and it is where the
+                    // consumer yields. The receiver has to stay alive: the
+                    // executor returns an empty result set when a progress send
+                    // fails, which would make an UNGATED family read as gated.
+                    let (event_tx, event_rx) = async_channel::unbounded();
+                    let _ = crate::query::stop_hooks::handle_stop_hooks_with_config(
                         crate::query::stop_hooks::StopHookParams {
                             messages_for_query: Vec::new(),
                             assistant_messages: Vec::new(),
@@ -1238,9 +1223,8 @@ mod tests {
                         &config,
                         vec![],
                     )
-                    .await
-                    .messages
-                    .is_empty()
+                    .await;
+                    !event_rx.is_empty()
                 },
             ),
         ]
@@ -1262,13 +1246,15 @@ mod tests {
     ///
     /// The claim under test is structural, not per-event: with the guard behind
     /// [`should_skip_hook_execution`], every family listed in
-    /// [`EXECUTOR_FAMILIES`] stops, and so would a seventeenth added tomorrow.
+    /// [`EXECUTOR_FAMILIES`] stops, and so would a sixteenth added tomorrow.
     ///
     /// Non-vacuity is asserted in-test rather than by deleting the guard: the
-    /// SAME sixteen calls run first against an EMPTY managed root (all sixteen
+    /// SAME fifteen calls run first against an EMPTY managed root (all fifteen
     /// must run) and then with the policy installed (none may). Neutering the
-    /// guard turns the second half into a sixteen-name diff, and breaking the
-    /// fixture turns the first half into one.
+    /// guard turns the second half into a fifteen-name diff, and breaking the
+    /// fixture turns the first half into one. (`teammate::execute_subagent_stop_hooks`
+    /// left the list with H2b: it was a second SubagentStop executor CC does not
+    /// have; SubagentStop runs through `lifecycle::execute_event` like Stop.)
     ///
     /// Old shape (3933d3e, before 8bb2e62): only `tool::execute_hooks`,
     /// `env::execute_hooks_outside_repl_with_config` and the two compaction
@@ -1955,13 +1941,16 @@ mod tests {
         );
 
         let capture = test_support::HookInputCapture::new();
-        teammate::execute_subagent_stop_hooks(
+        lifecycle::execute_stop_hooks(
             &capture.config("SubagentStop", Some("general-purpose")),
-            "agent-1",
-            "general-purpose",
-            "/tmp/agent-agent-1.jsonl",
+            None,
+            false,
             Some("final answer"),
             capture.base_env(),
+            None,
+            None,
+            Some("agent-1"),
+            Some("general-purpose"),
         )
         .await;
         assert_key_set(
@@ -2016,8 +2005,7 @@ mod tests {
     /// `agent_id`/`agent_type` after the base spread keep the base's slots;
     /// SessionStart's undefined `agentType` leaves no key. Expected orders
     /// from `tests/fixtures/oracles/generators/hook_input_key_order_oracle.mjs`
-    /// (Node 24 = Bun). The teammate SubagentStop carries no
-    /// `permission_mode` (its runner forwards none).
+    /// (Node 24 = Bun).
     #[cfg(not(windows))]
     #[tokio::test]
     async fn hook_inputs_keep_the_official_agent_key_slots() {
@@ -2052,18 +2040,6 @@ mod tests {
             )
             .await;
             let lifecycle_subagent_stop = shape(capture.read());
-
-            let capture = test_support::HookInputCapture::new();
-            teammate::execute_subagent_stop_hooks(
-                &capture.config("SubagentStop", None),
-                "a1",
-                "explorer",
-                "/tmp/agent-a1.jsonl",
-                Some("done"),
-                capture.base_env(),
-            )
-            .await;
-            let teammate_subagent_stop = shape(capture.read());
 
             let capture = test_support::HookInputCapture::new();
             teammate::execute_subagent_start_hooks(
@@ -2172,20 +2148,10 @@ mod tests {
                 "main-thread agent type {main:?}"
             );
             assert_eq!(
-                [
-                    lifecycle_subagent_stop,
-                    teammate_subagent_stop,
-                    subagent_start,
-                    session_start,
-                    stop,
-                ],
+                [lifecycle_subagent_stop, subagent_start, session_start, stop],
                 [
                     (
                         "session_id,transcript_path,cwd,permission_mode,agent_id,agent_type,hook_event_name,stop_hook_active,agent_transcript_path,last_assistant_message".to_string(),
-                        explorer.clone(),
-                    ),
-                    (
-                        "session_id,transcript_path,cwd,agent_id,agent_type,hook_event_name,stop_hook_active,agent_transcript_path,last_assistant_message".to_string(),
                         explorer.clone(),
                     ),
                     (

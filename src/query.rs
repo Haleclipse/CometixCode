@@ -2821,7 +2821,9 @@ where
                 content_replacement_state.clone(),
                 &abort_controller,
             );
-            let stop_hook_result = stop_hooks::handle_stop_hooks(stop_hooks::StopHookParams {
+            // CC `yield* handleStopHooks(…)` (query.ts:1267-1276): the
+            // messages are yielded inside, so only its return value is left.
+            let Ok(stop_hook_result) = stop_hooks::handle_stop_hooks(stop_hooks::StopHookParams {
                 messages_for_query: messages_for_query.clone(),
                 assistant_messages: assistant_messages.clone(),
                 system_prompt: system_prompt.clone(),
@@ -2832,22 +2834,18 @@ where
                 stop_hook_active,
                 event_tx: Some(event_tx.clone()),
             })
-            .await;
-
-            for hook_message in stop_hook_result.messages {
-                if event_tx.send(QueryEvent::Row(hook_message)).await.is_err() {
-                    return Ok(transitions::Terminal::new("aborted_streaming"));
-                }
-            }
+            .await
+            else {
+                return Ok(transitions::Terminal::new("aborted_streaming"));
+            };
 
             if stop_hook_result.prevent_continuation {
                 return Ok(transitions::Terminal::new("stop_hook_prevented"));
             }
 
-            let stop_hook_blocking_model_messages = stop_hook_result.blocking_model_messages;
-            let saw_stop_hook_blocking_error = !stop_hook_blocking_model_messages.is_empty();
-
-            if saw_stop_hook_blocking_error {
+            if !stop_hook_result.blocking_errors.is_empty() {
+                // `messages: [...messagesForQuery, ...assistantMessages,
+                // ...stopHookResult.blockingErrors]` (query.ts:1283-1288).
                 model_messages = messages_for_query.clone();
                 model_messages.extend(
                     assistant_messages
@@ -2855,21 +2853,7 @@ where
                         .cloned()
                         .map(crate::types::message::Message::Assistant),
                 );
-                for blocking_model_message in stop_hook_blocking_model_messages {
-                    // CC yields this exact message into the transcript
-                    // (stopHooks.ts:263) — it is `isMeta`, so the render list
-                    // drops it at `shouldShowUserMessage` while the model half
-                    // and the transcript both keep it. One message, not a
-                    // model-only leg plus a visible row.
-                    if event_tx
-                        .send(QueryEvent::Message(blocking_model_message.clone()))
-                        .await
-                        .is_err()
-                    {
-                        return Ok(transitions::Terminal::new("aborted_streaming"));
-                    }
-                    model_messages.push(blocking_model_message);
-                }
+                model_messages.extend(stop_hook_result.blocking_errors);
                 max_output_tokens_override = None;
                 stop_hook_active = Some(true);
                 if transitions::Continue::with_reason("stop_hook_blocking")
@@ -11536,7 +11520,14 @@ mod tests {
         let test_id = format!("stop-hook-{}", uuid::Uuid::new_v4());
         crate::query::stop_hooks::push_test_stop_hook_results(
             test_id.clone(),
-            vec![crate::services::hooks::HookResult {
+            vec![crate::services::hooks::lifecycle::HookProgress::Started {
+                tool_use_id: "toolu-stop".to_string(),
+                hook_event: "Stop".to_string(),
+                command: "echo block".to_string(),
+                status_message: None,
+                total: 1,
+            }],
+            vec![crate::services::hooks::AggregatedHookResult {
                 blocking_error: Some(crate::services::hooks::HookBlockingError {
                     blocking_error: "Stop hook requires one more answer".to_string(),
                     command: "echo block".to_string(),
@@ -11562,7 +11553,7 @@ mod tests {
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
-        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
 
         let terminal = tokio::runtime::Builder::new_current_thread()
@@ -11581,6 +11572,30 @@ mod tests {
         crate::query::stop_hooks::clear_test_stop_hook_results(&test_id);
 
         assert_eq!(terminal.reason, "completed");
+        // `handleStopHooks` yields the feedback and the summary once each
+        // (`stopHooks.ts:263`, `:299`); `query.ts` only reads the return value.
+        let mut feedback = 0;
+        let mut summaries = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                QueryEvent::Message(crate::types::message::Message::User(user))
+                    if user.content.iter().any(|content| {
+                        matches!(
+                            content,
+                            crate::types::message::UserContent::MetaText(text)
+                                if text.starts_with("Stop hook feedback:")
+                        )
+                    }) =>
+                {
+                    feedback += 1
+                }
+                QueryEvent::Message(crate::types::message::Message::System(
+                    crate::types::message::SystemMessage::StopHookSummary { .. },
+                )) => summaries += 1,
+                _ => {}
+            }
+        }
+        assert_eq!((feedback, summaries), (1, 1));
         let seen = seen_messages.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert!(seen[1].iter().any(|message| matches!(
@@ -11670,7 +11685,8 @@ mod tests {
         let test_id = format!("stop-hook-active-{}", uuid::Uuid::new_v4());
         crate::query::stop_hooks::push_test_stop_hook_results(
             test_id.clone(),
-            vec![crate::services::hooks::HookResult {
+            Vec::new(),
+            vec![crate::services::hooks::AggregatedHookResult {
                 blocking_error: Some(crate::services::hooks::HookBlockingError {
                     blocking_error: "run the tests".to_string(),
                     command: "check.sh".to_string(),

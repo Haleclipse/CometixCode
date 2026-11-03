@@ -578,6 +578,7 @@ fn system_level(entry: &serde_json::Value, subtype: &str) -> SystemMessageLevel 
     {
         "error" | "api_error" => SystemMessageLevel::Error,
         "warning" | "warn" | "rate_limit" => SystemMessageLevel::Warning,
+        "suggestion" => SystemMessageLevel::Suggestion,
         _ => SystemMessageLevel::Info,
     }
 }
@@ -3171,6 +3172,54 @@ mod tests {
                 total_duration_ms: Some(1500),
                 ..
             }) if label == "PreToolUse" && hook_infos.len() == 1 && hook_errors == &vec!["warning".to_string()]
+        ));
+    }
+
+    /// The Stop summary as `handleStopHooks` writes it (`stopHooks.ts:299-307`):
+    /// level `'suggestion'`, `stopReason: ''` when nothing stopped, no
+    /// hookLabel or totalDurationMs. It survives the transcript round trip.
+    #[test]
+    fn a_stop_hook_summary_round_trips_through_the_transcript_like_official() {
+        let summary = crate::types::message::SystemMessage::StopHookSummary {
+            base: crate::types::message::SystemBase::new(),
+            hook_count: 1,
+            hook_infos: vec![crate::types::message::StopHookInfo {
+                command: Some("./check.sh".to_string()),
+                prompt_text: None,
+                duration_ms: Some(12),
+                output: None,
+                error: None,
+                prevented_continuation: false,
+            }],
+            hook_errors: vec!["boom".to_string()],
+            prevented_continuation: false,
+            stop_reason: Some(String::new()),
+            has_output: true,
+            level: SystemMessageLevel::Suggestion,
+            tool_use_id: Some("toolu-stop".to_string()),
+            hook_label: None,
+            total_duration_ms: None,
+        };
+        let entry = crate::utils::session_storage::system_entry_json(&summary, "u-stop");
+        assert_eq!(entry["level"], "suggestion");
+        assert_eq!(entry["stopReason"], "");
+        assert_eq!(entry["toolUseID"], "toolu-stop");
+        assert_eq!(
+            entry["hookInfos"],
+            json!([{"command": "./check.sh", "durationMs": 12}])
+        );
+        assert!(entry.get("hookLabel").is_none());
+        assert!(entry.get("totalDurationMs").is_none());
+
+        let messages = renderable_messages_from_entries(&[entry]);
+        assert!(matches!(
+            &messages[0].kind,
+            RenderableMessageKind::System(crate::types::message::SystemMessage::StopHookSummary {
+                level: SystemMessageLevel::Suggestion,
+                hook_label: None,
+                total_duration_ms: None,
+                ..
+            })
         ));
     }
 

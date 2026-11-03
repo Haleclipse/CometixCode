@@ -8,37 +8,43 @@
 //! background systems as explicit TODO seams.
 
 use crate::constants::query_source::QuerySource;
-use crate::services::hooks::RegisteredHooks;
+use crate::services::hooks::lifecycle::HookProgress;
+use crate::services::hooks::{AggregatedHookResult, RegisteredHooks};
 use crate::tool::ToolUseContext;
 use crate::types::message::{AssistantContent, AssistantMessage, Message};
 use crate::types::message::{
-    RenderableMessage, RenderableMessageKind, StopHookInfo, SystemMessage,
+    Attachment, AttachmentMessage, StopHookInfo, SystemBase, SystemMessage, SystemMessageLevel,
 };
 use crate::utils::forked_agent::{
     CacheSafeParams, CacheSafeParamsContext, create_cache_safe_params, save_cache_safe_params_arc,
 };
 
+/// What one test-seam Stop run's `executeStopHooks` yields: the batch's
+/// announcements, then its results.
+#[cfg(test)]
+type TestStopHookYields = (Vec<HookProgress>, Vec<AggregatedHookResult>);
+
 #[cfg(test)]
 static TEST_STOP_HOOK_RESULTS: std::sync::LazyLock<
     std::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            std::collections::VecDeque<Vec<crate::services::hooks::HookResult>>,
-        >,
+        std::collections::HashMap<String, std::collections::VecDeque<TestStopHookYields>>,
     >,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// Queue one test-seam Stop run's yields, per test id. Without an
+/// announcement (`HookProgress::Started`) there is no summary, as in CC.
 #[cfg(test)]
 pub(crate) fn push_test_stop_hook_results(
     test_id: impl Into<String>,
-    results: Vec<crate::services::hooks::HookResult>,
+    announced: Vec<HookProgress>,
+    results: Vec<AggregatedHookResult>,
 ) {
     TEST_STOP_HOOK_RESULTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .entry(test_id.into())
         .or_default()
-        .push_back(results);
+        .push_back((announced, results));
 }
 
 #[cfg(test)]
@@ -64,18 +70,18 @@ pub(crate) fn take_test_stop_hook_active_seen(test_id: &str) -> Vec<Option<bool>
         .unwrap_or_default()
 }
 
+/// CC `StopHookResult` (`query/stopHooks.ts:60-63`): what `handleStopHooks`
+/// returns. What it yields along the way goes out through
+/// [`StopHookParams::event_tx`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StopHookResult {
-    /// Non-blocking transcript messages yielded while Stop hooks run.
-    pub messages: Vec<RenderableMessage>,
     /// CC `blockingErrors` (query/stopHooks.ts:257-263).
     ///
     /// CC builds ONE message per blocking hook: an `isMeta` user message that
     /// it both yields to the transcript and collects here, so the model sees
     /// the feedback while the UI hides it ("shown in summary message instead"
-    /// — the raw text rides `hookErrors` into the summary). Emitting a second,
-    /// visible row for the same error would print it twice.
-    pub blocking_model_messages: Vec<Message>,
+    /// — the raw text rides `hookErrors` into the summary).
+    pub blocking_errors: Vec<Message>,
     pub prevent_continuation: bool,
 }
 
@@ -89,8 +95,9 @@ pub struct StopHookParams {
     pub tool_use_context: ToolUseContext,
     pub query_source: QuerySource,
     pub stop_hook_active: Option<bool>,
-    /// Optional actor event channel for live stop-hook progress. Maps to CC
-    /// `executeStopHooks(...)` progress messages consumed by REPL spinnerSuffix.
+    /// Where `handleStopHooks` yields: the progress the REPL spinner reads
+    /// (`StopHookProgress`) and every message (`Message`), in CC's order.
+    /// `None` drops the yields, which only tests do.
     pub event_tx: Option<super::QueryEventSender>,
 }
 
@@ -151,8 +158,10 @@ fn stop_hooks_config(tool_use_context: &ToolUseContext) -> RegisteredHooks {
     crate::services::hooks::load_hooks_config_with_session_hooks(&session_id)
 }
 
+/// `Err(())` when a yield finds the consumer gone (CC: the generator was
+/// returned at that `yield`), the convention of query.rs's own yields.
 #[cfg(not(test))]
-pub async fn handle_stop_hooks(params: StopHookParams) -> StopHookResult {
+pub async fn handle_stop_hooks(params: StopHookParams) -> Result<StopHookResult, ()> {
     let cache_safe_params = maybe_save_cache_safe_params(&params);
     let prompt_suggestion_env_disabled = crate::utils::env_utils::is_env_defined_falsy(
         crate::utils::process_env::var("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION").as_deref(),
@@ -178,7 +187,7 @@ pub async fn handle_stop_hooks(params: StopHookParams) -> StopHookResult {
     // at all here (`getMatchingHooks` simply yields nothing), so a check against
     // the unmerged one would skip a session-only hook before it could run.
     if config.is_empty() {
-        return StopHookResult::default();
+        return Ok(StopHookResult::default());
     }
 
     handle_stop_hooks_with_config(params, &config, Vec::new()).await
@@ -186,9 +195,10 @@ pub async fn handle_stop_hooks(params: StopHookParams) -> StopHookResult {
 
 /// Tests keep `handle_stop_hooks(...)` side-effect free so unit tests never run
 /// user-configured shell hooks from a developer's real settings. Direct hook
-/// execution parity is covered by `handle_stop_hooks_with_config(...)` tests.
+/// execution parity is covered by `handle_stop_hooks_with_config(...)` tests;
+/// this seam feeds queued results through the same consumer.
 #[cfg(test)]
-pub async fn handle_stop_hooks(params: StopHookParams) -> StopHookResult {
+pub async fn handle_stop_hooks(params: StopHookParams) -> Result<StopHookResult, ()> {
     let _ = maybe_save_cache_safe_params(&params);
     if let Some(test_id) = params.system_context.get("__test_stop_hook_id") {
         TEST_STOP_HOOK_ACTIVE_SEEN
@@ -208,22 +218,32 @@ pub async fn handle_stop_hooks(params: StopHookParams) -> StopHookResult {
                 .get_mut(test_id)
                 .and_then(|queue| queue.pop_front())
         });
-    results
-        .map(stop_hook_result_from_hook_results)
-        .unwrap_or_default()
+    match results {
+        Some((announced, results)) => {
+            yield_stop_hook_results(
+                &announced,
+                results,
+                &params.tool_use_context,
+                params.event_tx.as_ref(),
+            )
+            .await
+        }
+        None => Ok(StopHookResult::default()),
+    }
 }
 
 /// Execute Stop hooks with an already-resolved hooks config.
 /// Maps to the `executeStopHooks(...)` consumption inside CC
-/// `query/stopHooks.ts`.
+/// `query/stopHooks.ts:172-330`.
 pub async fn handle_stop_hooks_with_config(
     params: StopHookParams,
     config: &RegisteredHooks,
     base_env: Vec<(String, String)>,
-) -> StopHookResult {
+) -> Result<StopHookResult, ()> {
     // Cache-safe params are saved by the public `handle_stop_hooks` owner.
     // This extracted executor must not duplicate the full-history snapshot.
-    let last_assistant_message = last_assistant_message_text(&params.assistant_messages);
+    let last_assistant_message =
+        last_assistant_message_text(&params.messages_for_query, &params.assistant_messages);
     let abort_controller = params.tool_use_context.abort_controller.clone();
     let event_tx = params.event_tx.clone();
     // CC `executeStopHooks(permissionMode, …, stopHookActive ?? false, …)`
@@ -234,27 +254,40 @@ pub async fn handle_stop_hooks_with_config(
     )
     .to_string();
     let stop_hook_active = params.stop_hook_active.unwrap_or(false);
-    // Maps to: CC `query/stopHooks.ts:200-256` — the consumer of the ONE
-    // `executeStopHooks` generator, which forwards the progress messages
-    // `executeHooks` yields (`utils/hooks.ts:2094-2116`) to the transcript.
+    // Maps to: CC `query/stopHooks.ts:200-216` — the consumer of the ONE
+    // `executeStopHooks` generator forwards the progress messages
+    // `executeHooks` yields (`utils/hooks.ts:2094-2116`) and reads each one's
+    // `toolUseID` and `command` for the summary. The sink does both: it hands
+    // the progress to the REPL spinner and keeps the announcements.
     // Old shape: a second, progress-emitting copy of the executor loop lived
     // here, which is how it drifted from `lifecycle::execute_event` in three
     // places — a null `tool_use_id` there, no abort check there, no progress
     // here — while CC has exactly one Stop executor.
-    let progress_sink: Option<Box<crate::services::hooks::lifecycle::HookProgressSink>> =
-        event_tx.clone().map(|event_tx| {
-            Box::new(move |progress| {
-                let event_tx = event_tx.clone();
-                Box::pin(async move {
-                    event_tx
+    let announced = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progress_sink: Box<crate::services::hooks::lifecycle::HookProgressSink> = {
+        let announced = announced.clone();
+        let event_tx = event_tx.clone();
+        Box::new(move |progress: HookProgress| {
+            if matches!(progress, HookProgress::Started { .. }) {
+                announced
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(progress.clone());
+            }
+            let event_tx = event_tx.clone();
+            Box::pin(async move {
+                match event_tx {
+                    Some(event_tx) => event_tx
                         .send(super::QueryEvent::StopHookProgress(
                             stop_hook_progress_event(progress),
                         ))
                         .await
-                        .is_ok()
-                }) as futures::future::BoxFuture<'static, bool>
-            }) as Box<crate::services::hooks::lifecycle::HookProgressSink>
-        });
+                        .is_ok(),
+                    None => true,
+                }
+            }) as futures::future::BoxFuture<'static, bool>
+        })
+    };
     let results = crate::services::hooks::lifecycle::execute_stop_hooks(
         config,
         Some(permission_mode.as_str()),
@@ -264,33 +297,286 @@ pub async fn handle_stop_hooks_with_config(
         // CC `executeStopHooks(permissionMode, toolUseContext.abortController
         // .signal, …)` (`query/stopHooks.ts:180-189`).
         Some(&abort_controller),
-        progress_sink.as_deref(),
+        Some(&*progress_sink),
         params.tool_use_context.agent_id.as_deref(),
         params.tool_use_context.agent_type.as_deref(),
     )
     .await;
-    let mut result = stop_hook_result_from_hook_results(results);
-    // Maps to: CC `query/stopHooks.ts:283-294` — an abort observed while Stop
-    // hooks run yields the interruption marker and returns
-    // `{ blockingErrors: [], preventContinuation: true }`. Note there is NO
-    // `reason !== 'interrupt'` guard here, unlike query.ts's two sites.
-    //
-    // Dropping the blocking errors is the point: a blocked turn would feed
-    // them back to the model and continue, which is exactly what the user
-    // just interrupted. `preventContinuation` makes query return
-    // `stop_hook_prevented` instead.
-    if abort_controller.is_aborted() {
-        result.blocking_model_messages.clear();
-        result.prevent_continuation = true;
-        if let Some(event_tx) = event_tx {
-            let _ = event_tx
-                .send(super::QueryEvent::Message(Message::User(
-                    crate::utils::messages::create_user_interruption_message(false),
-                )))
-                .await;
+    let announced = std::mem::take(
+        &mut *announced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    yield_stop_hook_results(
+        &announced,
+        results,
+        &params.tool_use_context,
+        event_tx.as_ref(),
+    )
+    .await
+}
+
+/// CC's `yield`: one message out to the query's consumer.
+async fn yield_message(
+    event_tx: Option<&super::QueryEventSender>,
+    message: Message,
+) -> Result<(), ()> {
+    match event_tx {
+        Some(event_tx) => event_tx
+            .send(super::QueryEvent::Message(message))
+            .await
+            .map_err(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// The `for await (const result of generator)` loop of `handleStopHooks` and
+/// what follows it, up to the teammate branch.
+///
+/// Maps to: CC `query/stopHooks.ts:191-330`. `announced` is the batch's
+/// progress (`Started`, one per hook, yielded before any hook runs);
+/// `results` is what `executeHooks` yields once each hook settles.
+///
+/// Seam: the port's executor hands the batch over once it has settled, so
+/// CC's abort check after every yield (`:283-294`) can only run once, after
+/// the last one — and only if there was one, as in CC. An abort while a hook
+/// runs still drops the blocking errors, yields the interruption and skips
+/// the summary; the hooks that settled before it are all delivered, as in
+/// CC, and so is everything the aborted hook yielded (CC stops after its
+/// first value).
+///
+/// Seam: the teammate branch (`:331-450`, TaskCompleted and TeammateIdle
+/// hooks after a passing Stop) is not ported; its executors still run their
+/// own loops (docs/SESSION_START_HOOKS_CENSUS.md §2, hook executor series).
+/// The `catch` (`:451-471`) has nothing to catch: the executor returns
+/// results rather than throwing.
+async fn yield_stop_hook_results(
+    announced: &[HookProgress],
+    results: Vec<AggregatedHookResult>,
+    tool_use_context: &ToolUseContext,
+    event_tx: Option<&super::QueryEventSender>,
+) -> Result<StopHookResult, ()> {
+    use crate::utils::string_utils::JsTrim;
+
+    let mut blocking_errors = Vec::new();
+    let mut stop_hook_tool_use_id = String::new();
+    let mut hook_count = 0usize;
+    let mut prevented_continuation = false;
+    let mut stop_reason = String::new();
+    let mut has_output = false;
+    let mut hook_errors = Vec::new();
+    let mut hook_infos: Vec<StopHookInfo> = Vec::new();
+    let yielded_anything = !announced.is_empty() || !results.is_empty();
+
+    // `:204-216`: track toolUseID from progress messages and count hooks.
+    for progress in announced {
+        if let HookProgress::Started {
+            tool_use_id,
+            command,
+            ..
+        } = progress
+        {
+            if tool_use_id.is_empty() {
+                continue;
+            }
+            stop_hook_tool_use_id = tool_use_id.clone();
+            hook_count += 1;
+            // `promptText` is a prompt hook's; the lifecycle executor runs
+            // command and callback hooks.
+            if !command.is_empty() {
+                hook_infos.push(StopHookInfo {
+                    command: Some(command.clone()),
+                    prompt_text: None,
+                    duration_ms: None,
+                    output: None,
+                    error: None,
+                    prevented_continuation: false,
+                });
+            }
         }
     }
-    result
+
+    let stop_event = |hook_event: &str| hook_event == "Stop" || hook_event == "SubagentStop";
+    for result in results {
+        if let Some(message) = result.message {
+            // `:217-255`: errors and output from the Stop/SubagentStop
+            // attachments.
+            match &message.attachment {
+                Attachment::HookNonBlockingError {
+                    hook_event,
+                    stderr,
+                    exit_code,
+                    ..
+                } if stop_event(hook_event) => {
+                    hook_errors.push(if stderr.is_empty() {
+                        format!("Exit code {exit_code}")
+                    } else {
+                        stderr.clone()
+                    });
+                    // Non-blocking errors always have output.
+                    has_output = true;
+                }
+                Attachment::HookErrorDuringExecution {
+                    hook_event,
+                    content,
+                    ..
+                } if stop_event(hook_event) => {
+                    hook_errors.push(content.clone());
+                    has_output = true;
+                }
+                Attachment::HookSuccess {
+                    hook_event,
+                    stdout,
+                    stderr,
+                    ..
+                } if stop_event(hook_event) => {
+                    if stdout
+                        .as_deref()
+                        .is_some_and(|stdout| !stdout.js_trim().is_empty())
+                        || stderr
+                            .as_deref()
+                            .is_some_and(|stderr| !stderr.js_trim().is_empty())
+                    {
+                        has_output = true;
+                    }
+                }
+                _ => {}
+            }
+            // Per-hook duration: hooks run in parallel, so match by command
+            // and the first entry without one (`:240-254`).
+            if let Attachment::HookSuccess {
+                hook_event,
+                command: Some(command),
+                duration_ms,
+                ..
+            }
+            | Attachment::HookNonBlockingError {
+                hook_event,
+                command: Some(command),
+                duration_ms,
+                ..
+            }
+            | Attachment::HookErrorDuringExecution {
+                hook_event,
+                command: Some(command),
+                duration_ms,
+                ..
+            }
+            | Attachment::HookCancelled {
+                hook_event,
+                command: Some(command),
+                duration_ms,
+                ..
+            } = &message.attachment
+                && stop_event(hook_event)
+                && let Some(info) = hook_infos.iter_mut().find(|info| {
+                    info.command.as_deref() == Some(command.as_str()) && info.duration_ms.is_none()
+                })
+            {
+                info.duration_ms = *duration_ms;
+            }
+            yield_message(event_tx, Message::Attachment(message)).await?;
+        }
+        if let Some(blocking_error) = result.blocking_error {
+            // `isMeta`: hidden from the UI, shown in the summary instead.
+            let user_message =
+                Message::User(crate::utils::messages::create_user_message_with_meta(
+                    crate::services::hooks::get_stop_hook_message(&blocking_error),
+                    true,
+                ));
+            blocking_errors.push(user_message.clone());
+            yield_message(event_tx, user_message).await?;
+            has_output = true;
+            // Add to hookErrors so it appears in the summary.
+            hook_errors.push(blocking_error.blocking_error);
+        }
+        // `:268-281`: the hook wants to prevent continuation.
+        if result.prevent_continuation {
+            prevented_continuation = true;
+            stop_reason = result
+                .stop_reason
+                .filter(|stop_reason| !stop_reason.is_empty())
+                .unwrap_or_else(|| "Stop hook prevented continuation".to_string());
+            yield_message(
+                event_tx,
+                Message::Attachment(AttachmentMessage::new(
+                    Attachment::HookStoppedContinuation {
+                        message: stop_reason.clone(),
+                        hook_name: "Stop".to_string(),
+                        tool_use_id: stop_hook_tool_use_id.clone(),
+                        hook_event: "Stop".to_string(),
+                    },
+                )),
+            )
+            .await?;
+        }
+    }
+
+    // `:283-294`: aborted during hook execution. No `reason !== 'interrupt'`
+    // guard here, unlike query.ts's two sites. Dropping the blocking errors is
+    // the point: feeding them back would continue exactly the turn the user
+    // just interrupted; `preventContinuation` makes query return
+    // `stop_hook_prevented` instead.
+    if yielded_anything && tool_use_context.abort_controller.is_aborted() {
+        yield_message(
+            event_tx,
+            Message::User(crate::utils::messages::create_user_interruption_message(
+                false,
+            )),
+        )
+        .await?;
+        return Ok(StopHookResult {
+            blocking_errors: Vec::new(),
+            prevent_continuation: true,
+        });
+    }
+
+    // `:297-322`: the summary if hooks ran, and the error notification.
+    if hook_count > 0 {
+        let has_errors = !hook_errors.is_empty();
+        yield_message(
+            event_tx,
+            Message::System(SystemMessage::StopHookSummary {
+                base: SystemBase::new(),
+                hook_count,
+                hook_infos,
+                hook_errors,
+                prevented_continuation,
+                stop_reason: Some(stop_reason),
+                has_output,
+                level: SystemMessageLevel::Suggestion,
+                tool_use_id: Some(stop_hook_tool_use_id),
+                hook_label: None,
+                total_duration_ms: None,
+            }),
+        )
+        .await?;
+
+        // Shown in verbose/transcript mode via ctrl+o.
+        if has_errors && let Some(add_notification) = &tool_use_context.add_notification.0 {
+            let expand_shortcut = crate::keybindings::shortcut_format::get_shortcut_display(
+                "app:toggleTranscript",
+                &crate::keybindings::types::ContextName::Global,
+                "ctrl+o",
+            );
+            add_notification(crate::context::notifications::Notification::text(
+                "stop-hook-error",
+                format!("Stop hook error occurred \u{00b7} {expand_shortcut} to see"),
+                crate::context::notifications::NotificationPriority::Immediate,
+            ));
+        }
+    }
+
+    if prevented_continuation {
+        return Ok(StopHookResult {
+            blocking_errors: Vec::new(),
+            prevent_continuation: true,
+        });
+    }
+    Ok(StopHookResult {
+        blocking_errors,
+        prevent_continuation: false,
+    })
 }
 
 /// Project the executor's progress onto the REPL spinner's event.
@@ -330,241 +616,473 @@ fn stop_hook_progress_event(
     }
 }
 
-fn last_assistant_message_text(assistant_messages: &[AssistantMessage]) -> Option<String> {
-    assistant_messages.iter().rev().find_map(|message| {
-        let text = message
-            .content
+/// The Stop input's `last_assistant_message`.
+///
+/// Maps to: CC `executeStopHooks` (`utils/hooks.ts:3659-3667`) over the
+/// `[...messagesForQuery, ...assistantMessages]` this consumer passes it
+/// (`query/stopHooks.ts:187`): `getLastAssistantMessage` (`findLast`, so the
+/// last per-block assistant message), then `extractTextContent(content, '\n')
+/// .trim() || undefined` — its text blocks only. CC computes it inside the
+/// executor; the port's executor takes the text, so it is computed here over
+/// the two halves without building the concatenation.
+///
+/// Old shape: it walked back past an assistant message with no text to an
+/// earlier one, counted thinking and advisor text, and did not trim.
+fn last_assistant_message_text(
+    messages_for_query: &[Message],
+    assistant_messages: &[AssistantMessage],
+) -> Option<String> {
+    use crate::utils::string_utils::JsTrim;
+    let last = assistant_messages.last().or_else(|| {
+        messages_for_query
             .iter()
-            .filter_map(|content| match content {
-                AssistantContent::Text(text) => Some(text.as_str()),
-                AssistantContent::Thinking { text, .. } => Some(text.as_str()),
-                AssistantContent::Advisor { content, .. } => content.text(),
-                AssistantContent::RedactedThinking { .. }
-                | AssistantContent::ToolUse(_)
-                | AssistantContent::ServerToolUse(_)
-                | AssistantContent::WebSearchToolResult { .. }
-                | AssistantContent::MessageIdentity(_) => None,
+            .rev()
+            .find_map(|message| match message {
+                Message::Assistant(assistant) => Some(assistant),
+                _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.trim().is_empty() {
-            None
-        } else {
-            Some(text)
-        }
-    })
-}
-
-/// Maps to the result normalization inside CC `query/stopHooks.ts` after
-/// `executeStopHooks(...)` yields hook results. This helper is side-effect free:
-/// shell hook execution remains in `services/hooks/*`, while this query seam
-/// owns conversion into transcript and typed continuation messages.
-pub fn stop_hook_result_from_hook_results(
-    results: Vec<crate::services::hooks::HookResult>,
-) -> StopHookResult {
-    let mut output = StopHookResult::default();
-    let mut hook_infos = Vec::new();
-    let mut hook_errors = Vec::new();
-    let mut has_output = false;
-    let mut total_duration_ms = 0u64;
-    let mut stop_reason = None;
-
-    for result in results {
-        if result
-            .stdout
-            .as_deref()
-            .is_some_and(|stdout| !stdout.trim().is_empty())
-            || result
-                .stderr
-                .as_deref()
-                .is_some_and(|stderr| !stderr.trim().is_empty())
-        {
-            has_output = true;
-        }
-        if let Some(duration_ms) = result.duration_ms {
-            total_duration_ms = total_duration_ms.saturating_add(duration_ms);
-        }
-        if result.command.is_some() {
-            hook_infos.push(StopHookInfo {
-                command: result.command.clone(),
-                prompt_text: None,
-                duration_ms: result.duration_ms,
-                output: result
-                    .stdout
-                    .as_ref()
-                    .filter(|stdout| !stdout.trim().is_empty())
-                    .cloned(),
-                error: result
-                    .stderr
-                    .as_ref()
-                    .filter(|stderr| !stderr.trim().is_empty())
-                    .cloned(),
-                prevented_continuation: result.prevent_continuation,
-            });
-        }
-        // CC `stopHooks.ts:224-229`: a non-blocking error's attachment text,
-        // or its exit code, joins the summary's errors and counts as output.
-        if let Some(crate::types::message::Attachment::HookNonBlockingError {
-            stderr,
-            exit_code,
-            ..
-        }) = result.message.as_ref().map(|message| &message.attachment)
-        {
-            hook_errors.push(if stderr.is_empty() {
-                format!("Exit code {exit_code}")
-            } else {
-                stderr.clone()
-            });
-            has_output = true;
-        }
-        if let Some(message) = result.system_message {
-            has_output = true;
-            // A fresh id per row, as CC's attachment messages have: a fixed
-            // one made the next Stop's row replace this one in history.
-            output.messages.push(RenderableMessage::system(
-                uuid::Uuid::new_v4().to_string(),
-                message,
-            ));
-        }
-        if let Some(blocking_error) = result.blocking_error {
-            let model_feedback = crate::services::hooks::get_stop_hook_message(&blocking_error);
-            let raw_feedback = blocking_error.blocking_error;
-            // The raw text reaches the UI through the summary's `hookErrors`,
-            // exactly like CC (:266).
-            hook_errors.push(raw_feedback);
-            has_output = true;
-            output.blocking_model_messages.push(Message::User(
-                crate::types::message::UserMessage {
-                    uuid: uuid::Uuid::new_v4().to_string(),
-                    timestamp: chrono::Utc::now(),
-                    // CC `createUserMessage({ …, isMeta: true })` — the model
-                    // reads it, `shouldShowUserMessage` hides it.
-                    content: vec![crate::types::message::UserContent::MetaText(model_feedback)],
-                    is_compact_summary: false,
-                    plan_content: None,
-                    image_paste_ids: None,
-                    is_visible_in_transcript_only: false,
-                    mcp_meta: None,
-                    source_tool_assistant_uuid: None,
-                    permission_mode: None,
-                    origin: None,
-                    summarize_metadata: None,
-                },
-            ));
-        }
-        if result.prevent_continuation {
-            output.prevent_continuation = true;
-            stop_reason = result
-                .stop_reason
-                .or_else(|| Some("Stop hook prevented continuation".to_string()));
-        }
-    }
-
-    if !hook_infos.is_empty() {
-        // Maps to: CC `createStopHookSummaryMessage(...)`
-        // (utils/messages.ts:4398-4426); level 'info' like the query-loop
-        // caller. `uuid: randomUUID()` (`:4421`); a fixed id made a later
-        // Stop's summary replace this one in place.
-        let uuid = uuid::Uuid::new_v4().to_string();
-        output.messages.push(RenderableMessage {
-            uuid: uuid.clone(),
-            kind: RenderableMessageKind::System(SystemMessage::StopHookSummary {
-                base: crate::types::message::SystemBase::with_uuid(&uuid),
-                hook_label: Some("Stop".to_string()),
-                hook_count: hook_infos.len(),
-                hook_infos,
-                hook_errors,
-                prevented_continuation: output.prevent_continuation,
-                stop_reason,
-                has_output,
-                level: crate::types::message::SystemMessageLevel::Info,
-                tool_use_id: None,
-                total_duration_ms: Some(total_duration_ms),
-            }),
-        });
-    }
-
-    output
+    })?;
+    let text = last
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            AssistantContent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.js_trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::QueryEvent;
     use crate::services::hooks::{HooksConfig, test_support::registered_config};
     use crate::utils::test_env::TEST_ENV_LOCK;
 
-    #[test]
-    fn stop_hook_result_from_hook_results_keeps_nonblocking_messages_out_of_continuation() {
-        let result = stop_hook_result_from_hook_results(vec![crate::services::hooks::HookResult {
-            system_message: Some("Stop hook note".to_string()),
-            ..Default::default()
-        }]);
-
-        assert_eq!(result.messages.len(), 1);
-        assert!(result.blocking_model_messages.is_empty());
-        assert!(!result.prevent_continuation);
+    fn drain(event_rx: &async_channel::Receiver<QueryEvent>) -> Vec<QueryEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
+        events
     }
 
-    #[test]
-    fn stop_hook_result_from_hook_results_maps_blocking_errors_to_continuation_messages() {
-        let result = stop_hook_result_from_hook_results(vec![crate::services::hooks::HookResult {
-            blocking_error: Some(crate::services::hooks::HookBlockingError {
-                blocking_error: "Stop hook blocked continuation".to_string(),
-                command: "echo block".to_string(),
-            }),
-            ..Default::default()
-        }]);
+    /// The messages `handleStopHooks` yielded, in order.
+    fn yielded(events: &[QueryEvent]) -> Vec<&Message> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueryEvent::Message(message) => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
 
-        assert_eq!(result.blocking_model_messages.len(), 1);
-        assert!(matches!(
-            &result.blocking_model_messages[0],
-            Message::User(user) if user.content.iter().any(|content| matches!(
-                content,
-                // CC marks it `isMeta` so the render list hides it.
-                crate::types::message::UserContent::MetaText(text)
-                    if text == "Stop hook feedback:\nStop hook blocked continuation"
-            ))
-        ));
+    /// The summary's fields, when one was yielded.
+    struct Summary {
+        hook_count: usize,
+        hook_infos: Vec<StopHookInfo>,
+        hook_errors: Vec<String>,
+        prevented_continuation: bool,
+        stop_reason: Option<String>,
+        has_output: bool,
+        level: SystemMessageLevel,
+        tool_use_id: Option<String>,
+        hook_label: Option<String>,
+        total_duration_ms: Option<u64>,
+    }
+
+    fn summary(messages: &[&Message]) -> Option<Summary> {
+        messages.iter().find_map(|message| match message {
+            Message::System(SystemMessage::StopHookSummary {
+                hook_count,
+                hook_infos,
+                hook_errors,
+                prevented_continuation,
+                stop_reason,
+                has_output,
+                level,
+                tool_use_id,
+                hook_label,
+                total_duration_ms,
+                ..
+            }) => Some(Summary {
+                hook_count: *hook_count,
+                hook_infos: hook_infos.clone(),
+                hook_errors: hook_errors.clone(),
+                prevented_continuation: *prevented_continuation,
+                stop_reason: stop_reason.clone(),
+                has_output: *has_output,
+                level: *level,
+                tool_use_id: tool_use_id.clone(),
+                hook_label: hook_label.clone(),
+                total_duration_ms: *total_duration_ms,
+            }),
+            _ => None,
+        })
+    }
+
+    fn stop_config(hooks: serde_json::Value) -> RegisteredHooks {
+        let config: HooksConfig = serde_json::from_value(serde_json::json!({
+            "Stop": [{ "matcher": "*", "hooks": hooks }]
+        }))
+        .unwrap();
+        registered_config(&config)
+    }
+
+    fn meta_text(message: &Message) -> Option<&str> {
+        match message {
+            Message::User(user) => user.content.iter().find_map(|content| match content {
+                crate::types::message::UserContent::MetaText(text) => Some(text.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        }
     }
 
     /// CC yields ONE message per blocking hook (stopHooks.ts:257-263): an
-    /// `isMeta` user message the model reads and the UI hides, because the
-    /// text is already shown by the summary's `hookErrors`. Emitting a visible
-    /// row alongside it printed the same error twice.
-    #[test]
-    fn blocking_error_yields_one_model_message_hidden_from_the_render_list() {
-        let result = stop_hook_result_from_hook_results(vec![crate::services::hooks::HookResult {
-            command: Some("echo block".to_string()),
-            blocking_error: Some(crate::services::hooks::HookBlockingError {
-                blocking_error: "Stop hook blocked continuation".to_string(),
-                command: "echo block".to_string(),
-            }),
-            ..Default::default()
-        }]);
+    /// `isMeta` user message it also returns in `blockingErrors`, which the
+    /// model reads and the UI hides, because the text is already shown by the
+    /// summary's `hookErrors`.
+    #[tokio::test]
+    async fn a_blocking_error_is_yielded_once_and_returned_like_official() {
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let event_tx = super::super::QueryEventSender::from(event_tx);
 
-        assert_eq!(result.blocking_model_messages.len(), 1);
-        let rows = crate::utils::messages::normalize_messages(&result.blocking_model_messages);
+        let result = yield_stop_hook_results(
+            &[],
+            vec![AggregatedHookResult {
+                blocking_error: Some(crate::services::hooks::HookBlockingError {
+                    blocking_error: "Stop hook blocked continuation".to_string(),
+                    command: "echo block".to_string(),
+                }),
+                ..Default::default()
+            }],
+            &ToolUseContext::default(),
+            Some(&event_tx),
+        )
+        .await
+        .unwrap();
+
+        assert!(!result.prevent_continuation);
+        assert_eq!(result.blocking_errors.len(), 1);
+        assert_eq!(
+            meta_text(&result.blocking_errors[0]),
+            Some("Stop hook feedback:\nStop hook blocked continuation")
+        );
+        let events = drain(&event_rx);
+        assert_eq!(
+            yielded(&events),
+            vec![&result.blocking_errors[0]],
+            "the returned message is the one yielded, and no summary without progress"
+        );
+
+        let rows = crate::utils::messages::normalize_messages(&result.blocking_errors);
         assert_eq!(rows.len(), 1, "the message still enters the transcript");
         let visible = crate::components::messages_list::filter_non_rendering_messages(rows, false);
         assert!(
             visible.is_empty(),
             "shouldShowUserMessage drops the isMeta blocking feedback"
         );
+    }
 
-        // The raw text is what the summary surfaces instead.
-        let summary_errors = result
-            .messages
+    /// CC `stopHooks.ts:204-255, 297-307`: the count, the commands and the
+    /// toolUseID come from the progress, the durations and output from the
+    /// attachments, and the summary is `'suggestion'` with no hookLabel and no
+    /// total duration — so it renders unlabeled, and only on errors.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn the_summary_comes_from_the_progress_and_the_attachments_like_official() {
+        let config = stop_config(serde_json::json!([
+            { "command": "printf first", "timeout": 5, "statusMessage": "Cleaning up" },
+            { "command": "printf second", "timeout": 5 }
+        ]));
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut params = stop_hook_params_for_tests();
+        params.event_tx = Some(event_tx.into());
+
+        let result = handle_stop_hooks_with_config(params, &config, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(result, StopHookResult::default());
+
+        let events = drain(&event_rx);
+        let started_id = events
             .iter()
-            .find_map(|message| match &message.kind {
-                RenderableMessageKind::System(SystemMessage::StopHookSummary {
-                    hook_errors,
+            .find_map(|event| match event {
+                QueryEvent::StopHookProgress(super::super::StopHookProgressEvent::Started {
+                    tool_use_id,
                     ..
-                }) => Some(hook_errors.clone()),
+                }) => Some(tool_use_id.clone()),
                 _ => None,
-            });
+            })
+            .expect("progress");
+        let messages = yielded(&events);
+        assert_eq!(messages.len(), 3, "two attachments, then the summary");
+        for message in &messages[..2] {
+            assert!(matches!(
+                message,
+                Message::Attachment(attachment) if matches!(
+                    &attachment.attachment,
+                    Attachment::HookSuccess { hook_event, tool_use_id, .. }
+                        if hook_event == "Stop" && *tool_use_id == started_id
+                )
+            ));
+        }
+        assert!(matches!(
+            messages[2],
+            Message::System(SystemMessage::StopHookSummary { .. })
+        ));
+
+        let summary = summary(&messages).unwrap();
+        assert_eq!(summary.hook_count, 2);
+        let commands = summary
+            .hook_infos
+            .iter()
+            .map(|info| info.command.as_deref())
+            .collect::<Vec<_>>();
+        // `getHookDisplayText`: the status message when there is one.
+        assert_eq!(commands, [Some("Cleaning up"), Some("printf second")]);
+        assert!(
+            summary
+                .hook_infos
+                .iter()
+                .all(|info| info.duration_ms.is_some())
+        );
+        assert!(summary.hook_errors.is_empty());
+        assert!(!summary.prevented_continuation);
+        assert_eq!(summary.stop_reason.as_deref(), Some(""));
+        assert!(summary.has_output, "a hook printed to stdout");
+        assert_eq!(summary.level, SystemMessageLevel::Suggestion);
+        assert_eq!(summary.tool_use_id.as_deref(), Some(started_id.as_str()));
+        assert_eq!(summary.hook_label, None);
+        assert_eq!(summary.total_duration_ms, None);
+    }
+
+    /// A yield that finds the consumer gone ends the run with `Err`, which
+    /// query.rs turns into `aborted_streaming` (CC: the generator is returned
+    /// at that `yield`). The executor stops at the first undelivered progress,
+    /// so the hook never starts.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_gone_consumer_ends_the_stop_hooks_with_err() {
+        let marker =
+            std::env::temp_dir().join(format!("cometix-stop-hook-gone-{}", uuid::Uuid::new_v4()));
+        let config = stop_config(serde_json::json!([{
+            "command": format!("touch '{}'", marker.display()),
+            "timeout": 5
+        }]));
+        let (event_tx, event_rx) = async_channel::unbounded();
+        drop(event_rx);
+        let mut params = stop_hook_params_for_tests();
+        params.event_tx = Some(event_tx.into());
+
+        let result = handle_stop_hooks_with_config(params, &config, Vec::new()).await;
+
+        assert_eq!(result, Err(()));
+        assert!(!marker.exists(), "the hook must not have run");
+    }
+
+    /// CC `hooks.ts:3659-3667`: the last assistant message (per block), its
+    /// text blocks joined by `\n`, JS-trimmed, absent when empty.
+    #[test]
+    fn last_assistant_message_follows_official_extraction() {
+        let assistant = |content: Vec<AssistantContent>| AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content,
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+        let text = |text: &str| AssistantContent::Text(text.to_string());
+        let thinking = AssistantContent::Thinking {
+            text: "pondering".to_string(),
+            signature: String::new(),
+        };
+
         assert_eq!(
-            summary_errors,
-            Some(vec!["Stop hook blocked continuation".to_string()])
+            last_assistant_message_text(&[], &[assistant(vec![text("\n\nDone.\n")])]).as_deref(),
+            Some("Done.")
+        );
+        assert_eq!(
+            last_assistant_message_text(
+                &[],
+                &[assistant(vec![text("a"), thinking.clone(), text("b")])]
+            )
+            .as_deref(),
+            Some("a\nb")
+        );
+        // The last message decides; an earlier one's text is not used.
+        assert_eq!(
+            last_assistant_message_text(
+                &[],
+                &[assistant(vec![text("earlier")]), assistant(vec![thinking])]
+            ),
+            None
+        );
+        // No assistant message this iteration: the history's last one.
+        assert_eq!(
+            last_assistant_message_text(
+                &[Message::Assistant(assistant(vec![text("from history")]))],
+                &[]
+            )
+            .as_deref(),
+            Some("from history")
+        );
+        assert_eq!(
+            last_assistant_message_text(&[], &[assistant(vec![text("  ")])]),
+            None
+        );
+    }
+
+    /// No matched hook, nothing yielded: `hookCount` stays 0, so no summary.
+    #[tokio::test]
+    async fn no_matching_stop_hook_yields_nothing() {
+        let config: HooksConfig = serde_json::from_value(serde_json::json!({
+            "SessionStart": [{ "matcher": "*", "hooks": [{ "command": "true", "timeout": 5 }] }]
+        }))
+        .unwrap();
+        let config = registered_config(&config);
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut params = stop_hook_params_for_tests();
+        params.event_tx = Some(event_tx.into());
+
+        let result = handle_stop_hooks_with_config(params, &config, Vec::new())
+            .await
+            .unwrap();
+
+        assert_eq!(result, StopHookResult::default());
+        assert!(drain(&event_rx).is_empty());
+    }
+
+    /// A Stop hook's JSON `systemMessage` is a `hook_system_message` attachment
+    /// (`hooks.ts:2769-2780`), rendered "Stop says: …"; it used to be a bare
+    /// system row.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_stop_hooks_system_message_is_an_attachment_like_official() {
+        let config = stop_config(serde_json::json!([{
+            "command": "printf '%s' '{\"systemMessage\":\"Remember the changelog\"}'",
+            "timeout": 5
+        }]));
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut params = stop_hook_params_for_tests();
+        params.event_tx = Some(event_tx.into());
+
+        handle_stop_hooks_with_config(params, &config, Vec::new())
+            .await
+            .unwrap();
+
+        let events = drain(&event_rx);
+        assert!(yielded(&events).iter().any(|message| matches!(
+            message,
+            Message::Attachment(attachment) if matches!(
+                &attachment.attachment,
+                Attachment::HookSystemMessage { content, hook_name, hook_event, .. }
+                    if content == "Remember the changelog" && hook_name == "Stop" && hook_event == "Stop"
+            )
+        )));
+    }
+
+    /// CC `stopHooks.ts:268-281, 324-326`: a hook that stops continuation
+    /// yields `hook_stopped_continuation` (hookName `'Stop'`, the batch's
+    /// toolUseID), and the result drops the blocking errors — but another
+    /// hook's feedback was already yielded into the conversation, as in CC.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_stopping_hook_drops_the_blocking_errors_but_not_their_messages_like_official() {
+        let config = stop_config(serde_json::json!([
+            {
+                "command": "printf '%s' '{\"continue\":false,\"stopReason\":\"Out of budget\"}'",
+                "timeout": 5
+            },
+            { "command": "printf 'more tests' >&2; exit 2", "timeout": 5 }
+        ]));
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut params = stop_hook_params_for_tests();
+        params.event_tx = Some(event_tx.into());
+
+        let result = handle_stop_hooks_with_config(params, &config, Vec::new())
+            .await
+            .unwrap();
+
+        assert!(result.prevent_continuation);
+        assert!(result.blocking_errors.is_empty());
+        let events = drain(&event_rx);
+        let messages = yielded(&events);
+        let summary = summary(&messages).unwrap();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            Message::Attachment(attachment) if matches!(
+                &attachment.attachment,
+                Attachment::HookStoppedContinuation { message, hook_name, hook_event, tool_use_id }
+                    if message == "Out of budget"
+                        && hook_name == "Stop"
+                        && hook_event == "Stop"
+                        && summary.tool_use_id.as_deref() == Some(tool_use_id.as_str())
+            )
+        )));
+        assert!(messages.iter().any(|message| meta_text(message)
+            == Some("Stop hook feedback:\n[printf 'more tests' >&2; exit 2]: more tests")));
+        assert!(summary.prevented_continuation);
+        assert_eq!(summary.stop_reason.as_deref(), Some("Out of budget"));
+        assert_eq!(
+            summary.hook_errors,
+            ["[printf 'more tests' >&2; exit 2]: more tests"]
+        );
+    }
+
+    /// CC `stopHooks.ts:309-321`: hook errors raise the `stop-hook-error`
+    /// notification; a clean run does not.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn hook_errors_raise_the_stop_hook_error_notification_like_official() {
+        let notifications = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let context = {
+            let notifications = notifications.clone();
+            let mut context = ToolUseContext::default();
+            context.add_notification = crate::tool::AddNotification(Some(std::sync::Arc::new(
+                move |notification: crate::context::notifications::Notification| {
+                    notifications.lock().unwrap().push(notification);
+                },
+            )));
+            context
+        };
+
+        let mut params = stop_hook_params_for_tests();
+        params.tool_use_context = context.clone();
+        handle_stop_hooks_with_config(
+            params,
+            &stop_config(serde_json::json!([{ "command": "true", "timeout": 5 }])),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert!(notifications.lock().unwrap().is_empty());
+
+        let mut params = stop_hook_params_for_tests();
+        params.tool_use_context = context;
+        handle_stop_hooks_with_config(
+            params,
+            &stop_config(serde_json::json!([{ "command": "exit 1", "timeout": 5 }])),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let notifications = notifications.lock().unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].key, "stop-hook-error");
+        assert_eq!(
+            notifications[0].text,
+            "Stop hook error occurred \u{00b7} ctrl+o to see"
+        );
+        assert_eq!(
+            notifications[0].priority,
+            crate::context::notifications::NotificationPriority::Immediate
         );
     }
 
@@ -606,16 +1124,19 @@ mod tests {
         let mut params = stop_hook_params_for_tests();
         params.event_tx = Some(event_tx.into());
 
-        let result = handle_stop_hooks_with_config(params, &config, Vec::new()).await;
-        let mut events = Vec::new();
-        while let Ok(event) = event_rx.try_recv() {
-            events.push(event);
-        }
+        handle_stop_hooks_with_config(params, &config, Vec::new())
+            .await
+            .unwrap();
+        let events = drain(&event_rx);
 
-        assert!(result.messages.iter().any(|message| matches!(
-            &message.kind,
-            RenderableMessageKind::System(SystemMessage::StopHookSummary { hook_count: 2, .. })
-        )));
+        assert_eq!(
+            summary(&yielded(&events)).map(|summary| summary.hook_count),
+            Some(2)
+        );
+        let events = events
+            .into_iter()
+            .filter(|event| matches!(event, QueryEvent::StopHookProgress(_)))
+            .collect::<Vec<_>>();
         assert!(matches!(
             &events[0],
             crate::query::QueryEvent::StopHookProgress(
@@ -647,30 +1168,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn stop_hook_result_from_hook_results_builds_official_summary_metadata() {
-        let result = stop_hook_result_from_hook_results(vec![crate::services::hooks::HookResult {
-            command: Some("echo hook".to_string()),
-            duration_ms: Some(42),
-            stdout: Some("hook output".to_string()),
-            ..Default::default()
-        }]);
-
-        assert!(result.messages.iter().any(|message| matches!(
-            &message.kind,
-            RenderableMessageKind::System(SystemMessage::StopHookSummary {
-                hook_label: Some(label),
-                hook_count: 1,
-                hook_infos,
-                has_output: true,
-                total_duration_ms: Some(42),
-                ..
-            }) if label == "Stop"
-                && hook_infos.len() == 1
-                && hook_infos[0].command.as_deref() == Some("echo hook")
-        )));
-    }
-
     #[cfg(not(windows))]
     #[tokio::test]
     async fn handle_stop_hooks_with_config_runs_the_hooks_when_stop_hook_active() {
@@ -690,21 +1187,24 @@ mod tests {
         .unwrap();
         let config = registered_config(&config);
 
+        let (event_tx, event_rx) = async_channel::unbounded();
         let mut active = stop_hook_params_for_tests();
         active.stop_hook_active = Some(true);
-        let result = handle_stop_hooks_with_config(active, &config, vec![]).await;
-        assert!(result.blocking_model_messages.is_empty());
-        assert!(
-            result.messages.iter().any(|message| matches!(
-                &message.kind,
-                RenderableMessageKind::System(SystemMessage::StopHookSummary { hook_count: 1, .. })
-            )),
+        active.event_tx = Some(event_tx.into());
+        let result = handle_stop_hooks_with_config(active, &config, vec![])
+            .await
+            .unwrap();
+        assert!(result.blocking_errors.is_empty());
+        assert_eq!(
+            summary(&yielded(&drain(&event_rx))).map(|summary| summary.hook_count),
+            Some(1),
             "the hook ran"
         );
 
-        let result =
-            handle_stop_hooks_with_config(stop_hook_params_for_tests(), &config, vec![]).await;
-        assert_eq!(result.blocking_model_messages.len(), 1);
+        let result = handle_stop_hooks_with_config(stop_hook_params_for_tests(), &config, vec![])
+            .await
+            .unwrap();
+        assert_eq!(result.blocking_errors.len(), 1);
     }
 
     #[tokio::test]
@@ -721,18 +1221,30 @@ mod tests {
         .unwrap();
         let config = registered_config(&config);
 
-        let result =
-            handle_stop_hooks_with_config(stop_hook_params_for_tests(), &config, vec![]).await;
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut params = stop_hook_params_for_tests();
+        params.event_tx = Some(event_tx.into());
+        let result = handle_stop_hooks_with_config(params, &config, vec![])
+            .await
+            .unwrap();
 
-        assert_eq!(result.blocking_model_messages.len(), 1);
-        assert!(matches!(
-            &result.blocking_model_messages[0],
-            Message::User(user) if user.content.iter().any(|content| matches!(
-                content,
-                // CC marks it `isMeta` so the render list hides it.
-                crate::types::message::UserContent::MetaText(text) if text == "Stop hook feedback:\nStop says no"
-            ))
-        ));
+        assert_eq!(result.blocking_errors.len(), 1);
+        // CC marks it `isMeta` so the render list hides it.
+        assert_eq!(
+            meta_text(&result.blocking_errors[0]),
+            Some("Stop hook feedback:\nStop says no")
+        );
+        // `processHookJSONOutput`'s message is yielded too (`hooks.ts:710-718`),
+        // and reaches the model on the next turn as a blocking-error reminder.
+        let events = drain(&event_rx);
+        assert!(yielded(&events).iter().any(|message| matches!(
+            message,
+            Message::Attachment(attachment) if matches!(
+                &attachment.attachment,
+                Attachment::HookBlockingError { blocking_error, hook_name, .. }
+                    if blocking_error.blocking_error == "Stop says no" && hook_name == "Stop"
+            )
+        )));
     }
 
     /// The exit-code convention: a Stop hook that exits 2 blocks with its
@@ -755,22 +1267,17 @@ mod tests {
         .unwrap();
         let config = registered_config(&config);
 
-        let result =
-            handle_stop_hooks_with_config(stop_hook_params_for_tests(), &config, vec![]).await;
+        let result = handle_stop_hooks_with_config(stop_hook_params_for_tests(), &config, vec![])
+            .await
+            .unwrap();
 
         assert!(!result.prevent_continuation);
-        assert_eq!(result.blocking_model_messages.len(), 1);
-        assert!(
-            matches!(
-                &result.blocking_model_messages[0],
-                Message::User(user) if user.content.iter().any(|content| matches!(
-                    content,
-                    crate::types::message::UserContent::MetaText(text)
-                        if text == "Stop hook feedback:\n[printf 'tests still fail' >&2; exit 2]: tests still fail"
-                ))
-            ),
+        assert_eq!(result.blocking_errors.len(), 1);
+        assert_eq!(
+            meta_text(&result.blocking_errors[0]),
+            Some("Stop hook feedback:\n[printf 'tests still fail' >&2; exit 2]: tests still fail"),
             "{:?}",
-            result.blocking_model_messages
+            result.blocking_errors
         );
     }
 
@@ -792,22 +1299,16 @@ mod tests {
         .unwrap();
         let config = registered_config(&config);
 
-        let result =
-            handle_stop_hooks_with_config(stop_hook_params_for_tests(), &config, vec![]).await;
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut params = stop_hook_params_for_tests();
+        params.event_tx = Some(event_tx.into());
+        handle_stop_hooks_with_config(params, &config, vec![])
+            .await
+            .unwrap();
 
-        let summary = result
-            .messages
-            .iter()
-            .find_map(|message| match &message.kind {
-                RenderableMessageKind::System(SystemMessage::StopHookSummary {
-                    hook_errors,
-                    has_output,
-                    ..
-                }) => Some((hook_errors.clone(), *has_output)),
-                _ => None,
-            });
-        let (hook_errors, has_output) = summary.expect("a summary");
-        assert!(has_output);
+        let summary = summary(&yielded(&drain(&event_rx))).expect("a summary");
+        let hook_errors = summary.hook_errors;
+        assert!(summary.has_output);
         assert_eq!(hook_errors.len(), 2, "{hook_errors:?}");
         assert_eq!(
             hook_errors[0],
@@ -819,56 +1320,94 @@ mod tests {
         );
     }
 
-    /// Maps to: CC `query/stopHooks.ts:283-294`. Same config as the blocking
-    /// test above, which asserts one blocking message survives — under an
-    /// abort CC drops them and forces `preventContinuation` instead, because
-    /// feeding stop-hook feedback back to the model would continue exactly the
-    /// turn the user just interrupted. Unlike query.ts's two sites, CC applies
-    /// no `reason !== 'interrupt'` guard here.
+    /// Maps to: CC `query/stopHooks.ts:283-294`. An abort while a hook runs
+    /// kills it, and the consumer yields the interruption, skips the summary
+    /// and returns `{ blockingErrors: [], preventContinuation: true }` — the
+    /// second hook would block, and feeding that back would continue exactly
+    /// the turn the user just interrupted. Unlike query.ts's two sites, CC
+    /// applies no `reason !== 'interrupt'` guard here.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn abort_during_stop_hooks_drops_blocking_errors_and_marks_the_interrupt() {
-        let config: HooksConfig = serde_json::from_value(serde_json::json!({
-            "Stop": [{
-                "matcher": "*",
-                "hooks": [{
-                    "command": "printf '%s' '{\"decision\":\"block\",\"reason\":\"Stop says no\"}'",
-                    "timeout": 5
-                }]
-            }]
-        }))
-        .unwrap();
-        let config = registered_config(&config);
+        let config = stop_config(serde_json::json!([
+            { "command": "sleep 30", "timeout": 60 },
+            { "command": "printf 'more' >&2; exit 2", "timeout": 5 }
+        ]));
         let (event_tx, event_rx) = async_channel::unbounded();
         let mut params = stop_hook_params_for_tests();
         params.event_tx = Some(event_tx.into());
         // The context carries the actor's controller (query.rs
         // `loop_local_tool_use_context`), which is what the REPL aborts.
-        params.tool_use_context.abort_controller.abort();
+        let abort = params.tool_use_context.abort_controller.clone();
 
-        let result = handle_stop_hooks_with_config(params, &config, Vec::new()).await;
+        let run = handle_stop_hooks_with_config(params, &config, Vec::new());
+        // The user interrupts once the hooks have been announced.
+        let interrupt = async {
+            let mut seen = Vec::new();
+            while let Ok(event) = event_rx.recv().await {
+                let started = matches!(
+                    event,
+                    QueryEvent::StopHookProgress(
+                        super::super::StopHookProgressEvent::Started { .. }
+                    )
+                );
+                seen.push(event);
+                if started {
+                    abort.abort();
+                    break;
+                }
+            }
+            seen
+        };
+        let (result, mut events) = tokio::join!(run, interrupt);
+        let result = result.unwrap();
+        events.extend(drain(&event_rx));
 
         assert!(
-            result.blocking_model_messages.is_empty(),
+            result.blocking_errors.is_empty(),
             "CC returns `blockingErrors: []` on abort"
         );
         assert!(result.prevent_continuation);
-
-        let mut events = Vec::new();
-        while let Ok(event) = event_rx.try_recv() {
-            events.push(event);
-        }
+        let messages = yielded(&events);
+        assert!(matches!(
+            messages.first(),
+            Some(Message::Attachment(attachment))
+                if matches!(attachment.attachment, Attachment::HookCancelled { .. })
+        ));
         assert!(
-            events.iter().any(|event| matches!(
-                event,
-                super::super::QueryEvent::Message(Message::User(user))
-                    if user.content.iter().any(|content| matches!(
-                        content,
-                        crate::types::message::UserContent::Text(text)
-                            if text == crate::utils::messages::INTERRUPT_MESSAGE
-                    ))
-            )),
+            matches!(
+                messages.last(),
+                Some(Message::User(user)) if user.content.iter().any(|content| matches!(
+                    content,
+                    crate::types::message::UserContent::Text(text)
+                        if text == crate::utils::messages::INTERRUPT_MESSAGE
+                ))
+            ),
             "the interruption marker must reach the transcript"
         );
+        assert!(
+            summary(&messages).is_none(),
+            "CC returns before the summary"
+        );
+    }
+
+    /// An abort that lands before the batch starts: `executeHooks` returns
+    /// before its first yield (`hooks.ts:2015-2017`), so the consumer's loop
+    /// body — the abort check included — never runs.
+    #[tokio::test]
+    async fn an_abort_before_the_stop_hooks_start_yields_nothing() {
+        let config = stop_config(serde_json::json!([{ "command": "true", "timeout": 5 }]));
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut params = stop_hook_params_for_tests();
+        params.event_tx = Some(event_tx.into());
+        params.tool_use_context.abort_controller.abort();
+
+        let result = handle_stop_hooks_with_config(params, &config, Vec::new())
+            .await
+            .unwrap();
+
+        assert_eq!(result, StopHookResult::default());
+        assert!(drain(&event_rx).is_empty());
     }
 
     /// Maps to: CC `utils/hooks.ts:2003` — `executeHooks` keys the config on
@@ -934,7 +1473,6 @@ mod tests {
     async fn handle_stop_hooks_is_side_effect_free_noop_under_unit_tests() {
         let result = handle_stop_hooks(stop_hook_params_for_tests()).await;
 
-        assert!(result.blocking_model_messages.is_empty());
-        assert!(!result.prevent_continuation);
+        assert_eq!(result, Ok(StopHookResult::default()));
     }
 }

@@ -59,7 +59,8 @@ pub struct SubagentContextOverrides {
 /// - `setAppStateForTasks` always reaches the parent's root store
 /// - abort: override > share parent > `AbortController::child_of(parent)`
 /// - fresh `localDenialTracking` when setAppState is isolated
-/// - UI sinks cleared (`it2_setup_prompt_sink`, channel permission callbacks)
+/// - UI sinks cleared (`add_notification`, `it2_setup_prompt_sink`,
+///   `stream_mode_sink`, channel permission callbacks)
 /// - fresh `in_progress_tool_use_ids`
 pub fn create_subagent_context(
     parent: &ToolUseContext,
@@ -188,7 +189,14 @@ pub fn create_subagent_context(
 
     // UI callbacks are unavailable to isolated subagents. Response/API metrics
     // are the one explicit opt-in, exactly matching shareSetResponseLength.
+    // CC `forkedAgent.ts:437-442`: "UI callbacks - undefined for subagents
+    // (can't control parent UI)" — `addNotification`, `setToolJSX`,
+    // `setStreamMode` (`setSDKStatus`/`openMessageSelector` have no field
+    // here). A subagent's Stop hook error or auto-mode denial must not raise a
+    // notification in the parent REPL.
+    child.add_notification = crate::tool::AddNotification::default();
     child.it2_setup_prompt_sink = crate::tool::It2SetupPromptSink::default();
+    child.stream_mode_sink = crate::tool::StreamModeSink::default();
     child.channel_permission_callbacks = None;
     child.tool_progress_sink = crate::tool::ToolProgressSink::default();
     if !share_set_response_length {
@@ -719,6 +727,28 @@ where
 mod tests {
     use super::*;
     use crate::tool::ToolPermissionContext;
+
+    /// CC `forkedAgent.ts:437-440`: `addNotification` and `setStreamMode` are
+    /// `undefined` in every subagent, so its Stop hook errors
+    /// (`stopHooks.ts:317`) never notify the parent REPL.
+    #[test]
+    fn a_subagent_cannot_reach_the_parents_notifications_or_stream_mode() {
+        let mut parent = ToolUseContext::default();
+        parent.add_notification = crate::tool::AddNotification(Some(std::sync::Arc::new(
+            |_: crate::context::notifications::Notification| {},
+        )));
+        parent.stream_mode_sink =
+            crate::tool::StreamModeSink(Some(std::sync::Arc::new(|_: &str| {})));
+
+        let child = create_subagent_context(&parent, SubagentContextOverrides::default());
+
+        assert!(child.add_notification.0.is_none());
+        assert!(child.stream_mode_sink.0.is_none());
+        assert!(
+            parent.add_notification.0.is_some(),
+            "the parent keeps its own"
+        );
+    }
 
     #[test]
     fn async_subagent_set_app_state_is_noop_but_tasks_reach_root() {

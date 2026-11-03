@@ -34,6 +34,10 @@ use crate::utils::permissions::permissions::{
     apply_prompt_response, has_in_memory_allow_rule, mock_permission_request_with_input,
 };
 
+/// Minimum total hook duration (ms) to show inline timing summary.
+/// Maps to: CC `toolExecution.ts:133-134`.
+pub const HOOK_TIMING_DISPLAY_THRESHOLD_MS: u64 = 500;
+
 /// Rust equivalent of CC `MessageUpdateLazy.contextModifier`.
 /// Maps to: CC `services/tools/toolExecution.ts` `MessageUpdateLazy`.
 ///

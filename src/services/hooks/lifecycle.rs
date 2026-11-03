@@ -221,12 +221,15 @@ pub async fn execute_setup_hooks(
 /// caller supplies `stopHookActive ?? false` (`query/stopHooks.ts:184`) so a
 /// hook can tell a re-entrant Stop pass from the first one.
 ///
-/// This is the ONLY Stop executor, as in CC: `ast-grep run -p 'async function*
-/// executeStopHooks' -l ts` returns one hit, whose body is payload construction
-/// plus `yield* executeHooks({…})`. `query/stop_hooks.rs` used to carry a
-/// second, progress-emitting copy of the loop below; progress is a parameter
-/// here because in CC it belongs to the shared executor (`hooks.ts:2094-2116`),
-/// not to a Stop-specific variant.
+/// This is the ONLY Stop and SubagentStop executor, as in CC: `ast-grep run -p
+/// 'async function* executeStopHooks' -l ts` returns one hit, whose body is
+/// payload construction plus `yield* executeHooks({…})`. `query/stop_hooks.rs`
+/// used to carry a second, progress-emitting copy of the loop below; progress
+/// is a parameter here because in CC it belongs to the shared executor
+/// (`hooks.ts:2094-2116`), not to a Stop-specific variant. A second
+/// SubagentStop executor (`teammate::execute_subagent_stop_hooks`, run again
+/// by the agent runner after the subagent's query had already run this one)
+/// is gone too.
 ///
 /// The empty `match_query` is CC's: `executeStopHooks` passes no `matchQuery`
 /// (`:3688-3696`), so `hookName` is the bare event name (`:1987`).
@@ -240,7 +243,7 @@ pub async fn execute_stop_hooks(
     progress: Option<&HookProgressSink>,
     subagent_id: Option<&str>,
     agent_type: Option<&str>,
-) -> Vec<HookResult> {
+) -> Vec<AggregatedHookResult> {
     // CC hooks.ts:3653,3670-3685: a subagent stops with SubagentStop, never Stop.
     let event = if subagent_id.is_some_and(|id| !id.is_empty()) {
         HookEvent::SubagentStop
@@ -278,13 +281,9 @@ pub async fn execute_stop_hooks(
     // `executeHooks({hookInput, toolUseID: randomUUID(), signal, …})`
     // (`:3688-3696`) passes no matchQuery, so `hookName` is the event even for
     // SubagentStop, whose hooks still match on the agent type below.
-    //
-    // Seam: this returns the per-hook results, not `executeHooks`' yields,
-    // because `query/stop_hooks.rs` still aggregates them itself
-    // (docs/SESSION_START_HOOKS_CENSUS.md §2).
     let tool_use_id = uuid::Uuid::new_v4().to_string();
     let name = hook_name(event, None);
-    execute_event(
+    execute_hooks(
         config,
         EventExecution {
             event,
@@ -654,7 +653,11 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
 /// settled hook into the values the generator yields (`:2744-2903`), in its
 /// order. The session hooks' `onHookSuccess` callback (`:2905-2927`) needs the
 /// app state of a `toolUseContext`, which the SessionStart and Setup builders
-/// do not pass (`:3884-3891`, `:3914-3921`), so it never runs for them.
+/// do not pass (`:3884-3891`, `:3914-3921`), so it never runs for them. Stop
+/// and SubagentStop do pass one (`:3688-3696`), so CC runs it there — that is
+/// what removes a skill's `once: true` hook after its first success
+/// (`registerSkillHooks.ts:35-51`). Seam: not ported, so such a Stop hook runs
+/// every turn (hook executor series).
 async fn execute_hooks(
     config: &RegisteredHooks,
     execution: EventExecution<'_>,
@@ -844,7 +847,8 @@ fn is_truthy(value: &serde_json::Value) -> bool {
 /// command (CC `hook.command`, the exit-2 blocking error's); `display_text` is
 /// CC's `hookCommand`, `getHookDisplayText(hook)` (`:2201`), which the
 /// messages carry. The port-side `command`/`duration_ms`/`stdout`/`stderr`
-/// fields stay set for the Stop summary.
+/// fields stay unset, as CC's `HookResult` has none: the consumers read the
+/// messages (`query/stopHooks.ts:217-255`).
 fn in_repl_command_hook_result(
     event: HookEvent,
     hook_name: &str,
@@ -856,13 +860,7 @@ fn in_repl_command_hook_result(
 ) -> HookResult {
     use crate::utils::string_utils::JsTrim;
     let hook_event = event.as_str();
-    let mut result = HookResult {
-        command: Some(command.to_string()),
-        duration_ms: Some(duration_ms),
-        stdout: Some(exec_result.stdout.clone()),
-        stderr: Some(exec_result.stderr.clone()),
-        ..Default::default()
-    };
+    let mut result = HookResult::default();
     let non_blocking_error = |stderr: String, stdout: String, exit_code: i64| {
         AttachmentMessage::new(Attachment::HookNonBlockingError {
             hook_name: hook_name.to_string(),
@@ -967,10 +965,6 @@ fn in_repl_command_hook_result(
             HookResult {
                 message: Some(message),
                 outcome: HookOutcome::Success,
-                command: result.command,
-                duration_ms: result.duration_ms,
-                stdout: result.stdout,
-                stderr: result.stderr,
                 ..processed
             }
         }

@@ -4645,6 +4645,7 @@ pub(crate) fn system_entry_json(
             SystemMessageLevel::Info => "info",
             SystemMessageLevel::Warning => "warning",
             SystemMessageLevel::Error => "error",
+            SystemMessageLevel::Suggestion => "suggestion",
         }
     }
 
