@@ -545,11 +545,14 @@ fn footer_row_view(row: FooterRow, theme: &Theme) -> AnyElement<'static> {
             #(segments.into_iter().map(|segment| {
                 let segment_color =
                     notification_color(segment.color.or(default_color), theme);
+                // CC renders the text in an Ink `<Text>`, which passes ANSI
+                // through: a result like the fast-mode toggle's colored bolt
+                // or `/model`'s `chalk.bold` keeps its styling.
                 element! {
-                    Text(
+                    Ansi(
                         content: segment.text.clone(),
-                        color: segment_color,
-                        dim: segment.dim,
+                        color: Some(segment_color),
+                        dim_color: segment.dim,
                         invert: inverse,
                         wrap: TextWrap::NoWrap,
                     )

@@ -466,7 +466,8 @@ fn format_config_change_line(item: &SettingItem, value: &str) -> String {
     match &item.value {
         SettingValue::Bool(true) => format!("Enabled {label}"),
         SettingValue::Bool(false) => format!("Disabled {label}"),
-        _ => format!("Set {label} to {value}"),
+        // CC `Config.tsx:1311`: `Set ${key} to ${chalk.bold(value)}`.
+        _ => format!("Set {label} to {}", chalk::Chalk::new().bold().apply(value)),
     }
 }
 
@@ -590,13 +591,30 @@ pub struct ConfigProps<'a> {
     pub on_focus_header: Handler<()>,
     /// Maps to official Config `setTabsHidden(true/false)` around submenus.
     pub on_tabs_hidden_change: HandlerMut<'a, bool>,
-    /// Close the enclosing local command UI without a custom output row.
-    pub on_close: HandlerMut<'a, ()>,
-    /// Close with an official-shaped local command output summary.
-    pub on_result: HandlerMut<'a, String>,
+    /// Maps to official Config `onClose`, Settings' (the command's) onDone:
+    /// the change summary (`Config.tsx:1452`, default display) or
+    /// "Config dialog dismissed" (`:1454`, `:1564`, system).
+    pub on_close: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
     /// Maps to official Settings `onIsSearchModeChange`: while Config search
     /// owns Esc, Settings must not close the local command UI first.
     pub on_is_search_mode_change: HandlerMut<'a, bool>,
+    /// Config was not mounted with Settings' first render (it was reached by
+    /// switching tabs). Ink calls input listeners in mount order
+    /// (`ink/hooks/use-input.ts:63-91`), so Settings' `confirm:no` then runs
+    /// before Config's list-mode one and stops it: Esc closes with
+    /// "Status dialog dismissed" and nothing is reverted. iocraft polls
+    /// descendants first, so Config stands its handler down instead.
+    pub mounted_after_settings: bool,
+}
+
+/// CC `Config.tsx:1454`, `:1564`:
+/// `onClose('Config dialog dismissed', { display: 'system' })`.
+fn config_dialog_dismissed() -> crate::types::command::LocalCommandUiDone {
+    crate::types::command::LocalCommandUiDone {
+        result: Some("Config dialog dismissed".to_string()),
+        display: Some(crate::types::command::CommandResultDisplay::System),
+        ..Default::default()
+    }
 }
 
 /// Maps to: CC Config.tsx
@@ -668,8 +686,7 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         move || settings
     });
     let mut tabs_hidden_request = hooks.use_state(|| None::<bool>);
-    let mut should_close = hooks.use_state(|| false);
-    let mut pending_result = hooks.use_state(|| None::<String>);
+    let mut pending_result = hooks.use_state(|| None::<crate::types::command::LocalCommandUiDone>);
     let mut last_reported_search_owns_esc = hooks.use_state(|| None::<bool>);
 
     let max_vis = props.max_visible.unwrap_or(12) as usize;
@@ -683,11 +700,7 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
     let result_to_emit = pending_result.read().clone();
     if let Some(result) = result_to_emit {
         pending_result.set(None);
-        (props.on_result)(result);
-    }
-    if should_close.get() {
-        should_close.set(false);
-        (props.on_close)(());
+        (props.on_close)(result);
     }
     let search_owns_esc = is_search_mode.get() && !header_focused && submenu.get().is_none();
     if last_reported_search_owns_esc.get() != Some(search_owns_esc) {
@@ -816,12 +829,18 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                 })
                 .as_slice(),
         );
+    let mounted_after_settings = props.mounted_after_settings;
     crate::keybindings::use_keybinding::use_keybinding(
         &mut hooks,
         keybinding_runtime.clone(),
         "confirm:no",
         crate::keybindings::types::ContextName::Settings,
-        move || submenu.get().is_none() && !is_search_mode.get() && !header_focused,
+        move || {
+            submenu.get().is_none()
+                && !is_search_mode.get()
+                && !header_focused
+                && !mounted_after_settings
+        },
         {
             let runtime_display_context = runtime_display_context.clone();
             let runtime_notifications_context = runtime_notifications_context.clone();
@@ -865,7 +884,7 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                 }
                 items.set(initial);
                 current_language.set(initial_language.read().clone());
-                should_close.set(true);
+                pending_result.set(Some(config_dialog_dismissed()));
                 true
             }
         },
@@ -879,11 +898,16 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         move || {
             let initial = initial_items.read();
             let current = items.read();
-            if let Some(summary) = format_config_change_summary(&initial, &current) {
-                pending_result.set(Some(summary));
-            } else {
-                should_close.set(true);
-            }
+            // CC `Config.tsx:1451-1455`.
+            pending_result.set(Some(
+                match format_config_change_summary(&initial, &current) {
+                    Some(summary) => crate::types::command::LocalCommandUiDone {
+                        result: Some(summary),
+                        ..Default::default()
+                    },
+                    None => config_dialog_dismissed(),
+                },
+            ));
             true
         },
     );

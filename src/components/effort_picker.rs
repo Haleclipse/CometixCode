@@ -431,9 +431,11 @@ fn labels_row(
 pub struct EffortPickerProps<'a> {
     pub args: Option<String>,
     pub has_conversation_messages: bool,
-    pub on_cancel_args: HandlerMut<'a, String>,
-    pub on_close: HandlerMut<'a, ()>,
-    pub on_select: HandlerMut<'a, String>,
+    /// The command's onDone. A selection's message takes the default
+    /// display, as every CC 2.1.88 `/effort` onDone does (`effort.tsx:138`,
+    /// `:158`, `:171`). 2.1.88 has no picker, so its two cancels have no CC
+    /// counterpart; they keep the port's system rows.
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 fn apply_picker_effort(value: &str, store: Option<&AppStore>, model: &str) -> String {
@@ -552,9 +554,20 @@ pub fn EffortPicker<'a>(
         needs_animation.then(|| std::time::Duration::from_millis(ANIMATION_TICK_MS)),
     );
 
+    let system = |text: String| crate::types::command::LocalCommandUiDone {
+        result: Some(text),
+        display: Some(crate::types::command::CommandResultDisplay::System),
+        ..Default::default()
+    };
+    let chosen = |message: String| crate::types::command::LocalCommandUiDone {
+        result: Some(message),
+        ..Default::default()
+    };
     if should_close.get() {
         should_close.set(false);
-        (props.on_close)(());
+        (props.on_done)(system(
+            crate::commands::effort::effort::handle_cancel_output(),
+        ));
     }
     if cancelled.get() {
         cancelled.set(false);
@@ -564,7 +577,7 @@ pub fn EffortPicker<'a>(
                 .as_ref()
                 .map(EffortValue::as_str)
                 .unwrap_or_else(|| "auto".into());
-            (props.on_cancel_args)(format!("Kept effort level as {current}"));
+            (props.on_done)(system(format!("Kept effort level as {current}")));
         }
     }
     if confirmed.get() {
@@ -573,7 +586,7 @@ pub fn EffortPicker<'a>(
         pending_confirm.set(None);
         if let Some(value) = value {
             let message = apply_picker_effort(&value, store.as_ref(), &model);
-            (props.on_select)(message);
+            (props.on_done)(chosen(message));
         }
     }
     let selected = { pending_selection.read().clone() };
@@ -590,7 +603,7 @@ pub fn EffortPicker<'a>(
             pending_confirm.set(Some(value));
         } else {
             let message = apply_picker_effort(&value, store.as_ref(), &model);
-            (props.on_select)(message);
+            (props.on_done)(chosen(message));
         }
     }
     let pending = pending_confirm.read().clone();

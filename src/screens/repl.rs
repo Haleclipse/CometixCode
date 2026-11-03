@@ -12,7 +12,7 @@ use crate::commands::diff::diff::DiffCommand;
 use crate::commands::hooks::hooks::HooksCommand;
 use crate::commands::resume::resume::ResumeCommand;
 use crate::commands::skills::skills::SkillsCommand;
-use crate::commands::{doctor, effort, fast, mcp, memory, model, permissions, resume, theme};
+use crate::commands::{doctor, fast, mcp, memory, model, permissions, resume, theme};
 use crate::components::bash_mode_progress::BashModeProgress;
 use crate::components::desktop_handoff::DesktopHandoffState;
 use crate::components::desktop_upsell::{
@@ -2578,30 +2578,28 @@ fn local_command_ui_dismiss_result(panel: &LocalCommandPanel) -> Option<String> 
     match panel {
         // ValidatePlugin has no source Escape/dismiss callback.
         LocalCommandPanel::PluginSettings { .. } => None,
-        // Settings.tsx owns Status/Usage Esc, while Config.tsx owns Config
-        // list-mode Esc after search cedes focus.
-        LocalCommandPanel::Settings(SettingsTab::Config) => {
-            Some("Config dialog dismissed".to_string())
-        }
-        LocalCommandPanel::Settings(_) => Some("Status dialog dismissed".to_string()),
+        // These report their own dismissal, with the display their CC onDone
+        // gives it: through `on_local_command_ui_done` (`on_permissions_done`
+        // for /permissions).
+        LocalCommandPanel::Settings(_)
+        | LocalCommandPanel::Hooks
+        | LocalCommandPanel::Model
+        | LocalCommandPanel::Effort { .. }
+        | LocalCommandPanel::Fast
+        | LocalCommandPanel::Theme
+        | LocalCommandPanel::Permissions
+        | LocalCommandPanel::Memory
+        | LocalCommandPanel::Skills
+        | LocalCommandPanel::Diff
+        | LocalCommandPanel::Sandbox => None,
         LocalCommandPanel::AddDir { .. } => Some("Did not add a working directory.".to_string()),
         LocalCommandPanel::Tasks { .. } => Some("Background tasks dialog dismissed".to_string()),
         LocalCommandPanel::Resume => Some("Resume cancelled".to_string()),
         LocalCommandPanel::Help => Some("Help dialog dismissed".to_string()),
-        LocalCommandPanel::Hooks => Some("Hooks dialog dismissed".to_string()),
-        LocalCommandPanel::Model => Some(model::handle_cancel_output()),
-        LocalCommandPanel::Effort { .. } => Some(effort::effort::handle_cancel_output()),
-        LocalCommandPanel::Fast => Some("Kept Fast mode OFF".to_string()),
-        LocalCommandPanel::Theme => Some(theme::handle_cancel_output()),
         LocalCommandPanel::Export(..) => Some("Export cancelled".to_string()),
-        LocalCommandPanel::Permissions => Some("Permissions dialog dismissed".to_string()),
-        LocalCommandPanel::Memory => Some("Cancelled memory editing".to_string()),
         LocalCommandPanel::Agents => Some("Agents dialog dismissed".to_string()),
-        LocalCommandPanel::Skills => Some("Skills dialog dismissed".to_string()),
         LocalCommandPanel::Stats => Some("Stats dialog dismissed".to_string()),
         LocalCommandPanel::Doctor => Some("Claude Code diagnostics dismissed".to_string()),
-        LocalCommandPanel::Diff => Some("Diff dialog dismissed".to_string()),
-        LocalCommandPanel::Sandbox => Some("Sandbox dialog dismissed".to_string()),
         // Official `/btw` dismisses with `display: 'skip'` (no transcript row).
         LocalCommandPanel::Btw { .. } => None,
         LocalCommandPanel::Copy(_) => Some("Copy cancelled".to_string()),
@@ -8246,7 +8244,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // instead of CC's onDone options: Export and AddDir only ever use the
     // default display, the rest keep their system rows until each panel
     // reports its own display and joins `on_local_command_ui_done`.
-    let mut on_local_command_ui_result = move |output: String| {
+    let on_local_command_ui_result = move |output: String| {
         if let Some(active) = active_local_command_ui.read().clone() {
             if let Some(invocation) = active.invocation.as_ref() {
                 if matches!(
@@ -9678,8 +9676,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Settings(tab) => Some(element! {
                         Settings(
-                            on_close: on_local_command_ui_close,
-                            on_result: on_local_command_ui_result,
+                            on_close: on_local_command_ui_done.clone(),
                             default_tab: Some(tab),
                             session_id: current_resume_session_id.clone(),
                             session_name: current_resume_session_name.clone(),
@@ -9705,10 +9702,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         HelpV2(on_close: on_local_command_ui_close, commands: Some(commands.clone()))
                     }.into_any()),
                     LocalCommandPanel::Model => Some(element! {
-                        model::ModelPickerWrapper(
-                            on_close: on_local_command_ui_close,
-                            on_select: on_local_command_ui_result,
-                        )
+                        model::ModelPickerWrapper(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Effort {
                         args,
@@ -9717,81 +9711,26 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         EffortPicker(
                             args: args.clone(),
                             has_conversation_messages: has_conversation_messages,
-                            on_close: on_local_command_ui_close,
-                            on_cancel_args: on_local_command_ui_result.clone(),
-                            on_select: on_local_command_ui_result,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::Fast => {
-                        let initial_enabled = app_store.get().fast_mode;
-                        let mut on_result = on_local_command_ui_result.clone();
-                        let mut on_close = on_local_command_ui_close.clone();
-                        let store_for_fast = app_store.clone();
                         // Maps to: CC fast.tsx:252-258 — read the real
                         // unavailable reason before mounting the picker. CC's
                         // `await prefetchFastModeStatus()` (:238) resolves the
                         // org status first; Rust reads the synchronously
                         // cached org status, same as the PromptInput mount.
-                        // P4 review fix (2026-08-02).
                         let fast_unavailable_reason =
                             crate::utils::fast_mode::get_fast_mode_unavailable_reason();
                         Some(element! {
                             fast::FastModePicker(
-                                initial_enabled: initial_enabled,
                                 unavailable_reason: fast_unavailable_reason,
-                                on_done: move |choice: Option<bool>| {
-                                    match choice {
-                                        Some(enabled) => {
-                                            // Maps to: CC fast.tsx:35-58 applyFastMode —
-                                            // clearFastModeCooldown (:39), persist to
-                                            // userSettings (:40-42, `fastMode: enable ?
-                                            // true : undefined`; Null carries the
-                                            // undefined delete), and the ON-branch model
-                                            // switch when the current model lacks
-                                            // fast-mode support (:44-53). Realized
-                                            // 2026-08-02 (P4 batch).
-                                            crate::utils::fast_mode::clear_fast_mode_cooldown();
-                                            let _ = crate::utils::settings::update_settings_for_source(
-                                                crate::utils::settings::SettingSource::User,
-                                                &serde_json::Map::from_iter([(
-                                                    "fastMode".to_string(),
-                                                    if enabled {
-                                                        serde_json::Value::Bool(true)
-                                                    } else {
-                                                        serde_json::Value::Null
-                                                    },
-                                                )]),
-                                            );
-                                            store_for_fast.replace_with(|state| {
-                                                if enabled
-                                                    && !crate::utils::fast_mode::is_fast_mode_supported_by_model(
-                                                        state.main_loop_model.as_deref(),
-                                                    )
-                                                {
-                                                    state.main_loop_model =
-                                                        Some(crate::utils::fast_mode::get_fast_mode_model());
-                                                    state.main_loop_model_for_session = None;
-                                                }
-                                                state.fast_mode = enabled;
-                                            });
-                                            let msg = if enabled {
-                                                "Fast mode ON".to_string()
-                                            } else {
-                                                "Fast mode OFF".to_string()
-                                            };
-                                            on_result(msg);
-                                        }
-                                        None => on_close(()),
-                                    }
-                                },
+                                on_done: on_local_command_ui_done.clone(),
                             )
                         }.into_any())
                     },
                     LocalCommandPanel::Theme => Some(element! {
-                        theme::ThemePickerCommand(
-                            on_close: on_local_command_ui_close,
-                            on_select: on_local_command_ui_result,
-                        )
+                        theme::ThemePickerCommand(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Export(data) => {
                         let on_result = clipboard_result.clone();
@@ -9813,10 +9752,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )
                     }.into_any()),
                     LocalCommandPanel::Memory => Some(element! {
-                        memory::MemoryCommandPanel(
-                            on_close: on_local_command_ui_close,
-                            on_result: on_local_command_ui_result,
-                        )
+                        memory::MemoryCommandPanel(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Doctor => Some(element! {
                         doctor::Doctor(
@@ -9833,13 +9769,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )
                     }.into_any()),
                     LocalCommandPanel::Sandbox => Some(element! {
-                        SandboxSettings(on_complete: move |result: Option<String>| {
-                            if let Some(result) = result {
-                                on_local_command_ui_result(result);
-                            } else {
-                                on_local_command_ui_close(());
-                            }
-                        })
+                        SandboxSettings(on_complete: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Btw { question, context } => {
                         let request_key = format!("btw:{:p}", Arc::as_ptr(&context));
@@ -9958,8 +9888,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Settings(tab) => Some(element! {
                         Settings(
-                            on_close: on_local_command_ui_close,
-                            on_result: on_local_command_ui_result,
+                            on_close: on_local_command_ui_done.clone(),
                             default_tab: Some(tab),
                             session_id: current_resume_session_id.clone(),
                             session_name: current_resume_session_name.clone(),
@@ -9985,10 +9914,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         HelpV2(on_close: on_local_command_ui_close, commands: Some(commands.clone()))
                     }.into_any()),
                     LocalCommandPanel::Model => Some(element! {
-                        model::ModelPickerWrapper(
-                            on_close: on_local_command_ui_close,
-                            on_select: on_local_command_ui_result,
-                        )
+                        model::ModelPickerWrapper(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Effort {
                         args,
@@ -9997,81 +9923,26 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         EffortPicker(
                             args: args.clone(),
                             has_conversation_messages: has_conversation_messages,
-                            on_close: on_local_command_ui_close,
-                            on_cancel_args: on_local_command_ui_result.clone(),
-                            on_select: on_local_command_ui_result,
+                            on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
                     LocalCommandPanel::Fast => {
-                        let initial_enabled = app_store.get().fast_mode;
-                        let mut on_result = on_local_command_ui_result.clone();
-                        let mut on_close = on_local_command_ui_close.clone();
-                        let store_for_fast = app_store.clone();
                         // Maps to: CC fast.tsx:252-258 — read the real
                         // unavailable reason before mounting the picker. CC's
                         // `await prefetchFastModeStatus()` (:238) resolves the
                         // org status first; Rust reads the synchronously
                         // cached org status, same as the PromptInput mount.
-                        // P4 review fix (2026-08-02).
                         let fast_unavailable_reason =
                             crate::utils::fast_mode::get_fast_mode_unavailable_reason();
                         Some(element! {
                             fast::FastModePicker(
-                                initial_enabled: initial_enabled,
                                 unavailable_reason: fast_unavailable_reason,
-                                on_done: move |choice: Option<bool>| {
-                                    match choice {
-                                        Some(enabled) => {
-                                            // Maps to: CC fast.tsx:35-58 applyFastMode —
-                                            // clearFastModeCooldown (:39), persist to
-                                            // userSettings (:40-42, `fastMode: enable ?
-                                            // true : undefined`; Null carries the
-                                            // undefined delete), and the ON-branch model
-                                            // switch when the current model lacks
-                                            // fast-mode support (:44-53). Realized
-                                            // 2026-08-02 (P4 batch).
-                                            crate::utils::fast_mode::clear_fast_mode_cooldown();
-                                            let _ = crate::utils::settings::update_settings_for_source(
-                                                crate::utils::settings::SettingSource::User,
-                                                &serde_json::Map::from_iter([(
-                                                    "fastMode".to_string(),
-                                                    if enabled {
-                                                        serde_json::Value::Bool(true)
-                                                    } else {
-                                                        serde_json::Value::Null
-                                                    },
-                                                )]),
-                                            );
-                                            store_for_fast.replace_with(|state| {
-                                                if enabled
-                                                    && !crate::utils::fast_mode::is_fast_mode_supported_by_model(
-                                                        state.main_loop_model.as_deref(),
-                                                    )
-                                                {
-                                                    state.main_loop_model =
-                                                        Some(crate::utils::fast_mode::get_fast_mode_model());
-                                                    state.main_loop_model_for_session = None;
-                                                }
-                                                state.fast_mode = enabled;
-                                            });
-                                            let msg = if enabled {
-                                                "Fast mode ON".to_string()
-                                            } else {
-                                                "Fast mode OFF".to_string()
-                                            };
-                                            on_result(msg);
-                                        }
-                                        None => on_close(()),
-                                    }
-                                },
+                                on_done: on_local_command_ui_done.clone(),
                             )
                         }.into_any())
                     },
                     LocalCommandPanel::Theme => Some(element! {
-                        theme::ThemePickerCommand(
-                            on_close: on_local_command_ui_close,
-                            on_select: on_local_command_ui_result,
-                        )
+                        theme::ThemePickerCommand(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Export(data) => {
                         let on_result = clipboard_result.clone();
@@ -10093,10 +9964,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )
                     }.into_any()),
                     LocalCommandPanel::Memory => Some(element! {
-                        memory::MemoryCommandPanel(
-                            on_close: on_local_command_ui_close,
-                            on_result: on_local_command_ui_result,
-                        )
+                        memory::MemoryCommandPanel(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Doctor => Some(element! {
                         doctor::Doctor(
@@ -10113,13 +9981,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )
                     }.into_any()),
                     LocalCommandPanel::Sandbox => Some(element! {
-                        SandboxSettings(on_complete: move |result: Option<String>| {
-                            if let Some(result) = result {
-                                on_local_command_ui_result(result);
-                            } else {
-                                on_local_command_ui_close(());
-                            }
-                        })
+                        SandboxSettings(on_complete: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Btw { question, context } => {
                         let request_key = format!("btw:{:p}", Arc::as_ptr(&context));
@@ -18009,6 +17871,48 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_escape_leaves_no_rows_like_official_display_skip() {
+        // Mirror the process runtime published by the production entrypoint.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (probe, _query_channels) = held_query_probe("unused");
+        let current_theme = *theme::current();
+        let app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(
+                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                )) {
+                    ContextProvider(value: Context::owned(current_theme)) {
+                        IsolatedRepl
+                    }
+                }
+            }
+        }
+        .into_any();
+        // CC `SandboxSettings.tsx:102`: Esc is `onComplete(undefined,
+        // { display: 'skip' })`, so processSlashCommand resolves no rows.
+        run_repl_script_to_exit(
+            app,
+            vec![
+                script_step(&[], text_input_events("/sandbox")),
+                script_step(&["Sandbox:"], vec![key(KeyCode::Esc)]),
+                script_step(&["? for shortcuts"], Vec::new()),
+            ],
+        );
+        let model_messages = probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("rendered snapshot")
+            .model_messages
+            .clone();
+        assert!(
+            !format!("{model_messages:?}").contains("/sandbox"),
+            "{model_messages:?}"
+        );
+    }
+
+    #[test]
     fn resume_by_arg_failure_completes_with_the_default_on_done_rows_like_official() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -18065,64 +17969,23 @@ mod tests {
     #[test]
     fn local_command_ui_dismiss_messages_append_command_and_output_rows() {
         let active = ActiveLocalCommandUi::from_slash_command(
-            LocalCommandUi::Settings {
-                default_tab: LocalSettingsTab::Status,
-            },
-            slash_invocation("status", ""),
+            LocalCommandUi::Help,
+            slash_invocation("help", ""),
             false,
         );
         let messages = local_command_ui_dismiss_messages(&active);
 
-        assert_local_command_rows(&messages, "status", "", "Status dialog dismissed");
-    }
-
-    #[test]
-    fn config_local_command_ui_dismiss_messages_use_official_config_string() {
-        let active = ActiveLocalCommandUi::from_slash_command(
-            LocalCommandUi::Settings {
-                default_tab: LocalSettingsTab::Config,
-            },
-            slash_invocation("config", ""),
-            false,
-        );
-        let messages = local_command_ui_dismiss_messages(&active);
-
-        assert_local_command_rows(&messages, "config", "", "Config dialog dismissed");
+        assert_local_command_rows(&messages, "help", "", "Help dialog dismissed");
     }
 
     #[test]
     fn command_panel_dismiss_strings_match_official_on_done_outputs() {
-        // The model label is `commands::model`'s output; this test only pins
-        // that dismissing the panel writes it as local stdout.
-        let kept_model = crate::commands::model::handle_cancel_output();
         let cases = [
             (LocalCommandUi::Help, "help", "Help dialog dismissed"),
-            (LocalCommandUi::Hooks, "hooks", "Hooks dialog dismissed"),
-            (LocalCommandUi::Model, "model", kept_model.as_str()),
-            (
-                LocalCommandUi::Effort {
-                    args: None,
-                    has_conversation_messages: false,
-                },
-                "effort",
-                "Cancelled",
-            ),
-            (
-                LocalCommandUi::Permissions,
-                "permissions",
-                "Permissions dialog dismissed",
-            ),
-            (LocalCommandUi::Memory, "memory", "Cancelled memory editing"),
             (
                 LocalCommandUi::Doctor,
                 "doctor",
                 "Claude Code diagnostics dismissed",
-            ),
-            (LocalCommandUi::Diff, "diff", "Diff dialog dismissed"),
-            (
-                LocalCommandUi::Sandbox,
-                "sandbox",
-                "Sandbox dialog dismissed",
             ),
             (
                 LocalCommandUi::Mcp {
@@ -18142,6 +18005,43 @@ mod tests {
             let messages = local_command_ui_dismiss_messages(&active);
 
             assert_local_command_rows(&messages, expected_command, "", expected_output);
+        }
+
+        // These panels report their own dismissal with its CC display, so
+        // the shared close path has nothing to add for them.
+        for (command_ui, command) in [
+            (
+                LocalCommandUi::Settings {
+                    default_tab: LocalSettingsTab::Config,
+                },
+                "config",
+            ),
+            (LocalCommandUi::Hooks, "hooks"),
+            (LocalCommandUi::Model, "model"),
+            (
+                LocalCommandUi::Effort {
+                    args: None,
+                    has_conversation_messages: false,
+                },
+                "effort",
+            ),
+            (LocalCommandUi::Fast, "fast"),
+            (LocalCommandUi::Theme, "theme"),
+            (LocalCommandUi::Permissions, "permissions"),
+            (LocalCommandUi::Memory, "memory"),
+            (LocalCommandUi::Skills, "skills"),
+            (LocalCommandUi::Diff, "diff"),
+            (LocalCommandUi::Sandbox, "sandbox"),
+        ] {
+            let active = ActiveLocalCommandUi::from_slash_command(
+                command_ui,
+                slash_invocation(command, ""),
+                false,
+            );
+            assert!(
+                local_command_ui_dismiss_messages(&active).is_empty(),
+                "/{command}"
+            );
         }
     }
 
@@ -18213,6 +18113,10 @@ mod tests {
         let _cwd_guard = ProjectCwdGuard::set(&root);
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
         let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", &PathBuf::from("0"));
+        // Fullscreen (the internal audience's default) drops a " dismissed"
+        // row from the transcript (processSlashCommand.tsx:773-782); this
+        // test reads the scrollback one.
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
 
         // Esc goes out only once the Settings tab header is on screen: an Esc
         // that lands before the panel mounts is consumed by PromptInput and

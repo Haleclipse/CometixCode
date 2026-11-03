@@ -63,9 +63,10 @@ fn handle_select_message(
     effort: Option<ModelEffortLevel>,
     is_fast_mode: bool,
 ) -> String {
-    let mut message = format!("Set model to {}", render_model_label(model));
+    let bold = |text: &str| chalk::Chalk::new().bold().apply(text);
+    let mut message = format!("Set model to {}", bold(&render_model_label(model)));
     if let Some(effort) = effort {
-        message.push_str(&format!(" with {} effort", effort.label()));
+        message.push_str(&format!(" with {} effort", bold(effort.label())));
     }
 
     let mut was_fast_mode_toggled_on = None;
@@ -127,14 +128,13 @@ fn handle_select_output_from_selection(
     )
 }
 
+/// Maps to: CC `model.tsx:46-56` `handleCancel`:
+/// `onDone(\`Kept model as ${chalk.bold(displayModel)}\`, { display: 'system' })`.
 fn handle_cancel_output_for(model: Option<&str>) -> String {
-    format!("Kept model as {}", render_model_label(model))
-}
-
-/// Maps to: CC `ModelPickerWrapper` `handleCancel` when AppState has no
-/// `mainLoopModel`.
-pub fn handle_cancel_output() -> String {
-    handle_cancel_output_for(None)
+    format!(
+        "Kept model as {}",
+        chalk::Chalk::new().bold().apply(&render_model_label(model))
+    )
 }
 
 /// Maps to: CC `model.tsx:305-330` `call` for non-empty args, as the
@@ -188,8 +188,9 @@ pub fn inline_output_for_args(args: &str) -> Option<crate::types::command::Local
 
 #[derive(Default, Props)]
 pub struct ModelPickerWrapperProps<'a> {
-    pub on_close: HandlerMut<'a, ()>,
-    pub on_select: HandlerMut<'a, String>,
+    /// Maps to: CC `ModelPickerWrapper` `onDone`: the selection's message
+    /// (`model.tsx:116`, default display) or the cancel (`:52`, system).
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 #[component]
@@ -217,12 +218,13 @@ pub fn ModelPickerWrapper<'a>(
     let store = hooks
         .try_use_context::<AppStore>()
         .map(|store| store.clone());
-    let mut pending_output = hooks.use_state(|| Option::<String>::None);
+    let mut pending_output =
+        hooks.use_state(|| Option::<crate::types::command::LocalCommandUiDone>::None);
 
     let selected = { pending_output.read().clone() };
     if let Some(output) = selected {
         pending_output.set(None);
-        (props.on_select)(output);
+        (props.on_done)(output);
     }
 
     let cancel_model = main_loop_model.clone();
@@ -243,13 +245,17 @@ pub fn ModelPickerWrapper<'a>(
                 if let Some(store) = store.as_ref() {
                     apply_wrapper_model_state(store, model, is_fast_mode);
                 }
-                pending_output.set(Some(handle_select_output_from_selection(
-                    &selection,
-                    is_fast_mode,
-                )));
+                pending_output.set(Some(crate::types::command::LocalCommandUiDone {
+                    result: Some(handle_select_output_from_selection(&selection, is_fast_mode)),
+                    ..Default::default()
+                }));
             },
             on_cancel: move |_| {
-                pending_output.set(Some(handle_cancel_output_for(cancel_model.as_deref())));
+                pending_output.set(Some(crate::types::command::LocalCommandUiDone {
+                    result: Some(handle_cancel_output_for(cancel_model.as_deref())),
+                    display: Some(crate::types::command::CommandResultDisplay::System),
+                    ..Default::default()
+                }));
             },
         )
     }
@@ -259,6 +265,7 @@ pub fn ModelPickerWrapper<'a>(
 mod tests {
     use super::*;
     use crate::components::model_picker::{cycle_effort, model_picker_options};
+    use crate::types::command::LocalCommandUiDone;
     use crate::utils::theme;
     use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
@@ -291,11 +298,9 @@ mod tests {
             .find_map(|(row, line)| line.find(needle).map(|column| (column, row)))
     }
 
-    fn render_model_canvas_after(events: Vec<TerminalEvent>) -> (Canvas, Vec<String>, usize) {
-        let selected_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
-        let close_count = Arc::new(Mutex::new(0usize));
-        let selected_for_handler = Arc::clone(&selected_outputs);
-        let close_for_handler = Arc::clone(&close_count);
+    fn render_model_canvas_after(events: Vec<TerminalEvent>) -> (Canvas, Vec<LocalCommandUiDone>) {
+        let done_outputs = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
+        let done_for_handler = Arc::clone(&done_outputs);
         let current_theme = *theme::current();
         let keybinding_runtime =
             crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings();
@@ -305,11 +310,8 @@ mod tests {
                 ContextProvider(value: Context::owned(keybinding_runtime)) {
                     ContextProvider(value: Context::owned(current_theme)) {
                         ModelPickerWrapper(
-                        on_close: move |_| {
-                            *close_for_handler.lock().expect("close mutex") += 1;
-                        },
-                        on_select: move |output: String| {
-                            selected_for_handler.lock().expect("select mutex").push(output);
+                        on_done: move |done: LocalCommandUiDone| {
+                            done_for_handler.lock().expect("done mutex").push(done);
                         },
                     )
                     }
@@ -340,15 +342,22 @@ mod tests {
             .last()
             .cloned()
             .unwrap_or_else(|| Canvas::new(0, 0));
-        let selected = selected_outputs.lock().expect("selected outputs").clone();
-        let close_count = *close_count.lock().expect("close count");
-        (canvas, selected, close_count)
+        let done = done_outputs.lock().expect("done outputs").clone();
+        (canvas, done)
     }
 
-    fn render_model_text_after(events: Vec<TerminalEvent>) -> (String, Vec<String>, usize) {
-        let (canvas, selected, close_count) = render_model_canvas_after(events);
+    fn render_model_text_after(events: Vec<TerminalEvent>) -> (String, Vec<LocalCommandUiDone>) {
+        let (canvas, done) = render_model_canvas_after(events);
         let text = canvas_lines(&canvas).join("\n");
-        (text, selected, close_count)
+        (text, done)
+    }
+
+    /// CC `model.tsx:116` `onDone(message)`: the default display.
+    fn selected(message: String) -> LocalCommandUiDone {
+        LocalCommandUiDone {
+            result: Some(message),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -369,6 +378,9 @@ mod tests {
                     .is_some_and(|description| description.contains("Sonnet 4.6"))
         }));
 
+        // CC `model.tsx:52`/`:74-77` bold the model label and the effort
+        // through chalk, whose level decides the escapes.
+        chalk::set_stdout_level(0);
         let output = handle_select_output(&options[1], None);
         assert_eq!(
             output,
@@ -378,15 +390,25 @@ mod tests {
             )
         );
         assert_eq!(
-            handle_cancel_output(),
+            handle_cancel_output_for(None),
             format!("Kept model as {}", render_model_label(None))
+        );
+        chalk::set_stdout_level(3);
+        let label = render_model_label(Some(&options[1].value));
+        assert_eq!(
+            handle_select_output(&options[1], Some(ModelEffortLevel::High)),
+            format!("Set model to \x1b[1m{label}\x1b[22m with \x1b[1mhigh\x1b[22m effort")
+        );
+        assert_eq!(
+            handle_cancel_output_for(None),
+            format!("Kept model as \x1b[1m{}\x1b[22m", render_model_label(None))
         );
     }
 
     #[test]
     fn model_picker_wrapper_pointer_uses_suggestion_color_without_background() {
         let current_theme = *theme::current();
-        let (canvas, _, _) = render_model_canvas_after(Vec::new());
+        let (canvas, _) = render_model_canvas_after(Vec::new());
         let text = canvas_lines(&canvas).join("\n");
         let (column, row) = find_text_cell(&canvas, "❯").expect("pointer cell");
         let pointer = canvas.cell(column, row).expect("pointer cell");
@@ -404,7 +426,7 @@ mod tests {
 
     #[test]
     fn model_picker_wrapper_renders_official_modelpicker_shape() {
-        let (text, selected, close_count) = render_model_text_after(Vec::new());
+        let (text, done) = render_model_text_after(Vec::new());
 
         assert!(text.contains("Select model"), "canvas=\n{text}");
         assert!(
@@ -423,18 +445,18 @@ mod tests {
             text.contains("Enter to confirm · Esc to exit"),
             "canvas=\n{text}"
         );
-        assert!(selected.is_empty());
-        assert_eq!(close_count, 0);
+        assert!(done.is_empty());
     }
 
     #[test]
     fn model_picker_wrapper_selects_official_set_model_message() {
         let options = model_picker_options(120);
-        let (text, selected, close_count) =
-            render_model_text_after(vec![key(KeyCode::Down), key(KeyCode::Enter)]);
+        let (text, done) = render_model_text_after(vec![key(KeyCode::Down), key(KeyCode::Enter)]);
 
-        assert_eq!(selected, vec![handle_select_output(&options[1], None)]);
-        assert_eq!(close_count, 0);
+        assert_eq!(
+            done,
+            vec![selected(handle_select_output(&options[1], None))]
+        );
         assert!(text.contains("Select model"), "canvas=\n{text}");
     }
 
@@ -454,26 +476,33 @@ mod tests {
             ModelEffortLevel::Max
         );
 
-        let (_, selected, _) = render_model_text_after(vec![
+        let (_, done) = render_model_text_after(vec![
             key(KeyCode::Down),
             key(KeyCode::Right),
             key(KeyCode::Enter),
         ]);
         // Official QOe denies xhigh on 4.6, so High → Max.
         assert_eq!(
-            selected,
-            vec![handle_select_output(
+            done,
+            vec![selected(handle_select_output(
                 &options[1],
                 Some(ModelEffortLevel::Max)
-            )]
+            ))]
         );
     }
 
     #[test]
     fn model_picker_wrapper_esc_uses_official_cancel_message() {
-        let (_, selected, close_count) = render_model_text_after(vec![key(KeyCode::Esc)]);
+        let (_, done) = render_model_text_after(vec![key(KeyCode::Esc)]);
 
-        assert_eq!(selected, vec![handle_cancel_output()]);
-        assert_eq!(close_count, 0);
+        // CC `model.tsx:52`: the cancel is `{ display: 'system' }`.
+        assert_eq!(
+            done,
+            vec![LocalCommandUiDone {
+                result: Some(handle_cancel_output_for(None)),
+                display: Some(crate::types::command::CommandResultDisplay::System),
+                ..Default::default()
+            }]
+        );
     }
 }

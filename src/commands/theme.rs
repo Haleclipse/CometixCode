@@ -12,10 +12,10 @@ use iocraft::prelude::*;
 
 #[derive(Default, Props)]
 pub struct ThemePickerCommandProps<'a> {
-    /// CC `onDone('Theme picker dismissed', { display: 'system' })`.
-    pub on_close: HandlerMut<'a, ()>,
-    /// CC `onDone(\`Theme set to ${setting}\`)`.
-    pub on_select: HandlerMut<'a, String>,
+    /// CC `onDone`: `onDone(\`Theme set to ${setting}\`)` (`theme.tsx:23`,
+    /// default display) or `onDone('Theme picker dismissed', { display:
+    /// 'system' })` (`:26`).
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 /// Maps to: CC `theme.tsx:15-32` `ThemePickerCommand`.
@@ -32,11 +32,18 @@ pub fn ThemePickerCommand<'a>(
     let mut cancelled = hooks.use_state(|| false);
     if let Some(setting) = selected.get() {
         selected.set(None);
-        (props.on_select)(format!("Theme set to {}", setting.setting_value()));
+        (props.on_done)(crate::types::command::LocalCommandUiDone {
+            result: Some(format!("Theme set to {}", setting.setting_value())),
+            ..Default::default()
+        });
     }
     if cancelled.get() {
         cancelled.set(false);
-        (props.on_close)(());
+        (props.on_done)(crate::types::command::LocalCommandUiDone {
+            result: Some(handle_cancel_output()),
+            display: Some(crate::types::command::CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
 
     element! {
@@ -54,7 +61,7 @@ pub fn ThemePickerCommand<'a>(
 }
 
 /// CC `onCancel`'s message (`theme.tsx:26-28`).
-pub fn handle_cancel_output() -> String {
+fn handle_cancel_output() -> String {
     "Theme picker dismissed".to_string()
 }
 
@@ -92,14 +99,22 @@ mod tests {
                 ) {
                     crate::state::app_state::AppStateProvider(
                         children: crate::state::app_state::ProviderChildren::new(move || {
-                            let selected = results.clone();
-                            let closed = results.clone();
+                            let done = results.clone();
                             let echo = results.clone();
                             element! {
                                 View(flex_direction: FlexDirection::Column) {
+                                    // A system-display result is echoed with a
+                                    // " (system)" mark.
                                     ThemePickerCommand(
-                                        on_select: move |result: String| selected.lock().unwrap().push(result),
-                                        on_close: move |_| closed.lock().unwrap().push(handle_cancel_output()),
+                                        on_done: move |result: crate::types::command::LocalCommandUiDone| {
+                                            let system = result.display
+                                                == Some(crate::types::command::CommandResultDisplay::System);
+                                            done.lock().unwrap().push(format!(
+                                                "{}{}",
+                                                result.result.unwrap_or_default(),
+                                                if system { " (system)" } else { "" },
+                                            ));
+                                        },
                                     )
                                     ResultsEcho(results: Some(echo))
                                 }
@@ -217,7 +232,7 @@ mod tests {
     #[test]
     fn theme_command_sets_the_theme_and_reports_it() {
         // CC theme.tsx:21-24: `setTheme(setting)` then `onDone(\`Theme set to
-        // ${setting}\`)`.
+        // ${setting}\`)`, the default display.
         let last = run(vec![KeyCode::Down, KeyCode::Enter]);
         assert!(
             last.contains("setting=light results=[Theme set to light]"),
@@ -227,10 +242,10 @@ mod tests {
 
     #[test]
     fn theme_command_escape_reports_the_dismissal() {
-        // CC theme.tsx:25-27.
+        // CC theme.tsx:25-27: `{ display: 'system' }`.
         let last = run(vec![KeyCode::Esc]);
         assert!(
-            last.contains("setting=dark results=[Theme picker dismissed]"),
+            last.contains("setting=dark results=[Theme picker dismissed (system)]"),
             "{last}"
         );
     }

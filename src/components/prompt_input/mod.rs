@@ -228,10 +228,13 @@ fn build_fast_border_text(
     theme: &Theme,
 ) -> Option<BorderText> {
     show_fast_icon.then(|| {
+        // CC `PromptInput.tsx:3166-3168`: `${getFastIconString(true,
+        // fastModeCooldown)} ${chalk.dim('/fast')}`.
         let fast_segment = if show_fast_icon_hint {
             format!(
-                "{} \x1b[2m/fast\x1b[0m",
-                crate::components::fast_icon::get_fast_icon_string(true, fast_mode_cooldown, theme,)
+                "{} {}",
+                crate::components::fast_icon::get_fast_icon_string(true, fast_mode_cooldown, theme),
+                chalk::Chalk::new().dim().apply("/fast")
             )
         } else {
             crate::components::fast_icon::get_fast_icon_string(true, fast_mode_cooldown, theme)
@@ -2650,100 +2653,29 @@ pub fn PromptInput<'a>(
 
     if show_fast_mode_picker.get() {
         let mut show_for_done = show_fast_mode_picker;
-        let store_for_done = app_store.clone();
         let mut notifications_for_done = notifications.clone();
-        let initial_enabled = app_store
-            .as_ref()
-            .is_some_and(|store| store.get().fast_mode);
-        let unavailable_reason = crate::utils::fast_mode::get_fast_mode_unavailable_reason();
-        let unavailable = unavailable_reason.is_some();
         return element! {
             View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                 FastModePicker(
-                    initial_enabled: initial_enabled,
-                    unavailable_reason: unavailable_reason,
-                    on_done: move |selection: Option<bool>| {
+                    unavailable_reason: crate::utils::fast_mode::get_fast_mode_unavailable_reason(),
+                    // Maps to: CC `PromptInput.tsx:2684-2697`
+                    // `handleFastModeSelect`. The picker applied the choice;
+                    // any result, the cancels' included, becomes the toggle
+                    // notification. It is a `jsx: <Text>{result}</Text>`
+                    // notification, drawn without the text kind's dimColor
+                    // (`Notifications.tsx:286-289`): the plain text color.
+                    on_done: move |done: crate::types::command::LocalCommandUiDone| {
                         show_for_done.set(false);
-                        if let Some(enabled) = selection {
-                            // Maps to: CC fast.tsx:35-58 applyFastMode —
-                            // clearFastModeCooldown (:39), persist to
-                            // userSettings (:40-42, `fastMode: enable ? true
-                            // : undefined`; Null carries the undefined
-                            // delete), then the setAppState toggle. P5-gap
-                            // persist realized 2026-08-02 (P4 batch).
-                            crate::utils::fast_mode::clear_fast_mode_cooldown();
-                            let _ = crate::utils::settings::update_settings_for_source(
-                                crate::utils::settings::SettingSource::User,
-                                &serde_json::Map::from_iter([(
-                                    "fastMode".to_string(),
-                                    if enabled {
-                                        serde_json::Value::Bool(true)
-                                    } else {
-                                        serde_json::Value::Null
-                                    },
-                                )]),
-                            );
-                            if let Some(store) = store_for_done.as_ref() {
-                                store.replace_with(|state| {
-                                    if enabled
-                                        && !crate::utils::fast_mode::is_fast_mode_supported_by_model(
-                                            state.main_loop_model.as_deref(),
-                                        )
-                                    {
-                                        state.main_loop_model =
-                                            Some(crate::utils::fast_mode::get_fast_mode_model());
-                                        state.main_loop_model_for_session = None;
-                                    }
-                                    state.fast_mode = enabled;
-                                });
-                            }
-                            {
-                                let context = &mut notifications_for_done;
-                                context.add_notification(crate::context::notifications::Notification::text(
+                        if let Some(result) = done.result.filter(|result| !result.is_empty()) {
+                            notifications_for_done.add_notification(
+                                crate::context::notifications::Notification::text(
                                     "fast-mode-toggled",
-                                    format!("Fast mode {}", if enabled { "ON" } else { "OFF" }),
+                                    result,
                                     crate::context::notifications::NotificationPriority::Immediate,
-                                ).with_color(if enabled {
-                                    crate::context::notifications::NotificationColor::FastMode
-                                } else {
-                                    crate::context::notifications::NotificationColor::Text
-                                }));
-                            }
-                        } else if unavailable && initial_enabled {
-                            // Source FastModePicker normalizes an unavailable
-                            // previously-on session to OFF when it closes.
-                            // Maps to: CC fast.tsx:100-104 handleCancel —
-                            // gated by `if (initialFastMode)` (:102), then
-                            // applyFastMode(false): clearFastModeCooldown
-                            // (:39), persist `fastMode: undefined` (:40-42;
-                            // Null carries the undefined delete), and the
-                            // setAppState OFF write (:56). P4 batch
-                            // (2026-08-02): SEAM realized — this branch now
-                            // clears the cooldown and persists like CC.
-                            crate::utils::fast_mode::clear_fast_mode_cooldown();
-                            let _ = crate::utils::settings::update_settings_for_source(
-                                crate::utils::settings::SettingSource::User,
-                                &serde_json::Map::from_iter([(
-                                    "fastMode".to_string(),
-                                    serde_json::Value::Null,
-                                )]),
+                                )
+                                .with_color(crate::context::notifications::NotificationColor::Text)
+                                .with_timeout_ms(3000),
                             );
-                            if let Some(store) = store_for_done.as_ref() {
-                                // In-updater guard kept: fast_mode cannot
-                                // change while the picker is open, so this is
-                                // the same `initialFastMode` gate.
-                                store.set_state(|prev| {
-                                    if !prev.fast_mode {
-                                        return crate::state::store::UpdateDecision::Same(());
-                                    }
-                                    let mut next = (**prev).clone();
-                                    next.fast_mode = false;
-                                    crate::state::store::UpdateDecision::Replace {
-                                        next: std::sync::Arc::new(next),
-                                        result: (),
-                                    }
-                                });
-                            }
                         }
                     },
                 )
@@ -3801,6 +3733,8 @@ mod tests {
 
     #[test]
     fn build_fast_border_text_matches_official_top_end_shape_and_hint() {
+        // chalk's level decides the escapes, as in CC; pin a truecolor one.
+        chalk::set_stdout_level(3);
         let theme = *theme::current();
         assert!(build_fast_border_text(false, true, false, &theme).is_none());
 
@@ -3815,7 +3749,7 @@ mod tests {
                 .content
                 .contains(crate::constants::figures::LIGHTNING_BOLT)
         );
-        assert!(border.content.contains("\x1b[2m/fast\x1b[0m"));
+        assert!(border.content.contains("\x1b[2m/fast\x1b[22m"));
 
         let cooldown = build_fast_border_text(true, false, true, &theme).expect("cooldown");
         assert!(cooldown.content.contains("\x1b[2m"));

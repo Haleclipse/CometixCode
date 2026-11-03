@@ -149,9 +149,11 @@ pub fn sandbox_mode_completion_and_update(
 #[derive(Default, Props)]
 pub struct SandboxSettingsProps<'a> {
     pub dep_check: Option<SandboxDependencyCheck>,
-    /// CC `onComplete(result)`; `None` is `onComplete(undefined, { display:
-    /// 'skip' })`.
-    pub on_complete: HandlerMut<'a, Option<String>>,
+    /// CC `onComplete`, the command's onDone: `onComplete(result)` (default
+    /// display, `SandboxSettings.tsx:81-95`, `SandboxOverridesTab.tsx:99`) or
+    /// `onComplete(undefined, { display: 'skip' })` (`:102`, `:189`,
+    /// `SandboxOverridesTab.tsx:110`). Inside the panel `None` is the skip.
+    pub on_complete: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 /// Maps to: CC `SandboxSettings.tsx:25-160`.
@@ -194,7 +196,16 @@ pub fn SandboxSettings<'a>(
     if let Some(result) = result {
         let mut pending_result = pending_result;
         pending_result.set(None);
-        (props.on_complete)(result);
+        (props.on_complete)(match result {
+            Some(message) => crate::types::command::LocalCommandUiDone {
+                result: Some(message),
+                ..Default::default()
+            },
+            None => crate::types::command::LocalCommandUiDone {
+                display: Some(crate::types::command::CommandResultDisplay::Skip),
+                ..Default::default()
+            },
+        });
     }
     // The first result of a render stands: Enter and Esc read in one chunk
     // must not let the cancel overwrite the choice already written.
@@ -443,8 +454,13 @@ mod tests {
                     View(flex_direction: FlexDirection::Column) {
                         SandboxSettings(
                             dep_check: Some(SandboxDependencyCheck::default()),
-                            on_complete: move |result: Option<String>| {
-                                completed.lock().unwrap().push(result);
+                            // Recorded as the panel's own two forms: a
+                            // default-display result, or `None` for the skip.
+                            on_complete: move |done: crate::types::command::LocalCommandUiDone| {
+                                let skip = done.display
+                                    == Some(crate::types::command::CommandResultDisplay::Skip);
+                                assert!(skip || done.display.is_none(), "{done:?}");
+                                completed.lock().unwrap().push((!skip).then(|| done.result.unwrap_or_default()));
                             },
                         )
                         ResultsEcho(results: Some(results))

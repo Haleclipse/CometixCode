@@ -72,9 +72,10 @@ impl SettingsTab {
 
 #[derive(Default, Props)]
 pub struct SettingsProps<'a> {
-    pub on_close: HandlerMut<'a, ()>,
-    /// Official Config `onClose(result)` path for save-and-close summaries.
-    pub on_result: HandlerMut<'a, String>,
+    /// Maps to official Settings `onClose`, the command's onDone: Esc here
+    /// is "Status dialog dismissed" whatever the tab (`Settings.tsx:72`);
+    /// Config's own closes pass through (`:94`).
+    pub on_close: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
     /// Maps to official Settings `defaultTab` prop used by `/usage`.
     pub default_tab: Option<SettingsTab>,
     /// Readonly session id for the Status tab. This may come from a restored
@@ -120,7 +121,17 @@ pub fn Settings<'a>(
     // Maps to official `configOwnsEsc`: Config search clears/exits before
     // Settings closes the local command UI.
     let mut config_owns_esc = hooks.use_state(|| false);
-    let mut pending_config_result = hooks.use_state(|| None::<String>);
+    let mut pending_config_result =
+        hooks.use_state(|| None::<crate::types::command::LocalCommandUiDone>);
+    // Whether the mounted Config came up with this pane's first render. Tabs
+    // unmount an unselected tab's content (`Tabs.tsx:303-305`), so once the
+    // Config tab is left, any later Config mounts after Settings. The first
+    // `/config` render is taken as not suspending at `Config.tsx:303`.
+    let mut config_mounted_with_settings =
+        hooks.use_state(move || initial_tab == SettingsTab::Config);
+    if selected_tab.get() != SettingsTab::Config && config_mounted_with_settings.get() {
+        config_mounted_with_settings.set(false);
+    }
 
     // CC `Settings.tsx:62` `useExitOnCtrlCDWithKeybindings()` lives in
     // `SettingsExitBinding`, the pane's first child: see there.
@@ -193,12 +204,16 @@ pub fn Settings<'a>(
     let config_result = pending_config_result.read().clone();
     if let Some(result) = config_result {
         pending_config_result.set(None);
-        (props.on_result)(result);
+        (props.on_close)(result);
     }
 
     if should_close.get() {
         should_close.set(false);
-        (props.on_close)(());
+        (props.on_close)(crate::types::command::LocalCommandUiDone {
+            result: Some("Status dialog dismissed".to_string()),
+            display: Some(crate::types::command::CommandResultDisplay::System),
+            ..Default::default()
+        });
     }
 
     let tab = selected_tab.get();
@@ -246,9 +261,9 @@ pub fn Settings<'a>(
                                 header_focused: is_header_focused,
                                 on_focus_header: move |_| { let mut header = header_focused; header.set(true); },
                                 on_tabs_hidden_change: move |hidden| tabs_hidden.set(hidden),
-                                on_close: move |_| should_close.set(true),
-                                on_result: move |result| pending_config_result.set(Some(result)),
+                                on_close: move |result| pending_config_result.set(Some(result)),
                                 on_is_search_mode_change: move |owns| config_owns_esc.set(owns),
+                                mounted_after_settings: !config_mounted_with_settings.get(),
                             )
                         }.into_any()
                     },
@@ -308,29 +323,48 @@ mod tests {
         }
     }
 
+    #[derive(Default, Props)]
+    struct SettingsCloseProbeProps {
+        default_tab: Option<SettingsTab>,
+    }
+
+    /// Settings until its `onClose` fires, then the reported result and its
+    /// display: "settings closed: <result> [system|default]".
     #[component]
-    fn SettingsCloseProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    fn SettingsCloseProbe(
+        props: &SettingsCloseProbeProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
         let current_theme = *theme::current();
         let runtime = crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
             &mut hooks,
             crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
         );
-        let closed = hooks.use_state(|| false);
+        let closed = hooks.use_state(|| None::<String>);
+        let default_tab = props.default_tab.unwrap_or(SettingsTab::Config);
         element! {
             ContextProvider(value: Context::owned(runtime)) {
 
                 ContextProvider(value: Context::owned(current_theme)) {
                 crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(move || if closed.get() {
-                        element! { Text(content: "settings closed") }.into_any()
+                    children: crate::state::app_state::ProviderChildren::new(move || if let Some(closed) = closed.read().clone() {
+                        element! { Text(content: format!("settings closed: {closed}")) }.into_any()
                     } else {
                         element! {
                             Settings(
-                                on_close: move |_| {
+                                on_close: move |done: crate::types::command::LocalCommandUiDone| {
                                     let mut closed = closed;
-                                    closed.set(true);
+                                    let display = match done.display {
+                                        Some(crate::types::command::CommandResultDisplay::System) => "system",
+                                        None => "default",
+                                        Some(other) => panic!("unexpected display {other:?}"),
+                                    };
+                                    closed.set(Some(format!(
+                                        "{} [{display}]",
+                                        done.result.unwrap_or_default()
+                                    )));
                                 },
-                                default_tab: Some(SettingsTab::Config),
+                                default_tab: Some(default_tab),
                             )
                         }.into_any()
                     }),
@@ -683,9 +717,125 @@ mod tests {
 
         let text_after_second_escape =
             render_settings_close_probe_text(vec![press(KeyCode::Esc), press(KeyCode::Esc)]);
+        // CC `Config.tsx:1557-1565` `handleEscape`: revert, then
+        // `onClose('Config dialog dismissed', { display: 'system' })`.
         assert!(
-            text_after_second_escape.contains("settings closed"),
+            text_after_second_escape.contains("settings closed: Config dialog dismissed [system]"),
             "second Esc after Config exits search mode should close Settings; canvas=\n{text_after_second_escape}"
+        );
+    }
+
+    #[derive(Default, Props)]
+    struct SettingsDoneHarnessProps {
+        default_tab: Option<SettingsTab>,
+        done: Option<async_channel::Sender<crate::types::command::LocalCommandUiDone>>,
+    }
+
+    /// Settings under its providers, its `onClose` forwarded to `done`.
+    #[component]
+    fn SettingsDoneHarness(
+        props: &SettingsDoneHarnessProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let runtime = crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
+            &mut hooks,
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
+        );
+        let default_tab = props.default_tab;
+        let done = props.done.clone().expect("done channel");
+        element! {
+            ContextProvider(value: Context::owned(runtime)) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            let done = done.clone();
+                            element! {
+                                Settings(
+                                    on_close: move |result| done.try_send(result).expect("done channel open"),
+                                    default_tab: default_tab,
+                                )
+                            }
+                            .into_any()
+                        }),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Drives Settings with `steps` (each key waits for a frame showing its
+    /// needle) and returns the first `onClose` it reports.
+    fn drive_settings(
+        default_tab: SettingsTab,
+        steps: Vec<(&'static str, KeyCode)>,
+    ) -> Option<crate::types::command::LocalCommandUiDone> {
+        use futures::future::{Either, select};
+        let (done_tx, done_rx) = async_channel::unbounded();
+        let (keys, events) = async_channel::unbounded();
+        let mut steps = std::collections::VecDeque::from(steps);
+        let done = futures::executor::block_on(async {
+            let mut app = element! {
+                SettingsDoneHarness(default_tab: Some(default_tab), done: Some(done_tx))
+            };
+            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(110, 30),
+            ));
+            loop {
+                match select(render_loop.next(), Box::pin(done_rx.recv())).await {
+                    Either::Right((done, _)) => break done.ok(),
+                    Either::Left((None, _)) => break None,
+                    Either::Left((Some(canvas), _)) => {
+                        let text = canvas.to_string();
+                        if steps
+                            .front()
+                            .is_some_and(|(needle, _)| text.contains(needle))
+                        {
+                            let (_, code) = steps.pop_front().expect("front step");
+                            keys.try_send(press(code)).expect("event channel open");
+                        }
+                    }
+                }
+            }
+        });
+        assert!(steps.is_empty(), "every step ran: {steps:?}");
+        done
+    }
+
+    #[test]
+    fn config_reached_by_tab_switch_cedes_list_escape_to_settings_like_official() {
+        // Config mounts after Settings here, so Ink runs Settings' Esc
+        // listener first (mount order): "Status dialog dismissed", and
+        // Config's revert never runs. Each key waits for the footer of the
+        // focus state it targets.
+        assert_eq!(
+            drive_settings(
+                SettingsTab::Status,
+                vec![
+                    ("Tab/←/→ switch tabs", KeyCode::Right),
+                    ("←/→ tab switch", KeyCode::Down),
+                    ("Type to filter", KeyCode::Esc),
+                    ("Space change", KeyCode::Esc),
+                ],
+            ),
+            Some(crate::types::command::LocalCommandUiDone {
+                result: Some("Status dialog dismissed".to_string()),
+                display: Some(crate::types::command::CommandResultDisplay::System),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn settings_escape_outside_config_reports_the_status_dismissal() {
+        // CC `Settings.tsx:72`: whatever the tab, Settings' own Esc is
+        // "Status dialog dismissed" (system).
+        assert_eq!(
+            drive_settings(SettingsTab::Usage, vec![("Settings", KeyCode::Esc)]),
+            Some(crate::types::command::LocalCommandUiDone {
+                result: Some("Status dialog dismissed".to_string()),
+                display: Some(crate::types::command::CommandResultDisplay::System),
+                ..Default::default()
+            })
         );
     }
 

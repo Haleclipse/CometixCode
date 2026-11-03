@@ -17,8 +17,10 @@ use std::sync::Arc;
 
 #[derive(Default, Props)]
 pub struct MemoryCommandPanelProps<'a> {
-    pub on_close: HandlerMut<'a, ()>,
-    pub on_result: HandlerMut<'a, String>,
+    /// CC `MemoryCommand`'s `onDone`: "Opened memory file at …" (`memory.tsx:62-65`,
+    /// system), the error (`:68`, default display) or "Cancelled memory
+    /// editing" (`:73`, system).
+    pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
 /// Maps to the official private `MemoryCommand` component.
@@ -85,9 +87,14 @@ pub fn MemoryCommandPanel<'a>(
         }
     });
 
+    let system = |text: String| crate::types::command::LocalCommandUiDone {
+        result: Some(text),
+        display: Some(crate::types::command::CommandResultDisplay::System),
+        ..Default::default()
+    };
     if pending_close.get() {
         pending_close.set(false);
-        (props.on_close)(());
+        (props.on_done)(system("Cancelled memory editing".to_string()));
     }
     let selection = { pending_selection.read().clone() };
     if let Some(memory_path) = selection {
@@ -98,8 +105,14 @@ pub fn MemoryCommandPanel<'a>(
     if let Some(result) = completed {
         completed_selection.set(None);
         match result {
-            Ok(message) => (props.on_result)(message),
-            Err(error) => (props.on_result)(format!("Error opening memory file: {error}")),
+            Ok(message) => (props.on_done)(system(message)),
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.clone()));
+                (props.on_done)(crate::types::command::LocalCommandUiDone {
+                    result: Some(format!("Error opening memory file: {error}")),
+                    ..Default::default()
+                });
+            }
         }
     }
 
