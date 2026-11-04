@@ -16,7 +16,9 @@ use super::message_queue_manager::{
 /// queue carrier currently stores the normalized text form, so the
 /// ContentBlockParam branch in CC is represented by the single string field.
 fn is_slash_command(command: &QueuedCommand) -> bool {
-    command.value.trim_start().starts_with('/')
+    use crate::utils::string_utils::JsTrim;
+    // `cmd.value.trim()`: JS whitespace, U+FEFF included.
+    command.value.js_trim().starts_with('/')
 }
 
 /// Dequeues one executable group from the main-thread queue.
@@ -72,6 +74,14 @@ mod tests {
         let slash = process_queue_if_ready().expect("slash command");
         assert_eq!(slash.len(), 1);
         assert_eq!(slash[0].value, "/help");
+
+        // `cmd.value.trim()` is JS trim, which strips U+FEFF too.
+        enqueue(QueuedCommand::new("\u{feff}/help", "prompt"));
+        enqueue(QueuedCommand::new("after", "prompt"));
+        let slash = process_queue_if_ready().expect("slash command after a BOM");
+        assert_eq!(slash.len(), 1);
+        assert_eq!(slash[0].value, "\u{feff}/help");
+        assert_eq!(process_queue_if_ready().expect("the prompt").len(), 1);
 
         enqueue(QueuedCommand::new("echo hi", "bash"));
         let bash = process_queue_if_ready().expect("bash command");

@@ -1612,6 +1612,10 @@ struct McpPromptSlashCommandSubmit {
     command: crate::commands::Command,
     args: String,
     tool_permission_context: ToolPermissionContext,
+    /// CC's `onSubmit` awaits the SessionStart hooks before submitting
+    /// (`REPL.tsx:4664-4665`); a queued command's `executeQueuedInput`
+    /// (`:5144-5174`) does not.
+    await_pending_hooks: bool,
 }
 
 /// What the synchronous `on_submit` callback hands to the async submit path.
@@ -5848,11 +5852,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // the store after the wait, so a wait refreshes what the
                 // submit read before it.
                 let mut submit = submit;
-                if await_pending_hooks.call().await {
+                if submit.await_pending_hooks && await_pending_hooks.call().await {
                     submit.tool_permission_context = app_store_for_mcp.tool_permission_context();
                 }
                 // `find_mcp_prompt_command` only yields bound commands.
                 let Some(binding) = submit.command.mcp_prompt.clone() else {
+                    user_input_on_processing.set(None);
                     return;
                 };
                 // CC `processSlashCommand.tsx:705-708`: a user-invocable prompt
@@ -5973,6 +5978,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
         }
     });
+    // The queue drain runs a queued MCP prompt command through the same path.
+    let mcp_prompt_submit_action_for_queue = mcp_prompt_submit_action.clone();
 
     // Maps to: CC `commands/copy/copy.tsx::copyOrWriteToFile`. Keep OSC/file
     // transport async and component-bound rather than blocking a retained
@@ -7282,6 +7289,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     command: command.clone(),
                     args: parsed.args,
                     tool_permission_context: tool_permission_context_for_submit,
+                    await_pending_hooks: true,
                 });
                 return;
             }
@@ -7603,6 +7611,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     hooks.use_interval(
         {
             let cron_scheduler = cron_scheduler.clone();
+            let mcp_prompt_submit_action_for_cron = mcp_prompt_submit_action_for_queue;
             let prompt_submit_for_cron = prompt_submit.clone();
             let prompt_shell_sender_for_cron = prompt_shell_channel.0.clone();
             let mock_pump_tx_for_cron = mock_pump_tx.clone();
@@ -7750,6 +7759,51 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 }
                 if next.mode != "prompt" && next.mode != "task-notification" {
                     return;
+                }
+                // CC drains a queued slash command through `handlePromptSubmit`
+                // → `processUserInput` → `processSlashCommand`, which awaits an
+                // MCP prompt command's `getPromptForCommand` before the turn
+                // (`processSlashCommand.tsx:1170`). The port fetches MCP
+                // prompts on the submit path's async job, so a queued one
+                // takes that job too, without the SessionStart wait
+                // (`executeQueuedInput`, `REPL.tsx:5144-5174`). Its input is
+                // shown as the one being processed (`processUserInput.ts:
+                // 141-147`, not for `isMeta`). Seam: CC holds the queue and
+                // later submits with `queryGuard.reserve()`
+                // (`handlePromptSubmit.ts:437`), which the port has not
+                // ported; the processing input stands in for it, so a meta
+                // one is not held (LOCAL_COMMAND_OUTPUT_CENSUS §14).
+                if next.mode == "prompt" && !next.skip_slash_commands && queued_commands.len() == 1
+                {
+                    let mcp_command = crate::utils::slash_command_parsing::parse_slash_command(
+                        &next.value,
+                    )
+                    .and_then(|parsed| {
+                        crate::services::mcp::client::find_mcp_prompt_command(
+                            &parsed.name,
+                            &commands_for_cron,
+                        )
+                        .map(|command| (command.clone(), parsed.args))
+                    });
+                    if let Some((command, args)) = mcp_command {
+                        let queued = queued_commands
+                            .into_iter()
+                            .next()
+                            .expect("one queued command");
+                        if !queued.is_meta {
+                            let mut user_input_on_processing = user_input_on_processing_for_cron;
+                            user_input_on_processing.set(Some(queued.value.clone()));
+                        }
+                        mcp_prompt_submit_action_for_cron(McpPromptSlashCommandSubmit {
+                            input: queued.value,
+                            turn_id: queued.uuid.unwrap_or_else(|| Uuid::new_v4().to_string()),
+                            command,
+                            args,
+                            tool_permission_context: permission_store.tool_permission_context(),
+                            await_pending_hooks: false,
+                        });
+                        return;
+                    }
                 }
                 let mcp_state_for_input = runtime_mcp_context
                     .as_ref()
@@ -13020,6 +13074,146 @@ mod tests {
             )),
             "{:?}",
             resumed.messages
+        );
+    }
+
+    #[test]
+    fn a_queued_mcp_prompt_command_fetches_its_prompt_like_official() {
+        // CC drains a queued slash command through `handlePromptSubmit` →
+        // `processSlashCommand`, which fetches an MCP prompt command's prompt
+        // (`handlePromptSubmit.ts:472-496`). The drain used to hand it to the
+        // synchronous dispatcher, which holds no prompt for an MCP command,
+        // and answered "…its execution is not wired.". The server here cannot
+        // start, so the fetch ends in `ensureConnectedClient`'s error.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = env_lock().lock().unwrap();
+        crate::utils::message_queue_manager::clear_command_queue();
+        let server = "cometix_absent_mcp";
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.mcp = Arc::new(crate::state::app_state_store::McpState {
+            commands: vec![crate::services::mcp::client::mcp_command_for_test(
+                server,
+                "summarize",
+                Some("Summarize docs"),
+                &["path"],
+            )],
+            ..Default::default()
+        });
+        let store = crate::state::store::AppStore::new(initial, None);
+        let (probe, query_channels) = held_query_probe("before-mcp-prompt");
+        // Dropping the started query's channel ends that query, which frees
+        // the guard and lets the queued command run.
+        let mut query_channels = Some(query_channels);
+        let theme = *theme::current();
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(theme)) {
+                        IsolatedRepl(app_store: Some(store.clone()))
+                    }
+                }
+            }
+        }
+        .into_any();
+        let not_connected = format!("MCP server \"{server}\" is not connected");
+        let mut queued_while_running = false;
+        let mut final_text = String::new();
+        // Multi-threaded: the fetch spawns the server process.
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (keys, events) = async_channel::unbounded();
+                let mut frames = Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(events).with_size(120, 32),
+                ));
+                let mut stage = 0;
+                while let Some(canvas) = frames.next().await {
+                    let text = canvas_lines(&canvas).join("\n");
+                    let started = probe.started_queries.lock().unwrap().len();
+                    match stage {
+                        0 => {
+                            for event in text_input_events("first prompt") {
+                                keys.try_send(event).unwrap();
+                            }
+                            stage = 1;
+                        }
+                        1 if started >= 1 => {
+                            for event in
+                                text_input_events(&format!("/mcp__{server}__summarize README.md"))
+                            {
+                                keys.try_send(event).unwrap();
+                            }
+                            stage = 2;
+                        }
+                        2 if !crate::utils::message_queue_manager::get_command_queue()
+                            .is_empty() =>
+                        {
+                            queued_while_running = true;
+                            query_channels = None;
+                            stage = 3;
+                        }
+                        // Either outcome ends the wait, so a regression fails
+                        // the assertions below instead of idling.
+                        3 if text.contains(&not_connected) || text.contains("is not wired") => {
+                            final_text = text;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        drop(query_channels);
+
+        assert!(
+            queued_while_running,
+            "the MCP prompt went through the queue"
+        );
+        assert!(
+            !final_text.contains("is not wired"),
+            "canvas=\n{final_text}"
+        );
+        let model_messages = probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("rendered snapshot")
+            .model_messages
+            .clone();
+        // CC processSlashCommand.tsx:989-1003 under the caveat (:675-681):
+        // the last three rows of the turn.
+        let tail = model_messages
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(|message| match message {
+                Message::User(user) => match user.first_content_block() {
+                    Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.clone(),
+                    other => panic!("expected a text block, got {other:?}"),
+                },
+                other => panic!("expected a user row, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        let caveat = match crate::utils::messages::create_synthetic_user_caveat_message()
+            .first_content_block()
+        {
+            Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.clone(),
+            other => panic!("caveat text, got {other:?}"),
+        };
+        assert_eq!(
+            tail,
+            vec![
+                caveat,
+                format!(
+                    "<command-name>/{server}:summarize (MCP)</command-name>\n            <command-message>{server}:summarize (MCP)</command-message>\n            <command-args>README.md</command-args>"
+                ),
+                format!(
+                    "<local-command-stderr>TelemetrySafeError: {not_connected}</local-command-stderr>"
+                ),
+            ]
         );
     }
 
