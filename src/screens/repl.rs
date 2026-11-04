@@ -680,6 +680,71 @@ fn build_repl_process_user_input_context(
     context
 }
 
+/// A query `onQuery` started whose events the pump still reads. CC reads
+/// each `onQuery` call's generator to its end (`for await … onQueryEvent`,
+/// `REPL.tsx:3757-3767`) under that call's own `thisGeneration` (`:3877`),
+/// so a query `onCancel` force-ended keeps landing its interrupt marker
+/// beside the query started after it.
+#[derive(Clone)]
+struct RunningQuery {
+    handle: QueryHandle,
+    generation: u64,
+}
+
+/// Maps to CC `REPL.tsx:3874-3894`, `onQuery`'s concurrent guard: `try_start`
+/// atomically checks and transitions to running, and the generation it
+/// returns is the one the query's end must present. `None` when a query is
+/// already running; the query is not started. CC also re-enqueues the new
+/// non-meta user texts there, which needs the history append moved after this
+/// check (QueryGuard batch QG2, `docs/QUERY_GUARD_CENSUS.md` §5).
+fn try_start_query(query_guard: &crate::utils::query_guard::QueryGuard) -> Option<u64> {
+    let generation = query_guard.try_start();
+    if generation.is_none() {
+        crate::services::analytics::log_event(
+            "tengu_concurrent_onquery_detected",
+            serde_json::json!({}),
+        );
+    }
+    generation
+}
+
+/// Installs a query `try_start_query` admitted. `active_query` names the
+/// newest (CC's `abortController` state); the query it replaces can only be
+/// one `onCancel` force-ended, and it stays in `running_queries` until its
+/// last event is read.
+fn run_query(
+    active_query: &mut iocraft::hooks::State<Option<QueryHandle>>,
+    running_queries: &mut iocraft::hooks::Ref<Vec<RunningQuery>>,
+    handle: QueryHandle,
+    generation: u64,
+) {
+    {
+        let mut running = running_queries.write();
+        running.retain(|query| query.handle.id != handle.id);
+        running.push(RunningQuery {
+            handle: handle.clone(),
+            generation,
+        });
+    }
+    active_query.set(Some(handle));
+}
+
+/// Stops reading every running query, for the paths that drop the
+/// conversation's queries (`/clear`, `/exit`, resume, exit). Their last
+/// events will not be read, so each ends here as its `onQuery` finally would
+/// (`REPL.tsx:3948`); only the newest can still own the guard.
+fn drop_running_queries(
+    active_query: &mut iocraft::hooks::State<Option<QueryHandle>>,
+    running_queries: &mut iocraft::hooks::Ref<Vec<RunningQuery>>,
+    query_guard: &crate::utils::query_guard::QueryGuard,
+) {
+    active_query.set(None);
+    let dropped = std::mem::take(&mut *running_queries.write());
+    for query in dropped {
+        query_guard.end(query.generation);
+    }
+}
+
 /// Maps to CC `REPL.tsx:3562-3575`, the head of `onQuery` when it queries:
 /// the IDE integration is prepared for the new prompt from the fresh
 /// clients — the diagnostic tracker's query start, and
@@ -3800,7 +3865,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // tools finish after the next one started. Tool execution runs on the
     // query actor, so the writes cross over a REPL-owned channel rather than
     // the calling query's event stream, which stops being read once that
-    // query is replaced.
+    // query is dropped.
     let in_progress_updates = hooks.use_const(|| {
         let (sender, receiver) = futures::channel::mpsc::unbounded::<(String, bool)>();
         (sender, Arc::new(std::sync::Mutex::new(Some(receiver))))
@@ -3938,7 +4003,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to CC `REPL.tsx` `streamMode` + `responseLengthRef`.
     let mut stream_mode = hooks.use_state(|| SpinnerMode::Responding);
     let mut response_length_ref = hooks.use_ref(|| 0usize);
-    let mut stop_hook_spinner_state = hooks.use_state(StopHookSpinnerState::default);
+    let stop_hook_spinner_state = hooks.use_state(StopHookSpinnerState::default);
     // Test-only actor transport: exercise the real REPL consumer and keyboard
     // path with a held query channel, without starting an external model.
     #[cfg(test)]
@@ -3960,6 +4025,51 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             Option::<QueryHandle>::None
         }
     });
+    // Maps to: CC `REPL.tsx:1312-1321` — the query lifecycle state machine
+    // (`useRef(new QueryGuard()).current`) and the single source of truth for
+    // "is a local query in flight", subscribed so a transition re-renders
+    // (`useSyncExternalStore(queryGuard.subscribe, queryGuard.getSnapshot)`).
+    // The guard is not the set of queries the pump reads: after `onCancel`'s
+    // `forceEnd()` it is idle while the aborted query still yields its
+    // interrupt marker (`running_queries`).
+    let query_guard = hooks.use_const(|| Arc::new(crate::utils::query_guard::QueryGuard::new()));
+    let mut running_queries = hooks.use_ref(Vec::<RunningQuery>::new);
+    // Wakes the pump: a query started, a permission row was answered, or a
+    // mock response was queued.
+    let mock_pump_channel =
+        hooks.use_const(|| std::sync::Arc::new(async_channel::unbounded::<()>()));
+    let mock_pump_tx = mock_pump_channel.0.clone();
+    let mock_pump_rx = mock_pump_channel.1.clone();
+    #[cfg(test)]
+    if query_guard.generation() == 0 {
+        if let Some(handle) = active_query.read().clone() {
+            // A probe that mounts with a running query started it through onQuery.
+            if let Some(generation) = query_guard.try_start() {
+                running_queries
+                    .write()
+                    .push(RunningQuery { handle, generation });
+            }
+        }
+    }
+    {
+        let mut query_guard_revision = hooks.use_state(|| 0u64);
+        // The guard lives exactly as long as this component, so its listener
+        // needs no unsubscribe: both drop on unmount.
+        let receiver = hooks.use_const(|| {
+            let (sender, receiver) = async_channel::bounded::<()>(1);
+            let _ = query_guard.subscribe(move || {
+                let _ = sender.try_send(());
+            });
+            Arc::new(receiver)
+        });
+        let receiver = Arc::clone(&receiver);
+        hooks.use_future(async move {
+            while receiver.recv().await.is_ok() {
+                query_guard_revision += 1;
+            }
+        });
+        let _ = query_guard_revision.get();
+    }
     // Partial useClaudeCodeHintRecommendation/usePluginRecommendationBase:
     // retain the existing 250ms pending-slot poll, but resolve on the published
     // process runtime. Source void promises outlive the initiating component;
@@ -4239,6 +4349,37 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Alias kept for call-site clarity: permission reads/writes go through
     // AppStore (CC useAppState + useSetAppState), not a transitional lens.
     let permission_store = app_store.clone();
+    // Maps to: CC `REPL.tsx:2108-2128` `resetLoadingState`. Not mapped:
+    // `setIsExternalLoading(false)` — the port's external source is the mock
+    // runtime's `pending_responses` queue, which drains itself;
+    // `apiMetricsRef` and `endInteractionSpan`, unported
+    // (`docs/QUERY_GUARD_CENSUS.md`). The spinner message and colors are the
+    // stop hook spinner state here.
+    let reset_loading_state: Arc<dyn Fn() + Send + Sync> = {
+        let permission_store = permission_store.clone();
+        Arc::new(move || {
+            let mut user_input_on_processing = user_input_on_processing;
+            if user_input_on_processing.read().is_some() {
+                user_input_on_processing.set(None);
+            }
+            let mut response_length_ref = response_length_ref;
+            response_length_ref.set(0);
+            let mut streaming_text_preview = streaming_text_preview;
+            if streaming_text_preview.read().is_some() {
+                streaming_text_preview.set(None);
+            }
+            let mut streaming_tool_use_ids = streaming_tool_use_ids;
+            if !streaming_tool_use_ids.read().is_empty() {
+                streaming_tool_use_ids.set(Arc::new(std::collections::HashSet::new()));
+            }
+            let mut stop_hook_spinner_state = stop_hook_spinner_state;
+            stop_hook_spinner_state.set(StopHookSpinnerState::default());
+            crate::services::tips::pick_new_spinner_tip(&permission_store);
+            // Speculative bash classifier checks are only valid for the
+            // current turn's commands.
+            crate::tools::bash_tool::bash_permissions::clear_speculative_checks();
+        })
+    };
     let inbox_poller_state =
         hooks.use_state(crate::hooks::use_inbox_poller::InboxPollerState::default);
     let mut classifier_approvals = hooks.use_state(ClassifierApprovalsState::default);
@@ -4354,6 +4495,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     hooks.use_future({
         let app_store = app_store.clone();
         let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+        let query_guard = Arc::clone(&query_guard);
+        let mock_pump_tx = mock_pump_tx.clone();
         async move {
             while let Ok(outcome) = speculation_acceptance_rx.recv().await {
                 let is_complete = matches!(
@@ -4518,12 +4661,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         max_turns: None,
                         tool_use_context,
                     };
-                    // `onQuery([])` prepares the IDE integration too, from
-                    // the store's clients (`REPL.tsx:3566-3569`).
-                    prepare_ide_integration_for_query(&app_store.get().mcp.clients);
-                    stream_mode.set(SpinnerMode::Responding);
-                    response_length_ref.set(0);
-                    active_query.set(Some(spawn_query(params, production_deps())));
+                    if let Some(generation) = try_start_query(&query_guard) {
+                        // `onQuery([])` prepares the IDE integration too, from
+                        // the store's clients (`REPL.tsx:3566-3569`).
+                        prepare_ide_integration_for_query(&app_store.get().mcp.clients);
+                        stream_mode.set(SpinnerMode::Responding);
+                        response_length_ref.set(0);
+                        run_query(
+                            &mut active_query,
+                            &mut running_queries,
+                            spawn_query(params, production_deps()),
+                            generation,
+                        );
+                        let _ = mock_pump_tx.try_send(());
+                    }
                 }
                 user_input_on_processing.set(None);
             }
@@ -4827,6 +4978,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let app_store = app_store.clone();
         let haiku_title_attempted_for_resume = Arc::clone(&haiku_title_attempted);
         let mut haiku_title_for_resume = haiku_title;
+        let query_guard_for_resume = Arc::clone(&query_guard);
+        let reset_loading_state_for_resume = Arc::clone(&reset_loading_state);
         async move {
             while let Ok((invocation, success_message, result, picker)) = resume_processing_rx.recv().await
             {
@@ -4850,12 +5003,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         haiku_title_attempted_for_resume
                             .store(true, std::sync::atomic::Ordering::SeqCst);
                         haiku_title_for_resume.set(None);
-                        user_input_on_processing.set(None);
-                        active_query.set(None);
-                        streaming_text_preview.set(None);
-                        stop_hook_spinner_state.set(StopHookSpinnerState::default());
+                        // CC `REPL.tsx:2455-2456`: `resetLoadingState()` +
+                        // `setAbortController(null)`. The port also stops
+                        // reading the old conversation's queries.
+                        reset_loading_state_for_resume();
+                        drop_running_queries(
+                            &mut active_query,
+                            &mut running_queries,
+                            &query_guard_for_resume,
+                        );
                         in_progress_tool_use_ids.set(Arc::new(std::collections::HashSet::new()));
-                        streaming_tool_use_ids.set(Arc::new(std::collections::HashSet::new()));
                         let next_id = conversation_id.read().wrapping_add(1);
                         conversation_id.set(next_id);
                         set_input_value(String::new());
@@ -5092,10 +5249,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // (Config preview and /verbose write the store; footer indicators overlay
     // the same value when rendering).
     let verbose = crate::state::app_state::use_app_state(&mut hooks, |state| state.verbose);
-    let mock_pump_channel =
-        hooks.use_const(|| std::sync::Arc::new(async_channel::unbounded::<()>()));
-    let mock_pump_tx = mock_pump_channel.0.clone();
-    let mock_pump_rx = mock_pump_channel.1.clone();
     // The tree's animation clock (iocraft's root provides it, as Ink's root
     // App mounts ClockProvider). The pump aims the line-mode preview flush at
     // its 100ms grid so the flush shares a frame with the spinner row's tick.
@@ -5138,23 +5291,28 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let permission_queue_for_cancel = permission_queue;
     let history_state_for_cancel = history_state;
     let streaming_preview_for_cancel = streaming_text_preview;
+    let query_guard_for_cancel = Arc::clone(&query_guard);
+    let reset_loading_state_for_cancel = Arc::clone(&reset_loading_state);
+    let mock_pump_tx_for_cancel = mock_pump_tx.clone();
     let on_cancel = move || {
         // Maps to: CC handleCancel priority 1 —
         // setToolUseConfirmQueue([]) + onCancel() →
         // abortController.abort('user-cancel').
         let mut permission_queue_for_cancel = permission_queue_for_cancel;
         permission_queue_for_cancel.set(Vec::new());
-        if let Some(handle) = active_query_for_on_cancel.read().clone() {
+        // Maps to: CC `REPL.tsx:2832` `queryGuard.forceEnd()`: loading ends
+        // now; the aborted query's own end is skipped as stale, while the
+        // pump keeps reading it for its interrupt marker.
+        query_guard_for_cancel.force_end();
+        if active_query_for_on_cancel.read().is_some() {
             // Maps to: CC REPL.tsx:2839-2844 — preserve partial
             // query text before aborting. Compact has no assistant
             // preview row and therefore skips this query-only path.
             let mut history_state_for_cancel = history_state_for_cancel;
-            let mut streaming_preview_for_cancel = streaming_preview_for_cancel;
             append_partial_streaming_text_message(
                 &mut history_state_for_cancel,
                 streaming_preview_for_cancel.read().clone(),
             );
-            streaming_preview_for_cancel.set(None);
             // No interrupt row here. CC's onCancel
             // (REPL.tsx:2836-2843) pushes ONLY the partial
             // assistant, and says why: it lands "before query.ts
@@ -5165,12 +5323,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             // `signal.reason !== 'interrupt'` guard and the
             // toolUse wording live — minting it here bypassed
             // both.
+        }
+        // Maps to: CC `REPL.tsx:2846` `resetLoadingState()`.
+        reset_loading_state_for_cancel();
+        if let Some(handle) = active_query_for_on_cancel.read().clone() {
             let _ = handle.commands.try_send(QueryCommand::Abort);
             handle.abort_controller.abort();
         }
         if let Some(abort) = active_compact_for_on_cancel.read().clone() {
             abort.abort();
         }
+        // The cleared permission queue no longer holds the pump: wake it to
+        // read the aborted query's last events, as CC's generator runs on.
+        let _ = mock_pump_tx_for_cancel.try_send(());
     };
 
     // Maps to: CC REPL.tsx:2901-2918 `cancelRequestProps`, handed to the
@@ -5191,6 +5356,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         })
     };
     let cancel_request_on_cancel: Arc<dyn Fn() + Send + Sync> = Arc::new(on_cancel);
+    let on_cancel = {
+        let on_cancel = Arc::clone(&cancel_request_on_cancel);
+        move || on_cancel()
+    };
     // Maps to: CC isContextActive guards (useCancelRequest.ts:141-148).
     // Messages screen and local command panels own their own Escape.
     let cancel_request_context_blocked =
@@ -5221,6 +5390,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut loaded_nested_memory_paths = loaded_nested_memory_paths;
         let mock_pump_rx = mock_pump_rx.clone();
         let query_pump_profile = crate::utils::debug::query_pump_profile_enabled();
+        let query_guard_for_pump = Arc::clone(&query_guard);
+        let reset_loading_state = Arc::clone(&reset_loading_state);
         async move {
             let mut query_pump_burst = QueryPumpBurstProfile::default();
             // Line-mode preview coalescing (CC 2.1.280, 100ms). The timer is
@@ -5238,45 +5409,76 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     continue;
                 }
 
-                let active_handle = { active_query.read().clone() };
-                if let Some(handle) = active_handle {
-                    let event = match preview_flush_timer.as_mut() {
-                        Some(timer) => {
-                            let recv = handle.events.recv();
-                            futures::pin_mut!(recv);
-                            match futures::future::select(recv, timer).await {
-                                futures::future::Either::Left((event, _)) => event,
-                                futures::future::Either::Right(((), _)) => {
-                                    // CC 2.1.280 `$5e.flush` → `previewStore.setRaw`.
-                                    preview_flush_timer = None;
-                                    let current_visible = streaming_text_preview
-                                        .read()
-                                        .as_ref()
-                                        .and_then(|preview| {
-                                            visible_streaming_text(
-                                                &preview.raw,
-                                                StreamingTextDisplayMode::Line,
-                                            )
-                                        });
-                                    if let Some(preview) =
-                                        preview_coalescer.flush(current_visible.as_deref())
-                                    {
-                                        streaming_text_preview.set(Some(preview));
-                                    }
-                                    continue;
+                // CC reads each `onQuery` call's generator to its end (`for
+                // await … onQueryEvent(event)`, `REPL.tsx:3757-3767`), and
+                // `onQueryEvent` drops nothing as stale (`:3438`): a query
+                // `onCancel` force-ended keeps landing its interrupt marker
+                // while the next one runs. A wake re-reads the set, so a query
+                // started meanwhile is read at once.
+                let queries = running_queries.read().clone();
+                if !queries.is_empty() {
+                    enum PumpNext {
+                        Event(usize, Result<QueryEvent, async_channel::RecvError>),
+                        Woken(bool),
+                        Flush,
+                    }
+                    let next = {
+                        let events = futures::future::select_all(
+                            queries.iter().map(|query| Box::pin(query.handle.events.recv())),
+                        );
+                        let woken = mock_pump_rx.recv();
+                        futures::pin_mut!(woken);
+                        let event_or_wake = futures::future::select(events, woken);
+                        let event_or_wake = match preview_flush_timer.as_mut() {
+                            Some(timer) => {
+                                match futures::future::select(event_or_wake, timer).await {
+                                    futures::future::Either::Left((next, _)) => Some(next),
+                                    futures::future::Either::Right(((), _)) => None,
                                 }
                             }
+                            None => Some(event_or_wake.await),
+                        };
+                        match event_or_wake {
+                            None => PumpNext::Flush,
+                            Some(futures::future::Either::Left(((event, index, _), _))) => {
+                                PumpNext::Event(index, event)
+                            }
+                            Some(futures::future::Either::Right((woken, _))) => {
+                                PumpNext::Woken(woken.is_ok())
+                            }
                         }
-                        None => handle.events.recv().await,
                     };
-                    let still_active = {
-                        active_query
-                            .read()
-                            .as_ref()
-                            .map(|current| current.id == handle.id.as_str())
-                            .unwrap_or(false)
+                    let (index, event) = match next {
+                        PumpNext::Flush => {
+                            // CC 2.1.280 `$5e.flush` → `previewStore.setRaw`.
+                            preview_flush_timer = None;
+                            let current_visible = streaming_text_preview
+                                .read()
+                                .as_ref()
+                                .and_then(|preview| {
+                                    visible_streaming_text(
+                                        &preview.raw,
+                                        StreamingTextDisplayMode::Line,
+                                    )
+                                });
+                            if let Some(preview) =
+                                preview_coalescer.flush(current_visible.as_deref())
+                            {
+                                streaming_text_preview.set(Some(preview));
+                            }
+                            continue;
+                        }
+                        PumpNext::Woken(true) => continue,
+                        PumpNext::Woken(false) => break,
+                        PumpNext::Event(index, event) => (index, event),
                     };
-                    if !still_active {
+                    let handle = queries[index].handle.clone();
+                    // A dropped query's late events are not read.
+                    if !running_queries
+                        .read()
+                        .iter()
+                        .any(|query| query.handle.id == handle.id)
+                    {
                         continue;
                     }
                     if query_pump_profile {
@@ -5664,8 +5866,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             active_local_command_ui
                                 .set(Some(ActiveLocalCommandUi::from_it2_setup_request(request)));
                         }
-                        Ok(QueryEvent::Terminal(_)) | Err(_) => {
-
+                        event @ (Ok(QueryEvent::Terminal(_)) | Err(_)) => {
                             // Maps to CC `QueryEngine.query()` eager/cowork
                             // result boundary.
                             if crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var("CLAUDE_CODE_EAGER_FLUSH").as_deref()) || crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var("CLAUDE_CODE_IS_COWORK").as_deref()) {
@@ -5677,20 +5878,45 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     ));
                                 }
                             }
-                            streaming_text_preview.set(None);
-                            has_interruptible_tool_in_progress
-                                .store(false, std::sync::atomic::Ordering::SeqCst);
-                            // Maps to CC `REPL.tsx:2118,3910` `setStreamingToolUses([])`,
-                            // cleared alongside `setStreamingText(null)` at the
-                            // same turn boundary.
-                            if !streaming_tool_use_ids.read().is_empty() {
-                                streaming_tool_use_ids
-                                    .set(Arc::new(std::collections::HashSet::new()));
+                            // This query's events end here. A drop site may
+                            // have taken it during the flush; its end ran there.
+                            let ended = {
+                                let mut running = running_queries.write();
+                                running
+                                    .iter()
+                                    .position(|query| query.handle.id == handle.id)
+                                    .map(|position| running.remove(position))
+                            };
+                            if let Some(ended) = ended {
+                                let is_newest = active_query
+                                    .read()
+                                    .as_ref()
+                                    .is_some_and(|current| current.id == ended.handle.id);
+                                if is_newest {
+                                    // The port's backstop for the flag; a newer
+                                    // query's tools own it otherwise.
+                                    has_interruptible_tool_in_progress
+                                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                                    active_query.set(None);
+                                }
+                                // Maps to: CC `onQueryImpl` after its `for await`
+                                // (`REPL.tsx:3825`): a query that returned — an
+                                // abort returns too (`query.ts:1051,1515`) —
+                                // resets the loading state whether or not it
+                                // still owns the guard, a newer query's
+                                // streaming state included. A throw (`Err`: the
+                                // actor ended without a terminal) skips it.
+                                if event.is_ok() {
+                                    reset_loading_state();
+                                }
+                                // Maps to: CC `onQuery`'s finally
+                                // (`REPL.tsx:3945-3954`): only the generation
+                                // that still owns the guard resets again and
+                                // completes the turn.
+                                if query_guard_for_pump.end(ended.generation) {
+                                    reset_loading_state();
+                                }
                             }
-                            stop_hook_spinner_state.set(StopHookSpinnerState::default());
-                            active_query.set(None);
-                            // Maps to: CC `resetLoadingState` → `pickNewSpinnerTip`.
-                            crate::services::tips::pick_new_spinner_tip(&permission_store);
                         }
                     }
                     if query_pump_profile {
@@ -5831,7 +6057,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             Arc::clone(&has_interruptible_tool_in_progress);
         let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
         let await_pending_hooks_for_mcp = await_pending_hooks.clone();
+        let query_guard_for_mcp = Arc::clone(&query_guard);
+        let mut running_queries = running_queries;
         move |submit: McpPromptSlashCommandSubmit| {
+            let query_guard_for_mcp = Arc::clone(&query_guard_for_mcp);
             let runtime_mcp_context = runtime_mcp_context.clone();
             let prompt_submit_for_mcp = prompt_submit_for_mcp.clone();
             let mock_pump_tx_for_mcp = mock_pump_tx_for_mcp.clone();
@@ -5921,14 +6150,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 return;
             };
 
-            if has_interruptible_tool_in_progress
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                if let Some(handle) = active_query.read().clone() {
-                    handle.abort_controller.abort_with_reason("interrupt");
-                    let _ = handle.commands.try_send(QueryCommand::Abort);
-                }
-            }
             // C3c-4: submitted user rows enter the ONE history as `Message`
             // entries (model-visibility by type); the render rows and the
             // typed API history below are projections of the same entries.
@@ -5966,13 +6187,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // fields are seeded from here instead.
                 Some(loaded_nested_memory_paths.read().clone()),
             );
-            if let Some(state) = next_content_replacement_state {
-                content_replacement_state.set(state);
+            if let Some(generation) = try_start_query(&query_guard_for_mcp) {
+                if let Some(state) = next_content_replacement_state {
+                    content_replacement_state.set(state);
+                }
+                stream_mode.set(SpinnerMode::Responding);
+                response_length_ref.set(0);
+                run_query(
+                    &mut active_query,
+                    &mut running_queries,
+                    spawn_query(params, production_deps()),
+                    generation,
+                );
             }
-
-            stream_mode.set(SpinnerMode::Responding);
-            response_length_ref.set(0);
-            active_query.set(Some(spawn_query(params, production_deps())));
             user_input_on_processing.set(None);
             let _ = mock_pump_tx_for_mcp.try_send(());
             }
@@ -6379,9 +6606,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let has_interruptible_tool_in_progress = Arc::clone(&has_interruptible_tool_in_progress);
         let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
         let await_pending_hooks_for_submit = await_pending_hooks.clone();
+        let query_guard_for_submit = Arc::clone(&query_guard);
+        let mut running_queries = running_queries;
         move |request: PromptQuerySubmit| {
             #[cfg(test)]
             let query_probe = query_probe.clone();
+            let query_guard_for_submit = Arc::clone(&query_guard_for_submit);
             let await_pending_hooks = await_pending_hooks_for_submit.clone();
             let app_store_for_submit = app_store_for_submit.clone();
             let prompt_submit_for_submit = prompt_submit_for_submit.clone();
@@ -6596,7 +6826,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let _ = handle.commands.try_send(QueryCommand::Abort);
                         handle.abort_controller.abort();
                     }
-                    active_query.set(None);
+                    drop_running_queries(
+                        &mut active_query,
+                        &mut running_queries,
+                        &query_guard_for_submit,
+                    );
                     permission_queue.set(Vec::new());
                     // CC clear/conversation.ts:170-200 spreads prev AppState:
                     // retain directory/rule grants rather than rerunning startup.
@@ -6652,20 +6886,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     append_prompt_submit_result(&mut history_state, &mut pending_responses, result);
                     if let Some(mut params) = query_params {
                         // The synchronous submit owner has already queued the
-                        // ordinary active-turn prompt/bash case. Preserve the
-                        // original conditional interrupt guard for races and
-                        // immediate commands; a blocking tool must keep running.
-                        if has_interruptible_tool_in_progress
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                        {
-                            if let Some(handle) = active_query.read().clone() {
-                                // Publish the DOM-style abort reason before waking
-                                // the query actor; ShellCommand must observe
-                                // `interrupt` rather than a racing generic abort.
-                                handle.abort_controller.abort_with_reason("interrupt");
-                                let _ = handle.commands.try_send(QueryCommand::Abort);
-                            }
-                        }
+                        // active-turn prompt/bash case and interrupted an
+                        // interruptible tool there (`handlePromptSubmit.ts`).
+                        // A query that started meanwhile is not interrupted
+                        // here: `onQuery` only refuses to start beside it
+                        // (`try_start_query` below).
                         // C3c-4: the submitted user rows already entered the ONE
                         // history as `Message` entries; both query views are
                         // projections of it. Pasted images are blocks of that submitted
@@ -6704,20 +6929,26 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             // above, which already applied the builder-owned fields.
                             None,
                         );
-                        if let Some(state) = next_content_replacement_state {
-                            content_replacement_state.set(state);
+                        if let Some(generation) = try_start_query(&query_guard_for_submit) {
+                            if let Some(state) = next_content_replacement_state {
+                                content_replacement_state.set(state);
+                            }
+                            stream_mode.set(SpinnerMode::Responding);
+                            response_length_ref.set(0);
+                            #[cfg(test)]
+                            let query_handle = if let Some(probe) = query_probe.as_ref() {
+                                probe.started_queries.lock().unwrap().push(params);
+                                probe.next_handle()
+                            } else { spawn_query(params, production_deps()) };
+                            #[cfg(not(test))]
+                            let query_handle = spawn_query(params, production_deps());
+                            run_query(
+                                &mut active_query,
+                                &mut running_queries,
+                                query_handle,
+                                generation,
+                            );
                         }
-
-                        stream_mode.set(SpinnerMode::Responding);
-                        response_length_ref.set(0);
-                        #[cfg(test)]
-                        let query_handle = if let Some(probe) = query_probe.as_ref() {
-                            probe.started_queries.lock().unwrap().push(params);
-                            probe.handle.clone()
-                        } else { spawn_query(params, production_deps()) };
-                        #[cfg(not(test))]
-                        let query_handle = spawn_query(params, production_deps());
-                        active_query.set(Some(query_handle));
                     }
                     // No-query path: the submitted user rows already entered the one
                     // history as `Message` entries above, so the old explicit
@@ -6996,7 +7227,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             let _ = handle.commands.try_send(QueryCommand::Abort);
                             handle.abort_controller.abort();
                         }
-                        active_query.set(None);
+                        drop_running_queries(
+                            &mut active_query,
+                            &mut running_queries,
+                            &query_guard_for_submit,
+                        );
                         permission_queue.set(Vec::new());
                         let current = active_local_command_ui.read().clone();
                         active_local_command_ui.set(clear_local_command_ui(current));
@@ -7068,6 +7303,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         Arc::clone(&has_interruptible_tool_in_progress);
     let pending_responses_for_submit = pending_responses;
     let active_query_for_submit = active_query;
+    let query_guard_for_on_submit = Arc::clone(&query_guard);
     let permission_queue_for_submit = permission_queue;
     let prompt_query_action_for_submit = prompt_query_action.clone();
     let mut on_submit = move |submission: PromptSubmission| {
@@ -7092,8 +7328,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             &submission.text,
             &submission.pasted_contents,
         );
-        let query_guard_active = !pending_responses_for_submit.read().is_empty()
-            || active_query_for_submit.read().is_some()
+        // CC `queryGuard.isActive || isExternalLoading`
+        // (`handlePromptSubmit.ts:251,313`). The permission-queue term is the
+        // port's: a worker's permission request can show with no local query,
+        // and the pump holds every query's events while a permission row is
+        // queued, so a turn started under it would stall until it is
+        // answered (CC streams it behind the dialog).
+        let query_guard_active = query_guard_for_on_submit.is_active()
+            || !pending_responses_for_submit.read().is_empty()
             || !permission_queue_for_submit.read().is_empty();
         // CC decides queueing in `handlePromptSubmit`, after
         // `awaitPendingHooks()` (`handlePromptSubmit.ts:313`), when the first
@@ -7266,7 +7508,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let tool_permission_context_for_submit =
             permission_context_for_submit_handler.tool_permission_context();
         let is_query_active_for_immediate =
-            !pending_responses.read().is_empty() || active_query.read().is_some();
+            query_guard_for_on_submit.is_active() || !pending_responses.read().is_empty();
         classifier_approvals.set(ClassifierApprovalsState::default());
         streaming_text_preview.set(None);
         // Maps to: CC clearing `tipPickedThisTurnRef` on user submit.
@@ -7361,6 +7603,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let mut history_state = history_state;
             let mut pending_responses = pending_responses;
             let mut active_query = active_query;
+            let query_guard_for_inbox = Arc::clone(&query_guard);
+            let mut running_queries = running_queries;
             let mut permission_queue = permission_queue;
             let permission_store = permission_store.clone();
             let mut content_replacement_state = content_replacement_state;
@@ -7390,8 +7634,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // (`user_input_on_processing`). A queued permission request is
                 // not loading — CC's poll pushes worker requests into
                 // `toolUseConfirmQueue` while the leader stays idle.
-                let is_loading_now = !pending_responses.read().is_empty()
-                    || active_query.read().is_some()
+                let is_loading_now = query_guard_for_inbox.is_active()
+                    || !pending_responses.read().is_empty()
                     || user_input_on_processing
                         .read()
                         .as_ref()
@@ -7594,13 +7838,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // above, which already applied the builder-owned fields.
                     None,
                 );
-                if let Some(state) = next_content_replacement_state {
-                    content_replacement_state.set(state);
+                if let Some(generation) = try_start_query(&query_guard_for_inbox) {
+                    if let Some(state) = next_content_replacement_state {
+                        content_replacement_state.set(state);
+                    }
+                    stream_mode.set(SpinnerMode::Responding);
+                    response_length_ref.set(0);
+                    run_query(
+                        &mut active_query,
+                        &mut running_queries,
+                        spawn_query(params, production_deps()),
+                        generation,
+                    );
                 }
-
-                stream_mode.set(SpinnerMode::Responding);
-                response_length_ref.set(0);
-                active_query.set(Some(spawn_query(params, production_deps())));
                 let _ = mock_pump_tx_for_inbox.try_send(());
             }
         },
@@ -7618,6 +7868,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let mut history_state = history_state;
             let mut pending_responses = pending_responses;
             let mut active_query = active_query;
+            let query_guard_for_cron = Arc::clone(&query_guard);
+            let mut running_queries = running_queries;
             let mut permission_queue = permission_queue;
             let permission_store = permission_store.clone();
             let mut content_replacement_state = content_replacement_state;
@@ -7674,9 +7926,22 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // queued forever — no `⏺ Agent "…" completed` row, and
                 // `showSpinner`'s `commandQueueLength > 0` branch
                 // (`REPL.tsx:2245-2263`) spun for the rest of the session.
-                let is_loading_now = !pending_responses.read().is_empty()
-                    || active_query.read().is_some()
-                    || !permission_queue.read().is_empty();
+                //
+                // CC hands the scheduler `isLoading` (`useScheduledTasks.ts:116`,
+                // `REPL.tsx:1336`), whose guard counts a reservation;
+                // `user_input_on_processing` stands for that until the port
+                // reserves (`docs/QUERY_GUARD_CENSUS.md`, QG2). The
+                // permission-queue term is the port's: the pump holds every
+                // query's events while a permission row is queued, so a turn
+                // started under a worker's request would stall until it is
+                // answered, where CC streams it behind the dialog.
+                let is_loading_now = query_guard_for_cron.is_active()
+                    || !pending_responses.read().is_empty()
+                    || !permission_queue.read().is_empty()
+                    || user_input_on_processing_for_cron
+                        .read()
+                        .as_ref()
+                        .is_some_and(|input| !input.is_empty());
 
                 let fired = match cron_scheduler.lock() {
                     Ok(mut scheduler) => scheduler.on_tick(is_loading_now),
@@ -7711,9 +7976,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // on it. During the SessionStart hooks wait CC has not
                 // reserved yet, dequeues, and queues the submit instead
                 // (`:313`); here the submit goes first. One query runs at a
-                // time either way.
-                let still_loading = !pending_responses.read().is_empty()
-                    || active_query.read().is_some()
+                // time either way. The permission-queue term is the port's,
+                // as in the tick above.
+                let still_loading = query_guard_for_cron.is_active()
+                    || !pending_responses.read().is_empty()
                     || !permission_queue.read().is_empty()
                     || active_local_command_ui.read().is_some()
                     || active_prompt_shell_for_cron.read().is_some()
@@ -7860,7 +8126,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let _ = handle.commands.try_send(QueryCommand::Abort);
                         handle.abort_controller.abort();
                     }
-                    active_query.set(None);
+                    drop_running_queries(
+                        &mut active_query,
+                        &mut running_queries,
+                        &query_guard_for_cron,
+                    );
                     permission_queue.set(Vec::new());
                     resume_restore_stores.set(ResumeRestoreStores::default());
                     loaded_nested_memory_paths.set(std::collections::HashSet::new());
@@ -8204,13 +8474,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // above, which already applied the builder-owned fields.
                     None,
                 );
-                if let Some(state) = next_content_replacement_state {
-                    content_replacement_state.set(state);
+                if let Some(generation) = try_start_query(&query_guard_for_cron) {
+                    if let Some(state) = next_content_replacement_state {
+                        content_replacement_state.set(state);
+                    }
+                    stream_mode.set(SpinnerMode::Responding);
+                    response_length_ref.set(0);
+                    run_query(
+                        &mut active_query,
+                        &mut running_queries,
+                        spawn_query(params, production_deps()),
+                        generation,
+                    );
                 }
-
-                stream_mode.set(SpinnerMode::Responding);
-                response_length_ref.set(0);
-                active_query.set(Some(spawn_query(params, production_deps())));
                 let _ = mock_pump_tx_for_cron.try_send(());
             }
         },
@@ -8220,6 +8496,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     );
 
     // Maps to: CC PromptInput → onExit → REPL → exit()
+    let query_guard_for_exit = Arc::clone(&query_guard);
     let on_exit = move |_: ()| {
         if let Some(handle) = active_query.read().clone() {
             // Maps to CC `REPL.tsx` interrupt path preserving partial
@@ -8232,7 +8509,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let _ = handle.commands.try_send(QueryCommand::Abort);
             handle.abort_controller.abort();
         }
-        active_query.set(None);
+        drop_running_queries(
+            &mut active_query,
+            &mut running_queries,
+            &query_guard_for_exit,
+        );
         permission_queue.set(Vec::new());
         let current = active_local_command_ui.read().clone();
         active_local_command_ui.set(clear_local_command_ui(current));
@@ -8766,6 +9047,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             rows: messages.as_ref().clone(),
             model_messages: model_messages.as_ref().clone(),
             query_id: active_query.read().as_ref().map(|handle| handle.id.clone()),
+            query_active: query_guard.is_active(),
+            is_loading: false,
+            show_spinner: false,
+            streaming_text: None,
             local_command_open: active_local_command_ui.read().is_some(),
             input_processing: user_input_on_processing.read().clone(),
             prompt_shell_command: active_prompt_shell_command.read().clone(),
@@ -8872,7 +9157,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let message_selector_visible_snapshot = message_selector_visible.get();
     let hint_recommendation_snapshot = hint_recommendation.read().clone();
     let current_permission = permission_queue.read().first().cloned();
-    let query_is_loading = !pending_responses.read().is_empty() || active_query.read().is_some();
+    // Maps to: CC `REPL.tsx:1336` `isLoading = isQueryActive ||
+    // isExternalLoading`; the port's delayed mock responses
+    // (`pending_responses`) are an external loading source.
+    let query_is_loading = query_guard.is_active() || !pending_responses.read().is_empty();
     let user_input_on_processing_active = user_input_on_processing
         .read()
         .as_ref()
@@ -8918,12 +9206,22 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         is_brief_only,
     });
     // CC brief-only mode suppresses streamed assistant text; the spinner is
-    // retained as its feedback instead.
-    let streaming_text_for_messages = if is_brief_only {
+    // retained as its feedback instead. Messages gets the preview only while
+    // loading (`REPL.tsx:6180-6182`): a query `onCancel` force-ended may
+    // still stream a late delta into it.
+    let streaming_text_for_messages = if is_brief_only || !is_loading {
         None
     } else {
         streaming_text.clone()
     };
+    #[cfg(test)]
+    if let Some(probe) = active_query_probe.as_ref() {
+        if let Some(snapshot) = probe.snapshot.lock().unwrap().as_mut() {
+            snapshot.is_loading = is_loading;
+            snapshot.show_spinner = show_spinner;
+            snapshot.streaming_text = streaming_text_for_messages.clone();
+        }
+    }
     let stop_hook_spinner_suffix_value =
         stop_hook_spinner_suffix(&stop_hook_spinner_state.read(), is_loading);
     let is_empty_session = messages.is_empty() && !is_loading;
@@ -10330,6 +10628,19 @@ mod tests {
         pub(super) start_active: bool,
         pub(super) started_queries: Arc<Mutex<Vec<crate::query::QueryParams>>>,
         pub(super) snapshot: Arc<Mutex<Option<ReplActiveQuerySnapshot>>>,
+        /// Handles for the submitted queries, in order; `handle` once spent.
+        pub(super) later_handles: Arc<Mutex<std::collections::VecDeque<QueryHandle>>>,
+    }
+
+    impl ReplActiveQueryProbe {
+        /// The handle a submitted query runs on.
+        pub(super) fn next_handle(&self) -> QueryHandle {
+            self.later_handles
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| self.handle.clone())
+        }
     }
 
     /// `!` commands whose shell thread has started.
@@ -10340,6 +10651,12 @@ mod tests {
         pub(super) rows: Vec<RenderableMessage>,
         pub(super) model_messages: Vec<Message>,
         pub(super) query_id: Option<String>,
+        /// The query guard's `isActive` (CC `isQueryActive`).
+        pub(super) query_active: bool,
+        /// The rendered `isLoading`, spinner and the preview Messages gets.
+        pub(super) is_loading: bool,
+        pub(super) show_spinner: bool,
+        pub(super) streaming_text: Option<String>,
         pub(super) local_command_open: bool,
         /// `user_input_on_processing`: the input of the submit in flight.
         pub(super) input_processing: Option<String>,
@@ -11813,6 +12130,7 @@ mod tests {
                 resume: None,
             },
             snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
         };
         let text = futures::executor::block_on(async {
             let mut app = element! {
@@ -12313,6 +12631,7 @@ mod tests {
                 resume: None,
             },
             snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
         };
         (probe, (query_events, query_command_rx))
     }
@@ -18929,6 +19248,349 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// CC `REPL.tsx:2816-2880` `onCancel`: `queryGuard.forceEnd()` ends the
+    /// loading at once — the spinner goes — and `resetLoadingState()` runs
+    /// before the abort, while the aborted query keeps yielding: its interrupt
+    /// marker still lands in the history, and its own end is skipped as stale
+    /// (`:3945-3954`).
+    #[tokio::test]
+    async fn cancel_ends_loading_now_and_keeps_the_interrupt_marker_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (query_events, query_event_rx) = async_channel::unbounded();
+        let (query_commands, query_command_rx) = async_channel::unbounded();
+        let abort = crate::tool::AbortController::default();
+        let probe = ReplActiveQueryProbe {
+            start_active: true,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: QueryHandle {
+                id: "held-cancel-query".to_string(),
+                events: Arc::new(query_event_rx),
+                commands: Arc::new(query_commands),
+                abort_controller: abort.clone(),
+                resume: None,
+            },
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        // (query_active, rendered is_loading and spinner, query_id, interrupt
+        // marker in the model history)
+        let state = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            (
+                snapshot.query_active,
+                snapshot.is_loading,
+                snapshot.show_spinner,
+                snapshot.query_id.clone(),
+                has_interrupt_marker(&snapshot.model_messages),
+            )
+        };
+        let held = Some("held-cancel-query".to_string());
+
+        eprintln!("cancel: waiting for the running query");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, true, true, held.clone(), false) {
+                break;
+            }
+        }
+        keys.try_send(key(KeyCode::Esc)).unwrap();
+
+        // forceEnd: no longer loading, the aborted query still read.
+        eprintln!("cancel: waiting for the guard to go idle");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (false, false, false, held.clone(), false) {
+                break;
+            }
+        }
+        assert!(abort.is_aborted());
+        assert!(matches!(
+            query_command_rx.try_recv(),
+            Ok(crate::query::QueryCommand::Abort)
+        ));
+
+        // The aborted query yields its marker, then ends.
+        query_events
+            .send(QueryEvent::Message(Message::User(
+                crate::utils::messages::create_user_interruption_message(false),
+            )))
+            .await
+            .unwrap();
+        drop(query_events);
+        // The marker row is the visible change; the pump reads the closed
+        // channel in the same poll, so that frame has the query gone too.
+        eprintln!("cancel: waiting for the marker and the dropped handle");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (false, false, false, None, true) {
+                break;
+            }
+        }
+    }
+
+    fn has_interrupt_marker(messages: &[Message]) -> bool {
+        messages.iter().any(|message| {
+            matches!(message, Message::User(user) if user.content.iter().any(|content| matches!(
+                content,
+                crate::types::message::UserContent::Text(text)
+                    if text == crate::utils::messages::INTERRUPT_MESSAGE
+            )))
+        })
+    }
+
+    fn held_query_handle(
+        id: &str,
+    ) -> (
+        QueryHandle,
+        async_channel::Sender<QueryEvent>,
+        async_channel::Receiver<crate::query::QueryCommand>,
+    ) {
+        let (events, event_rx) = async_channel::unbounded();
+        let (commands, command_rx) = async_channel::unbounded();
+        let handle = QueryHandle {
+            id: id.to_string(),
+            events: Arc::new(event_rx),
+            commands: Arc::new(commands),
+            abort_controller: crate::tool::AbortController::default(),
+            resume: None,
+        };
+        (handle, events, command_rx)
+    }
+
+    /// CC runs each `onQuery` call to its own end (`REPL.tsx:3757-3767`)
+    /// under its own generation (`:3877`, `:3948`): a prompt submitted after
+    /// `onCancel` starts at once beside the aborted query, whose interrupt
+    /// marker still lands; that query's return resets the loading state
+    /// (`:3825`), but its stale `end` leaves the new query running.
+    #[tokio::test]
+    async fn cancel_then_resubmit_reads_both_queries_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (cancelled, cancelled_events, _cancelled_commands) =
+            held_query_handle("cancelled-query");
+        let (next, next_events, _next_commands) = held_query_handle("next-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: true,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: cancelled,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::new(Mutex::new(std::collections::VecDeque::from([next]))),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        // (query_active, spinner, query_id, interrupt marker, the new answer)
+        let state = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            let answered = snapshot.model_messages.iter().any(|message| {
+                crate::utils::messages::get_assistant_message_text(message).as_deref()
+                    == Some("second answer")
+            });
+            (
+                snapshot.query_active,
+                snapshot.show_spinner,
+                snapshot.query_id.clone(),
+                has_interrupt_marker(&snapshot.model_messages),
+                answered,
+            )
+        };
+        let cancelled_id = Some("cancelled-query".to_string());
+        let next_id = Some("next-query".to_string());
+
+        eprintln!("resubmit: waiting for the running query");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, true, cancelled_id.clone(), false, false) {
+                break;
+            }
+        }
+        keys.try_send(key(KeyCode::Esc)).unwrap();
+        eprintln!("resubmit: waiting for the guard to go idle");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (false, false, cancelled_id.clone(), false, false) {
+                break;
+            }
+        }
+
+        // Not queued: `onQuery` starts it while the aborted query drains.
+        for event in text_input_events("next prompt") {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("resubmit: waiting for the new query");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, true, next_id.clone(), false, false) {
+                break;
+            }
+        }
+        {
+            let started = probe.started_queries.lock().unwrap();
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0].input, "next prompt");
+        }
+
+        // The aborted query lands its marker and returns.
+        cancelled_events
+            .send(QueryEvent::Message(Message::User(
+                crate::utils::messages::create_user_interruption_message(false),
+            )))
+            .await
+            .unwrap();
+        cancelled_events
+            .send(QueryEvent::Terminal(
+                crate::query::transitions::Terminal::new("aborted_streaming"),
+            ))
+            .await
+            .unwrap();
+        eprintln!("resubmit: waiting for the aborted query's marker");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, true, next_id.clone(), true, false) {
+                break;
+            }
+        }
+
+        // The new query answers and ends.
+        next_events
+            .send(QueryEvent::Message(Message::Assistant(
+                crate::utils::messages::create_assistant_message("second answer".to_string()),
+            )))
+            .await
+            .unwrap();
+        drop(next_events);
+        eprintln!("resubmit: waiting for the new query's answer and end");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (false, false, None, true, true) {
+                break;
+            }
+        }
+        drop(cancelled_events);
+    }
+
+    /// CC `onCancel` with the permission dialog focused (`REPL.tsx:2832`,
+    /// `:2854-2857`): the queue clears and the aborted query runs on to its
+    /// interrupt marker. The port's pump, held while a permission row was
+    /// queued, must be woken to read it.
+    #[tokio::test]
+    async fn cancel_in_a_permission_dialog_reads_the_interrupt_marker_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (handle, query_events, _query_commands) = held_query_handle("asking-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: true,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let state = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            (
+                snapshot.query_active,
+                snapshot.query_id.clone(),
+                has_interrupt_marker(&snapshot.model_messages),
+            )
+        };
+
+        query_events
+            .send(QueryEvent::PermissionRequest(racing_bash_request(
+                "toolu_asking",
+            )))
+            .await
+            .unwrap();
+        eprintln!("permission cancel: waiting for the dialog");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if canvas_lines(&frame)
+                .join("\n")
+                .contains("Do you want to proceed?")
+            {
+                break;
+            }
+        }
+        keys.try_send(key(KeyCode::Esc)).unwrap();
+        eprintln!("permission cancel: waiting for the dialog to close");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if !canvas_lines(&frame)
+                .join("\n")
+                .contains("Do you want to proceed?")
+            {
+                break;
+            }
+        }
+        assert!(!state().0, "onCancel force-ends the guard");
+
+        query_events
+            .send(QueryEvent::Message(Message::User(
+                crate::utils::messages::create_user_interruption_message(false),
+            )))
+            .await
+            .unwrap();
+        drop(query_events);
+        eprintln!("permission cancel: waiting for the marker");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (false, None, true) {
+                break;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn permissions_keybinding_during_active_query_matches_official_immediate_completion() {
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -18963,6 +19625,7 @@ mod tests {
                     resume: None,
                 },
                 snapshot: Arc::new(Mutex::new(None)),
+                later_handles: Arc::default(),
             };
             let mut bindings = crate::keybindings::default_bindings::default_bindings();
             bindings.push(crate::keybindings::types::ParsedBinding {
@@ -19218,6 +19881,7 @@ mod tests {
                     resume: None,
                 },
                 snapshot: Arc::new(Mutex::new(None)),
+                later_handles: Arc::default(),
             };
             let mut bindings = crate::keybindings::default_bindings::default_bindings();
             bindings.push(crate::keybindings::types::ParsedBinding {
