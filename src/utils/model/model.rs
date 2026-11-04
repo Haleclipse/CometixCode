@@ -238,45 +238,62 @@ pub fn normalize_model_string_for_api(model: &str) -> String {
         .replace("[2M]", "")
 }
 
-/// Maps to: CC `utils/model/model.ts` `getPublicModelDisplayName(...)`.
-///
-/// Cometix matches first-party marketing names by substring until provider
-/// model-string tables are fully ported.
+// @[MODEL LAUNCH]: Add display name cases for the new model (base + [1m] variant if applicable).
+/// Maps to: CC `utils/model/model.ts:349-384` `getPublicModelDisplayName`:
+/// an exact match against the current provider's model strings, so aliases,
+/// other providers' IDs and IDs that differ from the table (an undated
+/// `claude-haiku-4-5` where first-party lists `claude-haiku-4-5-20251001`)
+/// have no public name.
 pub fn get_public_model_display_name(model: &str) -> Option<String> {
-    let has_1m = crate::utils::context::has_1m_context(model);
-    let lower = model.to_ascii_lowercase();
-    let name = if lower.contains("opus-4-6") {
+    let strings = crate::utils::model::model_strings::get_model_strings();
+    let one_m = |id: &str| format!("{id}[1m]");
+    let name = if model == strings.opus46 {
         "Opus 4.6"
-    } else if lower.contains("opus-4-5") {
+    } else if model == one_m(&strings.opus46) {
+        "Opus 4.6 (1M context)"
+    } else if model == strings.opus45 {
         "Opus 4.5"
-    } else if lower.contains("opus-4-1") {
+    } else if model == strings.opus41 {
         "Opus 4.1"
-    } else if lower.contains("claude-opus-4") || lower.contains("opus-4") {
+    } else if model == strings.opus40 {
         "Opus 4"
-    } else if lower.contains("sonnet-4-6") {
+    } else if model == one_m(&strings.sonnet46) {
+        "Sonnet 4.6 (1M context)"
+    } else if model == strings.sonnet46 {
         "Sonnet 4.6"
-    } else if lower.contains("sonnet-4-5") {
+    } else if model == one_m(&strings.sonnet45) {
+        "Sonnet 4.5 (1M context)"
+    } else if model == strings.sonnet45 {
         "Sonnet 4.5"
-    } else if lower.contains("sonnet-4") {
+    } else if model == strings.sonnet40 {
         "Sonnet 4"
-    } else if lower.contains("haiku-4-5") || lower.contains("haiku-4") {
+    } else if model == one_m(&strings.sonnet40) {
+        "Sonnet 4 (1M context)"
+    } else if model == strings.sonnet37 {
+        "Sonnet 3.7"
+    } else if model == strings.sonnet35 {
+        "Sonnet 3.5"
+    } else if model == strings.haiku45 {
         "Haiku 4.5"
-    } else if lower == "opus" || lower == "opus[1m]" {
-        if has_1m { "Opus 1M" } else { "Opus" }
-    } else if lower == "sonnet" || lower == "sonnet[1m]" {
-        if has_1m { "Sonnet 1M" } else { "Sonnet" }
-    } else if lower == "haiku" {
-        "Haiku"
-    } else if lower == "default" || lower == "__no_preference__" {
-        "Default"
+    } else if model == strings.haiku35 {
+        "Haiku 3.5"
     } else {
         return None;
     };
-    Some(if has_1m && !name.contains("1M") {
-        format!("{name} 1M")
-    } else {
-        name.to_string()
-    })
+    Some(name.to_string())
+}
+
+/// Maps to: CC `utils/model/model.ts:386-393` `maskModelCodename`: the first
+/// dash-separated segment keeps 3 UTF-16 units, the rest become `*`.
+fn mask_model_codename(base_name: &str) -> String {
+    let mut parts = base_name.split('-');
+    let codename: Vec<u16> = parts.next().unwrap_or("").encode_utf16().collect();
+    let kept = String::from_utf16_lossy(&codename[..codename.len().min(3)]);
+    let masked = format!("{kept}{}", "*".repeat(codename.len().saturating_sub(3)));
+    std::iter::once(masked.as_str())
+        .chain(parts)
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// Maps to: CC `utils/model/model.ts` `getPublicModelName(...)` (:425).
@@ -287,7 +304,7 @@ pub fn get_public_model_name(model: &str) -> String {
     format!("Claude ({model})")
 }
 
-/// Maps to: CC `utils/model/model.ts` `renderModelName(...)`.
+/// Maps to: CC `utils/model/model.ts:395-415` `renderModelName`.
 pub fn render_model_name(model: &str) -> String {
     if let Some(public) = get_public_model_display_name(model) {
         return public;
@@ -296,12 +313,59 @@ pub fn render_model_name(model: &str) -> String {
         crate::utils::build_profile::InternalCapability::Models,
     ) {
         let resolved = parse_user_specified_model(model);
+        if let Some(ant_model) = crate::utils::model::ant_models::resolve_ant_model(Some(model)) {
+            let base_name = strip_1m_suffix(&ant_model.model);
+            let masked = mask_model_codename(base_name);
+            let suffix = if crate::utils::context::has_1m_context(&resolved) {
+                "[1m]"
+            } else {
+                ""
+            };
+            return masked + suffix;
+        }
         if resolved != model {
             return format!("{model} ({resolved})");
         }
         return resolved;
     }
     model.to_string()
+}
+
+/// `model.replace(/\[1m\]$/i, '')` (`model.ts:404`).
+fn strip_1m_suffix(model: &str) -> &str {
+    let len = model.len();
+    if len >= 4 && model.is_char_boundary(len - 4) && model[len - 4..].eq_ignore_ascii_case("[1m]")
+    {
+        &model[..len - 4]
+    } else {
+        model
+    }
+}
+
+/// Maps to: CC `utils/model/model.ts:556-567` `modelDisplayString`.
+pub fn model_display_string(model: Option<&str>) -> String {
+    let Some(model) = model else {
+        if crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Models,
+        ) {
+            return format!(
+                "Default for Ants ({})",
+                render_default_model_setting(&get_default_main_loop_model_setting())
+            );
+        } else if crate::utils::auth::is_claude_ai_subscriber() {
+            return format!(
+                "Default ({})",
+                get_claude_ai_user_default_model_description(false)
+            );
+        }
+        return format!("Default ({})", get_default_main_loop_model());
+    };
+    let resolved_model = parse_user_specified_model(model);
+    if model == resolved_model {
+        resolved_model
+    } else {
+        format!("{model} ({resolved_model})")
+    }
 }
 
 /// Maps to: CC `utils/model/model.ts` `isNonCustomOpusModel(...)`.
@@ -487,7 +551,105 @@ pub fn get_marketing_name_for_model(model_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
+
+    /// CC `model.ts:349-384` `getPublicModelDisplayName` matches the current
+    /// provider's model strings exactly; `renderModelName` (`:395-415`) falls
+    /// back to the ID (external) or `alias (resolved)` (internal), and
+    /// `getPublicModelName` (`:425-431`) to `Claude (id)`.
+    #[test]
+    fn model_display_names_match_official_exact_table() {
+        let (_isolated, _lock) = IsolatedModelOptions::locked();
+        let internal = crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Models,
+        );
+        assert_eq!(render_model_name("claude-opus-4-6"), "Opus 4.6");
+        assert_eq!(
+            render_model_name("claude-opus-4-6[1m]"),
+            "Opus 4.6 (1M context)"
+        );
+        assert_eq!(
+            render_model_name("claude-sonnet-4-6[1m]"),
+            "Sonnet 4.6 (1M context)"
+        );
+        assert_eq!(render_model_name("claude-haiku-4-5-20251001"), "Haiku 4.5");
+        assert_eq!(
+            get_public_model_name("claude-haiku-4-5-20251001"),
+            "Claude Haiku 4.5"
+        );
+        // Not in the table: an undated ID and an alias.
+        assert_eq!(get_public_model_display_name("claude-haiku-4-5"), None);
+        assert_eq!(get_public_model_display_name("opus"), None);
+        assert_eq!(get_public_model_name("opus"), "Claude (opus)");
+        assert_eq!(
+            render_model_name("opus"),
+            if internal {
+                "opus (claude-opus-4-6)"
+            } else {
+                "opus"
+            }
+        );
+        // Bedrock's strings replace first-party's.
+        let _bedrock = EnvVarGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
+        assert_eq!(
+            get_public_model_display_name("us.anthropic.claude-opus-4-6-v1").as_deref(),
+            Some("Opus 4.6")
+        );
+        assert_eq!(get_public_model_display_name("claude-opus-4-6"), None);
+    }
+
+    /// CC `model.ts:556-567` `modelDisplayString`.
+    #[test]
+    fn model_display_string_matches_official_branches() {
+        let (isolated, _lock) = IsolatedModelOptions::locked();
+        let internal = crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Models,
+        );
+        assert_eq!(model_display_string(Some("opus")), "opus (claude-opus-4-6)");
+        assert_eq!(
+            model_display_string(Some("claude-sonnet-4-5-20250929")),
+            "claude-sonnet-4-5-20250929"
+        );
+        if internal {
+            assert_eq!(
+                model_display_string(None),
+                "Default for Ants (Opus 4.6 (1M context))"
+            );
+        } else {
+            // Logged out, then a Pro subscriber (`:288-296`).
+            assert_eq!(model_display_string(None), "Default (claude-sonnet-4-6)");
+            std::fs::write(
+                isolated.config_dir().join(".credentials.json"),
+                serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": "model-display-test-token",
+                        "refreshToken": "model-display-test-refresh",
+                        "expiresAt": 4_102_444_800_000u64,
+                        "scopes": ["user:inference"],
+                        "subscriptionType": "pro"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+            assert_eq!(
+                model_display_string(None),
+                "Default (Sonnet 4.6 · Best for everyday tasks)"
+            );
+        }
+    }
+
+    /// CC `model.ts:386-393` `maskModelCodename`: the first dash-separated
+    /// segment keeps 3 UTF-16 units.
+    #[test]
+    fn mask_model_codename_matches_official() {
+        assert_eq!(mask_model_codename("capybara-v2-fast"), "cap*****-v2-fast");
+        assert_eq!(mask_model_codename("ab"), "ab");
+        assert_eq!(mask_model_codename(""), "");
+        assert_eq!(strip_1m_suffix("claude-x[1M]"), "claude-x");
+        assert_eq!(strip_1m_suffix("claude-x[1m]-y"), "claude-x[1m]-y");
+    }
 
     /// Maps to: CC `isOpus1mMergeEnabled()` (`utils/model/model.ts`). Every
     /// input is process state at the source, so the test drives process state.

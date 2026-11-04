@@ -4230,13 +4230,18 @@ fn model_fallback_warning_message(
     fallback_model: &str,
 ) -> Message {
     // Maps to CC `query.ts:945-948` `yield createSystemMessage(
-    // `Switched to ${fallback} due to high demand for ${original}`,
-    // 'warning')` — a whole system `Message` in the one history (batch D3);
-    // the API projection drops system members.
+    // `Switched to ${renderModelName(fallback)} due to high demand for
+    // ${renderModelName(original)}`, 'warning')` — a whole system `Message`
+    // in the one history (batch D3); the API projection drops system members.
+    use crate::utils::model::model::render_model_name;
     Message::System(
         crate::types::message::SystemMessage::informational_with_uuid(
             format!("{turn_id}-model-fallback"),
-            format!("Switched to {fallback_model} due to high demand for {original_model}"),
+            format!(
+                "Switched to {} due to high demand for {}",
+                render_model_name(fallback_model),
+                render_model_name(original_model)
+            ),
             SystemMessageLevel::Warning,
         ),
     )

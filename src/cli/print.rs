@@ -1782,15 +1782,16 @@ fn build_mcp_server_statuses(
         .collect()
 }
 
+/// Maps to: CC `cli/print.ts:1194-1218`: `getModelOptions()` projected to the
+/// SDK model info.
 fn sdk_model_infos() -> Vec<serde_json::Value> {
-    crate::components::model_picker::model_picker_options(usize::MAX)
+    crate::utils::model::model_options::get_model_options(false)
         .into_iter()
         .map(|option| {
-            let value = if option.value == crate::components::model_picker::MODEL_NO_PREFERENCE {
-                "default".to_string()
-            } else {
-                option.value
-            };
+            let value = option
+                .value
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
             let resolved = if value == "default" {
                 crate::utils::model::model::get_default_main_loop_model()
             } else {
@@ -1801,7 +1802,7 @@ fn sdk_model_infos() -> Vec<serde_json::Value> {
                 ("displayName".to_string(), serde_json::json!(option.label)),
                 (
                     "description".to_string(),
-                    serde_json::json!(option.description.unwrap_or_default()),
+                    serde_json::json!(option.description),
                 ),
             ]);
             if crate::utils::effort::model_supports_effort(&resolved) {
@@ -1821,8 +1822,13 @@ fn sdk_model_infos() -> Vec<serde_json::Value> {
             if crate::utils::thinking::model_supports_adaptive_thinking(&resolved) {
                 info.insert("supportsAdaptiveThinking".to_string(), true.into());
             }
-            if crate::utils::fast_mode::is_fast_mode_supported_by_model(Some(&value)) {
+            // CC `isFastModeSupportedByModel(option.value)`: `null` for the
+            // default option, not `'default'`.
+            if crate::utils::fast_mode::is_fast_mode_supported_by_model(option.value.as_deref()) {
                 info.insert("supportsFastMode".to_string(), true.into());
+            }
+            if crate::utils::betas::model_supports_auto_mode(&resolved) {
+                info.insert("supportsAutoMode".to_string(), true.into());
             }
             info.into()
         })
@@ -2861,7 +2867,7 @@ mod mcp_server_status_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
 
     /// CC print `--continue` (`print.ts:4908-4915` →
     /// `loadConversationForResume`) reads the original cwd's project
@@ -4300,11 +4306,44 @@ mod tests {
         }
     }
 
+    /// CC `print.ts:1194-1218` over `getModelOptions()` (logged out): the
+    /// default entry is `'default'`; `supportsFastMode` reads the option's own
+    /// value, `null` for the default; `supportsAutoMode` follows
+    /// `modelSupportsAutoMode` (`betas.ts:160-193`: Opus 4.6 yes, Haiku 4.5
+    /// no).
     #[test]
-    fn sdk_model_info_response_is_non_empty() {
+    fn sdk_model_infos_match_official_model_options() {
+        let (_isolated, _lock) = IsolatedModelOptions::locked();
+        let internal = crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Models,
+        );
         let models = sdk_model_infos();
-        assert!(models.iter().any(|model| model["value"] == "default"));
-        assert!(models.iter().any(|model| model["value"] == "sonnet"));
+        let values: Vec<_> = models
+            .iter()
+            .map(|model| model["value"].as_str().unwrap())
+            .collect();
+        // `modelOptions.ts:272-288` internal, `:325-341` first-party PAYG.
+        let expected: Vec<_> = if internal {
+            vec!["default", "opus[1m]", "sonnet", "sonnet[1m]", "haiku"]
+        } else {
+            vec!["default", "sonnet[1m]", "opus[1m]", "haiku"]
+        };
+        assert_eq!(values, expected);
+        let model = |value: &str| {
+            models
+                .iter()
+                .find(|model| model["value"] == value)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(model("opus[1m]")["supportsFastMode"], true);
+        assert_eq!(model("opus[1m]")["supportsAutoMode"], true);
+        let haiku = model("haiku");
+        assert_eq!(haiku.get("supportsEffort"), None);
+        assert_eq!(haiku.get("supportsFastMode"), None);
+        assert_eq!(haiku.get("supportsAutoMode"), None);
+        // The default resolves to Sonnet 4.6 externally, Opus 4.6 1M internally.
+        assert_eq!(model("default").get("supportsFastMode").is_some(), internal);
     }
 
     #[test]

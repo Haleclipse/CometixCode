@@ -733,7 +733,7 @@ impl crate::tool::ToolCall for ConfigTool {
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
 
     #[test]
     fn config_tool_schema_matches_official_input_shape() {
@@ -865,7 +865,7 @@ mod tests {
     #[tokio::test]
     async fn config_set_does_not_persist_a_model_rejected_on_write() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let fixture = super::prompt::tests::ModelSectionFixture::new();
+        let fixture = IsolatedModelOptions::new(serde_json::json!({}));
         fixture.write_settings(r#"{"availableModels":["haiku"]}"#);
 
         let context = crate::tool::ToolUseContext::default();
@@ -900,7 +900,7 @@ mod tests {
         use crate::tool::ToolCall;
 
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let fixture = super::prompt::tests::ModelSectionFixture::new();
+        let fixture = IsolatedModelOptions::new(serde_json::json!({}));
         fixture.write_settings("{}");
 
         let context = crate::tool::ToolUseContext::default();
@@ -939,7 +939,7 @@ mod tests {
     #[tokio::test]
     async fn config_get_reads_a_present_setting_back_as_its_value() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let fixture = super::prompt::tests::ModelSectionFixture::new();
+        let fixture = IsolatedModelOptions::new(serde_json::json!({}));
         fixture.write_settings(r#"{"model":"opus"}"#);
 
         let context = crate::tool::ToolUseContext::default();
@@ -968,7 +968,7 @@ mod tests {
     #[tokio::test]
     async fn config_set_projects_the_official_app_state_keys_after_the_write() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let fixture = super::prompt::tests::ModelSectionFixture::new();
+        let fixture = IsolatedModelOptions::new(serde_json::json!({}));
         fixture.write_settings("{}");
 
         let store = crate::state::store::AppStore::new(
@@ -1024,7 +1024,7 @@ mod tests {
     #[tokio::test]
     async fn config_set_keeps_the_official_unchanged_guard() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let fixture = super::prompt::tests::ModelSectionFixture::new();
+        let fixture = IsolatedModelOptions::new(serde_json::json!({}));
         fixture.write_settings("{}");
 
         let mut initial = crate::state::app_state_store::AppState::default();
@@ -1052,7 +1052,7 @@ mod tests {
     #[tokio::test]
     async fn config_set_does_not_project_a_write_that_failed() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let fixture = super::prompt::tests::ModelSectionFixture::new();
+        let fixture = IsolatedModelOptions::new(serde_json::json!({}));
         fixture.write_settings("{}");
 
         let store = crate::state::store::AppStore::new(
@@ -1097,7 +1097,7 @@ mod tests {
     #[test]
     fn config_write_reserves_the_official_invalid_path_copy_for_the_official_case() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = super::prompt::tests::ModelSectionFixture::new();
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
         use_real_global_config_file();
 
         assert_eq!(
@@ -1145,7 +1145,7 @@ mod tests {
     #[tokio::test]
     async fn config_remote_control_default_skips_the_write_when_the_key_is_absent() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = super::prompt::tests::ModelSectionFixture::new();
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
         use_real_global_config_file();
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
 
@@ -1194,7 +1194,7 @@ mod tests {
     #[tokio::test]
     async fn config_remote_control_projects_both_bridge_fields() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = super::prompt::tests::ModelSectionFixture::new();
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
         use_real_global_config_file();
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
 
@@ -1246,7 +1246,7 @@ mod tests {
         // `generate_prompt()` below reads the model picker, so pin the process
         // state instead of the developer's own config.
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = super::prompt::tests::ModelSectionFixture::new();
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
 
         let tool = super::ConfigTool;
         assert_eq!(

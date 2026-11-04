@@ -16,7 +16,7 @@ use crate::components::design_system::dialog::Dialog;
 use crate::components::design_system::theme_provider::use_theme;
 use crate::components::language_picker::LanguagePicker;
 use crate::components::model_picker as model;
-use crate::components::model_picker::{ModelPicker, ModelPickerSelection};
+use crate::components::model_picker::{ModelEffortLevel, ModelPicker};
 use crate::components::output_style_picker::OutputStylePicker;
 use crate::components::theme_picker::ThemePicker;
 use crate::constants::product;
@@ -622,6 +622,10 @@ fn config_dialog_dismissed() -> crate::types::command::LocalCommandUiDone {
 pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let settings_snapshot =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.settings.clone());
+    // CC `Config.tsx:208-210`.
+    let is_fast_mode = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        crate::utils::fast_mode::is_fast_mode_enabled() && state.fast_mode
+    });
     let runtime_display_context = hooks
         .try_use_context::<crate::state::store::AppStore>()
         .map(|store| store.clone());
@@ -1117,31 +1121,32 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
             }
             .into_any()
         } else if active_submenu == SettingsSubmenu::Model {
+            // CC `Config.tsx:1826-1858`: `initial={mainLoopModel}` (the row,
+            // `:949`, shows `'Default (recommended)'` for null), no
+            // `skipSettingsWrite`. The model write itself is the preview row;
+            // writing it to disk belongs to the /config write batch.
             let initial = items
                 .read()
                 .iter()
                 .find(|item| item.id == active_submenu.setting_id())
-                .map(|item| model_value_for_display(&item.display_value()));
+                .map(|item| model_value_for_display(&item.display_value()))
+                .filter(|value| value != model::MODEL_NO_PREFERENCE);
+            let show_fast_mode_notice = crate::utils::fast_mode::is_fast_mode_enabled()
+                && is_fast_mode
+                && crate::utils::fast_mode::is_fast_mode_supported_by_model(initial.as_deref())
+                && crate::utils::fast_mode::is_fast_mode_available();
             element! {
                 ContextProvider(value: Context::owned(theme)) {
                     View(flex_direction: FlexDirection::Column) {
                         ModelPicker(
                             initial: initial,
-                            header_text: None,
-                            session_model_label: None,
-                            is_standalone_command: false,
-                            skip_settings_write: true,
-                            show_fast_mode_notice: false,
-                            show_fast_mode_available_hint: false,
-                            fast_mode_is_on: false,
-                            exit_pending: false,
-                            exit_key_name: None,
-                            on_select: move |selection: ModelPickerSelection| {
+                            show_fast_mode_notice: show_fast_mode_notice,
+                            on_select: move |(model, _effort): (Option<String>, Option<ModelEffortLevel>)| {
                                 let mut all = items.read().clone();
                                 apply_settings_submenu_selection(
                                     &mut all,
                                     SettingsSubmenu::Model,
-                                    selection.display_label(),
+                                    model.as_deref().unwrap_or("Default (recommended)"),
                                 );
                                 items.set(all);
                                 submenu.set(None);
@@ -1442,7 +1447,7 @@ mod tests {
     use super::*;
     use crate::utils::config::GlobalConfig;
     use crate::utils::settings::types::SettingsJson;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvLock};
+    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK, TestEnvLock};
     use crate::utils::theme::{self, ThemeName};
     use futures::{StreamExt, stream};
     use std::fs;
@@ -2794,6 +2799,9 @@ mod tests {
             temp_root.join("session-projects"),
         );
         let _write_guard = EnvVarGuard::unset("COMETIX_WRITE_ENABLED");
+        // The Model step reads `getModelOptions`; the fresh config home has no
+        // credentials, and these pin the rest of what it reads.
+        let _model_env = IsolatedModelOptions::clear_model_env();
 
         let cwd = std::env::current_dir().expect("test should know current directory");
         let snapshots = vec![
@@ -2853,7 +2861,9 @@ mod tests {
         model_events.push(press(KeyCode::Enter));
         let model_text = drive_config_keys_text(model_events);
         assert!(
-            model_text.contains("Model") && model_text.contains("Sonnet"),
+            model_text
+                .lines()
+                .any(|line| line.contains("Model") && line.contains(second_model_option())),
             "Model selection should update only the in-memory preview; canvas=\n{model_text}"
         );
 
@@ -3283,12 +3293,44 @@ mod tests {
         );
     }
 
+    /// Opens the Model submenu and, once the picker shows, plays `keys`, one
+    /// per frame (as `drive_output_style_submenu_text`).
+    fn drive_model_submenu_text(keys: Vec<TerminalEvent>) -> String {
+        let mut open = text_events("model");
+        open.push(press(KeyCode::Enter));
+        open.push(press(KeyCode::Char(' ')));
+        let mut batches: Vec<_> = open.into_iter().map(|event| (None, vec![event])).collect();
+        let mut keys = keys.into_iter();
+        batches.push((Some("Select model"), keys.next().into_iter().collect()));
+        batches.extend(keys.map(|event| (None, vec![event])));
+        let canvases =
+            drive_harness_waiting(element!(ConfigWithProviderEchoHarness).into_any(), batches);
+        canvas_lines(canvases.last().unwrap()).join("\n")
+    }
+
+    /// The model list's second entry, which Down then Enter selects: CC
+    /// `modelOptions.ts:325-341` (first-party pay-as-you-go: Sonnet 1M after
+    /// the default) and `:272-288` (internal: merged Opus 1M). The row shows
+    /// the raw value (`Config.tsx:949`).
+    fn second_model_option() -> &'static str {
+        use crate::utils::build_profile::{InternalCapability, has_internal_capability};
+        if has_internal_capability(InternalCapability::Models) {
+            "opus[1m]"
+        } else {
+            "sonnet[1m]"
+        }
+    }
+
     #[test]
     fn config_model_picker_renders_official_modelpicker_shape() {
-        let mut events = text_events("model");
-        events.push(press(KeyCode::Enter));
-        events.push(press(KeyCode::Char(' ')));
-        let text = render_text_with_events(events);
+        use crate::utils::build_profile::{InternalCapability, has_internal_capability};
+        let _isolated = IsolatedModelOptions::locked();
+        let text = drive_model_submenu_text(Vec::new());
+        let default_description = if has_internal_capability(InternalCapability::Models) {
+            "Use the default model for Ants (currently Opus 4.6 (1M context))"
+        } else {
+            "Use the default model (currently Sonnet 4.6)"
+        };
 
         assert!(text.contains("Select model"), "canvas=\n{text}");
         assert!(
@@ -3301,8 +3343,7 @@ mod tests {
         );
         assert!(
             text.lines().any(|line| {
-                line.contains("Default (recommended)")
-                    && line.contains("Use the default model (currently Sonnet 4.6)")
+                line.contains("Default (recommended)") && line.contains(default_description)
             }),
             "ModelPicker should use official compact rows with inline descriptions; canvas=\n{text}"
         );
@@ -3326,12 +3367,8 @@ mod tests {
 
     #[test]
     fn config_model_picker_effort_cycle_updates_visual_preview_only() {
-        let mut events = text_events("model");
-        events.push(press(KeyCode::Enter));
-        events.push(press(KeyCode::Char(' ')));
-        events.push(press(KeyCode::Down));
-        events.push(press(KeyCode::Right));
-        let text = render_text_with_timed_events(events);
+        let _isolated = IsolatedModelOptions::locked();
+        let text = drive_model_submenu_text(vec![press(KeyCode::Down), press(KeyCode::Right)]);
 
         assert!(
             text.contains("◈ Max effort"),
@@ -3345,15 +3382,12 @@ mod tests {
 
     #[test]
     fn config_model_selection_updates_preview_in_memory_only() {
-        let mut events = text_events("model");
-        events.push(press(KeyCode::Enter));
-        events.push(press(KeyCode::Char(' ')));
-        events.push(press(KeyCode::Down));
-        events.push(press(KeyCode::Enter));
-        let text = render_text_with_events(events);
+        let _isolated = IsolatedModelOptions::locked();
+        let text = drive_model_submenu_text(vec![press(KeyCode::Down), press(KeyCode::Enter)]);
 
         assert!(
-            text.contains("Model") && text.contains("Sonnet"),
+            text.lines()
+                .any(|line| line.contains("Model") && line.contains(second_model_option())),
             "selecting a ModelPicker option should update only the in-memory row value; canvas=\n{text}"
         );
         assert!(

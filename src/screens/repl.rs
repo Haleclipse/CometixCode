@@ -10314,8 +10314,8 @@ mod tests {
     use crate::types::command::ResumeEntrypoint;
     use crate::types::message::UserContent;
     use crate::utils::test_env::{
-        CLIPBOARD_OFF_SYSTEM, EnvVarGuard, IsolatedProjectSettings, PinnedProjectDir,
-        TEST_ENV_LOCK, TestEnvLock, in_child_process,
+        CLIPBOARD_OFF_SYSTEM, EnvVarGuard, IsolatedModelOptions, IsolatedProjectSettings,
+        PinnedProjectDir, TEST_ENV_LOCK, TestEnvLock, in_child_process,
     };
     use crate::utils::{conversation, conversation_recovery, theme};
     use futures::{StreamExt, stream};
@@ -18580,20 +18580,32 @@ mod tests {
 
     #[test]
     fn model_command_selection_appends_local_command_output_and_restores_prompt() {
+        use crate::utils::build_profile::{InternalCapability, has_internal_capability};
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
+        // The picker lists `getModelOptions`, which the subscription and the
+        // model variables decide.
+        let _isolated = IsolatedModelOptions::locked();
+        // The second entry: Sonnet 1M after the default for first-party
+        // pay-as-you-go, the merged Opus 1M for the internal list
+        // (`modelOptions.ts:325-341`, `:272-288`).
+        let selected = if has_internal_capability(InternalCapability::Models) {
+            "Set model to Opus 4.6 (1M context)"
+        } else {
+            "Set model to Sonnet 4.6 (1M context)"
+        };
         // Down waits for the picker and Enter for the moved focus: a Down
         // consumed by PromptInput would make Enter pick the first option,
         // which a bare "Set model to" needle also matches. The script then
         // exits, so the picker-cleared check covers every frame from the
         // output row on.
-        let final_needles = ["/model", "Set model to Sonnet 4.6", "❯"];
+        let final_needles = ["/model", selected, "❯"];
         let rendered = script_frame_texts(&run_repl_script_to_exit(
             element!(ReplHarness).into_any(),
             vec![
                 script_step(&[], text_input_events("/model")),
                 script_step(&["Select model"], vec![key(KeyCode::Down)]),
-                script_step(&["❯ 2. Sonnet"], vec![key(KeyCode::Enter)]),
+                script_step(&["❯ 2."], vec![key(KeyCode::Enter)]),
                 script_step(&final_needles, Vec::new()),
             ],
         ));
@@ -18605,7 +18617,7 @@ mod tests {
             "model selection should append the local command row; canvas=\n{text}"
         );
         assert!(
-            text.contains("Set model to Sonnet 4.6"),
+            text.contains(selected),
             "model selection should append the official local command output row; canvas=\n{text}"
         );
         assert!(

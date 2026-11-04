@@ -185,23 +185,33 @@ fn assistant_text_special_response(
         | ORG_DISABLED_ERROR_MESSAGE_ENV_KEY
         | ORG_DISABLED_ERROR_MESSAGE_ENV_KEY_WITH_OAUTH
         | TOKEN_REVOKED_ERROR_MESSAGE => Some(text.to_string()),
-        API_TIMEOUT_ERROR_MESSAGE => Some(match crate::utils::process_env::var("API_TIMEOUT_MS").truthy() {
-            Some(ms) => {
-                format!("{API_TIMEOUT_ERROR_MESSAGE} (API_TIMEOUT_MS={ms}ms, try increasing it)")
-            }
-            None => API_TIMEOUT_ERROR_MESSAGE.to_string(),
-        }),
-        CUSTOM_OFF_SWITCH_MESSAGE => Some(
-            "We are experiencing high demand for Opus 4.\nTo continue immediately, use /model to switch to Sonnet and continue coding."
-                .to_string(),
+        API_TIMEOUT_ERROR_MESSAGE => Some(
+            match crate::utils::process_env::var("API_TIMEOUT_MS").truthy() {
+                Some(ms) => {
+                    format!(
+                        "{API_TIMEOUT_ERROR_MESSAGE} (API_TIMEOUT_MS={ms}ms, try increasing it)"
+                    )
+                }
+                None => API_TIMEOUT_ERROR_MESSAGE.to_string(),
+            },
         ),
-        _ if is_api_error_message || starts_with_api_error_prefix(text) => Some(if text == API_ERROR_MESSAGE_PREFIX {
-            "API Error: Please wait a moment and try again.".to_string()
-        } else if verbose {
-            text.to_string()
-        } else {
-            truncate_api_error(text)
-        }),
+        // CC `AssistantTextMessage.tsx:160-169`: names the default Sonnet
+        // (`renderModelName(getDefaultSonnetModel())`).
+        CUSTOM_OFF_SWITCH_MESSAGE => Some(format!(
+            "We are experiencing high demand for Opus 4.\nTo continue immediately, use /model to switch to {} and continue coding.",
+            crate::utils::model::model::render_model_name(
+                &crate::utils::model::model::get_default_sonnet_model()
+            )
+        )),
+        _ if is_api_error_message || starts_with_api_error_prefix(text) => {
+            Some(if text == API_ERROR_MESSAGE_PREFIX {
+                "API Error: Please wait a moment and try again.".to_string()
+            } else if verbose {
+                text.to_string()
+            } else {
+                truncate_api_error(text)
+            })
+        }
         _ => None,
     }
 }

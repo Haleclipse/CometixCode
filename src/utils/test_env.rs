@@ -264,6 +264,123 @@ impl Drop for PinnedProjectDir {
     }
 }
 
+/// The model env variables [`IsolatedModelOptions`] clears.
+const MODEL_OPTIONS_ENV: &[&str] = &[
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+    "CLAUDE_CODE_DISABLE_FAST_MODE",
+    "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT",
+    // Credentials outside the config directory (`utils/auth.ts`): any of
+    // these makes the process a subscriber.
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "ANTHROPIC_UNIX_SOCKET",
+];
+
+/// Pins what `getModelOptions` reads (`utils/model/modelOptions.ts`): a fresh
+/// `CLAUDE_CONFIG_DIR` holding only the given user settings, so no
+/// credentials — the logged-out pay-as-you-go state; a managed-settings root
+/// with nothing in it; a default global config; the model and credential env
+/// variables cleared; and the bootstrap model overrides reset.
+///
+/// The recipes' config directory carries the harness's mock subscriber
+/// identity (justfile `_prep`, `tests/fixtures/credentials.mock.json`), which
+/// selects the subscriber model list; a test that needs the logged-out list
+/// establishes it here, as the justfile asks. Hold [`TEST_ENV_LOCK`] while it
+/// lives ([`Self::locked`] takes both, releasing the lock last).
+pub struct IsolatedModelOptions {
+    root: std::path::PathBuf,
+    config_dir: Option<EnvVarGuard>,
+    managed_dir: Option<EnvVarGuard>,
+    cleared_env: Vec<EnvVarGuard>,
+}
+
+impl IsolatedModelOptions {
+    /// An isolation with no user settings and [`TEST_ENV_LOCK`], for tests
+    /// that only need the model list pinned. The tuple drops in order, so the
+    /// isolation is undone before the lock is released.
+    pub fn locked() -> (Self, TestEnvGuard<'static>) {
+        let lock = TEST_ENV_LOCK.lock().unwrap();
+        (Self::new(serde_json::json!({})), lock)
+    }
+
+    pub fn new(settings: serde_json::Value) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "cometix-model-options-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), settings.to_string()).unwrap();
+        let config_dir = Some(EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root));
+        let managed_dir = Some(EnvVarGuard::set(
+            "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+            root.join("managed"),
+        ));
+        let cleared_env = Self::clear_model_env();
+
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        crate::utils::config::set_test_global_config(Some(Default::default()));
+        crate::bootstrap::state::set_main_loop_model_override(None);
+        crate::bootstrap::state::set_initial_main_loop_model(None);
+
+        Self {
+            root,
+            config_dir,
+            managed_dir,
+            cleared_env,
+        }
+    }
+
+    /// Only the env part, for a test that owns its config directory: the
+    /// model and credential variables, unset until the guards drop.
+    pub fn clear_model_env() -> Vec<EnvVarGuard> {
+        MODEL_OPTIONS_ENV
+            .iter()
+            .map(|name| EnvVarGuard::unset(name))
+            .collect()
+    }
+
+    /// Rewrites the user settings and drops the read-through cache, so the
+    /// next settings read sees them.
+    pub fn write_settings(&self, settings: &str) {
+        std::fs::write(self.root.join("settings.json"), settings).unwrap();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+    }
+
+    /// The isolated user settings directory (`CLAUDE_CONFIG_DIR`).
+    pub fn config_dir(&self) -> &std::path::Path {
+        &self.root
+    }
+}
+
+impl Drop for IsolatedModelOptions {
+    fn drop(&mut self) {
+        self.cleared_env.clear();
+        drop(self.managed_dir.take());
+        drop(self.config_dir.take());
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        crate::utils::config::set_test_global_config(None);
+        crate::bootstrap::state::set_main_loop_model_override(None);
+        crate::bootstrap::state::set_initial_main_loop_model(None);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 mod tests {
     use super::*;
 

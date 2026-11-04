@@ -1601,7 +1601,9 @@ mod tests {
             },
         );
         model_usage.insert(
-            "claude-haiku-4-5".to_string(),
+            // The first-party ID transcripts record (CC `configs.ts:31`); the
+            // display name matches it exactly (`model.ts:377-378`).
+            "claude-haiku-4-5-20251001".to_string(),
             ModelUsageStats {
                 input_tokens: 10_000,
                 output_tokens: 5_000,

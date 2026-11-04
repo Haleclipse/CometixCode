@@ -725,76 +725,7 @@ mod tests {
     use super::*;
     use crate::bootstrap::state::set_initial_main_loop_model;
     use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-
-    /// Drives `getModelOptions()` from a clean, credential-free process state:
-    /// no OAuth (so not a subscriber), first-party provider, no settings file.
-    struct OptionsFixture {
-        root: std::path::PathBuf,
-        config_dir: Option<EnvVarGuard>,
-        cleared_env: Vec<EnvVarGuard>,
-    }
-
-    const CLEARED_ENV: &[&str] = &[
-        "ANTHROPIC_MODEL",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION",
-        "ANTHROPIC_CUSTOM_MODEL_OPTION",
-        "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
-        "ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-        "CLAUDE_CODE_DISABLE_1M_CONTEXT",
-        "CLAUDE_CODE_DISABLE_FAST_MODE",
-    ];
-
-    impl OptionsFixture {
-        fn new(settings: serde_json::Value) -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "cometix-model-options-{}",
-                uuid::Uuid::new_v4().simple()
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(root.join("settings.json"), settings.to_string()).unwrap();
-            let config_dir = Some(EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root));
-
-            let cleared_env = CLEARED_ENV
-                .iter()
-                .map(|name| EnvVarGuard::unset(*name))
-                .collect();
-
-            crate::utils::settings::settings_cache::reset_settings_cache();
-            crate::utils::config::set_test_global_config(Some(Default::default()));
-            crate::bootstrap::state::set_main_loop_model_override(None);
-            set_initial_main_loop_model(None);
-
-            Self {
-                root,
-                config_dir,
-                cleared_env,
-            }
-        }
-    }
-
-    impl Drop for OptionsFixture {
-        fn drop(&mut self) {
-            self.cleared_env.clear();
-            drop(self.config_dir.take());
-            crate::utils::settings::settings_cache::reset_settings_cache();
-            crate::utils::config::set_test_global_config(None);
-            crate::bootstrap::state::set_main_loop_model_override(None);
-            set_initial_main_loop_model(None);
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
+    use crate::utils::test_env::{IsolatedModelOptions, TEST_ENV_LOCK};
 
     fn values(options: &[ModelOption]) -> Vec<Option<&str>> {
         options
@@ -809,7 +740,7 @@ mod tests {
     #[test]
     fn payg_first_party_list_matches_the_official_order_and_copy() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = OptionsFixture::new(serde_json::json!({}));
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
 
         let options = get_model_options_for_audience(BuildAudience::External, false);
         assert_eq!(
@@ -843,7 +774,7 @@ mod tests {
     #[test]
     fn disabling_1m_context_collapses_the_official_opus_merge_branch() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = OptionsFixture::new(serde_json::json!({}));
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
         crate::utils::process_env::set("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
 
         let options = get_model_options_for_audience(BuildAudience::External, false);
@@ -861,7 +792,7 @@ mod tests {
     #[test]
     fn third_party_list_uses_provider_model_ids_and_drops_first_party_pricing() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = OptionsFixture::new(serde_json::json!({}));
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
         crate::utils::process_env::set("CLAUDE_CODE_USE_BEDROCK", "1");
 
         let options = get_model_options_for_audience(BuildAudience::External, false);
@@ -896,7 +827,7 @@ mod tests {
     #[test]
     fn third_party_custom_model_env_replaces_the_official_family_entries() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = OptionsFixture::new(serde_json::json!({}));
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
         crate::utils::process_env::set("CLAUDE_CODE_USE_VERTEX", "1");
         crate::utils::process_env::set("ANTHROPIC_DEFAULT_SONNET_MODEL", "my-sonnet[1m]");
         crate::utils::process_env::set("ANTHROPIC_DEFAULT_OPUS_MODEL", "my-opus");
@@ -937,7 +868,7 @@ mod tests {
     #[test]
     fn env_custom_model_option_is_appended_with_the_official_fallback_copy() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = OptionsFixture::new(serde_json::json!({}));
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
         crate::utils::process_env::set("ANTHROPIC_CUSTOM_MODEL_OPTION", "internal-eval-1");
 
         let options = get_model_options_for_audience(BuildAudience::External, false);
@@ -982,7 +913,7 @@ mod tests {
     #[test]
     fn bootstrap_cached_options_are_appended_and_deduped_by_value() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = OptionsFixture::new(serde_json::json!({}));
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
         crate::utils::config::set_test_global_config(Some(crate::utils::config::GlobalConfig {
             additional_model_options_cache: Some(vec![
                 ModelOption::new(
@@ -1016,7 +947,7 @@ mod tests {
     #[test]
     fn pinned_models_take_the_official_append_branches() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = OptionsFixture::new(serde_json::json!({}));
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
 
         crate::utils::process_env::set("ANTHROPIC_MODEL", "opusplan");
         let options = get_model_options_for_audience(BuildAudience::External, false);
@@ -1059,7 +990,7 @@ mod tests {
     #[test]
     fn initial_main_loop_model_backs_the_pinned_model_lookup() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = OptionsFixture::new(serde_json::json!({}));
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
 
         set_initial_main_loop_model(Some("claude-sonnet-4-5-20250929".to_string()));
         let options = get_model_options_for_audience(BuildAudience::External, false);
@@ -1078,7 +1009,8 @@ mod tests {
     fn allowlist_filters_options_but_always_keeps_the_default() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         {
-            let _fixture = OptionsFixture::new(serde_json::json!({ "availableModels": ["haiku"] }));
+            let _fixture =
+                IsolatedModelOptions::new(serde_json::json!({ "availableModels": ["haiku"] }));
             assert_eq!(
                 values(&get_model_options_for_audience(
                     BuildAudience::External,
@@ -1089,7 +1021,7 @@ mod tests {
         }
         {
             // An empty allowlist blocks every user-specified model.
-            let _fixture = OptionsFixture::new(serde_json::json!({ "availableModels": [] }));
+            let _fixture = IsolatedModelOptions::new(serde_json::json!({ "availableModels": [] }));
             assert_eq!(
                 values(&get_model_options_for_audience(
                     BuildAudience::External,
@@ -1104,19 +1036,13 @@ mod tests {
     /// CC gates on `USER_TYPE === 'ant'` and this port gates on the
     /// `anthropic_internal` build feature. `getAntModels()` is unported, so the
     /// flag-driven entries between the default and the merged Opus option are
-    /// absent (see [`get_ant_model_options`]); everything else is pinned.
-    ///
-    /// The default entry reads `Opus 4.6 1M` where CC renders
-    /// `Opus 4.6 (1M context)`. That gap predates this list: `model.rs`'s
-    /// `get_public_model_display_name` matches by substring instead of CC's
-    /// exact `getModelStrings()` switch (`model.ts:349-384`), and it is shared
-    /// with commit trailers and the components, so it is not retargeted here.
-    /// External builds are unaffected — their default entries come from
-    /// `getClaudeAiUserDefaultModelDescription` or a suffix-free Sonnet ID.
+    /// absent (see [`get_ant_model_options`]); everything else is pinned. The
+    /// default entry renders `claude-opus-4-6[1m]` through CC's exact
+    /// `getPublicModelDisplayName` switch (`model.ts:349-384`).
     #[test]
     fn internal_build_list_matches_the_official_ant_order_minus_flag_models() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = OptionsFixture::new(serde_json::json!({}));
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
 
         let options = get_model_options_for_audience(BuildAudience::AnthropicInternal, false);
         assert_eq!(
@@ -1131,11 +1057,11 @@ mod tests {
         );
         assert_eq!(
             options[0].description,
-            "Use the default model for Ants (currently Opus 4.6 1M)"
+            "Use the default model for Ants (currently Opus 4.6 (1M context))"
         );
         assert_eq!(
             options[0].description_for_model.as_deref(),
-            Some("Default model (currently Opus 4.6 1M)")
+            Some("Default model (currently Opus 4.6 (1M context))")
         );
         assert_eq!(
             options[1].description,
@@ -1149,7 +1075,7 @@ mod tests {
     #[test]
     fn fast_mode_applies_the_official_opus_pricing_suffix() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = OptionsFixture::new(serde_json::json!({}));
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
         crate::utils::process_env::set("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
 
         let options = get_model_options_for_audience(BuildAudience::External, true);

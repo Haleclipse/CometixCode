@@ -97,73 +97,9 @@ fn generate_model_section() -> String {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::super::supported_settings;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-
-    /// Pins the process state `getModelOptions()` reads so the section below is
-    /// the PAYG first-party list rather than whatever the developer's own
-    /// credentials and settings produce.
-    pub(in crate::tools::config_tool) struct ModelSectionFixture {
-        root: std::path::PathBuf,
-        config_dir: Option<EnvVarGuard>,
-        cleared_env: Vec<EnvVarGuard>,
-    }
-
-    impl ModelSectionFixture {
-        pub(in crate::tools::config_tool) fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "cometix-config-prompt-{}",
-                uuid::Uuid::new_v4().simple()
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(root.join("settings.json"), "{}").unwrap();
-            let config_dir = Some(EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root));
-
-            let cleared_env = [
-                "ANTHROPIC_MODEL",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                "ANTHROPIC_CUSTOM_MODEL_OPTION",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-                "CLAUDE_CODE_USE_FOUNDRY",
-                "CLAUDE_CODE_DISABLE_1M_CONTEXT",
-            ]
-            .into_iter()
-            .map(EnvVarGuard::unset)
-            .collect();
-
-            crate::utils::settings::settings_cache::reset_settings_cache();
-            crate::utils::config::set_test_global_config(Some(Default::default()));
-            crate::bootstrap::state::set_main_loop_model_override(None);
-            crate::bootstrap::state::set_initial_main_loop_model(None);
-
-            Self {
-                root,
-                config_dir,
-                cleared_env,
-            }
-        }
-
-        /// Rewrites the fixture's settings and drops the read-through cache so
-        /// the next `getSettings_DEPRECATED()`-equivalent read sees them.
-        pub(in crate::tools::config_tool) fn write_settings(&self, settings: &str) {
-            std::fs::write(self.root.join("settings.json"), settings).unwrap();
-            crate::utils::settings::settings_cache::reset_settings_cache();
-        }
-    }
-
-    impl Drop for ModelSectionFixture {
-        fn drop(&mut self) {
-            self.cleared_env.clear();
-            drop(self.config_dir.take());
-            crate::utils::settings::settings_cache::reset_settings_cache();
-            crate::utils::config::set_test_global_config(None);
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
+    use crate::utils::test_env::{IsolatedModelOptions, TEST_ENV_LOCK};
 
     /// Maps to: CC `prompt.ts:79-88` and `supportedSettings.ts:95-99` — both
     /// read `getModelOptions()`, but the prompt keeps the `value: null` default
@@ -171,11 +107,12 @@ pub(super) mod tests {
     ///
     /// The fixture leaves the process without credentials, so the external
     /// build renders the PAYG first-party list; the internal build takes CC's
-    /// ant branch (`modelOptions.ts:272-288`) regardless of credentials.
+    /// ant branch (`modelOptions.ts:272-288`) regardless of credentials, its
+    /// default named by `getPublicModelDisplayName` (`model.ts:353-354`).
     #[test]
     fn model_prompt_and_options_render_the_official_picker_list() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = ModelSectionFixture::new();
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
 
         let (expected_section, expected_values): (&str, &[&str]) = if cfg!(
             feature = "anthropic_internal"
@@ -183,7 +120,7 @@ pub(super) mod tests {
             (
                 "## Model\n\
                      - model - Override the default model. Available options:\n  \
-                     - null/\"default\": Default model (currently Opus 4.6 1M)\n  \
+                     - null/\"default\": Default model (currently Opus 4.6 (1M context))\n  \
                      - \"opus[1m]\": Opus 4.6 with 1M context - most capable for complex work\n  \
                      - \"sonnet\": Sonnet 4.6 - best for everyday tasks. Generally recommended for most coding tasks\n  \
                      - \"sonnet[1m]\": Sonnet 4.6 with 1M context window - for long sessions with large codebases\n  \

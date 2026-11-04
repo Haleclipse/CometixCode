@@ -44,9 +44,7 @@ use crate::components::base_text_input::{BaseInputState, BaseTextInput};
 use crate::components::bridge_dialog::{BridgeDialog, BridgeDialogSnapshot};
 use crate::components::global_search_dialog::GlobalSearchDialog;
 use crate::components::history_search_dialog::HistorySearchDialog;
-use crate::components::model_picker::{
-    ModelEffortLevel, ModelPicker, ModelPickerSelection, apply_model_picker_selection,
-};
+use crate::components::model_picker::{ModelEffortLevel, ModelPicker};
 use crate::components::prompt_input::input_modes::PromptInputMode;
 use crate::components::prompt_input::prompt_input_help_menu::{
     PROMPT_INPUT_HELP_MENU_HEIGHT, PromptInputHelpMenu,
@@ -437,25 +435,6 @@ fn restore_stash_or_clear(
         pasted_contents.set(std::collections::BTreeMap::new());
         input_mode.set(PromptInputMode::Prompt);
     }
-}
-
-/// Maps to PromptInput.tsx `handleModelSelect`: model changes clear the
-/// session override and disable Fast mode when the selected model cannot use it.
-/// Effort apply is official ModelPicker `handleSelect` / `bt`.
-fn apply_prompt_model_selection(
-    state: &mut crate::state::app_state_store::AppState,
-    model: Option<String>,
-    selected_value: &str,
-    picked_effort: ModelEffortLevel,
-    has_toggled_effort: bool,
-) -> bool {
-    apply_model_picker_selection(
-        state,
-        model,
-        selected_value,
-        picked_effort,
-        has_toggled_effort,
-    )
 }
 
 fn external_editor_api_key_status(status: VerificationStatus) -> ApiKeyVerificationStatus {
@@ -2686,47 +2665,82 @@ pub fn PromptInput<'a>(
 
     if show_model_picker.get() {
         let mut notifications_for_model = notifications.clone();
+        let store_for_model = app_store.clone();
+        // CC :462-464.
+        let is_fast_mode = fast_mode_feature_enabled && fast_mode_on;
+        let main_loop_model_for_session = initial_app_state
+            .as_ref()
+            .and_then(|state| state.main_loop_model_for_session.clone());
+        // Maps to: CC `PromptInput.tsx:2610-2649` `handleModelSelect`.
+        let handle_model_select =
+            move |(model, _effort): (Option<String>, Option<ModelEffortLevel>)| {
+                let mut was_fast_mode_disabled = false;
+                if let Some(store) = store_for_model.as_ref() {
+                    was_fast_mode_disabled = store.replace_with(|prev| {
+                        let disabled = crate::utils::fast_mode::is_fast_mode_enabled()
+                            && !crate::utils::fast_mode::is_fast_mode_supported_by_model(
+                                model.as_deref(),
+                            )
+                            && prev.fast_mode;
+                        prev.main_loop_model = model.clone();
+                        prev.main_loop_model_for_session = None;
+                        // Turn off fast mode if switching to a model that
+                        // doesn't support it.
+                        if disabled {
+                            prev.fast_mode = false;
+                        }
+                        disabled
+                    });
+                }
+                let mut show_model_picker = show_model_picker;
+                show_model_picker.set(false);
+                let effective_fast_mode = is_fast_mode && !was_fast_mode_disabled;
+                let mut message = format!(
+                    "Model set to {}",
+                    crate::utils::model::model::model_display_string(model.as_deref())
+                );
+                if crate::utils::extra_usage::is_billed_as_extra_usage(
+                    model.as_deref(),
+                    effective_fast_mode,
+                    crate::utils::model::model::is_opus_1m_merge_enabled(),
+                ) {
+                    message.push_str(" · Billed as extra usage");
+                }
+                if was_fast_mode_disabled {
+                    message.push_str(" · Fast mode OFF");
+                }
+                notifications_for_model.add_notification(
+                    crate::context::notifications::Notification::text(
+                        "model-switched",
+                        message,
+                        crate::context::notifications::NotificationPriority::Immediate,
+                    )
+                    .with_timeout_ms(3000),
+                );
+                crate::services::analytics::log_event(
+                    "tengu_model_picker_hotkey",
+                    serde_json::json!({"model": model}),
+                );
+            };
+        // Maps to: CC `PromptInput.tsx:2651-2653` `handleModelCancel`.
+        let handle_model_cancel = move |()| {
+            let mut show_model_picker = show_model_picker;
+            show_model_picker.set(false);
+        };
+        // Maps to: CC `PromptInput.tsx:2657-2675`.
         return element! {
             View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                 ModelPicker(
                     initial: initial_model.clone(),
-                    header_text: None,
-                    session_model_label: None,
+                    session_model: main_loop_model_for_session,
+                    on_select: handle_model_select,
+                    on_cancel: handle_model_cancel,
                     is_standalone_command: true,
-                    skip_settings_write: false,
-                    show_fast_mode_notice: show_fast_icon
+                    show_fast_mode_notice: is_fast_mode
                         && crate::utils::fast_mode::is_fast_mode_supported_by_model(
                             initial_model.as_deref(),
-                        ),
-                    show_fast_mode_available_hint: false,
-                    fast_mode_is_on: fast_mode_on,
-                    exit_pending: false,
-                    exit_key_name: None,
-                    on_select: move |selection: ModelPickerSelection| {
-                        let effort_suffix = selection
-                            .effort
-                            .map(|effort| format!(" with {} effort", effort.label()))
-                            .unwrap_or_default();
-                        let suffix = if selection.fast_mode_disabled {
-                            " · Fast mode OFF"
-                        } else {
-                            ""
-                        };
-                        notifications_for_model.add_notification(
-                            crate::context::notifications::Notification::text(
-                                "model-switched",
-                                format!(
-                                    "Model set to {}{effort_suffix}{suffix}",
-                                    selection.display_label()
-                                ),
-                                crate::context::notifications::NotificationPriority::Immediate,
-                            ),
-                        );
-                        show_model_picker.set(false);
-                    },
-                    on_cancel: move |_| {
-                        show_model_picker.set(false);
-                    },
+                        )
+                        && crate::utils::fast_mode::is_fast_mode_available(),
                 )
             }
         }
@@ -3344,7 +3358,7 @@ mod tests {
     use super::*;
     use crate::context::notifications::{Notification, NotificationPriority, NotificationsState};
     use crate::utils::cursor::Cursor;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
     use crate::utils::theme;
     use futures::{StreamExt, stream};
     use std::sync::Arc;
@@ -3757,23 +3771,6 @@ mod tests {
     }
 
     #[test]
-    fn model_selection_disables_fast_mode_for_unsupported_model_like_official() {
-        let mut state = crate::state::app_state_store::AppState::default();
-        state.fast_mode = true;
-        state.main_loop_model = Some("opus".to_string());
-        assert!(apply_prompt_model_selection(
-            &mut state,
-            Some("sonnet".to_string()),
-            "sonnet",
-            ModelEffortLevel::High,
-            false,
-        ));
-        assert!(!state.fast_mode);
-        assert_eq!(state.main_loop_model.as_deref(), Some("sonnet"));
-        assert!(state.main_loop_model_for_session.is_none());
-    }
-
-    #[test]
     fn fast_icon_condition_matches_official_feature_user_availability_gate() {
         assert!(!should_show_fast_icon(false, true, true, false));
         assert!(!should_show_fast_icon(true, false, true, false));
@@ -4080,6 +4077,147 @@ mod tests {
         });
     }
 
+    /// Mounts PromptInput over `store` and plays `steps`, each key sent once
+    /// a frame shows its needle (after the mount frame); returns once a frame
+    /// satisfies `until`.
+    fn drive_prompt_steps(
+        store: crate::state::store::AppStore,
+        steps: Vec<(String, TerminalEvent)>,
+        until: impl Fn(&str) -> bool,
+    ) {
+        futures::executor::block_on(async move {
+            let (keys, key_events) = async_channel::unbounded();
+            let mut app = element! {
+                ContextProvider(value: Context::owned(
+                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                )) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        crate::state::app_state::AppStateProvider(
+                            prebuilt_store: Some(store),
+                            children: crate::state::app_state::ProviderChildren::new(|| element! {
+                                PromptInput(
+                                    on_submit: move |_| {},
+                                    on_exit: move |_| {},
+                                )
+                            }.into_any()),
+                        )
+                    }
+                }
+            };
+            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(key_events).with_size(90, 24),
+            ));
+            let mut text = render_loop.next().await.expect("mount frame").to_string();
+            for (needle, event) in steps {
+                if !text.contains(&needle) {
+                    eprintln!("prompt input: waiting for a frame showing {needle:?}");
+                }
+                while !text.contains(&needle) {
+                    text = render_loop
+                        .next()
+                        .await
+                        .expect("the prompt ended")
+                        .to_string();
+                }
+                keys.try_send(event).expect("event channel open");
+            }
+            eprintln!("prompt input: waiting for the final frame");
+            while !until(&text) {
+                text = render_loop
+                    .next()
+                    .await
+                    .expect("the prompt ended")
+                    .to_string();
+            }
+        });
+    }
+
+    /// CC `PromptInput.tsx:2610-2649` `handleModelSelect` over the picker's
+    /// `(model, effort)`: PromptInput writes the model and clears the session
+    /// override, turns fast mode off for a model without it, and notifies
+    /// `Model set to ${modelDisplayString(model)}` for 3000 ms.
+    #[test]
+    fn prompt_input_model_picker_selection_matches_official_handle_model_select() {
+        use crate::utils::build_profile::{InternalCapability, has_internal_capability};
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _isolated = IsolatedModelOptions::locked();
+        let open = || key_with_modifiers(KeyCode::Char('p'), KeyModifiers::ALT);
+        let closed = |text: &str| !text.contains("Select model");
+        let notification = |store: &crate::state::store::AppStore| {
+            store.get().notifications.current.as_ref().map(|current| {
+                (
+                    current.key.clone(),
+                    current.text.clone(),
+                    current.timeout_ms,
+                )
+            })
+        };
+
+        // The second entry: Sonnet 1M after the default for first-party
+        // pay-as-you-go, the merged Opus 1M internally (`modelOptions.ts:325-341`,
+        // `:272-288`).
+        let (second, display) = if has_internal_capability(InternalCapability::Models) {
+            ("opus[1m]", "opus[1m] (claude-opus-4-6[1m])")
+        } else {
+            ("sonnet[1m]", "sonnet[1m] (claude-sonnet-4-6[1m])")
+        };
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        drive_prompt_steps(
+            store.clone(),
+            vec![
+                (String::new(), open()),
+                ("Select model".to_string(), key(KeyCode::Down)),
+                ("❯ 2.".to_string(), key(KeyCode::Enter)),
+            ],
+            closed,
+        );
+        assert_eq!(store.get().main_loop_model.as_deref(), Some(second));
+        assert_eq!(
+            notification(&store),
+            Some((
+                "model-switched".to_string(),
+                format!("Model set to {display}"),
+                Some(3000)
+            ))
+        );
+
+        // Fast mode on Opus, then Haiku: the initial `opus` is appended as the
+        // current model after Haiku (`ModelPicker.tsx:105-118`), so one Up
+        // reaches Haiku.
+        let mut fast = crate::state::app_state_store::AppState::default();
+        fast.main_loop_model = Some("opus".to_string());
+        fast.main_loop_model_for_session = Some("opusplan".to_string());
+        fast.fast_mode = true;
+        let options =
+            crate::components::model_picker::model_picker_options(Some("opus"), true, 120);
+        let opus = options
+            .iter()
+            .position(|option| option.value == "opus")
+            .expect("the current model is listed");
+        assert_eq!(options[opus - 1].value, "haiku");
+        let store = crate::state::store::AppStore::new(fast, None);
+        drive_prompt_steps(
+            store.clone(),
+            vec![
+                (String::new(), open()),
+                ("Select model".to_string(), key(KeyCode::Up)),
+                (format!("❯ {opus}."), key(KeyCode::Enter)),
+            ],
+            closed,
+        );
+        let state = store.get();
+        assert_eq!(state.main_loop_model.as_deref(), Some("haiku"));
+        assert_eq!(state.main_loop_model_for_session, None);
+        assert!(!state.fast_mode);
+        assert_eq!(
+            notification(&store).map(|(_, text, _)| text),
+            Some("Model set to haiku (claude-haiku-4-5-20251001) · Fast mode OFF".to_string())
+        );
+    }
+
     #[test]
     fn prompt_suggestion_visibility_matches_official_empty_idle_gate() {
         let state = crate::state::app_state_store::PromptSuggestionState {
@@ -4244,45 +4382,8 @@ mod tests {
     }
 
     #[test]
-    fn prompt_input_model_and_thinking_actions_update_runtime_owner_state() {
+    fn prompt_input_thinking_actions_update_runtime_owner_state() {
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let model_store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        drive_prompt_with_store(
-            model_store.clone(),
-            vec![
-                key_with_modifiers(KeyCode::Char('p'), KeyModifiers::ALT),
-                key(KeyCode::Down),
-                key(KeyCode::Enter),
-            ],
-        );
-        assert!(model_store.get().main_loop_model.is_some());
-
-        let max_effort_store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        drive_prompt_with_store(
-            max_effort_store.clone(),
-            vec![
-                key_with_modifiers(KeyCode::Char('p'), KeyModifiers::ALT),
-                key(KeyCode::Down),
-                key(KeyCode::Right),
-                key(KeyCode::Enter),
-            ],
-        );
-        assert_eq!(
-            max_effort_store.get().effort_value,
-            Some(crate::utils::effort::EffortValue::Named("max".to_string())),
-            "ModelPicker High → Max on Sonnet 4.6 must apply Max to AppState"
-        );
-        assert_eq!(
-            max_effort_store.get().main_loop_model.as_deref(),
-            Some("sonnet")
-        );
-
         let thinking_store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
