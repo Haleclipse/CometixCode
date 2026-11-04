@@ -34,6 +34,7 @@ pub mod use_main_loop_model;
 pub mod use_memory_usage;
 pub mod use_merged_commands;
 pub mod use_plugin_recommendation_base;
+pub mod use_queue_processor;
 pub mod use_scheduled_tasks;
 pub mod use_search_input;
 pub mod use_settings_change;

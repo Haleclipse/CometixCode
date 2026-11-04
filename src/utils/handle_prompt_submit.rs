@@ -324,16 +324,14 @@ impl HandlePromptSubmit {
 
     /// Same, minus the `UserPromptSubmit` hooks.
     ///
-    /// For prompts the product delivers on its own — the inbox poller and the
-    /// scheduled-task runner. Both fire from synchronous iocraft callbacks that
-    /// have no `.await`, so they cannot reach the outer layer; they run
-    /// `process_user_input_base` directly.
-    ///
-    /// This is a seam, not a decision: CC routes these through the same
-    /// `processUserInput` as typed input, so a configured hook should see them
-    /// too. Closing it means giving each caller its own `use_async_handler`, the
-    /// way `screens::repl`'s typed path now has one. Tracked as TaskList #45 —
-    /// the name is deliberately loud so it cannot be mistaken for the user path.
+    /// For the inbox poller, which fires from a synchronous iocraft callback
+    /// with no `.await`. Scheduled tasks and other queued prompts go through
+    /// the queue and [`Self::submit_queued_commands_deferred_query_with_context`]
+    /// instead. CC's `handleIncomingPrompt` (`REPL.tsx:5347-5374`) builds the
+    /// user message and calls `onQuery` without `processUserInput` at all, so
+    /// no hook sees it there either; running `process_user_input_base` here is
+    /// the port's (TaskList #45, `docs/QUERY_GUARD_CENSUS.md`). The name is
+    /// deliberately loud so it cannot be mistaken for the user path.
     pub fn submit_prompt_deferred_query_with_context_skipping_hooks(
         &self,
         input: String,
@@ -362,8 +360,10 @@ impl HandlePromptSubmit {
     /// `handlePromptSubmit({ queuedCommands })`. The queue processor isolates
     /// slash and bash commands; this owner still accepts the slash item so its
     /// `skipSlashCommands`, pasted metadata, UUID, and `isMeta` fields follow
-    /// the same execution path as every other queued command.
-    pub fn submit_queued_commands_deferred_query_with_context(
+    /// the same execution path as every other queued command. Each command
+    /// goes through `processUserInput` (`handlePromptSubmit.ts:476`), its
+    /// `UserPromptSubmit` hooks included, as a typed submit's does.
+    pub async fn submit_queued_commands_deferred_query_with_context(
         &self,
         commands: Vec<crate::utils::message_queue_manager::QueuedCommand>,
         tool_use_context: crate::tool::ToolUseContext,
@@ -410,33 +410,36 @@ impl HandlePromptSubmit {
                 Vec::new()
             };
             let input = command.value.clone();
-            let result =
-                super::process_user_input::process_user_input_base(ProcessUserInputParams {
-                    input: input.clone(),
-                    uuid: Some(turn_id.clone()),
-                    mode: ProcessInputMode::Prompt,
-                    pre_expansion_input: command.pre_expansion_value.clone(),
-                    skip_slash_commands: command.skip_slash_commands,
-                    is_meta: command.is_meta,
-                    commands: self.commands.clone(),
-                    tool_use_context: tool_use_context.clone(),
-                    image_content_blocks,
-                    image_paste_ids,
-                });
+            let result = process_user_input(ProcessUserInputParams {
+                input: input.clone(),
+                uuid: Some(turn_id.clone()),
+                mode: ProcessInputMode::Prompt,
+                pre_expansion_input: command.pre_expansion_value.clone(),
+                skip_slash_commands: command.skip_slash_commands,
+                is_meta: command.is_meta,
+                commands: self.commands.clone(),
+                tool_use_context: tool_use_context.clone(),
+                image_content_blocks,
+                image_paste_ids,
+            })
+            .await;
             aggregate.messages.extend(result.messages.clone());
-            aggregate.should_query |= result.should_query;
-            aggregate
-                .allowed_tools
-                .extend(result.allowed_tools.clone().unwrap_or_default());
-            aggregate.local_action = result.local_action.clone();
-            if result.should_query {
-                let mut current =
-                    Self::into_deferred_query(input, turn_id, result, tool_use_context.clone());
-                if let Some(params) = current.query_params.as_mut() {
-                    params.input = inputs.join("\n");
+            // CC `executeUserInput` (`handlePromptSubmit.ts:514-521`): the
+            // turn takes `shouldQuery`, `allowedTools` and the rest from the
+            // first command alone; the others only add their messages.
+            if is_first_command {
+                aggregate.should_query = result.should_query;
+                aggregate.allowed_tools = result.allowed_tools.clone().unwrap_or_default();
+                aggregate.local_action = result.local_action.clone();
+                if result.should_query {
+                    let mut current =
+                        Self::into_deferred_query(input, turn_id, result, tool_use_context.clone());
+                    if let Some(params) = current.query_params.as_mut() {
+                        params.input = inputs.join("\n");
+                    }
+                    aggregate.pending.extend(current.pending);
+                    aggregate.query_params = current.query_params;
                 }
-                aggregate.pending.extend(current.pending);
-                aggregate.query_params = current.query_params;
             }
             is_first_command = false;
         }
@@ -649,6 +652,115 @@ mod tests {
         assert_eq!(params.tool_use_context.agent_id.as_deref(), Some(session));
         assert_eq!(params.input, "/allowed-tools");
         assert_eq!(params.messages.len(), 3);
+    }
+
+    /// CC `executeQueuedInput` → `handlePromptSubmit({ queuedCommands })` →
+    /// `executeUserInput` → `processUserInput` (`handlePromptSubmit.ts:476`):
+    /// a queued prompt meets the `UserPromptSubmit` hooks a typed one does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_commands_run_the_user_prompt_submit_hooks_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let session = "queued-prompt-hook";
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        crate::utils::hooks::session_hooks::add_session_hook(
+            session,
+            crate::services::hooks::HookEvent::UserPromptSubmit,
+            "",
+            crate::services::hooks::HookCommand {
+                command: "printf '%s' '{\"decision\":\"block\",\"reason\":\"queued prompt denied by fixture\"}'"
+                    .to_string(),
+                shell: None,
+                timeout: Some(5.0),
+                condition: None,
+                status: None,
+                once: None,
+                is_async: None,
+                async_rewake: None,
+            },
+        );
+        let mut context = crate::tool::ToolUseContext::default();
+        context.agent_id = Some(session.into());
+        let handler = HandlePromptSubmit::new(Arc::new(Vec::new()));
+        let blocked = handler
+            .submit_queued_commands_deferred_query_with_context(
+                vec![crate::utils::message_queue_manager::QueuedCommand::new(
+                    "queued hello".to_string(),
+                    "prompt",
+                )],
+                context,
+            )
+            .await;
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        assert!(!blocked.should_query);
+        assert!(blocked.query_params.is_none());
+        assert!(blocked.messages.iter().any(|message| matches!(
+            &message.kind,
+            RenderableMessageKind::System(crate::types::message::SystemMessage::Informational { content, .. })
+                if content.contains("queued prompt denied by fixture")
+                    && content.ends_with("Original prompt: queued hello")
+        )));
+    }
+
+    /// CC `executeUserInput` (`handlePromptSubmit.ts:514-521`): a batch's
+    /// `shouldQuery` is its first command's. A hook that stops the first
+    /// prompt stops the turn even though it lets the second through.
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_batch_queries_on_its_first_command_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let session = "queued-batch-first-command";
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        crate::utils::hooks::session_hooks::add_session_hook(
+            session,
+            crate::services::hooks::HookEvent::UserPromptSubmit,
+            "",
+            crate::services::hooks::HookCommand {
+                command: "if grep -q 'blocked first'; then printf '%s' '{\"decision\":\"block\",\"reason\":\"first denied\"}'; fi"
+                    .to_string(),
+                shell: None,
+                timeout: Some(5.0),
+                condition: None,
+                status: None,
+                once: None,
+                is_async: None,
+                async_rewake: None,
+            },
+        );
+        let mut context = crate::tool::ToolUseContext::default();
+        context.agent_id = Some(session.into());
+        let handler = HandlePromptSubmit::new(Arc::new(Vec::new()));
+        let batch = |first: &str, second: &str| {
+            vec![
+                crate::utils::message_queue_manager::QueuedCommand::new(
+                    first.to_string(),
+                    "prompt",
+                ),
+                crate::utils::message_queue_manager::QueuedCommand::new(
+                    second.to_string(),
+                    "prompt",
+                ),
+            ]
+        };
+        let first_blocked = handler
+            .submit_queued_commands_deferred_query_with_context(
+                batch("blocked first", "allowed second"),
+                context.clone(),
+            )
+            .await;
+        let second_blocked = handler
+            .submit_queued_commands_deferred_query_with_context(
+                batch("allowed first", "blocked first again"),
+                context,
+            )
+            .await;
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        assert!(!first_blocked.should_query);
+        assert!(first_blocked.query_params.is_none());
+        assert!(second_blocked.should_query);
+        assert!(second_blocked.query_params.is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]

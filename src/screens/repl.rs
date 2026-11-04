@@ -708,6 +708,32 @@ fn try_start_query(query_guard: &crate::utils::query_guard::QueryGuard) -> Optio
     generation
 }
 
+/// The local commands whose work the port finishes after `processUserInput`
+/// returns — a thread or an async handler answers later. CC awaits that work
+/// inside `executeUserInput`, so its finally (`handlePromptSubmit.ts:598-608`:
+/// release the reservation, clear the processing input) runs after it; here
+/// the completion consumer runs it instead of the submit path.
+fn local_action_finishes_later(action: Option<&SlashCommandAction>) -> bool {
+    matches!(
+        action,
+        Some(
+            SlashCommandAction::SetSessionColor { .. }
+                | SlashCommandAction::Advisor { .. }
+                | SlashCommandAction::ReloadPlugins { .. }
+                | SlashCommandAction::SetupTerminal { .. }
+                | SlashCommandAction::ExportConversation { .. }
+                | SlashCommandAction::BranchConversation { .. }
+                | SlashCommandAction::ResumeByArg { .. }
+                | SlashCommandAction::CopyToClipboard { .. }
+                | SlashCommandAction::GenerateSessionName { .. }
+                | SlashCommandAction::AnalyzeContext { .. }
+                | SlashCommandAction::CompactConversation { .. }
+                | SlashCommandAction::InspectPlan { .. }
+                | SlashCommandAction::EditKeybindings { .. }
+        )
+    )
+}
+
 /// Installs a query `try_start_query` admitted. `active_query` names the
 /// newest (CC's `abortController` state); the query it replaces can only be
 /// one `onCancel` force-ended, and it stays in `running_queries` until its
@@ -1705,6 +1731,10 @@ struct PromptQuerySubmit {
     runtime_mcp_state: crate::state::app_state_store::McpState,
     /// Awaited local-JSX completion rejoins the same submit/query tail.
     completed_local_command: Option<CompletedLocalCommand>,
+    /// The submit as the queue holds it. CC decides queueing after the
+    /// SessionStart wait (`handlePromptSubmit.ts:313`); a submit that finds
+    /// the guard taken once the wait is over is queued with this.
+    queued_command: Option<crate::utils::message_queue_manager::QueuedCommand>,
 }
 
 /// Native capture of CC processUserInput's suspended local-JSX invocation.
@@ -4452,12 +4482,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .is_some_and(should_show_desktop_upsell_startup);
 
     let mut active_local_command_ui = hooks.use_state(|| Option::<ActiveLocalCommandUi>::None);
+    // The last member of each `(…, bool)` below: whether the submit that
+    // dispatched the work holds the guard's reservation, which the consumer
+    // then releases (`local_action_finishes_later`). The immediate local
+    // command path and the resume picker never reserved.
     let resume_processing_channel = hooks.use_const(|| {
         std::sync::Arc::new(async_channel::unbounded::<(
             Option<SlashCommandInvocation>,
             Option<String>,
             Result<crate::utils::session_restore::ProcessedResume, String>,
             Option<ActiveLocalCommandUi>,
+            bool,
         )>())
     });
     let resume_processing_tx = resume_processing_channel.0.clone();
@@ -4466,12 +4501,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         std::sync::Arc::new(async_channel::unbounded::<(
             SlashCommandInvocation,
             Result<String, String>,
+            bool,
         )>())
     });
     let context_processing_tx = context_processing_channel.0.clone();
     let context_processing_rx = context_processing_channel.1.clone();
+    let query_guard_for_context = Arc::clone(&query_guard);
     hooks.use_future(async move {
-        while let Ok((invocation, result)) = context_processing_rx.recv().await {
+        while let Ok((invocation, result, holds_reservation)) = context_processing_rx.recv().await {
             match result {
                 // CC commands/context/context.tsx:66 `onDone(output)`.
                 Ok(output) => {
@@ -4483,6 +4520,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // A throw from `analyzeContextUsage` never reaches onDone:
                 // processSlashCommand.tsx:843-855 logs it and resolves no rows.
                 Err(error) => crate::utils::log::log_error(crate::utils::log::LogError::new(error)),
+            }
+            // CC `executeUserInput`'s finally (`local_action_finishes_later`).
+            if holds_reservation {
+                query_guard_for_context.cancel_reservation();
             }
             user_input_on_processing.set(None);
         }
@@ -4725,6 +4766,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     });
     let compact_processing_tx = compact_processing_channel.0.clone();
     let compact_processing_rx = compact_processing_channel.1.clone();
+    let query_guard_for_compact = Arc::clone(&query_guard);
     hooks.use_future(async move {
         while let Ok((user_message, result)) = compact_processing_rx.recv().await {
             match result {
@@ -4791,6 +4833,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             active_compact_abort.set(None);
             stream_mode.set(SpinnerMode::Responding);
             response_length_ref.set(0);
+            // CC `executeUserInput`'s finally (`local_action_finishes_later`).
+            query_guard_for_compact.cancel_reservation();
             user_input_on_processing.set(None);
         }
     });
@@ -4798,12 +4842,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         std::sync::Arc::new(async_channel::unbounded::<(
             SlashCommandInvocation,
             crate::commands::plan::plan::PlanInspectionResult,
+            bool,
         )>())
     });
     let plan_processing_tx = plan_processing_channel.0.clone();
     let plan_processing_rx = plan_processing_channel.1.clone();
+    let query_guard_for_plan = Arc::clone(&query_guard);
     hooks.use_future(async move {
-        while let Ok((invocation, result)) = plan_processing_rx.recv().await {
+        while let Ok((invocation, result, holds_reservation)) = plan_processing_rx.recv().await {
             let output = match result {
                 crate::commands::plan::plan::PlanInspectionResult::Output(output) => output,
                 crate::commands::plan::plan::PlanInspectionResult::Open(path) => {
@@ -4828,6 +4874,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     &[],
                 );
             append_history_rows(&mut history_state, result.messages);
+            // CC `executeUserInput`'s finally (`local_action_finishes_later`).
+            if holds_reservation {
+                query_guard_for_plan.cancel_reservation();
+            }
             user_input_on_processing.set(None);
         }
     });
@@ -4841,6 +4891,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     });
     let keybindings_processing_tx = keybindings_processing_channel.0.clone();
     let keybindings_processing_rx = keybindings_processing_channel.1.clone();
+    let query_guard_for_keybindings = Arc::clone(&query_guard);
     hooks.use_future(async move {
         while let Ok((user_message, prepared)) = keybindings_processing_rx.recv().await {
             let output = match prepared {
@@ -4881,6 +4932,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 )
                 .messages,
             );
+            // CC `executeUserInput`'s finally (`local_action_finishes_later`).
+            query_guard_for_keybindings.cancel_reservation();
             user_input_on_processing.set(None);
         }
     });
@@ -4981,7 +5034,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let query_guard_for_resume = Arc::clone(&query_guard);
         let reset_loading_state_for_resume = Arc::clone(&reset_loading_state);
         async move {
-            while let Ok((invocation, success_message, result, picker)) = resume_processing_rx.recv().await
+            while let Ok((invocation, success_message, result, picker, holds_reservation)) =
+                resume_processing_rx.recv().await
             {
                 let active = active_local_command_ui.read().clone();
                 let resume_succeeded = result.is_ok();
@@ -5069,6 +5123,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             );
                         }
                     }
+                }
+                // CC `executeUserInput`'s finally (`local_action_finishes_later`).
+                if holds_reservation {
+                    query_guard_for_resume.cancel_reservation();
                 }
                 user_input_on_processing.set(None);
                 if let Some(picker) = picker {
@@ -5261,6 +5319,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         )>())
     });
     let prompt_shell_receiver = prompt_shell_channel.1.clone();
+    let query_guard_for_shell = Arc::clone(&query_guard);
     hooks.use_future(async move {
         while let Ok((command, result)) = prompt_shell_receiver.recv().await {
             // The message shapes belong to CC's `processBashCommand.tsx`; only
@@ -5283,6 +5342,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let processed = process_bash_command(&command, outcome, Vec::new());
             append_history_rows(&mut history_state, processed.messages);
             active_prompt_shell_command.set(None);
+            // CC `executeUserInput`'s finally (`handlePromptSubmit.ts:598-608`).
+            query_guard_for_shell.cancel_reservation();
         }
     });
 
@@ -6060,6 +6121,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let query_guard_for_mcp = Arc::clone(&query_guard);
         let mut running_queries = running_queries;
         move |submit: McpPromptSlashCommandSubmit| {
+            // A typed one reserves before the next render once the
+            // SessionStart hooks are in (see `prompt_query_action`).
+            let reserved_before_wait = submit.await_pending_hooks
+                && await_pending_hooks_for_mcp.is_resolved()
+                && query_guard_for_mcp.reserve();
             let query_guard_for_mcp = Arc::clone(&query_guard_for_mcp);
             let runtime_mcp_context = runtime_mcp_context.clone();
             let prompt_submit_for_mcp = prompt_submit_for_mcp.clone();
@@ -6084,9 +6150,46 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 if submit.await_pending_hooks && await_pending_hooks.call().await {
                     submit.tool_permission_context = app_store_for_mcp.tool_permission_context();
                 }
+                // CC `executeUserInput` reserves the guard before
+                // `processUserInput` (`handlePromptSubmit.ts:437`), so the
+                // prompt fetch below runs with it held. A queued command's
+                // reservation was taken by `execute_queued_input` and handed
+                // over with it. A typed one that finds the guard taken after
+                // the SessionStart wait is queued, as `handlePromptSubmit`
+                // decides there (`:313`).
+                if submit.await_pending_hooks
+                    && !reserved_before_wait
+                    && !query_guard_for_mcp.reserve()
+                {
+                    // CC `:336-343` enqueues `finalInput.trim()`; the port's
+                    // MCP submit carries only the expanded input.
+                    let value = {
+                        use crate::utils::string_utils::JsTrim;
+                        submit.input.js_trim().to_string()
+                    };
+                    let mut queued = crate::utils::message_queue_manager::QueuedCommand::new(
+                        value.clone(),
+                        "prompt",
+                    );
+                    queued.pre_expansion_value = Some(value);
+                    queued.uuid = Some(submit.turn_id.clone());
+                    crate::utils::message_queue_manager::enqueue(queued);
+                    user_input_on_processing.set(None);
+                    return;
+                }
+                // CC `executeUserInput`'s finally (`handlePromptSubmit.ts:
+                // 598-608`) at each end below.
+                let mut finish = {
+                    let query_guard = Arc::clone(&query_guard_for_mcp);
+                    let mut user_input_on_processing = user_input_on_processing;
+                    move || {
+                        query_guard.cancel_reservation();
+                        user_input_on_processing.set(None);
+                    }
+                };
                 // `find_mcp_prompt_command` only yields bound commands.
                 let Some(binding) = submit.command.mcp_prompt.clone() else {
-                    user_input_on_processing.set(None);
+                    finish();
                     return;
                 };
                 // CC `processSlashCommand.tsx:705-708`: a user-invocable prompt
@@ -6123,7 +6226,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     );
                     apply_repl_command_allowed_tools(&app_store_for_mcp, &[]);
                     append_history_rows(&mut history_state, processed.messages);
-                    user_input_on_processing.set(None);
+                    finish();
                     let _ = mock_pump_tx_for_mcp.try_send(());
                     return;
                 }
@@ -6145,7 +6248,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 apply_repl_command_allowed_tools(&app_store_for_mcp, &result.allowed_tools);
             let Some(mut params) = result.query_params.clone() else {
                 append_prompt_submit_result(&mut history_state, &mut pending_responses, result);
-                user_input_on_processing.set(None);
+                finish();
                 let _ = mock_pump_tx_for_mcp.try_send(());
                 return;
             };
@@ -6200,7 +6303,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     generation,
                 );
             }
-            user_input_on_processing.set(None);
+            finish();
             let _ = mock_pump_tx_for_mcp.try_send(());
             }
         }
@@ -6218,6 +6321,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut user_input_on_processing_for_copy = user_input_on_processing;
         let mut local_ui = active_local_command_ui;
         let notification_store = app_store.clone();
+        let query_guard_for_copy = Arc::clone(&query_guard);
         move |(content, invocation, is_immediate): (
             crate::commands::copy::CopyContent,
             SlashCommandInvocation,
@@ -6226,6 +6330,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let stdout_for_copy = stdout_for_copy.clone();
             let mock_pump_tx_for_copy = mock_pump_tx_for_copy.clone();
             let notification_store = notification_store.clone();
+            let query_guard_for_copy = Arc::clone(&query_guard_for_copy);
             async move {
                 let output = crate::commands::copy::copy::copy_or_write_to_file(
                     &stdout_for_copy,
@@ -6263,6 +6368,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         ));
                     }
                 }
+                // CC `executeUserInput`'s finally (`local_action_finishes_later`);
+                // the immediate path never reserved.
+                if !is_immediate {
+                    query_guard_for_copy.cancel_reservation();
+                }
                 user_input_on_processing_for_copy.set(None);
                 let _ = mock_pump_tx_for_copy.try_send(());
             }
@@ -6276,8 +6386,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut history = history_state;
         let mut processing = user_input_on_processing;
         let mut local_ui = active_local_command_ui;
-        move |(args, context, invocation): (String, Arc<crate::tool::ToolUseContext>, SlashCommandInvocation)| {
+        let query_guard = Arc::clone(&query_guard);
+        move |(args, context, invocation, holds_reservation): (
+            String,
+            Arc<crate::tool::ToolUseContext>,
+            SlashCommandInvocation,
+            bool,
+        )| {
             let mock_pump = mock_pump.clone();
+            let query_guard = Arc::clone(&query_guard);
             async move {
                 // Construct and render non-Send iocraft elements entirely on
                 // one blocking worker; only the owned result crosses threads.
@@ -6302,6 +6419,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     },
                     Err(error) => crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string())),
                 }
+                // CC `executeUserInput`'s finally (`local_action_finishes_later`).
+                if holds_reservation {
+                    query_guard.cancel_reservation();
+                }
                 processing.set(None);
                 let _ = mock_pump.try_send(());
             }
@@ -6316,9 +6437,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mock_pump = mock_pump_tx.clone();
         let mut history = history_state;
         let mut processing = user_input_on_processing;
+        let query_guard = Arc::clone(&query_guard);
         move |user_message: crate::types::message::UserMessage| {
             let store = store.clone();
             let mock_pump = mock_pump.clone();
+            let query_guard = Arc::clone(&query_guard);
             async move {
                 let output = match crate::utils::process_runtime::runtime_handle_for_detached_work() {
                     Some(runtime) => runtime.spawn(async move {
@@ -6334,6 +6457,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 let result = crate::utils::process_user_input::process_slash_command::local_text_command_result(
                     user_message, output);
                 append_history_rows(&mut history, result.messages);
+                // CC `executeUserInput`'s finally (`local_action_finishes_later`).
+                query_guard.cancel_reservation();
                 processing.set(None);
                 let _ = mock_pump.try_send(());
             }
@@ -6348,6 +6473,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mock_pump = mock_pump_tx.clone();
         let mut history = history_state;
         let mut processing = user_input_on_processing;
+        let query_guard = Arc::clone(&query_guard);
         move |(
             args,
             context,
@@ -6360,6 +6486,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             crate::types::message::UserMessage,
         )| {
             let mock_pump = mock_pump.clone();
+            let query_guard = Arc::clone(&query_guard);
             async move {
                 let output = match crate::utils::process_runtime::runtime_handle_for_detached_work()
                 {
@@ -6380,6 +6507,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 );
                 append_history_rows(&mut history, result.messages);
                 let _ = invocation;
+                // CC `executeUserInput`'s finally (`local_action_finishes_later`).
+                query_guard.cancel_reservation();
                 processing.set(None);
                 let _ = mock_pump.try_send(());
             }
@@ -6393,8 +6522,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mock_pump = mock_pump_tx.clone();
         let mut history = history_state;
         let mut processing = user_input_on_processing;
-        move |invocation: SlashCommandInvocation| {
+        let query_guard = Arc::clone(&query_guard);
+        move |(invocation, holds_reservation): (SlashCommandInvocation, bool)| {
             let mock_pump = mock_pump.clone();
+            let query_guard = Arc::clone(&query_guard);
             async move {
                 // CC terminalSetup.tsx:219 `setupTerminal(context.options.theme)`,
                 // the REPL's resolved `useTheme()` (REPL.tsx:2071, :3205).
@@ -6427,6 +6558,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         error.to_string(),
                     )),
                 }
+                // CC `executeUserInput`'s finally (`local_action_finishes_later`).
+                if holds_reservation {
+                    query_guard.cancel_reservation();
+                }
                 processing.set(None);
                 let _ = mock_pump.try_send(());
             }
@@ -6439,6 +6574,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut processing = user_input_on_processing;
         let mut local_ui = active_local_command_ui;
         let notification_store = app_store.clone();
+        let query_guard = Arc::clone(&query_guard);
         move |(args, context, invocation, is_immediate): (
             String,
             Arc<crate::tool::ToolUseContext>,
@@ -6447,6 +6583,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         )| {
             let mock_pump = mock_pump.clone();
             let notification_store = notification_store.clone();
+            let query_guard = Arc::clone(&query_guard);
             async move {
                 match crate::commands::color::color::call(&context, &args).await {
                     Ok(output) => {
@@ -6485,6 +6622,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }
                 }
+                // CC `executeUserInput`'s finally (`local_action_finishes_later`);
+                // the immediate path never reserved.
+                if !is_immediate {
+                    query_guard.cancel_reservation();
+                }
                 processing.set(None);
                 let _ = mock_pump.try_send(());
             }
@@ -6501,6 +6643,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut history_state_for_rename = history_state;
         let mut user_input_on_processing_for_rename = user_input_on_processing;
         let mut local_ui = active_local_command_ui;
+        let query_guard_for_rename = Arc::clone(&query_guard);
         move |(
             request,
             invocation,
@@ -6512,6 +6655,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         )| {
             let app_store_for_rename = app_store_for_rename.clone();
             let mock_pump_tx_for_rename = mock_pump_tx_for_rename.clone();
+            let query_guard_for_rename = Arc::clone(&query_guard_for_rename);
             async move {
                 let abort_controller = crate::tool::AbortController::default();
                 let generated = crate::commands::rename::generate_session_name::generate_session_name(
@@ -6546,6 +6690,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     append_history_rows(&mut history_state_for_rename, local_command_ui_on_done_rows(
                         &app_store_for_rename, &invocation, &done, is_immediate,
                     ));
+                }
+                // CC `executeUserInput`'s finally (`local_action_finishes_later`);
+                // the immediate path never reserved.
+                if !is_immediate {
+                    query_guard_for_rename.cancel_reservation();
                 }
                 user_input_on_processing_for_rename.set(None);
                 let _ = mock_pump_tx_for_rename.try_send(());
@@ -6611,6 +6760,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         move |request: PromptQuerySubmit| {
             #[cfg(test)]
             let query_probe = query_probe.clone();
+            // Deliberate deviation (one frame): CC renders the processing
+            // input before `executeUserInput` reserves (`REPL.tsx:4537-4542`:
+            // the spinner "appears on this render … before
+            // queryGuard.reserve() would"), so that render shows the spinner
+            // with `isLoading` still false and the idle footer hints. Once the
+            // SessionStart hooks are in, the port reserves here instead,
+            // synchronously with `on_submit`, so no frame shows that mix;
+            // while they still run it reserves after the wait, as CC does.
+            let reserved_before_wait = !request.is_query_active_for_immediate
+                && await_pending_hooks_for_submit.is_resolved()
+                && query_guard_for_submit.reserve();
             let query_guard_for_submit = Arc::clone(&query_guard_for_submit);
             let await_pending_hooks = await_pending_hooks_for_submit.clone();
             let app_store_for_submit = app_store_for_submit.clone();
@@ -6654,6 +6814,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     tool_permission_context: mut tool_permission_context_for_submit,
                     runtime_mcp_state: mut runtime_mcp_state_for_submit,
                     completed_local_command,
+                    queued_command,
                 } = request;
                 // CC `REPL.tsx:4664-4665`: SessionStart hook context is in
                 // before `handlePromptSubmit`, so before the first API call
@@ -6667,6 +6828,21 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         .as_ref()
                         .map(|context| context.current())
                         .unwrap_or_default();
+                }
+                // CC `executeUserInput` reserves the guard before
+                // `processUserInput` (`handlePromptSubmit.ts:437`). A submit
+                // let through over a running query is the immediate local
+                // command path (`:251-300`), which never gets there. One that
+                // finds the guard taken after the wait is queued, as
+                // `handlePromptSubmit` decides there (`:313`).
+                let holds_reservation = reserved_before_wait
+                    || (!is_query_active_for_immediate && query_guard_for_submit.reserve());
+                if !is_query_active_for_immediate && !holds_reservation {
+                    if let Some(queued) = queued_command {
+                        crate::utils::message_queue_manager::enqueue(queued);
+                        user_input_on_processing_for_submit.set(None);
+                        return;
+                    }
                 }
                 // Rebuilt rather than passed: the callback's version closes over
                 // the same `ide_selection` State, which is Copy.
@@ -6955,23 +7131,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // model-history extend is covered by the projection.
                 }
 
-                let keeps_user_input_processing = matches!(
-                    &local_action,
-                    Some(
-                        SlashCommandAction::SetSessionColor { .. }
-                            | SlashCommandAction::Advisor { .. }
-                            | SlashCommandAction::ReloadPlugins { .. }
-                            | SlashCommandAction::SetupTerminal { .. }
-                            | SlashCommandAction::ExportConversation { .. }
-                            | SlashCommandAction::BranchConversation { .. }
-                            | SlashCommandAction::CopyToClipboard { .. }
-                            | SlashCommandAction::GenerateSessionName { .. }
-                            | SlashCommandAction::AnalyzeContext { .. }
-                            | SlashCommandAction::CompactConversation { .. }
-                            | SlashCommandAction::InspectPlan { .. }
-                            | SlashCommandAction::EditKeybindings { .. }
-                    )
-                );
+                let finishes_later = local_action_finishes_later(local_action.as_ref());
                 match local_action {
                     Some(SlashCommandAction::Advisor {
                         args,
@@ -6985,10 +7145,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         reload_plugins_action_for_submit(user_message);
                     }
                     Some(SlashCommandAction::ExportConversation { args, context, invocation }) => {
-                        export_action_for_submit((args, context, invocation));
+                        export_action_for_submit((args, context, invocation, holds_reservation));
                     }
                     Some(SlashCommandAction::SetupTerminal { invocation }) => {
-                        terminal_setup_action_for_submit(invocation);
+                        terminal_setup_action_for_submit((invocation, holds_reservation));
                     }
                     Some(SlashCommandAction::OpenLocalCommandUi {
                         command,
@@ -7031,7 +7191,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 Err(error) => (None, Err(error)),
                             };
                             let result = result.map_err(|error| format!("Failed to branch conversation: {error}"));
-                            let _ = sender.send_blocking((Some(invocation), success_message, result, None));
+                            let _ = sender.send_blocking((Some(invocation), success_message, result, None, holds_reservation));
                         });
                     }
                     Some(SlashCommandAction::ResumeByArg { arg, invocation }) => {
@@ -7068,7 +7228,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                         format!("Failed to resume: {error}")
                                     })
                                 });
-                            let _ = sender.send_blocking((Some(invocation), None, result, None));
+                            let _ = sender.send_blocking((Some(invocation), None, result, None, holds_reservation));
                         });
                     }
                     Some(SlashCommandAction::SetSessionColor { args, context, invocation }) => { color_action_for_submit((args, context, invocation, action_is_immediate)); }
@@ -7099,7 +7259,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let sender = context_processing_tx_for_submit.clone();
                         std::thread::spawn(move || {
                             let result = crate::commands::context::context::call(&request);
-                            let _ = sender.send_blocking((invocation, result));
+                            let _ = sender.send_blocking((invocation, result, holds_reservation));
                         });
                     }
                     Some(SlashCommandAction::CompactConversation {
@@ -7202,7 +7362,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let sender = plan_processing_tx_for_submit.clone();
                         std::thread::spawn(move || {
                             let result = crate::commands::plan::plan::inspect_plan(&request);
-                            let _ = sender.send_blocking((invocation, result));
+                            let _ = sender.send_blocking((invocation, result, holds_reservation));
                         });
                     }
                     Some(SlashCommandAction::EditKeybindings { user_message, .. }) => {
@@ -7240,7 +7400,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     None => {}
                 }
 
-                if !keeps_user_input_processing {
+                // CC `executeUserInput`'s finally (`handlePromptSubmit.ts:
+                // 598-608`): release the reservation (a no-op once the query
+                // moved the guard on) and clear the processing input. A local
+                // command whose work answers later runs it from its consumer.
+                if !finishes_later {
+                    if holds_reservation {
+                        query_guard_for_submit.cancel_reservation();
+                    }
                     user_input_on_processing_for_submit.set(None);
                 }
                 let _ = mock_pump_tx_for_submit.try_send(());
@@ -7256,12 +7423,34 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let sender = prompt_shell_channel.0.clone();
         let shell_store = app_store.clone();
         let await_pending_hooks = await_pending_hooks.clone();
+        let query_guard = Arc::clone(&query_guard);
+        let active_prompt_shell_command = active_prompt_shell_command;
         move |command: String| {
+            // Reserves before the next render once the SessionStart hooks are
+            // in (see `prompt_query_action`).
+            let reserved_before_wait = await_pending_hooks.is_resolved() && query_guard.reserve();
             let sender = sender.clone();
             let shell_store = shell_store.clone();
             let await_pending_hooks = await_pending_hooks.clone();
+            let query_guard = Arc::clone(&query_guard);
+            let mut active_prompt_shell_command = active_prompt_shell_command;
             async move {
                 await_pending_hooks.call().await;
+                // CC `executeUserInput` reserves the guard before
+                // `processBashCommand` awaits `BashTool.call`
+                // (`handlePromptSubmit.ts:437`); the `!` result consumer
+                // releases it. One that finds the guard taken after the
+                // SessionStart wait is queued, as `handlePromptSubmit`
+                // decides there (`:313`).
+                if !reserved_before_wait && !query_guard.reserve() {
+                    let mut queued =
+                        crate::utils::message_queue_manager::QueuedCommand::new(command, "bash");
+                    queued.pre_expansion_value = Some(queued.value.clone());
+                    queued.uuid = Some(Uuid::new_v4().to_string());
+                    crate::utils::message_queue_manager::enqueue(queued);
+                    active_prompt_shell_command.set(None);
+                    return;
+                }
                 #[cfg(test)]
                 tests::PROMPT_SHELL_COMMANDS_STARTED
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -7537,6 +7726,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
         }
 
+        let queued_command = crate::utils::handle_prompt_submit::queued_command_for_submission(
+            &text,
+            &submission.text,
+            submission.pasted_contents.clone(),
+            input_mode,
+        );
         prompt_query_action_for_submit(PromptQuerySubmit {
             text,
             image_contents: submitted_image_contents,
@@ -7546,6 +7741,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             tool_permission_context: tool_permission_context_for_submit,
             runtime_mcp_state: runtime_mcp_state_for_submit,
             completed_local_command: None,
+            queued_command,
         });
     };
 
@@ -7630,16 +7826,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 }
 
                 // CC REPL.tsx:1336 `isLoading = isQueryActive ||
-                // isExternalLoading`: the query guard, reservation included
-                // (`user_input_on_processing`). A queued permission request is
-                // not loading — CC's poll pushes worker requests into
-                // `toolUseConfirmQueue` while the leader stays idle.
-                let is_loading_now = query_guard_for_inbox.is_active()
-                    || !pending_responses.read().is_empty()
-                    || user_input_on_processing
-                        .read()
-                        .as_ref()
-                        .is_some_and(|input| !input.is_empty());
+                // isExternalLoading`: the query guard, reservation included.
+                // A queued permission request is not loading — CC's poll
+                // pushes worker requests into `toolUseConfirmQueue` while the
+                // leader stays idle.
+                let is_loading_now =
+                    query_guard_for_inbox.is_active() || !pending_responses.read().is_empty();
                 // CC `handleIncomingPrompt` (REPL.tsx:5347-5365) is the
                 // poll's `onSubmitMessage`: it refuses while the query guard is
                 // active or a typed prompt/bash command is queued, and a
@@ -7857,91 +8049,32 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         inbox_poll_interval,
     );
 
-    // Maps to: CC `useScheduledTasks` 1s tick + `useQueueProcessor` idle drain.
+    // Maps to: CC `useScheduledTasks` 1s tick.
     hooks.use_interval(
         {
             let cron_scheduler = cron_scheduler.clone();
-            let mcp_prompt_submit_action_for_cron = mcp_prompt_submit_action_for_queue;
-            let prompt_submit_for_cron = prompt_submit.clone();
-            let prompt_shell_sender_for_cron = prompt_shell_channel.0.clone();
-            let mock_pump_tx_for_cron = mock_pump_tx.clone();
             let mut history_state = history_state;
-            let mut pending_responses = pending_responses;
-            let mut active_query = active_query;
+            let pending_responses = pending_responses;
             let query_guard_for_cron = Arc::clone(&query_guard);
-            let mut running_queries = running_queries;
-            let mut permission_queue = permission_queue;
-            let permission_store = permission_store.clone();
-            let mut content_replacement_state = content_replacement_state;
-            let mut resume_restore_stores = resume_restore_stores;
-            let mut loaded_nested_memory_paths = loaded_nested_memory_paths;
-            let main_thread_agent_definition = main_thread_agent_definition;
-            let system_prompt_overrides = system_prompt_overrides.clone();
-            let runtime_mcp_context = runtime_mcp_context.clone();
-            let channel_permission_callbacks_for_cron = channel_permission_callbacks.clone();
-            let permission_sink_for_cron = interactive_permission_sink.clone();
-            let app_store_for_cron = app_store.clone();
-            let thinking_config_for_cron = thinking_config.clone();
-            let initial_tools_for_cron = initial_tools.clone();
-            let commands_for_cron = commands.clone();
-            let initial_main_thread_agent_definition_for_cron =
-                initial_main_thread_agent_definition.clone();
-            let resume_processing_tx_for_cron = resume_processing_tx.clone();
-            let context_processing_tx_for_cron = context_processing_tx.clone();
-            let plan_processing_tx_for_cron = plan_processing_tx.clone();
-            let keybindings_processing_tx_for_cron = keybindings_processing_tx.clone();
-            let compact_processing_tx_for_cron = compact_processing_tx.clone();
-            let mut active_compact_abort_for_cron = active_compact_abort;
-            let advisor_action_for_cron = advisor_action.clone();
-            let reload_plugins_action_for_cron = reload_plugins_action.clone();
-            let export_action_for_cron = export_action.clone();
-            let terminal_setup_action_for_cron = terminal_setup_action.clone();
-            let color_action_for_cron = color_action.clone();
-            let copy_direct_action_for_cron = copy_direct_action.clone();
-            let rename_generation_action_for_cron = rename_generation_action.clone();
-            let terminal_cols_for_cron = terminal_cols;
-            let mut stream_mode = stream_mode;
-            let mut response_length_ref = response_length_ref;
-            let mut active_local_command_ui = active_local_command_ui;
-            let mut message_selector_visible = message_selector_visible;
-            let mut exit_flow_active = exit_flow_active;
-            let mut active_prompt_shell_for_cron = active_prompt_shell_command;
-            let user_input_on_processing_for_cron = user_input_on_processing;
-            let has_interruptible_tool_in_progress =
-                Arc::clone(&has_interruptible_tool_in_progress);
-            let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+            let permission_queue = permission_queue;
             move || {
                 // Maps to: CC `useScheduledTasks` — cron only, ungated per
                 // tick: the cron gate is checked once at mount
                 // (`useScheduledTasks.ts:61`), and an unstarted scheduler's
                 // tick returns at once. Mid-session, only `check()` polls the
                 // kill switch (`cronScheduler.ts:231`); the enable poll and
-                // the lock probe keep running. The queue drain below is CC
-                // `useQueueProcessor`, a SEPARATE effect with no cron gate
-                // (`useQueueProcessor.ts:47-52` guards only on isQueryActive /
-                // hasActiveLocalJsxUI / queue length). Both share this one
-                // interval in the port, so the cron side must not swallow the
-                // drain: while a cron gate did, a background agent that
-                // finished with the REPL idle left its `task-notification`
-                // queued forever — no `⏺ Agent "…" completed` row, and
-                // `showSpinner`'s `commandQueueLength > 0` branch
-                // (`REPL.tsx:2245-2263`) spun for the rest of the session.
+                // the lock probe keep running. The queue is drained by
+                // `use_queue_processor`, a separate effect with no cron gate.
                 //
                 // CC hands the scheduler `isLoading` (`useScheduledTasks.ts:116`,
-                // `REPL.tsx:1336`), whose guard counts a reservation;
-                // `user_input_on_processing` stands for that until the port
-                // reserves (`docs/QUERY_GUARD_CENSUS.md`, QG2). The
+                // `REPL.tsx:1336`), whose guard counts a reservation. The
                 // permission-queue term is the port's: the pump holds every
                 // query's events while a permission row is queued, so a turn
                 // started under a worker's request would stall until it is
                 // answered, where CC streams it behind the dialog.
                 let is_loading_now = query_guard_for_cron.is_active()
                     || !pending_responses.read().is_empty()
-                    || !permission_queue.read().is_empty()
-                    || user_input_on_processing_for_cron
-                        .read()
-                        .as_ref()
-                        .is_some_and(|input| !input.is_empty());
+                    || !permission_queue.read().is_empty();
 
                 let fired = match cron_scheduler.lock() {
                     Ok(mut scheduler) => scheduler.on_tick(is_loading_now),
@@ -7966,45 +8099,124 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         history_state.set(Arc::new(entries));
                     }
                 }
+            }
+        },
+        Some(Duration::from_millis(
+            crate::hooks::use_scheduled_tasks::check_interval_ms(),
+        )),
+    );
 
-                // Maps to: CC `useQueueProcessor` / `processQueueIfReady` — drain
-                // main-thread queued commands when idle (cron fires and task
-                // notifications use `later`).
-                // A submit being processed holds the queue too: CC's
-                // `handlePromptSubmit` reserves the guard before processing
-                // (`handlePromptSubmit.ts:437`) and `useQueueProcessor` waits
-                // on it. During the SessionStart hooks wait CC has not
-                // reserved yet, dequeues, and queues the submit instead
-                // (`:313`); here the submit goes first. One query runs at a
-                // time either way. The permission-queue term is the port's,
-                // as in the tick above.
-                let still_loading = query_guard_for_cron.is_active()
-                    || !pending_responses.read().is_empty()
-                    || !permission_queue.read().is_empty()
-                    || active_local_command_ui.read().is_some()
-                    || active_prompt_shell_for_cron.read().is_some()
-                    || user_input_on_processing_for_cron
-                        .read()
-                        .as_ref()
-                        .is_some_and(|input| !input.is_empty());
-                if still_loading {
-                    return;
-                }
-                let Some(queued_commands) = crate::utils::queue_processor::process_queue_if_ready()
-                else {
-                    return;
-                };
+    // Maps to: CC `REPL.tsx:5144-5189` `executeQueuedInput` →
+    // `handlePromptSubmit({ queuedCommands })` → `executeUserInput`
+    // (`handlePromptSubmit.ts:396-609`).
+    let execute_queued_input = hooks.use_async_handler({
+        #[cfg(test)]
+        let query_probe = active_query_probe.clone();
+        let mcp_prompt_submit_action_for_queue = mcp_prompt_submit_action_for_queue;
+        let prompt_submit_for_queue = prompt_submit.clone();
+        let prompt_shell_sender_for_queue = prompt_shell_channel.0.clone();
+        let mock_pump_tx_for_queue = mock_pump_tx.clone();
+        let query_guard_for_queue = Arc::clone(&query_guard);
+        let permission_store = permission_store.clone();
+        let system_prompt_overrides = system_prompt_overrides.clone();
+        let runtime_mcp_context = runtime_mcp_context.clone();
+        let channel_permission_callbacks_for_queue = channel_permission_callbacks.clone();
+        let permission_sink_for_queue = interactive_permission_sink.clone();
+        let app_store_for_queue = app_store.clone();
+        let thinking_config_for_queue = thinking_config.clone();
+        let initial_tools_for_queue = initial_tools.clone();
+        let commands_for_queue = commands.clone();
+        let initial_main_thread_agent_definition_for_queue =
+            initial_main_thread_agent_definition.clone();
+        let resume_processing_tx_for_queue = resume_processing_tx.clone();
+        let context_processing_tx_for_queue = context_processing_tx.clone();
+        let plan_processing_tx_for_queue = plan_processing_tx.clone();
+        let keybindings_processing_tx_for_queue = keybindings_processing_tx.clone();
+        let compact_processing_tx_for_queue = compact_processing_tx.clone();
+        let advisor_action_for_queue = advisor_action.clone();
+        let reload_plugins_action_for_queue = reload_plugins_action.clone();
+        let export_action_for_queue = export_action.clone();
+        let terminal_setup_action_for_queue = terminal_setup_action.clone();
+        let color_action_for_queue = color_action.clone();
+        let copy_direct_action_for_queue = copy_direct_action.clone();
+        let rename_generation_action_for_queue = rename_generation_action.clone();
+        let has_interruptible_tool_in_progress = Arc::clone(&has_interruptible_tool_in_progress);
+        let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+        move |queued_commands: Vec<crate::utils::message_queue_manager::QueuedCommand>| {
+            // CC `executeUserInput` reserves the guard before its first await
+            // (`handlePromptSubmit.ts:437`), so the queue processor's next
+            // run finds it dispatching. The end of this path, or the work it
+            // hands the command to, releases it.
+            query_guard_for_queue.reserve();
+            #[cfg(test)]
+            let query_probe = query_probe.clone();
+            let mcp_prompt_submit_action_for_queue = mcp_prompt_submit_action_for_queue.clone();
+            let prompt_submit_for_queue = prompt_submit_for_queue.clone();
+            let prompt_shell_sender_for_queue = prompt_shell_sender_for_queue.clone();
+            let mock_pump_tx_for_queue = mock_pump_tx_for_queue.clone();
+            let query_guard_for_queue = Arc::clone(&query_guard_for_queue);
+            let permission_store = permission_store.clone();
+            let system_prompt_overrides = system_prompt_overrides.clone();
+            let runtime_mcp_context = runtime_mcp_context.clone();
+            let channel_permission_callbacks_for_queue =
+                channel_permission_callbacks_for_queue.clone();
+            let permission_sink_for_queue = permission_sink_for_queue.clone();
+            let app_store_for_queue = app_store_for_queue.clone();
+            let thinking_config_for_queue = thinking_config_for_queue.clone();
+            let initial_tools_for_queue = initial_tools_for_queue.clone();
+            let commands_for_queue = commands_for_queue.clone();
+            let initial_main_thread_agent_definition_for_queue =
+                initial_main_thread_agent_definition_for_queue.clone();
+            let resume_processing_tx_for_queue = resume_processing_tx_for_queue.clone();
+            let context_processing_tx_for_queue = context_processing_tx_for_queue.clone();
+            let plan_processing_tx_for_queue = plan_processing_tx_for_queue.clone();
+            let keybindings_processing_tx_for_queue = keybindings_processing_tx_for_queue.clone();
+            let compact_processing_tx_for_queue = compact_processing_tx_for_queue.clone();
+            let advisor_action_for_queue = advisor_action_for_queue.clone();
+            let reload_plugins_action_for_queue = reload_plugins_action_for_queue.clone();
+            let export_action_for_queue = export_action_for_queue.clone();
+            let terminal_setup_action_for_queue = terminal_setup_action_for_queue.clone();
+            let color_action_for_queue = color_action_for_queue.clone();
+            let copy_direct_action_for_queue = copy_direct_action_for_queue.clone();
+            let rename_generation_action_for_queue = rename_generation_action_for_queue.clone();
+            let has_interruptible_tool_in_progress = Arc::clone(&has_interruptible_tool_in_progress);
+            let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+            let mut history_state = history_state;
+            let mut pending_responses = pending_responses;
+            let mut active_query = active_query;
+            let mut running_queries = running_queries;
+            let mut permission_queue = permission_queue;
+            let mut content_replacement_state = content_replacement_state;
+            let mut resume_restore_stores = resume_restore_stores;
+            let mut loaded_nested_memory_paths = loaded_nested_memory_paths;
+            let main_thread_agent_definition = main_thread_agent_definition;
+            let terminal_cols_for_queue = terminal_cols;
+            let mut stream_mode = stream_mode;
+            let mut response_length_ref = response_length_ref;
+            let mut active_local_command_ui = active_local_command_ui;
+            let mut message_selector_visible = message_selector_visible;
+            let mut exit_flow_active = exit_flow_active;
+            let mut active_prompt_shell_for_queue = active_prompt_shell_command;
+            let mut user_input_on_processing_for_queue = user_input_on_processing;
+            let mut active_compact_abort_for_queue = active_compact_abort;
+            async move {
+                // The reservation taken above travels with whatever finishes
+                // this input.
+                let holds_reservation = true;
                 let next = queued_commands
                     .first()
                     .expect("queue processor returns a non-empty group");
                 if next.mode == "bash" {
+                    // The reservation stays held while the command runs; the
+                    // `!` result consumer releases it (CC `processBashCommand`
+                    // awaits `BashTool.call` inside `executeUserInput`).
                     let command = queued_commands
                         .into_iter()
                         .next()
                         .expect("bash queue command");
-                    active_prompt_shell_for_cron.set(Some(command.value.clone()));
-                    let sender = prompt_shell_sender_for_cron.clone();
-                    let shell_store = app_store_for_cron.clone();
+                    active_prompt_shell_for_queue.set(Some(command.value.clone()));
+                    let sender = prompt_shell_sender_for_queue.clone();
+                    let shell_store = app_store_for_queue.clone();
                     std::thread::spawn(move || {
                         let args = serde_json::json!({
                             "command": command.value,
@@ -8024,6 +8236,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     return;
                 }
                 if next.mode != "prompt" && next.mode != "task-notification" {
+                    // CC `executeUserInput`'s finally.
+                    query_guard_for_queue.cancel_reservation();
                     return;
                 }
                 // CC drains a queued slash command through `handlePromptSubmit`
@@ -8032,13 +8246,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // (`processSlashCommand.tsx:1170`). The port fetches MCP
                 // prompts on the submit path's async job, so a queued one
                 // takes that job too, without the SessionStart wait
-                // (`executeQueuedInput`, `REPL.tsx:5144-5174`). Its input is
-                // shown as the one being processed (`processUserInput.ts:
-                // 141-147`, not for `isMeta`). Seam: CC holds the queue and
-                // later submits with `queryGuard.reserve()`
-                // (`handlePromptSubmit.ts:437`), which the port has not
-                // ported; the processing input stands in for it, so a meta
-                // one is not held (LOCAL_COMMAND_OUTPUT_CENSUS §14).
+                // (`executeQueuedInput`, `REPL.tsx:5144-5174`), and the
+                // reservation taken above with it: that job releases it. Its
+                // input is shown as the one being processed
+                // (`processUserInput.ts:141-147`, not for `isMeta`).
                 if next.mode == "prompt" && !next.skip_slash_commands && queued_commands.len() == 1
                 {
                     let mcp_command = crate::utils::slash_command_parsing::parse_slash_command(
@@ -8047,7 +8258,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .and_then(|parsed| {
                         crate::services::mcp::client::find_mcp_prompt_command(
                             &parsed.name,
-                            &commands_for_cron,
+                            &commands_for_queue,
                         )
                         .map(|command| (command.clone(), parsed.args))
                     });
@@ -8057,10 +8268,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             .next()
                             .expect("one queued command");
                         if !queued.is_meta {
-                            let mut user_input_on_processing = user_input_on_processing_for_cron;
+                            let mut user_input_on_processing = user_input_on_processing_for_queue;
                             user_input_on_processing.set(Some(queued.value.clone()));
                         }
-                        mcp_prompt_submit_action_for_cron(McpPromptSlashCommandSubmit {
+                        mcp_prompt_submit_action_for_queue(McpPromptSlashCommandSubmit {
                             input: queued.value,
                             turn_id: queued.uuid.unwrap_or_else(|| Uuid::new_v4().to_string()),
                             command,
@@ -8071,6 +8282,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         return;
                     }
                 }
+                // CC `processUserInput.ts:141-147`, for the first command
+                // (`handlePromptSubmit.ts:484-486`): a prompt-mode, non-meta
+                // input shows as the one being processed while its hooks run.
+                if next.mode == "prompt" && !next.is_meta {
+                    user_input_on_processing_for_queue.set(Some(next.value.clone()));
+                }
                 let mcp_state_for_input = runtime_mcp_context
                     .as_ref()
                     .map(|context| context.current())
@@ -8078,19 +8295,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 let main_thread_agent_for_input = main_thread_agent_definition.read().clone();
                 let input_context = build_repl_process_user_input_context(
                     permission_store.tool_permission_context(),
-                    &app_store_for_cron,
+                    &app_store_for_queue,
                     history_model_messages(&history_state.read()),
                     resume_restore_stores.read().clone(),
                     loaded_nested_memory_paths.read().clone(),
                     mcp_state_for_input,
-                    initial_tools_for_cron.as_slice(),
-                    commands_for_cron.clone(),
+                    initial_tools_for_queue.as_slice(),
+                    commands_for_queue.clone(),
                     debug,
                     &system_prompt_overrides,
                     main_thread_agent_for_input.as_deref(),
-                    channel_permission_callbacks_for_cron.as_ref(),
-                    &permission_sink_for_cron,
-                    thinking_config_for_cron.as_ref(),
+                    channel_permission_callbacks_for_queue.as_ref(),
+                    &permission_sink_for_queue,
+                    thinking_config_for_queue.as_ref(),
                     repl_response_length_sink(response_length_ref),
                 );
                 // CC routes slash-shaped queued input through the same
@@ -8098,11 +8315,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // The queue processor isolates it; this call still preserves
                 // `skipSlashCommands`, pasted image metadata, UUIDs, and
                 // `isMeta` instead of redispatching through a second shortcut.
-                let result = prompt_submit_for_cron
+                let result = prompt_submit_for_queue
                     .submit_queued_commands_deferred_query_with_context(
                         queued_commands,
                         input_context,
-                    );
+                    )
+                    .await;
                 // Maps to CC `executeUserInput`'s local-command completion
                 // branch. `processUserInputBase` returns the action envelope;
                 // the REPL owns the stateful UI side effect, even when the
@@ -8129,13 +8347,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     drop_running_queries(
                         &mut active_query,
                         &mut running_queries,
-                        &query_guard_for_cron,
+                        &query_guard_for_queue,
                     );
                     permission_queue.set(Vec::new());
                     resume_restore_stores.set(ResumeRestoreStores::default());
                     loaded_nested_memory_paths.set(std::collections::HashSet::new());
                     let clear_outcome =
-                        crate::commands::clear::clear_conversation(&app_store_for_cron);
+                        crate::commands::clear::clear_conversation(&app_store_for_queue);
                     // The SessionStart('clear') messages, then the command
                     // rows built now (`conversation.ts:245-250`, `:924-934`),
                     // as on the direct path.
@@ -8164,20 +8382,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         invocation,
                         user_message,
                     }) => {
-                        advisor_action_for_cron((args, context, invocation, user_message));
+                        advisor_action_for_queue((args, context, invocation, user_message));
                     }
                     Some(SlashCommandAction::ReloadPlugins { user_message, .. }) => {
-                        reload_plugins_action_for_cron(user_message);
+                        reload_plugins_action_for_queue(user_message);
                     }
                     Some(SlashCommandAction::ExportConversation {
                         args,
                         context,
                         invocation,
                     }) => {
-                        export_action_for_cron((args, context, invocation));
+                        export_action_for_queue((args, context, invocation, holds_reservation));
                     }
                     Some(SlashCommandAction::SetupTerminal { invocation }) => {
-                        terminal_setup_action_for_cron(invocation);
+                        terminal_setup_action_for_queue((invocation, holds_reservation));
                     }
                     Some(
                         crate::utils::process_user_input::process_slash_command::SlashCommandAction::OpenLocalCommandUi {
@@ -8194,15 +8412,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         ));
                     }
                     Some(SlashCommandAction::BranchConversation { args, invocation }) => {
-                        let app_snapshot = app_store_for_cron.get();
+                        let app_snapshot = app_store_for_queue.get();
                         let agent_type = main_thread_agent_definition
                             .read()
                             .as_ref()
                             .map(|agent| agent.agent_type.clone());
                         let model = Some(repl_main_loop_model(&app_snapshot));
-                        let initial_agent = initial_main_thread_agent_definition_for_cron.clone();
+                        let initial_agent = initial_main_thread_agent_definition_for_queue.clone();
                         let agent_definitions = app_snapshot.agent_definitions.clone();
-                        let sender = resume_processing_tx_for_cron.clone();
+                        let sender = resume_processing_tx_for_queue.clone();
                         std::thread::spawn(move || {
                             let prepared = crate::commands::branch::branch::call(&args);
                             let (success_message, result) = match prepared {
@@ -8227,19 +8445,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 success_message,
                                 result,
                                 None,
+                                holds_reservation,
                             ));
                         });
                     }
                     Some(SlashCommandAction::ResumeByArg { arg, invocation }) => {
-                        let app_snapshot = app_store_for_cron.get();
+                        let app_snapshot = app_store_for_queue.get();
                         let agent_type = main_thread_agent_definition
                             .read()
                             .as_ref()
                             .map(|agent| agent.agent_type.clone());
                         let model = Some(repl_main_loop_model(&app_snapshot));
-                        let initial_agent = initial_main_thread_agent_definition_for_cron.clone();
+                        let initial_agent = initial_main_thread_agent_definition_for_queue.clone();
                         let agent_definitions = app_snapshot.agent_definitions.clone();
-                        let sender = resume_processing_tx_for_cron.clone();
+                        let sender = resume_processing_tx_for_queue.clone();
                         let project_path = crate::bootstrap::state::get_original_cwd()
                             .display()
                             .to_string();
@@ -8264,7 +8483,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                         format!("Failed to resume: {error}")
                                     })
                                 });
-                            let _ = sender.send_blocking((Some(invocation), None, result, None));
+                            let _ = sender.send_blocking((Some(invocation), None, result, None, holds_reservation));
                         });
                     }
                     Some(SlashCommandAction::SetSessionColor {
@@ -8272,31 +8491,31 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         context,
                         invocation,
                     }) => {
-                        color_action_for_cron((args, context, invocation, false));
+                        color_action_for_queue((args, context, invocation, false));
                     }
                     Some(SlashCommandAction::CopyToClipboard {
                         content,
                         invocation,
                     }) => {
-                        copy_direct_action_for_cron((content, invocation, false));
+                        copy_direct_action_for_queue((content, invocation, false));
                     }
                     Some(SlashCommandAction::GenerateSessionName { request, invocation }) => {
-                        rename_generation_action_for_cron((request, invocation, false));
+                        rename_generation_action_for_queue((request, invocation, false));
                     }
                     Some(SlashCommandAction::AnalyzeContext {
                         mut request,
                         invocation,
                     }) => {
-                        request.terminal_width = Some(terminal_cols_for_cron.max(1));
+                        request.terminal_width = Some(terminal_cols_for_queue.max(1));
                         request.system_prompt_overrides = system_prompt_overrides.clone();
                         request.main_thread_agent_definition = main_thread_agent_definition
                             .read()
                             .clone()
                             .map(Arc::unwrap_or_clone);
-                        let sender = context_processing_tx_for_cron.clone();
+                        let sender = context_processing_tx_for_queue.clone();
                         std::thread::spawn(move || {
                             let result = crate::commands::context::context::call(&request);
-                            let _ = sender.send_blocking((invocation, result));
+                            let _ = sender.send_blocking((invocation, result, holds_reservation));
                         });
                     }
                     Some(SlashCommandAction::CompactConversation {
@@ -8310,10 +8529,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let main_thread_agent = main_thread_agent_definition.read().clone();
                         let prompt_overrides = system_prompt_overrides.clone();
                         let abort_controller = context.abort_controller.clone();
-                        active_compact_abort_for_cron.set(Some(abort_controller));
+                        active_compact_abort_for_queue.set(Some(abort_controller));
                         stream_mode.set(SpinnerMode::Requesting);
                         response_length_ref.set(0);
-                        let sender = compact_processing_tx_for_cron.clone();
+                        let sender = compact_processing_tx_for_queue.clone();
                         let worker_sender = sender.clone();
                         let worker_user_message = user_message.clone();
                         let spawn_result = std::thread::Builder::new()
@@ -8386,14 +8605,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }
                     Some(SlashCommandAction::InspectPlan { request, invocation }) => {
-                        let sender = plan_processing_tx_for_cron.clone();
+                        let sender = plan_processing_tx_for_queue.clone();
                         std::thread::spawn(move || {
                             let result = crate::commands::plan::plan::inspect_plan(&request);
-                            let _ = sender.send_blocking((invocation, result));
+                            let _ = sender.send_blocking((invocation, result, holds_reservation));
                         });
                     }
                     Some(SlashCommandAction::EditKeybindings { user_message, .. }) => {
-                        let sender = keybindings_processing_tx_for_cron.clone();
+                        let sender = keybindings_processing_tx_for_queue.clone();
                         std::thread::spawn(move || {
                             let result = crate::commands::keybindings::keybindings::prepare_keybindings_file();
                             let _ = sender.send_blocking((user_message, result));
@@ -8427,19 +8646,35 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }
                     _ => {}
                 }
+                // CC `executeUserInput`'s finally (`handlePromptSubmit.ts:
+                // 598-608`): release the reservation (a no-op once the query
+                // moved the guard on) and clear the processing input. A local
+                // command whose work answers later runs it from its consumer.
+                let finishes_later = local_action_finishes_later(result.local_action.as_ref());
+                let mut finish = {
+                    let query_guard = Arc::clone(&query_guard_for_queue);
+                    move || {
+                        if !finishes_later {
+                            query_guard.cancel_reservation();
+                            user_input_on_processing_for_queue.set(None);
+                        }
+                    }
+                };
                 if is_clear_conversation {
-                    let _ = mock_pump_tx_for_cron.try_send(());
+                    finish();
+                    let _ = mock_pump_tx_for_queue.try_send(());
                     return;
                 }
                 let command_permission_context =
-                    apply_repl_command_allowed_tools(&app_store_for_cron, &result.allowed_tools);
+                    apply_repl_command_allowed_tools(&app_store_for_queue, &result.allowed_tools);
                 let Some(mut params) = result.query_params.clone() else {
                     append_prompt_submit_result(
                         &mut history_state,
                         &mut pending_responses,
                         result.clone(),
                     );
-                    let _ = mock_pump_tx_for_cron.try_send(());
+                    finish();
+                    let _ = mock_pump_tx_for_queue.try_send(());
                     return;
                 };
 
@@ -8454,7 +8689,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 let main_thread_agent_definition = main_thread_agent_definition.read().clone();
                 let next_content_replacement_state = apply_repl_query_turn_context(
                     &mut params,
-                    &app_store_for_cron,
+                    &app_store_for_queue,
                     command_permission_context,
                     &entries_snapshot,
                     content_replacement_state.read().clone(),
@@ -8463,36 +8698,62 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         .as_ref()
                         .map(|context| context.current()),
                     main_thread_agent_definition.as_deref(),
-                    initial_tools_for_cron.as_slice(),
+                    initial_tools_for_queue.as_slice(),
                     &system_prompt_overrides,
-                    channel_permission_callbacks_for_cron.as_ref(),
-                    &permission_sink_for_cron,
+                    channel_permission_callbacks_for_queue.as_ref(),
+                    &permission_sink_for_queue,
                     &has_interruptible_tool_in_progress,
                     &set_in_progress_tool_use_ids,
-                    thinking_config_for_cron.as_ref(),
+                    thinking_config_for_queue.as_ref(),
                     // Context came from `build_repl_process_user_input_context`
                     // above, which already applied the builder-owned fields.
                     None,
                 );
-                if let Some(generation) = try_start_query(&query_guard_for_cron) {
+                if let Some(generation) = try_start_query(&query_guard_for_queue) {
                     if let Some(state) = next_content_replacement_state {
                         content_replacement_state.set(state);
                     }
                     stream_mode.set(SpinnerMode::Responding);
                     response_length_ref.set(0);
+                    #[cfg(test)]
+                    let query_handle = if let Some(probe) = query_probe.as_ref() {
+                        probe.started_queries.lock().unwrap().push(params);
+                        probe.next_handle()
+                    } else {
+                        spawn_query(params, production_deps())
+                    };
+                    #[cfg(not(test))]
+                    let query_handle = spawn_query(params, production_deps());
                     run_query(
                         &mut active_query,
                         &mut running_queries,
-                        spawn_query(params, production_deps()),
+                        query_handle,
                         generation,
                     );
                 }
-                let _ = mock_pump_tx_for_cron.try_send(());
+                finish();
+                let _ = mock_pump_tx_for_queue.try_send(());
             }
+        }
+    });
+    // Maps to: CC `REPL.tsx:5191-5195` `useQueueProcessor({ executeQueuedInput,
+    // hasActiveLocalJsxUI: isShowingLocalJSXCommand, queryGuard })`.
+    crate::hooks::use_queue_processor::use_queue_processor(
+        &mut hooks,
+        crate::hooks::use_queue_processor::UseQueueProcessorParams {
+            execute_queued_input: execute_queued_input.clone(),
+            // CC `isShowingLocalJSXCommand` (`REPL.tsx:1587-1588`):
+            // `toolJSX?.isLocalJSXCommand && toolJSX?.jsx != null`.
+            has_active_local_command_ui: active_local_command_ui
+                .read()
+                .as_ref()
+                .is_some_and(|active| active.is_local_command_ui),
+            permission_request_queued: !permission_queue.read().is_empty(),
+            submit_waiting_on_session_start_hooks: !await_pending_hooks.is_resolved()
+                && (user_input_on_processing.read().is_some()
+                    || active_prompt_shell_command.read().is_some()),
+            query_guard: Arc::clone(&query_guard),
         },
-        Some(Duration::from_millis(
-            crate::hooks::use_scheduled_tasks::check_interval_ms(),
-        )),
     );
 
     // Maps to: CC PromptInput → onExit → REPL → exit()
@@ -8636,6 +8897,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 continuation,
                                 processed: result,
                             }),
+                            queued_command: None,
                         });
                     } else {
                         // Only non-query fixture panels can lack a suspended
@@ -8711,7 +8973,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 agent_type,
                 model,
             );
-            let _ = sender.send_blocking((None, None, result, Some(active)));
+            // The picker's selection never went through a reserving submit.
+            let _ = sender.send_blocking((None, None, result, Some(active), false));
         });
     };
 
@@ -9165,10 +9428,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .read()
         .as_ref()
         .is_some_and(|input| !input.is_empty());
-    // CC's QueryGuard reservation makes input processing loading-like before
-    // the async query is installed. Preserve that for Messages/static output,
-    // PromptInput, and the idle-leader spinner projection.
-    let is_loading = query_is_loading || user_input_on_processing_active;
+    // Input processing is loading through the guard's reservation
+    // (`handlePromptSubmit.ts:437`); the processing input itself only feeds
+    // `showSpinner` (`REPL.tsx:2245-2263`).
+    let is_loading = query_is_loading;
     let spinner_app_snapshot = app_store.get();
     let has_running_teammates =
         !crate::components::spinner::teammate_tree::running_teammate_spinner_tasks_from_app_tasks(
@@ -17645,6 +17908,8 @@ mod tests {
     fn repl_show_spinner_stays_visible_for_queued_task_notifications() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
@@ -17654,6 +17919,11 @@ mod tests {
             "task-notification",
         );
         notification.is_meta = true;
+        // Addressed to a subagent, so the REPL's queue processor never takes
+        // it (`queueProcessor.ts:61-68`): the spinner can only come from
+        // `showSpinner`'s `commandQueueLength > 0` branch, not from the
+        // guard a dequeue would reserve.
+        notification.agent_id = Some("subagent-under-test".to_string());
         crate::utils::message_queue_manager::enqueue_pending_notification(notification);
 
         // Waits for the REPL-owned spinner the queued notification keeps up.
@@ -19501,6 +19771,175 @@ mod tests {
             }
         }
         drop(cancelled_events);
+    }
+
+    /// CC `useQueueProcessor` (`hooks/useQueueProcessor.ts`): a prompt queued
+    /// behind a running query is dequeued once the guard goes idle, and
+    /// `executeUserInput` takes it to a new query; nothing is dequeued while
+    /// the first one runs.
+    #[tokio::test]
+    async fn queued_prompt_starts_when_the_running_query_ends_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (running, running_events, _running_commands) = held_query_handle("running-query");
+        let (next, _next_events, _next_commands) = held_query_handle("dequeued-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: true,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: running,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::new(Mutex::new(std::collections::VecDeque::from([next]))),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let state = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            (snapshot.query_active, snapshot.query_id.clone())
+        };
+        let started = || {
+            probe
+                .started_queries
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|params| params.input.clone())
+                .collect::<Vec<_>>()
+        };
+
+        eprintln!("queue: waiting for the running query");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, Some("running-query".to_string())) {
+                break;
+            }
+        }
+        for event in text_input_events("queued prompt") {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("queue: waiting for the prompt to be queued");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if crate::utils::message_queue_manager::get_command_queue_length() == 1 {
+                break;
+            }
+        }
+        assert!(
+            started().is_empty(),
+            "nothing is dequeued while a query runs"
+        );
+
+        running_events
+            .send(QueryEvent::Terminal(
+                crate::query::transitions::Terminal::new("completed"),
+            ))
+            .await
+            .unwrap();
+        // The effect runs after the very update that saw the guard go idle,
+        // before that frame is drawn: the queue is already empty when the
+        // first idle frame arrives (a polling drain would still hold it).
+        eprintln!("queue: waiting for the guard to go idle");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if !state().0 {
+                break;
+            }
+        }
+        assert_eq!(
+            crate::utils::message_queue_manager::get_command_queue_length(),
+            0,
+            "dequeued in the update that saw the guard go idle"
+        );
+        eprintln!("queue: waiting for the dequeued query");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, Some("dequeued-query".to_string())) {
+                break;
+            }
+        }
+        assert_eq!(started(), ["queued prompt"]);
+        assert_eq!(
+            crate::utils::message_queue_manager::get_command_queue_length(),
+            0
+        );
+        drop(running_events);
+    }
+
+    /// CC `useQueueProcessor` also re-runs on the queue snapshot: a
+    /// notification queued while the REPL is idle (a background agent that
+    /// finished) is taken at once and starts its turn.
+    #[tokio::test]
+    async fn notification_queued_while_idle_starts_a_turn_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (handle, _events, _commands) = held_query_handle("notification-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let state = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            (snapshot.query_active, snapshot.query_id.clone())
+        };
+
+        eprintln!("notification: waiting for the idle REPL");
+        frames.next().await.expect("the REPL ended");
+        assert_eq!(state(), (false, None));
+        crate::utils::message_queue_manager::enqueue_pending_notification(
+            crate::utils::message_queue_manager::QueuedCommand::new(
+                "<task-notification>agent finished</task-notification>",
+                "task-notification",
+            ),
+        );
+        eprintln!("notification: waiting for its turn");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, Some("notification-query".to_string())) {
+                break;
+            }
+        }
+        let started = probe.started_queries.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert_eq!(
+            started[0].input,
+            "<task-notification>agent finished</task-notification>"
+        );
     }
 
     /// CC `onCancel` with the permission dialog focused (`REPL.tsx:2832`,
