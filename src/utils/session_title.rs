@@ -77,8 +77,9 @@ Bad (wrong case): {"title": "Fix Login Button On Mobile"}"#;
 /// Maps to: CC `utils/sessionTitle.ts:73` `titleSchema` + the
 /// `safeParseJSON`/`safeParse` step of `generateSessionTitle`.
 fn parse_generated_title(content: &str) -> Option<String> {
-    let response: serde_json::Value = serde_json::from_str(content).ok()?;
-    let title = response.get("title")?.as_str()?.trim().to_string();
+    use crate::utils::string_utils::JsTrim;
+    let response = crate::utils::json::safe_parse_json(Some(content), true);
+    let title = response.get("title")?.as_str()?.js_trim().to_string();
     if title.is_empty() { None } else { Some(title) }
 }
 
@@ -224,6 +225,16 @@ mod tests {
         assert_eq!(parse_generated_title(r#"{"title":"   "}"#), None);
         assert_eq!(parse_generated_title(r#"{"name":"wrong field"}"#), None);
         assert_eq!(parse_generated_title("not json"), None);
+        // JS trim strips U+FEFF; safeParseJSON keeps a lone surrogate, which
+        // a Rust String holds as U+FFFD.
+        assert_eq!(
+            parse_generated_title("{\"title\":\"\u{feff}Fix\u{feff}\"}").as_deref(),
+            Some("Fix")
+        );
+        assert_eq!(
+            parse_generated_title(r#"{"title":"Fix \ud83d"}"#).as_deref(),
+            Some("Fix \u{fffd}")
+        );
     }
 
     #[tokio::test]

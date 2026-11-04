@@ -41,10 +41,85 @@ pub static SAFE_PARSE_JSON_CACHE: LazyLock<
 // Despite the source constant's name, its guard uses JS string.length (UTF-16).
 const PARSE_CACHE_MAX_KEY_BYTES: usize = 8 * 1024;
 
+/// serde_json rejects a value nested 128 containers deep (`de.rs`
+/// `check_recursion!` from `remaining_depth: 128`). The strict-JSON fallbacks
+/// ([`crate::utils::slow_operations::json_parse`], `parse_jsonl_bun`) keep that
+/// bound: the JSONC parser recurses once per level and copies each subtree, so
+/// an unbounded depth overflows the stack. JS `JSON.parse` takes far deeper
+/// values (Node 24 and Bun 1.4 both read 200,000 levels).
+pub(crate) const SERDE_NESTING_LIMIT: usize = 128;
+
+/// Whether strict JSON text nests containers as deep as serde rejects. A
+/// byte scan: brackets inside strings do not count (JSONC comments are not
+/// skipped, so this is not a JSONC guard).
+pub(crate) fn nests_past_serde_limit(text: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in text.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth >= SERDE_NESTING_LIMIT {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Rust-only: JS `JSON.parse(text)` at the serde `Value` boundary (not to be
+/// confused with [`parse_json_value_after_validation`], which builds the
+/// lossless `JsoncValue` this falls back on).
+///
+/// serde_json rejects a lone UTF-16 surrogate escape (`"\ud83d"`), which
+/// `JSON.parse` accepts and CC writes when it cuts text by UTF-16 units (a
+/// tool output sliced inside an emoji). The strict parse runs first; on
+/// failure `jsonParse`'s parser (`slow_operations::json_parse`) takes the
+/// text. Its `Value` projection turns a lone surrogate into U+FFFD (PORTING's
+/// String convention; two keys that differ only in their lone surrogates
+/// merge) and a nonfinite number into null, as `JSON.stringify` writes it;
+/// its numbers follow JS (`1.0` is an integer, integers past 2^53 lose
+/// precision), unlike serde's. Text nested [`SERDE_NESTING_LIMIT`] deep, and
+/// text `jsonParse` rejects, keep the strict parse's error.
+pub fn parse_json_value(text: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str(text).or_else(|error| {
+        crate::utils::slow_operations::json_parse(text)
+            .map(|value| value.to_json())
+            .map_err(|_| error)
+    })
+}
+
+/// Rust-only: [`parse_json_value`] for a typed read — CC's `JSON.parse(text)
+/// as T`. The typed parse runs first; when it fails, the text is read as
+/// `JSON.parse` reads it and then shaped. Either error keeps the typed
+/// parse's message.
+pub fn parse_json_as<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_str(text).or_else(|error| {
+        parse_json_value(text)
+            .and_then(serde_json::from_value)
+            .map_err(|_| error)
+    })
+}
+
 /// Maps to: CC `utils/json.ts#parseJSONUncached`.
 fn parse_json_uncached(json: &str, should_log_error: bool) -> CachedParse {
     // CC imports the leaf utils/jsonRead.ts#stripBOM: strip exactly one leading BOM.
-    match serde_json::from_str(json.strip_prefix('\u{feff}').unwrap_or(json)) {
+    match parse_json_value(json.strip_prefix('\u{feff}').unwrap_or(json)) {
         Ok(value) => CachedParse::Ok {
             value: Arc::new(value),
         },
@@ -770,9 +845,11 @@ impl JsoncParser {
     }
 }
 
-// serde IgnoredAny validation is performed by slow_operations::json_parse.
-// Reuse the existing dependency scanner/materializer without tolerant grammar
-// escaping that validator; JSON.parse creates an own __proto__ data property.
+// serde IgnoredAny validation and the nesting bound are performed by
+// slow_operations::json_parse and parse_jsonl_bun; parse_json_value is the
+// serde `Value` entry built on this. Reuse the existing dependency
+// scanner/materializer without tolerant grammar escaping that validator;
+// JSON.parse creates an own __proto__ data property.
 pub(crate) fn parse_json_value_after_validation(text: &str) -> JsoncValue {
     let mut parser = JsoncParser::new(text);
     parser.strict_objects = true;
@@ -926,20 +1003,33 @@ pub fn parse_jsonl(data: &[u8]) -> Vec<Value> {
 /// `serde_json::Deserializer` supplies Bun's incremental JSON decoder boundary:
 /// one value may span lines; after success the rest of that line is ignored;
 /// after failure the caller retries from the next newline. Buffer decoding is
-/// loss-tolerant UTF-8, and only its initial BOM is stripped.
+/// loss-tolerant UTF-8, and only its initial BOM is stripped. A value serde
+/// will not build (a lone surrogate escape) is delimited by a grammar-only
+/// pass and projected as [`parse_json_value`] projects it, under the same
+/// nesting bound.
 fn parse_jsonl_bun(data: &[u8]) -> Vec<Value> {
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     let decoded = String::from_utf8_lossy(data);
-    let mut remaining = decoded.as_bytes();
+    let mut remaining: &str = &decoded;
     let mut values = Vec::new();
     while !remaining.is_empty() {
-        let mut decoder = serde_json::Deserializer::from_slice(remaining);
+        let mut decoder = serde_json::Deserializer::from_str(remaining);
         if let Ok(value) = Value::deserialize(&mut decoder) {
             let consumed = decoder.into_iter::<Value>().byte_offset();
             values.push(value);
             remaining = &remaining[consumed..];
+        } else {
+            let mut decoder = serde_json::Deserializer::from_str(remaining);
+            if serde::de::IgnoredAny::deserialize(&mut decoder).is_ok() {
+                let consumed = decoder.into_iter::<Value>().byte_offset();
+                let text = &remaining[..consumed];
+                if !nests_past_serde_limit(text) {
+                    values.push(parse_json_value_after_validation(text).to_json());
+                    remaining = &remaining[consumed..];
+                }
+            }
         }
-        let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') else {
+        let Some(newline) = remaining.find('\n') else {
             break;
         };
         remaining = &remaining[newline + 1..];
@@ -1035,6 +1125,74 @@ mod tests {
             parse_jsonl("1\n\u{feff}2\n\u{a0}3\n4".as_bytes()),
             vec![json!(1), json!(4)]
         );
+    }
+
+    #[test]
+    fn parse_json_value_matches_official_lone_surrogate_values_as_u_fffd() {
+        // Node 24 and Bun 1.4 both: JSON.parse keeps the lone surrogate
+        // (`t.length === 3`, `l.length === 2`), a pair stays one character,
+        // and `1e999` is Infinity, which JSON.stringify writes as null. A
+        // Rust String cannot hold a lone surrogate: it is U+FFFD.
+        let text = r#"{"t":"ab\ud83d","p":"\ud83d\ude00","l":"\ude00x","n":1e999}"#;
+        assert!(serde_json::from_str::<Value>(text).is_err());
+        assert_eq!(
+            parse_json_value(text).unwrap(),
+            json!({"t": "ab\u{fffd}", "p": "😀", "l": "\u{fffd}x", "n": null})
+        );
+        // What serde reads stays serde's.
+        assert_eq!(
+            parse_json_value(r#"{"a":[1,"x"]}"#).unwrap(),
+            json!({"a": [1, "x"]})
+        );
+        // What JSON.parse rejects stays rejected.
+        assert!(parse_json_value("{bad").is_err());
+        assert!(parse_json_value("\u{feff}1").is_err());
+        assert_eq!(
+            *safe_parse_json(Some(r#"["\ud800"]"#), false),
+            json!(["\u{fffd}"])
+        );
+    }
+
+    #[test]
+    fn parse_jsonl_matches_official_lines_with_a_lone_surrogate() {
+        // CC writes `"ab\ud83d"` when it cuts text inside an emoji; JSON.parse
+        // keeps that line. The chunk rules are unchanged around it.
+        assert_eq!(
+            parse_jsonl(b"{\"a\":1}\n{\"t\":\"ab\\ud83d\"} trailing\nBAD\n[\"\\ude00\",\n2]\n3"),
+            vec![
+                json!({"a": 1}),
+                json!({"t": "ab\u{fffd}"}),
+                json!(["\u{fffd}", 2]),
+                json!(3)
+            ]
+        );
+    }
+
+    #[test]
+    fn lone_surrogate_fallback_keeps_the_serde_nesting_limit() {
+        // serde reads 127 nested containers and rejects 128; the fallback that
+        // takes a lone surrogate keeps that bound instead of recursing without
+        // one (JS reads far deeper; the bound is the port's, not CC's).
+        let nested =
+            |depth: usize, leaf: &str| format!("{}{leaf}{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(serde_json::from_str::<Value>(&nested(127, "1")).is_ok());
+        assert!(serde_json::from_str::<Value>(&nested(128, "1")).is_err());
+        let deepest = parse_json_value(&nested(127, r#""\ud83d""#)).unwrap();
+        assert_eq!(
+            deepest.pointer(&format!("{}/0", "/0".repeat(126))),
+            Some(&json!("\u{fffd}"))
+        );
+        assert!(parse_json_value(&nested(128, r#""\ud83d""#)).is_err());
+        assert!(parse_json_value(&nested(200_000, r#""\ud83d""#)).is_err());
+        // Brackets inside strings are not nesting.
+        let bracket_text = format!(r#"["{}\ud83d"]"#, "[{".repeat(200));
+        assert_eq!(
+            parse_json_value(&bracket_text).unwrap(),
+            json!([format!("{}\u{fffd}", "[{".repeat(200))])
+        );
+        // A JSONL line past the bound is dropped like any value serde rejects.
+        let jsonl = format!("{}\n2", nested(200_000, r#""\ud83d""#));
+        assert_eq!(parse_jsonl(jsonl.as_bytes()), vec![json!(2)]);
     }
 
     #[test]

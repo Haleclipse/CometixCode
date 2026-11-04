@@ -243,7 +243,7 @@ pub(crate) fn create_task(task_list_id: &str, data: NewTaskData) -> std::io::Res
 pub(crate) fn get_task(task_list_id: &str, task_id: &str) -> Option<TaskRecord> {
     let path = get_task_path(task_list_id, task_id);
     let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+    crate::utils::json::parse_json_as(&content).ok()
 }
 
 fn write_task(task_list_id: &str, task: &TaskRecord) -> std::io::Result<()> {

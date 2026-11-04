@@ -118,7 +118,7 @@ pub fn load_stats_cache() -> PersistedStatsCache {
             return PersistedStatsCache::empty();
         }
     };
-    let mut parsed = match serde_json::from_str::<PersistedStatsCache>(&content) {
+    let mut parsed = match crate::utils::json::parse_json_as::<PersistedStatsCache>(&content) {
         Ok(parsed) => parsed,
         Err(error) => {
             tracing::debug!(path = %path.display(), %error, "invalid stats cache");

@@ -182,7 +182,7 @@ pub fn get_history() -> Vec<HistoryEntry> {
     let mut other_sessions = Vec::new();
 
     for line in content.lines().rev() {
-        let Ok(entry) = serde_json::from_str::<LogEntry>(line) else {
+        let Ok(entry) = deserialize_log_entry(line) else {
             continue;
         };
         if entry.project.as_deref() != Some(project.as_str()) {
@@ -214,9 +214,11 @@ pub fn get_history() -> Vec<HistoryEntry> {
 /// line that parses but is not an object, or holds a field of another type,
 /// is one CC yields and then throws on (`logEntryToHistoryEntry` reads
 /// `entry.pastedContents`; `useHistorySearch.ts:115` calls
-/// `display.lastIndexOf`); this port skips it like an unparsable line.
+/// `display.lastIndexOf`); this port skips it like an unparsable line. A line
+/// serde rejects only for a lone surrogate escape, which `jsonParse` accepts,
+/// is read by [`crate::utils::json::parse_json_as`].
 fn deserialize_log_entry(line: &str) -> serde_json::Result<LogEntry> {
-    serde_json::from_str(line)
+    crate::utils::json::parse_json_as(line)
 }
 
 /// Maps to: CC `history.ts:265-279` `logEntryToHistoryEntry`, over the
@@ -479,6 +481,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn deserialize_log_entry_matches_official_lone_surrogate_entry() {
+        // CC `jsonParse` accepts `"\ud83d"` (a prompt cut inside an emoji),
+        // so the entry is in the history; the port's String holds U+FFFD.
+        let entry = deserialize_log_entry(
+            r#"{"display":"hi \ud83d","pastedContents":{"1":{"id":1,"type":"text","content":"\ude00"}},"timestamp":1,"project":"/p","sessionId":"s"}"#,
+        )
+        .expect("the entry parses");
+        assert_eq!(
+            serde_json::to_value(entry).unwrap(),
+            serde_json::json!({
+                "display": "hi \u{fffd}",
+                "pastedContents": {"1": {"id": 1, "type": "text", "content": "\u{fffd}"}},
+                "timestamp": 1,
+                "project": "/p",
+                "sessionId": "s"
+            })
+        );
+        assert!(deserialize_log_entry("{bad").is_err());
     }
 
     fn log_entry(display: &str, project: &str) -> LogEntry {

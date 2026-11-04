@@ -169,7 +169,7 @@ pub fn get_team_file_path(team_name: &str) -> String {
 pub(crate) fn read_team_file(team_name: &str) -> Option<TeamRecord> {
     let path = get_team_file_path_buf(team_name);
     let content = std::fs::read_to_string(&path).ok()?;
-    let mut record = serde_json::from_str::<TeamRecord>(&content).ok()?;
+    let mut record = crate::utils::json::parse_json_as::<TeamRecord>(&content).ok()?;
     record.team_file_path = path.display().to_string();
     Some(record)
 }

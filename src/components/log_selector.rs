@@ -576,7 +576,7 @@ fn searchable_text_from_entry(entry: &serde_json::Value) -> String {
 
 fn searchable_text_from_jsonl(raw: &str) -> String {
     raw.lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|line| crate::utils::json::parse_json_value(line).ok())
         .map(|entry| searchable_text_from_entry(&entry))
         .filter(|text| !text.trim().is_empty())
         .collect::<Vec<_>>()

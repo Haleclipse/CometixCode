@@ -153,7 +153,7 @@ pub fn read_session_start_date(path: &Path) -> Option<NaiveDate> {
     let head = String::from_utf8_lossy(&buffer[..bytes_read]);
     let last_newline = head.rfind('\n')?;
     for line in head[..last_newline].lines() {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+        let Ok(entry) = crate::utils::json::parse_json_value(line) else {
             continue;
         };
         if !is_transcript_message(&entry) || is_sidechain(&entry) {

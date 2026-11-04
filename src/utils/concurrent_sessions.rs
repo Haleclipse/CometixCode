@@ -18,7 +18,7 @@ pub fn update_session_name(name: Option<&str>) {
     };
     let path = current_pid_file();
     let result = (|| -> anyhow::Result<()> {
-        let mut data = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path)?)?;
+        let mut data = crate::utils::json::parse_json_value(&std::fs::read_to_string(&path)?)?;
         let object = data
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("session registry payload is not an object"))?;

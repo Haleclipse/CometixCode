@@ -7,6 +7,7 @@
 //! now mirrors that file lifecycle for pane-backed teammates while retaining an
 //! in-memory cache for the current in-process runner.
 
+use crate::utils::json::{parse_json_as, parse_json_value};
 #[cfg(test)]
 use crate::utils::test_env::TestStateLock;
 use serde::{Deserialize, Serialize};
@@ -85,7 +86,7 @@ fn read_mailbox_from_disk(
 ) -> Option<Vec<TeammateMessage>> {
     let path = inbox_path_buf(agent_name, team_name);
     let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<Vec<TeammateMessage>>(&content).ok()
+    parse_json_as::<Vec<TeammateMessage>>(&content).ok()
 }
 
 fn write_mailbox_to_disk(
@@ -233,7 +234,7 @@ pub fn write_to_mailbox(
 
     let _lock = acquire_mailbox_lock(&path)?;
     let mut messages = match std::fs::read_to_string(&path) {
-        Ok(content) => serde_json::from_str::<Vec<TeammateMessage>>(&content)
+        Ok(content) => parse_json_as::<Vec<TeammateMessage>>(&content)
             .map_err(|error| format!("Failed to parse inbox {}: {error}", path.display()))?,
         Err(error) => {
             return Err(format!("Failed to read inbox {}: {error}", path.display()));
@@ -420,13 +421,13 @@ pub fn create_permission_response_message(
 
 /// Maps to: CC `teammateMailbox.ts#isPermissionRequest`.
 pub fn is_permission_request(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     (parsed.get("type").and_then(Value::as_str) == Some("permission_request")).then_some(parsed)
 }
 
 /// Maps to: CC `teammateMailbox.ts#isPermissionResponse`.
 pub fn is_permission_response(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     (parsed.get("type").and_then(Value::as_str) == Some("permission_response")).then_some(parsed)
 }
 
@@ -466,7 +467,7 @@ pub fn create_sandbox_permission_response_message(
 
 /// Maps to: CC `teammateMailbox.ts#isSandboxPermissionRequest`.
 pub fn is_sandbox_permission_request(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     (parsed.get("type").and_then(Value::as_str) == Some("sandbox_permission_request"))
         .then_some(parsed)
 }
@@ -494,7 +495,7 @@ pub fn create_idle_notification(
 
 /// Maps to: CC `utils/teammateMailbox.ts#isIdleNotification`.
 pub fn is_idle_notification(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     (parsed.get("type").and_then(Value::as_str) == Some("idle_notification")).then_some(parsed)
 }
 
@@ -596,25 +597,25 @@ pub fn create_shutdown_rejected_message(request_id: &str, from: &str, reason: &s
 
 /// Maps to: CC `teammateMailbox.ts#isShutdownRequest`.
 pub fn is_shutdown_request(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     (parsed.get("type").and_then(Value::as_str) == Some("shutdown_request")).then_some(parsed)
 }
 
 /// Maps to: CC `teammateMailbox.ts#isShutdownApproved`.
 pub fn is_shutdown_approved(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     (parsed.get("type").and_then(Value::as_str) == Some("shutdown_approved")).then_some(parsed)
 }
 
 /// Maps to: CC `teammateMailbox.ts#isShutdownRejected`.
 pub fn is_shutdown_rejected(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     (parsed.get("type").and_then(Value::as_str) == Some("shutdown_rejected")).then_some(parsed)
 }
 
 /// Maps to: CC `teammateMailbox.ts#isSandboxPermissionResponse`.
 pub fn is_sandbox_permission_response(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     (parsed.get("type").and_then(Value::as_str) == Some("sandbox_permission_response"))
         .then_some(parsed)
 }
@@ -638,7 +639,7 @@ pub fn create_plan_approval_request_message(
 
 /// Maps to: CC `teammateMailbox.ts#isPlanApprovalRequest`.
 pub fn is_plan_approval_request(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     let valid = parsed.get("type").and_then(Value::as_str) == Some("plan_approval_request")
         && parsed.get("from").and_then(Value::as_str).is_some()
         && parsed.get("timestamp").and_then(Value::as_str).is_some()
@@ -687,7 +688,7 @@ pub fn create_plan_approval_response_message(
 
 /// Maps to: CC `teammateMailbox.ts#isPlanApprovalResponse`.
 pub fn is_plan_approval_response(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     let valid = parsed.get("type").and_then(Value::as_str) == Some("plan_approval_response")
         && parsed.get("requestId").and_then(Value::as_str).is_some()
         && parsed.get("approved").and_then(Value::as_bool).is_some()
@@ -703,13 +704,13 @@ pub fn is_plan_approval_response(message_text: &str) -> Option<Value> {
 
 /// Maps to: CC `teammateMailbox.ts#isTaskAssignment`.
 pub fn is_task_assignment(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     (parsed.get("type").and_then(Value::as_str) == Some("task_assignment")).then_some(parsed)
 }
 
 /// Maps to: CC `teammateMailbox.ts#isTeamPermissionUpdate`.
 pub fn is_team_permission_update(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     (parsed.get("type").and_then(Value::as_str) == Some("team_permission_update")).then_some(parsed)
 }
 
@@ -724,7 +725,7 @@ pub fn create_mode_set_request_message(mode: &str, from: &str) -> Value {
 
 /// Maps to: CC `teammateMailbox.ts#isModeSetRequest`.
 pub fn is_mode_set_request(message_text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(message_text).ok()?;
+    let parsed = parse_json_value(message_text).ok()?;
     let Some(mode) = parsed.get("mode").and_then(Value::as_str) else {
         return None;
     };
@@ -764,7 +765,7 @@ pub fn send_shutdown_request_to_mailbox(
 
 /// Maps to: CC `teammateMailbox.ts#isStructuredProtocolMessage`.
 pub fn is_structured_protocol_message(message_text: &str) -> bool {
-    let Ok(parsed) = serde_json::from_str::<Value>(message_text) else {
+    let Ok(parsed) = parse_json_value(message_text) else {
         return false;
     };
     matches!(

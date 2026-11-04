@@ -1403,10 +1403,12 @@ pub fn report_config_cache_stats() -> (u64, u64) {
     (hits, misses)
 }
 
+/// Maps to: CC `utils/config.ts:1439` `jsonParse(stripBOM(fileContent))`; a
+/// lone surrogate escape is not corruption.
 fn read_global_config_value(path: &Path) -> anyhow::Result<serde_json::Value> {
     let content = fs::read_to_string(path)?;
     let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
-    Ok(serde_json::from_str(content)?)
+    Ok(crate::utils::json::parse_json_value(content)?)
 }
 
 fn load_global_config_from_value(value: serde_json::Value) -> anyhow::Result<GlobalConfig> {
@@ -1430,7 +1432,7 @@ fn read_global_config_value_or_default(path: &Path) -> serde_json::Value {
     match fs::read_to_string(path) {
         Ok(content) => {
             let content_without_bom = content.strip_prefix('\u{feff}').unwrap_or(&content);
-            match serde_json::from_str::<serde_json::Value>(content_without_bom) {
+            match crate::utils::json::parse_json_value(content_without_bom) {
                 Ok(value) => value,
                 Err(error) => {
                     tracing::warn!("Failed to parse {}: {}", path.display(), error);
@@ -2559,6 +2561,42 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert!(saved.get("mcpServers").is_none());
         assert!(saved["projects"][&project_key].get("mcpServers").is_none());
+        clear_global_config_cache_for_testing();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// CC `config.ts:1439` reads `~/.claude.json` with `jsonParse`, which
+    /// keeps a lone surrogate escape: the file is not corrupt, so it is
+    /// neither backed up nor replaced by defaults. A Rust String holds U+FFFD.
+    #[test]
+    fn global_config_with_a_lone_surrogate_matches_official_json_parse() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = unique_temp_dir("config-lone-surrogate");
+        fs::create_dir_all(&root).unwrap();
+        let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        clear_global_config_cache_for_testing();
+        let file = crate::utils::env::get_global_claude_file();
+        fs::write(
+            &file,
+            r#"{"theme":"dark","mcpServers":{"x":{"command":"a\ud83d"}}}"#,
+        )
+        .unwrap();
+        let loaded = load_global_config();
+        assert_eq!(loaded.theme.as_deref(), Some("dark"));
+        let raw = serde_json::json!({"x": {"command": "a\u{fffd}"}});
+        assert_eq!(loaded.mcp_servers, Some(raw.clone()));
+        save_global_config(|config| config.theme = Some("light".to_string())).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["theme"], "light");
+        assert_eq!(saved["mcpServers"], raw);
+        let corrupted = fs::read_dir(get_config_backup_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupted."));
+        assert!(!corrupted);
         clear_global_config_cache_for_testing();
         let _ = fs::remove_dir_all(root);
     }

@@ -125,8 +125,16 @@ fn stringify_utf16(units: &[u16]) -> String {
 /// Maps to: CC `utils/slowOperations.ts#jsonParse:204–211`, no reviver.
 /// Validate strict grammar without rejecting JS nonfinite numbers or UTF-16
 /// escapes before constructing the same parser's strict-own-property carrier.
+/// The grammar pass takes any depth; the carrier's parser recurses per level,
+/// so text nested as deep as serde rejects is rejected here too
+/// ([`crate::utils::json::SERDE_NESTING_LIMIT`]; JS reads deeper).
 pub fn json_parse(text: &str) -> Result<JsoncValue, serde_json::Error> {
     let _: serde::de::IgnoredAny = serde_json::from_str(text)?;
+    if crate::utils::json::nests_past_serde_limit(text) {
+        return Err(<serde_json::Error as serde::de::Error>::custom(
+            "recursion limit exceeded",
+        ));
+    }
     Ok(crate::utils::json::parse_json_value_after_validation(text))
 }
 

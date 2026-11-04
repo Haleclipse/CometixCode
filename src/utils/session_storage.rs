@@ -482,7 +482,7 @@ impl Project {
                 if line.trim().is_empty() {
                     return true;
                 }
-                serde_json::from_str::<serde_json::Value>(line)
+                crate::utils::json::parse_json_value(line)
                     .ok()
                     .and_then(|entry| {
                         entry
@@ -925,7 +925,7 @@ pub fn read_agent_metadata_for_session(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    Ok(Some(serde_json::from_str(&raw)?))
+    Ok(Some(crate::utils::json::parse_json_as(&raw)?))
 }
 
 pub fn read_agent_metadata(agent_id: &str) -> anyhow::Result<Option<AgentMetadata>> {
@@ -935,7 +935,7 @@ pub fn read_agent_metadata(agent_id: &str) -> anyhow::Result<Option<AgentMetadat
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    Ok(Some(serde_json::from_str(&raw)?))
+    Ok(Some(crate::utils::json::parse_json_as(&raw)?))
 }
 
 /// Maps to CC `utils/sessionStorage.ts#getAgentTranscript` return shape.
@@ -2215,7 +2215,7 @@ fn extract_first_prompt_from_chunk(chunk: &str) -> String {
             continue;
         }
 
-        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(entry) = crate::utils::json::parse_json_value(line) else {
             continue;
         };
         if entry.get("type").and_then(|value| value.as_str()) != Some("user") {
@@ -2347,11 +2347,17 @@ fn json_string_end(text: &str, value_start: usize) -> Option<usize> {
     None
 }
 
+/// Maps to: CC `utils/sessionStoragePortable.ts:39-46` `unescapeJsonString`.
+/// `JSON.parse` keeps a lone surrogate escape (a title cut inside an emoji);
+/// [`crate::utils::json::parse_json_value`] projects it to U+FFFD.
 fn unescape_json_string(raw: &str) -> String {
     if !raw.contains('\\') {
         return raw.to_string();
     }
-    serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string())
+    match crate::utils::json::parse_json_value(&format!("\"{raw}\"")) {
+        Ok(serde_json::Value::String(value)) => value,
+        _ => raw.to_string(),
+    }
 }
 
 /// Maps to: CC `utils/sessionStorage.ts:4921-4949` `extractJsonStringFieldPrefix`:
@@ -2797,7 +2803,7 @@ fn scan_chunk_lines(s: &mut TranscriptLoadState, buf: &[u8]) -> (Option<(usize, 
 /// appear inside user content), `None` otherwise. The segment counts by
 /// JavaScript truthiness (`Boolean(...)`).
 fn parse_boundary_line(line: &str) -> Option<bool> {
-    let parsed = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let parsed = crate::utils::json::parse_json_value(line).ok()?;
     is_compact_boundary(&parsed).then(|| {
         js_value_truthy(
             parsed
@@ -5949,7 +5955,7 @@ fn refresh_cache_from_tail(
         for line in tail_str.lines().rev() {
             // custom-title
             if line.starts_with("{\"type\":\"custom-title\"") {
-                if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
+                if let Ok(entry) = crate::utils::json::parse_json_value(line) {
                     if let Some(title) = entry.get("customTitle").and_then(|v| v.as_str()) {
                         cache.custom_title = if title.is_empty() {
                             None
@@ -5965,7 +5971,7 @@ fn refresh_cache_from_tail(
 
     for line in tail_str.lines().rev() {
         if line.starts_with("{\"type\":\"tag\"") {
-            if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Ok(entry) = crate::utils::json::parse_json_value(line) {
                 if let Some(tag) = entry.get("tag").and_then(|v| v.as_str()) {
                     cache.tag = if tag.is_empty() {
                         None
@@ -9012,6 +9018,20 @@ mod tests {
         );
     }
 
+    /// CC `sessionStoragePortable.ts:39-46` `unescapeJsonString`: JSON.parse
+    /// keeps a lone surrogate (`"t\ud83d"` has length 2, Node and Bun, oracle
+    /// `generators/lone_surrogate_oracle.mjs`); a Rust String holds U+FFFD.
+    /// An escape JSON.parse rejects returns the raw text.
+    #[test]
+    fn unescape_json_string_matches_official_lone_surrogate_and_bad_escape() {
+        assert_eq!(
+            extract_last_json_string_field(r#"{"customTitle":"t\ud83d"}"#, "customTitle")
+                .as_deref(),
+            Some("t\u{fffd}")
+        );
+        assert_eq!(unescape_json_string(r"a\x"), r"a\x");
+    }
+
     #[test]
     fn leaf_uuid_walks_terminal_attachment_to_user_assistant_ancestor() {
         let session = build_session(vec![
@@ -9489,6 +9509,24 @@ mod tests {
 
     fn order(session: &LoadedSession) -> Vec<&str> {
         session.message_order.iter().map(String::as_str).collect()
+    }
+
+    /// CC writes `"ab\ud83d"` when it cuts a tool output inside an emoji, and
+    /// `JSON.parse` reads it back: the message stays on the parent chain.
+    /// Before, serde rejected the line and the chain broke at it.
+    #[test]
+    fn session_load_matches_official_lone_surrogate_message_on_the_chain() {
+        let cut =
+            line_at(Some("u1"), "assistant", "a1", 2, "CUT_HERE").replace("CUT_HERE", r"ab\ud83d");
+        let session = load_lines(
+            "loader-lone-surrogate",
+            vec![
+                line_at(None, "user", "u1", 1, "first"),
+                cut,
+                line_at(Some("a1"), "user", "u2", 3, "next"),
+            ],
+        );
+        assert_eq!(order(&session), vec!["u1", "a1", "u2"]);
     }
 
     /// CC `loadTranscriptFile` reads a small file whole, puts the boundary in

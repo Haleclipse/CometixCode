@@ -2090,7 +2090,7 @@ fn parse_stream_json_line(
     }
     // CC `:341` `jsonParse(line)` — the one failure inside `processLine`'s
     // `try` that this port classifies, and the one the whitespace line lands on.
-    let value: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+    let value = crate::utils::json::parse_json_value(line).map_err(|error| {
         // CC `:459` prints the offending LINE, not its index.
         StreamInputError::Fatal(format!(
             "Error parsing streaming input line: {line}: {error}"
