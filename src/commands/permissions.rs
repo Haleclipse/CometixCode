@@ -12,9 +12,10 @@ use crate::types::command::LocalCommandUiDone;
 use iocraft::prelude::*;
 
 #[derive(Default, Props)]
-pub struct PermissionsCommandPanelProps<'a> {
+pub struct PermissionsCommandProps<'a> {
     pub context: ToolPermissionContext,
-    pub on_result: HandlerMut<'a, LocalCommandUiDone>,
+    /// CC `onDone`, handed to `PermissionRuleList` as `onExit`.
+    pub on_done: HandlerMut<'a, LocalCommandUiDone>,
     /// CC context.setMessages: append the canonical retry system message.
     pub on_message: HandlerMut<'a, crate::types::message::Message>,
 }
@@ -26,11 +27,11 @@ enum PermissionsCommandEvent {
     Done(LocalCommandUiDone),
 }
 
-/// Maps to: CC `commands/permissions/permissions.tsx` `call(...)`, which mounts
+/// Maps to: CC `commands/permissions/permissions.tsx:6-18` `call(...)`, which mounts
 /// `PermissionRuleList` and delegates completion to the command callback.
 #[component]
-pub fn PermissionsCommandPanel<'a>(
-    props: &mut PermissionsCommandPanelProps<'a>,
+pub fn PermissionsCommand<'a>(
+    props: &mut PermissionsCommandProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     // PORTING.md React/Ink callback-delivery mapping: WorkspaceTab's `'static`
@@ -43,7 +44,7 @@ pub fn PermissionsCommandPanel<'a>(
         for event in completed {
             match event {
                 PermissionsCommandEvent::Message(message) => (props.on_message)(message),
-                PermissionsCommandEvent::Done(result) => (props.on_result)(result),
+                PermissionsCommandEvent::Done(result) => (props.on_done)(result),
             }
         }
     }
@@ -88,7 +89,7 @@ mod tests {
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
             )) {
                 ContextProvider(value: Context::owned(*theme::current())) {
-                    PermissionsCommandPanel(context: context)
+                    PermissionsCommand(context: context)
                 }
             }
         }

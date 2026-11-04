@@ -9766,13 +9766,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }.into_any())
                     },
                     LocalCommandPanel::Permissions => Some(element! {
-                        permissions::PermissionsCommandPanel(
-                            on_result: on_permissions_done.clone(),
+                        permissions::PermissionsCommand(
+                            on_done: on_permissions_done.clone(),
                             on_message: on_permissions_message,
                         )
                     }.into_any()),
                     LocalCommandPanel::Memory => Some(element! {
-                        memory::MemoryCommandPanel(on_done: on_local_command_ui_done.clone())
+                        memory::MemoryCommand(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Doctor => Some(element! {
                         doctor::Doctor(
@@ -9813,7 +9813,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         CopyPicker(command_stdout: Some(command_stdout.clone()), data: Some(data), on_done: clipboard_result.clone())
                     }.into_any()),
                     LocalCommandPanel::Mcp { args } => Some(element! {
-                        mcp::McpCommandPanel(
+                        mcp::McpCommand(
                             args: args,
                             on_done: on_local_command_ui_done.clone(),
                         )
@@ -9985,13 +9985,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }.into_any())
                     },
                     LocalCommandPanel::Permissions => Some(element! {
-                        permissions::PermissionsCommandPanel(
-                            on_result: on_permissions_done.clone(),
+                        permissions::PermissionsCommand(
+                            on_done: on_permissions_done.clone(),
                             on_message: on_permissions_message,
                         )
                     }.into_any()),
                     LocalCommandPanel::Memory => Some(element! {
-                        memory::MemoryCommandPanel(on_done: on_local_command_ui_done.clone())
+                        memory::MemoryCommand(on_done: on_local_command_ui_done.clone())
                     }.into_any()),
                     LocalCommandPanel::Doctor => Some(element! {
                         doctor::Doctor(
@@ -10032,7 +10032,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         CopyPicker(command_stdout: Some(command_stdout.clone()), data: Some(data), on_done: clipboard_result.clone())
                     }.into_any()),
                     LocalCommandPanel::Mcp { args } => Some(element! {
-                        mcp::McpCommandPanel(
+                        mcp::McpCommand(
                             args: args,
                             on_done: on_local_command_ui_done.clone(),
                         )

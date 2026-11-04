@@ -16,17 +16,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Default, Props)]
-pub struct MemoryCommandPanelProps<'a> {
+pub struct MemoryCommandProps<'a> {
     /// CC `MemoryCommand`'s `onDone`: "Opened memory file at …" (`memory.tsx:62-65`,
     /// system), the error (`:68`, default display) or "Cancelled memory
     /// editing" (`:73`, system).
     pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
-/// Maps to the official private `MemoryCommand` component.
+/// Maps to: CC `commands/memory/memory.tsx:15-94` `MemoryCommand` (private).
 #[component]
-pub fn MemoryCommandPanel<'a>(
-    props: &mut MemoryCommandPanelProps<'a>,
+pub fn MemoryCommand<'a>(
+    props: &mut MemoryCommandProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
@@ -158,7 +158,7 @@ mod tests {
         );
         let text = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
-                MemoryCommandPanel
+                MemoryCommand
             }
         }
         .render(Some(100))

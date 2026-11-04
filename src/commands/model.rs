@@ -6,13 +6,9 @@
 //! `showFastModeNotice` from AppState, plus official `handleSelect` /
 //! `handleCancel` copy and `mainLoopModel` writes.
 
+use crate::components::model_picker::{MODEL_NO_PREFERENCE, ModelPicker, ModelPickerSelection};
 #[cfg(test)]
-use crate::components::custom_select::SelectOptionData;
-#[cfg(test)]
-use crate::components::model_picker::displayed_effort;
-use crate::components::model_picker::{
-    MODEL_NO_PREFERENCE, ModelEffortLevel, ModelPicker, ModelPickerSelection,
-};
+use crate::components::model_picker::{ModelEffortLevel, displayed_effort};
 use crate::state::app_state::use_app_state_maybe_outside_of_provider;
 use crate::state::store::AppStore;
 use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
@@ -56,86 +52,6 @@ fn session_model_display(model: &str) -> String {
     } else {
         format!("{model} ({resolved})")
     }
-}
-
-/// Maps to: CC `ModelPickerWrapper` `handleSelect` result string.
-fn handle_select_message(
-    model: Option<&str>,
-    effort: Option<ModelEffortLevel>,
-    is_fast_mode: bool,
-) -> String {
-    let bold = |text: &str| chalk::Chalk::new().bold().apply(text);
-    let mut message = format!("Set model to {}", bold(&render_model_label(model)));
-    if let Some(effort) = effort {
-        message.push_str(&format!(" with {} effort", bold(effort.label())));
-    }
-
-    let mut was_fast_mode_toggled_on = None;
-    if is_fast_mode_enabled() {
-        clear_fast_mode_cooldown();
-        if !is_fast_mode_supported_by_model(model) && is_fast_mode {
-            was_fast_mode_toggled_on = Some(false);
-        } else if is_fast_mode_supported_by_model(model) && is_fast_mode_available() && is_fast_mode
-        {
-            message.push_str(" · Fast mode ON");
-            was_fast_mode_toggled_on = Some(true);
-        }
-    }
-
-    if is_billed_as_extra_usage(
-        model,
-        was_fast_mode_toggled_on == Some(true),
-        is_opus_1m_merge_enabled(),
-    ) {
-        message.push_str(" · Billed as extra usage");
-    }
-
-    if was_fast_mode_toggled_on == Some(false) {
-        message.push_str(" · Fast mode OFF");
-    }
-
-    message
-}
-
-fn apply_wrapper_model_state(store: &AppStore, model: Option<String>, is_fast_mode: bool) {
-    if is_fast_mode_enabled() {
-        clear_fast_mode_cooldown();
-    }
-    store.replace_with(|state| {
-        state.main_loop_model = model.clone();
-        state.main_loop_model_for_session = None;
-        if is_fast_mode_enabled()
-            && is_fast_mode
-            && !is_fast_mode_supported_by_model(model.as_deref())
-        {
-            state.fast_mode = false;
-        }
-    });
-}
-
-#[cfg(test)]
-fn handle_select_output(option: &SelectOptionData, effort: Option<ModelEffortLevel>) -> String {
-    handle_select_message(selected_model_value(&option.value), effort, false)
-}
-
-fn handle_select_output_from_selection(
-    selection: &ModelPickerSelection,
-    is_fast_mode: bool,
-) -> String {
-    handle_select_message(
-        selected_model_value(&selection.value),
-        selection.effort,
-        is_fast_mode,
-    )
-}
-
-/// Maps to: CC `model.tsx:46-56` `handleCancel`:
-/// `onDone(\`Kept model as ${chalk.bold(displayModel)}\`, { display: 'system' })`.
-fn handle_cancel_output_for(model: Option<&str>) -> String {
-    format!(
-        "Kept model as {}",
-        chalk::Chalk::new().bold().apply(&render_model_label(model))
-    )
 }
 
 /// What CC `model.tsx:305-330` `call` does with its args.
@@ -361,6 +277,7 @@ pub struct ModelPickerWrapperProps<'a> {
     pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
+/// Maps to: CC `model.tsx:33-134` `ModelPickerWrapper`.
 #[component]
 pub fn ModelPickerWrapper<'a>(
     props: &mut ModelPickerWrapperProps<'a>,
@@ -395,7 +312,87 @@ pub fn ModelPickerWrapper<'a>(
         (props.on_done)(output);
     }
 
-    let cancel_model = main_loop_model.clone();
+    let bold = |text: &str| chalk::Chalk::new().bold().apply(text);
+
+    // Maps to: CC `model.tsx:46-55` `handleCancel`.
+    let handle_cancel = {
+        let main_loop_model = main_loop_model.clone();
+        move |()| {
+            crate::services::analytics::log_event(
+                "tengu_model_command_menu",
+                serde_json::json!({"action": "cancel"}),
+            );
+            let display_model = render_model_label(main_loop_model.as_deref());
+            pending_output.set(Some(LocalCommandUiDone {
+                result: Some(format!("Kept model as {}", bold(&display_model))),
+                display: Some(CommandResultDisplay::System),
+                ..Default::default()
+            }));
+        }
+    };
+
+    // Maps to: CC `model.tsx:57-117` `handleSelect`.
+    let from_model = main_loop_model.clone();
+    let handle_select = move |selection: ModelPickerSelection| {
+        let model = selected_model_value(&selection.value).map(str::to_string);
+        crate::services::analytics::log_event(
+            "tengu_model_command_menu",
+            serde_json::json!({"action": model, "from_model": from_model, "to_model": model}),
+        );
+        if let Some(store) = store.as_ref() {
+            store.replace_with(|state| {
+                state.main_loop_model = model.clone();
+                state.main_loop_model_for_session = None;
+            });
+        }
+
+        let mut message = format!(
+            "Set model to {}",
+            bold(&render_model_label(model.as_deref()))
+        );
+        if let Some(effort) = selection.effort {
+            message.push_str(&format!(" with {} effort", bold(effort.label())));
+        }
+
+        // Turn off fast mode if switching to unsupported model.
+        let mut was_fast_mode_toggled_on = None;
+        if is_fast_mode_enabled() {
+            clear_fast_mode_cooldown();
+            if !is_fast_mode_supported_by_model(model.as_deref()) && is_fast_mode {
+                if let Some(store) = store.as_ref() {
+                    store.replace_with(|state| state.fast_mode = false);
+                }
+                was_fast_mode_toggled_on = Some(false);
+                // Do not update fast mode in settings since this is an
+                // automatic downgrade.
+            } else if is_fast_mode_supported_by_model(model.as_deref())
+                && is_fast_mode_available()
+                && is_fast_mode
+            {
+                message.push_str(" · Fast mode ON");
+                was_fast_mode_toggled_on = Some(true);
+            }
+        }
+
+        if is_billed_as_extra_usage(
+            model.as_deref(),
+            was_fast_mode_toggled_on == Some(true),
+            is_opus_1m_merge_enabled(),
+        ) {
+            message.push_str(" · Billed as extra usage");
+        }
+
+        if was_fast_mode_toggled_on == Some(false) {
+            // Fast mode was toggled off, show suffix after extra usage billing.
+            message.push_str(" · Fast mode OFF");
+        }
+
+        pending_output.set(Some(LocalCommandUiDone {
+            result: Some(message),
+            ..Default::default()
+        }));
+    };
+
     element! {
         ModelPicker(
             initial: main_loop_model,
@@ -408,23 +405,8 @@ pub fn ModelPickerWrapper<'a>(
             fast_mode_is_on: is_fast_mode,
             exit_pending: false,
             exit_key_name: None,
-            on_select: move |selection: ModelPickerSelection| {
-                let model = selected_model_value(&selection.value).map(str::to_string);
-                if let Some(store) = store.as_ref() {
-                    apply_wrapper_model_state(store, model, is_fast_mode);
-                }
-                pending_output.set(Some(crate::types::command::LocalCommandUiDone {
-                    result: Some(handle_select_output_from_selection(&selection, is_fast_mode)),
-                    ..Default::default()
-                }));
-            },
-            on_cancel: move |_| {
-                pending_output.set(Some(crate::types::command::LocalCommandUiDone {
-                    result: Some(handle_cancel_output_for(cancel_model.as_deref())),
-                    display: Some(crate::types::command::CommandResultDisplay::System),
-                    ..Default::default()
-                }));
-            },
+            on_select: handle_select,
+            on_cancel: handle_cancel,
         )
     }
 }
@@ -434,9 +416,7 @@ mod tests {
     use super::*;
     use crate::components::model_picker::{cycle_effort, model_picker_options};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use futures::StreamExt;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -465,58 +445,114 @@ mod tests {
             .find_map(|(row, line)| line.find(needle).map(|column| (column, row)))
     }
 
-    fn render_model_canvas_after(events: Vec<TerminalEvent>) -> (Canvas, Vec<LocalCommandUiDone>) {
-        let done_outputs = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
-        let done_for_handler = Arc::clone(&done_outputs);
+    /// The footer, drawn once the picker has its terminal width.
+    const READY: &str = "Enter to confirm · Esc to exit";
+
+    /// Mounts the wrapper and plays `steps`: each key is sent once a frame
+    /// shows its needle, so keys apply in order (iocraft drains each hook's
+    /// queue in turn; a batch can reorder keys across hooks). With no steps
+    /// this is the first frame showing [`READY`]; otherwise the wrapper runs
+    /// to its onDone. The completions are every onDone received by then.
+    fn render_model_canvas_after(
+        steps: Vec<(&'static str, TerminalEvent)>,
+    ) -> (Canvas, Vec<LocalCommandUiDone>) {
+        use futures::future::{Either, select};
+        let (done_tx, done_rx) = async_channel::unbounded::<LocalCommandUiDone>();
+        let (keys, key_events) = async_channel::unbounded();
         let current_theme = *theme::current();
         let keybinding_runtime =
             crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings();
 
-        let canvases = futures::executor::block_on(async move {
+        futures::executor::block_on(async move {
             let mut app = element! {
                 ContextProvider(value: Context::owned(keybinding_runtime)) {
                     ContextProvider(value: Context::owned(current_theme)) {
                         ModelPickerWrapper(
                         on_done: move |done: LocalCommandUiDone| {
-                            done_for_handler.lock().expect("done mutex").push(done);
+                            done_tx.try_send(done).expect("done channel open");
                         },
                     )
                     }
                 }
             };
             let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(events)).with_size(110, 32),
+                MockTerminalConfig::with_events(key_events).with_size(110, 32),
             ));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 20 {
-                    break;
+            let mut canvas = Canvas::new(0, 0);
+            let shown =
+                |canvas: &Canvas, needle: &str| canvas_lines(canvas).join("\n").contains(needle);
+            let sends_keys = !steps.is_empty();
+            let mut waits: Vec<_> = steps
+                .into_iter()
+                .map(|(needle, event)| (needle, Some(event)))
+                .collect();
+            if waits.is_empty() {
+                waits.push((READY, None));
+            }
+            for (needle, event) in waits {
+                if !shown(&canvas, needle) {
+                    eprintln!("model picker: waiting for a frame showing {needle:?}");
+                }
+                while !shown(&canvas, needle) {
+                    canvas = render_loop.next().await.expect("the picker ended");
+                }
+                if let Some(event) = event {
+                    keys.try_send(event).expect("event channel open");
                 }
             }
-            canvases
-        });
-
-        let canvas = canvases
-            .last()
-            .cloned()
-            .unwrap_or_else(|| Canvas::new(0, 0));
-        let done = done_outputs.lock().expect("done outputs").clone();
-        (canvas, done)
+            let mut done = Vec::new();
+            if sends_keys {
+                eprintln!("model picker: waiting for onDone");
+                loop {
+                    match select(render_loop.next(), Box::pin(done_rx.recv())).await {
+                        Either::Right((first, _)) => {
+                            done.push(first.expect("done channel open"));
+                            break;
+                        }
+                        Either::Left((None, _)) => panic!("the picker ended without onDone"),
+                        Either::Left((Some(next), _)) => canvas = next,
+                    }
+                }
+            }
+            // onDone runs during render, so a second call in the same pass is
+            // already queued.
+            done.extend(std::iter::from_fn(|| done_rx.try_recv().ok()));
+            (canvas, done)
+        })
     }
 
-    fn render_model_text_after(events: Vec<TerminalEvent>) -> (String, Vec<LocalCommandUiDone>) {
-        let (canvas, done) = render_model_canvas_after(events);
+    fn render_model_text_after(
+        steps: Vec<(&'static str, TerminalEvent)>,
+    ) -> (String, Vec<LocalCommandUiDone>) {
+        let (canvas, done) = render_model_canvas_after(steps);
         let text = canvas_lines(&canvas).join("\n");
         (text, done)
+    }
+
+    /// Down to Sonnet, then Enter.
+    fn select_sonnet() -> Vec<(&'static str, TerminalEvent)> {
+        vec![
+            (READY, key(KeyCode::Down)),
+            ("❯ 2. Sonnet", key(KeyCode::Enter)),
+        ]
+    }
+
+    /// Down to Sonnet, Right to Max effort, then Enter.
+    fn select_sonnet_at_max_effort() -> Vec<(&'static str, TerminalEvent)> {
+        vec![
+            (READY, key(KeyCode::Down)),
+            ("❯ 2. Sonnet", key(KeyCode::Right)),
+            (" Max effort", key(KeyCode::Enter)),
+        ]
+    }
+
+    /// CC `model.tsx:52-54`: the cancel is `{ display: 'system' }`.
+    fn cancelled(message: String) -> LocalCommandUiDone {
+        LocalCommandUiDone {
+            result: Some(message),
+            display: Some(CommandResultDisplay::System),
+            ..Default::default()
+        }
     }
 
     /// CC `model.tsx:116` `onDone(message)`: the default display.
@@ -547,28 +583,42 @@ mod tests {
 
         // CC `model.tsx:52`/`:74-77` bold the model label and the effort
         // through chalk, whose level decides the escapes.
-        chalk::set_stdout_level(0);
-        let output = handle_select_output(&options[1], None);
-        assert_eq!(
-            output,
-            format!(
-                "Set model to {}",
-                render_model_label(Some(&options[1].value))
-            )
-        );
-        assert_eq!(
-            handle_cancel_output_for(None),
-            format!("Kept model as {}", render_model_label(None))
-        );
         chalk::set_stdout_level(3);
-        let label = render_model_label(Some(&options[1].value));
+        let (_, done) = render_model_text_after(select_sonnet_at_max_effort());
         assert_eq!(
-            handle_select_output(&options[1], Some(ModelEffortLevel::High)),
-            format!("Set model to \x1b[1m{label}\x1b[22m with \x1b[1mhigh\x1b[22m effort")
+            done,
+            vec![selected(
+                "Set model to \x1b[1mSonnet 4.6\x1b[22m with \x1b[1mmax\x1b[22m effort".to_string()
+            )]
         );
+        let (_, done) = render_model_text_after(vec![(READY, key(KeyCode::Esc))]);
         assert_eq!(
-            handle_cancel_output_for(None),
-            format!("Kept model as \x1b[1m{}\x1b[22m", render_model_label(None))
+            done,
+            vec![cancelled(format!(
+                "Kept model as \x1b[1m{}\x1b[22m",
+                render_model_label(None)
+            ))]
+        );
+    }
+
+    /// CC `model.tsx:332-337` `renderModelLabel`: the default setting with
+    /// ` (default)` when no model is set. The external default is Sonnet (the
+    /// subscriber branches of `getDefaultMainLoopModelSetting` are not
+    /// ported). The internal default `claude-opus-4-6[1m]` renders in CC as
+    /// `Opus 4.6 (1M context) (default)` (`model.ts:353-354`); the port's
+    /// display-name table does not follow CC's (recorded in
+    /// docs/LOCAL_COMMAND_OUTPUT_CENSUS.md), so only the external value is
+    /// pinned.
+    #[test]
+    fn render_model_label_matches_official_default_suffix() {
+        use crate::utils::build_profile::{InternalCapability, has_internal_capability};
+        if !has_internal_capability(InternalCapability::Models) {
+            assert_eq!(render_model_label(None), "Sonnet 4.6 (default)");
+        }
+        assert_eq!(render_model_label(Some("sonnet")), "Sonnet 4.6");
+        assert_eq!(
+            render_model_label(Some("opusplan")),
+            "Opus 4.6 in plan mode, else Sonnet 4.6"
         );
     }
 
@@ -617,19 +667,16 @@ mod tests {
 
     #[test]
     fn model_picker_wrapper_selects_official_set_model_message() {
-        let options = model_picker_options(120);
-        let (text, done) = render_model_text_after(vec![key(KeyCode::Down), key(KeyCode::Enter)]);
+        chalk::set_stdout_level(0);
+        let (text, done) = render_model_text_after(select_sonnet());
 
-        assert_eq!(
-            done,
-            vec![selected(handle_select_output(&options[1], None))]
-        );
+        assert_eq!(done, vec![selected("Set model to Sonnet 4.6".to_string())]);
         assert!(text.contains("Select model"), "canvas=\n{text}");
     }
 
     #[test]
-    fn model_command_panel_effort_cycle_matches_modelpicker_keys() {
-        let options = model_picker_options(120);
+    fn model_picker_wrapper_effort_cycle_matches_modelpicker_keys() {
+        chalk::set_stdout_level(0);
         assert_eq!(
             cycle_effort(ModelEffortLevel::High, KeyCode::Right, "opus"),
             ModelEffortLevel::Max
@@ -643,33 +690,29 @@ mod tests {
             ModelEffortLevel::Max
         );
 
-        let (_, done) = render_model_text_after(vec![
-            key(KeyCode::Down),
-            key(KeyCode::Right),
-            key(KeyCode::Enter),
-        ]);
-        // Official QOe denies xhigh on 4.6, so High → Max.
+        // Right from High on Sonnet 4.6 is Max: CC 2.1.88's EFFORT_LEVELS
+        // (`utils/effort.ts:12-17`) has no xhigh, and the port's xhigh is not
+        // offered on 4.6.
+        let (_, done) = render_model_text_after(select_sonnet_at_max_effort());
         assert_eq!(
             done,
-            vec![selected(handle_select_output(
-                &options[1],
-                Some(ModelEffortLevel::Max)
-            ))]
+            vec![selected(
+                "Set model to Sonnet 4.6 with max effort".to_string()
+            )]
         );
     }
 
     #[test]
     fn model_picker_wrapper_esc_uses_official_cancel_message() {
-        let (_, done) = render_model_text_after(vec![key(KeyCode::Esc)]);
+        chalk::set_stdout_level(0);
+        let (_, done) = render_model_text_after(vec![(READY, key(KeyCode::Esc))]);
 
-        // CC `model.tsx:52`: the cancel is `{ display: 'system' }`.
         assert_eq!(
             done,
-            vec![LocalCommandUiDone {
-                result: Some(handle_cancel_output_for(None)),
-                display: Some(crate::types::command::CommandResultDisplay::System),
-                ..Default::default()
-            }]
+            vec![cancelled(format!(
+                "Kept model as {}",
+                render_model_label(None)
+            ))]
         );
     }
 

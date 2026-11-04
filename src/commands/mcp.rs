@@ -323,8 +323,16 @@ fn run_mcp_xaa_cli(args: &[String], rt: &tokio::runtime::Runtime) -> anyhow::Res
     }
 }
 
+/// Maps to: CC `mcp.tsx:66` `args.trim().split(/\s+/)`, JS whitespace. Blank
+/// `args` split to CC's `[""]`, which no branch matches; the empty list here
+/// reaches the same external-build `MCPSettings` (CC's internal-audience
+/// redirect to `PluginSettings`, `:93-102`, is not ported).
 fn parts(args: &str) -> Vec<&str> {
-    args.trim().split_whitespace().collect()
+    use crate::utils::string_utils::{JsTrim, is_js_whitespace};
+    args.js_trim()
+        .split(is_js_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 /// Returns the official `onComplete(...)` output for the current no-client MCP
@@ -440,15 +448,17 @@ fn dispatch_mcp_toggle_plan(
 }
 
 #[derive(Default, Props)]
-pub struct McpCommandPanelProps<'a> {
+pub struct McpCommandProps<'a> {
     pub args: String,
     /// CC `onDone`, which `call` hands to every panel as `onComplete`.
     pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
+/// Maps to: CC `commands/mcp/mcp.tsx:60-105` `call`, with `MCPToggle`'s
+/// state (`:11-58`) for `enable`/`disable`.
 #[component]
-pub fn McpCommandPanel<'a>(
-    props: &mut McpCommandPanelProps<'a>,
+pub fn McpCommand<'a>(
+    props: &mut McpCommandProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     // Maps to: CC `commands/mcp/mcp.tsx:20-21` — `useAppState(s => s.mcp.clients)`
@@ -468,10 +478,9 @@ pub fn McpCommandPanel<'a>(
         (props.on_done)(result);
     }
 
-    let args = props.args.trim().to_string();
-    let arg_parts = parts(&args);
+    let arg_parts = parts(&props.args);
 
-    if arg_parts.is_empty() || arg_parts == ["no-redirect"] {
+    if arg_parts.is_empty() || arg_parts.first() == Some(&"no-redirect") {
         let complete_state = pending_result;
         return element! {
             MCPSettings(on_complete: move |done| {
@@ -697,6 +706,17 @@ mod tests {
         );
     }
 
+    /// CC `mcp.tsx:66` `args.trim().split(/\s+/)`: JS trim takes U+FEFF and
+    /// `\s` does not match U+0085 (Node 24 and Bun 1.4 both give
+    /// `["enable\u0085x","y"]`).
+    #[test]
+    fn mcp_args_split_matches_official_js_whitespace() {
+        assert_eq!(
+            parts("\u{feff}enable\u{85}x y "),
+            vec!["enable\u{85}x", "y"]
+        );
+    }
+
     #[test]
     fn mcp_toggle_plan_matches_official_mcp_toggle_selection_and_copy() {
         use crate::services::mcp::types::{ScopedMcpServerConfig, Transport};
@@ -800,7 +820,7 @@ mod tests {
                                 let done_tx = done_tx.clone();
                                 element! {
                                     crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
-                                        McpCommandPanel(
+                                        McpCommand(
                                             args: args.clone(),
                                             on_done: move |done| done_tx.try_send(done).expect("done channel open"),
                                         )
@@ -895,7 +915,7 @@ mod tests {
                     initial_state: Some(initial_state),
                     children: crate::state::app_state::ProviderChildren::new(|| element! {
                         crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
-                            McpCommandPanel(args: "unexpected".to_string())
+                            McpCommand(args: "unexpected".to_string())
                         }
                     }.into_any()),
                 )
@@ -940,7 +960,7 @@ mod tests {
                                     let done_tx = done_tx.clone();
                                     element! {
                                         crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
-                                            McpCommandPanel(
+                                            McpCommand(
                                                 args: String::new(),
                                                 on_done: move |done| done_tx.try_send(done).expect("done channel open"),
                                             )
