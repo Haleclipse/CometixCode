@@ -73,48 +73,60 @@ pub fn queued_command_for_submission(
     >,
     mode: &str,
 ) -> Option<crate::utils::message_queue_manager::QueuedCommand> {
-    let value = if mode == "bash" {
-        input
-            .trim_start()
-            .strip_prefix('!')
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    } else {
-        input.trim().to_string()
+    use crate::utils::string_utils::JsTrim;
+    let strip_bash_prefix = |text: &str| {
+        if mode == "bash" {
+            text.js_trim_start()
+                .strip_prefix('!')
+                .unwrap_or_default()
+                .to_string()
+        } else {
+            text.to_string()
+        }
     };
-    if value.is_empty() {
-        return None;
-    }
-    let mut command = crate::utils::message_queue_manager::QueuedCommand::new(value, mode);
-    command.pre_expansion_value = Some(if mode == "bash" {
-        pre_expansion_value
-            .trim_start()
-            .strip_prefix('!')
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    } else {
-        pre_expansion_value.trim().to_string()
-    });
-    // CC only keeps `pastedContents` on a queued command when at least one
-    // valid image is present. Text references were already expanded into
-    // `value`; retaining those entries would make the queue look as though it
-    // still had live paste chips after the input was cleared.
-    command.pasted_contents = pasted_contents
-        .into_iter()
-        .filter(|(_, content)| {
-            matches!(
-                content,
-                crate::components::prompt_input::input_paste::PastedContent::Image {
-                    data: Some(data),
-                    ..
-                } if !data.is_empty()
-            )
-        })
-        .collect();
+    let mut command =
+        crate::utils::message_queue_manager::QueuedCommand::new(strip_bash_prefix(input), mode);
+    command.pre_expansion_value = Some(strip_bash_prefix(pre_expansion_value));
+    command.pasted_contents = pasted_contents;
     command.uuid = Some(Uuid::new_v4().to_string());
-    Some(command)
+    let command = queued_command_for_enqueue(command);
+    (!command.value.is_empty()).then_some(command)
+}
+
+/// Maps to CC `handlePromptSubmit.ts:336-343`: the `enqueue` payload of an
+/// input already shaped as a queued command (`:359-366`) — the value and the
+/// raw input trimmed (`String.prototype.trim`), and the pasted contents kept
+/// only for valid images. CC keeps the whole map when any image is valid; text
+/// references were already expanded into `value`, and retaining those entries
+/// would make the queue look as though it still had live paste chips after the
+/// input was cleared.
+pub fn queued_command_for_enqueue(
+    mut command: crate::utils::message_queue_manager::QueuedCommand,
+) -> crate::utils::message_queue_manager::QueuedCommand {
+    use crate::utils::string_utils::JsTrim;
+    command.value = command.value.js_trim().to_string();
+    command.pre_expansion_value = command
+        .pre_expansion_value
+        .map(|value| value.js_trim().to_string());
+    command.pasted_contents = std::mem::take(&mut command.pasted_contents)
+        .into_iter()
+        .filter(|(_, content)| is_valid_image_paste(content))
+        .collect();
+    command
+}
+
+/// Maps to CC `types/textInputTypes.ts:367-369` `isValidImagePaste`: an
+/// image paste with content.
+pub fn is_valid_image_paste(
+    content: &crate::components::prompt_input::input_paste::PastedContent,
+) -> bool {
+    matches!(
+        content,
+        crate::components::prompt_input::input_paste::PastedContent::Image {
+            data: Some(data),
+            ..
+        } if !data.is_empty()
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -423,6 +435,20 @@ impl HandlePromptSubmit {
                 image_paste_ids,
             })
             .await;
+            let mut result = result;
+            // CC `handlePromptSubmit.ts:497-512`: an idle-dequeued
+            // task-notification's user messages carry `origin: {kind:
+            // 'task-notification'}` (`cmd.origin` has no carrier on the
+            // port's `QueuedCommand`), and stay visible rather than meta.
+            if command.mode == "task-notification" {
+                for message in &mut result.messages {
+                    if let crate::types::message::RenderableMessageKind::User { message, .. } =
+                        &mut message.kind
+                    {
+                        message.origin = Some(serde_json::json!({ "kind": "task-notification" }));
+                    }
+                }
+            }
             aggregate.messages.extend(result.messages.clone());
             // CC `executeUserInput` (`handlePromptSubmit.ts:514-521`): the
             // turn takes `shouldQuery`, `allowedTools` and the rest from the

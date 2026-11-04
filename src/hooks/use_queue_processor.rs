@@ -78,9 +78,14 @@ pub fn use_queue_processor(hooks: &mut Hooks<'_, '_>, params: UseQueueProcessorP
     });
     let queue_length = crate::utils::message_queue_manager::get_command_queue_length();
 
+    let effect_guard = Arc::clone(&query_guard);
     hooks.use_effect(
         move || {
-            if is_query_active {
+            // The port's: iocraft runs this effect after the children's
+            // update, and PromptInput submits from its own render, so a typed
+            // submit may have reserved since this render's snapshot. CC's
+            // effect runs before the next input event can submit.
+            if is_query_active || effect_guard.is_active() {
                 return;
             }
             if has_active_local_command_ui {
