@@ -307,12 +307,71 @@ fn repl_response_length_sink(
     response_length_ref: iocraft::prelude::Ref<usize>,
 ) -> crate::tool::ResponseLengthSink {
     let response_length_ref = std::sync::Arc::new(std::sync::Mutex::new(response_length_ref));
-    crate::tool::ResponseLengthSink::new(move |delta| {
+    crate::tool::ResponseLengthSink::new(move |update| {
         let Ok(mut response_length_ref) = response_length_ref.lock() else {
             return;
         };
-        let next = response_length_ref.get().saturating_add(delta);
-        response_length_ref.set(next);
+        // A compaction can finish on its worker after the REPL is gone; its
+        // `finally` then writes to a dropped ref.
+        let Some(current) = response_length_ref.try_get() else {
+            return;
+        };
+        response_length_ref.set(update(current));
+    })
+}
+
+/// Maps to: CC `REPL.tsx:3272` `setStreamMode` on the REPL's
+/// `getToolUseContext`. The modes are the strings CC passes at runtime
+/// (`compact.ts:427`, `:1340`; `messages.ts` `handleMessageFromStream`).
+fn repl_stream_mode_sink(stream_mode: State<SpinnerMode>) -> crate::tool::StreamModeSink {
+    crate::tool::StreamModeSink(Some(Arc::new(move |mode: &str| {
+        let mode = match mode {
+            "requesting" => SpinnerMode::Requesting,
+            "responding" => SpinnerMode::Responding,
+            "thinking" => SpinnerMode::Thinking,
+            "tool-input" => SpinnerMode::ToolInput,
+            "tool-use" => SpinnerMode::ToolUse,
+            _ => return,
+        };
+        let mut stream_mode = stream_mode;
+        stream_mode.set(mode);
+    })))
+}
+
+/// Maps to: CC `REPL.tsx:3273-3295` `onCompactProgress`.
+fn repl_on_compact_progress(
+    spinner_message: State<Option<String>>,
+    spinner_color: State<Option<crate::utils::theme::ThemeColorKey>>,
+    spinner_shimmer_color: State<Option<crate::utils::theme::ThemeColorKey>>,
+) -> crate::tool::CompactProgressCallback {
+    use crate::tool::{CompactHookType, CompactProgressEvent};
+    use crate::utils::theme::ThemeColorKey;
+    crate::tool::CompactProgressCallback::new(move |event| {
+        let mut spinner_message = spinner_message;
+        let mut spinner_color = spinner_color;
+        let mut spinner_shimmer_color = spinner_shimmer_color;
+        match event {
+            CompactProgressEvent::HooksStart { hook_type } => {
+                spinner_color.set(Some(ThemeColorKey::ClaudeBlue));
+                spinner_shimmer_color.set(Some(ThemeColorKey::ClaudeBlueShimmer));
+                spinner_message.set(Some(
+                    match hook_type {
+                        CompactHookType::PreCompact => "Running PreCompact hooks\u{2026}",
+                        CompactHookType::PostCompact => "Running PostCompact hooks\u{2026}",
+                        CompactHookType::SessionStart => "Running SessionStart hooks\u{2026}",
+                    }
+                    .to_string(),
+                ));
+            }
+            CompactProgressEvent::CompactStart => {
+                spinner_message.set(Some("Compacting conversation".to_string()));
+            }
+            CompactProgressEvent::CompactEnd => {
+                spinner_message.set(None);
+                spinner_color.set(None);
+                spinner_shimmer_color.set(None);
+            }
+        }
     })
 }
 
@@ -593,10 +652,12 @@ fn repl_render_tool_pool_deps(
 /// the fields the builder writes once and the shell never got.
 ///
 /// Still NOT seeded on that path, and therefore a gap rather than a contract:
-/// `messages`, `response_length_sink`, `commands`, `debug`,
-/// `custom_system_prompt` and `append_system_prompt`, all of which the builder
-/// sets (`:524`, `:528`, `:544-545`, `:547-554`). Closing them changes
-/// behaviour, so it is not part of this ownership fix.
+/// `messages`, `commands`, `debug`, `custom_system_prompt` and
+/// `append_system_prompt`, all of which the builder sets (`:524`, `:544-545`,
+/// `:547-554`). Closing them changes behaviour, so it is not part of this
+/// ownership fix. The spinner callbacks (`response_length_sink`,
+/// `stream_mode_sink`, `on_compact_progress`) are per-turn and installed by
+/// [`apply_repl_query_turn_context`] on every path.
 fn seed_deferred_query_shell_context(
     context: &mut ToolUseContext,
     main_thread_agent_definition: Option<
@@ -631,6 +692,8 @@ fn build_repl_process_user_input_context(
     interactive_permission_sink: &crate::tool::InteractivePermissionSink,
     thinking_config: &crate::utils::thinking::ThinkingConfig,
     response_length_sink: crate::tool::ResponseLengthSink,
+    stream_mode_sink: crate::tool::StreamModeSink,
+    on_compact_progress: crate::tool::CompactProgressCallback,
 ) -> ToolUseContext {
     let app_snapshot = app_store.get();
     let main_loop_model = repl_main_loop_model(&app_snapshot);
@@ -641,6 +704,9 @@ fn build_repl_process_user_input_context(
         .with_mcp_state(mcp_state)
         .with_main_loop_model(main_loop_model.clone())
         .with_response_length_sink(response_length_sink);
+    // CC `REPL.tsx:3272-3295`, beside `setResponseLength` (`:3257`).
+    context.stream_mode_sink = stream_mode_sink;
+    context.on_compact_progress = on_compact_progress;
     // Maps to CC `REPL.tsx:3192` + `:3206-3208`. Runs AFTER `with_app_store`,
     // which is the `const s = store.getState()` half (`:3165`): the overlay is
     // the builder's LAST word on `agentDefinitions`, never the store read's.
@@ -885,6 +951,9 @@ fn apply_repl_query_turn_context(
     set_in_progress_tool_use_ids: &crate::tool::SetInProgressToolUseIds,
     thinking_config: &crate::utils::thinking::ThinkingConfig,
     shell_context_seed: Option<std::collections::HashSet<String>>,
+    response_length_sink: crate::tool::ResponseLengthSink,
+    stream_mode_sink: crate::tool::StreamModeSink,
+    on_compact_progress: crate::tool::CompactProgressCallback,
 ) -> Option<crate::utils::tool_result_storage::ContentReplacementState> {
     params.tool_use_context.tool_permission_context = command_permission_context;
 
@@ -1002,6 +1071,12 @@ fn apply_repl_query_turn_context(
     // Maps to CC `REPL.tsx:3296` handing `setInProgressToolUseIDs` to the
     // turn's `ToolUseContext`.
     params.tool_use_context.set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+    // Maps to CC `REPL.tsx:3257`, `:3272-3295` on that second builder call:
+    // whichever path built the context (the MCP prompt's shell included), the
+    // turn's compaction reports to this REPL's spinner.
+    params.tool_use_context.response_length_sink = response_length_sink;
+    params.tool_use_context.stream_mode_sink = stream_mode_sink;
+    params.tool_use_context.on_compact_progress = on_compact_progress;
 
     query_content_replacement_state
 }
@@ -4120,6 +4195,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to CC `REPL.tsx` `streamMode` + `responseLengthRef`.
     let mut stream_mode = hooks.use_state(|| SpinnerMode::Responding);
     let mut response_length_ref = hooks.use_ref(|| 0usize);
+    // Maps to CC `REPL.tsx:2006-2010`: the spinner overrides only compaction
+    // progress sets (`:3273-3295`).
+    let spinner_message = hooks.use_state(|| Option::<String>::None);
+    let spinner_color = hooks.use_state(|| Option::<crate::utils::theme::ThemeColorKey>::None);
+    let spinner_shimmer_color =
+        hooks.use_state(|| Option::<crate::utils::theme::ThemeColorKey>::None);
     let stop_hook_spinner_state = hooks.use_state(StopHookSpinnerState::default);
     // Test-only actor transport: exercise the real REPL consumer and keyboard
     // path with a held query channel, without starting an external model.
@@ -4476,8 +4557,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // `setIsExternalLoading(false)` — the port's external source is the mock
     // runtime's `pending_responses` queue, which drains itself;
     // `apiMetricsRef` and `endInteractionSpan`, unported
-    // (`docs/QUERY_GUARD_CENSUS.md`). The spinner message and colors are the
-    // stop hook spinner state here.
+    // (`docs/QUERY_GUARD_CENSUS.md`). `stop_hook_spinner_state` is not in
+    // CC's: CC derives `stopHookSpinnerSuffix` from the messages (`:5490`),
+    // the port keeps it as state and clears it with the turn.
     let reset_loading_state: Arc<dyn Fn() + Send + Sync> = {
         let permission_store = permission_store.clone();
         Arc::new(move || {
@@ -4494,6 +4576,18 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let mut streaming_tool_use_ids = streaming_tool_use_ids;
             if !streaming_tool_use_ids.read().is_empty() {
                 streaming_tool_use_ids.set(Arc::new(std::collections::HashSet::new()));
+            }
+            let mut spinner_message = spinner_message;
+            if spinner_message.read().is_some() {
+                spinner_message.set(None);
+            }
+            let mut spinner_color = spinner_color;
+            if spinner_color.read().is_some() {
+                spinner_color.set(None);
+            }
+            let mut spinner_shimmer_color = spinner_shimmer_color;
+            if spinner_shimmer_color.read().is_some() {
+                spinner_shimmer_color.set(None);
             }
             let mut stop_hook_spinner_state = stop_hook_spinner_state;
             stop_hook_spinner_state.set(StopHookSpinnerState::default());
@@ -4923,9 +5017,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     );
                 }
             }
+            // The compaction's `finally` already left the spinner requesting
+            // with its count cleared (`compact.ts:757-761`); CC writes neither
+            // again here.
             active_compact_abort.set(None);
-            stream_mode.set(SpinnerMode::Responding);
-            response_length_ref.set(0);
         }
     });
     let plan_processing_channel = hooks.use_const(|| {
@@ -5331,6 +5426,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 (*state.mcp).clone(), &initial_tools, commands.clone(), debug, &overrides,
                 agent.as_deref(), state.channel_permission_callbacks.as_ref(), &permission_sink,
                 &thinking, repl_response_length_sink(response_length_ref),
+                repl_stream_mode_sink(stream_mode),
+                repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
             );
             let overrides = overrides.clone();
             async move {
@@ -5346,8 +5443,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 };
                 let selected = messages[index].clone();
                 active_compact_abort.set(Some(context.abort_controller.clone()));
-                stream_mode.set(SpinnerMode::Requesting);
-                response_length_ref.set(0);
+                // The spinner mode and length are the compaction's own writes
+                // through the context (`compact.ts:836-837`, its `finally`).
                 let (sender, receiver) = futures::channel::oneshot::channel();
                 let spawned = std::thread::Builder::new().name("cometix-partial-compact".into())
                     .stack_size(8 * 1024 * 1024).spawn(move || {
@@ -5375,8 +5472,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     Err(error) => Err(format!("Failed to start compact worker: {error}")),
                 };
                 active_compact_abort.set(None);
-                stream_mode.set(SpinnerMode::Requesting);
-                response_length_ref.set(0);
                 let result = result.map(|result| {
                     let mut restored = resume_restore_stores.read().clone();
                     restored.read_file_state = result.rebuilt_read_file_state.clone();
@@ -5412,12 +5507,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     crate::context::notifications::NotificationsWriter::new(store.clone()).add_notification(
                         crate::context::notifications::Notification::text("summarize-ctrl-o-hint", format!("Conversation summarized ({shortcut} for history)"), crate::context::notifications::NotificationPriority::Medium).with_timeout_ms(8000));
                 });
-                if let Err(error) = &result {
-                    if error != crate::services::compact::compact::ERROR_MESSAGE_USER_ABORT && error != crate::services::compact::compact::ERROR_MESSAGE_NOT_ENOUGH_MESSAGES {
-                        crate::context::notifications::NotificationsWriter::new(store).add_notification(
-                            crate::context::notifications::Notification::text("error-compacting-conversation", "Error compacting conversation", crate::context::notifications::NotificationPriority::Immediate).with_color(crate::context::notifications::NotificationColor::Error));
-                    }
-                }
+                // A failed compaction already raised CC's error notification
+                // through the context (`compact.ts:1097-1099`).
                 let _ = completion.send(result);
             }
         }
@@ -6616,7 +6707,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut active_compact_abort_for_submit = active_compact_abort;
         let mut stream_mode = stream_mode;
         let mut response_length_ref = response_length_ref;
-        let mut response_length_ref_for_submit = response_length_ref;
+        let response_length_ref_for_submit = response_length_ref;
         let mut user_input_on_processing_for_submit = user_input_on_processing;
         let mut active_local_command_ui = active_local_command_ui;
         let mut message_selector_visible = message_selector_visible;
@@ -6889,6 +6980,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         &permission_sink_for_submit,
                         thinking_config_for_submit.as_ref(),
                         repl_response_length_sink(response_length_ref_for_submit),
+                        repl_stream_mode_sink(stream_mode),
+                        repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                     )
                 });
                 // CC `processTextPrompt.ts:66-88` mints ONE user message carrying the
@@ -7269,8 +7362,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let prompt_overrides = system_prompt_overrides.clone();
                         let abort_controller = context.abort_controller.clone();
                         active_compact_abort_for_submit.set(Some(abort_controller));
-                        stream_mode.set(SpinnerMode::Requesting);
-                        response_length_ref_for_submit.set(0);
+                        // The spinner mode and length are the compaction's own
+                        // writes through the context (`compact.ts:427-428`,
+                        // its `finally`).
                         let sender = compact_processing_tx_for_submit.clone();
                         let worker_sender = sender.clone();
                         let worker_user_message = user_message.clone();
@@ -7586,6 +7680,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 // fields; the MCP prompt's seed otherwise.
                                 is_mcp_prompt
                                     .then(|| loaded_nested_memory_paths_for_submit.read().clone()),
+                                repl_response_length_sink(response_length_ref_for_submit),
+                                repl_stream_mode_sink(stream_mode),
+                                repl_on_compact_progress(
+                                    spinner_message,
+                                    spinner_color,
+                                    spinner_shimmer_color,
+                                ),
                             );
                             if let Some(state) = next_content_replacement_state {
                                 content_replacement_state.set(state);
@@ -8144,6 +8245,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     &permission_sink_for_inbox,
                     thinking_config_for_inbox.as_ref(),
                     repl_response_length_sink(response_length_ref_for_inbox),
+                    repl_stream_mode_sink(stream_mode),
+                    repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                 );
                 // Skipping-hooks seam (TaskList #45): this fires from a
                 // synchronous poller callback, so it cannot await the outer
@@ -8204,6 +8307,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // Context came from `build_repl_process_user_input_context`
                     // above, which already applied the builder-owned fields.
                     None,
+                    repl_response_length_sink(response_length_ref_for_inbox),
+                    repl_stream_mode_sink(stream_mode),
+                    repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                 );
                 if let Some(state) = next_content_replacement_state {
                     content_replacement_state.set(state);
@@ -9952,6 +10058,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     SpinnerWithVerb(
                         mode: stream_mode.get(),
                         response_length_ref: Some(response_length_ref),
+                        // `REPL.tsx:6224`, `:6230-6231`.
+                        message: spinner_message.read().clone().unwrap_or_default(),
+                        override_color: spinner_color.get(),
+                        override_shimmer_color: spinner_shimmer_color.get(),
                         spinner_suffix: stop_hook_spinner_suffix_value.clone(),
                         // Maps to: CC `REPL.tsx:6232`
                         // `hasActiveTools={inProgressToolUseIDs.size > 0}`.
@@ -13643,6 +13753,8 @@ mod tests {
             &crate::tool::InteractivePermissionSink::default(),
             &crate::utils::thinking::ThinkingConfig::Adaptive,
             crate::tool::ResponseLengthSink::default(),
+            crate::tool::StreamModeSink::default(),
+            crate::tool::CompactProgressCallback::default(),
         );
 
         assert_eq!(context.messages, messages);
@@ -13720,6 +13832,8 @@ mod tests {
                 &crate::tool::InteractivePermissionSink::default(),
                 &crate::utils::thinking::ThinkingConfig::Adaptive,
                 crate::tool::ResponseLengthSink::default(),
+                crate::tool::StreamModeSink::default(),
+                crate::tool::CompactProgressCallback::default(),
             )
         };
 
@@ -13914,6 +14028,9 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(false));
         let repl_in_progress_setter =
             crate::tool::SetInProgressToolUseIds(Some(Arc::new(|_: &str, _: bool| {})));
+        let repl_length_sink = crate::tool::ResponseLengthSink::new(|_| {});
+        let repl_stream_mode_sink = crate::tool::StreamModeSink(Some(Arc::new(|_: &str| {})));
+        let repl_compact_progress = crate::tool::CompactProgressCallback::new(|_| {});
         let make_params = |context: ToolUseContext| crate::query::QueryParams {
             turn_id: "turn-1".to_string(),
             input: "/mcp-prompt".to_string(),
@@ -13946,6 +14063,8 @@ mod tests {
             &crate::tool::InteractivePermissionSink::default(),
             &thinking,
             crate::tool::ResponseLengthSink::default(),
+            crate::tool::StreamModeSink::default(),
+            crate::tool::CompactProgressCallback::default(),
         ));
         let builder_replacement_state = apply_repl_query_turn_context(
             &mut builder_params,
@@ -13964,6 +14083,9 @@ mod tests {
             &repl_in_progress_setter,
             &thinking,
             None,
+            repl_length_sink.clone(),
+            repl_stream_mode_sink.clone(),
+            repl_compact_progress.clone(),
         );
 
         // Shape 2: the MCP-prompt slash path's permission-only shell.
@@ -13991,6 +14113,9 @@ mod tests {
             &repl_in_progress_setter,
             &thinking,
             Some(loaded_nested_memory_paths.clone()),
+            repl_length_sink.clone(),
+            repl_stream_mode_sink.clone(),
+            repl_compact_progress.clone(),
         );
 
         let builder = &builder_params.tool_use_context;
@@ -14008,6 +14133,32 @@ mod tests {
                     .zip(repl_in_progress_setter.0.as_ref())
                     .is_some_and(|(installed, repl)| Arc::ptr_eq(installed, repl)),
                 "the turn context must carry the REPL's in-progress setter"
+            );
+            // CC `REPL.tsx:3257`, `:3272-3295` on the turn's own builder call
+            // (`:3674-3679`): the MCP prompt's turn reports its compaction too.
+            assert!(
+                context
+                    .response_length_sink
+                    .0
+                    .as_ref()
+                    .zip(repl_length_sink.0.as_ref())
+                    .is_some_and(|(installed, repl)| Arc::ptr_eq(installed, repl))
+            );
+            assert!(
+                context
+                    .stream_mode_sink
+                    .0
+                    .as_ref()
+                    .zip(repl_stream_mode_sink.0.as_ref())
+                    .is_some_and(|(installed, repl)| Arc::ptr_eq(installed, repl))
+            );
+            assert!(
+                context
+                    .on_compact_progress
+                    .0
+                    .as_ref()
+                    .zip(repl_compact_progress.0.as_ref())
+                    .is_some_and(|(installed, repl)| Arc::ptr_eq(installed, repl))
             );
         }
         (builder
@@ -14148,6 +14299,9 @@ mod tests {
                     &crate::tool::SetInProgressToolUseIds::default(),
                     &crate::utils::thinking::ThinkingConfig::Adaptive,
                     None,
+                    crate::tool::ResponseLengthSink::default(),
+                    crate::tool::StreamModeSink::default(),
+                    crate::tool::CompactProgressCallback::default(),
                 );
 
                 // `void closeOpenDiffs(ideClient)` runs detached.
@@ -14281,6 +14435,8 @@ mod tests {
                 &crate::tool::InteractivePermissionSink::default(),
                 &thinking,
                 crate::tool::ResponseLengthSink::default(),
+                crate::tool::StreamModeSink::default(),
+                crate::tool::CompactProgressCallback::default(),
             ))
         };
         // Shape B — MCP-prompt slash path: no builder at all.
@@ -14324,6 +14480,9 @@ mod tests {
                 &crate::tool::SetInProgressToolUseIds::default(),
                 &thinking,
                 shell_context_seed.clone(),
+                crate::tool::ResponseLengthSink::default(),
+                crate::tool::StreamModeSink::default(),
+                crate::tool::CompactProgressCallback::default(),
             );
         }
 
@@ -14380,6 +14539,9 @@ mod tests {
                 &crate::tool::SetInProgressToolUseIds::default(),
                 &thinking,
                 shell_context_seed.clone(),
+                crate::tool::ResponseLengthSink::default(),
+                crate::tool::StreamModeSink::default(),
+                crate::tool::CompactProgressCallback::default(),
             );
         }
         for (params, seed) in &unrestricted {
@@ -20009,30 +20171,16 @@ mod tests {
         );
     }
 
-    /// CC's manual `/compact` (`processSlashCommand.tsx:885-921` →
-    /// `REPL.tsx:3901`, `:3657-3666`): its messages land once `onQuery` admits
-    /// the turn, as the typed messages compaction built — one boundary, the
-    /// summary, the command's rows — `conversationId` moves on, the command's
-    /// allowed tools are reset, and no query starts.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn manual_compact_lands_its_typed_messages_through_on_query_like_official() {
+    /// A model endpoint answering every request with the same compaction
+    /// summary stream. With `release`, the first request waits for it before
+    /// the answer goes out, so a test can look at the screen mid-compaction.
+    fn serve_compact_summaries(
+        listener: tokio::net::TcpListener,
+        release: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> tokio::task::JoinHandle<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        crate::utils::tls_provider::install_crypto_provider();
-        let _guard = env_lock().lock().unwrap();
-        let _settings = IsolatedProjectSettings::pin();
-        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
-        let _memory = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
-        let _auto = EnvVarGuard::set("DISABLE_AUTO_COMPACT", "1");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _url = EnvVarGuard::set(
-            "ANTHROPIC_BASE_URL",
-            format!("http://{}", listener.local_addr().unwrap()),
-        );
-        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-repl-compact");
-        // Every request the compaction makes gets the same summary stream.
-        let server = tokio::spawn(async move {
+        tokio::spawn(async move {
+            let mut release = release;
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
@@ -20069,6 +20217,9 @@ mod tests {
                     }
                     request.extend_from_slice(&buffer[..count]);
                 }
+                if let Some(release) = release.take() {
+                    let _ = release.await;
+                }
                 let events = [
                     json!({"type":"message_start","message":{"id":"msg_compact","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
                     json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
@@ -20091,7 +20242,31 @@ mod tests {
                     .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes())
                     .await;
             }
-        });
+        })
+    }
+
+    /// CC's manual `/compact` (`processSlashCommand.tsx:885-921` →
+    /// `REPL.tsx:3901`, `:3657-3666`): its messages land once `onQuery` admits
+    /// the turn, as the typed messages compaction built — one boundary, the
+    /// summary, the command's rows — `conversationId` moves on, the command's
+    /// allowed tools are reset, and no query starts.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn manual_compact_lands_its_typed_messages_through_on_query_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::tls_provider::install_crypto_provider();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        let _memory = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        let _auto = EnvVarGuard::set("DISABLE_AUTO_COMPACT", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _url = EnvVarGuard::set(
+            "ANTHROPIC_BASE_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-repl-compact");
+        let server = serve_compact_summaries(listener, None);
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
@@ -20216,6 +20391,271 @@ mod tests {
                 .unwrap_or_default(),
             Vec::new()
         );
+    }
+
+    /// CC `REPL.tsx:3273-3295`, `:6224`, `:6230-6231`: while a manual
+    /// `/compact` waits on its summary (`compact.ts:406-429`), the spinner
+    /// reads `Compacting conversation` in the system blue; once the
+    /// compaction ends (`:757-761`) the override is gone.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn manual_compact_spinner_shows_its_progress_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::tls_provider::install_crypto_provider();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        let _memory = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        let _auto = EnvVarGuard::set("DISABLE_AUTO_COMPACT", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _url = EnvVarGuard::set(
+            "ANTHROPIC_BASE_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-repl-compact-progress");
+        let (release, released) = tokio::sync::oneshot::channel();
+        let server = serve_compact_summaries(listener, Some(released));
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let initial_messages = Arc::new(vec![
+            Message::User(crate::utils::messages::create_user_message(
+                "before compact".to_string(),
+            )),
+            Message::Assistant(crate::utils::messages::create_assistant_message(
+                "earlier reply".to_string(),
+            )),
+        ]);
+        let (handle, _events, _commands) = held_query_handle("unused-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(
+                        app_store: Some(store.clone()),
+                        initial_messages: Some(initial_messages),
+                    )
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let system_blue =
+            match theme::current().color(crate::utils::theme::ThemeColorKey::ClaudeBlue) {
+                Color::Rgb { r, g, b } => format!("\x1b[38;2;{r};{g};{b}m"),
+                other => panic!("the system spinner blue is an RGB color: {other:?}"),
+            };
+        let ansi = |frame: &iocraft::Canvas| {
+            let mut bytes = Vec::new();
+            frame.write_ansi(&mut bytes).expect("canvas ansi");
+            String::from_utf8(bytes).expect("ansi is utf-8")
+        };
+
+        let first = frames.next().await.expect("the REPL ended");
+        assert!(!ansi(&first).contains(&system_blue), "{first}");
+        for event in text_input_events("/compact") {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("compact progress: waiting for the compaction's spinner");
+        let compacting = loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if frame.to_string().contains("Compacting conversation") {
+                break frame;
+            }
+        };
+        assert!(
+            ansi(&compacting).contains(&system_blue),
+            "the spinner takes the system blue"
+        );
+        release.send(()).unwrap();
+
+        let stdout_tag = format!("<{}>", crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG);
+        eprintln!("compact progress: waiting for the compaction to land");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            if snapshot
+                .model_messages
+                .iter()
+                .any(|message| user_text_of(message).contains(&stdout_tag))
+                && !snapshot.query_active
+            {
+                break;
+            }
+        }
+        server.abort();
+        // The spinner only renders while a turn runs, so look at the next
+        // turn's: it shows its own verb in the default color.
+        for event in text_input_events("after compact") {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("compact progress: waiting for the next turn's spinner");
+        let next_turn = loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            let running = probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("a rendered snapshot")
+                .query_active;
+            if running {
+                break frame;
+            }
+        };
+        let text = next_turn.to_string();
+        assert!(!text.contains("Compacting conversation"), "{text}");
+        assert!(!text.contains("hooks"), "{text}");
+        assert!(!ansi(&next_turn).contains(&system_blue), "{text}");
+    }
+
+    /// CC `REPL.tsx:3273-3295` on the turn's own context (`:3674-3679`): a
+    /// compaction inside the query — CC's autocompact — reports through the
+    /// same callback. Each phase shows its message in the system blue, the
+    /// hook phases with two ellipses (`Spinner.tsx:217` appends one to a
+    /// message that already ends in one), and the turn's end clears all three
+    /// overrides (`resetLoadingState`, `:2119-2121`) even when no
+    /// `compact_end` came.
+    #[tokio::test]
+    async fn turn_compaction_progress_shows_and_the_turn_end_clears_it_like_official() {
+        use crate::tool::{CompactHookType, CompactProgressEvent};
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (unused, _unused_events, _unused_commands) = held_query_handle("unused-query");
+        let (first, first_events, _first_commands) = held_query_handle("first-query");
+        let (second, _second_events, _second_commands) = held_query_handle("second-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: unused,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::new(Mutex::new(std::collections::VecDeque::from([
+                first, second,
+            ]))),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let state = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            (snapshot.query_active, snapshot.query_id.clone())
+        };
+        let system_blue =
+            match theme::current().color(crate::utils::theme::ThemeColorKey::ClaudeBlue) {
+                Color::Rgb { r, g, b } => format!("\x1b[38;2;{r};{g};{b}m"),
+                other => panic!("the system spinner blue is an RGB color: {other:?}"),
+            };
+        let ansi = |frame: &iocraft::Canvas| {
+            let mut bytes = Vec::new();
+            frame.write_ansi(&mut bytes).expect("canvas ansi");
+            String::from_utf8(bytes).expect("ansi is utf-8")
+        };
+
+        frames.next().await.expect("the REPL ended");
+        for event in text_input_events("first prompt") {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("turn compaction: waiting for the first turn");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, Some("first-query".to_string())) {
+                break;
+            }
+        }
+        let context = probe.started_queries.lock().unwrap()[0]
+            .tool_use_context
+            .clone();
+        assert!(context.stream_mode_sink.0.is_some());
+        assert!(context.response_length_sink.0.is_some());
+        for (event, shown) in [
+            (
+                CompactProgressEvent::HooksStart {
+                    hook_type: CompactHookType::PreCompact,
+                },
+                "Running PreCompact hooks\u{2026}\u{2026}",
+            ),
+            (
+                CompactProgressEvent::CompactStart,
+                "Compacting conversation\u{2026}",
+            ),
+            (
+                CompactProgressEvent::HooksStart {
+                    hook_type: CompactHookType::SessionStart,
+                },
+                "Running SessionStart hooks\u{2026}\u{2026}",
+            ),
+            (
+                CompactProgressEvent::HooksStart {
+                    hook_type: CompactHookType::PostCompact,
+                },
+                "Running PostCompact hooks\u{2026}\u{2026}",
+            ),
+        ] {
+            context.on_compact_progress.call(event);
+            eprintln!("turn compaction: waiting for {shown:?}");
+            let frame = loop {
+                let frame = frames.next().await.expect("the REPL ended");
+                if frame.to_string().contains(shown) {
+                    break frame;
+                }
+            };
+            assert!(ansi(&frame).contains(&system_blue), "{shown}");
+        }
+
+        // The turn ends with the overrides still set.
+        first_events
+            .send(QueryEvent::Terminal(
+                crate::query::transitions::Terminal::new("completed"),
+            ))
+            .await
+            .unwrap();
+        eprintln!("turn compaction: waiting for the turn to end");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if !state().0 {
+                break;
+            }
+        }
+        for event in text_input_events("second prompt") {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("turn compaction: waiting for the second turn's spinner");
+        let next_turn = loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if state() == (true, Some("second-query".to_string())) {
+                break frame;
+            }
+        };
+        let text = next_turn.to_string();
+        assert!(!text.contains("hooks"), "{text}");
+        assert!(!ansi(&next_turn).contains(&system_blue), "{text}");
     }
 
     /// CC `/export` without arguments returns its dialog from `call`

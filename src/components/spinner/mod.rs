@@ -28,7 +28,7 @@ use crate::constants::figures::{DOWN_ARROW, TEARDROP_ASTERISK, UP_ARROW};
 use crate::utils::config::GlobalConfig;
 use crate::utils::format::format_number;
 use crate::utils::settings::SettingsJson;
-use crate::utils::theme::Theme;
+use crate::utils::theme::{Theme, ThemeColorKey};
 use glimmer_message::GlimmerMessage;
 use iocraft::prelude::*;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -120,8 +120,10 @@ pub struct SpinnerWithVerbProps {
     pub thinking_text: Option<String>,
     /// Optional readonly snapshot of official `btwUseCount` for time-based tips.
     pub btw_use_count: Option<u32>,
-    pub override_color: Option<Color>,
-    pub override_shimmer_color: Option<Color>,
+    /// Maps to CC `overrideColor` / `overrideShimmerColor` (`keyof Theme`,
+    /// `Spinner.tsx:67-68`), resolved against the current theme like CC's.
+    pub override_color: Option<ThemeColorKey>,
+    pub override_shimmer_color: Option<ThemeColorKey>,
     /// Freezes the animation clock for static message rendering and tests.
     pub disable_animation: bool,
     /// Deterministic elapsed time for mock/static spinner rows.
@@ -940,11 +942,10 @@ pub fn SpinnerWithVerb(
     } else {
         leader_verb.clone()
     };
-    let message = if bare_message.ends_with('…') || bare_message.ends_with("...") {
-        bare_message
-    } else {
-        format!("{}…", bare_message)
-    };
+    // CC `Spinner.tsx:217` `effectiveVerb + '…'`, unconditionally: a verb that
+    // already ends in an ellipsis (the compaction hook messages, a task's
+    // `activeForm`) shows two.
+    let message = format!("{bare_message}…");
     let live_tip_scheduler_enabled =
         time_based_tips_enabled && !props.disable_animation && props.time_ms_override.is_none();
     // Maps to: CC Spinner `spinnerTip` from AppState, with prop override for
@@ -965,8 +966,14 @@ pub fn SpinnerWithVerb(
         live_tip_scheduler_enabled,
         props.btw_use_count.unwrap_or(runtime_btw_use_count),
     );
-    let message_color = props.override_color.unwrap_or(theme.claude);
-    let shimmer_color = props.override_shimmer_color.unwrap_or(theme.claude_shimmer);
+    // CC `Spinner.tsx:266-269`: `overrideColor ?? 'claude'`,
+    // `overrideShimmerColor ?? 'claudeShimmer'`.
+    let message_color = theme.color(props.override_color.unwrap_or(ThemeColorKey::Claude));
+    let shimmer_color = theme.color(
+        props
+            .override_shimmer_color
+            .unwrap_or(ThemeColorKey::ClaudeShimmer),
+    );
     let message_width = UnicodeWidthStr::width(message.as_str());
     let glimmer_index = if reduced_motion || stalled_intensity > 0.0 {
         -100

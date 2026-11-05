@@ -654,8 +654,10 @@ mod tests {
         let modes = Arc::new(Mutex::new(Vec::new()));
         let mut parent = ToolUseContext::default();
         let captured = lengths.clone();
-        parent.response_length_sink = crate::tool::ResponseLengthSink::new(move |n| {
-            captured.fetch_add(n, Ordering::SeqCst);
+        parent.response_length_sink = crate::tool::ResponseLengthSink::new(move |update| {
+            let _ = captured.try_update(Ordering::SeqCst, Ordering::SeqCst, |length| {
+                Some(update(length))
+            });
         });
         let captured = modes.clone();
         parent.stream_mode_sink = crate::tool::StreamModeSink(Some(Arc::new(move |mode| {

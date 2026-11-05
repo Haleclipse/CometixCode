@@ -889,11 +889,17 @@ async fn maybe_compact_teammate_history(
         "compacting in-process teammate history"
     );
 
-    // Maps to CC's isolated ToolUseContext copy: clone the context and clear
-    // UI progress callbacks so teammate compaction cannot mutate the leader's
-    // interactive progress state.
+    // Maps to CC's isolated ToolUseContext copy (`inProcessRunner.ts:1084-1089`):
+    // the teammate's context shares the leader's read cache (the spawn site
+    // copies the leader's context, `spawnMultiAgent.ts:927-931`), so the copy
+    // gets a clone of it — compaction clears and refills the cache it is
+    // handed — and none of the UI callbacks: CC unsets `onCompactProgress` and
+    // `setStreamMode`; the port's tool progress sink goes too.
     let mut isolated_context = tool_use_context.clone();
+    isolated_context.read_file_state = tool_use_context.read_file_state.cloned_contents();
     isolated_context.tool_progress_sink = crate::tool::ToolProgressSink::default();
+    isolated_context.on_compact_progress = crate::tool::CompactProgressCallback::default();
+    isolated_context.stream_mode_sink = crate::tool::StreamModeSink::default();
     let compacted = crate::services::compact::compact::compact_conversation(
         all_messages.clone(),
         &isolated_context,
@@ -904,9 +910,8 @@ async fn maybe_compact_teammate_history(
     )
     .await
     .map_err(|error| anyhow::anyhow!(error))?;
-    // `compact_conversation` rebuilt the Arc-shared authoritative cache in
-    // place. Its returned Vec is reporting/persistence data, not a completion
-    // delta, and restore Reads already inserted their source-position triggers.
+    // `compact_conversation` cleared and refilled the copy's cache only; the
+    // shared one is left as it was, as in CC.
     tool_use_context.loaded_nested_memory_paths.clear();
     let context_messages =
         crate::services::compact::compact::build_post_compact_messages(&compacted);
@@ -1787,6 +1792,222 @@ mod tests {
         );
 
         crate::utils::process_env::remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+    }
+
+    /// CC `inProcessRunner.ts:1084-1089`: the teammate compacts on a copy whose
+    /// `onCompactProgress` and `setStreamMode` are unset, so the leader's
+    /// spinner never shows a teammate's compaction. The compaction still
+    /// reports its end even when it fails at once.
+    #[tokio::test]
+    async fn teammate_compaction_leaves_the_leaders_spinner_alone_like_official() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
+            .lock()
+            .unwrap();
+        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
+        crate::utils::process_env::set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1");
+
+        let task_id = register_task("compact-progress");
+        let identity = identity("compact-progress");
+        let mut all_messages = (0..6)
+            .map(|index| teammate_user_message(format!("older teammate turn {index}")))
+            .collect::<Vec<_>>();
+        let current_user_message = teammate_user_message("new compact-triggering turn".to_string());
+        let mut replacement_state = None;
+        let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mut context = ToolUseContext::default()
+            .with_main_loop_model(crate::utils::model::model::get_main_loop_model());
+        let progress = reported.clone();
+        context.on_compact_progress = crate::tool::CompactProgressCallback::new(move |event| {
+            progress.lock().unwrap().push(format!("{event:?}"));
+        });
+        let modes = reported.clone();
+        context.stream_mode_sink =
+            crate::tool::StreamModeSink(Some(std::sync::Arc::new(move |mode: &str| {
+                modes.lock().unwrap().push(mode.to_string())
+            })));
+        context.abort_controller.abort();
+
+        let _ = maybe_compact_teammate_history(
+            &identity,
+            &task_id,
+            &mut all_messages,
+            &current_user_message,
+            &mut context,
+            &mut replacement_state,
+        )
+        .await
+        .expect_err("the aborted compaction fails");
+
+        let quiet = reported.lock().unwrap().clone();
+        assert!(quiet.is_empty(), "{quiet:?}");
+
+        // Handed the teammate's own context instead, the same compaction does
+        // report — the copy is what keeps it quiet.
+        crate::services::compact::compact::compact_conversation(
+            all_messages.clone(),
+            &context,
+            &crate::services::compact::auto_compact::AutoCompactCacheSafeParams::default(),
+            true,
+            None,
+            true,
+        )
+        .await
+        .expect_err("the aborted compaction fails");
+        assert!(
+            reported.lock().unwrap().contains(&"CompactEnd".to_string()),
+            "{:?}",
+            reported.lock().unwrap()
+        );
+
+        crate::utils::process_env::remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+    }
+
+    /// CC `inProcessRunner.ts:1084-1086`: the teammate compacts on a copy with
+    /// a CLONE of the read cache, because its context shares the leader's
+    /// (`spawnMultiAgent.ts:931`) and compaction clears the cache it is handed
+    /// (`compact.ts:521`). The leader's reads survive a teammate's compaction.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn teammate_compaction_keeps_the_leaders_read_cache_like_official() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
+            .lock()
+            .unwrap();
+        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
+        crate::utils::tls_provider::install_crypto_provider();
+        let _project = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _window = EnvVarGuard::set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1");
+        let _memory = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _url = EnvVarGuard::set(
+            "ANTHROPIC_BASE_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-teammate-compact");
+        // Every request the compaction makes gets the same summary stream.
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    if count == 0 {
+                        break None;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        break Some(end + 4);
+                    }
+                };
+                let Some(header_end) = header_end else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                while request.len() < header_end + length {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let events = [
+                    serde_json::json!({"type":"message_start","message":{"id":"msg_teammate","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                    serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"<summary>TEAMMATE_SUMMARY</summary>"}}),
+                    serde_json::json!({"type":"content_block_stop","index":0}),
+                    serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                    serde_json::json!({"type":"message_stop"}),
+                ];
+                let response = events
+                    .iter()
+                    .map(|event| {
+                        format!(
+                            "event: {}\ndata: {}\n\n",
+                            event["type"].as_str().unwrap(),
+                            event
+                        )
+                    })
+                    .collect::<String>();
+                let _ = socket
+                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes())
+                    .await;
+            }
+        });
+
+        let task_id = register_task("compact-reads");
+        let identity = identity("compact-reads");
+        let mut all_messages = (0..6)
+            .map(|index| teammate_user_message(format!("older teammate turn {index}")))
+            .collect::<Vec<_>>();
+        let current_user_message = teammate_user_message("new compact-triggering turn".to_string());
+        let mut replacement_state = None;
+        let leader = ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
+        // A file the leader read that no longer exists: a compaction that
+        // cleared the cache could not read it back.
+        let leader_read = std::env::temp_dir()
+            .join(format!("cometix-leader-read-{}", uuid::Uuid::new_v4()))
+            .join("gone.rs");
+        leader.read_file_state.set(
+            &leader_read,
+            crate::utils::query_helpers::ReadFileStateEntry {
+                path: leader_read.display().to_string(),
+                content: Some("LEADER_READ".to_string()),
+                timestamp_ms: Some(1),
+                offset: None,
+                limit: None,
+                is_partial_view: false,
+                source: crate::utils::query_helpers::ReadFileStateSource::Read,
+            },
+        );
+        // The spawn site's copy (`{ ...context, messages: [] }`).
+        let mut teammate = leader.clone().with_messages(Vec::new());
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            maybe_compact_teammate_history(
+                &identity,
+                &task_id,
+                &mut all_messages,
+                &current_user_message,
+                &mut teammate,
+                &mut replacement_state,
+            ),
+        )
+        .await
+        .expect("the compaction finishes")
+        .expect("the compaction succeeds");
+        server.abort();
+
+        assert!(
+            all_messages.iter().any(|message| matches!(
+                message,
+                Message::User(user)
+                    if crate::utils::messages::get_user_message_text(user)
+                        .is_some_and(|text| text.contains("TEAMMATE_SUMMARY"))
+            )),
+            "the teammate's history was compacted"
+        );
+        assert_eq!(
+            leader
+                .read_file_state
+                .get(&leader_read)
+                .and_then(|entry| entry.content),
+            Some("LEADER_READ".to_string())
+        );
     }
 
     /// One aborted teammate turn, set up the way

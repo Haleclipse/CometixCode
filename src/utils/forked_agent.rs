@@ -193,10 +193,13 @@ pub fn create_subagent_context(
     // (can't control parent UI)" — `addNotification`, `setToolJSX`,
     // `setStreamMode` (`setSDKStatus`/`openMessageSelector` have no field
     // here). A subagent's Stop hook error or auto-mode denial must not raise a
-    // notification in the parent REPL.
+    // notification in the parent REPL. `onCompactProgress` is not among the
+    // fields CC lists (`:376-461`), so a subagent's own compaction leaves the
+    // parent's spinner alone.
     child.add_notification = crate::tool::AddNotification::default();
     child.it2_setup_prompt_sink = crate::tool::It2SetupPromptSink::default();
     child.stream_mode_sink = crate::tool::StreamModeSink::default();
+    child.on_compact_progress = crate::tool::CompactProgressCallback::default();
     child.channel_permission_callbacks = None;
     child.tool_progress_sink = crate::tool::ToolProgressSink::default();
     if !share_set_response_length {
@@ -730,7 +733,8 @@ mod tests {
 
     /// CC `forkedAgent.ts:437-440`: `addNotification` and `setStreamMode` are
     /// `undefined` in every subagent, so its Stop hook errors
-    /// (`stopHooks.ts:317`) never notify the parent REPL.
+    /// (`stopHooks.ts:317`) never notify the parent REPL. `onCompactProgress`
+    /// is not among the fields the context lists, so it is `undefined` too.
     #[test]
     fn a_subagent_cannot_reach_the_parents_notifications_or_stream_mode() {
         let mut parent = ToolUseContext::default();
@@ -739,11 +743,13 @@ mod tests {
         )));
         parent.stream_mode_sink =
             crate::tool::StreamModeSink(Some(std::sync::Arc::new(|_: &str| {})));
+        parent.on_compact_progress = crate::tool::CompactProgressCallback::new(|_| {});
 
         let child = create_subagent_context(&parent, SubagentContextOverrides::default());
 
         assert!(child.add_notification.0.is_none());
         assert!(child.stream_mode_sink.0.is_none());
+        assert!(child.on_compact_progress.0.is_none());
         assert!(
             parent.add_notification.0.is_some(),
             "the parent keeps its own"
@@ -1042,8 +1048,11 @@ mod tests {
         let response_for_sink = std::sync::Arc::clone(&response_total);
         let metrics_for_sink = std::sync::Arc::clone(&metrics_total);
         let mut parent = ToolUseContext::default()
-            .with_response_length_sink(crate::tool::ResponseLengthSink::new(move |delta| {
-                response_for_sink.fetch_add(delta, Ordering::SeqCst);
+            .with_response_length_sink(crate::tool::ResponseLengthSink::new(move |update| {
+                let _ =
+                    response_for_sink.try_update(Ordering::SeqCst, Ordering::SeqCst, |length| {
+                        Some(update(length))
+                    });
             }))
             .with_api_metrics_sink(crate::tool::ApiMetricsSink::new(move |ttft| {
                 metrics_for_sink.fetch_add(ttft, Ordering::SeqCst);

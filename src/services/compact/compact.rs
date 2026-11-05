@@ -573,156 +573,220 @@ pub async fn compact_conversation(
     custom_instructions: Option<&str>,
     is_auto_compact: bool,
 ) -> Result<CompactionResult, String> {
-    if messages.is_empty() {
-        return Err(ERROR_MESSAGE_NOT_ENOUGH_MESSAGES.to_string());
-    }
-    if context.abort_controller.is_aborted() {
-        return Err(ERROR_MESSAGE_USER_ABORT.to_string());
-    }
-
-    let pre_compact_token_count = crate::utils::tokens::token_count_with_estimation(&messages);
-    let trigger = if is_auto_compact { "auto" } else { "manual" };
-    let hooks_config = crate::services::hooks::load_hooks_config().config;
-    let hook_context = compact_hook_context(context);
-    let pre_hook = crate::services::hooks::compaction::execute_pre_compact_hooks(
-        &hooks_config,
-        trigger,
-        custom_instructions,
-        &hook_context,
-        &context.abort_controller,
-    )
-    .await;
-    let merged_instructions = merge_hook_instructions(
-        custom_instructions,
-        pre_hook.new_custom_instructions.as_deref(),
-    );
-    let compact_prompt =
-        crate::services::compact::prompt::get_compact_prompt(merged_instructions.as_deref());
-    let summary_request = UserMessage {
-        uuid: uuid::Uuid::new_v4().to_string(),
-        timestamp: Utc::now(),
-        content: vec![UserContent::Text(compact_prompt)],
-        is_compact_summary: false,
-        plan_content: None,
-        image_paste_ids: None,
-        is_visible_in_transcript_only: false,
-        mcp_meta: None,
-        source_tool_assistant_uuid: None,
-        permission_mode: None,
-        origin: None,
-        summarize_metadata: None,
-    };
-
-    let mut messages_to_summarize = messages.clone();
-    let mut retry_cache_safe_params = cache_safe_params.clone();
-    let mut ptl_attempts = 0usize;
-    let (summary_response, summary) = loop {
-        let response = stream_compact_summary(
-            &messages_to_summarize,
-            summary_request.clone(),
-            context,
-            &retry_cache_safe_params,
-        )
-        .await?;
+    use crate::tool::{CompactHookType, CompactProgressEvent};
+    // CC wraps the whole body in one `try … finally` (`compact.ts:396-762`):
+    // every exit, the empty-history throw included, ends the progress.
+    let result: Result<CompactionResult, String> = async {
+        if messages.is_empty() {
+            return Err(ERROR_MESSAGE_NOT_ENOUGH_MESSAGES.to_string());
+        }
         if context.abort_controller.is_aborted() {
             return Err(ERROR_MESSAGE_USER_ABORT.to_string());
         }
-        let summary = crate::utils::messages::get_assistant_message_text(&Message::Assistant(
-            response.assistant.clone(),
-        ))
-        .ok_or_else(|| {
-            "Failed to generate conversation summary - response did not contain valid text content"
-                .to_string()
-        })?;
-        if !summary.starts_with(crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE) {
-            break (response, summary);
-        }
-        ptl_attempts += 1;
-        let (actual_tokens, token_limit) =
-            crate::services::api::errors::parse_prompt_too_long_token_counts(&summary);
-        let token_gap = actual_tokens
-            .zip(token_limit)
-            .and_then(|(actual, limit)| actual.checked_sub(limit))
-            .filter(|gap| *gap > 0);
-        let Some(truncated) = (ptl_attempts <= 3)
-            .then(|| truncate_head_for_ptl_retry_with_gap(&messages_to_summarize, token_gap))
-            .flatten()
-        else {
-            return Err(ERROR_MESSAGE_PROMPT_TOO_LONG.to_string());
+
+        let pre_compact_token_count = crate::utils::tokens::token_count_with_estimation(&messages);
+        let trigger = if is_auto_compact { "auto" } else { "manual" };
+        let hooks_config = crate::services::hooks::load_hooks_config().config;
+        let hook_context = compact_hook_context(context);
+        context
+            .on_compact_progress
+            .call(CompactProgressEvent::HooksStart {
+                hook_type: CompactHookType::PreCompact,
+            });
+        let pre_hook = crate::services::hooks::compaction::execute_pre_compact_hooks(
+            &hooks_config,
+            trigger,
+            custom_instructions,
+            &hook_context,
+            &context.abort_controller,
+        )
+        .await;
+        let merged_instructions = merge_hook_instructions(
+            custom_instructions,
+            pre_hook.new_custom_instructions.as_deref(),
+        );
+        // CC `:426-429`: "Show requesting mode with up arrow and custom message".
+        context.stream_mode_sink.set("requesting");
+        context.response_length_sink.set(|_| 0);
+        context
+            .on_compact_progress
+            .call(CompactProgressEvent::CompactStart);
+        let compact_prompt =
+            crate::services::compact::prompt::get_compact_prompt(merged_instructions.as_deref());
+        let summary_request = UserMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            content: vec![UserContent::Text(compact_prompt)],
+            is_compact_summary: false,
+            plan_content: None,
+            image_paste_ids: None,
+            is_visible_in_transcript_only: false,
+            mcp_meta: None,
+            source_tool_assistant_uuid: None,
+            permission_mode: None,
+            origin: None,
+            summarize_metadata: None,
         };
-        retry_cache_safe_params.fork_context_messages = truncated.clone();
-        messages_to_summarize = truncated;
-    };
-    if summary.trim_start().starts_with("API Error:") {
-        return Err(summary);
+
+        let mut messages_to_summarize = messages.clone();
+        let mut retry_cache_safe_params = cache_safe_params.clone();
+        let mut ptl_attempts = 0usize;
+        let (summary_response, summary) = loop {
+            let response = stream_compact_summary(
+                &messages_to_summarize,
+                summary_request.clone(),
+                context,
+                &retry_cache_safe_params,
+            )
+            .await?;
+            if context.abort_controller.is_aborted() {
+                return Err(ERROR_MESSAGE_USER_ABORT.to_string());
+            }
+            let summary = crate::utils::messages::get_assistant_message_text(
+                &Message::Assistant(response.assistant.clone()),
+            )
+            .ok_or_else(|| {
+                "Failed to generate conversation summary - response did not contain valid text content"
+                    .to_string()
+            })?;
+            if !summary.starts_with(crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE) {
+                break (response, summary);
+            }
+            ptl_attempts += 1;
+            let (actual_tokens, token_limit) =
+                crate::services::api::errors::parse_prompt_too_long_token_counts(&summary);
+            let token_gap = actual_tokens
+                .zip(token_limit)
+                .and_then(|(actual, limit)| actual.checked_sub(limit))
+                .filter(|gap| *gap > 0);
+            let Some(truncated) = (ptl_attempts <= 3)
+                .then(|| truncate_head_for_ptl_retry_with_gap(&messages_to_summarize, token_gap))
+                .flatten()
+            else {
+                return Err(ERROR_MESSAGE_PROMPT_TOO_LONG.to_string());
+            };
+            retry_cache_safe_params.fork_context_messages = truncated.clone();
+            messages_to_summarize = truncated;
+        };
+        if summary.trim_start().starts_with("API Error:") {
+            return Err(summary);
+        }
+
+        // Store current read state before the compact boundary replaces history,
+        // then regenerate model-visible restoration attachments from fresh data.
+        let pre_compact_read_file_state = context.read_file_state.snapshot();
+        let mut post_compact_context = context.clone();
+        if let Some(state) = context.get_app_state() {
+            post_compact_context.tool_permission_context =
+                (*state.tool_permission_context).clone();
+        }
+        post_compact_context.read_file_state.clear();
+        post_compact_context.loaded_nested_memory_paths.clear();
+        let post_compact_attachments = create_post_compact_attachments(
+            &pre_compact_read_file_state,
+            &mut post_compact_context,
+            &[],
+        )
+        .await;
+        let rebuilt_read_file_state = post_compact_context.read_file_state.snapshot();
+
+        context
+            .on_compact_progress
+            .call(CompactProgressEvent::HooksStart {
+                hook_type: CompactHookType::SessionStart,
+            });
+        let hook_messages = crate::utils::session_start::process_session_start_hooks_async(
+            "compact",
+            None,
+            None,
+            context.main_loop_model.as_deref(),
+        )
+        .await;
+
+        // Maps to CC `compact.ts` `reAppendSessionMetadata()` after a successful
+        // compact so custom title/tag stay inside the resume tail window.
+        if let Err(error) = crate::utils::session_storage::re_append_session_metadata() {
+            crate::utils::debug::log_for_debugging(&format!(
+                "Failed to re-append session metadata after compact: {error}"
+            ));
+        }
+
+        context
+            .on_compact_progress
+            .call(CompactProgressEvent::HooksStart {
+                hook_type: CompactHookType::PostCompact,
+            });
+        let post_hook = crate::services::hooks::compaction::execute_post_compact_hooks(
+            &hooks_config,
+            trigger,
+            &summary,
+            &hook_context,
+            &context.abort_controller,
+        )
+        .await;
+        let user_display_message = [
+            pre_hook.user_display_message,
+            post_hook.user_display_message,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|message| !message.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let transcript_path = hook_context.transcript_path;
+        Ok(finalize_compaction_result(
+            &messages,
+            &summary,
+            suppress_follow_up_questions,
+            trigger,
+            Some(&transcript_path),
+            pre_compact_token_count,
+            summary_response.compaction_call_tokens,
+            summary_response.assistant.usage.clone(),
+            post_compact_attachments,
+            rebuilt_read_file_state,
+            hook_messages,
+            (!user_display_message.is_empty()).then_some(user_display_message),
+        ))
     }
-
-    // Store current read state before the compact boundary replaces history,
-    // then regenerate model-visible restoration attachments from fresh data.
-    let pre_compact_read_file_state = context.read_file_state.snapshot();
-    let mut post_compact_context = context.clone();
-    if let Some(state) = context.get_app_state() {
-        post_compact_context.tool_permission_context = (*state.tool_permission_context).clone();
+    .await;
+    // CC `catch` (`:749-756`): only a manual compaction notifies — an
+    // automatic one is retried next turn.
+    if let Err(error) = &result {
+        if !is_auto_compact {
+            add_error_notification_if_needed(error, context);
+        }
     }
-    post_compact_context.read_file_state.clear();
-    post_compact_context.loaded_nested_memory_paths.clear();
-    let post_compact_attachments = create_post_compact_attachments(
-        &pre_compact_read_file_state,
-        &mut post_compact_context,
-        &[],
-    )
-    .await;
-    let rebuilt_read_file_state = post_compact_context.read_file_state.snapshot();
+    // CC `finally` (`:757-761`).
+    context.stream_mode_sink.set("requesting");
+    context.response_length_sink.set(|_| 0);
+    context
+        .on_compact_progress
+        .call(CompactProgressEvent::CompactEnd);
+    result
+}
 
-    let hook_messages = crate::utils::session_start::process_session_start_hooks_async(
-        "compact",
-        None,
-        None,
-        context.main_loop_model.as_deref(),
-    )
-    .await;
-
-    // Maps to CC `compact.ts` `reAppendSessionMetadata()` after a successful
-    // compact so custom title/tag stay inside the resume tail window.
-    if let Err(error) = crate::utils::session_storage::re_append_session_metadata() {
-        crate::utils::debug::log_for_debugging(&format!(
-            "Failed to re-append session metadata after compact: {error}"
-        ));
+/// Maps to: CC `compact.ts:1108-1123` `addErrorNotificationIfNeeded` — every
+/// failure but an abort or too few messages, through the context's
+/// `addNotification` (the REPL's; headless contexts have none).
+fn add_error_notification_if_needed(error: &str, context: &crate::tool::ToolUseContext) {
+    if error == ERROR_MESSAGE_USER_ABORT || error == ERROR_MESSAGE_NOT_ENOUGH_MESSAGES {
+        return;
     }
-
-    let post_hook = crate::services::hooks::compaction::execute_post_compact_hooks(
-        &hooks_config,
-        trigger,
-        &summary,
-        &hook_context,
-        &context.abort_controller,
-    )
-    .await;
-    let user_display_message = [
-        pre_hook.user_display_message,
-        post_hook.user_display_message,
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|message| !message.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n");
-
-    let transcript_path = hook_context.transcript_path;
-    Ok(finalize_compaction_result(
-        &messages,
-        &summary,
-        suppress_follow_up_questions,
-        trigger,
-        Some(&transcript_path),
-        pre_compact_token_count,
-        summary_response.compaction_call_tokens,
-        summary_response.assistant.usage.clone(),
-        post_compact_attachments,
-        rebuilt_read_file_state,
-        hook_messages,
-        (!user_display_message.is_empty()).then_some(user_display_message),
-    ))
+    if let Some(add_notification) = context.add_notification.0.as_ref() {
+        use crate::context::notifications::{
+            Notification, NotificationColor, NotificationPriority,
+        };
+        add_notification(
+            Notification::text(
+                "error-compacting-conversation",
+                "Error compacting conversation",
+                NotificationPriority::Immediate,
+            )
+            .with_color(NotificationColor::Error),
+        );
+    }
 }
 
 /// Maps to CC compact.ts#annotateBoundaryWithPreservedSegment.
@@ -753,212 +817,256 @@ pub async fn partial_compact_conversation(
     user_feedback: Option<&str>,
     direction: crate::types::message::PartialCompactDirection,
 ) -> Result<CompactionResult, String> {
+    use crate::tool::{CompactHookType, CompactProgressEvent};
     use crate::types::message::{CompactMetadata, PartialCompactDirection};
-    let pivot = pivot_index.min(all_messages.len());
-    let (summarized, kept) = match direction {
-        PartialCompactDirection::From => (&all_messages[pivot..], &all_messages[..pivot]),
-        PartialCompactDirection::UpTo => (&all_messages[..pivot], &all_messages[pivot..]),
-    };
-    let messages_to_keep: Vec<Message> = kept
-        .iter()
-        .filter(|message| {
-            !matches!(message, Message::Progress(_))
-                && (direction == PartialCompactDirection::From
-                    || !matches!(
-                        message,
-                        Message::System(SystemMessage::CompactBoundary { .. })
-                    ) && !matches!(message, Message::User(user) if user.is_compact_summary))
-        })
-        .cloned()
-        .collect();
-    if summarized.is_empty() {
-        return Err(match direction {
-            PartialCompactDirection::From => "Nothing to summarize after the selected message.",
-            PartialCompactDirection::UpTo => "Nothing to summarize before the selected message.",
-        }
-        .to_string());
-    }
-    let pre_compact_token_count = crate::utils::tokens::token_count_with_estimation(&all_messages);
-    let hooks_config = crate::services::hooks::load_hooks_config().config;
-    let hook_context = compact_hook_context(context);
-    let pre_hook = crate::services::hooks::compaction::execute_pre_compact_hooks(
-        &hooks_config,
-        "manual",
-        None,
-        &hook_context,
-        &context.abort_controller,
-    )
-    .await;
-    let instructions = match (
-        pre_hook.new_custom_instructions.filter(|s| !s.is_empty()),
-        user_feedback.filter(|s| !s.is_empty()),
-    ) {
-        (Some(hook), Some(feedback)) => Some(format!("{hook}\n\nUser context: {feedback}")),
-        (Some(hook), None) => Some(hook),
-        (None, Some(feedback)) => Some(format!("User context: {feedback}")),
-        (None, None) => None,
-    };
-    let summary_request = crate::utils::messages::create_user_message(
-        crate::services::compact::prompt::get_partial_compact_prompt(
-            instructions.as_deref(),
-            direction,
-        ),
-    );
-    let api_messages = if direction == PartialCompactDirection::UpTo {
-        summarized.to_vec()
-    } else {
-        all_messages.clone()
-    };
-    let mut messages_to_summarize = api_messages;
-    let mut retry_cache_safe_params = cache_safe_params.clone();
-    retry_cache_safe_params.fork_context_messages = messages_to_summarize.clone();
-    let mut ptl_attempts = 0usize;
-    let (summary_response, summary) = loop {
-        let response = stream_compact_summary(
-            &messages_to_summarize,
-            summary_request.clone(),
-            context,
-            &retry_cache_safe_params,
-        )
-        .await?;
-        if context.abort_controller.is_aborted() {
-            return Err(ERROR_MESSAGE_USER_ABORT.to_string());
-        }
-        let summary = crate::utils::messages::get_assistant_message_text(&Message::Assistant(
-            response.assistant.clone(),
-        ))
-        .ok_or_else(|| {
-            "Failed to generate conversation summary - response did not contain valid text content"
-                .to_string()
-        })?;
-        if !summary.starts_with(crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE) {
-            break (response, summary);
-        }
-        ptl_attempts += 1;
-        let (actual_tokens, token_limit) =
-            crate::services::api::errors::parse_prompt_too_long_token_counts(&summary);
-        let token_gap = actual_tokens
-            .zip(token_limit)
-            .and_then(|(actual, limit)| actual.checked_sub(limit))
-            .filter(|gap| *gap > 0);
-        let Some(truncated) = (ptl_attempts <= 3)
-            .then(|| truncate_head_for_ptl_retry_with_gap(&messages_to_summarize, token_gap))
-            .flatten()
-        else {
-            return Err(ERROR_MESSAGE_PROMPT_TOO_LONG.to_string());
+    // CC wraps the whole body in one `try … finally` (`compact.ts:780-1105`).
+    let result: Result<CompactionResult, String> = async {
+        let pivot = pivot_index.min(all_messages.len());
+        let (summarized, kept) = match direction {
+            PartialCompactDirection::From => (&all_messages[pivot..], &all_messages[..pivot]),
+            PartialCompactDirection::UpTo => (&all_messages[..pivot], &all_messages[pivot..]),
         };
-        retry_cache_safe_params.fork_context_messages = truncated.clone();
-        messages_to_summarize = truncated;
-    };
-    if crate::services::api::errors::starts_with_api_error_prefix(&summary) {
-        return Err(summary);
-    }
-
-    let read_state = context.read_file_state.snapshot();
-    let mut post_context = context.clone();
-    if let Some(state) = context.get_app_state() {
-        post_context.tool_permission_context = (*state.tool_permission_context).clone();
-    }
-    post_context.read_file_state.clear();
-    post_context.loaded_nested_memory_paths.clear();
-    let attachments =
-        create_post_compact_attachments(&read_state, &mut post_context, &messages_to_keep).await;
-    let hook_results = crate::utils::session_start::process_session_start_hooks_async(
-        "compact",
-        None,
-        None,
-        context.main_loop_model.as_deref(),
-    )
-    .await;
-    let parent = if direction == PartialCompactDirection::UpTo {
-        all_messages[..pivot]
+        let messages_to_keep: Vec<Message> = kept
             .iter()
-            .rev()
-            .find(|m| !matches!(m, Message::Progress(_)))
-    } else {
-        messages_to_keep.last()
-    };
-    let mut discovered = crate::utils::tool_search::extract_discovered_tool_names(&all_messages)
-        .into_iter()
-        .collect::<Vec<_>>();
-    discovered.sort();
-    let mut boundary = SystemMessage::compact_boundary(Some(CompactMetadata {
-        trigger: Some("manual".to_string()),
-        pre_tokens: Some(pre_compact_token_count),
-        user_context: user_feedback.map(str::to_string),
-        messages_summarized: Some(summarized.len()),
-        pre_compact_discovered_tools: discovered,
-        ..Default::default()
-    }));
-    if let SystemMessage::CompactBoundary {
-        logical_parent_uuid,
-        ..
-    } = &mut boundary
-    {
-        *logical_parent_uuid = parent.map(|message| message.uuid().to_string());
-    }
-    let mut summary_message = crate::utils::messages::create_user_message(
-        crate::services::compact::prompt::get_compact_user_summary_message(
-            &summary,
-            false,
-            Some(&hook_context.transcript_path),
-            false,
-        ),
-    );
-    summary_message.is_compact_summary = true;
-    if messages_to_keep.is_empty() {
-        summary_message.is_visible_in_transcript_only = true;
-    } else {
-        summary_message.summarize_metadata = Some(CompactMetadata {
-            messages_summarized: Some(summarized.len()),
+            .filter(|message| {
+                !matches!(message, Message::Progress(_))
+                    && (direction == PartialCompactDirection::From
+                        || !matches!(
+                            message,
+                            Message::System(SystemMessage::CompactBoundary { .. })
+                        ) && !matches!(message, Message::User(user) if user.is_compact_summary))
+            })
+            .cloned()
+            .collect();
+        if summarized.is_empty() {
+            return Err(match direction {
+                PartialCompactDirection::From => {
+                    "Nothing to summarize after the selected message."
+                }
+                PartialCompactDirection::UpTo => {
+                    "Nothing to summarize before the selected message."
+                }
+            }
+            .to_string());
+        }
+        let pre_compact_token_count =
+            crate::utils::tokens::token_count_with_estimation(&all_messages);
+        let hooks_config = crate::services::hooks::load_hooks_config().config;
+        let hook_context = compact_hook_context(context);
+        context
+            .on_compact_progress
+            .call(CompactProgressEvent::HooksStart {
+                hook_type: CompactHookType::PreCompact,
+            });
+        let pre_hook = crate::services::hooks::compaction::execute_pre_compact_hooks(
+            &hooks_config,
+            "manual",
+            None,
+            &hook_context,
+            &context.abort_controller,
+        )
+        .await;
+        let instructions = match (
+            pre_hook.new_custom_instructions.filter(|s| !s.is_empty()),
+            user_feedback.filter(|s| !s.is_empty()),
+        ) {
+            (Some(hook), Some(feedback)) => Some(format!("{hook}\n\nUser context: {feedback}")),
+            (Some(hook), None) => Some(hook),
+            (None, Some(feedback)) => Some(format!("User context: {feedback}")),
+            (None, None) => None,
+        };
+        // CC `:836-838`.
+        context.stream_mode_sink.set("requesting");
+        context.response_length_sink.set(|_| 0);
+        context
+            .on_compact_progress
+            .call(CompactProgressEvent::CompactStart);
+        let summary_request = crate::utils::messages::create_user_message(
+            crate::services::compact::prompt::get_partial_compact_prompt(
+                instructions.as_deref(),
+                direction,
+            ),
+        );
+        let api_messages = if direction == PartialCompactDirection::UpTo {
+            summarized.to_vec()
+        } else {
+            all_messages.clone()
+        };
+        let mut messages_to_summarize = api_messages;
+        let mut retry_cache_safe_params = cache_safe_params.clone();
+        retry_cache_safe_params.fork_context_messages = messages_to_summarize.clone();
+        let mut ptl_attempts = 0usize;
+        let (summary_response, summary) = loop {
+            let response = stream_compact_summary(
+                &messages_to_summarize,
+                summary_request.clone(),
+                context,
+                &retry_cache_safe_params,
+            )
+            .await?;
+            if context.abort_controller.is_aborted() {
+                return Err(ERROR_MESSAGE_USER_ABORT.to_string());
+            }
+            let summary = crate::utils::messages::get_assistant_message_text(
+                &Message::Assistant(response.assistant.clone()),
+            )
+            .ok_or_else(|| {
+                "Failed to generate conversation summary - response did not contain valid text content"
+                    .to_string()
+            })?;
+            if !summary.starts_with(crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE) {
+                break (response, summary);
+            }
+            ptl_attempts += 1;
+            let (actual_tokens, token_limit) =
+                crate::services::api::errors::parse_prompt_too_long_token_counts(&summary);
+            let token_gap = actual_tokens
+                .zip(token_limit)
+                .and_then(|(actual, limit)| actual.checked_sub(limit))
+                .filter(|gap| *gap > 0);
+            let Some(truncated) = (ptl_attempts <= 3)
+                .then(|| truncate_head_for_ptl_retry_with_gap(&messages_to_summarize, token_gap))
+                .flatten()
+            else {
+                return Err(ERROR_MESSAGE_PROMPT_TOO_LONG.to_string());
+            };
+            retry_cache_safe_params.fork_context_messages = truncated.clone();
+            messages_to_summarize = truncated;
+        };
+        if crate::services::api::errors::starts_with_api_error_prefix(&summary) {
+            return Err(summary);
+        }
+
+        let read_state = context.read_file_state.snapshot();
+        let mut post_context = context.clone();
+        if let Some(state) = context.get_app_state() {
+            post_context.tool_permission_context = (*state.tool_permission_context).clone();
+        }
+        post_context.read_file_state.clear();
+        post_context.loaded_nested_memory_paths.clear();
+        let attachments =
+            create_post_compact_attachments(&read_state, &mut post_context, &messages_to_keep)
+                .await;
+        context
+            .on_compact_progress
+            .call(CompactProgressEvent::HooksStart {
+                hook_type: CompactHookType::SessionStart,
+            });
+        let hook_results = crate::utils::session_start::process_session_start_hooks_async(
+            "compact",
+            None,
+            None,
+            context.main_loop_model.as_deref(),
+        )
+        .await;
+        let parent = if direction == PartialCompactDirection::UpTo {
+            all_messages[..pivot]
+                .iter()
+                .rev()
+                .find(|m| !matches!(m, Message::Progress(_)))
+        } else {
+            messages_to_keep.last()
+        };
+        let mut discovered =
+            crate::utils::tool_search::extract_discovered_tool_names(&all_messages)
+                .into_iter()
+                .collect::<Vec<_>>();
+        discovered.sort();
+        let mut boundary = SystemMessage::compact_boundary(Some(CompactMetadata {
+            trigger: Some("manual".to_string()),
+            pre_tokens: Some(pre_compact_token_count),
             user_context: user_feedback.map(str::to_string),
-            direction: Some(direction.as_str().to_string()),
+            messages_summarized: Some(summarized.len()),
+            pre_compact_discovered_tools: discovered,
             ..Default::default()
-        });
+        }));
+        if let SystemMessage::CompactBoundary {
+            logical_parent_uuid,
+            ..
+        } = &mut boundary
+        {
+            *logical_parent_uuid = parent.map(|message| message.uuid().to_string());
+        }
+        let mut summary_message = crate::utils::messages::create_user_message(
+            crate::services::compact::prompt::get_compact_user_summary_message(
+                &summary,
+                false,
+                Some(&hook_context.transcript_path),
+                false,
+            ),
+        );
+        summary_message.is_compact_summary = true;
+        if messages_to_keep.is_empty() {
+            summary_message.is_visible_in_transcript_only = true;
+        } else {
+            summary_message.summarize_metadata = Some(CompactMetadata {
+                messages_summarized: Some(summarized.len()),
+                user_context: user_feedback.map(str::to_string),
+                direction: Some(direction.as_str().to_string()),
+                ..Default::default()
+            });
+        }
+        // CC notifyCompaction/markPostCompaction feed API telemetry only (PORTING.md: n-a).
+        if let Err(error) = crate::utils::session_storage::re_append_session_metadata() {
+            crate::utils::debug::log_for_debugging(&format!(
+                "Failed to re-append session metadata after compact: {error}"
+            ));
+        }
+        context
+            .on_compact_progress
+            .call(CompactProgressEvent::HooksStart {
+                hook_type: CompactHookType::PostCompact,
+            });
+        let post_hook = crate::services::hooks::compaction::execute_post_compact_hooks(
+            &hooks_config,
+            "manual",
+            &summary,
+            &hook_context,
+            &context.abort_controller,
+        )
+        .await;
+        let anchor = if direction == PartialCompactDirection::UpTo {
+            summary_message.uuid.clone()
+        } else {
+            boundary.base().uuid.clone()
+        };
+        Ok(CompactionResult {
+            boundary_marker: annotate_boundary_with_preserved_segment(
+                boundary,
+                &anchor,
+                &messages_to_keep,
+            ),
+            summary_messages: vec![summary_message],
+            messages_to_keep: Some(messages_to_keep),
+            attachments,
+            hook_results,
+            user_display_message: post_hook.user_display_message,
+            pre_compact_token_count: Some(pre_compact_token_count),
+            post_compact_token_count: Some(
+                summary_response
+                    .assistant
+                    .usage
+                    .as_ref()
+                    .map(crate::utils::tokens::get_token_count_from_usage)
+                    .unwrap_or(0),
+            ),
+            true_post_compact_token_count: None,
+            compaction_usage: summary_response.assistant.usage,
+            rebuilt_read_file_state: post_context.read_file_state.snapshot(),
+        })
     }
-    // CC notifyCompaction/markPostCompaction feed API telemetry only (PORTING.md: n-a).
-    if let Err(error) = crate::utils::session_storage::re_append_session_metadata() {
-        crate::utils::debug::log_for_debugging(&format!(
-            "Failed to re-append session metadata after compact: {error}"
-        ));
-    }
-    let post_hook = crate::services::hooks::compaction::execute_post_compact_hooks(
-        &hooks_config,
-        "manual",
-        &summary,
-        &hook_context,
-        &context.abort_controller,
-    )
     .await;
-    let anchor = if direction == PartialCompactDirection::UpTo {
-        summary_message.uuid.clone()
-    } else {
-        boundary.base().uuid.clone()
-    };
-    Ok(CompactionResult {
-        boundary_marker: annotate_boundary_with_preserved_segment(
-            boundary,
-            &anchor,
-            &messages_to_keep,
-        ),
-        summary_messages: vec![summary_message],
-        messages_to_keep: Some(messages_to_keep),
-        attachments,
-        hook_results,
-        user_display_message: post_hook.user_display_message,
-        pre_compact_token_count: Some(pre_compact_token_count),
-        post_compact_token_count: Some(
-            summary_response
-                .assistant
-                .usage
-                .as_ref()
-                .map(crate::utils::tokens::get_token_count_from_usage)
-                .unwrap_or(0),
-        ),
-        true_post_compact_token_count: None,
-        compaction_usage: summary_response.assistant.usage,
-        rebuilt_read_file_state: post_context.read_file_state.snapshot(),
-    })
+    // CC `catch` (`:1097-1099`).
+    if let Err(error) = &result {
+        add_error_notification_if_needed(error, context);
+    }
+    // CC `finally` (`:1100-1104`).
+    context.stream_mode_sink.set("requesting");
+    context.response_length_sink.set(|_| 0);
+    context
+        .on_compact_progress
+        .call(CompactProgressEvent::CompactEnd);
+    result
 }
 
 #[derive(Debug)]
@@ -1069,6 +1177,10 @@ async fn stream_compact_summary_fallback(
     summary_request: UserMessage,
     context: &crate::tool::ToolUseContext,
 ) -> Result<CompactSummaryResponse, String> {
+    // CC `compact.ts:1259-1261`: each attempt starts the spinner's count over.
+    // `tengu_compact_streaming_retry` defaults off, so there is one attempt.
+    let mut has_started_streaming = false;
+    context.response_length_sink.set(|_| 0);
     let after_boundary = crate::utils::messages::get_messages_after_compact_boundary(messages);
     let mut api_messages =
         strip_reinjected_attachments(strip_images_from_messages(&after_boundary));
@@ -1117,6 +1229,20 @@ async fn stream_compact_summary_fallback(
             crate::services::api::claude::QueryModelStreamItem::Stream(
                 crate::types::message::StreamEvent::ApiEvent { event, .. },
             ) => {
+                // CC `:1334-1341`: the first text block flips the spinner
+                // from requesting to responding.
+                if !has_started_streaming
+                    && event.get("type").and_then(serde_json::Value::as_str)
+                        == Some("content_block_start")
+                    && event
+                        .get("content_block")
+                        .and_then(|block| block.get("type"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("text")
+                {
+                    has_started_streaming = true;
+                    context.stream_mode_sink.set("responding");
+                }
                 if event.get("type").and_then(serde_json::Value::as_str)
                     == Some("content_block_delta")
                     && event
@@ -1265,6 +1391,68 @@ mod tests {
     use super::*;
     use crate::types::message::{AssistantMessage, UserMessage};
     use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
+
+    /// What a compaction reports through the three context callbacks CC's
+    /// REPL installs (`REPL.tsx:3257`, `:3272-3295`).
+    #[derive(Clone, Default)]
+    struct ProgressRecorder {
+        events: std::sync::Arc<std::sync::Mutex<Vec<crate::tool::CompactProgressEvent>>>,
+        modes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        /// Each value the response length took; it starts at 99 so a reset
+        /// shows.
+        lengths: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl ProgressRecorder {
+        fn install(context: &mut crate::tool::ToolUseContext) -> Self {
+            let recorder = Self::default();
+            let events = recorder.events.clone();
+            context.on_compact_progress = crate::tool::CompactProgressCallback::new(move |event| {
+                events.lock().unwrap().push(event);
+            });
+            let modes = recorder.modes.clone();
+            context.stream_mode_sink =
+                crate::tool::StreamModeSink(Some(std::sync::Arc::new(move |mode: &str| {
+                    modes.lock().unwrap().push(mode.to_string());
+                })));
+            let lengths = recorder.lengths.clone();
+            context.response_length_sink = crate::tool::ResponseLengthSink::new(move |update| {
+                let mut lengths = lengths.lock().unwrap();
+                let previous = lengths.last().copied().unwrap_or(99);
+                lengths.push(update(previous));
+            });
+            recorder
+        }
+
+        fn clear(&self) {
+            self.events.lock().unwrap().clear();
+            self.modes.lock().unwrap().clear();
+            self.lengths.lock().unwrap().clear();
+        }
+
+        fn events(&self) -> Vec<crate::tool::CompactProgressEvent> {
+            self.events.lock().unwrap().clone()
+        }
+
+        /// CC's first write is `setStreamMode('requesting')` +
+        /// `setResponseLength(() => 0)`, and its `finally` repeats both.
+        fn assert_requesting_and_reset_at_both_ends(&self) {
+            let modes = self.modes.lock().unwrap();
+            assert_eq!(
+                modes.first().map(String::as_str),
+                Some("requesting"),
+                "{modes:?}"
+            );
+            assert_eq!(
+                modes.last().map(String::as_str),
+                Some("requesting"),
+                "{modes:?}"
+            );
+            let lengths = self.lengths.lock().unwrap();
+            assert_eq!(lengths.first(), Some(&0), "{lengths:?}");
+            assert_eq!(lengths.last(), Some(&0), "{lengths:?}");
+        }
+    }
 
     #[test]
     fn strip_media_matches_official_meta_for_simple_and_raw_images() {
@@ -1884,6 +2072,8 @@ mod tests {
             system_context: Default::default(),
             fork_context_messages: messages.clone(),
         };
+        let mut context = crate::tool::ToolUseContext::default();
+        let reported = ProgressRecorder::install(&mut context);
         // CC compact.ts:801-807: direction-specific empty-range errors precede hooks/API.
         for (pivot, direction, expected) in [
             (
@@ -1897,11 +2087,12 @@ mod tests {
                 "Nothing to summarize after the selected message.",
             ),
         ] {
+            reported.clear();
             assert_eq!(
                 partial_compact_conversation(
                     messages.clone(),
                     pivot,
-                    &crate::tool::ToolUseContext::default(),
+                    &context,
                     &cache,
                     None,
                     direction
@@ -1910,7 +2101,197 @@ mod tests {
                 .unwrap_err(),
                 expected
             );
+            // The throw is inside CC's `try` (`:780`), so only the `finally`
+            // reports (`:1100-1104`).
+            assert_eq!(
+                reported.events(),
+                [crate::tool::CompactProgressEvent::CompactEnd]
+            );
+            reported.assert_requesting_and_reset_at_both_ends();
         }
+    }
+
+    /// CC `compact.ts:1255-1356`: the streaming fallback starts the spinner's
+    /// count over, flips it to responding at the first text block, and adds
+    /// each text delta's UTF-16 length.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn compact_fallback_stream_drives_the_spinner_like_official() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::tls_provider::install_crypto_provider();
+        let _project = IsolatedProjectSettings::pin();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _url = EnvVarGuard::set(
+            "ANTHROPIC_BASE_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-compact-fallback");
+        let summary = "<summary>FALLBACK😀</summary>";
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let header_end = loop {
+                let mut buffer = [0; 4096];
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
+            while request.len() < header_end + length {
+                let mut buffer = [0; 4096];
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let events = [
+                serde_json::json!({"type":"message_start","message":{"id":"msg_fallback","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":summary}}),
+                serde_json::json!({"type":"content_block_stop","index":0}),
+                serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                serde_json::json!({"type":"message_stop"}),
+            ];
+            let response = events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}\ndata: {}\n\n",
+                        event["type"].as_str().unwrap(),
+                        event
+                    )
+                })
+                .collect::<String>();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+        });
+        let mut context = crate::tool::ToolUseContext {
+            main_loop_model: Some("claude-sonnet-4-6".into()),
+            ..Default::default()
+        };
+        let reported = ProgressRecorder::install(&mut context);
+        let messages = vec![Message::User(crate::utils::messages::create_user_message(
+            "summarize me".into(),
+        ))];
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            stream_compact_summary_fallback(
+                &messages,
+                crate::utils::messages::create_user_message("summary request".into()),
+                &context,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(
+            crate::utils::messages::get_assistant_message_text(&Message::Assistant(
+                response.assistant
+            ))
+            .as_deref(),
+            Some(summary)
+        );
+        assert_eq!(*reported.modes.lock().unwrap(), ["responding"]);
+        assert!(reported.events().is_empty());
+        // `summary.length` counts UTF-16 units: the emoji is two.
+        assert_eq!(
+            *reported.lengths.lock().unwrap(),
+            [0, summary.encode_utf16().count()]
+        );
+        assert_eq!(summary.encode_utf16().count(), summary.chars().count() + 1);
+    }
+
+    /// CC `compact.ts:749-756`, `:1097-1099`, `:1108-1123`: a failed
+    /// compaction raises `Error compacting conversation` through the context —
+    /// a partial one always, a full one only when manual — unless it was
+    /// aborted or had too few messages.
+    #[tokio::test]
+    async fn compaction_errors_notify_like_official_catch() {
+        use crate::types::message::PartialCompactDirection;
+        let notified = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let mut context = crate::tool::ToolUseContext::default();
+        let sink = notified.clone();
+        context.add_notification = crate::tool::AddNotification(Some(std::sync::Arc::new(
+            move |notification: crate::context::notifications::Notification| {
+                sink.lock()
+                    .unwrap()
+                    .push((notification.key, notification.text));
+            },
+        )));
+        let messages = vec![Message::User(crate::utils::messages::create_user_message(
+            "kept".into(),
+        ))];
+        let cache = crate::services::compact::auto_compact::AutoCompactCacheSafeParams::default();
+
+        // Too few messages: no notification.
+        compact_conversation(Vec::new(), &context, &cache, false, None, false)
+            .await
+            .unwrap_err();
+        assert!(notified.lock().unwrap().is_empty());
+
+        // A partial compaction's other errors notify, manual or not.
+        partial_compact_conversation(
+            messages.clone(),
+            1,
+            &context,
+            &cache,
+            None,
+            PartialCompactDirection::From,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            *notified.lock().unwrap(),
+            [(
+                "error-compacting-conversation".to_string(),
+                "Error compacting conversation".to_string()
+            )]
+        );
+
+        // An abort never notifies.
+        notified.lock().unwrap().clear();
+        context.abort_controller.abort();
+        let error = compact_conversation(messages, &context, &cache, false, None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error, ERROR_MESSAGE_USER_ABORT);
+        assert!(notified.lock().unwrap().is_empty());
+    }
+
+    /// CC `compact.ts:396-399`: the empty-history throw is inside the `try`,
+    /// so the `finally` still ends the progress (`:757-761`).
+    #[tokio::test]
+    async fn compact_conversation_ends_its_progress_when_it_fails_at_once_like_official() {
+        let mut context = crate::tool::ToolUseContext::default();
+        let reported = ProgressRecorder::install(&mut context);
+        let error = compact_conversation(
+            Vec::new(),
+            &context,
+            &crate::services::compact::auto_compact::AutoCompactCacheSafeParams::default(),
+            false,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, ERROR_MESSAGE_NOT_ENOUGH_MESSAGES);
+        assert_eq!(
+            reported.events(),
+            [crate::tool::CompactProgressEvent::CompactEnd]
+        );
+        reported.assert_requesting_and_reset_at_both_ends();
     }
 
     #[test]
@@ -2033,12 +2414,14 @@ mod tests {
             system_context: Default::default(),
             fork_context_messages: all.clone(),
         };
-        let context = crate::tool::ToolUseContext {
+        let mut context = crate::tool::ToolUseContext {
             main_loop_model: Some("claude-sonnet-4-6".into()),
             ..Default::default()
         };
+        let reported = ProgressRecorder::install(&mut context);
         // CC compact.ts:847-850,1007-1044,1078-1098: cache prefix, kept order, boundary and summary metadata.
         for direction in [PartialCompactDirection::From, PartialCompactDirection::UpTo] {
+            reported.clear();
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 partial_compact_conversation(
@@ -2092,8 +2475,30 @@ mod tests {
                 })
             );
             assert_eq!(result.post_compact_token_count, Some(12));
+            // CC `compact.ts:812`, `:836-838`, `:977`, `:1065`, `:1100-1104`.
+            {
+                use crate::tool::{CompactHookType, CompactProgressEvent};
+                assert_eq!(
+                    reported.events(),
+                    [
+                        CompactProgressEvent::HooksStart {
+                            hook_type: CompactHookType::PreCompact
+                        },
+                        CompactProgressEvent::CompactStart,
+                        CompactProgressEvent::HooksStart {
+                            hook_type: CompactHookType::SessionStart
+                        },
+                        CompactProgressEvent::HooksStart {
+                            hook_type: CompactHookType::PostCompact
+                        },
+                        CompactProgressEvent::CompactEnd,
+                    ]
+                );
+            }
+            reported.assert_requesting_and_reset_at_both_ends();
         }
         // The real model-response path must reject trimmed authentication text before returning a boundary.
+        reported.clear();
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             partial_compact_conversation(
@@ -2109,6 +2514,21 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(error, "Please run /login · API Error: invalid credentials");
+        // A failure after the request still ends the progress (CC `finally`).
+        {
+            use crate::tool::{CompactHookType, CompactProgressEvent};
+            assert_eq!(
+                reported.events(),
+                [
+                    CompactProgressEvent::HooksStart {
+                        hook_type: CompactHookType::PreCompact
+                    },
+                    CompactProgressEvent::CompactStart,
+                    CompactProgressEvent::CompactEnd,
+                ]
+            );
+        }
+        reported.assert_requesting_and_reset_at_both_ends();
         server.await.unwrap();
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3);

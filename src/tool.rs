@@ -725,23 +725,31 @@ impl PartialEq for InteractivePermissionSink {
     }
 }
 
-/// Maps to CC `ToolUseContext.setResponseLength` for subagent token-display
-/// contribution. Rust callers report the positive UTF-16 delta used by CC.
+/// Maps to CC `ToolUseContext.setResponseLength: (f: (prev: number) => number)
+/// => void` (`Tool.ts:230`). Lengths are the UTF-16 counts CC accumulates.
 #[derive(Clone, Default)]
-pub struct ResponseLengthSink(pub Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>);
+pub struct ResponseLengthSink(
+    pub Option<std::sync::Arc<dyn Fn(&dyn Fn(usize) -> usize) + Send + Sync>>,
+);
 
 impl ResponseLengthSink {
     pub fn new<F>(callback: F) -> Self
     where
-        F: Fn(usize) + Send + Sync + 'static,
+        F: Fn(&dyn Fn(usize) -> usize) + Send + Sync + 'static,
     {
         Self(Some(std::sync::Arc::new(callback)))
     }
 
-    pub fn add(&self, delta: usize) {
+    pub fn set(&self, updater: impl Fn(usize) -> usize) {
         if let Some(callback) = &self.0 {
-            callback(delta);
+            callback(&updater);
         }
+    }
+
+    /// CC's `setResponseLength(length => length + n)`, the form every stream
+    /// consumer uses.
+    pub fn add(&self, delta: usize) {
+        self.set(|length| length.saturating_add(delta));
     }
 }
 
@@ -777,6 +785,62 @@ impl std::fmt::Debug for StreamModeSink {
     }
 }
 impl PartialEq for StreamModeSink {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
+    }
+}
+
+/// Maps to: CC `Tool.ts:150-156` `CompactProgressEvent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactProgressEvent {
+    HooksStart { hook_type: CompactHookType },
+    CompactStart,
+    CompactEnd,
+}
+
+/// The `hookType` of CC's `hooks_start` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactHookType {
+    PreCompact,
+    PostCompact,
+    SessionStart,
+}
+
+/// Maps to: CC `ToolUseContext.onCompactProgress?` (`Tool.ts:235`). Only the
+/// REPL provides it (`REPL.tsx:3273-3295`); subagent and teammate contexts
+/// leave it unset (`forkedAgent.ts:376-461`, `inProcessRunner.ts:1084-1089`).
+#[derive(Clone, Default)]
+pub struct CompactProgressCallback(
+    pub Option<std::sync::Arc<dyn Fn(CompactProgressEvent) + Send + Sync>>,
+);
+
+impl CompactProgressCallback {
+    pub fn new<F>(callback: F) -> Self
+    where
+        F: Fn(CompactProgressEvent) + Send + Sync + 'static,
+    {
+        Self(Some(std::sync::Arc::new(callback)))
+    }
+
+    /// `context.onCompactProgress?.(event)`.
+    pub fn call(&self, event: CompactProgressEvent) {
+        if let Some(callback) = &self.0 {
+            callback(event);
+        }
+    }
+}
+
+impl std::fmt::Debug for CompactProgressCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "CompactProgressCallback(set)"
+        } else {
+            "CompactProgressCallback(unset)"
+        })
+    }
+}
+
+impl PartialEq for CompactProgressCallback {
     fn eq(&self, other: &Self) -> bool {
         self.0.is_some() == other.0.is_some()
     }
@@ -1230,6 +1294,7 @@ pub struct ToolUseContext {
     /// Maps to CC `ToolUseContext.setResponseLength` / `pushApiMetricsEntry`.
     pub response_length_sink: ResponseLengthSink,
     pub stream_mode_sink: StreamModeSink,
+    pub on_compact_progress: CompactProgressCallback,
     pub api_metrics_sink: ApiMetricsSink,
     /// Maps to CC `ToolUseContext.setToolJSX` when `spawnMultiAgent.ts` needs
     /// to mount `It2SetupPrompt` and hide the prompt input.
@@ -1414,6 +1479,7 @@ impl ToolUseContext {
             add_notification: AddNotification::default(),
             response_length_sink: ResponseLengthSink::default(),
             stream_mode_sink: StreamModeSink::default(),
+            on_compact_progress: CompactProgressCallback::default(),
             api_metrics_sink: ApiMetricsSink::default(),
             it2_setup_prompt_sink: It2SetupPromptSink::default(),
             interactive_permission_sink: InteractivePermissionSink::default(),
