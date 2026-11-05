@@ -803,35 +803,23 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
         .map(|runtime| runtime.clone());
     // CC `ConfigurableShortcutHint action="confirm:no" context="Settings"
-    // fallback="Esc"` in the Language submenu footer (`Config.tsx:2003-2012`).
-    let settings_cancel_shortcut = {
-        let bindings = keybinding_runtime
-            .as_ref()
-            .map(|runtime| runtime.bindings())
-            .unwrap_or_else(|| {
-                std::sync::Arc::new(crate::keybindings::default_bindings::default_bindings())
-            });
-        crate::keybindings::shortcut_format::get_shortcut_display_from_bindings(
-            "confirm:no",
-            &crate::keybindings::types::ContextName::Settings,
-            "Esc",
-            bindings.as_slice(),
-        )
-    };
+    // fallback="Esc"` in the Language submenu footer (`Config.tsx:2003-2012`),
+    // i.e. `useShortcutDisplay`. The port builds the footer as one string, so
+    // the hook runs here rather than in a hint component.
+    let settings_cancel_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Settings,
+        "Esc",
+    );
     // CC's Theme submenu footer resolves `confirm:no` in Confirmation
     // (`Config.tsx:1816-1821`), unlike the Language footer's Settings.
     let confirmation_cancel_shortcut =
-        crate::keybindings::shortcut_format::get_shortcut_display_from_bindings(
+        crate::keybindings::use_shortcut_display::use_shortcut_display(
+            &mut hooks,
             "confirm:no",
-            &crate::keybindings::types::ContextName::Confirmation,
+            crate::keybindings::types::ContextName::Confirmation,
             "Esc",
-            keybinding_runtime
-                .as_ref()
-                .map(|runtime| runtime.bindings())
-                .unwrap_or_else(|| {
-                    std::sync::Arc::new(crate::keybindings::default_bindings::default_bindings())
-                })
-                .as_slice(),
         );
     let mounted_after_settings = props.mounted_after_settings;
     crate::keybindings::use_keybinding::use_keybinding(

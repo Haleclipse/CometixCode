@@ -326,6 +326,13 @@ pub fn BackgroundTasksDialog<'a>(
     props: &mut BackgroundTasksDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // CC `BackgroundTasksDialog.tsx:180-184`.
+    let kill_agents_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "chat:killAgents",
+        crate::keybindings::types::ContextName::Chat,
+        "ctrl+x ctrl+k",
+    );
     // Source useAppState selectors subscribe to the mirror; local-agent data
     // retains the existing registry adapter. No filesystem I/O in this snapshot.
     let live_store = props
@@ -608,8 +615,16 @@ pub fn BackgroundTasksDialog<'a>(
     .collect::<Vec<_>>()
     .join(" · ");
     let current = items.get(selected.get());
+    // CC `:648-656`: while any local agent runs, the kill-all chord.
+    let stop_all_agents = if items.iter().any(|item| {
+        item.category == BackgroundTaskCategory::LocalAgent && item.status == TaskStatus::Running
+    }) {
+        format!(" · {kill_agents_shortcut} to stop all agents")
+    } else {
+        String::new()
+    };
     let guide = format!(
-        "↑/↓ to select · Enter to view{}{} · ←/Esc to close",
+        "↑/↓ to select · Enter to view{}{}{stop_all_agents} · ←/Esc to close",
         if current.is_some_and(|item| item.category == BackgroundTaskCategory::Teammate
             && item.status == TaskStatus::Running)
         {
@@ -783,6 +798,38 @@ mod tests {
         assert!(text.contains("Shells (1)"));
         assert!(text.contains("Remote agents (1)"));
         assert!(text.contains("x to stop"));
+    }
+
+    /// CC `BackgroundTasksDialog.tsx:180-184`, `:648-656`: while a local agent
+    /// runs, the guide offers the `chat:killAgents` chord (here its fallback,
+    /// with no keybinding context) to stop them all.
+    #[test]
+    fn guide_offers_stopping_all_agents_while_one_runs_like_official() {
+        let render = |items: Vec<BackgroundTasksDialogItem>| {
+            element! { ContextProvider(value: Context::owned(*crate::utils::theme::current())) { BackgroundTasksDialog(items: items) } }
+                .render(Some(160))
+                .to_string()
+        };
+        let running = render(vec![item(
+            "agent",
+            BackgroundTaskCategory::LocalAgent,
+            TaskStatus::Running,
+            1,
+        )]);
+        assert!(
+            running.contains("ctrl+x ctrl+k to stop all agents · ←/Esc to close"),
+            "canvas=\n{running}"
+        );
+        // CC `:648` asks `status === 'running'` only.
+        for status in [TaskStatus::Completed, TaskStatus::Pending] {
+            let idle = render(vec![item(
+                "agent",
+                BackgroundTaskCategory::LocalAgent,
+                status,
+                1,
+            )]);
+            assert!(!idle.contains("stop all agents"), "canvas=\n{idle}");
+        }
     }
 
     #[derive(Default, Props)]

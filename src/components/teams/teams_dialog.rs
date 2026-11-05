@@ -92,6 +92,15 @@ pub fn TeamsDialog<'a>(
     let mut selected = hooks.use_state(|| 0usize);
     let mut prompt_expanded = hooks.use_state(|| false);
     let mut pending = hooks.use_state(|| None::<InputAction>);
+    // CC `TeamsDialog.tsx:382-386` (TeamDetailView) and `:469-473`
+    // (TeammateDetailView) read the same shortcut; the port's one component
+    // serves both views.
+    let cycle_mode_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:cycleMode",
+        crate::keybindings::types::ContextName::Confirmation,
+        "shift+tab",
+    );
     let action = { *pending.read() };
     if let Some(action) = action {
         pending.set(None);
@@ -282,7 +291,7 @@ pub fn TeamsDialog<'a>(
             };
             let mut done = pending;
             let footer = format!(
-                "↑/↓ select · Enter view · k kill · s shutdown · p prune idle{} · shift+tab sync cycle modes for all · Esc close",
+                "↑/↓ select · Enter view · k kill · s shutdown · p prune idle{} · {cycle_mode_shortcut} sync cycle modes for all · Esc close",
                 if data.supports_hide_show {
                     " · h hide/show · H hide/show all"
                 } else {
@@ -356,7 +365,7 @@ pub fn TeamsDialog<'a>(
             });
             let mut back = pending;
             let footer = format!(
-                "← back · Esc close · k kill · s shutdown{} · shift+tab cycle mode",
+                "← back · Esc close · k kill · s shutdown{} · {cycle_mode_shortcut} cycle mode",
                 if data.supports_hide_show {
                     " · h hide/show"
                 } else {

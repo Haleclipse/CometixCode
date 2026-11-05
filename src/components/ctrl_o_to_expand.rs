@@ -1,6 +1,6 @@
 //! Maps to: CC `components/CtrlOToExpand.tsx`.
 
-use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
+use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
 use crate::keybindings::shortcut_format::get_shortcut_display_for_context_name;
 use iocraft::components::InVirtualListContext;
 use iocraft::prelude::*;
@@ -25,22 +25,28 @@ pub fn SubAgentProvider(props: &mut SubAgentProviderProps) -> impl Into<AnyEleme
     }
 }
 
-/// Maps to CC `CtrlOToExpand`: hide repeated hints in sub-agent and virtual
-/// list subtrees, otherwise render the configured transcript-toggle shortcut.
+/// Maps to CC `CtrlOToExpand` (`CtrlOToExpand.tsx:24-40`): hide repeated hints
+/// in sub-agent and virtual list subtrees, otherwise render the configured
+/// transcript-toggle shortcut. The shortcut is read before the early return,
+/// as CC's hook is.
 #[component]
-pub fn CtrlOToExpand(hooks: Hooks) -> impl Into<AnyElement<'static>> {
+pub fn CtrlOToExpand(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let in_sub_agent = hooks.try_use_context::<SubAgentContext>().is_some();
     let in_virtual_list = hooks.try_use_context::<InVirtualListContext>().is_some();
+    let expand_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "app:toggleTranscript",
+        crate::keybindings::types::ContextName::Global,
+        "ctrl+o",
+    );
     if in_sub_agent || in_virtual_list {
         return element! { View {} }.into_any();
     }
 
     element! {
-        ConfigurableShortcutHint(
-            action: "app:toggleTranscript".to_string(),
-            context: "Global".to_string(),
-            fallback: "ctrl+o".to_string(),
-            description: "expand".to_string(),
+        KeyboardShortcutHint(
+            shortcut: expand_shortcut,
+            action: "expand".to_string(),
             parens: true,
             dim: true,
         )

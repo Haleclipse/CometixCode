@@ -493,10 +493,7 @@ fn render_system(
         }
         .into_any(),
         // CC `Message.tsx:195-202`.
-        SystemMessage::CompactBoundary { .. } => element! {
-            CompactBoundaryMessage(add_margin: add_margin)
-        }
-        .into_any(),
+        SystemMessage::CompactBoundary { .. } => element! { CompactBoundaryMessage }.into_any(),
         // CC `Message.tsx:204-207`: renders null.
         SystemMessage::MicrocompactBoundary { .. } => element! {
             View(height: 0u32) {}

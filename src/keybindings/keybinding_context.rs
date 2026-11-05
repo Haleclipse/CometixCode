@@ -109,6 +109,13 @@ impl KeybindingRuntime {
             .clone()
     }
 
+    /// Maps to: CC `KeybindingContextValue.getDisplayText` —
+    /// `getBindingDisplayText(action, context, bindings)` over the provider's
+    /// current bindings (`KeybindingContext.tsx:95-96`, `:151`).
+    pub fn get_display_text(&self, action: &str, context: &ContextName) -> Option<String> {
+        super::resolver::get_binding_display_text(action, context, &self.bindings())
+    }
+
     /// Maps to keybinding-change subscription updating provider state.
     pub fn replace_bindings(&self, bindings: Vec<ParsedBinding>) {
         *self

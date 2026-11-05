@@ -202,7 +202,6 @@ mod tests {
             TeleportResumeWrapperState::Selecting {
                 resume_task_state: ResumeTaskState::LoadError {
                     error_type: ResumeTaskLoadErrorType::Network,
-                    esc_key: "Esc".to_string(),
                 },
             },
             false,

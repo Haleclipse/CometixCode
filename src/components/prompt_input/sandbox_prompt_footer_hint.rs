@@ -24,7 +24,6 @@
 
 use super::footer_layout_wake::FooterLayoutWake;
 use super::prompt_input_footer::PromptFooterIndicator;
-use crate::keybindings::shortcut_format::get_shortcut_display_for_context_name;
 use crate::state::store::AppStore;
 use crate::utils::sandbox::sandbox_adapter::{
     SandboxViolationListenerId, get_sandbox_enabled_setting, get_sandbox_violation_store,
@@ -101,10 +100,6 @@ pub fn sandbox_hint_row_count(sandboxing_enabled: bool, recent_violation_count: 
     usize::from(sandbox_hint_text(sandboxing_enabled, recent_violation_count, None).is_some())
 }
 
-fn details_shortcut_display() -> String {
-    get_shortcut_display_for_context_name("app:toggleTranscript", "Global", "ctrl+o")
-}
-
 struct SandboxListenerGuard(Option<SandboxViolationListenerId>);
 
 impl Drop for SandboxListenerGuard {
@@ -162,6 +157,13 @@ pub fn SandboxPromptFooterHint(
     props: &SandboxPromptFooterHintProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // CC `SandboxPromptFooterHint.tsx:10-14`.
+    let details_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "app:toggleTranscript",
+        crate::keybindings::types::ContextName::Global,
+        "ctrl+o",
+    );
     let theme = hooks.use_context::<Theme>();
     let store = hooks.try_use_context::<AppStore>().map(|s| s.clone());
     // PromptInput-scoped layout wake (absent in isolated test mounts).
@@ -211,10 +213,7 @@ pub fn SandboxPromptFooterHint(
     let recent_violation_count = props
         .recent_violation_count
         .unwrap_or_else(sandbox_hint_recent_count);
-    let details_shortcut = props
-        .details_shortcut
-        .clone()
-        .unwrap_or_else(details_shortcut_display);
+    let details_shortcut = props.details_shortcut.clone().unwrap_or(details_shortcut);
 
     match sandbox_hint_text(
         sandboxing_enabled,

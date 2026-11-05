@@ -133,7 +133,6 @@ pub fn get_file_permission_options_with_context(
         in_claude_folder: is_in_claude_folder(file_path),
         in_global_claude_folder: is_in_global_claude_folder(file_path),
         directory_name: directory_name_for_path(file_path),
-        mode_cycle_shortcut: "shift+tab".to_string(),
         yes_input_mode: false,
         no_input_mode: false,
     };

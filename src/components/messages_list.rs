@@ -1567,24 +1567,17 @@ impl Component for MessagesImpl {
         let profile_start = component_profile_enabled().then(Instant::now);
         let prepare_start = component_profile_enabled().then(Instant::now);
         let messages_key = messages_memo_key(&props.messages);
-        let keybinding_runtime = hooks
-            .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
-            .map(|runtime| runtime.clone());
         // CC `Messages.tsx:430-434` `useShortcutDisplay('transcript:toggleShowAll',
         // 'Transcript', 'Ctrl+E')`: the resolved binding displays via
         // chordToString; the capitalized literal is only the no-context /
         // action-not-found fallback.
-        let toggle_show_all_shortcut = keybinding_runtime.as_ref().map_or_else(
-            || "Ctrl+E".to_string(),
-            |runtime| {
-                crate::keybindings::shortcut_format::get_shortcut_display_from_bindings(
-                    "transcript:toggleShowAll",
-                    &crate::keybindings::types::ContextName::Transcript,
-                    "Ctrl+E",
-                    runtime.bindings().as_slice(),
-                )
-            },
-        );
+        let toggle_show_all_shortcut =
+            crate::keybindings::use_shortcut_display::use_shortcut_display(
+                &mut hooks,
+                "transcript:toggleShowAll",
+                crate::keybindings::types::ContextName::Transcript,
+                "Ctrl+E",
+            );
         // CC's expensive-transform useMemo lists `isTranscriptMode`,
         // `shouldTruncate`, and therefore `showAllInTranscript` in its deps
         // (`Messages.tsx:553-555,656-668`). The raw transcript cap lives in

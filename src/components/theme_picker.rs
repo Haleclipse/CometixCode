@@ -189,16 +189,11 @@ pub fn ThemePicker<'a>(
         true,
     );
     // CC :63-67 `useShortcutDisplay`.
-    let syntax_toggle_shortcut = runtime.as_ref().map_or_else(
-        || "ctrl+t".to_string(),
-        |runtime| {
-            crate::keybindings::shortcut_format::get_shortcut_display_from_bindings(
-                "theme:toggleSyntaxHighlighting",
-                &ContextName::ThemePicker,
-                "ctrl+t",
-                runtime.bindings().as_slice(),
-            )
-        },
+    let syntax_toggle_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "theme:toggleSyntaxHighlighting",
+        ContextName::ThemePicker,
+        "ctrl+t",
     );
     // CC :69-84.
     crate::keybindings::use_keybinding::use_keybinding(

@@ -21,9 +21,10 @@ pub struct CompactCommandResult {
     pub display_text: String,
 }
 
-/// Maps to CC `commands/compact/compact.ts:231-246` `buildDisplayText(...)`.
-/// Upgrade-tip delivery remains with the future model-upgrade service; the
-/// command preserves source ordering for the transcript shortcut and hook text.
+/// Maps to CC `commands/compact/compact.ts:230-248` `buildDisplayText(...)`,
+/// `chalk.dim` over the whole text included. Upgrade-tip delivery remains with
+/// the future model-upgrade service; the command preserves source ordering for
+/// the transcript shortcut and hook text.
 pub fn build_display_text(
     verbose: bool,
     transcript_shortcut: &str,
@@ -40,7 +41,9 @@ pub fn build_display_text(
     if let Some(message) = upgrade_message.filter(|message| !message.is_empty()) {
         details.push(message.to_string());
     }
-    format!("Compacted {}", details.join("\n"))
+    chalk::Chalk::new()
+        .dim()
+        .apply(&format!("Compacted {}", details.join("\n")))
 }
 
 /// The message of what `call` throws when the compaction fails.
@@ -180,12 +183,29 @@ mod tests {
         assert!(!cache_built.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    /// Expected values from CC's chalk 5.6.2 (`new Chalk({ level: 3 }).dim`),
+    /// identical under Node and Bun: chalk closes and reopens the style
+    /// around each newline.
     #[test]
     fn display_text_matches_official_detail_order() {
+        let previous_level = chalk::stdout_level();
+        chalk::set_stdout_level(3);
         assert_eq!(
             build_display_text(false, "ctrl+o", Some("Hook output"), Some("Upgrade tip")),
-            "Compacted (ctrl+o to see full summary)\nHook output\nUpgrade tip"
+            "\u{1b}[2mCompacted (ctrl+o to see full summary)\u{1b}[22m\n\
+             \u{1b}[2mHook output\u{1b}[22m\n\
+             \u{1b}[2mUpgrade tip\u{1b}[22m"
         );
+        assert_eq!(
+            build_display_text(false, "ctrl+o", None, None),
+            "\u{1b}[2mCompacted (ctrl+o to see full summary)\u{1b}[22m"
+        );
+        assert_eq!(
+            build_display_text(true, "ctrl+o", None, None),
+            "\u{1b}[2mCompacted \u{1b}[22m"
+        );
+        chalk::set_stdout_level(0);
         assert_eq!(build_display_text(true, "ctrl+o", None, None), "Compacted ");
+        chalk::set_stdout_level(previous_level);
     }
 }

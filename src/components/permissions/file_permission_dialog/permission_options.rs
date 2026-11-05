@@ -62,7 +62,6 @@ pub struct FilePermissionOptionsParams {
     pub in_claude_folder: bool,
     pub in_global_claude_folder: bool,
     pub directory_name: String,
-    pub mode_cycle_shortcut: String,
     pub yes_input_mode: bool,
     pub no_input_mode: bool,
 }
@@ -76,7 +75,6 @@ impl Default for FilePermissionOptionsParams {
             in_claude_folder: false,
             in_global_claude_folder: false,
             directory_name: "this directory".to_string(),
-            mode_cycle_shortcut: "shift+tab".to_string(),
             yes_input_mode: false,
             no_input_mode: false,
         }
@@ -88,6 +86,12 @@ pub fn get_file_permission_options_from_params(
     params: &FilePermissionOptionsParams,
 ) -> Vec<PermissionOptionWithLabel> {
     let mut options = Vec::new();
+    // CC `permissionOptions.tsx:88-92`.
+    let mode_cycle_shortcut = crate::keybindings::shortcut_format::get_shortcut_display(
+        "chat:cycleMode",
+        &crate::keybindings::types::ContextName::Chat,
+        "shift+tab",
+    );
 
     if params.yes_input_mode {
         options.push(PermissionOptionWithLabel::input(
@@ -126,10 +130,9 @@ pub fn get_file_permission_options_from_params(
         let label = if params.in_allowed_working_path {
             match params.operation_type {
                 FileOperationType::Read => "Yes, during this session".to_string(),
-                FileOperationType::Write | FileOperationType::Create => format!(
-                    "Yes, allow all edits during this session ({})",
-                    params.mode_cycle_shortcut
-                ),
+                FileOperationType::Write | FileOperationType::Create => {
+                    format!("Yes, allow all edits during this session ({mode_cycle_shortcut})")
+                }
             }
         } else {
             match params.operation_type {
@@ -138,8 +141,8 @@ pub fn get_file_permission_options_from_params(
                     params.directory_name
                 ),
                 FileOperationType::Write | FileOperationType::Create => format!(
-                    "Yes, allow all edits in {}/ during this session ({})",
-                    params.directory_name, params.mode_cycle_shortcut
+                    "Yes, allow all edits in {}/ during this session ({mode_cycle_shortcut})",
+                    params.directory_name
                 ),
             }
         };
@@ -171,6 +174,25 @@ pub fn get_file_permission_options_from_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CC `permissionOptions.tsx:88-92`: the session label shows the
+    /// `chat:cycleMode` binding the loaded keybindings give.
+    #[test]
+    fn session_label_shows_the_configured_mode_cycle_shortcut_like_official() {
+        crate::keybindings::load_user_bindings::set_cached_keybindings_for_testing(vec![
+            crate::keybindings::types::ParsedBinding {
+                chord: crate::keybindings::parser::parse_chord("ctrl+y"),
+                action: Some("chat:cycleMode".to_string()),
+                context: crate::keybindings::types::ContextName::Chat,
+            },
+        ]);
+        let options =
+            get_file_permission_options_from_params(&FilePermissionOptionsParams::default());
+        assert_eq!(
+            options[1].label,
+            "Yes, allow all edits during this session (ctrl+y)"
+        );
+    }
 
     #[test]
     fn permission_options_match_official_input_mode_and_session_labels() {

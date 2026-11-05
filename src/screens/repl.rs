@@ -2573,33 +2573,21 @@ struct TranscriptModeFooterProps {
 #[component]
 fn TranscriptModeFooter(
     props: &TranscriptModeFooterProps,
-    hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks
         .try_use_context::<crate::utils::theme::Theme>()
         .map(|theme| *theme)
         .unwrap_or_else(|| *crate::utils::theme::current());
     // CC :637-646 `useShortcutDisplay(...)`.
-    let bindings = hooks
-        .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
-        .map(|runtime| runtime.bindings());
-    let shortcut =
-        |action: &str, context: crate::keybindings::types::ContextName, fallback: &str| {
-            bindings.as_ref().map_or_else(
-                || fallback.to_string(),
-                |bindings| {
-                    crate::keybindings::shortcut_format::get_shortcut_display_from_bindings(
-                        action, &context, fallback, bindings,
-                    )
-                },
-            )
-        };
-    let toggle = shortcut(
+    let toggle = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
         "app:toggleTranscript",
         crate::keybindings::types::ContextName::Global,
         "ctrl+o",
     );
-    let show_all = shortcut(
+    let show_all = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
         "transcript:toggleShowAll",
         crate::keybindings::types::ContextName::Transcript,
         "ctrl+e",

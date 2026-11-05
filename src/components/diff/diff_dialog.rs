@@ -7,7 +7,6 @@ use crate::context::overlay_context::OverlayRegistration;
 use crate::hooks::use_diff_data::{DiffData, DiffFile, use_diff_data};
 use crate::hooks::use_turn_diffs::{TurnDiff, use_turn_diffs};
 use crate::keybindings::keybinding_context::KeybindingRuntime;
-use crate::keybindings::shortcut_format::get_shortcut_display;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
 use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
@@ -86,6 +85,13 @@ pub fn DiffDialog<'a>(
     props: &mut DiffDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // CC `DiffDialog.tsx:201-205` `useShortcutDisplay`.
+    let dismiss_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "diff:dismiss",
+        ContextName::DiffDialog,
+        "esc",
+    );
     let theme = hooks.use_context::<Theme>();
     let git_diff_data = use_diff_data(&mut hooks);
     let turn_diffs = use_turn_diffs(&mut hooks, &props.messages);
@@ -318,7 +324,6 @@ pub fn DiffDialog<'a>(
         .into_any()
     });
 
-    let dismiss_shortcut = get_shortcut_display("diff:dismiss", &ContextName::DiffDialog, "esc");
     let input_guide = if view_mode.get() == ViewMode::List {
         [
             (source_count > 1).then_some("←/→ source"),
@@ -496,8 +501,14 @@ mod tests {
     #[test]
     fn diff_dialog_renders_official_current_header_stats_list_and_guide() {
         let current_theme = *theme::current();
+        // The guide's `diff:dismiss` shortcut comes from the keybinding
+        // context (`useShortcutDisplay`); with the default bindings it shows
+        // as `Esc`.
         let text = element! {
             ContextProvider(value: Context::owned(current_theme)) {
+                ContextProvider(value: Context::owned(
+                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
+                )) {
                 ContextProvider(value: Context::owned(DiffDataOverride(data(vec![
                     DiffFile {
                         path: "src/lib.rs".to_string(),
@@ -507,6 +518,7 @@ mod tests {
                     },
                 ])))) {
                     DiffDialog(messages: Arc::new(Vec::new()))
+                }
                 }
             }
         }

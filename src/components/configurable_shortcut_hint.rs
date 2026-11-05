@@ -1,12 +1,7 @@
-//! Maps to: CC `components/ConfigurableShortcutHint.tsx`.
-//!
-//! Runtime boundary: the official component calls `useShortcutDisplay(action,
-//! context, fallback)` to read the keybinding registry. Cometix reads the same
-//! injected runtime snapshot; provider-less render tests fall back to the static
-//! default table without loading config from the retained frame.
+//! Maps to: CC `components/ConfigurableShortcutHint.tsx`: the shortcut comes
+//! from `useShortcutDisplay(action, context, fallback)`.
 
 use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
-use crate::keybindings::shortcut_format::get_shortcut_display_from_bindings;
 use crate::keybindings::types::ContextName;
 use iocraft::prelude::*;
 
@@ -31,23 +26,14 @@ pub struct ConfigurableShortcutHintProps {
 #[component]
 pub fn ConfigurableShortcutHint(
     props: &ConfigurableShortcutHintProps,
-    hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let context = ContextName::from_official_str(&props.context);
-    let runtime = hooks
-        .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
-        .map(|runtime| runtime.clone());
-    let shortcut = if let Some(runtime) = runtime {
-        get_shortcut_display_from_bindings(
-            &props.action,
-            &context,
-            &props.fallback,
-            runtime.bindings().as_slice(),
-        )
-    } else {
-        let defaults = crate::keybindings::default_bindings::default_bindings();
-        get_shortcut_display_from_bindings(&props.action, &context, &props.fallback, &defaults)
-    };
+    let shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        &props.action,
+        ContextName::from_official_str(&props.context),
+        &props.fallback,
+    );
 
     element! {
         KeyboardShortcutHint(
@@ -65,8 +51,9 @@ pub fn ConfigurableShortcutHint(
 mod tests {
     use super::*;
 
+    /// CC `useShortcutDisplay` with no keybinding context: the fallback.
     #[test]
-    fn configurable_shortcut_hint_renders_configured_default_like_official() {
+    fn configurable_shortcut_hint_renders_the_fallback_without_a_context_like_official() {
         let text = element! {
             ConfigurableShortcutHint(
                 action: "confirm:no".to_string(),

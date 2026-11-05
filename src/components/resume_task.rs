@@ -69,11 +69,9 @@ pub enum ResumeTaskState {
     },
     LoadError {
         error_type: ResumeTaskLoadErrorType,
-        esc_key: String,
     },
     Empty {
         current_repo: Option<String>,
-        esc_key: String,
     },
     Ready {
         sessions: Vec<CodeSession>,
@@ -246,7 +244,14 @@ fn render_error_guidance(error_type: ResumeTaskLoadErrorType) -> AnyElement<'sta
 
 /// Maps to: CC `components/ResumeTask.tsx#ResumeTask`.
 #[component]
-pub fn ResumeTask(props: &ResumeTaskProps) -> impl Into<AnyElement<'static>> {
+pub fn ResumeTask(props: &ResumeTaskProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    // CC `ResumeTask.tsx:51` `useShortcutDisplay('confirm:no', 'Confirmation', 'Esc')`.
+    let esc_key = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "confirm:no",
+        crate::keybindings::types::ContextName::Confirmation,
+        "Esc",
+    );
     match &props.state {
         ResumeTaskState::TeleportError {
             current_error,
@@ -272,7 +277,7 @@ pub fn ResumeTask(props: &ResumeTaskProps) -> impl Into<AnyElement<'static>> {
             }
         }
         .into_any(),
-        ResumeTaskState::LoadError { error_type, esc_key } => {
+        ResumeTaskState::LoadError { error_type } => {
             let guidance = render_error_guidance(*error_type);
             element! {
                 View(flex_direction: FlexDirection::Column, padding: 1u32) {
@@ -289,7 +294,7 @@ pub fn ResumeTask(props: &ResumeTaskProps) -> impl Into<AnyElement<'static>> {
             }
             .into_any()
         }
-        ResumeTaskState::Empty { current_repo, esc_key } => element! {
+        ResumeTaskState::Empty { current_repo } => element! {
             View(flex_direction: FlexDirection::Column, padding: 1u32) {
                 View(flex_direction: FlexDirection::Row) {
                     Text(content: "No Claude Code sessions found".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
@@ -395,6 +400,29 @@ mod tests {
         .to_string()
     }
 
+    /// CC `ResumeTask.tsx:51`, `:159`, `:174`: the cancel key is the
+    /// configured `confirm:no` binding.
+    #[test]
+    fn resume_task_shows_the_configured_cancel_key_like_official() {
+        let runtime = crate::keybindings::keybinding_context::KeybindingRuntime::new(vec![
+            crate::keybindings::types::ParsedBinding {
+                chord: crate::keybindings::parser::parse_chord("ctrl+q"),
+                action: Some("confirm:no".to_string()),
+                context: crate::keybindings::types::ContextName::Confirmation,
+            },
+        ]);
+        let text = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                ContextProvider(value: Context::owned(runtime)) {
+                    ResumeTask(state: ResumeTaskState::Empty { current_repo: None })
+                }
+            }
+        }
+        .render(Some(140))
+        .to_string();
+        assert!(text.contains("Press ctrl+q to cancel"), "canvas=\n{text}");
+    }
+
     #[test]
     fn resume_task_error_type_detection_matches_official_order() {
         assert_eq!(
@@ -491,7 +519,6 @@ mod tests {
 
         let error = render(ResumeTaskState::LoadError {
             error_type: ResumeTaskLoadErrorType::Auth,
-            esc_key: "Esc".to_string(),
         });
         assert!(
             error.contains("Error loading Claude Code sessions"),
@@ -508,7 +535,6 @@ mod tests {
 
         let empty = render(ResumeTaskState::Empty {
             current_repo: Some("anthropic/claude-code".to_string()),
-            esc_key: "Esc".to_string(),
         });
         assert!(
             empty.contains("No Claude Code sessions found for anthropic/claude-code"),

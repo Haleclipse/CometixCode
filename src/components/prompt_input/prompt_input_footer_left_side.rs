@@ -122,7 +122,17 @@ struct ModeIndicatorProps {
 }
 
 #[component]
-fn ModeIndicator(props: &ModeIndicatorProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
+fn ModeIndicator(props: &ModeIndicatorProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    // CC `PromptInputFooterLeftSide.tsx:217-221`. CC's other shortcut reads
+    // here (`chat:cancel`, `app:toggleTodos`, `chat:killAgents`, `:271-285`)
+    // feed only `hintParts`, which the port does not render (see below);
+    // `voice:pushToTalk` (`:286-289`) is behind `VOICE_MODE`.
+    let mode_cycle_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "chat:cycleMode",
+        crate::keybindings::types::ContextName::Chat,
+        "shift+tab",
+    );
     let theme = hooks.use_context::<Theme>();
 
     // Matches the source's first ModeIndicator return. Bash mode replaces the
@@ -151,7 +161,11 @@ fn ModeIndicator(props: &ModeIndicatorProps, hooks: Hooks) -> impl Into<AnyEleme
         View(flex_direction: FlexDirection::Row, column_gap: 1u32, overflow: Overflow::Hidden) {
             #(if has_mode {
                 Some(element! {
-                    PermissionModePart(mode: props.permission_mode, show_hint: show_mode_hint)
+                    PermissionModePart(
+                        mode: props.permission_mode,
+                        show_hint: show_mode_hint,
+                        cycle_shortcut: mode_cycle_shortcut.clone(),
+                    )
                 })
             } else {
                 None
@@ -211,6 +225,7 @@ fn ModeIndicator(props: &ModeIndicatorProps, hooks: Hooks) -> impl Into<AnyEleme
 struct PermissionModePartProps {
     mode: PermissionMode,
     show_hint: bool,
+    cycle_shortcut: String,
 }
 
 #[component]
@@ -244,8 +259,10 @@ fn PermissionModePart(
             // title (`{permissionModeTitle(mode).toLowerCase()} on`); Cometix
             // renders the bare label without the " on" suffix.
             Text(content: format!("{prefix}{label}"), color: color, wrap: TextWrap::NoWrap)
+            // CC `:383-391` `<KeyboardShortcutHint shortcut={modeCycleShortcut}
+            // action="cycle" parens />`.
             #(props.show_hint.then(|| element! {
-                Text(content: " (shift+tab to cycle)".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: format!(" ({} to cycle)", props.cycle_shortcut), color: theme.inactive, wrap: TextWrap::NoWrap)
             }))
         }
     }
@@ -393,6 +410,33 @@ mod tests {
         // `to_string`, not per-cell text: the label and the input are
         // separated by the row's `gap={1}`, an empty cell.
         canvas.to_string()
+    }
+
+    /// CC `PromptInputFooterLeftSide.tsx:217-221`, `:383-391`: the mode hint
+    /// shows the configured `chat:cycleMode` binding.
+    #[test]
+    fn permission_cycle_hint_shows_the_configured_shortcut_like_official() {
+        let runtime = crate::keybindings::keybinding_context::KeybindingRuntime::new(vec![
+            crate::keybindings::types::ParsedBinding {
+                chord: crate::keybindings::parser::parse_chord("ctrl+y"),
+                action: Some("chat:cycleMode".to_string()),
+                context: crate::keybindings::types::ContextName::Chat,
+            },
+        ]);
+        let text = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                ContextProvider(value: Context::owned(runtime)) {
+                    ModeIndicator(
+                        mode: PromptInputMode::Prompt,
+                        show_hint: true,
+                        permission_mode: PermissionMode::Plan,
+                    )
+                }
+            }
+        }
+        .render(Some(80))
+        .to_string();
+        assert!(text.contains("(ctrl+y to cycle)"), "canvas=\n{text}");
     }
 
     #[test]

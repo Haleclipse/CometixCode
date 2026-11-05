@@ -239,21 +239,16 @@ mod setup_mount_tests {
     use crate::keybindings::types::{ContextName, ParsedBinding};
     use futures::StreamExt as _;
 
-    /// Shows the transcript-toggle shortcut from the nearest runtime, as
-    /// CC's `useShortcutDisplay` does.
+    /// Shows the transcript-toggle shortcut through `useShortcutDisplay`; its
+    /// fallback marks a missing runtime (the action is always bound).
     #[component]
-    fn ShortcutProbe(hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let shown = hooks
-            .try_use_context::<KeybindingRuntime>()
-            .map(|runtime| {
-                crate::keybindings::shortcut_format::get_shortcut_display_from_bindings(
-                    "app:toggleTranscript",
-                    &ContextName::Global,
-                    "none",
-                    runtime.bindings().as_slice(),
-                )
-            })
-            .unwrap_or_else(|| "no runtime".to_string());
+    fn ShortcutProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let shown = crate::keybindings::use_shortcut_display::use_shortcut_display(
+            &mut hooks,
+            "app:toggleTranscript",
+            ContextName::Global,
+            "no runtime",
+        );
         element! { Text(content: format!("toggle={shown}")) }
     }
 

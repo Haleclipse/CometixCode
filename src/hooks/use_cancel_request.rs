@@ -71,17 +71,6 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
     let runtime = hooks
         .try_use_context::<KeybindingRuntime>()
         .map(|runtime| runtime.clone());
-    let kill_agents_shortcut = runtime.as_ref().map_or_else(
-        || "ctrl+x ctrl+k".to_string(),
-        |runtime| {
-            crate::keybindings::shortcut_format::get_shortcut_display_from_bindings(
-                "chat:killAgents",
-                &ContextName::Chat,
-                "ctrl+x ctrl+k",
-                runtime.bindings().as_slice(),
-            )
-        },
-    );
     let notifications = crate::context::notifications::use_notifications(hooks);
     let mut last_kill_agents_press = hooks.use_state(|| Option::<Instant>::None);
     let can_cancel_running_task = Arc::new(Mutex::new(can_cancel_running_task));
@@ -198,6 +187,13 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
             }
 
             last_kill_agents_press.set(Some(now));
+            // CC `useCancelRequest.ts:255-259`: `getShortcutDisplay`, read at
+            // the press.
+            let kill_agents_shortcut = crate::keybindings::shortcut_format::get_shortcut_display(
+                "chat:killAgents",
+                &ContextName::Chat,
+                "ctrl+x ctrl+k",
+            );
             notifications.add_notification(
                 crate::context::notifications::Notification::text(
                     "kill-agents-confirm",

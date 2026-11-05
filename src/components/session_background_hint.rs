@@ -11,8 +11,6 @@ use iocraft::prelude::*;
 pub struct SessionBackgroundHintProps {
     pub is_loading: bool,
     pub show_session_hint: bool,
-    pub base_shortcut: Option<String>,
-    pub terminal: Option<String>,
 }
 
 /// Maps to: CC `SessionBackgroundHint.tsx` tmux shortcut branch.
@@ -69,18 +67,24 @@ pub fn SessionBackgroundHint(
             true
         },
     );
+    // CC `SessionBackgroundHint.tsx:83-88`: read before the visibility guard.
+    let base_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "task:background",
+        crate::keybindings::types::ContextName::Task,
+        "ctrl+b",
+    );
+    let shortcut =
+        session_background_shortcut(&base_shortcut, crate::utils::env::get().terminal.as_deref());
     if !session_background_hint_should_render(props.is_loading, props.show_session_hint) {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
 
-    let shortcut = session_background_shortcut(
-        props.base_shortcut.as_deref().unwrap_or("ctrl+b"),
-        props.terminal.as_deref(),
-    );
-
+    // CC `:96-98`: `<Text dimColor>` around the hint (the hint's `dim`, as
+    // every port of that wrapper does; UI-021).
     element! {
         View(padding_left: 2u32) {
-            KeyboardShortcutHint(shortcut: shortcut, action: "background".to_string())
+            KeyboardShortcutHint(shortcut: shortcut, action: "background".to_string(), dim: true)
         }
     }
     .into_any()
@@ -432,16 +436,18 @@ mod tests {
             SessionBackgroundHint(
                 is_loading: true,
                 show_session_hint: true,
-                base_shortcut: Some("ctrl+b".to_string()),
-                terminal: Some("tmux".to_string()),
             )
             }
         }
         .render(Some(80))
         .to_string();
 
+        // The tmux branch is `session_background_shortcut`'s (tested above);
+        // the shortcut itself comes from `useShortcutDisplay`.
+        let expected =
+            session_background_shortcut("ctrl+b", crate::utils::env::get().terminal.as_deref());
         assert!(
-            text.contains("ctrl+b ctrl+b to background"),
+            text.contains(&format!("{expected} to background")),
             "canvas=\n{text}"
         );
     }

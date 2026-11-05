@@ -81,16 +81,11 @@ pub fn HelpV2<'a>(props: &mut HelpV2Props<'a>, mut hooks: Hooks) -> impl Into<An
         Some(Arc::new(close)),
     );
     // CC :38 `useShortcutDisplay('help:dismiss', 'Help', 'esc')`.
-    let dismiss_shortcut = runtime.as_ref().map_or_else(
-        || "esc".to_string(),
-        |runtime| {
-            crate::keybindings::shortcut_format::get_shortcut_display_from_bindings(
-                "help:dismiss",
-                &ContextName::Help,
-                "esc",
-                runtime.bindings().as_slice(),
-            )
-        },
+    let dismiss_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "help:dismiss",
+        ContextName::Help,
+        "esc",
     );
 
     if should_close.get() {

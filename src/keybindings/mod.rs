@@ -27,4 +27,5 @@ pub mod shortcut_format;
 pub mod template;
 pub mod types;
 pub mod use_keybinding;
+pub mod use_shortcut_display;
 pub mod validate;

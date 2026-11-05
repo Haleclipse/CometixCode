@@ -22,9 +22,6 @@ pub struct FallbackToolUseErrorRender {
 pub struct FallbackToolUseErrorMessageProps {
     pub result: Option<String>,
     pub verbose: bool,
-    /// Already-resolved display for `app:toggleTranscript`; official falls
-    /// back to `ctrl+o`.
-    pub transcript_shortcut: Option<String>,
 }
 
 /// Maps to: CC `FallbackToolUseErrorMessage` error normalization branch.
@@ -123,10 +120,17 @@ pub fn fallback_tool_use_error_lines(
         .map(|line| ToolRenderLine::new(line, ToolRenderTone::Error))
         .collect::<Vec<_>>();
     if render.hidden_lines > 0 {
+        // The component reads `useShortcutDisplay`; a row renderer has no
+        // hooks, so it reads the same bindings through `getShortcutDisplay`.
+        let shortcut = crate::keybindings::shortcut_format::get_shortcut_display(
+            "app:toggleTranscript",
+            &crate::keybindings::types::ContextName::Global,
+            "ctrl+o",
+        );
         lines.push(
             ToolRenderLine::new(
                 format!(
-                    "… +{} {} (ctrl+o to see all)",
+                    "… +{} {} ({shortcut} to see all)",
                     render.hidden_lines,
                     if render.hidden_lines == 1 {
                         "line"
@@ -146,14 +150,17 @@ pub fn fallback_tool_use_error_lines(
 #[component]
 pub fn FallbackToolUseErrorMessage(
     props: &FallbackToolUseErrorMessageProps,
-    hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // CC `FallbackToolUseErrorMessage.tsx:22-26`.
+    let shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "app:toggleTranscript",
+        crate::keybindings::types::ContextName::Global,
+        "ctrl+o",
+    );
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let render = fallback_tool_use_error_render(props.result.as_deref(), props.verbose);
-    let shortcut = props
-        .transcript_shortcut
-        .clone()
-        .unwrap_or_else(|| "ctrl+o".to_string());
 
     element! {
         MessageResponse {

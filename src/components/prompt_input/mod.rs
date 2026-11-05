@@ -47,7 +47,7 @@ use crate::components::history_search_dialog::HistorySearchDialog;
 use crate::components::model_picker::{ModelEffortLevel, ModelPicker};
 use crate::components::prompt_input::input_modes::PromptInputMode;
 use crate::components::prompt_input::prompt_input_help_menu::{
-    PROMPT_INPUT_HELP_MENU_HEIGHT, PromptInputHelpMenu,
+    PromptInputHelpMenu, prompt_input_help_menu_height,
 };
 use crate::components::prompt_input::prompt_input_mode_indicator::PromptInputModeIndicator;
 use crate::components::prompt_input::prompt_input_queued_commands::PromptInputQueuedCommands;
@@ -868,14 +868,26 @@ pub fn PromptInput<'a>(
             pasted_contents.set(next);
             insert_search_dialog_text(input, cursor_offset, prompt_history::format_image_ref(id));
         } else {
+            // CC `PromptInput.tsx:2105-2118`: `getShortcutDisplay` at the
+            // miss, an SSH-specific message, immediate for one second.
+            let shortcut_display = crate::keybindings::shortcut_format::get_shortcut_display(
+                "chat:imagePaste",
+                &ContextName::Chat,
+                "ctrl+v",
+            );
+            let message = if crate::utils::env::is_ssh_session() {
+                "No image found in clipboard. You're SSH'd; try scp?".to_string()
+            } else {
+                format!("No image found in clipboard. Use {shortcut_display} to paste images.")
+            };
             let mut notifications = notifications.clone();
             notifications.add_notification(
                 crate::context::notifications::Notification::text(
                     "no-image-in-clipboard",
-                    "No image found in clipboard. Use the configured image-paste shortcut after copying an image.",
-                    crate::context::notifications::NotificationPriority::High,
+                    message,
+                    crate::context::notifications::NotificationPriority::Immediate,
                 )
-                .with_color(crate::context::notifications::NotificationColor::Warning),
+                .with_timeout_ms(1000),
             );
         }
     }
@@ -1593,12 +1605,13 @@ pub fn PromptInput<'a>(
         input_mode.get() == PromptInputMode::Bash,
         history_search_active || arrow_history.history_index.get() > 0,
     );
-    let thinking_toggle_shortcut =
-        crate::keybindings::shortcut_format::get_shortcut_display_for_context_name(
-            "chat:thinkingToggle",
-            "Chat",
-            "alt+t",
-        );
+    // CC `useTypeahead.tsx:472-476`, inside the hook PromptInput runs.
+    let thinking_toggle_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "chat:thinkingToggle",
+        ContextName::Chat,
+        "alt+t",
+    );
     let has_suggestions = !history_search_active
         && typeahead.has_suggestions
         && (input_mode.get() == PromptInputMode::Prompt
@@ -3058,7 +3071,7 @@ pub fn PromptInput<'a>(
                 false,
             ))
     } else if help_open.get() {
-        PROMPT_INPUT_HELP_MENU_HEIGHT
+        prompt_input_help_menu_height(usize::from(columns))
     } else {
         let suppress_hint = !input_is_empty || status_line_configured || history_search_active;
         // The pill predicate MUST be the same one the Footer component uses
