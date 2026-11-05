@@ -21,11 +21,6 @@ pub struct UseQueueProcessorParams {
     /// permission row is queued, so a turn dequeued under a worker's request
     /// would stall until it is answered, where CC streams it behind the dialog.
     pub permission_request_queued: bool,
-    /// The port's: a typed submit decides queueing before it waits for the
-    /// SessionStart hooks (CC decides after, `REPL.tsx:4664` →
-    /// `handlePromptSubmit.ts:313`), so it has not reserved the guard yet.
-    /// Holding the queue keeps a submit queued behind it from overtaking it.
-    pub submit_waiting_on_session_start_hooks: bool,
     pub query_guard: Arc<QueryGuard>,
 }
 
@@ -35,7 +30,6 @@ pub fn use_queue_processor(hooks: &mut Hooks<'_, '_>, params: UseQueueProcessorP
         execute_queued_input,
         has_active_local_command_ui,
         permission_request_queued,
-        submit_waiting_on_session_start_hooks,
         query_guard,
     } = params;
 
@@ -91,7 +85,7 @@ pub fn use_queue_processor(hooks: &mut Hooks<'_, '_>, params: UseQueueProcessorP
             if has_active_local_command_ui {
                 return;
             }
-            if permission_request_queued || submit_waiting_on_session_start_hooks {
+            if permission_request_queued {
                 return;
             }
             if queue_length == 0 {
@@ -112,7 +106,6 @@ pub fn use_queue_processor(hooks: &mut Hooks<'_, '_>, params: UseQueueProcessorP
             is_query_active,
             has_active_local_command_ui,
             permission_request_queued,
-            submit_waiting_on_session_start_hooks,
         ),
     );
 }

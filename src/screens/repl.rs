@@ -693,19 +693,59 @@ struct RunningQuery {
 
 /// Maps to CC `REPL.tsx:3874-3894`, `onQuery`'s concurrent guard: `try_start`
 /// atomically checks and transitions to running, and the generation it
-/// returns is the one the query's end must present. `None` when a query is
-/// already running; the query is not started. CC also re-enqueues the new
-/// non-meta user texts there, which needs the history append moved after this
-/// check (QueryGuard batch QG2, `docs/QUERY_GUARD_CENSUS.md` §5).
-fn try_start_query(query_guard: &crate::utils::query_guard::QueryGuard) -> Option<u64> {
+/// returns is the one the turn's end must present. Every caller writes
+/// `new_messages` only once this admitted the turn (`:3901`). `None` when a
+/// query is already running: the turn does not start, and each non-meta user
+/// message's text is queued as a prompt instead, to run once the guard is
+/// free. Meta ones (expanded skill content, tick prompts) are not replayed as
+/// user-visible text.
+fn try_start_query(
+    query_guard: &crate::utils::query_guard::QueryGuard,
+    new_messages: &[RenderableMessage],
+) -> Option<u64> {
+    use crate::utils::messages::UserMessageCarrier;
     let generation = query_guard.try_start();
     if generation.is_none() {
         crate::services::analytics::log_event(
             "tengu_concurrent_onquery_detected",
             serde_json::json!({}),
         );
+        let texts = new_messages
+            .iter()
+            .filter_map(|message| match &message.kind {
+                RenderableMessageKind::User { message, .. } if !message.is_meta() => {
+                    crate::utils::messages::get_content_text(&message.content)
+                }
+                _ => None,
+            });
+        for (index, text) in texts.enumerate() {
+            crate::utils::message_queue_manager::enqueue(
+                crate::utils::message_queue_manager::QueuedCommand::new(text, "prompt"),
+            );
+            if index == 0 {
+                crate::services::analytics::log_event(
+                    "tengu_concurrent_onquery_enqueued",
+                    serde_json::json!({}),
+                );
+            }
+        }
     }
     generation
+}
+
+/// Maps to CC `onQueryImpl` returning at `!shouldQuery` (`REPL.tsx:3657-3671`)
+/// and `onQuery`'s finally (`:3945-3954`), for a turn `try_start_query`
+/// admitted that does not query: the loading state resets, and again once
+/// the guard is released if this turn still owned it.
+fn end_query_without_querying(
+    query_guard: &crate::utils::query_guard::QueryGuard,
+    reset_loading_state: &(dyn Fn() + Send + Sync),
+    generation: u64,
+) {
+    reset_loading_state();
+    if query_guard.end(generation) {
+        reset_loading_state();
+    }
 }
 
 /// Installs a query `try_start_query` admitted. `active_query` names the
@@ -4150,9 +4190,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to CC `/compact` sharing its abortController with the forked
     // summary request so the ordinary cancel owner can stop compaction.
     let mut active_compact_abort = hooks.use_state(|| Option::<crate::tool::AbortController>::None);
-    // Maps to CC `userInputOnProcessing`: non-empty only between accepting a
-    // submit and installing its visible user row/query state.
-    let mut user_input_on_processing = hooks.use_state(|| Option::<String>::None);
+    // Maps to CC `userInputOnProcessing` (`REPL.tsx:1340-1342`): the input of
+    // the submit in flight, set by `onSubmit` for a prompt that is not a slash
+    // command (`:4529-4544`) and by `processUserInput` for a prompt-mode,
+    // non-meta first command (`processUserInput.ts:141-147`); cleared by
+    // `resetLoadingState` and `executeUserInput`'s finally. CC's finally runs
+    // once the whole turn is over; the port's once the query has started,
+    // after which `isLoading` covers what it fed. Here it only feeds
+    // `showSpinner`; the placeholder row CC renders from it is not ported.
+    let user_input_on_processing = hooks.use_state(|| Option::<String>::None);
     // Maps to CC `/context` using `process.stdout.columns || 80`; the same
     // terminal-size hook also owns main-screen responsive rendering below.
     let (terminal_cols, terminal_rows) = hooks.use_terminal_size();
@@ -4656,7 +4702,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         max_turns: None,
                         tool_use_context,
                     };
-                    if let Some(generation) = try_start_query(&query_guard) {
+                    // `onQuery([])`: the accepted turn is already in history,
+                    // so a refusal has nothing to queue.
+                    if let Some(generation) = try_start_query(&query_guard, &[]) {
                         // `onQuery([])` prepares the IDE integration too, from
                         // the store's clients (`REPL.tsx:3566-3569`).
                         prepare_ide_integration_for_query(&app_store.get().mcp.clients);
@@ -4671,7 +4719,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let _ = mock_pump_tx.try_send(());
                     }
                 }
-                user_input_on_processing.set(None);
             }
         }
     });
@@ -6418,6 +6465,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
         let await_pending_hooks_for_submit = await_pending_hooks.clone();
         let query_guard_for_submit = Arc::clone(&query_guard);
+        let reset_loading_state_for_submit = Arc::clone(&reset_loading_state);
         let mut running_queries = running_queries;
         move |request: ExecuteUserInputParams| {
             #[cfg(test)]
@@ -6437,6 +6485,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 && (!request.typed || await_pending_hooks_for_submit.is_resolved())
                 && query_guard_for_submit.reserve();
             let query_guard_for_submit = Arc::clone(&query_guard_for_submit);
+            let reset_loading_state = Arc::clone(&reset_loading_state_for_submit);
             let await_pending_hooks = await_pending_hooks_for_submit.clone();
             let app_store_for_submit = app_store_for_submit.clone();
             let prompt_submit_for_submit = prompt_submit_for_submit.clone();
@@ -6490,13 +6539,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // command path (`:251-300`), which never gets there. One that
                 // finds the guard taken after the wait is queued, as
                 // `handlePromptSubmit` decides there (`:313`), in the form
-                // it enqueues (`:336-343`).
+                // it enqueues (`:336-343`). Submits that waited together
+                // resume in submit order (iocraft polls a handler's futures
+                // in the order they were started, as JavaScript runs the
+                // awaiters of one promise), so the first one reserves and
+                // the rest queue behind it.
                 let holds_reservation = reserved_before_wait
                     || (!is_query_active_for_immediate && query_guard_for_submit.reserve());
                 // A dequeued group does not take this branch: CC sends it
                 // straight to `executeUserInput`, whose `reserve()` is a no-op
                 // when the guard is taken (`:148-171`, `:437`), and leaves a
-                // real conflict to `onQuery`'s `tryStart`.
+                // real conflict to `onQuery`'s `tryStart`. The `/permissions`
+                // continuation finishes a submit already past this point, so
+                // it does the same: without the reservation it runs on, and
+                // `try_start_query` refuses a turn a running query blocks.
                 if typed
                     && !is_query_active_for_immediate
                     && !holds_reservation
@@ -6509,14 +6565,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             crate::utils::message_queue_manager::enqueue(queued);
                         }
                     }
+                    // The processing input stays, as CC's queue branch leaves
+                    // it; whoever holds the guard clears it.
                     active_prompt_shell_command.set(None);
-                    user_input_on_processing_for_submit.set(None);
                     return;
                 }
                 // CC `executeUserInput`'s finally (`handlePromptSubmit.ts:
                 // 598-608`): release the reservation (a no-op once the query
                 // moved the guard on) and clear the processing input. Every
-                // end below runs it, after the work it awaits.
+                // end below runs it, after the work it awaits. The immediate
+                // path never runs `executeUserInput` (`REPL.tsx:4302-4430`),
+                // so it leaves the processing input alone.
                 let mut finish = {
                     let query_guard = Arc::clone(&query_guard_for_submit);
                     let mut user_input_on_processing = user_input_on_processing_for_submit;
@@ -6525,7 +6584,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         if holds_reservation {
                             query_guard.cancel_reservation();
                         }
-                        user_input_on_processing.set(None);
+                        if !is_query_active_for_immediate {
+                            user_input_on_processing.set(None);
+                        }
                         let _ = mock_pump_tx.try_send(());
                     }
                 };
@@ -6581,17 +6642,29 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             },
                             Err(message) => BashCommandOutcome::Failed { message },
                         };
+                        let processed =
+                            process_bash_command(&first_command.value, outcome, Vec::new());
+                        // Its rows reach `onQuery` (`shouldQuery` false),
+                        // which writes them once the guard admits the turn.
                         // C3c-4: one messages array serves both — the user
                         // rows become `Message` entries, so the model
                         // projection sees them without a separate write.
-                        let processed =
-                            process_bash_command(&first_command.value, outcome, Vec::new());
-                        append_history_rows(&mut history_state, processed.messages);
-                        // Its rows reach `onQuery`, whose `onQueryImpl` resets
-                        // the command's allowed tools before the
-                        // `shouldQuery` gate (`REPL.tsx:3624-3653`): a skill's
-                        // tools do not outlive a `!` command.
-                        apply_repl_command_allowed_tools(&app_store_for_submit, &[]);
+                        if let Some(generation) =
+                            try_start_query(&query_guard_for_submit, &processed.messages)
+                        {
+                            append_history_rows(&mut history_state, processed.messages);
+                            // `onQueryImpl` resets the command's allowed
+                            // tools before the `shouldQuery` gate
+                            // (`REPL.tsx:3624-3653`): a skill's tools do not
+                            // outlive a `!` command. Its title extraction
+                            // skips `<bash-input>` rows.
+                            apply_repl_command_allowed_tools(&app_store_for_submit, &[]);
+                            end_query_without_querying(
+                                &query_guard_for_submit,
+                                &*reset_loading_state,
+                                generation,
+                            );
+                        }
                     }
                     active_prompt_shell_command.set(None);
                     finish();
@@ -6604,7 +6677,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // CC `processUserInput.ts:141-147`, for the first command
                 // (`handlePromptSubmit.ts:484-486`): a prompt-mode, non-meta
                 // input shows as the one being processed while its hooks run.
-                if first_command.mode == "prompt" && !first_command.is_meta {
+                if !is_query_active_for_immediate
+                    && first_command.mode == "prompt"
+                    && !first_command.is_meta
+                {
                     user_input_on_processing_for_submit.set(Some(first_command.value.clone()));
                 }
                 // CC `processSlashCommand.tsx:1170` awaits an MCP prompt
@@ -6726,16 +6802,25 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                         Err(error) => {
                             // Maps to CC `processSlashCommand.tsx` prompt-command
-                            // catch: append command input plus local-command
-                            // stderr and do not query the model.
+                            // catch: the command input plus local-command
+                            // stderr, which reach `onQuery` without a query.
                             let processed = crate::utils::process_user_input::process_slash_command::mcp_prompt_slash_command_error_result(
                                 Some(turn_id),
                                 &mcp_command,
                                 &args,
                                 &error,
                             );
-                            apply_repl_command_allowed_tools(&app_store_for_submit, &[]);
-                            append_history_rows(&mut history_state, processed.messages);
+                            if let Some(generation) =
+                                try_start_query(&query_guard_for_submit, &processed.messages)
+                            {
+                                append_history_rows(&mut history_state, processed.messages);
+                                apply_repl_command_allowed_tools(&app_store_for_submit, &[]);
+                                end_query_without_querying(
+                                    &query_guard_for_submit,
+                                    &*reset_loading_state,
+                                    generation,
+                                );
+                            }
                             finish();
                             return;
                         }
@@ -6750,60 +6835,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 };
                 if matches!(&result.local_action, Some(SlashCommandAction::OpenLocalCommandUi { command: LocalCommandUi::Permissions, .. })) {
                     permissions_continuation.set(opening_continuation);
-                }
-                let command_permission_context =
-                    apply_repl_command_allowed_tools(&app_store_for_submit, &result.allowed_tools);
-                // Maps to: CC `REPL.tsx:3585-3621` — extract a tab title from
-                // the first real user message, one-shot via the attempted
-                // gate. Synthetic breadcrumbs (slash-command output,
-                // /commit-style expansions, local-command headers, bash-mode)
-                // are not the user's topic; wait for real prose. On failure
-                // the gate reopens so the next submission retries.
-                if !terminal_title_disabled_for_submit
-                    && crate::utils::session_storage::get_current_session_metadata()
-                        .custom_title
-                        .is_none()
-                    && main_thread_agent_for_command.is_none()
-                    && !haiku_title_attempted_for_submit.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    let first_user_text = result.messages.iter().find_map(|message| {
-                        let RenderableMessageKind::User { message: user, .. } = &message.kind
-                        else {
-                            return None;
-                        };
-                        let text = user
-                            .content
-                            .iter()
-                            .filter_map(|content| match content {
-                                crate::types::message::UserContent::Text(text) => {
-                                    Some(text.as_str())
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let text = text.trim().to_string();
-                        if text.is_empty() {
-                            None
-                        } else {
-                            Some(text)
-                        }
-                    });
-                    if let Some(text) = first_user_text {
-                        let synthetic = [
-                            crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG,
-                            crate::constants::xml::COMMAND_MESSAGE_TAG,
-                            crate::constants::xml::COMMAND_NAME_TAG,
-                            crate::constants::xml::BASH_INPUT_TAG,
-                        ]
-                        .iter()
-                        .any(|tag| text.starts_with(&format!("<{tag}>")));
-                        if !synthetic {
-                            haiku_title_attempted_for_submit
-                                .store(true, std::sync::atomic::Ordering::SeqCst);
-                            let _ = haiku_title_tx_for_submit.try_send(text);
-                        }
-                    }
                 }
                 let local_action = result.local_action.clone();
                 // CC REPL.tsx:4302-4310: the live-query gate combines the
@@ -6860,23 +6891,31 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // order, which keeps the hook rows on it. The caveat and
                     // the stdout row are built once `call` returns (`:924-934`,
                     // `:672-681`), after the hooks.
-                    let mut cleared_entries = clear_outcome
-                        .session_start_messages
-                        .into_iter()
-                        .map(|message| HistoryEntry::Message(Message::Attachment(message)))
-                        .collect::<Vec<_>>();
-                    cleared_entries.extend(
-                        crate::utils::process_user_input::process_slash_command::local_text_command_result(
-                            user_message,
-                            Ok(String::new()),
-                        )
-                        .messages
-                        .into_iter()
-                        .map(history_entry_from_row),
-                    );
-                    history_state.set(Arc::new(cleared_entries));
+                    history_state.set(Arc::new(
+                        clear_outcome
+                            .session_start_messages
+                            .into_iter()
+                            .map(|message| HistoryEntry::Message(Message::Attachment(message)))
+                            .collect(),
+                    ));
                     content_replacement_state
                         .set(crate::utils::tool_result_storage::ContentReplacementState::new());
+                    let rows = crate::utils::process_user_input::process_slash_command::local_text_command_result(
+                        user_message,
+                        Ok(String::new()),
+                    )
+                    .messages;
+                    // The rows reach `onQuery` without a query. The queries
+                    // were all dropped above, so the guard admits the turn.
+                    if let Some(generation) = try_start_query(&query_guard_for_submit, &rows) {
+                        append_history_rows(&mut history_state, rows);
+                        apply_repl_command_allowed_tools(&app_store_for_submit, &result.allowed_tools);
+                        end_query_without_querying(
+                            &query_guard_for_submit,
+                            &*reset_loading_state,
+                            generation,
+                        );
+                    }
                 } else if let Some(SlashCommandAction::LocalCommandUiDone { invocation, done }) =
                     local_action.as_ref().filter(|_| action_is_immediate)
                 {
@@ -6893,15 +6932,84 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             done,
                         ),
                     );
-                } else {
+                } else if is_query_active_for_immediate {
+                    // CC's immediate path (`REPL.tsx:4302-4430`) never reaches
+                    // `onQuery`: whatever the command answered lands directly.
                     append_prompt_submit_result(&mut history_state, &mut pending_responses, result);
+                } else if result.messages.is_empty() {
+                    // CC `handlePromptSubmit.ts:567-578`: no messages, no
+                    // turn; the finally below releases the reservation. A
+                    // local command's rows come later here, from the handler
+                    // or the UI that finishes its work, and do not reach
+                    // `onQuery` yet; in CC they do, after the work
+                    // (`processSlashCommand.tsx:735-813`), and `onQueryImpl`
+                    // writes the command's allowed tools
+                    // (`REPL.tsx:3624-3653`). The write lands here, at
+                    // dispatch, so a skill's tools do not outlive the command.
+                    if local_action.is_some() {
+                        apply_repl_command_allowed_tools(&app_store_for_submit, &result.allowed_tools);
+                    }
+                } else if let Some(generation) =
+                    try_start_query(&query_guard_for_submit, &result.messages)
+                {
+                    // CC `handlePromptSubmit.ts:546-566` → `onQuery`, admitted.
+                    // A query that started meanwhile is not interrupted:
+                    // `onQuery` only refuses to start beside it.
+                    //
+                    // `onQueryImpl` (`REPL.tsx:3585-3621`) extracts a tab
+                    // title from the first non-meta user message's text,
+                    // one-shot via the attempted gate; a message with no text
+                    // ends the search. Synthetic breadcrumbs (slash-command
+                    // output, /commit-style expansions, local-command headers,
+                    // bash-mode) are not the user's topic; wait for real
+                    // prose. On failure the gate reopens so the next
+                    // submission retries. CC reads the new messages after
+                    // `setMessages`; the title is generated off this task, so
+                    // reading them before the append below changes nothing.
+                    if !terminal_title_disabled_for_submit
+                        && crate::utils::session_storage::get_current_session_metadata()
+                            .custom_title
+                            .is_none()
+                        && main_thread_agent_for_command.is_none()
+                        && !haiku_title_attempted_for_submit.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        use crate::utils::messages::UserMessageCarrier;
+                        let first_user_text = result
+                            .messages
+                            .iter()
+                            .find_map(|message| match &message.kind {
+                                RenderableMessageKind::User { message: user, .. }
+                                    if !user.is_meta() =>
+                                {
+                                    Some(user)
+                                }
+                                _ => None,
+                            })
+                            .and_then(|user| crate::utils::messages::get_content_text(&user.content))
+                            .filter(|text| !text.is_empty());
+                        if let Some(text) = first_user_text {
+                            let synthetic = [
+                                crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG,
+                                crate::constants::xml::COMMAND_MESSAGE_TAG,
+                                crate::constants::xml::COMMAND_NAME_TAG,
+                                crate::constants::xml::BASH_INPUT_TAG,
+                            ]
+                            .iter()
+                            .any(|tag| text.starts_with(&format!("<{tag}>")));
+                            if !synthetic {
+                                haiku_title_attempted_for_submit
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                                let _ = haiku_title_tx_for_submit.try_send(text);
+                            }
+                        }
+                    }
+                    let allowed_tools = result.allowed_tools.clone();
+                    append_prompt_submit_result(&mut history_state, &mut pending_responses, result);
+                    // `onQueryImpl` writes the command's allowed tools before
+                    // the `shouldQuery` gate (`REPL.tsx:3624-3653`).
+                    let command_permission_context =
+                        apply_repl_command_allowed_tools(&app_store_for_submit, &allowed_tools);
                     if let Some(mut params) = query_params {
-                        // The synchronous submit owner has already queued the
-                        // active-turn prompt/bash case and interrupted an
-                        // interruptible tool there (`handlePromptSubmit.ts`).
-                        // A query that started meanwhile is not interrupted
-                        // here: `onQuery` only refuses to start beside it
-                        // (`try_start_query` below).
                         // C3c-4: the submitted user rows already entered the ONE
                         // history as `Message` entries; both query views are
                         // projections of it. Pasted images are blocks of that submitted
@@ -6943,30 +7051,33 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             is_mcp_prompt
                                 .then(|| loaded_nested_memory_paths_for_submit.read().clone()),
                         );
-                        if let Some(generation) = try_start_query(&query_guard_for_submit) {
-                            if let Some(state) = next_content_replacement_state {
-                                content_replacement_state.set(state);
-                            }
-                            stream_mode.set(SpinnerMode::Responding);
-                            response_length_ref.set(0);
-                            #[cfg(test)]
-                            let query_handle = if let Some(probe) = query_probe.as_ref() {
-                                probe.started_queries.lock().unwrap().push(params);
-                                probe.next_handle()
-                            } else { spawn_query(params, production_deps()) };
-                            #[cfg(not(test))]
-                            let query_handle = spawn_query(params, production_deps());
-                            run_query(
-                                &mut active_query,
-                                &mut running_queries,
-                                query_handle,
-                                generation,
-                            );
+                        if let Some(state) = next_content_replacement_state {
+                            content_replacement_state.set(state);
                         }
+                        stream_mode.set(SpinnerMode::Responding);
+                        response_length_ref.set(0);
+                        #[cfg(test)]
+                        let query_handle = if let Some(probe) = query_probe.as_ref() {
+                            probe.started_queries.lock().unwrap().push(params);
+                            probe.next_handle()
+                        } else { spawn_query(params, production_deps()) };
+                        #[cfg(not(test))]
+                        let query_handle = spawn_query(params, production_deps());
+                        run_query(
+                            &mut active_query,
+                            &mut running_queries,
+                            query_handle,
+                            generation,
+                        );
+                    } else {
+                        // The rows already entered the one history above, so
+                        // the model projection sees them without a query.
+                        end_query_without_querying(
+                            &query_guard_for_submit,
+                            &*reset_loading_state,
+                            generation,
+                        );
                     }
-                    // No-query path: the submitted user rows already entered the one
-                    // history as `Message` entries above, so the old explicit
-                    // model-history extend is covered by the projection.
                 }
 
                 // Work a local command finishes after `processUserInput`
@@ -7291,9 +7402,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 .as_ref()
                 .is_some_and(|active| active.is_local_command_ui),
             permission_request_queued: !permission_queue.read().is_empty(),
-            submit_waiting_on_session_start_hooks: !await_pending_hooks.is_resolved()
-                && (user_input_on_processing.read().is_some()
-                    || active_prompt_shell_command.read().is_some()),
             query_guard: Arc::clone(&query_guard),
         },
     );
@@ -7301,7 +7409,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to: CC REPL.tsx onSubmit -> handlePromptSubmit.
     // Repl owns UI state and executes typed local command UI actions returned
     // by the handle_prompt_submit/process_user_input/process_slash_command seam.
-    let pending_hooks_for_submit = await_pending_hooks.clone();
     let app_store_for_submit = app_store.clone();
     let mut prompt_input_generation_for_submit = prompt_input_generation;
     let mut restored_input_for_submit = restored_input;
@@ -7332,15 +7439,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let query_guard_active = query_guard_for_on_submit.is_active()
             || !pending_responses_for_submit.read().is_empty()
             || !permission_queue_for_submit.read().is_empty();
-        // CC decides queueing in `handlePromptSubmit`, after
-        // `awaitPendingHooks()` (`handlePromptSubmit.ts:313`), when the first
-        // submit made during the SessionStart hooks has reserved the guard
-        // (`:437`), so every later one is queued. A submit still waiting for
-        // them counts as the guard here. The immediate-command test stays on
-        // the guard alone: CC makes it before the wait (`REPL.tsx:4302`).
-        let waiting_on_session_start_hooks = !pending_hooks_for_submit.is_resolved()
-            && (user_input_on_processing_for_submit.read().is_some()
-                || active_prompt_shell_for_submit.read().is_some());
+        // While the SessionStart hooks run nothing has reserved the guard
+        // yet (`handlePromptSubmit.ts:437` comes after `awaitPendingHooks()`,
+        // `REPL.tsx:4664`), so a submit made then is not queued here: it
+        // waits as well, and `execute_user_input` queues it after the wait
+        // (`:313`) once an earlier submit has reserved.
         let is_bash_mode = text.trim_start().starts_with('!');
         let input_mode = if is_bash_mode { "bash" } else { "prompt" };
         let immediate_local_ui =
@@ -7352,7 +7455,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             );
         if crate::utils::handle_prompt_submit::should_queue_submitted_input(
             input_mode,
-            query_guard_active || waiting_on_session_start_hooks,
+            query_guard_active,
             false,
             immediate_local_ui,
         ) {
@@ -7380,12 +7483,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             prompt_input_generation_for_submit
                 .set(prompt_input_generation_for_submit.get().wrapping_add(1));
             // A queued submit leaves `userInputOnProcessing` alone: CC sets
-            // it only when the input `submitsNow` (`REPL.tsx:4522-4544`), and
-            // the one there may be a submit still waiting for the
-            // SessionStart hooks.
+            // it only when the input `submitsNow` (`REPL.tsx:4522-4544`).
+            // Under the port's permission-queue term alone CC would submit
+            // now, but the input of a queued one could outlive it: a queue
+            // cleared before its turn never runs the finally that clears it.
             return;
         }
-        user_input_on_processing_for_submit.set(Some(text.clone()));
         restored_input_for_submit.set(None);
         prompt_input_generation_for_submit
             .set(prompt_input_generation_for_submit.get().wrapping_add(1));
@@ -7414,7 +7517,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             clear_ide_selection_for_submit();
             let command = command.to_string();
             active_prompt_shell_for_submit.set(Some(command.clone()));
-            user_input_on_processing_for_submit.set(None);
             // CC `handlePromptSubmit.ts:359-366`: the typed input as one
             // queued-command shape for `executeUserInput`.
             let mut bash_command =
@@ -7446,7 +7548,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             clear_ide_selection_for_submit();
             classifier_approvals.set(ClassifierApprovalsState::default());
             streaming_text_preview.set(None);
-            user_input_on_processing_for_submit.set(None);
             // B3 flip-audit: CC speculation.ts:852-857 — `if (text === null
             // && promptId === null) return prev` before the clearing spread.
             app_store_for_submit.set_state(|prev| {
@@ -7524,6 +7625,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         streaming_text_preview.set(None);
         // Maps to: CC clearing `tipPickedThisTurnRef` on user submit.
         crate::services::tips::reset_tip_picked_this_turn();
+        // CC `REPL.tsx:4529-4544`: a prompt that is not a slash command shows
+        // as the input being processed from this render on, as typed
+        // (`processUserInput` later shows the expanded input). Prompt mode is
+        // the raw input not starting with `!` (`inputModes.ts:16-21`); `!`
+        // commands and an accepted speculation returned above.
+        use crate::utils::string_utils::JsTrim;
+        if !submission.text.starts_with('!') && !submission.text.js_trim().starts_with('/') {
+            user_input_on_processing_for_submit.set(Some(submission.text.clone()));
+        }
 
         // CC `handlePromptSubmit.ts:359-366`: the typed input as one
         // queued-command shape for `executeUserInput` — the expanded input,
@@ -7602,6 +7712,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let mut pending_responses = pending_responses;
             let mut active_query = active_query;
             let query_guard_for_inbox = Arc::clone(&query_guard);
+            let reset_loading_state = Arc::clone(&reset_loading_state);
             let mut running_queries = running_queries;
             let mut permission_queue = permission_queue;
             let permission_store = permission_store.clone();
@@ -7797,17 +7908,31 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         Vec::new(),
                         Vec::new(),
                     );
-                let command_permission_context =
-                    apply_repl_command_allowed_tools(&app_store_for_inbox, &result.allowed_tools);
-                let Some(mut params) = result.query_params.clone() else {
-                    append_prompt_submit_result(&mut history_state, &mut pending_responses, result);
-                    let _ = mock_pump_tx_for_inbox.try_send(());
+                // CC `handleIncomingPrompt` → `onQuery([userMessage])`
+                // (`REPL.tsx:5373`): the message is written once the guard
+                // admits the turn, and queued as a prompt otherwise.
+                let Some(generation) = try_start_query(&query_guard_for_inbox, &result.messages)
+                else {
                     return;
                 };
-
+                let query_params = result.query_params.clone();
+                let allowed_tools = result.allowed_tools.clone();
                 // C3c-4: see the prompt-submit site — the one history feeds
                 // both query views by projection.
                 append_prompt_submit_result(&mut history_state, &mut pending_responses, result);
+                let command_permission_context =
+                    apply_repl_command_allowed_tools(&app_store_for_inbox, &allowed_tools);
+                // CC's incoming prompt always queries; the port's dispatch
+                // can answer without one.
+                let Some(mut params) = query_params else {
+                    end_query_without_querying(
+                        &query_guard_for_inbox,
+                        &*reset_loading_state,
+                        generation,
+                    );
+                    let _ = mock_pump_tx_for_inbox.try_send(());
+                    return;
+                };
                 let entries_snapshot = Arc::clone(&*history_state.read());
                 let main_thread_agent_definition = main_thread_agent_definition.read().clone();
                 let next_content_replacement_state = apply_repl_query_turn_context(
@@ -7832,19 +7957,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // above, which already applied the builder-owned fields.
                     None,
                 );
-                if let Some(generation) = try_start_query(&query_guard_for_inbox) {
-                    if let Some(state) = next_content_replacement_state {
-                        content_replacement_state.set(state);
-                    }
-                    stream_mode.set(SpinnerMode::Responding);
-                    response_length_ref.set(0);
-                    run_query(
-                        &mut active_query,
-                        &mut running_queries,
-                        spawn_query(params, production_deps()),
-                        generation,
-                    );
+                if let Some(state) = next_content_replacement_state {
+                    content_replacement_state.set(state);
                 }
+                stream_mode.set(SpinnerMode::Responding);
+                response_length_ref.set(0);
+                run_query(
+                    &mut active_query,
+                    &mut running_queries,
+                    spawn_query(params, production_deps()),
+                    generation,
+                );
                 let _ = mock_pump_tx_for_inbox.try_send(());
             }
         },
@@ -8465,6 +8588,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             local_command_open: active_local_command_ui.read().is_some(),
             input_processing: user_input_on_processing.read().clone(),
             prompt_shell_command: active_prompt_shell_command.read().clone(),
+            query_guard: Arc::clone(&query_guard),
         });
     }
     // Maps to: CC `REPL.tsx:5107`
@@ -10078,6 +10202,8 @@ mod tests {
         pub(super) input_processing: Option<String>,
         /// The `!` command submitted and not yet finished.
         pub(super) prompt_shell_command: Option<String>,
+        /// The REPL's guard, for a test that starts a turn elsewhere.
+        pub(super) query_guard: Arc<crate::utils::query_guard::QueryGuard>,
     }
 
     fn append_resume_hook_marker_command(path: &std::path::Path, marker: &str) -> String {
@@ -12148,8 +12274,10 @@ mod tests {
 
     /// CC queues after the wait (`handlePromptSubmit.ts:313`, the first
     /// submit having reserved the guard at `:437`): a second prompt submitted
-    /// while the first waits for the startup hooks is queued, and only one
-    /// query starts when they finish.
+    /// while the first waits for the startup hooks submits now
+    /// (`REPL.tsx:4506-4544`, nothing has reserved yet), so it shows as the
+    /// input in flight and waits too; once they finish it is queued, and
+    /// only the first one's query starts.
     #[test]
     fn a_second_submit_during_the_session_start_hooks_is_queued_like_official() {
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -12159,9 +12287,8 @@ mod tests {
         let (probe, hooks_done, hook_context, mut app, _query_channels) =
             repl_with_pending_startup_hooks();
         let mut hooks_done = Some(hooks_done);
-        // The in-flight input when the second prompt is queued: still the
-        // first's, or the queue would drain into a second wait.
-        let mut in_flight_when_queued = None;
+        // The queue length once the second submit shows as in flight.
+        let mut queued_while_waiting = None;
         futures::executor::block_on(async {
             let (keys, events) = async_channel::unbounded();
             let mut frames = Box::pin(app.mock_terminal_render_loop(
@@ -12184,12 +12311,10 @@ mod tests {
                         }
                         stage = 2;
                     }
-                    // The second submit was handled: queued, or (without the
-                    // queueing) in flight itself. The hooks finish now.
-                    2 if !crate::utils::message_queue_manager::get_command_queue().is_empty()
-                        || processing.as_deref() == Some("second prompt") =>
-                    {
-                        in_flight_when_queued = processing.clone();
+                    // The second submit was handled. The hooks finish now.
+                    2 if processing.as_deref() == Some("second prompt") => {
+                        queued_while_waiting =
+                            Some(crate::utils::message_queue_manager::get_command_queue_length());
                         hooks_done
                             .take()
                             .unwrap()
@@ -12203,7 +12328,7 @@ mod tests {
             }
         });
 
-        assert_eq!(in_flight_when_queued.as_deref(), Some("first prompt"));
+        assert_eq!(queued_while_waiting, Some(0), "queued only after the wait");
         let queued = crate::utils::message_queue_manager::get_command_queue();
         assert_eq!(
             queued
@@ -12214,6 +12339,7 @@ mod tests {
         );
         let started = probe.started_queries.lock().unwrap();
         assert_eq!(started.len(), 1);
+        assert_eq!(started[0].input, "first prompt");
         assert!(opens_with_one_hook_message(
             &started[0].model_messages,
             &hook_context
@@ -12300,6 +12426,79 @@ mod tests {
             &snapshot.as_ref().unwrap().model_messages,
             &hook_context
         ));
+    }
+
+    /// CC `onSubmit` shows a submit as the input being processed only when it
+    /// is not a slash command (`REPL.tsx:4529-4544`); `processUserInput`
+    /// shows one once it runs, after the SessionStart hooks. While a slash
+    /// command waits for them nothing is shown; a prompt submitted meanwhile
+    /// shows, waits too, and is queued behind the command after the wait.
+    #[test]
+    fn slash_command_waiting_for_the_session_start_hooks_shows_no_input_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        crate::utils::message_queue_manager::clear_command_queue();
+        let (probe, hooks_done, hook_context, mut app, _query_channels) =
+            repl_with_pending_startup_hooks();
+        let mut hooks_done = Some(hooks_done);
+        let mut shown_while_waiting = Vec::new();
+        let mut queued_while_waiting = None;
+        futures::executor::block_on(async {
+            let (keys, events) = async_channel::unbounded();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(160, 40),
+            ));
+            let mut stage = 0;
+            while let Some(frame) = frames.next().await {
+                let text = canvas_lines(&frame).join("\n");
+                let started = probe.started_queries.lock().unwrap().len();
+                match stage {
+                    0 => {
+                        for ch in "/color invalid-color".chars() {
+                            keys.try_send(key(KeyCode::Char(ch))).unwrap();
+                        }
+                        stage = 1;
+                    }
+                    1 if text.contains("/color invalid-color") => {
+                        keys.try_send(key(KeyCode::Enter)).unwrap();
+                        stage = 2;
+                    }
+                    // Submitted: the input cleared.
+                    2 if !text.contains("invalid-color") => {
+                        shown_while_waiting.push(probe_input_processing(&probe));
+                        for event in text_input_events("second prompt") {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 3;
+                    }
+                    // The second submit was handled: it shows, and the spinner
+                    // with it.
+                    3 if probe_input_processing(&probe).as_deref() == Some("second prompt") => {
+                        shown_while_waiting.push(probe_input_processing(&probe));
+                        queued_while_waiting =
+                            Some(crate::utils::message_queue_manager::get_command_queue_length());
+                        hooks_done
+                            .take()
+                            .unwrap()
+                            .send(vec![hook_context.clone()])
+                            .unwrap();
+                        stage = 4;
+                    }
+                    4 if started >= 1 && text.contains("Invalid color") => break,
+                    _ => {}
+                }
+            }
+        });
+
+        assert_eq!(
+            shown_while_waiting,
+            [None, Some("second prompt".to_string())]
+        );
+        assert_eq!(queued_while_waiting, Some(0), "queued only after the wait");
+        let started = probe.started_queries.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].input, "second prompt");
     }
 
     /// CC `useLogMessages(messages, messages.length ===
@@ -19267,6 +19466,263 @@ mod tests {
                 .any(|message| user_text_of(message)
                     .contains(crate::constants::xml::BASH_STDOUT_TAG)),
             "a dead worker leaves no output"
+        );
+    }
+
+    /// CC `onQueryImpl` writes the command's allowed tools on every turn a
+    /// command's rows reach (`REPL.tsx:3624-3653`), so a skill's tools do not
+    /// outlive the next command: a `/color`, whose rows its handler writes
+    /// later, and a `!` command, whose turn does not query, both reset them.
+    #[tokio::test]
+    async fn commands_reset_a_skills_allowed_tools_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        crate::utils::message_queue_manager::clear_command_queue();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (handle, _events, _commands) = held_query_handle("unused-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let command_rules = || {
+            store
+                .tool_permission_context()
+                .always_allow_rules
+                .get(&crate::types::permissions::PermissionRuleSource::Command)
+                .cloned()
+                .unwrap_or_default()
+        };
+        frames.next().await.expect("the REPL ended");
+        for input in ["/color invalid-color", "!echo reset-check"] {
+            apply_repl_command_allowed_tools(&store, &["Bash(rm:*)".to_string()]);
+            assert_eq!(command_rules().len(), 1);
+            for event in text_input_events(input) {
+                keys.try_send(event).unwrap();
+            }
+            eprintln!("allowed tools: waiting for {input} to finish");
+            loop {
+                let frame = frames.next().await.expect("the REPL ended");
+                let text = canvas_lines(&frame).join("\n");
+                let snapshot = probe.snapshot.lock().unwrap();
+                let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+                let answered = if input.starts_with('!') {
+                    snapshot
+                        .model_messages
+                        .iter()
+                        .any(|message| user_text_of(message).contains(&bash_stdout("reset-check")))
+                } else {
+                    text.contains("Invalid color")
+                };
+                if answered && !snapshot.query_active {
+                    break;
+                }
+            }
+            assert_eq!(command_rules(), Vec::new(), "after {input}");
+        }
+    }
+
+    /// CC `onQuery` (`REPL.tsx:3878-3893`): a refused turn queues each
+    /// non-meta user message's `getContentText` as a prompt, in order; meta
+    /// user messages and the other kinds are not replayed.
+    #[test]
+    fn refused_query_queues_only_non_meta_user_texts_like_official() {
+        use crate::types::message::{AssistantContent, UserContent};
+        crate::utils::message_queue_manager::clear_command_queue();
+        let guard = crate::utils::query_guard::QueryGuard::new();
+        let running = guard.try_start().expect("an idle guard admits a turn");
+        let new_messages = [
+            RenderableMessage::user("first", "  first  "),
+            RenderableMessage::user_block("meta", UserContent::MetaText("skill body".into())),
+            RenderableMessage::assistant_block("answer", AssistantContent::Text("answer".into())),
+            RenderableMessage::user_blocks(
+                "second",
+                vec![
+                    UserContent::Text(" second ".into()),
+                    UserContent::Image {
+                        media_type: "image/png".into(),
+                        data: "x".into(),
+                    },
+                ],
+            ),
+            RenderableMessage::user_block(
+                "image-only",
+                UserContent::Image {
+                    media_type: "image/png".into(),
+                    data: "x".into(),
+                },
+            ),
+        ];
+
+        assert_eq!(try_start_query(&guard, &new_messages), None);
+        let queued = crate::utils::message_queue_manager::get_command_queue();
+        assert_eq!(
+            queued
+                .iter()
+                .map(|command| (command.value.as_str(), command.mode.as_str()))
+                .collect::<Vec<_>>(),
+            [("  first  ", "prompt"), ("second", "prompt")]
+        );
+        assert!(
+            guard.end(running),
+            "the refusal left the running turn alone"
+        );
+    }
+
+    /// CC `onQuery` refuses a turn when another started meanwhile
+    /// (`REPL.tsx:3874-3894`): a `!` command whose guard another turn took
+    /// while it ran writes none of its rows. Its non-meta user texts (the
+    /// input and the output, CC `processBashCommand.tsx:47-52,155-164`) are
+    /// queued as prompts instead, and run once that turn ends.
+    #[tokio::test]
+    async fn refused_turn_queues_its_user_texts_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        crate::utils::message_queue_manager::clear_command_queue();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        *BASH_WORKER_GATE.lock().unwrap() = Some(gate_rx);
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (handle, _events, _commands) = held_query_handle("replayed-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let shell_running = || {
+            probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.prompt_shell_command.is_some())
+        };
+
+        frames.next().await.expect("the REPL ended");
+        for event in text_input_events("!echo refused-output") {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("refused turn: waiting for the command to run");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if shell_running() {
+                break;
+            }
+        }
+        // Another turn starts while the command runs, as CC's speculation
+        // accept or an inbox prompt read off a stale render can.
+        let query_guard = Arc::clone(
+            &probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("a rendered snapshot")
+                .query_guard,
+        );
+        let other_turn = query_guard
+            .try_start()
+            .expect("tryStart takes over the command's reservation");
+        gate_tx.send(()).unwrap();
+        eprintln!("refused turn: waiting for the command to end");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if !shell_running() {
+                break;
+            }
+        }
+        let input = format!(
+            "<{tag}>echo refused-output</{tag}>",
+            tag = crate::constants::xml::BASH_INPUT_TAG
+        );
+        let queued = crate::utils::message_queue_manager::get_command_queue();
+        assert_eq!(
+            queued
+                .iter()
+                .map(|command| command.mode.as_str())
+                .collect::<Vec<_>>(),
+            ["prompt", "prompt"],
+            "{queued:?}"
+        );
+        assert_eq!(queued[0].value, input);
+        assert!(
+            queued[1].value.starts_with(&bash_stdout("refused-output")),
+            "{queued:?}"
+        );
+        let model_messages = probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|snapshot| snapshot.model_messages.clone())
+            .unwrap_or_default();
+        assert!(
+            !model_messages
+                .iter()
+                .any(|message| user_text_of(message).contains(&input)),
+            "a refused turn writes nothing: {:?}",
+            model_messages.iter().map(user_text_of).collect::<Vec<_>>()
+        );
+
+        // The other turn ends; the queued texts run as one prompt turn.
+        assert!(query_guard.end(other_turn));
+        eprintln!("refused turn: waiting for the queued texts' turn");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if !probe.started_queries.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        let started = probe.started_queries.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        let texts = started[0]
+            .model_messages
+            .iter()
+            .map(user_text_of)
+            .collect::<Vec<_>>();
+        assert!(texts.contains(&input), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with(&bash_stdout("refused-output"))),
+            "{texts:?}"
         );
     }
 

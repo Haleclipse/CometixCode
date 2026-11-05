@@ -1804,6 +1804,31 @@ pub fn extract_text_content(
         .join(separator.unwrap_or(""))
 }
 
+/// Maps to: CC `utils/messages.ts:2903-2913` `getContentText`, over a user
+/// message's content: string content as it is; block content's text blocks
+/// joined by newlines (`extractTextContent(content, '\n')`), trimmed, and
+/// `None` when that leaves nothing. The wire string/array distinction is
+/// erased at the Rust seam, so a lone text block stands in for string content
+/// (the user arm of [`MessageNormalizer::push`] does the same). CC builds
+/// block content with one text block too, but the only such user message
+/// that reaches its callers, `createUserInterruptionMessage`
+/// (`messages.ts:545-559`), has no surrounding whitespace to trim.
+pub fn get_content_text(content: &[UserContent]) -> Option<String> {
+    if let [UserContent::Text(text) | UserContent::MetaText(text)] = content {
+        return Some(text.clone());
+    }
+    let text = content
+        .iter()
+        .filter_map(|block| match block {
+            UserContent::Text(text) | UserContent::MetaText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.js_trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 /// Rust-only representation adapter for CC text/tool_result content blocks.
 /// No separate TS definition; merge policy remains in the source-owned functions below.
 pub(crate) trait ContentBlock {
@@ -3559,6 +3584,37 @@ mod tests {
         assert_eq!(
             super::extract_text_content(&blocks, Some("\n")),
             "<bl\nock>no"
+        );
+    }
+    /// Expected values from CC's `getContentText` run on Node and Bun.
+    #[test]
+    fn get_content_text_reads_strings_as_they_are_like_official() {
+        use crate::types::message::UserContent;
+        let image = || UserContent::Image {
+            media_type: "image/png".to_string(),
+            data: "x".to_string(),
+        };
+        assert_eq!(
+            super::get_content_text(&[UserContent::Text("  a  ".to_string())]).as_deref(),
+            Some("  a  ")
+        );
+        assert_eq!(
+            super::get_content_text(&[UserContent::MetaText(String::new())]).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            super::get_content_text(&[
+                UserContent::Text(" a ".to_string()),
+                image(),
+                UserContent::Text("b \u{3000}".to_string()),
+            ])
+            .as_deref(),
+            Some("a \nb")
+        );
+        assert_eq!(super::get_content_text(&[image()]), None);
+        assert_eq!(
+            super::get_content_text(&[UserContent::Text("  ".to_string()), image()]),
+            None
         );
     }
     #[test]
