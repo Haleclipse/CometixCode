@@ -2087,6 +2087,70 @@ mod tests {
         }
     }
 
+    /// CC `Messages.tsx:1105-1107` makes every transcript row static, which
+    /// only gates the row memo: `SystemAPIErrorMessage`'s own `useInterval`
+    /// keeps repainting it (`SystemAPIErrorMessage.tsx:25-30`), since Ink
+    /// restores only clean nodes from its cache
+    /// (`render-node-to-output.ts:452-480`). Mounted from the `Messages` root so
+    /// the row sits behind the same `Memo` and `CachedSubtree` as in the REPL.
+    #[test]
+    fn transcript_api_error_row_keeps_counting_down_from_the_messages_root() {
+        use futures::StreamExt;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _timeout = EnvVarGuard::unset("API_TIMEOUT_MS");
+        let current_theme = *theme::current();
+        let rows = Arc::new(vec![
+            RenderableMessage::user("u1", "hello"),
+            RenderableMessage {
+                uuid: "api1".to_string(),
+                kind: RenderableMessageKind::System(SystemMessage::ApiError {
+                    base: crate::types::message::SystemBase::with_uuid("api1"),
+                    error: "Overloaded".to_string(),
+                    retry_in_ms: 3000,
+                    retry_attempt: 4,
+                    max_retries: 10,
+                }),
+            },
+        ]);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(current_theme)) {
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        Messages(
+                            messages: Arc::clone(&rows),
+                            hide_logo: true,
+                            is_loading: true,
+                            screen: Screen::Transcript,
+                        )
+                    }.into_any()),
+                )
+            }
+        };
+        futures::executor::block_on(async {
+            let (_keys, events) = async_channel::unbounded::<TerminalEvent>();
+            let mut frames =
+                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
+            // Every second must be painted: a frame that already shows a
+            // smaller number means the expected one was covered up.
+            let seconds_shown = |text: &str| {
+                let rest = text.split("Retrying in ").nth(1)?;
+                rest.split(' ').next()?.parse::<u32>().ok()
+            };
+            for expected in [3u32, 2, 1] {
+                loop {
+                    let text = frames.next().await.expect("the list ended").to_string();
+                    match seconds_shown(&text) {
+                        Some(shown) if shown == expected => break,
+                        Some(shown) if shown < expected => {
+                            panic!("{expected} seconds was never painted:\n{text}")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
+
     /// The whole `tools` prop chain, mounted at its head.
     ///
     /// CC threads the main-loop pool `REPL.tsx:5821`/`:6162` → `Messages.tsx:251`

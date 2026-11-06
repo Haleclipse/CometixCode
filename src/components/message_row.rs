@@ -87,6 +87,9 @@ struct MessageRowRenderKey {
 #[derive(Default)]
 pub struct MessageRow {
     last_static_key: Option<MessageRowRenderKey>,
+    /// Counts the frames in which a descendant updated itself; part of the
+    /// `CachedSubtree` key so such a frame redraws and re-snapshots the row.
+    descendant_generation: u64,
 }
 
 impl Component for MessageRow {
@@ -122,13 +125,27 @@ impl Component for MessageRow {
         // carrier`): a manual bailout must still let a descendant's own
         // AppState subscription through, as CC's `useSyncExternalStore`
         // re-renders a subscriber past any memoized ancestor.
+        let descendant_changed = updater.children_have_pending_change();
         if next_static_key.is_some()
             && self.last_static_key.as_ref() == next_static_key.as_ref()
-            && !updater.children_have_pending_change()
+            && !descendant_changed
         {
             return;
         }
-        let static_cache_key = next_static_key.as_ref().map(message_row_cache_key);
+        // Contract D again, at the cache: a descendant's own update (a
+        // transcript-mode `SystemAPIErrorMessage` countdown) must reach the
+        // screen. Ink blits only clean nodes from its cache
+        // (`render-node-to-output.ts:452-480`, `!node.dirty`); a snapshot
+        // keyed on the unchanged row would paint the old frame over it. A new
+        // key redraws this frame, and the quiet frames after it blit the
+        // fresh snapshot.
+        if descendant_changed {
+            self.descendant_generation = self.descendant_generation.wrapping_add(1);
+        }
+        let generation = self.descendant_generation;
+        let static_cache_key = next_static_key
+            .as_ref()
+            .map(|key| format!("{}-{generation}", message_row_cache_key(key)));
         self.last_static_key = next_static_key;
         let message = apply_row_runtime_state(message, props);
         // CC `MessageRow.tsx:172-186`: computed AFTER the runtime-state pass,

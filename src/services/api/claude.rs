@@ -3183,11 +3183,12 @@ pub async fn query_model_without_streaming(
     let mut stream =
         query_model_with_streaming(messages, system_prompt, thinking_config, tools, options)
             .await?;
-    collect_query_model_stream_to_final_assistant(&mut stream).await
+    collect_query_model_stream_to_final_assistant(&mut stream, options.abort_signal.as_ref()).await
 }
 
 async fn collect_query_model_stream_to_final_assistant(
     stream: &mut tokio::sync::mpsc::Receiver<QueryModelStreamItem>,
+    signal: Option<&anthropic_sdk::AbortSignal>,
 ) -> anyhow::Result<AssistantMessage> {
     let mut final_assistant = None;
     let mut last_error = None;
@@ -3238,6 +3239,13 @@ async fn collect_query_model_stream_to_final_assistant(
             details
         ));
     }
+    // CC `claude.ts:741-746`: a user abort yields nothing, so an empty
+    // stream on an aborted signal is the abort itself.
+    if signal.is_some_and(anthropic_sdk::AbortSignal::is_aborted) {
+        return Err(anyhow::Error::new(anthropic_sdk::ApiError::UserAbort {
+            message: "Request was aborted.".to_string(),
+        }));
+    }
     Err(anyhow::anyhow!(
         "queryModelWithoutStreaming ended without an AssistantMessage"
     ))
@@ -3287,6 +3295,10 @@ pub async fn open_model_stream_with_context(
 /// In CC this is an async generator (`async function*`). In Rust we return
 /// a tokio mpsc Receiver. The caller consumes items from the receiver.
 ///
+/// The caller holds a generator before any request is sent, so the receiver
+/// comes back before the first attempt: retry messages reach it while the
+/// stream is still being opened (`claude.ts:1848-1856`), and an open that
+/// fails for good arrives as an item, not as an `Err` (`:2598-2807`).
 pub async fn query_model_with_streaming(
     messages: &[Message],
     system_prompt: &SystemPrompt,
@@ -3355,47 +3367,36 @@ pub async fn query_model_with_streaming(
             original_model: options.model.clone(),
         }
     };
-    let stream = match open_sdk_message_stream_with_retry(
-        messages,
-        system_prompt,
-        thinking_config,
-        tools,
-        options,
-        &beta_capture,
-        tx.clone(),
-    )
-    .await
-    {
-        Ok(stream) => stream,
-        // Maps to CC `queryModel` / `withRetry`: `APIUserAbortError` or
-        // `signal.aborted` before the stream is opened — propagate, no fallback.
-        Err(error)
-            if crate::utils::errors::is_abort_error(&error)
-                || options
-                    .abort_signal
-                    .as_ref()
-                    .is_some_and(anthropic_sdk::AbortSignal::is_aborted) =>
+    let messages = messages.to_vec();
+    let system_prompt = system_prompt.clone();
+    let thinking_config = thinking_config.clone();
+    let tools = tools.to_vec();
+    let options = options.clone();
+
+    let consumer = tx.clone();
+    let query_model = async move {
+        let stream = match open_sdk_message_stream_with_retry(
+            &messages,
+            &system_prompt,
+            &thinking_config,
+            &tools,
+            &options,
+            &beta_capture,
+            tx.clone(),
+        )
+        .await
         {
-            crate::utils::debug::log_for_debugging(&format!(
-                "Streaming aborted by user before stream open: {error}"
-            ));
-            return Err(error);
-        }
-        Err(error)
-            if should_fallback_stream_creation_error_to_non_streaming(&error)
-                && !is_non_streaming_fallback_disabled() =>
-        {
-            let messages = messages.to_vec();
-            let system_prompt = system_prompt.clone();
-            let thinking_config = thinking_config.clone();
-            let tools = tools.to_vec();
-            let options = options.clone();
-            let beta_capture = beta_capture.clone();
-            crate::utils::debug::log_for_debugging(
-                "Streaming endpoint error — falling back to non-streaming mode",
-            );
-            tokio::spawn(async move {
+            Ok(stream) => stream,
+            // CC `claude.ts:2607-2618`: a 404 at stream creation falls back to
+            // non-streaming. Unlike the mid-stream fallback, this branch does
+            // not read `disableFallback`.
+            Err(error) if should_fallback_stream_creation_error_to_non_streaming(&error) => {
+                crate::utils::debug::log_for_debugging(
+                    "Streaming endpoint returned 404, falling back to non-streaming mode",
+                );
                 let _ = tx.send(QueryModelStreamItem::StreamingFallback).await;
+                // `:2650-2660`: neither `initialConsecutive529Errors` nor
+                // `querySource` in this branch's retry options.
                 match execute_non_streaming_fallback_to_assistant(
                     &messages,
                     &system_prompt,
@@ -3403,6 +3404,7 @@ pub async fn query_model_with_streaming(
                     &tools,
                     &options,
                     &beta_capture,
+                    None,
                     None,
                     tx.clone(),
                 )
@@ -3415,34 +3417,19 @@ pub async fn query_model_with_streaming(
                         crate::utils::debug::log_for_debugging(&format!(
                             "Non-streaming fallback also failed: {error}"
                         ));
-                        if let Some(item) = model_fallback_stream_item_from_error(&error) {
-                            let _ = tx.send(item).await;
-                        } else {
-                            let _ = tx
-                                .send(QueryModelStreamItem::SystemError(
-                                    system_api_error_message_from_error(error),
-                                ))
-                                .await;
-                        }
+                        yield_error_from_retry(&tx, error, &options).await;
                     }
                 }
-            });
-            return Ok(rx);
-        }
-        Err(error) => {
-            // Maps to CC: `Error in API request: …` (non-404 / non-fallback path).
-            crate::utils::debug::log_for_debugging(&format!("Error in API request: {error}"));
-            return Err(error);
-        }
-    };
-    let messages = messages.to_vec();
-    let system_prompt = system_prompt.clone();
-    let thinking_config = thinking_config.clone();
-    let tools = tools.to_vec();
-    let options = options.clone();
-    let beta_capture = beta_capture.clone();
+                return;
+            }
+            Err(error) => {
+                // CC `claude.ts:2752`: `Error in API request: …`.
+                crate::utils::debug::log_for_debugging(&format!("Error in API request: {error}"));
+                yield_error_from_retry(&tx, error, &options).await;
+                return;
+            }
+        };
 
-    tokio::spawn(async move {
         if let Err(error) =
             drain_sdk_message_stream_to_channel(stream, &tools, &options, tx.clone()).await
         {
@@ -3454,22 +3441,32 @@ pub async fn query_model_with_streaming(
                 .abort_signal
                 .as_ref()
                 .is_some_and(anthropic_sdk::AbortSignal::is_aborted);
-            if crate::utils::errors::is_abort_error(&error) && signal_aborted {
+            if crate::utils::errors::is_abort_error(&error) {
+                if signal_aborted {
+                    crate::utils::debug::log_for_debugging(&format!(
+                        "Streaming aborted by user: {error}"
+                    ));
+                    return;
+                }
+                // CC `claude.ts:2452-2461`: an abort the signal did not ask
+                // for is the SDK's own timeout, rethrown as a timeout error
+                // past the fallback into the outer catch.
                 crate::utils::debug::log_for_debugging(&format!(
-                    "Streaming aborted by user: {error}"
+                    "Streaming timeout (SDK abort): {error}"
                 ));
+                let timeout = anyhow::Error::new(anthropic_sdk::ApiError::ConnectionTimeout {
+                    message: "Request timed out".to_string(),
+                });
+                yield_error_from_retry(&tx, timeout, &options).await;
                 return;
             }
 
             crate::utils::debug::log_for_debugging(&format!(
                 "Error streaming (will fall back if allowed): {error}"
             ));
+            // CC `claude.ts:2476-2502`: rethrown into the outer catch.
             if is_non_streaming_fallback_disabled() {
-                let _ = tx
-                    .send(QueryModelStreamItem::SystemError(
-                        system_api_error_message_from_error(error),
-                    ))
-                    .await;
+                yield_error_from_retry(&tx, error, &options).await;
                 return;
             }
 
@@ -3491,6 +3488,7 @@ pub async fn query_model_with_streaming(
                 &options,
                 &beta_capture,
                 initial_consecutive_529_errors,
+                Some(&options.query_source),
                 tx.clone(),
             )
             .await
@@ -3498,25 +3496,60 @@ pub async fn query_model_with_streaming(
                 Ok(assistant) => {
                     let _ = tx.send(QueryModelStreamItem::Assistant(assistant)).await;
                 }
+                // CC `claude.ts:2551` sits inside the streaming catch, so a
+                // failure here lands in the outer catch.
                 Err(error) => {
                     crate::utils::debug::log_for_debugging(&format!(
-                        "Non-streaming fallback also failed: {error}"
+                        "Error in API request: {error}"
                     ));
-                    if let Some(item) = model_fallback_stream_item_from_error(&error) {
-                        let _ = tx.send(item).await;
-                    } else {
-                        let _ = tx
-                            .send(QueryModelStreamItem::SystemError(
-                                system_api_error_message_from_error(error),
-                            ))
-                            .await;
-                    }
+                    yield_error_from_retry(&tx, error, &options).await;
                 }
             }
         }
-    });
+    };
+    // CC's caller drives the generator: once it stops pulling, the generator
+    // never resumes past its pending `await`, so the retry loop and any open
+    // request end with it. A dropped receiver is that stop here.
+    tokio::spawn(
+        crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
+            tokio::select! {
+                biased;
+                () = consumer.closed() => {}
+                () = query_model => {}
+            }
+        }),
+    );
 
     Ok(rx)
+}
+
+/// Maps to: CC `claude.ts:2598-2807`, the tail every path into the outer
+/// `catch (errorFromRetry)` shares: `FallbackTriggeredError` goes on to
+/// `query.ts` for the model switch (`:2603-2605`, `:2692-2694`); a user abort
+/// yields nothing (`:2738-2741`, `:2794-2799`); anything else is yielded as
+/// the turn's API error (`:2743-2746`, `:2801-2804`).
+async fn yield_error_from_retry(
+    tx: &tokio::sync::mpsc::Sender<QueryModelStreamItem>,
+    error: anyhow::Error,
+    options: &Options,
+) {
+    if let Some(item) = model_fallback_stream_item_from_error(&error) {
+        let _ = tx.send(item).await;
+        return;
+    }
+    if crate::utils::errors::is_abort_error(&error)
+        || options
+            .abort_signal
+            .as_ref()
+            .is_some_and(anthropic_sdk::AbortSignal::is_aborted)
+    {
+        return;
+    }
+    let _ = tx
+        .send(QueryModelStreamItem::SystemError(
+            system_api_error_message_from_error(error),
+        ))
+        .await;
 }
 
 /// The provider dispatch's boxed event stream
@@ -3535,8 +3568,9 @@ async fn open_sdk_message_stream_with_retry(
 ) -> anyhow::Result<SdkMessageStream> {
     // Maps to CC `queryModelWithStreaming(...)` wrapping raw stream creation in
     // `withRetry(...)` with SDK auto-retry disabled. A
-    // `FallbackTriggeredError` remains an `Err` from `callModel(...)`, so
-    // `query.ts`/`query_loop(...)` owns the model switch and signature stripping.
+    // `FallbackTriggeredError` stays an `Err` here and reaches
+    // `query.ts`/`query_loop(...)` as `ModelFallback`, so the query loop owns
+    // the model switch and signature stripping.
     // Maps to CC `queryModel` (`claude.ts:1848-1856`): drive the withRetry
     // generator and re-yield every non-stream value — the yielded
     // `SystemAPIErrorMessage` itself — into the
@@ -3545,7 +3579,7 @@ async fn open_sdk_message_stream_with_retry(
     // `createSystemAPIErrorMessage` (utils/messages.ts:4585-4603) is the value.
     let (heartbeat_tx, mut heartbeat_rx) = tokio::sync::mpsc::channel(32);
     let heartbeat_forward_tx = tx.clone();
-    tokio::spawn(async move {
+    let heartbeat_forward = tokio::spawn(async move {
         while let Some(heartbeat) = heartbeat_rx.recv().await {
             if heartbeat_forward_tx
                 .send(QueryModelStreamItem::SystemApiError(heartbeat))
@@ -3664,6 +3698,10 @@ async fn open_sdk_message_stream_with_retry(
         heartbeat_tx,
     )
     .await;
+    // `withRetry` dropped its sender on return; draining the forwarder puts
+    // every retry message ahead of whatever the caller yields next, as CC's
+    // single `generator.next()` loop does.
+    let _ = heartbeat_forward.await;
 
     result.map_err(with_retry_error_to_anyhow)
 }
@@ -4287,9 +4325,10 @@ pub enum QueryModelStreamItem {
     /// fallback assistant. Rust uses this typed signal to reset partial
     /// assistant buffers at the same generator boundary.
     StreamingFallback,
-    /// Maps to CC `FallbackTriggeredError` thrown from
-    /// `executeNonStreamingRequest(...)` and rethrown to `query.ts` so the
-    /// query loop, not the API adapter, owns the model switch retry.
+    /// Maps to CC `FallbackTriggeredError` thrown from `withRetry` while the
+    /// stream opens or inside `executeNonStreamingRequest(...)`, and rethrown
+    /// to `query.ts` (`claude.ts:2603-2605`, `:2692-2694`) so the query loop,
+    /// not the API adapter, owns the model switch retry.
     ModelFallback {
         original_model: String,
         fallback_model: String,
@@ -4318,6 +4357,7 @@ async fn execute_non_streaming_fallback_to_assistant(
     options: &Options,
     beta_capture: &SdkRequestBetaCapture,
     initial_consecutive_529_errors: Option<u32>,
+    query_source: Option<&str>,
     tx: tokio::sync::mpsc::Sender<QueryModelStreamItem>,
 ) -> anyhow::Result<AssistantMessage> {
     // Maps to CC `queryModel(...)` streaming-error fallback: reuse the same
@@ -4341,6 +4381,7 @@ async fn execute_non_streaming_fallback_to_assistant(
         },
         None,
         initial_consecutive_529_errors,
+        query_source,
         || {
             build_sdk_message_request_options(
                 messages,
@@ -4499,6 +4540,7 @@ pub async fn execute_non_streaming_request(
         params_builder,
         None,
         None,
+        Some(source),
         || Ok(anthropic_sdk::RequestOptions::default()),
         None,
         None,
@@ -4514,6 +4556,9 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
     params_builder: impl Fn() -> anyhow::Result<serde_json::Value> + Send + Sync,
     max_output_tokens_override: Option<u32>,
     initial_consecutive_529_errors: Option<u32>,
+    // CC `retryOptions.querySource`, apart from the client's `source`: the
+    // 404 stream-creation fallback leaves it unset (`claude.ts:2650-2660`).
+    query_source: Option<&str>,
     request_options_builder: impl Fn() -> anyhow::Result<anthropic_sdk::RequestOptions> + Send + Sync,
     abort_rx: Option<tokio::sync::watch::Receiver<bool>>,
     system_message_tx: Option<tokio::sync::mpsc::Sender<QueryModelStreamItem>>,
@@ -4540,7 +4585,7 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
             }
         }
     });
-    let source_for_retry = source.to_string();
+    let retry_query_source = query_source.map(retry_query_source_from_api_source);
     let original_model = model.to_string();
     let params_builder = std::sync::Arc::new(params_builder);
     let request_options_builder = std::sync::Arc::new(request_options_builder);
@@ -4655,7 +4700,7 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
             thinking_config: thinking_config.clone(),
             fast_mode: None,
             abort_rx,
-            query_source: Some(retry_query_source_from_api_source(&source_for_retry)),
+            query_source: retry_query_source,
             initial_consecutive_529_errors,
         },
         heartbeat_tx,
@@ -5329,7 +5374,7 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        let message = collect_query_model_stream_to_final_assistant(&mut rx)
+        let message = collect_query_model_stream_to_final_assistant(&mut rx, None)
             .await
             .expect("collector should return final assistant");
 
@@ -5361,12 +5406,36 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        let error = collect_query_model_stream_to_final_assistant(&mut rx)
+        let error = collect_query_model_stream_to_final_assistant(&mut rx, None)
             .await
             .expect_err("collector should return system error");
 
         assert!(error.to_string().contains("API Error"));
         assert!(error.to_string().contains("raw details"));
+    }
+
+    /// CC `claude.ts:741-748`: a user abort yields nothing, so an empty stream
+    /// is `APIUserAbortError` when the signal is aborted and `No assistant
+    /// message found` otherwise.
+    #[tokio::test]
+    async fn query_model_without_streaming_collector_reports_an_abort_like_official() {
+        let controller = crate::tool::AbortController::default();
+        for aborted in [false, true] {
+            if aborted {
+                controller.abort();
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<QueryModelStreamItem>(1);
+            drop(tx);
+            let signal = controller.signal();
+            let error = collect_query_model_stream_to_final_assistant(&mut rx, Some(&signal))
+                .await
+                .expect_err("an empty stream has no assistant");
+            assert_eq!(
+                crate::utils::errors::is_abort_error(&error),
+                aborted,
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -8787,6 +8856,7 @@ mod tests {
             },
             None,
             None,
+            Some("repl_main_thread"),
             || Ok(anthropic_sdk::RequestOptions::default()),
             None,
             Some(tx),
@@ -8807,6 +8877,420 @@ mod tests {
             }
         }
         assert_eq!(attempts, [1, 2]);
+    }
+
+    /// One scripted reply of [`RetryStub`].
+    #[derive(Clone, Copy)]
+    enum StubReply {
+        /// 500 with `retry-after: 0`, so `withRetry` does not sleep.
+        ServerError,
+        /// 529 overloaded with `retry-after: 0`.
+        Overloaded,
+        /// 404, which `withRetry` does not retry.
+        NotFound,
+        /// A one-block text message over SSE.
+        Message,
+        /// The same message as a plain JSON body, for a non-streaming request.
+        JsonMessage,
+    }
+
+    impl StubReply {
+        /// Whether `withRetry` may answer this reply with a retry message.
+        fn is_retried(self) -> bool {
+            matches!(self, Self::ServerError | Self::Overloaded)
+        }
+    }
+
+    /// A local Messages endpoint for the retry pipeline tests. Request `n`
+    /// (from 0) gets `replies[n]`, but only once the test has acknowledged a
+    /// retry message for every retried reply before it: no reply can overtake
+    /// the retry message that announced it, so every acknowledged message
+    /// reached the caller while the retry loop was still running.
+    struct RetryStub {
+        base_url: String,
+        acks: tokio::sync::mpsc::UnboundedSender<u32>,
+        first_request: tokio::sync::oneshot::Receiver<()>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl RetryStub {
+        async fn start(replies: Vec<StubReply>) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let (acks, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+            let (first_request_tx, first_request) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut first_request_tx = Some(first_request_tx);
+                let mut acknowledged = 0u32;
+                let mut retried_replies = 0u32;
+                for reply in replies {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let body_start = loop {
+                        let count = socket.read(&mut buffer).await.unwrap_or(0);
+                        if count == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                        if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                        {
+                            break end + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&request[..body_start]).to_lowercase();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while request.len() < body_start + length {
+                        let count = socket.read(&mut buffer).await.unwrap_or(0);
+                        if count == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                    }
+                    if let Some(tx) = first_request_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    while acknowledged < retried_replies {
+                        let Some(attempt) = ack_rx.recv().await else {
+                            return;
+                        };
+                        acknowledged = acknowledged.max(attempt);
+                    }
+                    if reply.is_retried() {
+                        retried_replies += 1;
+                    }
+                    let error_reply = |status: &str, kind: &str| {
+                        let body = serde_json::json!({
+                            "type": "error",
+                            "error": {"type": kind, "message": "boom"}
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nretry-after: 0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let response = match reply {
+                        StubReply::ServerError => {
+                            error_reply("500 Internal Server Error", "api_error")
+                        }
+                        StubReply::Overloaded => error_reply("529 Overloaded", "overloaded_error"),
+                        StubReply::NotFound => error_reply("404 Not Found", "not_found_error"),
+                        StubReply::JsonMessage => {
+                            let body = serde_json::json!({
+                                "id": "msg_retry_stub",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": "claude-sonnet-4-20250514",
+                                "content": [{"type": "text", "text": "ok"}],
+                                "stop_reason": "end_turn",
+                                "stop_sequence": null,
+                                "usage": {"input_tokens": 1, "output_tokens": 1}
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        StubReply::Message => {
+                            let body = [
+                                serde_json::json!({"type":"message_start","message":{"id":"msg_retry_stub","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
+                                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+                                serde_json::json!({"type":"content_block_stop","index":0}),
+                                serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}),
+                                serde_json::json!({"type":"message_stop"}),
+                            ]
+                            .iter()
+                            .map(|event| {
+                                format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())
+                            })
+                            .collect::<String>();
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            Self {
+                base_url,
+                acks,
+                first_request,
+                server,
+            }
+        }
+
+        /// Opens the stream the way `query.rs` does and returns the receiver,
+        /// failing if a request reaches the endpoint first: CC's caller holds
+        /// the generator before `withRetry` makes its first attempt.
+        async fn open(
+            &mut self,
+            options: &Options,
+        ) -> tokio::sync::mpsc::Receiver<QueryModelStreamItem> {
+            let messages = vec![Message::User(crate::utils::messages::create_user_message(
+                "hi".to_string(),
+            ))];
+            let system_prompt: SystemPrompt = Vec::new();
+            let call = query_model_with_streaming(
+                &messages,
+                &system_prompt,
+                &ThinkingConfig::Disabled,
+                &[],
+                options,
+            );
+            tokio::pin!(call);
+            tokio::select! {
+                biased;
+                rx = &mut call => rx.expect("opening the stream is not where errors surface"),
+                _ = &mut self.first_request => {
+                    panic!("a request reached the endpoint before the caller held the stream")
+                }
+            }
+        }
+    }
+
+    impl Drop for RetryStub {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// Env for the retry pipeline tests; dropped after the stub.
+    fn retry_stub_env(
+        base_url: &str,
+        config_dir: &std::path::Path,
+        max_retries: Option<&str>,
+    ) -> Vec<EnvVarGuard> {
+        let guards = vec![
+            EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN"),
+            EnvVarGuard::unset("ANTHROPIC_API_KEY"),
+            EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "test-token"),
+            EnvVarGuard::set("ANTHROPIC_BASE_URL", base_url),
+            EnvVarGuard::set("CLAUDE_CONFIG_DIR", config_dir),
+            EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY"),
+            EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK"),
+            match max_retries {
+                Some(value) => EnvVarGuard::set("CLAUDE_CODE_MAX_RETRIES", value),
+                None => EnvVarGuard::unset("CLAUDE_CODE_MAX_RETRIES"),
+            },
+        ];
+        crate::bootstrap::state::reset_auth_file_descriptor_caches_for_testing();
+        crate::utils::config::set_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+        guards
+    }
+
+    /// Reads the stream to its end, acknowledging each retry message to the
+    /// stub, and names what arrived in order.
+    async fn read_retry_pipeline(
+        stub: &RetryStub,
+        rx: &mut tokio::sync::mpsc::Receiver<QueryModelStreamItem>,
+    ) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Some(item) = rx.recv().await {
+            match item {
+                QueryModelStreamItem::SystemApiError(
+                    crate::types::message::SystemMessage::ApiError { retry_attempt, .. },
+                ) => {
+                    seen.push(format!("retry {retry_attempt}"));
+                    let _ = stub.acks.send(retry_attempt);
+                }
+                QueryModelStreamItem::Assistant(_) => seen.push("assistant".to_string()),
+                QueryModelStreamItem::SystemError(_) => seen.push("error".to_string()),
+                QueryModelStreamItem::ModelFallback { .. } => {
+                    seen.push("model fallback".to_string())
+                }
+                QueryModelStreamItem::StreamingFallback => {
+                    seen.push("streaming fallback".to_string())
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// CC `claude.ts:1848-1856`: each retry message is yielded while
+    /// `withRetry` is still working toward the stream, so it reaches the
+    /// caller before the next attempt is answered, and the stream follows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_messages_reach_the_caller_while_the_stream_opens_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-retry-pipeline-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let mut stub = RetryStub::start(vec![
+            StubReply::ServerError,
+            StubReply::ServerError,
+            StubReply::Message,
+        ])
+        .await;
+        let _guards = retry_stub_env(&stub.base_url, &config_dir, None);
+
+        let options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let mut rx = stub.open(&options).await;
+        let seen = read_retry_pipeline(&stub, &mut rx).await;
+        drop(stub);
+        let _ = std::fs::remove_dir_all(&config_dir);
+        crate::utils::config::set_test_global_config(None);
+
+        assert_eq!(seen, ["retry 1", "retry 2", "assistant"]);
+    }
+
+    /// CC `claude.ts:2750-2807`: once the retries run out, the error is yielded
+    /// after the retry messages instead of being thrown, so the caller sees
+    /// every retry message and then the error, in the same stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_that_fails_for_good_is_yielded_after_its_retries_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-retry-pipeline-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let mut stub = RetryStub::start(vec![StubReply::ServerError; 3]).await;
+        let _guards = retry_stub_env(&stub.base_url, &config_dir, Some("2"));
+
+        let options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let mut rx = stub.open(&options).await;
+        let seen = read_retry_pipeline(&stub, &mut rx).await;
+        drop(stub);
+        let _ = std::fs::remove_dir_all(&config_dir);
+        crate::utils::config::set_test_global_config(None);
+
+        assert_eq!(seen, ["retry 1", "retry 2", "error"]);
+    }
+
+    /// CC `claude.ts:2794-2799`: a user abort while retrying yields nothing
+    /// more; the stream just ends, and `query.ts:1015` takes it from there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abort_while_retrying_ends_the_stream_without_an_error_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-retry-pipeline-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        // The second reply is never sent: the abort lands first.
+        let mut stub = RetryStub::start(vec![StubReply::ServerError, StubReply::Message]).await;
+        let _guards = retry_stub_env(&stub.base_url, &config_dir, None);
+
+        let controller = crate::tool::AbortController::default();
+        let mut options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        options.abort_signal = Some(controller.signal());
+        let mut rx = stub.open(&options).await;
+        let mut seen = Vec::new();
+        while let Some(item) = rx.recv().await {
+            match item {
+                QueryModelStreamItem::SystemApiError(
+                    crate::types::message::SystemMessage::ApiError { retry_attempt, .. },
+                ) => {
+                    seen.push(format!("retry {retry_attempt}"));
+                    controller.abort();
+                }
+                QueryModelStreamItem::Assistant(_) => seen.push("assistant".to_string()),
+                QueryModelStreamItem::SystemError(_) => seen.push("error".to_string()),
+                _ => {}
+            }
+        }
+        drop(stub);
+        let _ = std::fs::remove_dir_all(&config_dir);
+        crate::utils::config::set_test_global_config(None);
+
+        assert_eq!(seen, ["retry 1"]);
+    }
+
+    /// CC `claude.ts:2607-2618`: a 404 at stream creation falls back to a
+    /// non-streaming request. `disableFallback` is a local of the mid-stream
+    /// catch (`:2469-2476`), so this branch never reads it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_404_at_stream_open_falls_back_even_with_the_fallback_disabled_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-retry-pipeline-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let mut stub = RetryStub::start(vec![StubReply::NotFound, StubReply::JsonMessage]).await;
+        let _guards = retry_stub_env(&stub.base_url, &config_dir, None);
+        let _disabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1");
+
+        let options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let mut rx = stub.open(&options).await;
+        let seen = read_retry_pipeline(&stub, &mut rx).await;
+        drop(stub);
+        let _ = std::fs::remove_dir_all(&config_dir);
+        crate::utils::config::set_test_global_config(None);
+
+        assert_eq!(seen, ["streaming fallback", "assistant"]);
+    }
+
+    /// CC `withRetry` throws `FallbackTriggeredError` on the third consecutive
+    /// 529 when a fallback model is set, and `claude.ts:2603-2605` rethrows it
+    /// to `query.ts` for the model switch: it reaches the caller in the same
+    /// stream, after the retry messages that preceded it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_529s_while_opening_hand_the_model_switch_to_the_query_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-retry-pipeline-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let mut stub = RetryStub::start(vec![StubReply::Overloaded; 3]).await;
+        let _guards = retry_stub_env(&stub.base_url, &config_dir, None);
+
+        let mut options = Options::new(
+            "claude-opus-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        options.fallback_model = Some("claude-sonnet-4-20250514".to_string());
+        let mut rx = stub.open(&options).await;
+        let seen = read_retry_pipeline(&stub, &mut rx).await;
+        drop(stub);
+        let _ = std::fs::remove_dir_all(&config_dir);
+        crate::utils::config::set_test_global_config(None);
+
+        assert_eq!(seen, ["retry 1", "retry 2", "model fallback"]);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8862,6 +9346,7 @@ mod tests {
             },
             None,
             None,
+            Some("repl_main_thread"),
             || {
                 request_options_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(anthropic_sdk::RequestOptions::default())

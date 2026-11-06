@@ -448,6 +448,11 @@ async fn query_web_search_model_with_streaming(
             details
         ));
     }
+    // An abort before the stream opens ends the stream with no item
+    // (`claude.ts:2794-2799`), racing the abort branch above.
+    if abort_controller.is_aborted() {
+        return Err(anyhow::anyhow!("Operation aborted"));
+    }
     Err(anyhow::anyhow!(
         "WebSearch query ended without an AssistantMessage"
     ))

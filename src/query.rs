@@ -884,6 +884,9 @@ where
         params.tool_use_context.max_output_tokens_override;
     let mut current_model_override: Option<String> = None;
     let mut model_fallback_retry_messages: Option<Vec<Message>> = None;
+    let mut model_fallback_retry_cache_edits: Option<
+        crate::services::compact::micro_compact::PendingCacheEdits,
+    > = None;
     let query_chain_id = deps.uuid();
     let mut next_query_depth = 0u32;
     let mut model_fallback_retry_tracking: Option<
@@ -982,9 +985,12 @@ where
                 content_replacement_state != previous_content_replacement_state;
             messages
         };
+        // CC `query.ts:423` computes `pendingCacheEdits` once, outside the
+        // model-fallback `while`, so the retry keeps it; the microcompact pass
+        // that would recompute it is skipped while retrying.
         let mut pending_cache_edits: Option<
             crate::services::compact::micro_compact::PendingCacheEdits,
-        > = None;
+        > = model_fallback_retry_cache_edits.take();
 
         if content_replacement_state_changed {
             if let Some(state) = content_replacement_state.clone() {
@@ -1293,6 +1299,11 @@ where
             match deps.call_model(request).await {
                 Ok(stream) => break stream,
                 Err(error) => {
+                    // A `callModel` that throws before its first yield. The
+                    // production adapter yields its open failures as stream
+                    // items instead, as CC's `queryModel` does
+                    // (`claude.ts:2598-2807`); injected deps still reach this
+                    // inner catch.
                     // Maps to CC `APIUserAbortError` before/during stream open —
                     // Esc must end the turn, not surface a model_error retry path.
                     if abort_controller.is_aborted() || crate::utils::errors::is_abort_error(&error)
@@ -2006,6 +2017,7 @@ where
                     messages_for_query =
                         strip_signature_blocks_for_model_fallback_retry(messages_for_query);
                     model_fallback_retry_messages = Some(messages_for_query.clone());
+                    model_fallback_retry_cache_edits = pending_cache_edits.take();
                     model_fallback_retry_tracking = Some(query_tracking.clone());
                     current_model_override = Some(fallback_model.clone());
                     if event_tx
@@ -2497,7 +2509,12 @@ where
                     return Ok(transitions::Terminal::new("aborted_streaming"));
                 }
             }
-            crate::services::compact::micro_compact::mark_tools_sent_to_api_state();
+            // CC `claude.ts:2833-2836` follows `queryModel`'s try/catch, which
+            // returns on a user abort (`:2794-2799`): an aborted request,
+            // even one aborted before the stream opened, marks nothing.
+            if !abort_controller.is_aborted() {
+                crate::services::compact::micro_compact::mark_tools_sent_to_api_state();
+            }
         }
 
         schedule_post_sampling_hooks(
@@ -2513,21 +2530,6 @@ where
             &params.tool_use_context.mcp_state,
         )
         .await;
-
-        if let Some(summary_task) = pending_tool_use_summary.take() {
-            // Maps to CC `query.ts` yielding the previous iteration's
-            // `pendingToolUseSummary` after model streaming and before the
-            // no-tool-use terminal/continuation branch.
-            if let Ok(Some(summary)) = summary_task.await {
-                if event_tx
-                    .send(QueryEvent::ToolUseSummary(summary))
-                    .await
-                    .is_err()
-                {
-                    return Ok(transitions::Terminal::new("aborted_streaming"));
-                }
-            }
-        }
 
         // Maps to CC `query.ts:1015` — abort after the model stream finishes
         // (Esc may have raced with stream end / Abort still queued). Must stop
@@ -2622,6 +2624,21 @@ where
                 return Ok(transitions::Terminal::new("aborted_streaming"));
             }
             return Ok(transitions::Terminal::new("aborted_streaming"));
+        }
+
+        if let Some(summary_task) = pending_tool_use_summary.take() {
+            // Maps to CC `query.ts:1054-1060`: the previous iteration's
+            // `pendingToolUseSummary` is yielded after the abort check and
+            // before the no-tool-use terminal/continuation branch.
+            if let Ok(Some(summary)) = summary_task.await {
+                if event_tx
+                    .send(QueryEvent::ToolUseSummary(summary))
+                    .await
+                    .is_err()
+                {
+                    return Ok(transitions::Terminal::new("aborted_streaming"));
+                }
+            }
         }
 
         if tool_use_blocks.is_empty()
