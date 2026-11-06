@@ -819,12 +819,16 @@ pub fn is_tool_use_result_message(message: &Value) -> bool {
 pub fn create_assistant_api_error_message(
     content: String,
     api_error: Option<serde_json::Value>,
+    error: Option<serde_json::Value>,
     error_details: Option<String>,
 ) -> crate::types::message::AssistantMessage {
     let mut raw = create_assistant_message_value(content);
     raw["isApiErrorMessage"] = Value::Bool(true);
     if let Some(api_error) = api_error {
         raw["apiError"] = api_error;
+    }
+    if let Some(error) = error {
+        raw["error"] = error;
     }
     if let Some(error_details) = error_details {
         raw["errorDetails"] = Value::String(error_details);
@@ -5837,6 +5841,7 @@ mod attachment_completion_tests {
         let error = create_assistant_api_error_message(
             "bad".into(),
             Some(json!("bad_request")),
+            Some(json!("invalid_request")),
             Some("detail".into()),
         );
         assert_eq!(error.model.as_deref(), Some("<synthetic>"));
@@ -5853,6 +5858,7 @@ mod attachment_completion_tests {
             .unwrap();
         assert!(metadata.is_api_error_message);
         assert_eq!(metadata.api_error, Some(json!("bad_request")));
+        assert_eq!(metadata.error, Some(json!("invalid_request")));
         assert_eq!(metadata.error_details.as_deref(), Some("detail"));
     }
     #[test]

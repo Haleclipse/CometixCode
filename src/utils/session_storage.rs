@@ -1090,6 +1090,7 @@ fn agent_transcript_entry_to_message(
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false),
                     api_error: entry.get("apiError").cloned(),
+                    error: entry.get("error").cloned(),
                     error_details: entry
                         .get("errorDetails")
                         .and_then(|value| value.as_str())
@@ -5117,14 +5118,37 @@ fn typed_message_entry(
                     "usage":message.usage
                 }
             });
-            if let Some(request_id) = identity.and_then(|identity| identity.request_id.clone()) {
-                entry
+            if let Some(identity) = identity {
+                let object = entry
                     .as_object_mut()
-                    .expect("typed assistant entry is an object")
-                    .insert(
+                    .expect("typed assistant entry is an object");
+                if let Some(request_id) = identity.request_id.clone() {
+                    object.insert(
                         "requestId".to_string(),
                         serde_json::Value::String(request_id),
                     );
+                }
+                // CC writes the whole message object, so the API-error
+                // envelope fields (`types/message.ts:41-44`) persist; the
+                // readers above restore them on resume.
+                if identity.is_api_error_message {
+                    object.insert(
+                        "isApiErrorMessage".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+                if let Some(api_error) = identity.api_error.clone() {
+                    object.insert("apiError".to_string(), api_error);
+                }
+                if let Some(error) = identity.error.clone() {
+                    object.insert("error".to_string(), error);
+                }
+                if let Some(error_details) = identity.error_details.clone() {
+                    object.insert(
+                        "errorDetails".to_string(),
+                        serde_json::Value::String(error_details),
+                    );
+                }
             }
             Some((entry, assistant_uuid))
         }
@@ -6810,6 +6834,58 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    /// CC writes the whole message object (`sessionStorage.ts:1048`), so an
+    /// API error keeps its envelope fields (`types/message.ts:41-44`) across
+    /// a resume.
+    #[test]
+    fn api_error_envelope_fields_survive_the_transcript_like_official() {
+        let message = crate::types::message::Message::Assistant(
+            crate::utils::messages::create_assistant_api_error_message(
+                "Prompt is too long".to_string(),
+                None,
+                Some(serde_json::json!("invalid_request")),
+                Some("prompt is too long: 2 tokens > 1 maximum".to_string()),
+            ),
+        );
+
+        let (entry, _) = typed_message_entry(&message).expect("loggable message");
+        assert_eq!(entry["isApiErrorMessage"], true);
+        assert_eq!(entry["error"], "invalid_request");
+        assert_eq!(
+            entry["errorDetails"],
+            "prompt is too long: 2 tokens > 1 maximum"
+        );
+        assert!(entry.get("apiError").is_none());
+
+        let restored = crate::utils::conversation::into_typed_messages(vec![entry]);
+        let [crate::types::message::Message::Assistant(restored)] = restored.as_slice() else {
+            panic!("expected one assistant");
+        };
+        let identity = restored.identity().expect("restored envelope");
+        assert!(identity.is_api_error_message);
+        assert_eq!(identity.error, Some(serde_json::json!("invalid_request")));
+        assert_eq!(
+            identity.error_details.as_deref(),
+            Some("prompt is too long: 2 tokens > 1 maximum")
+        );
+
+        let ordinary =
+            crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
+                uuid: "assistant-ordinary".to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![crate::types::message::AssistantContent::Text(
+                    "hi".to_string(),
+                )],
+                model: Some("claude-test".to_string()),
+                stop_reason: None,
+                usage: None,
+            });
+        let (entry, _) = typed_message_entry(&ordinary).expect("loggable message");
+        for key in ["isApiErrorMessage", "apiError", "error", "errorDetails"] {
+            assert!(entry.get(key).is_none(), "{key}");
+        }
     }
 
     #[test]

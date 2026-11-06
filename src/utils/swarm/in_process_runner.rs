@@ -1202,6 +1202,7 @@ fn finish_teammate_turn(
                 crate::services::compact::compact::ERROR_MESSAGE_USER_ABORT.to_string(),
                 None,
                 None,
+                None,
             )),
         );
     }

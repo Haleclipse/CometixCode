@@ -12,6 +12,7 @@ use regex::Regex;
 
 use crate::constants::api_limits::{API_PDF_MAX_PAGES, PDF_TARGET_RAW_SIZE};
 use crate::utils::format::format_file_size;
+use crate::utils::process_env::JsTruthy;
 
 // ---------------------------------------------------------------------------
 // Stub types for modules not yet ported
@@ -148,6 +149,10 @@ pub const API_TIMEOUT_ERROR_MESSAGE: &str = "Request timed out";
 /// Maps to: CC services/api/errors.ts:197-198
 pub const OAUTH_ORG_NOT_ALLOWED_ERROR_MESSAGE: &str =
     "Your account does not have access to Claude Code. Please run /login.";
+
+/// Maps to: CC `MACRO.FEEDBACK_CHANNEL`, which the bundler injects as a
+/// literal (`scripts/build.ts:154`); there is no source module to import.
+const FEEDBACK_CHANNEL: &str = "https://github.com/anthropics/claude-code/issues";
 
 /// Maps to: CC bootstrap/state.ts:getIsNonInteractiveSession.
 fn get_is_non_interactive_session() -> bool {
@@ -493,11 +498,63 @@ pub enum ApiErrorInfo {
     Aborted { message: String },
     /// Client-side SDK error (serialization, missing auth, etc.)
     Sdk(String),
+    /// CC `ImageSizeError` / `ImageResizeError`, thrown while preparing the
+    /// request rather than by the API.
+    Image(String),
     /// Generic / unknown error.
     Other(String),
 }
 
 impl ApiErrorInfo {
+    /// CC's `instanceof` view of a thrown value, over the Rust error types
+    /// that reach it. `CannotRetryError` is not unwrapped here: its caller
+    /// also takes the retry context's model (`claude.ts:2756-2760`).
+    pub fn from_error(error: &anyhow::Error) -> Self {
+        if let Some(error) = error.downcast_ref::<anthropic_sdk::ApiError>() {
+            return Self::from_sdk_error(error);
+        }
+        if let Some(error) =
+            error.downcast_ref::<crate::services::api::with_retry::RetryableError>()
+        {
+            return error.api_error_info();
+        }
+        if error
+            .downcast_ref::<crate::utils::image_resizer::ImageResizeError>()
+            .is_some()
+        {
+            return Self::Image(error.to_string());
+        }
+        Self::Other(error.to_string())
+    }
+
+    /// The SDK's error classes: `APIConnectionTimeoutError` before its
+    /// `APIConnectionError` parent, `APIUserAbortError`, the status-bearing
+    /// `APIError`s, and the base `AnthropicError`.
+    pub fn from_sdk_error(error: &anthropic_sdk::ApiError) -> Self {
+        match error {
+            anthropic_sdk::ApiError::ConnectionTimeout { message } => Self::ConnectionTimeout {
+                message: message.clone(),
+            },
+            anthropic_sdk::ApiError::Connection { message, .. } => Self::Connection {
+                message: message.clone(),
+                details: None,
+            },
+            anthropic_sdk::ApiError::UserAbort { message } => Self::Aborted {
+                message: message.clone(),
+            },
+            anthropic_sdk::ApiError::Sdk(message) => Self::Sdk(message.clone()),
+            error => match error.status() {
+                Some(status) => Self::Http {
+                    status,
+                    message: error.to_string(),
+                    headers: error.headers().cloned().unwrap_or_default(),
+                    body: error.body().cloned(),
+                },
+                None => Self::Other(error.to_string()),
+            },
+        }
+    }
+
     /// The error message string, regardless of variant.
     pub fn message(&self) -> &str {
         match self {
@@ -506,6 +563,7 @@ impl ApiErrorInfo {
             Self::ConnectionTimeout { message } => message,
             Self::Aborted { message } => message,
             Self::Sdk(msg) => msg,
+            Self::Image(msg) => msg,
             Self::Other(msg) => msg,
         }
     }
@@ -727,9 +785,15 @@ pub fn categorize_retryable_api_error(
 /// port preserves the same match order and semantics, decomposed into
 /// sequential checks with early returns.
 ///
-/// Analytics calls (`logEvent`, `logToolUseToolResultMismatch`) are omitted.
-/// Auth helper calls (`getAnthropicApiKeyWithSource`, `isClaudeAISubscriber`,
-/// etc.) are stubbed with TODO markers.
+/// Analytics calls (`logEvent`, `logToolUseToolResultMismatch`) are omitted,
+/// and with them CC's `options` parameter, which only feeds the latter.
+///
+/// CC tests `error instanceof Error` on the content branches and `instanceof
+/// APIError` (plus a status) on the HTTP ones. Every [`ApiErrorInfo`] is an
+/// `Error`, and only [`ApiErrorInfo::Http`] carries a status, so the message
+/// checks read every variant and the status checks fail for the rest — the
+/// same split. CC's last return, for a thrown non-`Error` value, has no Rust
+/// counterpart.
 ///
 /// Maps to: CC services/api/errors.ts:425-934
 pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> ApiAssistantMessage {
@@ -756,11 +820,9 @@ pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> Ap
     }
 
     // --- Image size/resize errors (thrown before API call during validation) ---
-    // In CC these are `instanceof ImageSizeError || instanceof ImageResizeError`.
-    // Since we don't have those error types yet, callers should convert them to
-    // ApiErrorInfo::Other with an identifying message before calling this fn.
-    // TODO(port): Add ImageSizeError / ImageResizeError variants to ApiErrorInfo
-    // once utils/imageResizer.rs and utils/imageValidation.rs are ported.
+    if let ApiErrorInfo::Image(_) = error {
+        return create_assistant_api_error_message(get_image_too_large_error_message(), None, None);
+    }
 
     // --- Emergency capacity off switch for Opus PAYG ---
     if msg.contains(CUSTOM_OFF_SWITCH_MESSAGE) {
@@ -772,77 +834,76 @@ pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> Ap
     }
 
     // --- 429 Rate limit ---
-    if let Some(status) = error.status() {
-        if status == 429 {
-            // Maps to CC `errors.ts:463-537`: unified quota headers use the
-            // centralized limits message formatter (including active internal
-            // mocks) before the generic 429/entitlement path.
+    // CC gates the whole block, quota headers and plain 429s alike; a 429
+    // outside it falls through to the branches below like any other error.
+    if error.status() == Some(429)
+        && crate::services::rate_limit_mocking::should_process_rate_limits(
+            crate::utils::auth::is_claude_ai_subscriber(),
+        )
+    {
+        // `error.headers?.get?.(…)` values are tested for truthiness.
+        let has_unified_headers = [
+            "anthropic-ratelimit-unified-representative-claim",
+            "anthropic-ratelimit-unified-overage-status",
+        ]
+        .iter()
+        .any(|name| error.header(name).is_some_and(|value| !value.is_empty()));
+        if has_unified_headers {
             let config = crate::utils::config::load_global_config();
-            let is_subscriber = crate::utils::auth::is_claude_ai_subscriber();
-            if crate::services::rate_limit_mocking::should_process_rate_limits(is_subscriber) {
-                let has_unified_headers = error
-                    .header("anthropic-ratelimit-unified-representative-claim")
-                    .is_some()
-                    || error
-                        .header("anthropic-ratelimit-unified-overage-status")
-                        .is_some();
-                if has_unified_headers {
-                    let limits = crate::services::claude_ai_limits::limits_from_error_headers(
-                        error.headers().expect("HTTP 429 carries a header map"),
-                    );
-                    let context =
-                        crate::services::rate_limit_messages::RateLimitUiContext::from_global_config(
-                            &config,
-                        );
-                    let content =
-                        crate::services::rate_limit_messages::get_rate_limit_error_message(
-                            &limits, &context,
-                        )
-                        .unwrap_or_else(|| {
-                            crate::utils::messages::NO_RESPONSE_REQUESTED.to_string()
-                        });
-                    return create_assistant_api_error_message(
-                        &content,
-                        Some(SdkAssistantMessageError::RateLimit),
-                        None,
-                    );
-                }
-            }
-
-            // Check for "Extra usage is required for long context"
-            if msg.contains("Extra usage is required for long context") {
-                let hint = if get_is_non_interactive_session() {
-                    "enable extra usage at claude.ai/settings/usage, or use --model to switch to standard context"
-                } else {
-                    "run /extra-usage to enable, or /model to switch to standard context"
-                };
-                return create_assistant_api_error_message(
-                    &format!(
-                        "{API_ERROR_MESSAGE_PREFIX}: Extra usage is required for 1M context \u{00b7} {hint}"
-                    ),
-                    Some(SdkAssistantMessageError::RateLimit),
-                    None,
+            let limits = crate::services::claude_ai_limits::limits_from_error_headers(
+                error.headers().expect("HTTP 429 carries a header map"),
+            );
+            let context =
+                crate::services::rate_limit_messages::RateLimitUiContext::from_global_config(
+                    &config,
                 );
-            }
-
-            // Strip SDK prefix "429 " and try to extract inner message
-            let stripped = msg.strip_prefix("429 ").unwrap_or(msg);
-            let inner_re = Regex::new(r#""message"\s*:\s*"([^"]*)""#).unwrap();
-            let inner_message = inner_re
-                .captures(stripped)
-                .and_then(|c| c.get(1).map(|m| m.as_str().to_string()));
-            let detail = inner_message.as_deref().unwrap_or(stripped);
-            let detail = if detail.is_empty() {
-                "this may be a temporary capacity issue \u{2014} check status.anthropic.com"
-            } else {
-                detail
-            };
+            let content = crate::services::rate_limit_messages::get_rate_limit_error_message(
+                &limits, &context,
+            )
+            .unwrap_or_else(|| crate::utils::messages::NO_RESPONSE_REQUESTED.to_string());
             return create_assistant_api_error_message(
-                &format!("{API_ERROR_MESSAGE_PREFIX}: Request rejected (429) \u{00b7} {detail}"),
+                &content,
                 Some(SdkAssistantMessageError::RateLimit),
                 None,
             );
         }
+
+        // Check for "Extra usage is required for long context"
+        if msg.contains("Extra usage is required for long context") {
+            let hint = if get_is_non_interactive_session() {
+                "enable extra usage at claude.ai/settings/usage, or use --model to switch to standard context"
+            } else {
+                "run /extra-usage to enable, or /model to switch to standard context"
+            };
+            return create_assistant_api_error_message(
+                &format!(
+                    "{API_ERROR_MESSAGE_PREFIX}: Extra usage is required for 1M context \u{00b7} {hint}"
+                ),
+                Some(SdkAssistantMessageError::RateLimit),
+                None,
+            );
+        }
+
+        // `error.message.replace(/^429\s+/, '')`, then the body's inner
+        // `"message"`; an empty capture falls back to `stripped` (`||`).
+        let stripped = Regex::new(r"^429\s+").unwrap().replace(msg, "");
+        let inner_message = Regex::new(r#""message"\s*:\s*"([^"]*)""#)
+            .unwrap()
+            .captures(&stripped)
+            .and_then(|captures| captures.get(1))
+            .map(|inner| inner.as_str())
+            .filter(|inner| !inner.is_empty());
+        let detail = inner_message.unwrap_or(&stripped);
+        let detail = if detail.is_empty() {
+            "this may be a temporary capacity issue \u{2014} check status.anthropic.com"
+        } else {
+            detail
+        };
+        return create_assistant_api_error_message(
+            &format!("{API_ERROR_MESSAGE_PREFIX}: Request rejected (429) \u{00b7} {detail}"),
+            Some(SdkAssistantMessageError::RateLimit),
+            None,
+        );
     }
 
     // --- Prompt too long (Vertex 413, direct API 400) ---
@@ -910,10 +971,21 @@ pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> Ap
         );
     }
 
-    // --- AFK mode beta header rejection ---
-    // TODO(port): Wire AFK_MODE_BETA_HEADER from constants/betas.rs once ported.
-    // CC services/api/errors.ts:644-655 — skipped for now (AFK_MODE_BETA_HEADER
-    // is '' in non-TRANSCRIPT_CLASSIFIER builds).
+    // --- AFK mode beta header rejection (plan does not include auto mode) ---
+    // CC's `AFK_MODE_BETA_HEADER &&` guard is the feature switch here; see
+    // the constant's doc.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+    ) && error.status() == Some(400)
+        && msg.contains(crate::constants::betas::AFK_MODE_BETA_HEADER)
+        && msg.contains("anthropic-beta")
+    {
+        return create_assistant_api_error_message(
+            "Auto mode is unavailable for your plan",
+            Some(SdkAssistantMessageError::InvalidRequest),
+            None,
+        );
+    }
 
     // --- Request too large (413) ---
     if error.status() == Some(413) {
@@ -929,6 +1001,23 @@ pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> Ap
         && msg.contains("`tool_use` ids were found without `tool_result` blocks immediately after")
     {
         // Analytics logging omitted (logToolUseToolResultMismatch)
+        if crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Api,
+        ) {
+            let base_message = format!(
+                "API Error: 400 {msg}\n\nRun /share and post the JSON file to {FEEDBACK_CHANNEL}."
+            );
+            let rewind_instruction = if get_is_non_interactive_session() {
+                ""
+            } else {
+                " Then, use /rewind to recover the conversation."
+            };
+            return create_assistant_api_error_message(
+                &format!("{base_message}{rewind_instruction}"),
+                Some(SdkAssistantMessageError::InvalidRequest),
+                None,
+            );
+        }
         let base_message = "API Error: 400 due to tool use concurrency issues.";
         let rewind_instruction = if get_is_non_interactive_session() {
             ""
@@ -963,16 +1052,45 @@ pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> Ap
     }
 
     // --- Invalid model name for subscription users trying Opus ---
-    // TODO(port): Wire isClaudeAISubscriber() and isNonCustomOpusModel()
-    // from utils/auth.rs and utils/model/model.rs once ported.
-    // CC services/api/errors.ts:736-748 — stubbed.
-    if error.status() == Some(400) && msg_lower.contains("invalid model name") {
-        // Generic invalid model message (CC has subscriber-specific and ant-specific
-        // branches that require auth state we don't have yet)
+    if crate::utils::auth::is_claude_ai_subscriber()
+        && error.status() == Some(400)
+        && msg_lower.contains("invalid model name")
+        && (crate::utils::model::model::is_non_custom_opus_model(model) || model == "opus")
+    {
         return create_assistant_api_error_message(
-            &format!(
-                "{API_ERROR_MESSAGE_PREFIX}: Invalid model name ({model}). Run /model to pick a different model."
+            "Claude Opus is not available with the Claude Pro plan. If you have updated your subscription plan recently, run /logout and /login for the plan to take effect.",
+            Some(SdkAssistantMessageError::InvalidRequest),
+            None,
+        );
+    }
+
+    // --- Invalid model name for internal users ---
+    // The internal default may be a custom model an org has not been gated
+    // into. Neither branch matching falls through to the generic message.
+    if crate::utils::build_profile::has_internal_capability(
+        crate::utils::build_profile::InternalCapability::Api,
+    ) && crate::utils::process_env::var("ANTHROPIC_MODEL")
+        .truthy()
+        .is_none()
+        && msg_lower.contains("invalid model name")
+    {
+        let org_id = crate::utils::auth::get_oauth_account_info()
+            .and_then(|account| account.organization_uuid)
+            .filter(|org_id| !org_id.is_empty());
+        let base_msg = format!(
+            "[ANT-ONLY] Your org isn't gated into the `{model}` model. Either run `claude` with `ANTHROPIC_MODEL={}`",
+            crate::utils::model::model::get_default_main_loop_model_setting()
+        );
+        let content = match org_id {
+            Some(org_id) => format!(
+                "{base_msg} or share your orgId ({org_id}) in {FEEDBACK_CHANNEL} for help getting access."
             ),
+            None => {
+                format!("{base_msg} or reach out in {FEEDBACK_CHANNEL} for help getting access.")
+            }
+        };
+        return create_assistant_api_error_message(
+            &content,
             Some(SdkAssistantMessageError::InvalidRequest),
             None,
         );
@@ -988,15 +1106,30 @@ pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> Ap
     }
 
     // --- Organization disabled (400) ---
+    // Only the env-var case: an apiKeyHelper or /login-managed key means the
+    // active auth's org is genuinely disabled, so it falls through. The
+    // source alone conflates the env var with FD-passed keys, and CCR keeps
+    // OAuth active despite the env var, hence all three guards.
     if error.status() == Some(400) && msg_lower.contains("organization has been disabled") {
-        // TODO(port): Wire getAnthropicApiKeyWithSource(), isClaudeAISubscriber(),
-        // getClaudeAIOAuthTokens() from utils/auth.rs.
-        // For now, emit the generic env-key message.
-        return create_assistant_api_error_message(
-            ORG_DISABLED_ERROR_MESSAGE_ENV_KEY,
-            Some(SdkAssistantMessageError::InvalidRequest),
-            None,
-        );
+        if api_key_source() == crate::utils::auth::ApiKeySource::AnthropicApiKey
+            && crate::utils::process_env::var("ANTHROPIC_API_KEY")
+                .truthy()
+                .is_some()
+            && !crate::utils::auth::is_claude_ai_subscriber()
+        {
+            let has_stored_oauth = crate::utils::auth::get_claude_ai_oauth_tokens().is_some();
+            // `invalid_request`, not `authentication_failed`: login cannot fix
+            // a configured env var that keeps overriding OAuth.
+            return create_assistant_api_error_message(
+                if has_stored_oauth {
+                    ORG_DISABLED_ERROR_MESSAGE_ENV_KEY_WITH_OAUTH
+                } else {
+                    ORG_DISABLED_ERROR_MESSAGE_ENV_KEY
+                },
+                Some(SdkAssistantMessageError::InvalidRequest),
+                None,
+            );
+        }
     }
 
     // --- x-api-key authentication errors ---
@@ -1008,10 +1141,17 @@ pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> Ap
                 None,
             );
         }
-        // TODO(port): Wire getAnthropicApiKeyWithSource() to distinguish
-        // external vs internal key sources.
+        let is_external_source = matches!(
+            api_key_source(),
+            crate::utils::auth::ApiKeySource::AnthropicApiKey
+                | crate::utils::auth::ApiKeySource::ApiKeyHelper
+        );
         return create_assistant_api_error_message(
-            INVALID_API_KEY_ERROR_MESSAGE,
+            if is_external_source {
+                INVALID_API_KEY_ERROR_MESSAGE_EXTERNAL
+            } else {
+                INVALID_API_KEY_ERROR_MESSAGE
+            },
             Some(SdkAssistantMessageError::AuthenticationFailed),
             None,
         );
@@ -1068,11 +1208,16 @@ pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> Ap
         } else {
             "/model"
         };
-        // TODO(port): Wire get3PModelFallbackSuggestion from CC errors.ts:940-959
-        return create_assistant_api_error_message(
-            &format!(
+        let content = match get_3p_model_fallback_suggestion(model) {
+            Some(fallback_suggestion) => format!(
+                "{API_ERROR_MESSAGE_PREFIX} ({model}): {msg}. Try {switch_cmd} to switch to {fallback_suggestion}."
+            ),
+            None => format!(
                 "{API_ERROR_MESSAGE_PREFIX} ({model}): {msg}. Run {switch_cmd} to pick a different model."
             ),
+        };
+        return create_assistant_api_error_message(
+            &content,
             Some(SdkAssistantMessageError::InvalidRequest),
             None,
         );
@@ -1085,33 +1230,75 @@ pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> Ap
         } else {
             "/model"
         };
-        // TODO(port): Wire get3PModelFallbackSuggestion + getAPIProvider
-        return create_assistant_api_error_message(
-            &format!(
+        let content = match get_3p_model_fallback_suggestion(model) {
+            Some(fallback_suggestion) => format!(
+                "The model {model} is not available on your {} deployment. Try {switch_cmd} to switch to {fallback_suggestion}, or ask your admin to enable this model.",
+                crate::utils::model::providers::get_api_provider().as_str()
+            ),
+            None => format!(
                 "There's an issue with the selected model ({model}). It may not exist or you may not have access to it. Run {switch_cmd} to pick a different model."
             ),
+        };
+        return create_assistant_api_error_message(
+            &content,
             Some(SdkAssistantMessageError::InvalidRequest),
             None,
         );
     }
 
     // --- Connection errors (non-timeout) ---
-    if let ApiErrorInfo::Connection { message, .. } = error {
-        // TODO(port): Wire formatAPIError from services/api/errorUtils.rs
+    if let ApiErrorInfo::Connection { .. } = error {
         return create_assistant_api_error_message(
-            &format!("{API_ERROR_MESSAGE_PREFIX}: {message}"),
+            &format!(
+                "{API_ERROR_MESSAGE_PREFIX}: {}",
+                crate::services::api::error_utils::format_api_error(error)
+            ),
             Some(SdkAssistantMessageError::Unknown),
             None,
         );
     }
 
-    // --- Generic error fallback ---
-    let content = if msg.is_empty() {
-        API_ERROR_MESSAGE_PREFIX.to_string()
-    } else {
-        format!("{API_ERROR_MESSAGE_PREFIX}: {msg}")
-    };
-    create_assistant_api_error_message(&content, Some(SdkAssistantMessageError::Unknown), None)
+    create_assistant_api_error_message(
+        &format!("{API_ERROR_MESSAGE_PREFIX}: {msg}"),
+        Some(SdkAssistantMessageError::Unknown),
+        None,
+    )
+}
+
+/// `getAnthropicApiKeyWithSource().source`, the only part the org-disabled
+/// and x-api-key branches read. CC's default call only reads the apiKeyHelper
+/// cache (`auth.ts:320-336`); the Rust default runs the helper on a cold
+/// cache, so skip the key here — the source is the same either way.
+fn api_key_source() -> crate::utils::auth::ApiKeySource {
+    crate::utils::auth::get_anthropic_api_key_with_source(
+        crate::utils::auth::GetAnthropicApiKeyOptions {
+            skip_retrieving_key_from_api_key_helper: true,
+        },
+    )
+    .source
+}
+
+/// For 3P users, suggest a fallback model when the selected model is
+/// unavailable.
+///
+/// Maps to: CC services/api/errors.ts:940-959
+fn get_3p_model_fallback_suggestion(model: &str) -> Option<String> {
+    if crate::utils::model::providers::get_api_provider()
+        == crate::utils::model::providers::ApiProvider::FirstParty
+    {
+        return None;
+    }
+    let m = model.to_lowercase();
+    if m.contains("opus-4-6") || m.contains("opus_4_6") {
+        return Some(crate::utils::model::model_strings::get_model_strings().opus41);
+    }
+    if m.contains("sonnet-4-6") || m.contains("sonnet_4_6") {
+        return Some(crate::utils::model::model_strings::get_model_strings().sonnet45);
+    }
+    if m.contains("sonnet-4-5") || m.contains("sonnet_4_5") {
+        return Some(crate::utils::model::model_strings::get_model_strings().sonnet40);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,7 +1347,6 @@ pub fn get_error_message_if_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "anthropic_internal")]
     use crate::utils::test_env::TEST_ENV_LOCK;
     use std::collections::HashMap;
 
@@ -1475,17 +1661,390 @@ mod tests {
         assert!(msg.error_details.is_some());
     }
 
-    #[test]
-    fn get_assistant_message_from_error_429() {
-        let err = ApiErrorInfo::Http {
-            status: 429,
-            message: "rate limited".to_string(),
+    fn http(status: u16, message: &str) -> ApiErrorInfo {
+        ApiErrorInfo::Http {
+            status,
+            message: message.to_string(),
             headers: HashMap::new(),
             body: None,
+        }
+    }
+
+    fn text(msg: &ApiAssistantMessage) -> &str {
+        &msg.content[0].text
+    }
+
+    fn switch_cmd() -> &'static str {
+        if get_is_non_interactive_session() {
+            "--model"
+        } else {
+            "/model"
+        }
+    }
+
+    /// The logged-out pay-as-you-go state, established rather than inherited
+    /// (the recipes' config home carries a mock subscriber): no stored
+    /// credentials, no key or OAuth variables, first-party provider.
+    fn signed_out_env() -> (
+        crate::utils::test_env::IsolatedModelOptions,
+        Vec<crate::utils::test_env::EnvVarGuard>,
+    ) {
+        use crate::utils::test_env::EnvVarGuard;
+        (
+            crate::utils::test_env::IsolatedModelOptions::new(serde_json::json!({})),
+            vec![
+                EnvVarGuard::unset("ANTHROPIC_API_KEY"),
+                EnvVarGuard::unset("ANTHROPIC_AUTH_TOKEN"),
+                EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+                EnvVarGuard::unset("CLAUDE_CODE_REMOTE"),
+                EnvVarGuard::unset("CLAUDE_CODE_ENTRYPOINT"),
+                EnvVarGuard::unset("CI"),
+            ],
+        )
+    }
+
+    /// CC `errors.ts:465-469` gates the whole 429 block on
+    /// `shouldProcessRateLimits(isClaudeAISubscriber())`; outside it a 429 is
+    /// any other error.
+    #[test]
+    fn a_429_outside_the_rate_limit_gate_falls_through_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = signed_out_env();
+        let raw =
+            r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+        let msg = get_assistant_message_from_error(&http(429, raw), "claude-sonnet-4-6");
+        assert_eq!(text(&msg), format!("API Error: {raw}"));
+        assert_eq!(msg.error, Some(SdkAssistantMessageError::Unknown));
+    }
+
+    /// CC `errors.ts:549-558`: `replace(/^429\s+/, '')`, the inner
+    /// `"message"`, and `||` fallbacks for an empty capture and an empty rest.
+    #[test]
+    fn a_subscriber_429_without_quota_headers_reports_what_the_api_said_like_official() {
+        use crate::utils::test_env::EnvVarGuard;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = signed_out_env();
+        let _oauth = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-errors-test");
+        assert!(crate::utils::auth::is_claude_ai_subscriber());
+
+        let inner = get_assistant_message_from_error(
+            &http(429, r#"429  {"error":{"message":"capacity"}}"#),
+            "claude-sonnet-4-6",
+        );
+        assert_eq!(
+            text(&inner),
+            "API Error: Request rejected (429) \u{00b7} capacity"
+        );
+        assert_eq!(inner.error, Some(SdkAssistantMessageError::RateLimit));
+
+        // Two spaces: `\s+` takes both, a single-space strip would not.
+        let empty_capture = get_assistant_message_from_error(
+            &http(429, r#"429  {"message":""}"#),
+            "claude-sonnet-4-6",
+        );
+        assert_eq!(
+            text(&empty_capture),
+            r#"API Error: Request rejected (429) · {"message":""}"#
+        );
+
+        let empty = get_assistant_message_from_error(&http(429, "429 "), "claude-sonnet-4-6");
+        assert_eq!(
+            text(&empty),
+            "API Error: Request rejected (429) \u{00b7} this may be a temporary capacity issue \u{2014} check status.anthropic.com"
+        );
+    }
+
+    #[test]
+    fn image_preparation_errors_read_as_too_large_without_a_category_like_official() {
+        let msg = get_assistant_message_from_error(
+            &ApiErrorInfo::Image("Unable to resize image".to_string()),
+            "claude-sonnet-4-6",
+        );
+        assert_eq!(text(&msg), get_image_too_large_error_message());
+        assert_eq!(msg.error, None);
+        assert_eq!(msg.error_details, None);
+    }
+
+    #[test]
+    fn a_rejected_afk_beta_header_reads_as_auto_mode_unavailable_like_official() {
+        let msg = get_assistant_message_from_error(
+            &http(
+                400,
+                "400 Unexpected value(s) `afk-mode-2026-01-31` for the `anthropic-beta` header",
+            ),
+            "claude-sonnet-4-6",
+        );
+        assert_eq!(text(&msg), "Auto mode is unavailable for your plan");
+        assert_eq!(msg.error, Some(SdkAssistantMessageError::InvalidRequest));
+    }
+
+    /// CC `errors.ts:666-705`: the internal build shows the raw API text and
+    /// the feedback channel.
+    #[test]
+    fn tool_use_mismatch_copy_follows_the_build_audience_like_official() {
+        let raw = "400 messages.3: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_01";
+        let msg = get_assistant_message_from_error(&http(400, raw), "claude-sonnet-4-6");
+        let rewind = !get_is_non_interactive_session();
+        let expected = if crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Api,
+        ) {
+            format!(
+                "API Error: 400 {raw}\n\nRun /share and post the JSON file to https://github.com/anthropics/claude-code/issues.{}",
+                if rewind {
+                    " Then, use /rewind to recover the conversation."
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!(
+                "API Error: 400 due to tool use concurrency issues.{}",
+                if rewind {
+                    " Run /rewind to recover the conversation."
+                } else {
+                    ""
+                }
+            )
         };
-        let msg = get_assistant_message_from_error(&err, "claude-sonnet-4-20250514");
-        assert!(msg.is_api_error_message);
-        assert!(msg.content[0].text.contains("429"));
+        assert_eq!(text(&msg), expected);
+        assert_eq!(msg.error, Some(SdkAssistantMessageError::InvalidRequest));
+    }
+
+    /// CC `errors.ts:735-771`. CC has no generic invalid-model copy: neither
+    /// branch matching gets the generic `API Error: …`.
+    #[test]
+    fn invalid_model_name_branches_follow_auth_and_audience_like_official() {
+        use crate::utils::test_env::EnvVarGuard;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = signed_out_env();
+        let raw = "400 invalid model name";
+        let internal = crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Api,
+        );
+        let generic = format!("API Error: {raw}");
+        let gated = |model: &str, org: &str| {
+            format!(
+                "[ANT-ONLY] Your org isn't gated into the `{model}` model. Either run `claude` with `ANTHROPIC_MODEL={}` {org} {FEEDBACK_CHANNEL} for help getting access.",
+                crate::utils::model::model::get_default_main_loop_model_setting()
+            )
+        };
+        let not_subscribed = |model: &str| {
+            if internal {
+                gated(model, "or reach out in")
+            } else {
+                generic.clone()
+            }
+        };
+
+        {
+            let _model = EnvVarGuard::set("ANTHROPIC_MODEL", "claude-sonnet-4-6");
+            let msg = get_assistant_message_from_error(&http(400, raw), "claude-x");
+            assert_eq!(text(&msg), generic);
+            assert_eq!(msg.error, Some(SdkAssistantMessageError::Unknown));
+        }
+
+        let msg = get_assistant_message_from_error(&http(400, raw), "claude-x");
+        assert_eq!(text(&msg), not_subscribed("claude-x"));
+        if internal {
+            assert_eq!(msg.error, Some(SdkAssistantMessageError::InvalidRequest));
+            // `getOauthAccountInfo()?.organizationUuid`, truthy.
+            let mut config = crate::utils::config::GlobalConfig::default();
+            config.oauth_account = Some(
+                serde_json::from_value(serde_json::json!({"organizationUuid": "org-errors-test"}))
+                    .unwrap(),
+            );
+            crate::utils::config::set_test_global_config(Some(config));
+            let msg = get_assistant_message_from_error(&http(400, raw), "claude-x");
+            assert_eq!(
+                text(&msg),
+                gated("claude-x", "or share your orgId (org-errors-test) in")
+            );
+            crate::utils::config::set_test_global_config(Some(Default::default()));
+        }
+
+        let _oauth = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-errors-test");
+        assert!(crate::utils::auth::is_claude_ai_subscriber());
+        let strings = crate::utils::model::model_strings::get_model_strings();
+        for model in ["opus", strings.opus46.as_str(), strings.opus40.as_str()] {
+            let msg = get_assistant_message_from_error(&http(400, raw), model);
+            assert_eq!(
+                text(&msg),
+                "Claude Opus is not available with the Claude Pro plan. If you have updated your subscription plan recently, run /logout and /login for the plan to take effect.",
+                "{model}"
+            );
+        }
+        // `isNonCustomOpusModel` is strict equality: `[1m]` and non-Opus
+        // models fall through.
+        let suffixed = format!("{}[1m]", strings.opus46);
+        for model in [suffixed.as_str(), strings.sonnet45.as_str()] {
+            let msg = get_assistant_message_from_error(&http(400, raw), model);
+            let expected = if internal {
+                gated(model, "or reach out in")
+            } else {
+                generic.clone()
+            };
+            assert_eq!(text(&msg), expected, "{model}");
+        }
+    }
+
+    /// CC `errors.ts:781-811`: only an `ANTHROPIC_API_KEY` that is set, on the
+    /// wire, and not overridden by a subscription is blamed; any other source
+    /// falls through.
+    #[test]
+    fn org_disabled_blames_only_the_env_key_like_official() {
+        use crate::utils::test_env::EnvVarGuard;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (isolated, _env) = signed_out_env();
+        let raw = "400 This organization has been disabled.";
+        let generic = format!("API Error: {raw}");
+        let message = || {
+            let msg = get_assistant_message_from_error(&http(400, raw), "claude-sonnet-4-6");
+            (text(&msg).to_string(), msg.error)
+        };
+
+        assert_eq!(message().0, generic);
+
+        // An apiKeyHelper key is the active auth: nothing dormant to blame.
+        isolated.write_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
+        assert_eq!(message().0, generic);
+        isolated.write_settings("{}");
+
+        let _ci = EnvVarGuard::set("CI", "1");
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-errors-test");
+        assert_eq!(
+            message(),
+            (
+                ORG_DISABLED_ERROR_MESSAGE_ENV_KEY.to_string(),
+                Some(SdkAssistantMessageError::InvalidRequest)
+            )
+        );
+
+        let _oauth = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-errors-test");
+        assert_eq!(message().0, ORG_DISABLED_ERROR_MESSAGE_ENV_KEY_WITH_OAUTH);
+
+        // A managed OAuth context keeps the subscription active despite the
+        // env key, so `!isClaudeAISubscriber()` fails.
+        let _desktop = EnvVarGuard::set("CLAUDE_CODE_ENTRYPOINT", "claude-desktop");
+        assert!(crate::utils::auth::is_claude_ai_subscriber());
+        assert_eq!(message().0, generic);
+    }
+
+    /// CC `errors.ts:813-837`.
+    #[test]
+    fn an_external_key_rejected_by_x_api_key_says_so_like_official() {
+        use crate::utils::test_env::EnvVarGuard;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (isolated, _env) = signed_out_env();
+        let raw = "401 invalid x-api-key";
+        let message = || {
+            let msg = get_assistant_message_from_error(&http(401, raw), "claude-sonnet-4-6");
+            assert_eq!(
+                msg.error,
+                Some(SdkAssistantMessageError::AuthenticationFailed)
+            );
+            text(&msg).to_string()
+        };
+
+        assert_eq!(message(), INVALID_API_KEY_ERROR_MESSAGE);
+
+        isolated.write_settings(r#"{"apiKeyHelper":"echo helper-key"}"#);
+        assert_eq!(message(), INVALID_API_KEY_ERROR_MESSAGE_EXTERNAL);
+        isolated.write_settings("{}");
+
+        // Outside CI an unapproved env key is not used; CI takes it as is.
+        let _ci = EnvVarGuard::set("CI", "1");
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-errors-test");
+        assert_eq!(message(), INVALID_API_KEY_ERROR_MESSAGE_EXTERNAL);
+
+        let _ccr = EnvVarGuard::set("CLAUDE_CODE_REMOTE", "1");
+        assert_eq!(message(), CCR_AUTH_ERROR_MESSAGE);
+    }
+
+    /// CC `errors.ts:884-914` + `get3PModelFallbackSuggestion` (`:940-959`).
+    #[test]
+    fn third_party_model_errors_suggest_the_previous_model_like_official() {
+        use crate::utils::test_env::EnvVarGuard;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = signed_out_env();
+
+        let msg = get_assistant_message_from_error(&http(404, "404 not found"), "claude-opus-4-6");
+        assert_eq!(
+            text(&msg),
+            format!(
+                "There's an issue with the selected model (claude-opus-4-6). It may not exist or you may not have access to it. Run {} to pick a different model.",
+                switch_cmd()
+            )
+        );
+
+        let _bedrock = EnvVarGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
+        let strings = crate::utils::model::model_strings::get_model_strings();
+        let model = "us.anthropic.claude-opus-4-6-v1";
+        let msg = get_assistant_message_from_error(&http(404, "404 not found"), model);
+        assert_eq!(
+            text(&msg),
+            format!(
+                "The model {model} is not available on your bedrock deployment. Try {} to switch to {}, or ask your admin to enable this model.",
+                switch_cmd(),
+                strings.opus41
+            )
+        );
+
+        let raw = "403 You don't have access to the model with the specified model ID.";
+        let model = "us.anthropic.claude-sonnet-4-5-v1";
+        let msg = get_assistant_message_from_error(&http(403, raw), model);
+        // 401/403 come first in CC's chain too.
+        assert_eq!(
+            msg.error,
+            Some(SdkAssistantMessageError::AuthenticationFailed)
+        );
+        let msg = get_assistant_message_from_error(&ApiErrorInfo::Other(raw.to_string()), model);
+        assert_eq!(
+            text(&msg),
+            format!(
+                "API Error ({model}): {raw}. Try {} to switch to {}.",
+                switch_cmd(),
+                strings.sonnet40
+            )
+        );
+    }
+
+    #[test]
+    fn connection_errors_go_through_format_api_error_like_official() {
+        let msg = get_assistant_message_from_error(
+            &ApiErrorInfo::Connection {
+                message: "Connection error.".to_string(),
+                details: None,
+            },
+            "claude-sonnet-4-6",
+        );
+        assert_eq!(
+            text(&msg),
+            "API Error: Unable to connect to API. Check your internet connection"
+        );
+        assert_eq!(msg.error, Some(SdkAssistantMessageError::Unknown));
+    }
+
+    /// `${API_ERROR_MESSAGE_PREFIX}: ${error.message}` keeps the separator
+    /// for an empty message.
+    #[test]
+    fn an_empty_error_message_keeps_the_separator_like_official() {
+        let msg = get_assistant_message_from_error(
+            &ApiErrorInfo::Other(String::new()),
+            "claude-sonnet-4-6",
+        );
+        assert_eq!(text(&msg), "API Error: ");
     }
 
     #[cfg(feature = "anthropic_internal")]

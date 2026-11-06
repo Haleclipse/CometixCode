@@ -12,6 +12,19 @@ pub enum ApiProvider {
     Foundry,
 }
 
+impl ApiProvider {
+    /// CC's `APIProvider` is the string union itself; this is the value
+    /// `getAPIProvider()` returns.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstParty => "firstParty",
+            Self::Bedrock => "bedrock",
+            Self::Vertex => "vertex",
+            Self::Foundry => "foundry",
+        }
+    }
+}
+
 /// Maps to CC `utils/model/providers.ts` `getAPIProvider()`.
 pub fn get_api_provider() -> ApiProvider {
     let env = crate::utils::process_env::snapshot();
@@ -28,12 +41,7 @@ pub fn get_api_provider() -> ApiProvider {
 
 /// Maps to CC `utils/model/providers.ts` `getAPIProviderForStatsig()`.
 pub fn get_api_provider_for_statsig() -> &'static str {
-    match get_api_provider() {
-        ApiProvider::FirstParty => "firstParty",
-        ApiProvider::Bedrock => "bedrock",
-        ApiProvider::Vertex => "vertex",
-        ApiProvider::Foundry => "foundry",
-    }
+    get_api_provider().as_str()
 }
 
 /// Pure audience/value form of CC `utils/model/providers.ts#isFirstPartyAnthropicBaseUrl`.

@@ -368,17 +368,15 @@ pub fn model_display_string(model: Option<&str>) -> String {
     }
 }
 
-/// Maps to: CC `utils/model/model.ts` `isNonCustomOpusModel(...)`.
+/// Maps to: CC `utils/model/model.ts:40-47` `isNonCustomOpusModel(...)` —
+/// strict equality with the active provider's Opus 4 model strings, so a
+/// suffixed id (`claude-opus-4-6[1m]`) or a custom id does not match.
 pub fn is_non_custom_opus_model(model: &str) -> bool {
-    let model = model.trim().to_ascii_lowercase();
-    if model.is_empty() || model.starts_with("custom-") {
-        return false;
-    }
-
-    // CC compares against provider-specific `getModelStrings().opus*` values.
-    // Cometix does not yet port provider model string profiles, so match the
-    // canonical non-custom Opus 4 family names and provider IDs by substring.
-    model.contains("claude-opus-4")
+    let strings = crate::utils::model::model_strings::get_model_strings();
+    model == strings.opus40
+        || model == strings.opus41
+        || model == strings.opus45
+        || model == strings.opus46
 }
 
 /// Maps to: CC `utils/model/model.ts` `isOpus1mMergeEnabled()` — a zero-argument
@@ -974,10 +972,24 @@ mod tests {
     }
 
     #[test]
-    fn is_non_custom_opus_model_matches_canonical_opus_family() {
-        assert!(is_non_custom_opus_model("claude-opus-4-20250514"));
-        assert!(is_non_custom_opus_model("us.anthropic.claude-opus-4-6-v1"));
-        assert!(!is_non_custom_opus_model("claude-sonnet-4-20250514"));
+    fn is_non_custom_opus_model_matches_the_provider_opus_strings_exactly() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _isolated = crate::utils::test_env::IsolatedModelOptions::new(serde_json::json!({}));
+        let strings = crate::utils::model::model_strings::get_model_strings();
+        for opus in [
+            &strings.opus40,
+            &strings.opus41,
+            &strings.opus45,
+            &strings.opus46,
+        ] {
+            assert!(is_non_custom_opus_model(opus), "{opus}");
+        }
+        assert!(!is_non_custom_opus_model(&strings.sonnet45));
+        assert!(!is_non_custom_opus_model(&format!(
+            "{}[1m]",
+            strings.opus46
+        )));
         assert!(!is_non_custom_opus_model("custom-claude-opus-4"));
+        assert!(!is_non_custom_opus_model("opus"));
     }
 }

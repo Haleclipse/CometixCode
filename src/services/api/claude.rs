@@ -2747,9 +2747,11 @@ fn sdk_output_config_from_options(
     }))
 }
 
+/// Rust-only: CC shows raw error text unredacted. Credential values (and the
+/// variable names) are masked; the text is otherwise left as is, newlines
+/// included, because it becomes CC's `errorDetails` and message text.
 fn sdk_error_message_without_secrets(error: impl std::fmt::Display) -> String {
-    let raw = error.to_string();
-    let mut sanitized = raw.replace('\n', " ");
+    let mut sanitized = error.to_string();
     for key in [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -3232,12 +3234,13 @@ async fn collect_query_model_stream_to_final_assistant(
         return Ok(message);
     }
     if let Some(error) = last_error {
-        let details = error.error_details.unwrap_or(error.api_error);
-        return Err(anyhow::anyhow!(
-            "queryModelWithoutStreaming failed: {} ({})",
-            error.content,
-            details
-        ));
+        return Err(match error.error_details {
+            Some(details) => anyhow::anyhow!(
+                "queryModelWithoutStreaming failed: {} ({details})",
+                error.content
+            ),
+            None => anyhow::anyhow!("queryModelWithoutStreaming failed: {}", error.content),
+        });
     }
     // CC `claude.ts:741-746`: a user abort yields nothing, so an empty
     // stream on an aborted signal is the abort itself.
@@ -3375,7 +3378,7 @@ pub async fn query_model_with_streaming(
 
     let consumer = tx.clone();
     let query_model = async move {
-        let stream = match open_sdk_message_stream_with_retry(
+        let (stream, max_output_tokens) = match open_sdk_message_stream_with_retry(
             &messages,
             &system_prompt,
             &thinking_config,
@@ -3386,7 +3389,7 @@ pub async fn query_model_with_streaming(
         )
         .await
         {
-            Ok(stream) => stream,
+            Ok(opened) => opened,
             // CC `claude.ts:2607-2618`: a 404 at stream creation falls back to
             // non-streaming. Unlike the mid-stream fallback, this branch does
             // not read `disableFallback`.
@@ -3430,8 +3433,14 @@ pub async fn query_model_with_streaming(
             }
         };
 
-        if let Err(error) =
-            drain_sdk_message_stream_to_channel(stream, &tools, &options, tx.clone()).await
+        if let Err(error) = drain_sdk_message_stream_to_channel(
+            stream,
+            &tools,
+            &options,
+            max_output_tokens,
+            tx.clone(),
+        )
+        .await
         {
             // Maps to CC `queryModel` (~2434-2441, ~2794-2798):
             // `streamingError instanceof APIUserAbortError` && `signal.aborted`
@@ -3547,7 +3556,7 @@ async fn yield_error_from_retry(
     }
     let _ = tx
         .send(QueryModelStreamItem::SystemError(
-            system_api_error_message_from_error(error),
+            system_api_error_message_from_error(&error, &options.model),
         ))
         .await;
 }
@@ -3565,7 +3574,10 @@ async fn open_sdk_message_stream_with_retry(
     options: &Options,
     beta_capture: &SdkRequestBetaCapture,
     tx: tokio::sync::mpsc::Sender<QueryModelStreamItem>,
-) -> anyhow::Result<SdkMessageStream> {
+) -> anyhow::Result<(SdkMessageStream, i64)> {
+    // The `i64` is CC's `maxOutputTokens = params.max_tokens` (`claude.ts:
+    // 1800`) for the attempt that opened the stream, retry-context override
+    // included; the drain's max_tokens message reports it.
     // Maps to CC `queryModelWithStreaming(...)` wrapping raw stream creation in
     // `withRetry(...)` with SDK auto-retry disabled. A
     // `FallbackTriggeredError` stays an `Err` here and reaches
@@ -3676,7 +3688,7 @@ async fn open_sdk_message_stream_with_retry(
                         "message_count": params.messages.len(),
                     }),
                 );
-                Ok(stream)
+                Ok((stream, params.max_tokens))
             }
         },
         crate::services::api::with_retry::RetryOptions {
@@ -3799,6 +3811,7 @@ async fn drain_sdk_message_stream_to_channel(
     mut stream: SdkMessageStream,
     tools: &[Tool],
     options: &Options,
+    max_output_tokens: i64,
     tx: tokio::sync::mpsc::Sender<QueryModelStreamItem>,
 ) -> anyhow::Result<()> {
     let mut blocks: HashMap<usize, ActiveClaudeStreamBlock> = HashMap::new();
@@ -4019,9 +4032,6 @@ async fn drain_sdk_message_stream_to_channel(
                     raw_stop_reason,
                     Some(anthropic_sdk::resources::messages::StopReason::MaxTokens)
                 ) {
-                    let max_output_tokens = options
-                        .max_output_tokens_override
-                        .unwrap_or_else(|| get_max_output_tokens_for_model(&options.model));
                     deferred_api_error = Some(max_output_tokens_system_api_error_message(
                         max_output_tokens,
                     ));
@@ -4154,8 +4164,9 @@ async fn drain_sdk_message_stream_to_channel(
         }),
     );
     if assistant_stop_reason == Some(crate::types::message::StopReason::Refusal) {
-        let model = assistant_model.as_deref().unwrap_or(&options.model);
-        if let Some(error) = refusal_system_api_error_message(model) {
+        // CC `claude.ts:2258-2261` passes `options.model`, not the model the
+        // response reports.
+        if let Some(error) = refusal_system_api_error_message(&options.model) {
             if tx
                 .send(QueryModelStreamItem::SystemError(error))
                 .await
@@ -4172,17 +4183,19 @@ async fn drain_sdk_message_stream_to_channel(
     Ok(())
 }
 
-fn max_output_tokens_system_api_error_message(max_output_tokens: u32) -> SystemApiErrorMessage {
+/// Maps to: CC `claude.ts:2270-2276` — `apiError` and `error` both
+/// `'max_output_tokens'`, no `errorDetails`.
+fn max_output_tokens_system_api_error_message(max_output_tokens: i64) -> SystemApiErrorMessage {
     let content = format!(
         "{}: Claude's response exceeded the {} output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.",
         crate::services::api::errors::API_ERROR_MESSAGE_PREFIX,
         max_output_tokens,
     );
     SystemApiErrorMessage {
-        content: content.clone(),
+        content,
         api_error: "max_output_tokens".to_string(),
         error: "max_output_tokens".to_string(),
-        error_details: Some(content),
+        error_details: None,
     }
 }
 
@@ -4197,15 +4210,14 @@ fn refusal_system_api_error_message(model: &str) -> Option<SystemApiErrorMessage
         .map(|block| block.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let error = api_message
-        .error
-        .map(|error| error.as_str().to_string())
-        .unwrap_or_else(|| "invalid_request".to_string());
     Some(SystemApiErrorMessage {
-        content: content.clone(),
-        api_error: content,
-        error,
-        error_details: None,
+        content,
+        api_error: String::new(),
+        error: api_message
+            .error
+            .map(|error| error.as_str().to_string())
+            .unwrap_or_default(),
+        error_details: api_message.error_details,
     })
 }
 
@@ -4462,13 +4474,82 @@ fn model_fallback_stream_item_from_error(error: &anyhow::Error) -> Option<QueryM
     })
 }
 
-fn system_api_error_message_from_error(error: anyhow::Error) -> SystemApiErrorMessage {
-    let message = sdk_error_message_without_secrets(&error);
+/// Maps to: CC `claude.ts:2756-2760` + `:2801-2804` — unwrap a
+/// `CannotRetryError` to its `originalError` and `retryContext.model`, then
+/// `getAssistantMessageFromError(error, errorModel)`.
+///
+/// The raw error text goes through [`sdk_error_message_without_secrets`]
+/// before the message is built, so CC's own copy (`Your ANTHROPIC_API_KEY
+/// belongs to …`, the internal tool_use text's blank line) comes through
+/// intact.
+fn system_api_error_message_from_error(
+    error: &anyhow::Error,
+    model: &str,
+) -> SystemApiErrorMessage {
+    let (error_info, error_model) =
+        match error.downcast_ref::<crate::services::api::with_retry::CannotRetryError>() {
+            Some(cannot_retry) => (
+                cannot_retry.original_error.api_error_info(),
+                cannot_retry.retry_context.model.as_str(),
+            ),
+            None => (
+                crate::services::api::errors::ApiErrorInfo::from_error(error),
+                model,
+            ),
+        };
+    let message = crate::services::api::errors::get_assistant_message_from_error(
+        &api_error_info_without_secrets(error_info),
+        error_model,
+    );
     SystemApiErrorMessage {
-        content: message.clone(),
-        api_error: message.clone(),
-        error: message.clone(),
-        error_details: Some(message),
+        content: message
+            .content
+            .iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        api_error: String::new(),
+        error: message
+            .error
+            .map(|error| error.as_str().to_string())
+            .unwrap_or_default(),
+        error_details: message.error_details,
+    }
+}
+
+fn api_error_info_without_secrets(
+    error: crate::services::api::errors::ApiErrorInfo,
+) -> crate::services::api::errors::ApiErrorInfo {
+    use crate::services::api::errors::ApiErrorInfo;
+    match error {
+        ApiErrorInfo::Http {
+            status,
+            message,
+            headers,
+            body,
+        } => ApiErrorInfo::Http {
+            status,
+            message: sdk_error_message_without_secrets(message),
+            headers,
+            body,
+        },
+        ApiErrorInfo::Connection { message, details } => ApiErrorInfo::Connection {
+            message: sdk_error_message_without_secrets(message),
+            details,
+        },
+        ApiErrorInfo::ConnectionTimeout { message } => ApiErrorInfo::ConnectionTimeout {
+            message: sdk_error_message_without_secrets(message),
+        },
+        ApiErrorInfo::Aborted { message } => ApiErrorInfo::Aborted {
+            message: sdk_error_message_without_secrets(message),
+        },
+        ApiErrorInfo::Sdk(message) => ApiErrorInfo::Sdk(sdk_error_message_without_secrets(message)),
+        ApiErrorInfo::Image(message) => {
+            ApiErrorInfo::Image(sdk_error_message_without_secrets(message))
+        }
+        ApiErrorInfo::Other(message) => {
+            ApiErrorInfo::Other(sdk_error_message_without_secrets(message))
+        }
     }
 }
 
@@ -4760,12 +4841,21 @@ fn sdk_api_error_to_retryable(
     // status, headers, and body for retry predicates such as 529 fallback and
     // context-overflow max-token reduction.
     match error {
-        anthropic_sdk::ApiError::Connection { message, .. }
-        | anthropic_sdk::ApiError::ConnectionTimeout { message } => {
+        anthropic_sdk::ApiError::Connection { message, .. } => {
             crate::services::api::with_retry::RetryableError::Connection(
                 crate::services::api::with_retry::ConnectionError {
                     message,
                     code: None,
+                    timeout: false,
+                },
+            )
+        }
+        anthropic_sdk::ApiError::ConnectionTimeout { message } => {
+            crate::services::api::with_retry::RetryableError::Connection(
+                crate::services::api::with_retry::ConnectionError {
+                    message,
+                    code: None,
+                    timeout: true,
                 },
             )
         }
@@ -8135,7 +8225,7 @@ mod tests {
         );
         assert_eq!(error.api_error, "max_output_tokens");
         assert_eq!(error.error, "max_output_tokens");
-        assert_eq!(error.error_details.as_deref(), Some(error.content.as_str()));
+        assert_eq!(error.error_details, None);
     }
 
     #[test]
@@ -8145,7 +8235,122 @@ mod tests {
 
         assert!(error.content.contains("Claude Code is unable to respond"));
         assert_eq!(error.error, "invalid_request");
+        assert_eq!(error.api_error, "");
         assert!(error.content.contains("/model claude-sonnet-4-20250514"));
+    }
+
+    fn cannot_retry(
+        original_error: crate::services::api::with_retry::RetryableError,
+        model: &str,
+    ) -> anyhow::Error {
+        anyhow::Error::new(crate::services::api::with_retry::CannotRetryError {
+            original_error,
+            retry_context: crate::services::api::with_retry::RetryContext {
+                max_tokens_override: None,
+                model: model.to_string(),
+                thinking_config: crate::utils::thinking::ThinkingConfig::Disabled,
+                fast_mode: None,
+            },
+        })
+    }
+
+    /// CC `claude.ts:2756-2760`: the message is built from the
+    /// `originalError` and the model the last attempt used, not
+    /// `options.model`.
+    #[test]
+    fn a_cannot_retry_error_is_described_with_its_retry_model_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _bedrock = EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK");
+        let _vertex = EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX");
+        let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
+        let error = cannot_retry(
+            crate::services::api::with_retry::RetryableError::Api(
+                crate::services::api::with_retry::ApiError {
+                    status: Some(404),
+                    message: "404 model not found".to_string(),
+                    headers: Default::default(),
+                    body: None,
+                },
+            ),
+            "claude-retry-model",
+        );
+
+        let message = system_api_error_message_from_error(&error, "claude-options-model");
+
+        assert!(
+            message
+                .content
+                .starts_with("There's an issue with the selected model (claude-retry-model)."),
+            "{}",
+            message.content
+        );
+        assert_eq!(message.error, "invalid_request");
+        assert_eq!(message.api_error, "");
+        assert_eq!(message.error_details, None);
+    }
+
+    /// CC tests `instanceof APIConnectionTimeoutError` first; the SDK's
+    /// timeout text (`Request timed out.`) has no `timeout` in it, so only
+    /// the class keeps it off the connection branch.
+    #[test]
+    fn a_timeout_that_ran_out_of_retries_reads_as_a_timeout_like_official() {
+        let error = cannot_retry(
+            sdk_api_error_to_retryable(anthropic_sdk::ApiError::ConnectionTimeout {
+                message: "Request timed out.".to_string(),
+            }),
+            "claude-sonnet-4-20250514",
+        );
+
+        let message = system_api_error_message_from_error(&error, "claude-sonnet-4-20250514");
+
+        assert_eq!(
+            message.content,
+            crate::services::api::errors::API_TIMEOUT_ERROR_MESSAGE
+        );
+        assert_eq!(message.error, "unknown");
+    }
+
+    /// Secrets are redacted from the raw error text only: CC's own copy
+    /// names `ANTHROPIC_API_KEY` and must reach the user unchanged.
+    #[test]
+    fn redaction_touches_the_raw_error_and_leaves_the_official_copy_alone() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Not the recipes' mock subscriber, and no managed OAuth context: the
+        // env key is what is on the wire.
+        let _isolated = crate::utils::test_env::IsolatedModelOptions::new(serde_json::json!({}));
+        let _remote = EnvVarGuard::unset("CLAUDE_CODE_REMOTE");
+        let _entrypoint = EnvVarGuard::unset("CLAUDE_CODE_ENTRYPOINT");
+        let _ci = EnvVarGuard::set("CI", "1");
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-secret");
+        let _oauth = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "oauth-test-token");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+
+        // Newlines survive: the text becomes CC's message and `errorDetails`.
+        let leaked = anyhow::anyhow!("upstream echoed\nsk-ant-test-secret");
+        let message = system_api_error_message_from_error(&leaked, "claude-sonnet-4-20250514");
+        assert_eq!(message.content, "API Error: upstream echoed\n<redacted>");
+
+        let disabled = cannot_retry(
+            crate::services::api::with_retry::RetryableError::Api(
+                crate::services::api::with_retry::ApiError {
+                    status: Some(400),
+                    message: "400 This organization has been disabled.".to_string(),
+                    headers: Default::default(),
+                    body: None,
+                },
+            ),
+            "claude-sonnet-4-20250514",
+        );
+        let message = system_api_error_message_from_error(&disabled, "claude-sonnet-4-20250514");
+        assert_eq!(
+            message.content,
+            crate::services::api::errors::ORG_DISABLED_ERROR_MESSAGE_ENV_KEY_WITH_OAUTH
+        );
+        assert_eq!(message.error, "invalid_request");
     }
 
     #[test]
@@ -8892,6 +9097,15 @@ mod tests {
         Message,
         /// The same message as a plain JSON body, for a non-streaming request.
         JsonMessage,
+        /// 400 `input length and max_tokens exceed context limit: 195000 +
+        /// 8000 > 200000`; `withRetry` retries it with `maxTokensOverride`
+        /// 4000 and yields no retry message.
+        ContextOverflow,
+        /// [`Self::Message`] stopping on `max_tokens`.
+        MaxTokensMessage,
+        /// [`Self::Message`] stopping on `refusal`; the response reports
+        /// model `claude-sonnet-4-20250514`.
+        RefusalMessage,
     }
 
     impl StubReply {
@@ -9000,13 +9214,34 @@ mod tests {
                                 body.len()
                             )
                         }
-                        StubReply::Message => {
+                        StubReply::ContextOverflow => {
+                            let body = serde_json::json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "message": "input length and `max_tokens` exceed context limit: 195000 + 8000 > 200000"
+                                }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        StubReply::Message
+                        | StubReply::MaxTokensMessage
+                        | StubReply::RefusalMessage => {
+                            let stop_reason = match reply {
+                                StubReply::MaxTokensMessage => "max_tokens",
+                                StubReply::RefusalMessage => "refusal",
+                                _ => "end_turn",
+                            };
                             let body = [
                                 serde_json::json!({"type":"message_start","message":{"id":"msg_retry_stub","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
                                 serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
                                 serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
                                 serde_json::json!({"type":"content_block_stop","index":0}),
-                                serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}),
+                                serde_json::json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":null},"usage":{"output_tokens":1}}),
                                 serde_json::json!({"type":"message_stop"}),
                             ]
                             .iter()
@@ -9161,7 +9396,9 @@ mod tests {
 
     /// CC `claude.ts:2750-2807`: once the retries run out, the error is yielded
     /// after the retry messages instead of being thrown, so the caller sees
-    /// every retry message and then the error, in the same stream.
+    /// every retry message and then the error, in the same stream. The error
+    /// is `getAssistantMessageFromError` over the unwrapped `originalError`:
+    /// a 500 lands on the generic branch.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_open_that_fails_for_good_is_yielded_after_its_retries_like_official() {
         let _env_guard = TEST_ENV_LOCK
@@ -9180,12 +9417,109 @@ mod tests {
             "repl_main_thread".to_string(),
         );
         let mut rx = stub.open(&options).await;
-        let seen = read_retry_pipeline(&stub, &mut rx).await;
+        let mut seen = Vec::new();
+        let mut yielded_error = None;
+        while let Some(item) = rx.recv().await {
+            match item {
+                QueryModelStreamItem::SystemApiError(
+                    crate::types::message::SystemMessage::ApiError { retry_attempt, .. },
+                ) => {
+                    seen.push(format!("retry {retry_attempt}"));
+                    let _ = stub.acks.send(retry_attempt);
+                }
+                QueryModelStreamItem::SystemError(error) => {
+                    seen.push("error".to_string());
+                    yielded_error = Some(error);
+                }
+                _ => {}
+            }
+        }
         drop(stub);
         let _ = std::fs::remove_dir_all(&config_dir);
         crate::utils::config::set_test_global_config(None);
 
         assert_eq!(seen, ["retry 1", "retry 2", "error"]);
+        let error = yielded_error.expect("the final error is yielded");
+        assert!(
+            error.content.starts_with("API Error: 500 ") && error.content.contains("boom"),
+            "{}",
+            error.content
+        );
+        assert_eq!(error.error, "unknown");
+        assert_eq!(error.api_error, "");
+        assert_eq!(error.error_details, None);
+    }
+
+    /// Opens a stub stream with `replies` and returns every `SystemError`
+    /// the query yields.
+    async fn stub_system_errors(
+        replies: Vec<StubReply>,
+        model: &str,
+    ) -> Vec<SystemApiErrorMessage> {
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-retry-pipeline-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let mut stub = RetryStub::start(replies).await;
+        let _guards = retry_stub_env(&stub.base_url, &config_dir, None);
+        let options = Options::new(model.to_string(), "repl_main_thread".to_string());
+        let mut rx = stub.open(&options).await;
+        let mut errors = Vec::new();
+        while let Some(item) = rx.recv().await {
+            if let QueryModelStreamItem::SystemError(error) = item {
+                errors.push(error);
+            }
+        }
+        drop(stub);
+        let _ = std::fs::remove_dir_all(&config_dir);
+        crate::utils::config::set_test_global_config(None);
+        errors
+    }
+
+    /// CC `claude.ts:1591-1594`, `:1800`, `:2268-2276`: the max_tokens
+    /// message reports `params.max_tokens` of the attempt that streamed, so a
+    /// context-overflow retry's `maxTokensOverride` (here 200000 - 195000 -
+    /// 1000) is the number shown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_max_tokens_message_reports_the_retried_attempts_limit_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let errors = stub_system_errors(
+            vec![StubReply::ContextOverflow, StubReply::MaxTokensMessage],
+            "claude-sonnet-4-20250514",
+        )
+        .await;
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            errors[0].content,
+            "API Error: Claude's response exceeded the 4000 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable."
+        );
+        assert_eq!(errors[0].api_error, "max_output_tokens");
+    }
+
+    /// CC `claude.ts:2258-2261` hands `getErrorMessageIfRefusal` the
+    /// requested `options.model`, not the one the response names: asking for
+    /// Opus gets the switch-to-Sonnet suggestion even when the stream reports
+    /// Sonnet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_names_the_requested_model_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let errors = stub_system_errors(vec![StubReply::RefusalMessage], "claude-opus-4-6").await;
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0]
+                .content
+                .ends_with(" If you are seeing this refusal repeatedly, try running /model claude-sonnet-4-20250514 to switch models."),
+            "{}",
+            errors[0].content
+        );
+        assert_eq!(errors[0].error, "invalid_request");
     }
 
     /// CC `claude.ts:2794-2799`: a user abort while retrying yields nothing

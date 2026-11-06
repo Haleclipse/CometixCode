@@ -63,6 +63,10 @@ impl ApiError {
 pub struct ConnectionError {
     pub message: String,
     pub code: Option<String>,
+    /// CC `APIConnectionTimeoutError`, a subclass of `APIConnectionError`.
+    /// The retry predicates treat both alike; `getAssistantMessageFromError`
+    /// and `classifyAPIError` test the subclass.
+    pub timeout: bool,
 }
 
 impl fmt::Display for ConnectionError {
@@ -771,30 +775,50 @@ fn is_aborted(abort_rx: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
 /// `formatAPIError` (`services/api/errorUtils.ts:200-260`): connection and
 /// SSL details, HTML sanitizing, the missing-message guard.
 fn format_retry_error(error: &RetryableError) -> Option<String> {
-    use crate::services::api::errors::ApiErrorInfo;
-    let info = match error {
-        RetryableError::Api(error) => match error.status {
-            Some(status) => ApiErrorInfo::Http {
-                status,
-                message: error.message.clone(),
-                headers: error.headers.clone(),
-                body: error.body.clone(),
-            },
-            None => ApiErrorInfo::Other(error.message.clone()),
-        },
-        RetryableError::Connection(error) => ApiErrorInfo::Connection {
-            message: error.message.clone(),
-            details: error.code.clone().map(|code| {
-                crate::services::api::errors::ConnectionErrorDetails {
-                    is_ssl_error: crate::services::api::error_utils::is_ssl_error_code(&code),
+    match error {
+        RetryableError::Api(_) | RetryableError::Connection(_) => Some(
+            crate::services::api::error_utils::format_api_error(&error.api_error_info()),
+        ),
+        RetryableError::Aborted | RetryableError::Other(_) => None,
+    }
+}
+
+impl RetryableError {
+    /// The SDK class this error stands for, as CC's formatters test it with
+    /// `instanceof` (`errorUtils.ts` `formatAPIError`, `errors.ts`
+    /// `getAssistantMessageFromError`).
+    pub fn api_error_info(&self) -> crate::services::api::errors::ApiErrorInfo {
+        use crate::services::api::errors::ApiErrorInfo;
+        match self {
+            Self::Api(error) => match error.status {
+                Some(status) => ApiErrorInfo::Http {
+                    status,
                     message: error.message.clone(),
-                    code,
-                }
-            }),
-        },
-        RetryableError::Aborted | RetryableError::Other(_) => return None,
-    };
-    Some(crate::services::api::error_utils::format_api_error(&info))
+                    headers: error.headers.clone(),
+                    body: error.body.clone(),
+                },
+                None => ApiErrorInfo::Other(error.message.clone()),
+            },
+            Self::Connection(error) if error.timeout => ApiErrorInfo::ConnectionTimeout {
+                message: error.message.clone(),
+            },
+            Self::Connection(error) => ApiErrorInfo::Connection {
+                message: error.message.clone(),
+                details: error.code.clone().map(|code| {
+                    crate::services::api::errors::ConnectionErrorDetails {
+                        is_ssl_error: crate::services::api::error_utils::is_ssl_error_code(&code),
+                        message: error.message.clone(),
+                        code,
+                    }
+                }),
+            },
+            // The SDK's `APIUserAbortError` default message.
+            Self::Aborted => ApiErrorInfo::Aborted {
+                message: "Request was aborted.".to_string(),
+            },
+            Self::Other(error) => ApiErrorInfo::from_error(error),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,14 +1079,12 @@ where
                 // --- Track consecutive 529 errors ---
                 // Maps to: CC services/api/withRetry.ts:327-365
                 if is_529_error_retryable(&error) {
-                    // TODO: Check FALLBACK_FOR_ALL_PRIMARY_MODELS and isNonCustomOpusModel
-                    // once model utils are ported.
-                    // See CC `utils/model/model.ts:isNonCustomOpusModel`.
                     let should_track =
                         crate::utils::process_env::var("FALLBACK_FOR_ALL_PRIMARY_MODELS")
                             .truthy()
                             .is_some()
-                            || is_non_custom_opus_model(&options.model);
+                            || (!crate::utils::auth::is_claude_ai_subscriber()
+                                && is_non_custom_opus_model(&options.model));
                     if should_track {
                         consecutive_529_errors += 1;
                         if consecutive_529_errors >= MAX_529_RETRIES {
@@ -1643,6 +1665,7 @@ mod tests {
                             Err(RetryableError::Connection(ConnectionError {
                                 message: "Connection error.".to_string(),
                                 code: code.map(str::to_string),
+                                timeout: false,
                             }))
                         } else {
                             Ok(())
@@ -1675,40 +1698,68 @@ mod tests {
         }
     }
 
+    /// CC `withRetry.ts:326-331`: without `FALLBACK_FOR_ALL_PRIMARY_MODELS`,
+    /// only a non-subscriber on a non-custom Opus counts 529s toward the
+    /// fallback.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn with_retry_triggers_model_fallback_for_non_custom_opus_after_repeated_529() {
-        let (heartbeat_tx, _heartbeat_rx) = tokio::sync::mpsc::channel(1);
-        let result: Result<(), WithRetryError> = with_retry(
-            || async { Ok(()) },
-            |_attempt, _context| async {
-                Err(RetryableError::Api(ApiError {
-                    status: Some(529),
-                    message: "overloaded".to_string(),
-                    headers: Default::default(),
-                    body: None,
-                }))
-            },
-            RetryOptions {
-                max_retries: Some(3),
-                model: "claude-opus-4-20250514".to_string(),
-                fallback_model: Some("claude-sonnet-4-20250514".to_string()),
-                thinking_config: ThinkingConfig::Disabled,
-                fast_mode: None,
-                abort_rx: None,
-                query_source: Some(RetryQuerySource::ReplMainThread),
-                initial_consecutive_529_errors: Some(MAX_529_RETRIES - 1),
-            },
-            heartbeat_tx,
-        )
-        .await;
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The recipes' config home holds a mock subscriber; this is the
+        // logged-out pay-as-you-go state.
+        let _signed_out = crate::utils::test_env::IsolatedModelOptions::new(serde_json::json!({}));
+        let _all = crate::utils::test_env::EnvVarGuard::unset("FALLBACK_FOR_ALL_PRIMARY_MODELS");
+        let run = |model: &'static str| async move {
+            let (heartbeat_tx, _heartbeat_rx) = tokio::sync::mpsc::channel(1);
+            with_retry(
+                || async { Ok(()) },
+                |_attempt, _context| async {
+                    Err::<(), _>(RetryableError::Api(ApiError {
+                        status: Some(529),
+                        message: "overloaded".to_string(),
+                        headers: Default::default(),
+                        body: None,
+                    }))
+                },
+                RetryOptions {
+                    max_retries: Some(0),
+                    model: model.to_string(),
+                    fallback_model: Some("claude-sonnet-4-20250514".to_string()),
+                    thinking_config: ThinkingConfig::Disabled,
+                    fast_mode: None,
+                    abort_rx: None,
+                    query_source: Some(RetryQuerySource::ReplMainThread),
+                    initial_consecutive_529_errors: Some(MAX_529_RETRIES - 1),
+                },
+                heartbeat_tx,
+            )
+            .await
+        };
 
-        match result {
+        match run("claude-opus-4-20250514").await {
             Err(WithRetryError::FallbackTriggered(fallback)) => {
                 assert_eq!(fallback.original_model, "claude-opus-4-20250514");
                 assert_eq!(fallback.fallback_model, "claude-sonnet-4-20250514");
             }
             other => panic!("expected fallback trigger, got {other:?}"),
         }
+        // `isNonCustomOpusModel` is strict equality: a suffixed id is not one.
+        assert!(matches!(
+            run("claude-opus-4-6[1m]").await,
+            Err(WithRetryError::CannotRetry(_))
+        ));
+
+        let _oauth = crate::utils::test_env::EnvVarGuard::set(
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "sk-ant-oat01-with-retry-test",
+        );
+        assert!(crate::utils::auth::is_claude_ai_subscriber());
+        assert!(matches!(
+            run("claude-opus-4-20250514").await,
+            Err(WithRetryError::CannotRetry(_))
+        ));
     }
 
     #[cfg(feature = "anthropic_internal")]
@@ -1815,6 +1866,7 @@ mod tests {
                             Err(RetryableError::Connection(ConnectionError {
                                 message: "connection reset".to_string(),
                                 code: Some("ECONNRESET".to_string()),
+                                timeout: false,
                             }))
                         } else {
                             Ok(())
@@ -1849,6 +1901,7 @@ mod tests {
         let err = RetryableError::Connection(ConnectionError {
             message: "connection reset".to_string(),
             code: Some("ECONNRESET".to_string()),
+            timeout: false,
         });
         assert!(is_stale_connection_error(&err));
     }
@@ -1858,8 +1911,25 @@ mod tests {
         let err = RetryableError::Connection(ConnectionError {
             message: "broken pipe".to_string(),
             code: Some("EPIPE".to_string()),
+            timeout: false,
         });
         assert!(is_stale_connection_error(&err));
+    }
+
+    /// CC renders a retry's error through `formatAPIError`
+    /// (`SystemAPIErrorMessage.tsx:41`): the SDK timeout has no cause code,
+    /// so its line is the bare `Request timed out.`.
+    #[test]
+    fn a_timeout_retry_line_is_the_sdk_message_like_official() {
+        let err = RetryableError::Connection(ConnectionError {
+            message: "Request timed out.".to_string(),
+            code: None,
+            timeout: true,
+        });
+        assert_eq!(
+            format_retry_error(&err).as_deref(),
+            Some("Request timed out.")
+        );
     }
 
     #[test]
@@ -1867,6 +1937,7 @@ mod tests {
         let err = RetryableError::Connection(ConnectionError {
             message: "timeout".to_string(),
             code: Some("ETIMEDOUT".to_string()),
+            timeout: false,
         });
         assert!(!is_stale_connection_error(&err));
     }

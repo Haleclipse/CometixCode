@@ -72,7 +72,10 @@ pub(crate) fn is_ssl_error_code(code: &str) -> bool {
 /// errors without pre-extracted details, this function probes the message
 /// string for known error codes (equivalent to the JS `.code` check).
 ///
-/// For `ConnectionTimeout` variants, this synthesizes an `ETIMEDOUT` code.
+/// `ConnectionTimeout` has none: the SDK's `APIConnectionTimeoutError` is
+/// built with neither `code` nor `cause` (`core/error.js`
+/// `super({ message })`), so CC's walk finds nothing and `formatAPIError`
+/// returns its message as-is.
 pub fn extract_connection_error_details(error: &ApiErrorInfo) -> Option<ConnectionErrorDetails> {
     match error {
         ApiErrorInfo::Connection {
@@ -92,11 +95,6 @@ pub fn extract_connection_error_details(error: &ApiErrorInfo) -> Option<Connecti
                 }
             })
         }
-        ApiErrorInfo::ConnectionTimeout { message } => Some(ConnectionErrorDetails {
-            code: "ETIMEDOUT".to_string(),
-            message: message.clone(),
-            is_ssl_error: false,
-        }),
         _ => None,
     }
 }
@@ -421,14 +419,14 @@ mod tests {
 
     // -- extract_connection_error_details --
 
+    /// The SDK's `APIConnectionTimeoutError` has no `code` and no `cause`,
+    /// so CC's cause walk finds nothing.
     #[test]
     fn extract_connection_details_from_timeout_variant() {
         let err = ApiErrorInfo::ConnectionTimeout {
-            message: "timed out after 600s".to_string(),
+            message: "Request timed out.".to_string(),
         };
-        let details = extract_connection_error_details(&err).unwrap();
-        assert_eq!(details.code, "ETIMEDOUT");
-        assert!(!details.is_ssl_error);
+        assert!(extract_connection_error_details(&err).is_none());
     }
 
     #[test]
@@ -649,10 +647,22 @@ mod tests {
 
     // -- format_api_error --
 
+    /// The SDK's own timeout carries no code, so its message passes through;
+    /// only a connection error whose cause has `ETIMEDOUT` gets the hint.
     #[test]
     fn format_timeout_error() {
         let err = ApiErrorInfo::ConnectionTimeout {
-            message: "timed out".to_string(),
+            message: "Request timed out.".to_string(),
+        };
+        assert_eq!(format_api_error(&err), "Request timed out.");
+
+        let err = ApiErrorInfo::Connection {
+            message: "Connection error.".to_string(),
+            details: Some(ConnectionErrorDetails {
+                code: "ETIMEDOUT".to_string(),
+                message: "connect ETIMEDOUT".to_string(),
+                is_ssl_error: false,
+            }),
         };
         assert_eq!(
             format_api_error(&err),

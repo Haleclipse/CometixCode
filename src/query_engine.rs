@@ -1156,7 +1156,11 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                         })
                         .await;
                 }
-                QueryEvent::ApiError(error) => outcome.errors.push(error.error),
+                // The message text: `error` is now the SDK category, or
+                // empty. CC ends an API error as a `success` result with
+                // `is_error` and this text as `result` (`QueryEngine.ts:
+                // 1119-1150`); that projection belongs to the QE write batch.
+                QueryEvent::ApiError(error) => outcome.errors.push(error.content),
                 QueryEvent::Terminal(terminal) => {
                     outcome.reason = terminal.reason;
                     if outcome.reason == "max_turns" && outcome.errors.is_empty() {
@@ -1581,7 +1585,7 @@ pub(crate) fn stream_message_value(message: &Message) -> Option<serde_json::Valu
             // (`utils/queryHelpers.ts:115`) — the envelope, the same value the
             // transcript row carries.
             let uuid = assistant.uuid.clone();
-            Some(serde_json::json!({
+            let mut value = serde_json::json!({
                 "type": "assistant",
                 "message": {
                     "id": assistant.api_message_id().unwrap_or(&uuid),
@@ -1596,7 +1600,16 @@ pub(crate) fn stream_message_value(message: &Message) -> Option<serde_json::Valu
                 "parent_tool_use_id": null,
                 "session_id": session_id,
                 "uuid": uuid,
-            }))
+            });
+            // `error: _.error` (`queryHelpers.ts:116`); `undefined` drops
+            // out of the serialized line.
+            if let Some(error) = assistant
+                .identity()
+                .and_then(|identity| identity.error.clone())
+            {
+                value["error"] = error;
+            }
+            Some(value)
         }
         Message::User(user) => {
             // CC `normalizeMessage`'s user branch (`queryHelpers.ts:203-218`)
@@ -1950,6 +1963,23 @@ mod tests {
         assert_eq!(projected["uuid"], "assistant-uuid");
         assert_eq!(projected["message"]["id"], "msg_1");
         assert_eq!(projected["message"]["content"].as_array().unwrap().len(), 1);
+        assert!(projected.get("error").is_none());
+    }
+
+    /// CC `normalizeMessage` (`queryHelpers.ts:110-117`) yields `error:
+    /// _.error` on every assistant; the API error's category reaches SDK
+    /// consumers there.
+    #[test]
+    fn stream_message_carries_the_api_error_category_like_official() {
+        let message =
+            Message::Assistant(crate::utils::messages::create_assistant_api_error_message(
+                "API Error: 500 boom".to_string(),
+                None,
+                Some(serde_json::json!("unknown")),
+                None,
+            ));
+        let projected = stream_message_value(&message).unwrap();
+        assert_eq!(projected["error"], "unknown");
     }
 
     /// Maps to: CC `QueryEngine.ts:466-474` — the replay-ack set filters the

@@ -30,6 +30,13 @@ pub const FAST_MODE_BETA_HEADER: &str = "fast-mode-2026-02-01";
 pub const REDACT_THINKING_BETA_HEADER: &str = "redact-thinking-2026-02-12";
 /// Maps to CC `constants/betas.ts` `ADVISOR_BETA_HEADER`.
 pub const ADVISOR_BETA_HEADER: &str = "advisor-tool-2026-03-01";
+/// Maps to CC `constants/betas.ts:26-28` `AFK_MODE_BETA_HEADER`.
+///
+/// CC's value is `''` unless `feature('TRANSCRIPT_CLASSIFIER')`, and its
+/// readers lean on that falsy string as their gate. Feature switches are
+/// runtime here, so this holds the enabled value and every reader checks
+/// `FeatureFlag::TranscriptClassifier` itself.
+pub const AFK_MODE_BETA_HEADER: &str = "afk-mode-2026-01-31";
 /// Maps to CC `constants/betas.ts` `CLI_INTERNAL_BETA_HEADER` value gate.
 #[cfg(feature = "anthropic_internal")]
 pub const CLI_INTERNAL_BETA_HEADER: &str = "cli-internal-2026-02-09";

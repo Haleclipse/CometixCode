@@ -733,6 +733,7 @@ fn value_to_message(value: serde_json::Value) -> Option<Message> {
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false),
                     api_error: value.get("apiError").cloned(),
+                    error: value.get("error").cloned(),
                     error_details: value
                         .get("errorDetails")
                         .and_then(|value| value.as_str())

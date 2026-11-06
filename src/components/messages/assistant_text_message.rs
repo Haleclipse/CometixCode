@@ -35,10 +35,6 @@ pub struct AssistantTextMessageProps {
     pub add_margin: bool,
     pub should_show_dot: bool,
     pub verbose: bool,
-    /// Maps to: CC `AssistantMessage.isApiErrorMessage` (`types/message.ts:41`).
-    /// Authoritative when set; the prefix sniff below is the fallback for rows
-    /// restored from transcripts written before the flag existed.
-    pub is_api_error_message: bool,
 }
 
 #[component]
@@ -69,9 +65,7 @@ pub fn AssistantTextMessage(
         .into_any();
     }
 
-    if let Some((content, truncated)) =
-        assistant_text_special_response(text, props.verbose, props.is_api_error_message)
-    {
+    if let Some((content, truncated)) = assistant_text_special_response(text, props.verbose) {
         if !truncated {
             return element! {
                 MessageResponse(content: content, color: Some(theme.error))
@@ -190,11 +184,7 @@ fn truncate_api_error(text: &str) -> (String, bool) {
 
 /// The error-coloured response text, and whether `<CtrlOToExpand />` follows
 /// it (only a truncated API error).
-fn assistant_text_special_response(
-    text: &str,
-    verbose: bool,
-    is_api_error_message: bool,
-) -> Option<(String, bool)> {
+fn assistant_text_special_response(text: &str, verbose: bool) -> Option<(String, bool)> {
     let response = match text {
         PROMPT_TOO_LONG_ERROR_MESSAGE => {
             Some("Context limit reached · /compact or /clear to continue".to_string())
@@ -226,7 +216,10 @@ fn assistant_text_special_response(
                 &crate::utils::model::model::get_default_sonnet_model()
             )
         )),
-        _ if is_api_error_message || starts_with_api_error_prefix(text) => {
+        // CC `AssistantTextMessage.tsx:181` keys off the text alone; the
+        // envelope's `isApiErrorMessage` plays no part in rendering, so an
+        // API error whose copy lacks the prefix renders as ordinary text.
+        _ if starts_with_api_error_prefix(text) => {
             return Some(if text == API_ERROR_MESSAGE_PREFIX {
                 (
                     "API Error: Please wait a moment and try again.".to_string(),

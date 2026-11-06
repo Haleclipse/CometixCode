@@ -133,12 +133,29 @@ pub struct TombstoneMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemApiErrorMessage {
     pub content: String,
+    /// CC `apiError`, set only to `'max_output_tokens'`; empty when absent.
     pub api_error: String,
+    /// CC `error`, the `SDKAssistantMessageError` category; empty when
+    /// absent (several `getAssistantMessageFromError` branches omit it).
     pub error: String,
     /// Maps to CC `types/message.ts` `AssistantMessage.errorDetails` and
     /// `utils/hooks.ts` StopFailure `error_details` hook input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_details: Option<String>,
+}
+
+impl SystemApiErrorMessage {
+    /// The value CC actually yields: `createAssistantAPIErrorMessage` over
+    /// these fields (`utils/messages.ts:435-458`), empty ones absent as CC
+    /// leaves them `undefined`.
+    pub fn to_assistant_message(&self) -> AssistantMessage {
+        crate::utils::messages::create_assistant_api_error_message(
+            self.content.clone(),
+            (!self.api_error.is_empty()).then(|| serde_json::Value::String(self.api_error.clone())),
+            (!self.error.is_empty()).then(|| serde_json::Value::String(self.error.clone())),
+            self.error_details.clone(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +386,11 @@ pub struct AssistantMessageIdentity {
     /// source too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_error: Option<serde_json::Value>,
+    /// Maps to: CC `types/message.ts:43` `error?: unknown` — written as an
+    /// `SDKAssistantMessageError` category by `createAssistantAPIErrorMessage`,
+    /// read by StopFailure hooks and the SDK assistant output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<serde_json::Value>,
     /// Maps to: CC `types/message.ts:44` `errorDetails?: string`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_details: Option<String>,
@@ -395,6 +417,7 @@ impl Default for AssistantMessageIdentity {
             api_message_id: None,
             is_api_error_message: false,
             api_error: None,
+            error: None,
             error_details: None,
         }
     }

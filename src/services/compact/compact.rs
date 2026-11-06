@@ -668,7 +668,8 @@ pub async fn compact_conversation(
             retry_cache_safe_params.fork_context_messages = truncated.clone();
             messages_to_summarize = truncated;
         };
-        if summary.trim_start().starts_with("API Error:") {
+        // CC `compact.ts:507-514` `startsWithApiErrorPrefix(summary)`.
+        if crate::services::api::errors::starts_with_api_error_prefix(&summary) {
             return Err(summary);
         }
 
@@ -1272,8 +1273,12 @@ async fn stream_compact_summary_fallback(
                     assistant.usage = usage;
                 }
             }
+            // CC `compact.ts:1352-1354` keeps the last `assistant` event as the
+            // response, and the API error is one: the caller reads its text as
+            // the summary, retrying `Prompt is too long` and throwing on the
+            // `API Error` prefix (`:459-462`, `:507-514`).
             crate::services::api::claude::QueryModelStreamItem::SystemError(error) => {
-                return Err(format!("API Error: {}", error.content));
+                response = Some(error.to_assistant_message());
             }
             // Retry heartbeats are non-terminal: withRetry is still working
             // toward an assistant response, so the compact loop keeps waiting
@@ -2211,6 +2216,86 @@ mod tests {
             [0, summary.encode_utf16().count()]
         );
         assert_eq!(summary.encode_utf16().count(), summary.chars().count() + 1);
+    }
+
+    /// CC `compact.ts:1352-1354`: the streaming fallback keeps the API error
+    /// message as its response, so the caller sees CC's own copy once —
+    /// `throw new Error(summary)` at `:507-514` adds nothing to it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn compact_fallback_returns_the_api_error_message_as_the_response_like_official() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::tls_provider::install_crypto_provider();
+        let _project = IsolatedProjectSettings::pin();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _url = EnvVarGuard::set(
+            "ANTHROPIC_BASE_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-compact-fallback");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut buffer = [0; 4096];
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+                if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            // A 400 is not retried, so the one reply is the final error.
+            let body = serde_json::json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": "bad summary request"}
+            })
+            .to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let context = crate::tool::ToolUseContext {
+            main_loop_model: Some("claude-sonnet-4-6".into()),
+            ..Default::default()
+        };
+        let messages = vec![Message::User(crate::utils::messages::create_user_message(
+            "summarize me".into(),
+        ))];
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            stream_compact_summary_fallback(
+                &messages,
+                crate::utils::messages::create_user_message("summary request".into()),
+                &context,
+            ),
+        )
+        .await
+        .unwrap()
+        .expect("the API error is the response");
+        server.await.unwrap();
+
+        let message = Message::Assistant(response.assistant);
+        let text = crate::utils::messages::get_assistant_message_text(&message).unwrap();
+        assert!(text.starts_with("API Error: 400 "), "{text}");
+        assert!(text.contains("bad summary request"), "{text}");
+        assert!(!text.contains("API Error: API Error"), "{text}");
+        let Message::Assistant(assistant) = &message else {
+            unreachable!()
+        };
+        assert!(
+            assistant
+                .identity()
+                .is_some_and(|identity| identity.is_api_error_message)
+        );
     }
 
     /// CC `compact.ts:749-756`, `:1097-1099`, `:1108-1123`: a failed

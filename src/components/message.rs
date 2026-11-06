@@ -286,19 +286,6 @@ fn render_assistant(
 ) -> AnyElement<'static> {
     use crate::types::message::AssistantContent;
 
-    // Maps to: CC `Message.tsx` branching on `message.isApiErrorMessage` — a
-    // message-level field (`types/message.ts:41`). Cometix carries it as the
-    // `MessageIdentity` content block (`AssistantMessageIdentity`), so the
-    // renderer derives it from the message it now holds. `AssistantTextMessage`
-    // still recognises the `"API Error"` prefix for rows restored from older
-    // transcripts, which carry no identity block.
-    let is_api_error_message = message.content.iter().any(|block| {
-        matches!(
-            block,
-            AssistantContent::MessageIdentity(identity) if identity.is_api_error_message
-        )
-    });
-
     // CC Message.tsx:115-138: the per-block map inside a full-width column.
     let blocks: Vec<AnyElement<'static>> = message
         .content
@@ -308,7 +295,6 @@ fn render_assistant(
             render_assistant_block(
                 block,
                 row_uuid,
-                is_api_error_message,
                 add_margin,
                 can_animate,
                 verbose,
@@ -333,7 +319,6 @@ fn render_assistant(
 fn render_assistant_block(
     block: &crate::types::message::AssistantContent,
     row_uuid: &str,
-    is_api_error_message: bool,
     add_margin: bool,
     can_animate: bool,
     verbose: bool,
@@ -351,7 +336,6 @@ fn render_assistant_block(
                 add_margin: add_margin,
                 should_show_dot: true,
                 verbose: verbose,
-                is_api_error_message: is_api_error_message,
             )
         }
         .into_any(),

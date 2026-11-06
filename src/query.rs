@@ -610,19 +610,16 @@ where
             if abort_controller.is_aborted() || crate::utils::errors::is_abort_error(&error) {
                 return transitions::Terminal::new("aborted_streaming");
             }
-            let system_error = crate::types::message::SystemApiErrorMessage {
-                content: error_text.clone(),
-                api_error: error_text.clone(),
-                error: error_text.clone(),
-                error_details: Some(error_text.clone()),
-            };
+            let system_error = raw_system_api_error_message(&error_text);
             schedule_stop_failure_hooks_for_api_error(
                 system_error.clone(),
-                None,
                 &params.tool_use_context,
             );
-            let _ = event_tx.send(QueryEvent::ApiError(system_error)).await;
-            let _ = send_assistant_api_error_message(&event_tx, &params.turn_id, &error_text).await;
+            let _ = event_tx
+                .send(QueryEvent::ApiError(system_error.clone()))
+                .await;
+            let _ =
+                send_assistant_api_error_message(&event_tx, &params.turn_id, &system_error).await;
             let mut terminal = transitions::Terminal::new("model_error");
             terminal.exception = Some(error_text);
             terminal
@@ -652,15 +649,24 @@ async fn yield_query_model_error(
             return transitions::Terminal::new("aborted_streaming");
         }
     }
-    let system_error = crate::types::message::SystemApiErrorMessage {
-        content: error_text.clone(),
-        api_error: error_text.clone(),
-        error: error_text.clone(),
-        error_details: Some(error_text.clone()),
-    };
-    let _ = event_tx.send(QueryEvent::ApiError(system_error)).await;
-    let _ = send_assistant_api_error_message(event_tx, &params.turn_id, &error_text).await;
+    let system_error = raw_system_api_error_message(&error_text);
+    let _ = event_tx
+        .send(QueryEvent::ApiError(system_error.clone()))
+        .await;
+    let _ = send_assistant_api_error_message(event_tx, &params.turn_id, &system_error).await;
     transitions::Terminal::new("model_error")
+}
+
+/// Maps to: CC `query.ts:990` `createAssistantAPIErrorMessage({ content:
+/// errorMessage })` — the thrown error's raw text and nothing else; no
+/// `apiError`, `error` or `errorDetails`.
+fn raw_system_api_error_message(error_text: &str) -> crate::types::message::SystemApiErrorMessage {
+    crate::types::message::SystemApiErrorMessage {
+        content: redact_error_text(error_text),
+        api_error: String::new(),
+        error: String::new(),
+        error_details: None,
+    }
 }
 
 fn run_query_once_blocking<D>(
@@ -1216,10 +1222,19 @@ where
                         &model_for_token_warning,
                     );
                 if warning_state.is_at_blocking_limit {
+                    // CC `query.ts:642-645`.
                     if send_assistant_api_error_message(
                         &event_tx,
                         &params.turn_id,
-                        crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE,
+                        &crate::types::message::SystemApiErrorMessage {
+                            content: crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE
+                                .to_string(),
+                            api_error: String::new(),
+                            error: crate::services::api::errors::SdkAssistantMessageError::InvalidRequest
+                                .as_str()
+                                .to_string(),
+                            error_details: None,
+                        },
                     )
                     .await
                     .is_err()
@@ -2246,12 +2261,6 @@ where
                     return Ok(transitions::Terminal::new("aborted_streaming"));
                 }
                 crate::services::api::claude::QueryModelStreamItem::SystemError(error) => {
-                    let last_assistant_message = if !streaming_text_buffer.trim().is_empty() {
-                        Some(streaming_text_buffer.as_str())
-                    } else {
-                        None
-                    };
-
                     // Scan list: every streamed tool_use (whole-Message
                     // emissions included) so the error tool_results below pair
                     // each one.
@@ -2355,14 +2364,11 @@ where
 
                     schedule_stop_failure_hooks_for_api_error(
                         error.clone(),
-                        last_assistant_message.map(str::to_string),
                         &params.tool_use_context,
                     );
                     let terminal_reason = terminal_reason_for_system_api_error(&error);
                     let _ = event_tx.send(QueryEvent::ApiError(error.clone())).await;
-                    let _ =
-                        send_assistant_api_error_message(&event_tx, &params.turn_id, &error.content)
-                            .await;
+                    let _ = send_assistant_api_error_message(&event_tx, &params.turn_id, &error).await;
                     return Ok(transitions::Terminal::new(terminal_reason));
                 }
                 crate::services::api::claude::QueryModelStreamItem::Stream(event) => {
@@ -2716,13 +2722,9 @@ where
                         continue 'query_loop;
                     }
                 }
-                schedule_stop_failure_hooks_for_api_error(
-                    error.clone(),
-                    last_assistant_text(&assistant_messages),
-                    &params.tool_use_context,
-                );
+                schedule_stop_failure_hooks_for_api_error(error.clone(), &params.tool_use_context);
                 let _ = event_tx.send(QueryEvent::ApiError(error.clone())).await;
-                if send_assistant_api_error_message(&event_tx, &params.turn_id, &error.content)
+                if send_assistant_api_error_message(&event_tx, &params.turn_id, &error)
                     .await
                     .is_err()
                 {
@@ -2810,11 +2812,10 @@ where
                 if let Some(error) = withheld_api_error.clone() {
                     schedule_stop_failure_hooks_for_api_error(
                         error.clone(),
-                        last_assistant_text(&assistant_messages),
                         &params.tool_use_context,
                     );
                     let _ = event_tx.send(QueryEvent::ApiError(error.clone())).await;
-                    if send_assistant_api_error_message(&event_tx, &params.turn_id, &error.content)
+                    if send_assistant_api_error_message(&event_tx, &params.turn_id, &error)
                         .await
                         .is_err()
                     {
@@ -5043,7 +5044,6 @@ fn terminal_reason_for_system_api_error(
 /// identity is read at the call, before the fire-and-forget spawn.
 fn schedule_stop_failure_hooks_for_api_error(
     error: crate::types::message::SystemApiErrorMessage,
-    last_assistant_message: Option<String>,
     context: &crate::tool::ToolUseContext,
 ) {
     let agent = (context.agent_id.clone(), context.agent_type.clone());
@@ -5053,7 +5053,6 @@ fn schedule_stop_failure_hooks_for_api_error(
         tokio::spawn(async move {
             execute_stop_failure_hooks_for_api_error(
                 &error,
-                last_assistant_message.as_deref(),
                 agent.0.as_deref(),
                 agent.1.as_deref(),
             )
@@ -5062,14 +5061,40 @@ fn schedule_stop_failure_hooks_for_api_error(
     }
     #[cfg(test)]
     {
-        let _ = (error, last_assistant_message, agent);
+        let _ = (error, agent);
     }
+}
+
+/// The hook input fields CC's `executeStopFailureHooks` (`utils/hooks.ts:
+/// 3606-3618`) reads off `lastMessage`, which at every call site is the API
+/// error message itself: `error ?? 'unknown'` (also the matcher),
+/// `errorDetails`, and the message text trimmed, `undefined` when empty.
+fn stop_failure_hook_fields(
+    error: &crate::types::message::SystemApiErrorMessage,
+) -> (&str, Option<&str>, Option<&str>) {
+    use crate::utils::string_utils::JsTrim;
+    let error_match = if error.error.is_empty() {
+        "unknown"
+    } else {
+        error.error.as_str()
+    };
+    // `createAssistantAPIErrorMessage` stores `''` as `NO_CONTENT_MESSAGE`.
+    let text = if error.content.is_empty() {
+        crate::utils::messages::NO_CONTENT_MESSAGE
+    } else {
+        error.content.as_str()
+    };
+    let last_assistant_message = Some(text.js_trim()).filter(|text| !text.is_empty());
+    (
+        error_match,
+        error.error_details.as_deref(),
+        last_assistant_message,
+    )
 }
 
 #[cfg(not(test))]
 async fn execute_stop_failure_hooks_for_api_error(
     error: &crate::types::message::SystemApiErrorMessage,
-    last_assistant_message: Option<&str>,
     agent_id: Option<&str>,
     agent_type: Option<&str>,
 ) {
@@ -5086,15 +5111,11 @@ async fn execute_stop_failure_hooks_for_api_error(
     if config.is_empty() {
         return;
     }
-    let error_match = if error.error.trim().is_empty() {
-        "unknown"
-    } else {
-        error.error.as_str()
-    };
+    let (error_match, error_details, last_assistant_message) = stop_failure_hook_fields(error);
     let _ = crate::services::hooks::lifecycle::execute_stop_failure_hooks(
         &config,
         error_match,
-        error.error_details.as_deref().or(Some(&error.api_error)),
+        error_details,
         last_assistant_message,
         agent_id,
         agent_type,
@@ -5201,33 +5222,6 @@ async fn wait_for_permission_decision(
             Ok(_) => {}
         }
     }
-}
-
-fn last_assistant_text(messages: &[crate::types::message::AssistantMessage]) -> Option<String> {
-    messages.iter().rev().find_map(|message| {
-        let text = message
-            .content
-            .iter()
-            .filter_map(|content| match content {
-                crate::types::message::AssistantContent::Text(text) => Some(text.as_str()),
-                crate::types::message::AssistantContent::Thinking { text, .. } => {
-                    Some(text.as_str())
-                }
-                crate::types::message::AssistantContent::Advisor { content, .. } => content.text(),
-                crate::types::message::AssistantContent::RedactedThinking { .. }
-                | crate::types::message::AssistantContent::ToolUse(_)
-                | crate::types::message::AssistantContent::ServerToolUse(_)
-                | crate::types::message::AssistantContent::WebSearchToolResult { .. }
-                | crate::types::message::AssistantContent::MessageIdentity(_) => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.trim().is_empty() {
-            None
-        } else {
-            Some(text)
-        }
-    })
 }
 
 fn assistant_output_tokens(messages: &[crate::types::message::AssistantMessage]) -> i64 {
@@ -5486,10 +5480,14 @@ fn legacy_model_messages_from_params(params: &QueryParams) -> Vec<crate::types::
 /// — the retry facts twice, the second copy zeroed. `SystemApiError` is for
 /// genuine retries only: CC calls `createSystemAPIErrorMessage` from exactly two
 /// places, both `services/api/withRetry.ts:493,509`.
-pub(crate) fn sdk_error_event(turn_id: &str, error: &str) -> PendingQueryEvent {
+///
+/// `content` is shown as given: a caller holding raw error text redacts it
+/// first, and CC's own copy must not be rewritten.
+pub(crate) fn sdk_error_event(turn_id: &str, content: &str) -> PendingQueryEvent {
     // CC `query.ts:974,990` — `yield createAssistantAPIErrorMessage({ content })`.
     let message = crate::utils::messages::create_assistant_api_error_message(
-        redact_error_text(error),
+        content.to_string(),
+        None,
         None,
         None,
     );
@@ -5535,16 +5533,17 @@ pub(crate) fn sdk_error_event(turn_id: &str, error: &str) -> PendingQueryEvent {
 /// `normalize_messages`, exactly the CC data flow. The uuid keeps the stable
 /// `sdk-{turn}-error` identity the transcript row carried before the
 /// dual-carrier collapse.
+///
+/// The message carries the error's `apiError`, `error` and `errorDetails`
+/// (empty fields are absent, as CC leaves them `undefined`). Callers holding
+/// raw error text redact it when they build `error`; the API-error branches
+/// arrive with CC's own copy, which must not be rewritten.
 pub(crate) async fn send_assistant_api_error_message(
     event_tx: &QueryEventSender,
     turn_id: &str,
-    error: &str,
+    error: &crate::types::message::SystemApiErrorMessage,
 ) -> Result<(), ()> {
-    let mut message = crate::utils::messages::create_assistant_api_error_message(
-        redact_error_text(error),
-        None,
-        None,
-    );
+    let mut message = error.to_assistant_message();
     message.uuid = format!("sdk-{turn_id}-error");
     event_tx
         .send(QueryEvent::Message(Message::Assistant(message)))
@@ -5743,7 +5742,10 @@ where
 {
     match run_query_once_blocking(params.clone(), deps.clone()) {
         Ok(events) => events,
-        Err(error) => vec![sdk_error_event(&params.turn_id, &error.to_string())],
+        Err(error) => vec![sdk_error_event(
+            &params.turn_id,
+            &redact_error_text(&error.to_string()),
+        )],
     }
     .into_iter()
     .flat_map(|pending| {
@@ -8622,7 +8624,7 @@ mod tests {
                                 content:
                                     crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE
                                         .to_string(),
-                                api_error: "invalid_request".to_string(),
+                                api_error: String::new(),
                                 error: "invalid_request".to_string(),
                                 error_details: Some(
                                     "prompt is too long: 201000 tokens > 200000 maximum"
@@ -8678,10 +8680,22 @@ mod tests {
                                 crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE,
                             ) =>
                 {
+                    // CC yields the message `getAssistantMessageFromError`
+                    // built, envelope fields and all (`messages.ts:435-458`).
+                    let Message::Assistant(assistant) = &message else {
+                        unreachable!("model_is_api_error matched an assistant");
+                    };
+                    let identity = assistant.identity().expect("error envelope");
+                    assert_eq!(identity.api_error, None);
+                    assert_eq!(identity.error, Some(serde_json::json!("invalid_request")));
+                    assert_eq!(
+                        identity.error_details.as_deref(),
+                        Some("prompt is too long: 201000 tokens > 200000 maximum")
+                    );
                     saw_prompt_too_long = true;
                 }
                 QueryEvent::ApiError(error)
-                    if error.api_error == "invalid_request"
+                    if error.error == "invalid_request"
                         && error.error_details.as_deref().is_some_and(|details| {
                             details.contains("201000 tokens > 200000 maximum")
                         }) =>
@@ -8693,6 +8707,44 @@ mod tests {
         }
         assert!(saw_prompt_too_long);
         assert!(saw_typed_metadata);
+    }
+
+    /// CC `executeStopFailureHooks` (`utils/hooks.ts:3606-3618`) reads the
+    /// API error message itself: its category (`unknown` when absent, which
+    /// is also the matcher), its `errorDetails` alone, and its text.
+    #[test]
+    fn stop_failure_hooks_read_the_api_error_message_like_official() {
+        let categorized = crate::types::message::SystemApiErrorMessage {
+            content: "  Prompt is too long\n".to_string(),
+            api_error: String::new(),
+            error: "invalid_request".to_string(),
+            error_details: Some("prompt is too long: 2 tokens > 1 maximum".to_string()),
+        };
+        assert_eq!(
+            stop_failure_hook_fields(&categorized),
+            (
+                "invalid_request",
+                Some("prompt is too long: 2 tokens > 1 maximum"),
+                Some("Prompt is too long"),
+            )
+        );
+
+        // The image branch sets neither `error` nor `errorDetails`; an empty
+        // text was stored as `(no content)`.
+        let bare = crate::types::message::SystemApiErrorMessage {
+            content: String::new(),
+            api_error: String::new(),
+            error: String::new(),
+            error_details: None,
+        };
+        assert_eq!(
+            stop_failure_hook_fields(&bare),
+            (
+                "unknown",
+                None,
+                Some(crate::utils::messages::NO_CONTENT_MESSAGE)
+            )
+        );
     }
 
     #[test]

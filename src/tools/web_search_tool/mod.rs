@@ -441,12 +441,12 @@ async fn query_web_search_model_with_streaming(
         ));
     }
     if let Some(error) = last_error {
-        let details = error.error_details.unwrap_or(error.api_error);
-        return Err(anyhow::anyhow!(
-            "WebSearch query failed: {} ({})",
-            error.content,
-            details
-        ));
+        return Err(match error.error_details {
+            Some(details) => {
+                anyhow::anyhow!("WebSearch query failed: {} ({details})", error.content)
+            }
+            None => anyhow::anyhow!("WebSearch query failed: {}", error.content),
+        });
     }
     // An abort before the stream opens ends the stream with no item
     // (`claude.ts:2794-2799`), racing the abort branch above.
