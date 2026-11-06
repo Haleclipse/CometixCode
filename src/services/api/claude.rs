@@ -6149,14 +6149,19 @@ mod tests {
     #[test]
     fn assistant_thinking_replays_signature_in_sdk_params() {
         // Maps to CC `assistantMessageToMessageParam` spreading thinking blocks
-        // (including signature, possibly "") into the next request.
+        // (including signature, possibly "") into the next request. The text
+        // sibling keeps the row from being an orphaned thinking-only message,
+        // which normalization drops (`messages.ts:2311`).
         let messages = vec![Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::AssistantContent::Thinking {
-                text: "internal reasoning".to_string(),
-                signature: "sig_abc".to_string(),
-            }],
+            content: vec![
+                crate::types::message::AssistantContent::Thinking {
+                    text: "internal reasoning".to_string(),
+                    signature: "sig_abc".to_string(),
+                },
+                crate::types::message::AssistantContent::Text("answer".to_string()),
+            ],
             model: Some("claude-sonnet-4-20250514".to_string()),
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
             usage: None,
@@ -6192,13 +6197,18 @@ mod tests {
     #[test]
     fn assistant_thinking_empty_signature_still_converts() {
         // CC initializes signature to "" when signature_delta never arrives.
+        // The text sibling keeps the row from being an orphaned thinking-only
+        // message.
         let messages = vec![Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::AssistantContent::Thinking {
-                text: "internal reasoning".to_string(),
-                signature: String::new(),
-            }],
+            content: vec![
+                crate::types::message::AssistantContent::Thinking {
+                    text: "internal reasoning".to_string(),
+                    signature: String::new(),
+                },
+                crate::types::message::AssistantContent::Text("answer".to_string()),
+            ],
             model: Some("claude-sonnet-4-20250514".to_string()),
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
             usage: None,
@@ -6225,12 +6235,17 @@ mod tests {
 
     #[test]
     fn assistant_redacted_thinking_preserves_data_in_sdk_params() {
+        // The text sibling keeps the row from being an orphaned thinking-only
+        // message, which normalization drops (`messages.ts:2311`).
         let messages = vec![Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::AssistantContent::RedactedThinking {
-                data: "encrypted-thinking-payload".to_string(),
-            }],
+            content: vec![
+                crate::types::message::AssistantContent::RedactedThinking {
+                    data: "encrypted-thinking-payload".to_string(),
+                },
+                crate::types::message::AssistantContent::Text("answer".to_string()),
+            ],
             model: Some("claude-sonnet-4-20250514".to_string()),
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
             usage: None,

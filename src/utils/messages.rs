@@ -210,6 +210,23 @@ pub fn create_user_interruption_message(tool_use: bool) -> crate::types::message
 pub const NO_CONTENT_MESSAGE: &str = "(no content)";
 pub const NO_RESPONSE_REQUESTED: &str = "No response requested.";
 
+/// Maps to: CC `utils/messages.ts:300` `SYNTHETIC_MODEL`.
+pub const SYNTHETIC_MODEL: &str = "<synthetic>";
+
+/// Maps to: CC `utils/messages.ts:321-329` `isSyntheticApiErrorMessage` — an
+/// API error this client built, never a model reply.
+fn is_synthetic_api_error_message(message: &crate::types::message::Message) -> bool {
+    match message {
+        crate::types::message::Message::Assistant(assistant) => {
+            assistant
+                .identity()
+                .is_some_and(|identity| identity.is_api_error_message)
+                && assistant.model.as_deref() == Some(SYNTHETIC_MODEL)
+        }
+        _ => false,
+    }
+}
+
 /// Maps to CC `utils/messages.ts:310-319` `isSyntheticMessage`.
 pub fn is_synthetic_message(message: &crate::types::message::Message) -> bool {
     use crate::types::message::{AssistantContent, Message, UserContent};
@@ -759,7 +776,7 @@ fn base_create_assistant_message(content: Vec<Value>) -> Value {
         "message": {
             "id": uuid::Uuid::new_v4().to_string(),
             "container": null,
-            "model": "<synthetic>",
+            "model": SYNTHETIC_MODEL,
             "role": "assistant",
             "stop_reason": "stop_sequence",
             "stop_sequence": "",
@@ -2188,6 +2205,20 @@ pub fn normalize_messages_for_api(
     normalize_messages_for_api_with_model(messages, &[], None)
 }
 
+/// Rust-only adapter: the API `type` of a user content block, which CC's
+/// strip filter reads as `block.type`. The Rust enum encodes the type (and
+/// the envelope's isMeta) in the variant.
+fn user_block_type(block: &UserContent) -> &'static str {
+    match block {
+        UserContent::Text(_) | UserContent::MetaText(_) => "text",
+        UserContent::Image { .. }
+        | UserContent::MetaImage { .. }
+        | UserContent::RawImage { .. } => "image",
+        UserContent::Document { .. } | UserContent::MetaDocument { .. } => "document",
+        UserContent::ToolResult(_) => "tool_result",
+    }
+}
+
 /// Rust-only request-model adapter for `utils/messages.ts:1989-2370`
 /// `normalizeMessagesForAPI` and its process-global
 /// `getMainLoopModel()` lookup during attachment normalization.
@@ -2202,9 +2233,93 @@ pub fn normalize_messages_for_api_with_model(
         crate::services::analytics::growthbook::check_statsig_feature_gate_cached_may_be_stale(
             "tengu_chair_sermon",
         );
+    let reordered = reorder_attachments_for_api(messages);
+
+    // CC messages.ts:2003-2054: for each synthetic API error whose text names
+    // a media rejection, the nearest preceding meta user message (any other
+    // synthetic errors skipped over) is marked to lose those block types, so
+    // the rejected PDF or image is not re-sent on every later request.
+    let error_to_block_types: [(String, &[&'static str]); 5] = {
+        use crate::services::api::errors;
+        [
+            (errors::get_pdf_too_large_error_message(), &["document"]),
+            (
+                errors::get_pdf_password_protected_error_message().to_string(),
+                &["document"],
+            ),
+            (
+                errors::get_pdf_invalid_error_message().to_string(),
+                &["document"],
+            ),
+            (
+                errors::get_image_too_large_error_message().to_string(),
+                &["image"],
+            ),
+            (
+                errors::get_request_too_large_error_message(),
+                &["document", "image"],
+            ),
+        ]
+    };
+    let mut strip_targets: std::collections::HashMap<String, std::collections::HashSet<&str>> =
+        std::collections::HashMap::new();
+    for (index, message) in reordered.iter().enumerate() {
+        if !is_synthetic_api_error_message(message) {
+            continue;
+        }
+        let Message::Assistant(assistant) = message else {
+            continue;
+        };
+        let Some(crate::types::message::AssistantContent::Text(error_text)) =
+            assistant.first_content_block()
+        else {
+            continue;
+        };
+        let Some((_, block_types)) = error_to_block_types
+            .iter()
+            .find(|(text, _)| text == error_text)
+        else {
+            continue;
+        };
+        for candidate in reordered[..index].iter().rev() {
+            if let Message::User(user) = candidate {
+                if user.is_meta() {
+                    strip_targets
+                        .entry(user.uuid.clone())
+                        .or_default()
+                        .extend(block_types.iter().copied());
+                    break;
+                }
+            }
+            if is_synthetic_api_error_message(candidate) {
+                continue;
+            }
+            break;
+        }
+    }
+
     let mut result: Vec<Message> = Vec::new();
-    for message in reorder_attachments_for_api(messages) {
+    for message in reordered {
+        // CC messages.ts:2059-2075: synthetic API errors never reach the API.
+        if is_synthetic_api_error_message(&message) {
+            continue;
+        }
         let message = match message {
+            // CC messages.ts:2113-2137: the meta message that preceded a
+            // media rejection loses the rejected block types, and drops out
+            // entirely when nothing is left.
+            Message::User(mut user) => {
+                if let Some(block_types) = strip_targets.get(&user.uuid) {
+                    if user.is_meta() {
+                        user.content
+                            .retain(|block| !block_types.contains(user_block_type(block)));
+                        if user.content.is_empty() {
+                            continue;
+                        }
+                    }
+                }
+                Message::User(user)
+            }
             // CC messages.ts:2078-2093 converts local-command output to an
             // ordinary user envelope before the same adjacent-user merge.
             // Persisted system metadata is not copied into that new envelope.
@@ -2282,7 +2397,15 @@ pub fn normalize_messages_for_api_with_model(
             (_, other) => result.push(other),
         }
     }
-    // Maps to CC messages.ts:2330-2343. Existing thinking/virtual/tool-reference
+    // CC messages.ts:2307-2324: orphaned thinking-only assistants go (once a
+    // synthetic error is dropped, a stream that failed after its thinking
+    // block leaves one standing alone), then whitespace-only ones. Not ported
+    // yet: `filterTrailingThinkingFromLastAssistant` between the two,
+    // `ensureNonEmptyAssistantContent` after, and the gated
+    // `relocateToolReferenceSiblings` before.
+    let result =
+        filter_whitespace_only_assistant_messages(filter_orphaned_thinking_only_messages(result));
+    // Maps to CC messages.ts:2330-2343. Existing virtual/tool-reference
     // normalization seams are unchanged; this pass only folds reminder siblings.
     let result = if chair_sermon {
         smoosh_system_reminder_siblings(merge_adjacent_user_messages(result))
@@ -5831,6 +5954,278 @@ mod attachment_completion_tests {
             _ => panic!("text expected"),
         }
     }
+    fn user_with(uuid: &str, content: Vec<UserContent>) -> Message {
+        let mut user = create_user_message(String::new());
+        user.uuid = uuid.to_string();
+        user.content = content;
+        Message::User(user)
+    }
+
+    fn api_error(text: &str) -> Message {
+        Message::Assistant(create_assistant_api_error_message(
+            text.to_string(),
+            None,
+            None,
+            None,
+        ))
+    }
+
+    fn pdf() -> UserContent {
+        UserContent::MetaDocument {
+            media_type: "application/pdf".to_string(),
+            data: "JVBERi0=".to_string(),
+        }
+    }
+
+    /// CC `messages.ts:2059-2075`: a synthetic API error never reaches the
+    /// API, so the user turns around it merge. `isSyntheticApiErrorMessage`
+    /// (`:321-329`) also requires the `<synthetic>` model; CC's only producer
+    /// always sets it, but the predicate checks both, so a flagged message
+    /// with another model is kept.
+    #[test]
+    fn synthetic_api_errors_are_dropped_from_the_request_like_official() {
+        let normalized = normalize_messages_for_api(vec![
+            user_with("u1", vec![UserContent::Text("first".into())]),
+            api_error("API Error: 500 boom"),
+            user_with("u2", vec![UserContent::Text("second".into())]),
+        ]);
+        let [Message::User(merged)] = normalized.as_slice() else {
+            panic!("expected one merged user turn, got {normalized:?}");
+        };
+        assert_eq!(
+            merged
+                .content
+                .iter()
+                .filter(|block| matches!(block, UserContent::Text(_)))
+                .count(),
+            2
+        );
+
+        let mut model_reply =
+            create_assistant_api_error_message("API Error: x".into(), None, None, None);
+        model_reply.model = Some("claude-sonnet-4-6".to_string());
+        let normalized = normalize_messages_for_api(vec![
+            user_with("u1", vec![UserContent::Text("first".into())]),
+            Message::Assistant(model_reply),
+        ]);
+        assert!(matches!(normalized.last(), Some(Message::Assistant(_))));
+    }
+
+    /// CC `messages.ts:2003-2054`, `:2113-2137`: the meta message before a
+    /// media rejection loses the rejected block types (and drops out when
+    /// nothing is left), walking back over other synthetic errors but no
+    /// further than the first other message.
+    #[test]
+    fn a_media_rejection_strips_the_preceding_meta_message_like_official() {
+        use crate::services::api::errors;
+        let image = || UserContent::MetaImage {
+            media_type: "image/png".to_string(),
+            data: "iVBORw0=".to_string(),
+        };
+        let blocks = |messages: &[Message], uuid_text: &str| -> Vec<&'static str> {
+            messages
+                .iter()
+                .find_map(|message| {
+                    match message {
+                    Message::User(user)
+                        if user.content.iter().any(|block| {
+                            matches!(block, UserContent::MetaText(text) if text == uuid_text)
+                        }) =>
+                    {
+                        Some(user.content.iter().map(user_block_type).collect())
+                    }
+                    _ => None,
+                }
+                })
+                .unwrap_or_default()
+        };
+
+        // Only a document: the message drops out.
+        let normalized = normalize_messages_for_api(vec![
+            user_with("u1", vec![UserContent::Text("read it".into())]),
+            user_with("meta", vec![pdf()]),
+            api_error(&errors::get_pdf_too_large_error_message()),
+        ]);
+        let [Message::User(only)] = normalized.as_slice() else {
+            panic!("expected the plain user turn alone, got {normalized:?}");
+        };
+        assert!(
+            only.content
+                .iter()
+                .all(|block| user_block_type(block) == "text")
+        );
+
+        // Mixed: the other blocks stay; another synthetic error in between
+        // is skipped over.
+        let normalized = normalize_messages_for_api(vec![
+            user_with(
+                "meta",
+                vec![UserContent::MetaText("meta text".into()), pdf(), image()],
+            ),
+            api_error("API Error: 500 boom"),
+            api_error(errors::get_image_too_large_error_message()),
+        ]);
+        assert_eq!(blocks(&normalized, "meta text"), ["text", "document"]);
+
+        let normalized = normalize_messages_for_api(vec![
+            user_with(
+                "meta",
+                vec![UserContent::MetaText("meta text".into()), pdf(), image()],
+            ),
+            api_error(&errors::get_request_too_large_error_message()),
+        ]);
+        assert_eq!(blocks(&normalized, "meta text"), ["text"]);
+
+        // A non-meta message in between stops the walk.
+        let normalized = normalize_messages_for_api(vec![
+            user_with(
+                "meta",
+                vec![UserContent::MetaText("meta text".into()), pdf()],
+            ),
+            user_with("plain", vec![UserContent::Text("plain".into())]),
+            api_error(&errors::get_pdf_too_large_error_message()),
+        ]);
+        assert!(blocks(&normalized, "meta text").contains(&"document"));
+
+        // Any other error text strips nothing.
+        let normalized = normalize_messages_for_api(vec![
+            user_with(
+                "meta",
+                vec![UserContent::MetaText("meta text".into()), pdf()],
+            ),
+            api_error("API Error: 500 boom"),
+        ]);
+        assert_eq!(blocks(&normalized, "meta text"), ["text", "document"]);
+
+        // Two errors aimed at one message accumulate (`:2034-2040`).
+        let normalized = normalize_messages_for_api(vec![
+            user_with(
+                "meta",
+                vec![UserContent::MetaText("meta text".into()), pdf(), image()],
+            ),
+            api_error(&errors::get_pdf_too_large_error_message()),
+            api_error(errors::get_image_too_large_error_message()),
+        ]);
+        assert_eq!(blocks(&normalized, "meta text"), ["text"]);
+
+        // Only the nearest meta message is marked.
+        let normalized = normalize_messages_for_api(vec![
+            user_with(
+                "older",
+                vec![UserContent::MetaText("older meta".into()), pdf()],
+            ),
+            user_with(
+                "meta",
+                vec![UserContent::MetaText("meta text".into()), pdf()],
+            ),
+            api_error(&errors::get_pdf_too_large_error_message()),
+        ]);
+        let merged: Vec<&str> = match normalized.as_slice() {
+            [Message::User(user)] => user.content.iter().map(user_block_type).collect(),
+            other => panic!("expected one merged user turn, got {other:?}"),
+        };
+        assert_eq!(merged, ["text", "document", "text"]);
+
+        // An assistant in between stops the walk, including an API-error
+        // flagged one whose model is not `<synthetic>`.
+        let mut not_synthetic =
+            create_assistant_api_error_message("API Error: x".into(), None, None, None);
+        not_synthetic.model = Some("claude-sonnet-4-6".to_string());
+        let normalized = normalize_messages_for_api(vec![
+            user_with(
+                "meta",
+                vec![UserContent::MetaText("meta text".into()), pdf()],
+            ),
+            Message::Assistant(not_synthetic),
+            api_error(&errors::get_pdf_too_large_error_message()),
+        ]);
+        assert_eq!(blocks(&normalized, "meta text"), ["text", "document"]);
+    }
+
+    /// CC `messages.ts:2307-2324`: with the synthetic error gone, a
+    /// thinking-only assistant left standing is dropped, and a whitespace-only
+    /// one too (whose filter then merges the users around it).
+    #[test]
+    fn the_request_drops_orphaned_thinking_and_whitespace_only_assistants_like_official() {
+        let streamed = |content| {
+            Message::Assistant(crate::types::message::AssistantMessage {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                timestamp: chrono::Utc::now(),
+                content,
+                model: Some("claude-sonnet-4-6".to_string()),
+                stop_reason: None,
+                usage: None,
+            })
+        };
+        let thinking = streamed(vec![crate::types::message::AssistantContent::Thinking {
+            text: "pondering".to_string(),
+            signature: "sig".to_string(),
+        }]);
+        let normalized = normalize_messages_for_api(vec![
+            user_with("u0", vec![UserContent::Text("first".into())]),
+            thinking,
+            api_error("API Error: 500 boom"),
+            user_with("u1", vec![UserContent::Text("second".into())]),
+        ]);
+        assert!(
+            normalized
+                .iter()
+                .all(|message| matches!(message, Message::User(_))),
+            "{normalized:?}"
+        );
+
+        let whitespace = streamed(vec![crate::types::message::AssistantContent::Text(
+            "\n\n".to_string(),
+        )]);
+        let normalized = normalize_messages_for_api(vec![
+            user_with("u0", vec![UserContent::Text("first".into())]),
+            whitespace,
+            user_with("u1", vec![UserContent::Text("second".into())]),
+        ]);
+        assert!(
+            matches!(normalized.as_slice(), [Message::User(_)]),
+            "{normalized:?}"
+        );
+    }
+
+    /// CC builds the strip map over `reorderedMessages` (`:1999-2003`): an
+    /// attachment queued after the meta message bubbles up past it, so the
+    /// walk back from the error still reaches the meta message.
+    #[test]
+    fn the_strip_map_is_built_after_attachments_reorder_like_official() {
+        use crate::services::api::errors;
+        let tool_result = UserContent::ToolResult(crate::types::message::ToolResult {
+            tool_use_id: crate::types::ids::ToolUseId("toolu_1".to_string()),
+            content: "read".to_string(),
+            is_error: false,
+            content_blocks: Vec::new(),
+            tool_use_result: None,
+        });
+        let mut attachment = AttachmentMessage::new(serde_json::json!({
+            "type": "skill_listing",
+            "content": "skills",
+            "skillCount": 1,
+            "isInitial": true
+        }));
+        attachment.uuid = "attachment".to_string();
+        let normalized = normalize_messages_for_api(vec![
+            user_with("result", vec![tool_result]),
+            user_with("meta", vec![pdf()]),
+            Message::Attachment(attachment),
+            api_error(&errors::get_pdf_too_large_error_message()),
+        ]);
+        assert!(
+            normalized.iter().all(|message| match message {
+                Message::User(user) => user
+                    .content
+                    .iter()
+                    .all(|block| user_block_type(block) != "document"),
+                _ => true,
+            }),
+            "{normalized:?}"
+        );
+    }
+
     #[test]
     fn synthetic_factories_match_official_shared_api_envelope_and_error_identity() {
         // CC messages.ts:355-458: ordinary and API error share the base factory.

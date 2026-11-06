@@ -95,7 +95,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const SYNTHETIC_MODEL: &str = "<synthetic>";
+use crate::utils::messages::SYNTHETIC_MODEL;
 const TRANSCRIPT_MESSAGE_TYPES: [&str; 5] =
     ["user", "assistant", "attachment", "system", "progress"];
 

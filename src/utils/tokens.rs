@@ -10,14 +10,18 @@
 use crate::services::token_estimation::rough_token_count_estimation_for_messages;
 use crate::types::message::{AssistantContent, AssistantMessage, Message, TokenUsage};
 
-/// Maps to CC `utils/tokens.ts` `getTokenUsage(...)`.
-///
-/// CC filters synthetic assistant rows here. Cometix's typed model-message
-/// layer does not carry synthetic assistant sentinels, so every usage-bearing
-/// assistant message is treated as a real API response.
+/// Maps to CC `utils/tokens.ts:7-20` `getTokenUsage(...)`: synthetic
+/// assistants — a `SYNTHETIC_MESSAGES` text first, or the `<synthetic>`
+/// model (API errors, interruptions) — carry all-zero usage and are no
+/// response to anchor on.
 fn get_token_usage(message: &Message) -> Option<&TokenUsage> {
     match message {
-        Message::Assistant(assistant) => assistant.usage.as_ref(),
+        Message::Assistant(assistant)
+            if !crate::utils::messages::is_synthetic_message(message)
+                && assistant.model.as_deref() != Some(crate::utils::messages::SYNTHETIC_MODEL) =>
+        {
+            assistant.usage.as_ref()
+        }
         _ => None,
     }
 }
@@ -103,15 +107,11 @@ pub fn get_assistant_message_content_length(message: &AssistantMessage) -> usize
 
 /// Maps to CC `utils/tokens.ts` `tokenCountWithEstimation(...)`.
 pub fn token_count_with_estimation(messages: &[Message]) -> i64 {
-    let mut anchor: Option<(usize, &TokenUsage)> = None;
-    for (index, message) in messages.iter().enumerate().rev() {
-        if let Message::Assistant(assistant) = message {
-            if let Some(usage) = assistant.usage.as_ref() {
-                anchor = Some((index, usage));
-                break;
-            }
-        }
-    }
+    let anchor = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| Some((index, get_token_usage(message)?)));
 
     if let Some((index, usage)) = anchor {
         get_token_count_from_usage(usage)
@@ -206,6 +206,41 @@ mod tests {
             newer_without_usage,
             user_after,
         ]));
+    }
+
+    /// CC `tokens.ts:7-20`: an API error is a `<synthetic>` assistant with
+    /// all-zero usage; the estimate anchors on the real response before it,
+    /// so autocompact still sees the context size after an error.
+    #[test]
+    fn synthetic_api_errors_are_not_a_usage_anchor_like_official() {
+        let real = Message::Assistant(AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![AssistantContent::Text("response".to_string())],
+            model: Some("claude".to_string()),
+            stop_reason: Some(crate::types::message::StopReason::EndTurn),
+            usage: Some(TokenUsage {
+                input_tokens: 150_000,
+                output_tokens: 10,
+                ..Default::default()
+            }),
+        });
+        let error = Message::Assistant(crate::utils::messages::create_assistant_api_error_message(
+            "Prompt is too long".to_string(),
+            None,
+            None,
+            None,
+        ));
+        assert!(error_usage_is_zero(&error));
+        let messages = vec![real, user_text("next"), error];
+
+        assert!(token_count_with_estimation(&messages) >= 150_010);
+        assert_eq!(token_count_from_last_api_response(&messages), 150_010);
+    }
+
+    fn error_usage_is_zero(message: &Message) -> bool {
+        matches!(message, Message::Assistant(assistant)
+            if assistant.usage.as_ref().is_some_and(|usage| get_token_count_from_usage(usage) == 0))
     }
 
     #[test]
