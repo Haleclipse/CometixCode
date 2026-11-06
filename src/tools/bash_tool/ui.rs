@@ -40,6 +40,88 @@ const OUTPUT_WRAP_PADDING: usize = 10;
 const MAX_JSON_FORMAT_LENGTH: usize = 10_000;
 const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
+#[derive(Default, iocraft::Props)]
+pub struct BackgroundHintProps {
+    /// CC `onBackground?: () => void` — "used for non-bash tasks like
+    /// agents", called after `backgroundAll`. Every CC mount passes none.
+    pub on_background: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Maps to: CC `tools/BashTool/UI.tsx:30-73` `BackgroundHint` — mounted by
+/// the shell and agent tools through `setToolJSX` once a run passes two
+/// seconds. Ctrl+B (`task:background`, Task context) backgrounds every
+/// foreground task; the hint is hidden, after its hooks, when background
+/// tasks are disabled.
+#[iocraft::component]
+pub fn BackgroundHint(
+    props: &BackgroundHintProps,
+    mut hooks: iocraft::Hooks,
+) -> impl Into<iocraft::AnyElement<'static>> {
+    use crate::keybindings::types::ContextName;
+    use iocraft::prelude::*;
+
+    let store = crate::state::app_state::use_app_state_store(&mut hooks);
+    let runtime = hooks
+        .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
+        .map(|runtime| runtime.clone());
+    let on_background = props.on_background.clone();
+    // Known order difference: Ink dispatches input in mount order, so in CC
+    // the prompt's text input (ctrl+b moves the cursor, not consumed) and
+    // SessionBackgroundHint (backgrounds, records `hasUsedBackgroundTask`,
+    // stops) see Ctrl+B before this later-mounted hint; iocraft dispatches in
+    // tree order, where this slot comes first. The tasks background either
+    // way; the cursor move and the write-only config flag do not happen
+    // (docs/BACKGROUND_HINT_CENSUS.md §3.3).
+    crate::keybindings::use_keybinding::use_keybinding(
+        &mut hooks,
+        runtime,
+        "task:background",
+        ContextName::Task,
+        || true,
+        move || {
+            // Background ALL foreground bash tasks (and agents).
+            crate::tasks::local_shell_task::background_all(&store);
+            if let Some(on_background) = &on_background {
+                on_background();
+            }
+            true
+        },
+    );
+
+    let base_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
+        &mut hooks,
+        "task:background",
+        ContextName::Task,
+        "ctrl+b",
+    );
+    // In tmux, ctrl+b is the prefix key, so it has to be pressed twice.
+    let shortcut = if crate::utils::env::get().terminal.as_deref() == Some("tmux")
+        && base_shortcut == "ctrl+b"
+    {
+        "ctrl+b ctrl+b (twice)".to_string()
+    } else {
+        base_shortcut
+    };
+
+    if crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref(),
+    ) {
+        return element! { View(width: 0u32, height: 0u32) }.into_any();
+    }
+
+    element! {
+        View(padding_left: 5u32) {
+            crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint(
+                shortcut: shortcut,
+                action: "run in background".to_string(),
+                parens: true,
+                dim: true,
+            )
+        }
+    }
+    .into_any()
+}
+
 pub fn render_tool_use_message(command: &str, options: ToolRenderOptions) -> String {
     if let Some(sed_info) = parse_sed_edit_command(command) {
         return if options.show_full() {
@@ -631,6 +713,169 @@ pub(crate) fn output_to_value(output: &super::BashOutput) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_background_hint(
+        runtime: Option<crate::keybindings::keybinding_context::KeybindingRuntime>,
+    ) -> iocraft::Canvas {
+        use iocraft::prelude::*;
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let hint = element! {
+            ContextProvider(value: Context::owned(store)) {
+                BackgroundHint
+            }
+        }
+        .into_any();
+        let hint = match runtime {
+            Some(runtime) => element! {
+                ContextProvider(value: Context::owned(runtime)) { #(Some(hint)) }
+            }
+            .into_any(),
+            None => hint,
+        };
+        element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                #(Some(hint))
+            }
+        }
+        .render(Some(80))
+    }
+
+    /// CC `BashTool/UI.tsx:64-72`: `<Box paddingLeft={5}><Text dimColor>`
+    /// around the parenthesised hint, the shortcut from `useShortcutDisplay`
+    /// (a remapped `task:background` shows its keys).
+    #[test]
+    fn background_hint_renders_the_configured_shortcut_like_official() {
+        use crate::keybindings::keybinding_context::KeybindingRuntime;
+        use crate::keybindings::parser::parse_chord;
+        use crate::keybindings::types::{ContextName, ParsedBinding};
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _enabled =
+            crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+
+        let canvas = render_background_hint(Some(KeybindingRuntime::new(vec![ParsedBinding {
+            chord: parse_chord("ctrl+t"),
+            action: Some("task:background".to_string()),
+            context: ContextName::Task,
+        }])));
+        let text = canvas.to_string();
+        let row = text
+            .lines()
+            .find(|row| row.contains("to run in background"))
+            .unwrap_or_else(|| panic!("canvas=\n{text}"));
+        assert_eq!(row.trim_end(), "     (ctrl+t to run in background)");
+        assert!(
+            canvas
+                .resolved_text_style(6, 0)
+                .expect("hint style")
+                .is_dim(),
+            "canvas=\n{text}"
+        );
+    }
+
+    /// CC `BashTool/UI.tsx:38-48`: Ctrl+B (`task:background`, Task context)
+    /// backgrounds every foreground task through `backgroundAll`.
+    #[test]
+    fn background_hint_ctrl_b_backgrounds_foreground_tasks_like_official() {
+        use crate::tasks::local_agent_task as agents;
+        use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+        use futures::StreamExt;
+        use iocraft::prelude::*;
+
+        #[component]
+        fn ForegroundProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+            let foreground = crate::state::app_state::use_app_state(
+                &mut hooks,
+                crate::tasks::local_shell_task::has_foreground_tasks,
+            );
+            element! { Text(content: format!("foreground={foreground}")) }
+        }
+
+        struct TestAgent(String);
+        impl Drop for TestAgent {
+            fn drop(&mut self) {
+                agents::unregister_agent_foreground(&self.0);
+                agents::remove_local_agent_task_entry(&self.0);
+            }
+        }
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _agent_lock = agents::TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _enabled = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let _agent = TestAgent(
+            agents::register_agent_foreground_with_store(
+                agents::RegisterAgentForegroundParams {
+                    agent_id: format!("background-hint-{}", uuid::Uuid::new_v4()),
+                    description: "background hint".into(),
+                    prompt: "ctrl+b probe".into(),
+                    selected_agent: crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
+                        "general-purpose",
+                        "ctrl+b probe",
+                        crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
+                    ),
+                    auto_background_ms: None,
+                    tool_use_id: None,
+                },
+                Some(store.clone()),
+            )
+            .task_id,
+        );
+
+        let mut app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store),
+                        children: crate::state::app_state::ProviderChildren::new(|| element! {
+                            View(flex_direction: FlexDirection::Column) {
+                                BackgroundHint
+                                ForegroundProbe
+                            }
+                        }.into_any()),
+                    )
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        futures::executor::block_on(async move {
+            let mut frames =
+                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
+            loop {
+                let text = frames.next().await.expect("the app ended").to_string();
+                if text.contains("to run in background") && text.contains("foreground=true") {
+                    break;
+                }
+            }
+            let mut ctrl_b = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('b'));
+            ctrl_b.modifiers = KeyModifiers::CONTROL;
+            keys.try_send(TerminalEvent::Key(ctrl_b)).unwrap();
+            loop {
+                let text = frames.next().await.expect("the app ended").to_string();
+                if text.contains("foreground=false") {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// CC `BashTool/UI.tsx:58-61`: hidden, after its hooks, when background
+    /// tasks are disabled.
+    #[test]
+    fn background_hint_is_hidden_when_background_tasks_are_disabled_like_official() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _disabled =
+            crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+        assert_eq!(render_background_hint(None).to_string().trim(), "");
+    }
 
     #[test]
     fn bash_tool_use_renders_sed_in_place_edit_as_file_path() {

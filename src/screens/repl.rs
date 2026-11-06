@@ -694,6 +694,7 @@ fn build_repl_process_user_input_context(
     response_length_sink: crate::tool::ResponseLengthSink,
     stream_mode_sink: crate::tool::StreamModeSink,
     on_compact_progress: crate::tool::CompactProgressCallback,
+    set_local_ui: crate::tool::SetLocalUi,
 ) -> ToolUseContext {
     let app_snapshot = app_store.get();
     let main_loop_model = repl_main_loop_model(&app_snapshot);
@@ -707,6 +708,8 @@ fn build_repl_process_user_input_context(
     // CC `REPL.tsx:3272-3295`, beside `setResponseLength` (`:3257`).
     context.stream_mode_sink = stream_mode_sink;
     context.on_compact_progress = on_compact_progress;
+    // CC `REPL.tsx:3245` `setToolJSX`.
+    context.set_local_ui = set_local_ui;
     // Maps to CC `REPL.tsx:3192` + `:3206-3208`. Runs AFTER `with_app_store`,
     // which is the `const s = store.getState()` half (`:3165`): the overlay is
     // the builder's LAST word on `agentDefinitions`, never the store read's.
@@ -954,6 +957,7 @@ fn apply_repl_query_turn_context(
     response_length_sink: crate::tool::ResponseLengthSink,
     stream_mode_sink: crate::tool::StreamModeSink,
     on_compact_progress: crate::tool::CompactProgressCallback,
+    set_local_ui: crate::tool::SetLocalUi,
 ) -> Option<crate::utils::tool_result_storage::ContentReplacementState> {
     params.tool_use_context.tool_permission_context = command_permission_context;
 
@@ -1077,6 +1081,8 @@ fn apply_repl_query_turn_context(
     params.tool_use_context.response_length_sink = response_length_sink;
     params.tool_use_context.stream_mode_sink = stream_mode_sink;
     params.tool_use_context.on_compact_progress = on_compact_progress;
+    // CC `REPL.tsx:3245` `setToolJSX` on the same builder call.
+    params.tool_use_context.set_local_ui = set_local_ui;
 
     query_content_replacement_state
 }
@@ -1274,6 +1280,9 @@ enum LocalCommandPanel {
     It2Setup {
         request: It2SetupPromptRequest,
     },
+    /// A shell or agent tool's `<BackgroundHint />` (see
+    /// [`crate::tool::LocalUiElement`]).
+    BackgroundHint,
 }
 
 /// Rust-side state for official CC `toolJSX` / local-jsx command UI.
@@ -1296,6 +1305,13 @@ struct ActiveLocalCommandUi {
     panel: LocalCommandPanel,
     invocation: Option<SlashCommandInvocation>,
     should_hide_prompt_input: bool,
+    /// CC `toolJSX.shouldContinueAnimation`: dialogs may show and Messages may
+    /// animate while this UI is up (`REPL.tsx:2697-2698`,
+    /// `Messages.tsx:764-767`).
+    should_continue_animation: bool,
+    /// CC `toolJSX.showSpinner`: the spinner stays while this UI is up
+    /// (`REPL.tsx:2245-2246`).
+    show_spinner: bool,
     is_local_command_ui: bool,
     is_immediate: bool,
 }
@@ -1312,6 +1328,8 @@ impl PartialEq for ActiveLocalCommandUi {
             && self.panel == other.panel
             && self.invocation == other.invocation
             && self.should_hide_prompt_input == other.should_hide_prompt_input
+            && self.should_continue_animation == other.should_continue_animation
+            && self.show_spinner == other.show_spinner
             && self.is_local_command_ui == other.is_local_command_ui
             && self.is_immediate == other.is_immediate
     }
@@ -1451,8 +1469,9 @@ fn visible_streaming_text(raw: &str, mode: StreamingTextDisplayMode) -> Option<S
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ShowSpinnerInput {
     /// CC `!toolJSX || toolJSX.showSpinner === true` (REPL.tsx:2245-2263),
-    /// named for this port's toolJSX counterpart, the local command UI
-    /// (CC local-jsx, `CommandKind::LocalUi`) or the `!` shell row.
+    /// over this port's toolJSX counterparts: the local command UI (CC
+    /// local-jsx, `CommandKind::LocalUi`, or a tool's UI) and the `!` shell
+    /// row.
     local_command_ui_allows_spinner: bool,
     tool_use_confirm_queue_empty: bool,
     prompt_queue_empty: bool,
@@ -2860,18 +2879,31 @@ impl ActiveLocalCommandUi {
             // through the direct immediate path with shouldHidePromptInput:
             // false so the prompt and notifications remain mounted.
             should_hide_prompt_input: !(is_immediate && is_query_active),
+            // `processSlashCommand.tsx:836-842` sets `showSpinner: false`
+            // and no `shouldContinueAnimation`; the immediate path
+            // (`handlePromptSubmit.ts:302-308`) sets neither.
+            should_continue_animation: false,
+            show_spinner: false,
             is_local_command_ui: true,
             is_immediate,
         }
     }
 
-    fn from_it2_setup_request(request: It2SetupPromptRequest) -> Self {
+    /// A tool's `setToolJSX(args)` — see [`repl_set_local_ui`].
+    fn from_tool(args: crate::tool::LocalUiArgs) -> Self {
         Self {
             completion: Arc::new(std::sync::OnceLock::new()),
             resolve: None,
-            panel: LocalCommandPanel::It2Setup { request },
+            panel: match args.element {
+                crate::tool::LocalUiElement::BackgroundHint => LocalCommandPanel::BackgroundHint,
+                crate::tool::LocalUiElement::It2SetupPrompt(request) => {
+                    LocalCommandPanel::It2Setup { request }
+                }
+            },
             invocation: None,
-            should_hide_prompt_input: true,
+            should_hide_prompt_input: args.should_hide_prompt_input,
+            should_continue_animation: args.should_continue_animation,
+            show_spinner: args.show_spinner,
             is_local_command_ui: false,
             is_immediate: false,
         }
@@ -2893,6 +2925,8 @@ impl ActiveLocalCommandUi {
     }
 }
 
+/// Maps to: CC `REPL.tsx:1489-1527` `setToolJSX` with `args` set: a local
+/// command UI is stored as such; while one is up, any other UI is ignored.
 fn set_local_command_ui(
     current: Option<ActiveLocalCommandUi>,
     next: ActiveLocalCommandUi,
@@ -2905,21 +2939,35 @@ fn set_local_command_ui(
     Some(next)
 }
 
-fn clear_local_command_ui(current: Option<ActiveLocalCommandUi>) -> Option<ActiveLocalCommandUi> {
-    match current {
-        Some(active) if active.is_local_command_ui => None,
-        other => other,
-    }
-}
-
-fn preserve_local_command_ui_against_non_local_tool_update(
-    current: Option<ActiveLocalCommandUi>,
-) -> Option<ActiveLocalCommandUi> {
-    // Mirrors official `setToolJSX`: while a local command UI is active,
-    // ordinary tool UI updates cannot overwrite it unless the caller uses the
-    // explicit clear-local path. Prompt help is not a local command invocation,
-    // so it is not preserved by this guard.
-    current.filter(|active| active.is_local_command_ui)
+/// The REPL's `setToolJSX` as tools receive it in their `ToolUseContext`
+/// (CC `REPL.tsx:1489-1527`, handed out by `getToolUseContext`). Tools call
+/// it from their own threads; a call that leaves the UI as it is does not
+/// write, so a progress tick re-sending the same hint does not re-render.
+///
+/// `try_write` blocks on the state's lock (it only fails once the REPL is
+/// gone), so the UI thread must never hold two borrows of this state in one
+/// statement: a tool's write queued between them would deadlock it.
+fn repl_set_local_ui(
+    active_local_command_ui: State<Option<ActiveLocalCommandUi>>,
+) -> crate::tool::SetLocalUi {
+    crate::tool::SetLocalUi::new(move |args| {
+        let mut active_local_command_ui = active_local_command_ui;
+        let Some(mut current) = active_local_command_ui.try_write() else {
+            return;
+        };
+        // `:1508-1517`: under a local command UI a tool's update — a UI or
+        // null — is ignored outright.
+        if current
+            .as_ref()
+            .is_some_and(|active| active.is_local_command_ui)
+        {
+            return;
+        }
+        let next = args.map(ActiveLocalCommandUi::from_tool);
+        if *current != next {
+            *current = next;
+        }
+    })
 }
 
 fn local_command_result_messages(
@@ -5348,7 +5396,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                     }
                 } else {
-                    active_local_command_ui.set(clear_local_command_ui(active));
+                    // `clearLocalJSX: true`.
+                    active_local_command_ui.set(None);
                 }
             }
         }
@@ -5416,6 +5465,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 &thinking, repl_response_length_sink(response_length_ref),
                 repl_stream_mode_sink(stream_mode),
                 repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
+                repl_set_local_ui(active_local_command_ui),
             );
             let overrides = overrides.clone();
             async move {
@@ -5595,9 +5645,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         move || on_cancel()
     };
     // Maps to: CC isContextActive guards (useCancelRequest.ts:141-148).
-    // Messages screen and local command panels own their own Escape.
-    let cancel_request_context_blocked =
-        active_local_command_ui.read().is_some() || screen.get() == Screen::Transcript;
+    // Messages screen and local command panels own their own Escape. A tool's
+    // UI does not: CC gates on `toolJSX?.isLocalJSXCommand` (`REPL.tsx:2912`),
+    // so Escape still cancels while a background hint is up.
+    let cancel_request_context_blocked = active_local_command_ui
+        .read()
+        .as_ref()
+        .is_some_and(|active| active.is_local_command_ui)
+        || screen.get() == Screen::Transcript;
 
     hooks.use_future({
         let runtime_mcp_context = runtime_mcp_context.clone();
@@ -5616,7 +5671,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut response_length_ref = response_length_ref;
         let mut stop_hook_spinner_state = stop_hook_spinner_state;
         let mut active_query = active_query;
-        let mut active_local_command_ui = active_local_command_ui;
         let mut permission_queue = permission_queue;
         let mut classifier_approvals = classifier_approvals;
         let permission_store = permission_store.clone();
@@ -6096,10 +6150,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         Ok(QueryEvent::StructuredOutput(_)) => {
                             // StructuredOutput is SDK/headless-only.
                         }
-                        Ok(QueryEvent::It2SetupPromptRequest(request)) => {
-                            active_local_command_ui
-                                .set(Some(ActiveLocalCommandUi::from_it2_setup_request(request)));
-                        }
                         event @ (Ok(QueryEvent::Terminal(_)) | Err(_)) => {
                             // Maps to CC `QueryEngine.query()` eager/cowork
                             // result boundary.
@@ -6298,8 +6348,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             ..Default::default()
                         };
                         if is_immediate {
-                            let current = local_ui.read().clone();
-                            local_ui.set(clear_local_command_ui(current));
+                            // `clearLocalJSX: true`.
+                            local_ui.set(None);
                         }
                         let _ =
                             work_done.try_send(result_with_rows(local_command_ui_on_done_rows(
@@ -6547,9 +6597,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         };
                         if is_immediate {
                             // CC REPL.tsx:4346-4381: immediate onDone clears
-                            // local JSX before its rows.
-                            let current = local_ui.read().clone();
-                            local_ui.set(clear_local_command_ui(current));
+                            // local JSX before its rows (`clearLocalJSX`).
+                            local_ui.set(None);
                         }
                         let _ =
                             work_done.try_send(result_with_rows(local_command_ui_on_done_rows(
@@ -6567,8 +6616,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             error.to_string(),
                         ));
                         if !is_immediate {
-                            let current = local_ui.read().clone();
-                            local_ui.set(clear_local_command_ui(current));
+                            // `processSlashCommand.tsx:851-855` `clearLocalJSX`.
+                            local_ui.set(None);
                         }
                     }
                 }
@@ -6629,8 +6678,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         ..Default::default()
                     };
                     if is_immediate {
-                        let current = local_ui.read().clone();
-                        local_ui.set(clear_local_command_ui(current));
+                        // `clearLocalJSX: true`.
+                        local_ui.set(None);
                     }
                     let _ = work_done.try_send(result_with_rows(local_command_ui_on_done_rows(
                         &app_store_for_rename, &invocation, &done, is_immediate,
@@ -6876,14 +6925,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         };
                         let processed =
                             process_bash_command(&first_command.value, outcome, Vec::new());
-                        // `executeUserInput` clears the local command UI
-                        // (`handlePromptSubmit.ts:546-552`), then its rows
-                        // reach `onQuery` (`shouldQuery` false), which writes
-                        // them once the guard admits the turn.
-                        let shown = active_local_command_ui.read().clone();
-                        if shown.as_ref().is_some_and(|ui| ui.is_local_command_ui) {
-                            active_local_command_ui.set(clear_local_command_ui(shown));
-                        }
+                        // `executeUserInput` clears the UI with
+                        // `clearLocalJSX` (`handlePromptSubmit.ts:546-552`),
+                        // then its rows reach `onQuery` (`shouldQuery`
+                        // false), which writes them once the guard admits
+                        // the turn.
+                        active_local_command_ui.set(None);
                         // C3c-4: one messages array serves both — the user
                         // rows become `Message` entries, so the model
                         // projection sees them without a separate write.
@@ -6970,6 +7017,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         repl_response_length_sink(response_length_ref_for_submit),
                         repl_stream_mode_sink(stream_mode),
                         repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
+                        repl_set_local_ui(active_local_command_ui),
                     )
                 });
                 // CC `processTextPrompt.ts:66-88` mints ONE user message carrying the
@@ -7042,11 +7090,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 &args,
                                 &error,
                             );
-                            // `handlePromptSubmit.ts:546-552`.
-                            let shown = active_local_command_ui.read().clone();
-                            if shown.as_ref().is_some_and(|ui| ui.is_local_command_ui) {
-                                active_local_command_ui.set(clear_local_command_ui(shown));
-                            }
+                            // `handlePromptSubmit.ts:546-552` `clearLocalJSX`.
+                            active_local_command_ui.set(None);
                             if let Some(generation) =
                                 try_start_query(&query_guard_for_submit, &processed.messages)
                             {
@@ -7157,9 +7202,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 {
                     // CC REPL.tsx:4336-4395: the immediate path calls the
                     // command itself, so processSlashCommand's rows never
-                    // exist; its onDone clears the local UI and adds its own.
-                    let current = active_local_command_ui.read().clone();
-                    active_local_command_ui.set(clear_local_command_ui(current));
+                    // exist; its onDone clears the UI (`clearLocalJSX`) and
+                    // adds its own.
+                    active_local_command_ui.set(None);
                     append_history_rows(
                         &mut history_state,
                         immediate_local_command_ui_done_messages(
@@ -7459,8 +7504,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         });
                     }
                     Some(SlashCommandAction::ClearConversation { .. }) => {
-                        let current = active_local_command_ui.read().clone();
-                        active_local_command_ui.set(clear_local_command_ui(current));
+                        active_local_command_ui.set(None);
                     }
                     Some(SlashCommandAction::OpenMessageSelector) => {
                         // Maps to: CC REPL.tsx:3238 `openMessageSelector` (rewind.ts
@@ -7478,8 +7522,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             &query_guard_for_submit,
                         );
                         permission_queue.set(Vec::new());
-                        let current = active_local_command_ui.read().clone();
-                        active_local_command_ui.set(clear_local_command_ui(current));
+                        active_local_command_ui.set(None);
                         exit_flow_active.set(true);
                     }
                     None => {}
@@ -7531,18 +7574,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         _ => {}
                     }
                     let query_params = result.query_params.clone();
-                    // CC `executeUserInput` clears the local command UI once
+                    // CC `executeUserInput` clears the UI once
                     // `processUserInput` has returned (`handlePromptSubmit.ts:
-                    // 546-583`), whatever UI it is (`REPL.tsx:1508-1515`): a
-                    // UI that answered stays up until then.
+                    // 546-583`), whatever UI it is: `clearLocalJSX` ends at
+                    // null with or without a local command UI up
+                    // (`REPL.tsx:1508-1521`). A UI that answered stays up
+                    // until then.
                     let mut clear_local_command_ui_shown = {
                         let mut active_local_command_ui = active_local_command_ui;
-                        move || {
-                            let current = active_local_command_ui.read().clone();
-                            if current.as_ref().is_some_and(|ui| ui.is_local_command_ui) {
-                                active_local_command_ui.set(clear_local_command_ui(current));
-                            }
-                        }
+                        move || active_local_command_ui.set(None)
                     };
                     if result.messages.is_empty() {
                         // CC `handlePromptSubmit.ts:572-586`: no messages, no
@@ -7675,6 +7715,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     spinner_color,
                                     spinner_shimmer_color,
                                 ),
+                                repl_set_local_ui(active_local_command_ui),
                             );
                             if let Some(state) = next_content_replacement_state {
                                 content_replacement_state.set(state);
@@ -8235,6 +8276,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     repl_response_length_sink(response_length_ref_for_inbox),
                     repl_stream_mode_sink(stream_mode),
                     repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
+                    repl_set_local_ui(active_local_command_ui),
                 );
                 // Skipping-hooks seam (TaskList #45): this fires from a
                 // synchronous poller callback, so it cannot await the outer
@@ -8298,6 +8340,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     repl_response_length_sink(response_length_ref_for_inbox),
                     repl_stream_mode_sink(stream_mode),
                     repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
+                    repl_set_local_ui(active_local_command_ui),
                 );
                 if let Some(state) = next_content_replacement_state {
                     content_replacement_state.set(state);
@@ -8393,8 +8436,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             &query_guard_for_exit,
         );
         permission_queue.set(Vec::new());
-        let current = active_local_command_ui.read().clone();
-        active_local_command_ui.set(clear_local_command_ui(current));
+        active_local_command_ui.set(None);
         // Maps to: CC REPL.tsx:4884-4885 handleExit non-worktree path —
         // `await exitMod.call(() => {})`: the no-op onDone drops the goodbye
         // and gracefulShutdown exits directly; no ExitFlow mounts. The
@@ -8462,14 +8504,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 );
             }
             if let Some(mut current) = active_local_command_ui.try_write() {
-                // REPL.tsx:4346-4351: the immediate onDone clears whatever
-                // local JSX is shown; a dispatched completion only its own.
+                // REPL.tsx:4346-4351: the immediate onDone's `clearLocalJSX`
+                // clears whatever is shown; a dispatched completion only its
+                // own.
                 let clear = current.as_ref().is_some_and(|current| {
-                    if is_immediate {
-                        current.is_local_command_ui
-                    } else {
-                        Arc::ptr_eq(&current.completion, &active.completion)
-                    }
+                    is_immediate || Arc::ptr_eq(&current.completion, &active.completion)
                 });
                 if clear {
                     *current = None;
@@ -8515,7 +8554,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
             return;
         }
-        active_local_command_ui.set(clear_local_command_ui(current.clone()));
+        // `clearLocalJSX: true`.
+        active_local_command_ui.set(None);
         let Some(active) = current else {
             return;
         };
@@ -9058,10 +9098,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         only_sleep_tool_active(&model_messages, &in_progress_tool_use_ids_value);
     // Maps to: CC `screens/REPL.tsx:2245-2263` `showSpinner`, including the
     // input-processing, teammate, queue, worker, Sleep-only, and brief-only
-    // branches. Local command/shell panels are the Rust toolJSX projection;
-    // none currently opt into `showSpinner: true`.
+    // branches. Local command/shell panels are the Rust toolJSX projection:
+    // `!toolJSX || toolJSX.showSpinner === true` (`:2246`), which only a
+    // tool's background hint sets.
     let show_spinner = should_show_spinner(ShowSpinnerInput {
-        local_command_ui_allows_spinner: active_local_command_ui_snapshot.is_none()
+        local_command_ui_allows_spinner: active_local_command_ui_snapshot
+            .as_ref()
+            .is_none_or(|active| active.show_spinner)
             && active_prompt_shell_command_snapshot.is_none(),
         tool_use_confirm_queue_empty: current_permission.is_none(),
         // CC `promptQueue` (hook prompt requests, `components/hooks/PromptDialog`)
@@ -9213,13 +9256,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     });
     let elicitation_queued = current_elicitation.is_some();
 
-    // Maps to: CC REPL.tsx:2696-2697 `allowDialogsWithAnimation = !toolJSX ||
-    // toolJSX.shouldContinueAnimation`. Both of this REPL's toolJSX stand-ins
-    // lack the flag: local-jsx command panels (processSlashCommand.tsx:836-842)
-    // and the `!` bash-mode progress row (processBashCommand.tsx:58-92 sets
-    // toolJSX without it, and its inner override keeps only `.jsx`, dropping
-    // BashTool's).
-    let allow_dialogs_with_animation = active_local_command_ui_snapshot.is_none()
+    // Maps to: CC REPL.tsx:2697-2698 `allowDialogsWithAnimation = !toolJSX ||
+    // toolJSX.shouldContinueAnimation`. Only a tool's background hint sets the
+    // flag ("This prevents deadlocks when agents set background hints while
+    // waiting for user interaction", `:2661-2663`); local-jsx command panels
+    // (processSlashCommand.tsx:836-842) and the `!` bash-mode progress row
+    // (processBashCommand.tsx:58-92 sets toolJSX without it, and its inner
+    // override keeps only `.jsx`, dropping BashTool's) lack it.
+    let allow_dialogs_with_animation = active_local_command_ui_snapshot
+        .as_ref()
+        .is_none_or(|active| active.should_continue_animation)
         && active_prompt_shell_command_snapshot.is_none();
     // Maps to: CC REPL.tsx:2765 `const focusedInputDialog =
     // getFocusedInputDialog()` and :2778 `focusedInputDialogRef.current = ...`.
@@ -9264,9 +9310,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to: CC REPL.tsx:6165-6172 — the prompt-screen Messages receives
     // REPL's `toolJSX`, `toolUseConfirmQueue` and `isMessageSelectorVisible`,
     // and turns them into `canAnimate` itself (Messages.tsx:764-767); the
-    // transcript site passes `null`, `[]` and `false` (:5824-5827). This
-    // REPL's toolJSX counterparts — a local command UI or the `!` shell row —
-    // never let animation continue, which is `!allow_dialogs_with_animation`.
+    // transcript site passes `null`, `[]` and `false` (:5824-5827). Its
+    // toolJSX half is `!toolJSX || toolJSX.shouldContinueAnimation`, the same
+    // condition as `allow_dialogs_with_animation`: only a tool's background
+    // hint lets animation continue.
     let (
         messages_local_command_ui_pauses_animation,
         messages_tool_use_confirm_queue_len,
@@ -9750,7 +9797,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     && current_permission.is_none()
                     && spinner_app_snapshot.pending_worker_request.is_none()
                     && spinner_app_snapshot.pending_sandbox_request.is_none()
-                    && active_local_command_ui_snapshot.is_none(),
+                    // `isShowingLocalJSXCommand` (`:1587-1588`): a tool's UI
+                    // does not stop the title.
+                    && active_local_command_ui_snapshot
+                        .as_ref()
+                        .is_none_or(|active| !active.is_local_command_ui),
                 title: terminal_tab_title.clone(),
                 disabled: terminal_title_disabled,
                 no_prefix: false,
@@ -10021,19 +10072,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Stats => Some(element! {
                         Stats(on_close: on_local_command_ui_done.clone())
                     }.into_any()),
+                    // `onDone` only resolves spawnMultiAgent's Promise; the
+                    // tool then calls `setToolJSX(null)` (`:350-360`).
                     LocalCommandPanel::It2Setup { request } => {
                         let request_for_done = request.clone();
-                        let mut active_local_command_ui_for_done = active_local_command_ui;
                         Some(element! {
                             It2SetupPrompt(
                                 tmux_available: request.tmux_available,
-                                on_done: move |result| {
-                                    request_for_done.respond(result);
-                                    active_local_command_ui_for_done.set(None);
-                                },
+                                on_done: move |result| request_for_done.respond(result),
                             )
                         }.into_any())
                     }
+                    LocalCommandPanel::BackgroundHint => Some(element! {
+                        crate::tools::bash_tool::ui::BackgroundHint
+                    }.into_any()),
                 }
             }))
 
@@ -10248,7 +10300,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
-                    LocalCommandPanel::It2Setup { .. } => None,
+                    LocalCommandPanel::It2Setup { .. } | LocalCommandPanel::BackgroundHint => None,
                 }
             }))
 
@@ -13743,6 +13795,7 @@ mod tests {
             crate::tool::ResponseLengthSink::default(),
             crate::tool::StreamModeSink::default(),
             crate::tool::CompactProgressCallback::default(),
+            crate::tool::SetLocalUi::default(),
         );
 
         assert_eq!(context.messages, messages);
@@ -13822,6 +13875,7 @@ mod tests {
                 crate::tool::ResponseLengthSink::default(),
                 crate::tool::StreamModeSink::default(),
                 crate::tool::CompactProgressCallback::default(),
+                crate::tool::SetLocalUi::default(),
             )
         };
 
@@ -14019,6 +14073,7 @@ mod tests {
         let repl_length_sink = crate::tool::ResponseLengthSink::new(|_| {});
         let repl_stream_mode_sink = crate::tool::StreamModeSink(Some(Arc::new(|_: &str| {})));
         let repl_compact_progress = crate::tool::CompactProgressCallback::new(|_| {});
+        let repl_set_local_ui = crate::tool::SetLocalUi::new(|_| {});
         let make_params = |context: ToolUseContext| crate::query::QueryParams {
             turn_id: "turn-1".to_string(),
             input: "/mcp-prompt".to_string(),
@@ -14053,6 +14108,7 @@ mod tests {
             crate::tool::ResponseLengthSink::default(),
             crate::tool::StreamModeSink::default(),
             crate::tool::CompactProgressCallback::default(),
+            crate::tool::SetLocalUi::default(),
         ));
         let builder_replacement_state = apply_repl_query_turn_context(
             &mut builder_params,
@@ -14074,6 +14130,7 @@ mod tests {
             repl_length_sink.clone(),
             repl_stream_mode_sink.clone(),
             repl_compact_progress.clone(),
+            repl_set_local_ui.clone(),
         );
 
         // Shape 2: the MCP-prompt slash path's permission-only shell.
@@ -14104,6 +14161,7 @@ mod tests {
             repl_length_sink.clone(),
             repl_stream_mode_sink.clone(),
             repl_compact_progress.clone(),
+            repl_set_local_ui.clone(),
         );
 
         let builder = &builder_params.tool_use_context;
@@ -14146,6 +14204,15 @@ mod tests {
                     .0
                     .as_ref()
                     .zip(repl_compact_progress.0.as_ref())
+                    .is_some_and(|(installed, repl)| Arc::ptr_eq(installed, repl))
+            );
+            // CC `REPL.tsx:3245`: and the REPL's `setToolJSX`.
+            assert!(
+                context
+                    .set_local_ui
+                    .0
+                    .as_ref()
+                    .zip(repl_set_local_ui.0.as_ref())
                     .is_some_and(|(installed, repl)| Arc::ptr_eq(installed, repl))
             );
         }
@@ -14290,6 +14357,7 @@ mod tests {
                     crate::tool::ResponseLengthSink::default(),
                     crate::tool::StreamModeSink::default(),
                     crate::tool::CompactProgressCallback::default(),
+                    crate::tool::SetLocalUi::default(),
                 );
 
                 // `void closeOpenDiffs(ideClient)` runs detached.
@@ -14425,6 +14493,7 @@ mod tests {
                 crate::tool::ResponseLengthSink::default(),
                 crate::tool::StreamModeSink::default(),
                 crate::tool::CompactProgressCallback::default(),
+                crate::tool::SetLocalUi::default(),
             ))
         };
         // Shape B — MCP-prompt slash path: no builder at all.
@@ -14471,6 +14540,7 @@ mod tests {
                 crate::tool::ResponseLengthSink::default(),
                 crate::tool::StreamModeSink::default(),
                 crate::tool::CompactProgressCallback::default(),
+                crate::tool::SetLocalUi::default(),
             );
         }
 
@@ -14530,6 +14600,7 @@ mod tests {
                 crate::tool::ResponseLengthSink::default(),
                 crate::tool::StreamModeSink::default(),
                 crate::tool::CompactProgressCallback::default(),
+                crate::tool::SetLocalUi::default(),
             );
         }
         for (params, seed) in &unrestricted {
@@ -18316,31 +18387,25 @@ mod tests {
             slash_invocation("status", ""),
             true,
         );
-        let preserved =
-            preserve_local_command_ui_against_non_local_tool_update(Some(active.clone()));
-        assert_eq!(preserved, Some(active.clone()));
-
-        assert_eq!(
-            clear_local_command_ui(Some(active.clone())),
-            None,
-            "explicit clearLocalJSX equivalent should clear the preserved local command UI"
-        );
-
-        let non_local_tool_ui = ActiveLocalCommandUi {
-            is_local_command_ui: false,
+        let tool_ui = ActiveLocalCommandUi::from_tool(crate::tool::LocalUiArgs {
+            element: crate::tool::LocalUiElement::BackgroundHint,
             should_hide_prompt_input: false,
-            is_immediate: false,
-            ..active.clone()
-        };
+            should_continue_animation: true,
+            show_spinner: true,
+        });
         assert_eq!(
-            clear_local_command_ui(Some(non_local_tool_ui.clone())),
-            Some(non_local_tool_ui.clone()),
-            "clearLocalJSX equivalent should not clear ordinary non-local tool UI state"
-        );
-        assert_eq!(
-            set_local_command_ui(Some(active.clone()), non_local_tool_ui),
+            set_local_command_ui(Some(active.clone()), tool_ui.clone()),
             Some(active.clone()),
             "ordinary non-local tool UI updates should not overwrite an active local command UI"
+        );
+        assert_eq!(
+            set_local_command_ui(None, tool_ui.clone()),
+            Some(tool_ui.clone()),
+        );
+        // A local command UI replaces a tool's (`:1500-1505`).
+        assert_eq!(
+            set_local_command_ui(Some(tool_ui), active.clone()),
+            Some(active.clone()),
         );
 
         let replacement = ActiveLocalCommandUi::from_slash_command(
@@ -18353,6 +18418,68 @@ mod tests {
             Some(replacement),
             "new local command UI descriptors replace the currently active one"
         );
+    }
+
+    #[derive(Default, Props)]
+    struct LocalUiStateProbeProps {
+        slot: Option<Arc<Mutex<Option<State<Option<ActiveLocalCommandUi>>>>>>,
+    }
+
+    /// Holds a REPL-style `active_local_command_ui` state for
+    /// [`repl_set_local_ui_ignores_tools_under_a_local_command_ui_like_official`].
+    #[component]
+    fn LocalUiStateProbe(
+        props: &LocalUiStateProbeProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let state = hooks.use_state(|| Option::<ActiveLocalCommandUi>::None);
+        if let Some(slot) = props.slot.as_ref() {
+            *slot.lock().unwrap() = Some(state);
+        }
+        element! { Text(content: "probe") }
+    }
+
+    /// CC `REPL.tsx:1489-1527` for a tool's calls: a UI or `null` replaces
+    /// whatever tool UI is up; under a local command UI both are ignored.
+    #[test]
+    fn repl_set_local_ui_ignores_tools_under_a_local_command_ui_like_official() {
+        let slot = Arc::new(Mutex::new(None));
+        let mut app = element! { LocalUiStateProbe(slot: Some(slot.clone())) };
+        futures::executor::block_on(async {
+            let (_keys, events) = async_channel::unbounded::<TerminalEvent>();
+            let mut frames =
+                Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events)));
+            frames.next().await.expect("the probe rendered");
+            let mut state = slot.lock().unwrap().expect("the probe's state");
+            let set_local_ui = repl_set_local_ui(state);
+            let hint = crate::tool::LocalUiArgs {
+                element: crate::tool::LocalUiElement::BackgroundHint,
+                should_hide_prompt_input: false,
+                should_continue_animation: true,
+                show_spinner: true,
+            };
+
+            set_local_ui.call(Some(hint.clone()));
+            assert_eq!(
+                *state.read(),
+                Some(ActiveLocalCommandUi::from_tool(hint.clone()))
+            );
+            set_local_ui.call(None);
+            assert_eq!(*state.read(), None);
+
+            let local = ActiveLocalCommandUi::from_slash_command(
+                LocalCommandUi::Settings {
+                    default_tab: LocalSettingsTab::Status,
+                },
+                slash_invocation("status", ""),
+                true,
+            );
+            state.set(Some(local.clone()));
+            set_local_ui.call(Some(hint));
+            assert_eq!(*state.read(), Some(local.clone()));
+            set_local_ui.call(None);
+            assert_eq!(*state.read(), Some(local));
+        });
     }
 
     /// Local command rows are `System(LocalCommand)` (CC
@@ -20644,6 +20771,327 @@ mod tests {
         let text = next_turn.to_string();
         assert!(!text.contains("hooks"), "{text}");
         assert!(!ansi(&next_turn).contains(&system_blue), "{text}");
+    }
+
+    /// A tool's background hint through the turn context's `setToolJSX`
+    /// (`BashTool.tsx:1451-1456` into `REPL.tsx:1489-1527`). It sets
+    /// `showSpinner` and `shouldContinueAnimation`, keeps the prompt input,
+    /// and is no local-JSX command, so: the spinner stays (`:2245-2246`),
+    /// Escape still cancels the turn (`isLocalJSXCommand`, `:2912`), typing
+    /// still reaches the prompt (`:6732`), and the tool's
+    /// `setToolJSX(null)` takes it down.
+    #[tokio::test]
+    async fn tool_background_hint_keeps_spinner_cancel_and_prompt_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (unused, _unused_events, _unused_commands) = held_query_handle("unused-query");
+        let (first, _first_events, first_commands) = held_query_handle("first-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: unused,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::new(Mutex::new(std::collections::VecDeque::from([first]))),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        // (query_active, query_id, show_spinner)
+        let state = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            (
+                snapshot.query_active,
+                snapshot.query_id.clone(),
+                snapshot.show_spinner,
+            )
+        };
+        const HINT: &str = "to run in background)";
+
+        frames.next().await.expect("the REPL ended");
+        for event in text_input_events("first prompt") {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("background hint: waiting for the turn");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, Some("first-query".to_string()), true) {
+                break;
+            }
+        }
+        let context = probe.started_queries.lock().unwrap()[0]
+            .tool_use_context
+            .clone();
+        let hint = crate::tool::LocalUiArgs {
+            element: crate::tool::LocalUiElement::BackgroundHint,
+            should_hide_prompt_input: false,
+            should_continue_animation: true,
+            show_spinner: true,
+        };
+        context.set_local_ui.call(Some(hint.clone()));
+        eprintln!("background hint: waiting for the hint");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if frame.to_string().contains(HINT) {
+                break;
+            }
+        }
+        assert_eq!(state(), (true, Some("first-query".to_string()), true));
+        // A progress tick sending the same hint again changes nothing.
+        context.set_local_ui.call(Some(hint));
+
+        keys.try_send(key(KeyCode::Esc)).unwrap();
+        eprintln!("background hint: waiting for Escape to cancel the turn");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if !state().0 {
+                break;
+            }
+        }
+        assert!(matches!(
+            first_commands.try_recv(),
+            Ok(crate::query::QueryCommand::Abort)
+        ));
+
+        for ch in "xyz".chars() {
+            keys.try_send(key(KeyCode::Char(ch))).unwrap();
+        }
+        eprintln!("background hint: waiting for typing to reach the prompt");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            let text = frame.to_string();
+            if text.contains("xyz") {
+                assert!(text.contains(HINT), "the hint is still up: {text}");
+                break;
+            }
+        }
+
+        context.set_local_ui.call(None);
+        eprintln!("background hint: waiting for the tool to take it down");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if !frame.to_string().contains(HINT) {
+                break;
+            }
+        }
+    }
+
+    /// CC `REPL.tsx:2661-2663`, `:2697-2698`: a background hint sets
+    /// `shouldContinueAnimation`, so a permission dialog still takes focus
+    /// while it is up ("This prevents deadlocks when agents set background
+    /// hints while waiting for user interaction"), with the hint left in
+    /// place above it.
+    #[tokio::test]
+    async fn tool_background_hint_lets_a_permission_dialog_show_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (unused, _unused_events, _unused_commands) = held_query_handle("unused-query");
+        let (first, first_events, _first_commands) = held_query_handle("first-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: unused,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::new(Mutex::new(std::collections::VecDeque::from([first]))),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let started = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            (snapshot.query_active, snapshot.query_id.clone())
+        };
+        const HINT: &str = "to run in background)";
+
+        frames.next().await.expect("the REPL ended");
+        for event in text_input_events("first prompt") {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("hint and dialog: waiting for the turn");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if started() == (true, Some("first-query".to_string())) {
+                break;
+            }
+        }
+        let context = probe.started_queries.lock().unwrap()[0]
+            .tool_use_context
+            .clone();
+        context.set_local_ui.call(Some(crate::tool::LocalUiArgs {
+            element: crate::tool::LocalUiElement::BackgroundHint,
+            should_hide_prompt_input: false,
+            should_continue_animation: true,
+            show_spinner: true,
+        }));
+        eprintln!("hint and dialog: waiting for the hint");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if frame.to_string().contains(HINT) {
+                break;
+            }
+        }
+        first_events
+            .send(QueryEvent::PermissionRequest(racing_bash_request(
+                "toolu_beside_hint",
+            )))
+            .await
+            .unwrap();
+        eprintln!("hint and dialog: waiting for the dialog");
+        let frame = loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if canvas_lines(&frame)
+                .join("\n")
+                .contains("Do you want to proceed?")
+            {
+                break frame;
+            }
+        };
+        let text = canvas_lines(&frame).join("\n");
+        assert!(text.contains(HINT), "the hint stays up: {text}");
+    }
+
+    /// CC's It2SetupPrompt renders a `<Select onCancel>` that registers the
+    /// 'select' overlay (`It2SetupPrompt.tsx:164-179`,
+    /// `use-select-input.ts:99-101`), so the cancel-request handler — active
+    /// during the turn, since the prompt is no local-JSX command — leaves
+    /// Escape to it (`useCancelRequest.ts:138-146`): Escape answers the
+    /// prompt with `cancelled` and the turn keeps running.
+    #[tokio::test]
+    async fn it2_setup_prompt_takes_escape_from_the_cancel_request_like_official() {
+        use futures::future::Either;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (unused, _unused_events, _unused_commands) = held_query_handle("unused-query");
+        let (first, _first_events, first_commands) = held_query_handle("first-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: unused,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::new(Mutex::new(std::collections::VecDeque::from([first]))),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(
+                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                )) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        IsolatedRepl(app_store: Some(store.clone()))
+                    }
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let started = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            (snapshot.query_active, snapshot.query_id.clone())
+        };
+
+        frames.next().await.expect("the REPL ended");
+        for event in text_input_events("first prompt") {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("it2 escape: waiting for the turn");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if started() == (true, Some("first-query".to_string())) {
+                break;
+            }
+        }
+        let context = probe.started_queries.lock().unwrap()[0]
+            .tool_use_context
+            .clone();
+        let (responder, response) = async_channel::bounded(1);
+        context.set_local_ui.call(Some(crate::tool::LocalUiArgs {
+            element: crate::tool::LocalUiElement::It2SetupPrompt(It2SetupPromptRequest {
+                tmux_available: false,
+                responder,
+            }),
+            should_hide_prompt_input: true,
+            should_continue_animation: false,
+            show_spinner: false,
+        }));
+        eprintln!("it2 escape: waiting for the prompt");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if frame.to_string().contains("Install it2 now") {
+                break;
+            }
+        }
+
+        keys.try_send(key(KeyCode::Esc)).unwrap();
+        eprintln!("it2 escape: waiting for the prompt's answer");
+        let answer = loop {
+            match futures::future::select(frames.next(), std::pin::pin!(response.recv())).await {
+                Either::Left((frame, _)) => {
+                    frame.expect("the REPL ended");
+                }
+                Either::Right((answer, _)) => break answer.expect("the prompt answered"),
+            }
+        };
+        assert_eq!(
+            answer,
+            crate::utils::swarm::it2_setup_prompt::It2SetupPromptResult::Cancelled
+        );
+        assert_eq!(started(), (true, Some("first-query".to_string())));
+        assert!(
+            first_commands.try_recv().is_err(),
+            "Escape must not abort the turn"
+        );
+
+        // spawnMultiAgent's `setToolJSX(null)` (`:360`) takes it down.
+        context.set_local_ui.call(None);
+        eprintln!("it2 escape: waiting for the prompt to go");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if !frame.to_string().contains("Install it2 now") {
+                break;
+            }
+        }
     }
 
     /// CC `/export` without arguments returns its dialog from `call`

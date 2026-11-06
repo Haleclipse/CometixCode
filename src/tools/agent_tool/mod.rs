@@ -40,6 +40,9 @@ fn is_background_tasks_disabled() -> bool {
     *IS_BACKGROUND_TASKS_DISABLED
 }
 
+/// Maps to CC `AgentTool.tsx:142` — "Show background hint after 2 seconds".
+const PROGRESS_THRESHOLD_MS: u64 = 2_000;
+
 /// Maps to CC `AgentTool.tsx:252-254` — the fork gate routes every spawn
 /// through `forceAsync`, so `run_in_background` is stripped from the schema
 /// alongside the env kill switch rather than shown as a no-op parameter.
@@ -2378,6 +2381,8 @@ impl crate::tool::ToolCall for AgentTool {
                         use_exact_tools,
                         model_override: sync_model_override,
                     } = spawn_plan;
+                    // CC `:1067`.
+                    let agent_start_time = std::time::Instant::now();
                     // CC `:1073-1094`, emitted before `registerAgentForeground(...)`.
                     emit_initial_agent_progress(
                         &prompt_messages,
@@ -2424,11 +2429,43 @@ impl crate::tool::ToolCall for AgentTool {
                     let worktree_path_for_run = worktree_info
                         .as_ref()
                         .map(|info| info.worktree_path.clone());
+                    // CC `:1121` `backgroundHintShown` and `:1161-1178`: each pass
+                    // of the loop over `runAgent`'s yields checks, once the run is
+                    // past the threshold, whether to mount `<BackgroundHint />`
+                    // (once). `on_message` sees the message yields; CC's loop also
+                    // passes on each `progress` yield (`runAgent.ts:791-803`), which
+                    // `run_agent` does not hand to `on_message`, so a long subagent
+                    // tool shows the hint at its result rather than at its next
+                    // progress tick. In 2.1.88 this branch only runs where the fork
+                    // experiment is vetoed (`:812`), and those sessions have no
+                    // `setToolJSX`.
+                    let background_hint_shown = std::sync::atomic::AtomicBool::new(false);
+                    let show_background_hint = |_: &crate::types::message::Message| {
+                        if !is_background_tasks_disabled()
+                            && agent_start_time.elapsed()
+                                >= std::time::Duration::from_millis(PROGRESS_THRESHOLD_MS)
+                            && context.set_local_ui.is_set()
+                            && !background_hint_shown
+                                .swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            context.set_local_ui.call(Some(crate::tool::LocalUiArgs {
+                                element: crate::tool::LocalUiElement::BackgroundHint,
+                                should_hide_prompt_input: false,
+                                should_continue_animation: true,
+                                show_spinner: true,
+                            }));
+                        }
+                    };
                     // Maps to: CC `AgentTool.tsx` foreground path registering
                     // `registerAgentForeground(...)` before `runAgent(...)`, then
                     // racing `backgroundSignal` against `runAgent(...)` iteration. If
                     // background wins, `continue_backgrounded_agent(...)` takes over the
                     // same LocalAgentTask and this call returns `async_launched`.
+                    // CC `:1536-1540`: the `finally` clears the background hint
+                    // first, whether the run completed, failed or was
+                    // backgrounded — or here, panicked or was dropped.
+                    let background_hint_finally =
+                        crate::tool::ClearLocalUiOnExit(context.set_local_ui.clone());
                     let run_result = run_agent::run_agent(run_agent::RunAgentInput {
                         agent_definition: &agent_definition,
                         prompt,
@@ -2477,7 +2514,7 @@ impl crate::tool::ToolCall for AgentTool {
                         background_task_id: foreground_background_task_id.as_deref(),
                         content_replacement_state: None,
                         background_signal: foreground_background_signal,
-                        on_message: None,
+                        on_message: Some(&show_background_hint),
                         // Maps to CC `AgentTool.tsx:874` `runAgentParams.promptMessages`
                         // — AgentTool owns the construction and hands the SAME array to
                         // both the progress message above and the run, so the prompt the
@@ -2485,6 +2522,7 @@ impl crate::tool::ToolCall for AgentTool {
                         prompt_messages: Some(prompt_messages),
                     })
                     .await;
+                    drop(background_hint_finally);
                     if let Some(registration) = &foreground_registration {
                         if let Some(cancel) = &registration.cancel_auto_background {
                             cancel.cancel();
@@ -4352,6 +4390,55 @@ mod tests {
             crate::tool::ToolOutput::Composed { content, .. } => panic!("agent failed: {content}"),
             _ => panic!("unexpected AgentTool output"),
         }
+    }
+
+    /// CC `AgentTool.tsx:1161-1178`: each pass of the foreground loop over
+    /// `runAgent`'s yields checks the threshold, and the first one past it
+    /// mounts `<BackgroundHint />` — once (`backgroundHintShown`); the
+    /// `finally` (`:1536-1540`) clears it. The subagent's own Bash has no
+    /// `setToolJSX` (`forkedAgent.ts:439`), so nothing else reaches the
+    /// parent's UI. With background tasks on, only a session that vetoes the
+    /// fork experiment runs agents in the foreground (`AgentTool.tsx:812`).
+    #[tokio::test]
+    async fn sync_agent_mounts_the_background_hint_once_and_clears_it_like_official() {
+        use crate::tool::ToolCall;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let _fork_veto = fork_subagent::fork_veto_environment();
+        // The run's one Bash outlasts the threshold, so the yield after it —
+        // its tool result — lands past it.
+        let fixture = AgentCwdFixture::start_with_bash(false, "sleep 2.5").await;
+        let request = fixture.agent_request(serde_json::json!({}));
+        let mut context = fixture.context();
+        context
+            .tool_permission_context
+            .always_allow_rules
+            .entry(crate::types::permissions::PermissionRuleSource::Session)
+            .or_default()
+            .push(crate::types::permissions::PermissionRuleValue::new(
+                "Bash",
+                Some("sleep 2.5".to_string()),
+            ));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = calls.clone();
+        context.set_local_ui = crate::tool::SetLocalUi::new(move |args| {
+            recorder.lock().unwrap().push(args.map(|args| args.element));
+        });
+
+        let result = AgentTool
+            .call(&request.input, &request, &context, None, None, None)
+            .await;
+
+        match &result.data {
+            crate::tool::ToolOutput::Agent(output) if output.status == "completed" => {}
+            crate::tool::ToolOutput::Agent(output) => panic!("unexpected status {}", output.status),
+            crate::tool::ToolOutput::Composed { content, .. } => panic!("agent failed: {content}"),
+            _ => panic!("unexpected AgentTool output"),
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [Some(crate::tool::LocalUiElement::BackgroundHint), None]
+        );
     }
 
     /// The sync branch: CC wraps it in `runWithAgentContext(syncAgentContext,

@@ -387,10 +387,6 @@ pub enum QueryEvent {
     /// Live Stop/SubagentStop hook progress used to derive the spinner suffix
     /// while the actor is still executing turn-end hooks.
     StopHookProgress(StopHookProgressEvent),
-    /// Maps to CC `ToolUseContext.setToolJSX` mounting
-    /// `utils/swarm/It2SetupPrompt.tsx` from `spawnMultiAgent.ts` and awaiting
-    /// its `onDone` response while the prompt input is hidden.
-    It2SetupPromptRequest(crate::utils::swarm::it2_setup_prompt::It2SetupPromptRequest),
     /// Maps to CC `query.ts` yielding a pending `ToolUseSummaryMessage` from
     /// the previous completed tool batch after the next model stream resolves.
     ToolUseSummary(crate::types::message::ToolUseSummaryMessage),
@@ -4549,32 +4545,8 @@ fn install_tool_progress_sink(
             }),
         ));
     }
-
-    // Maps to CC `ToolUseContext.setToolJSX` for the Agent swarm iTerm2 setup
-    // prompt: the tool worker sends a UI request over the query event stream
-    // and awaits the `It2SetupPrompt.onDone` result from REPL.
-    let prompt_tx = event_tx.clone();
-    context.it2_setup_prompt_sink =
-        crate::tool::It2SetupPromptSink(Some(std::sync::Arc::new(move |tmux_available: bool| {
-            let prompt_tx = prompt_tx.clone();
-            Box::pin(async move {
-                let (response_tx, response_rx) = async_channel::bounded(1);
-                let request = crate::utils::swarm::it2_setup_prompt::It2SetupPromptRequest {
-                    tmux_available,
-                    responder: response_tx,
-                };
-                if prompt_tx
-                    .send(QueryEvent::It2SetupPromptRequest(request))
-                    .await
-                    .is_err()
-                {
-                    return crate::utils::swarm::it2_setup_prompt::It2SetupPromptResult::Cancelled;
-                }
-                response_rx.recv().await.unwrap_or(
-                    crate::utils::swarm::it2_setup_prompt::It2SetupPromptResult::Cancelled,
-                )
-            })
-        })));
+    // `setToolJSX` is not installed here: like CC's, it is the caller's (the
+    // REPL hands in its own; subagent and headless contexts have none).
 }
 
 async fn emit_structured_output_update(
@@ -6280,31 +6252,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn tool_context_it2_setup_sink_emits_query_event_and_waits_for_response() {
-        let (event_tx, event_rx) = async_channel::unbounded();
+    /// CC's `setToolJSX` is the caller's: a query never makes one up, so a
+    /// context that arrives without it (a subagent's, the headless engine's)
+    /// runs its tools without one.
+    #[test]
+    fn query_does_not_install_a_set_local_ui() {
+        let (event_tx, _event_rx) = async_channel::unbounded();
         let mut context = crate::tool::ToolUseContext::default();
-        install_tool_progress_sink(&mut context, &event_tx.clone().into());
-        let sink = context
-            .it2_setup_prompt_sink
-            .0
-            .clone()
-            .expect("it2 setup sink should be installed");
-
-        let pending = tokio::spawn(async move { sink(true).await });
-        let event = event_rx.recv().await.unwrap();
-        match event {
-            QueryEvent::It2SetupPromptRequest(request) => {
-                assert!(request.tmux_available);
-                request
-                    .respond(crate::utils::swarm::it2_setup_prompt::It2SetupPromptResult::UseTmux);
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-        assert_eq!(
-            pending.await.unwrap(),
-            crate::utils::swarm::it2_setup_prompt::It2SetupPromptResult::UseTmux
-        );
+        install_tool_progress_sink(&mut context, &event_tx.into());
+        assert!(!context.set_local_ui.is_set());
     }
 
     #[test]

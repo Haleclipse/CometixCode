@@ -36,11 +36,10 @@ impl It2SetupPromptResult {
     }
 }
 
-/// Cross-thread request emitted by Rust's `setToolJSX` equivalent for the
-/// official `React.createElement(It2SetupPrompt, ...)` path.
-///
-/// Maps to: CC `spawnMultiAgent.ts` `context.setToolJSX({ jsx:
-/// <It2SetupPrompt ...>, shouldHidePromptInput: true })`.
+/// The props of the `React.createElement(It2SetupPrompt, { onDone, tmuxAvailable })`
+/// spawnMultiAgent mounts through `setToolJSX` (`spawnMultiAgent.ts:350-356`);
+/// `responder` is the `onDone` that resolves its Promise. Carried by
+/// [`crate::tool::LocalUiElement::It2SetupPrompt`].
 #[derive(Clone)]
 pub struct It2SetupPromptRequest {
     pub tmux_available: bool,
@@ -56,8 +55,10 @@ impl std::fmt::Debug for It2SetupPromptRequest {
 }
 
 impl PartialEq for It2SetupPromptRequest {
+    /// One request is one mounted prompt: copies of it compare equal, a new
+    /// request (a new `onDone`) does not.
     fn eq(&self, other: &Self) -> bool {
-        self.tmux_available == other.tmux_available
+        self.tmux_available == other.tmux_available && self.responder.same_channel(&other.responder)
     }
 }
 
@@ -488,6 +489,30 @@ pub fn It2SetupPrompt<'a>(
     }
     let current_focused = focused_index.get().min(total_options.saturating_sub(1));
 
+    // CC renders a `<Select onCancel>` on each step that has options
+    // (`It2SetupPrompt.tsx:164-179`, `:234-249`, `:324-349`), and the Select
+    // registers the 'select' overlay (`use-select-input.ts:99-101`) so the
+    // cancel-request handler leaves Escape to the prompt. The port draws that
+    // Select for display and handles its keys below, so the overlay is
+    // registered here, for the same steps.
+    let mut overlay =
+        hooks.use_state(|| Option::<crate::context::overlay_context::OverlayRegistration>::None);
+    let app_store = hooks.try_use_context::<crate::state::store::AppStore>();
+    if total_options > 0 {
+        if overlay.read().is_none() {
+            if let Some(store) = app_store.as_deref() {
+                overlay.set(Some(
+                    crate::context::overlay_context::OverlayRegistration::register(
+                        store.clone(),
+                        "select",
+                    ),
+                ));
+            }
+        }
+    } else if overlay.read().is_some() {
+        overlay.set(None);
+    }
+
     hooks.use_propagated_terminal_events({
         let mut focused_index = focused_index;
         let mut pending_action = pending_action;
@@ -703,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_request_debug_and_equality_ignore_response_channel() {
+    fn prompt_request_equality_follows_its_response_channel() {
         let (a_tx, _a_rx) = async_channel::bounded(1);
         let (b_tx, _b_rx) = async_channel::bounded(1);
         let a = It2SetupPromptRequest {
@@ -714,7 +739,8 @@ mod tests {
             tmux_available: true,
             responder: b_tx,
         };
-        assert_eq!(a, b);
+        assert_eq!(a, a.clone());
+        assert_ne!(a, b);
         assert!(format!("{a:?}").contains("tmux_available"));
     }
 }

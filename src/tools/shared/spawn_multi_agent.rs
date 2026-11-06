@@ -1264,19 +1264,36 @@ async fn resolve_it2_setup_if_needed(
     detection: crate::utils::swarm::backends::types::BackendDetectionResult,
     context: &crate::tool::ToolUseContext,
 ) -> Result<crate::utils::swarm::backends::types::BackendDetectionResult, String> {
-    if !detection.needs_it2_setup {
+    // CC `:343`: the prompt needs a `setToolJSX` to mount it; without one
+    // (a subagent's or the headless engine's context) the block is skipped.
+    if !detection.needs_it2_setup || !context.set_local_ui.is_set() {
         return Ok(detection);
     }
 
-    let Some(prompt_sink) = context.it2_setup_prompt_sink.0.as_ref() else {
-        return Err(
-            "Teammate spawn cancelled - iTerm2 setup required and no interactive ToolJSX prompt is available"
-                .to_string(),
-        );
-    };
-
     let tmux_available = crate::utils::swarm::backends::detection::is_tmux_available().await;
-    let setup_result = prompt_sink(tmux_available).await;
+    // CC `:347-357`: mount `<It2SetupPrompt onDone tmuxAvailable />` with the
+    // prompt input hidden and wait for its `onDone`.
+    let (responder, response) = async_channel::bounded(1);
+    context.set_local_ui.call(Some(crate::tool::LocalUiArgs {
+        element: crate::tool::LocalUiElement::It2SetupPrompt(
+            crate::utils::swarm::it2_setup_prompt::It2SetupPromptRequest {
+                tmux_available,
+                responder,
+            },
+        ),
+        should_hide_prompt_input: true,
+        should_continue_animation: false,
+        show_spinner: false,
+    }));
+    // A prompt that never got to answer — the REPL ignored it under a local
+    // command UI, or something replaced it — drops its `onDone`. CC's Promise
+    // never settles there and the spawn hangs; the port reads it as a cancel.
+    let setup_result = response
+        .recv()
+        .await
+        .unwrap_or(crate::utils::swarm::it2_setup_prompt::It2SetupPromptResult::Cancelled);
+    // CC `:360`.
+    context.set_local_ui.call(None);
     match setup_result {
         crate::utils::swarm::it2_setup_prompt::It2SetupPromptResult::Cancelled => {
             return Err("Teammate spawn cancelled - iTerm2 setup required".to_string());
@@ -1669,39 +1686,49 @@ mod tests {
             is_native: true,
             needs_it2_setup: true,
         };
-        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called_for_sink = called.clone();
+        // Every `setToolJSX` call, in order: `Some(hides prompt)` / `None`.
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_for_ui = calls.clone();
         let mut context = crate::tool::ToolUseContext::default();
-        context.it2_setup_prompt_sink =
-            crate::tool::It2SetupPromptSink(Some(std::sync::Arc::new(move |_tmux_available| {
-                called_for_sink.store(true, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(async {
-                    crate::utils::swarm::it2_setup_prompt::It2SetupPromptResult::Cancelled
-                })
-            })));
+        context.set_local_ui = crate::tool::SetLocalUi::new(move |args| {
+            calls_for_ui
+                .lock()
+                .unwrap()
+                .push(args.as_ref().map(|args| args.should_hide_prompt_input));
+            // The prompt's `onDone('cancelled')`.
+            if let Some(crate::tool::LocalUiArgs {
+                element: crate::tool::LocalUiElement::It2SetupPrompt(request),
+                ..
+            }) = args
+            {
+                request.respond(
+                    crate::utils::swarm::it2_setup_prompt::It2SetupPromptResult::Cancelled,
+                );
+            }
+        });
 
         let error = resolve_it2_setup_if_needed(detection, &context)
             .await
             .unwrap_err();
         assert_eq!(error, "Teammate spawn cancelled - iTerm2 setup required");
-        assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+        // CC `:350-360`: mounted with the prompt input hidden, then cleared.
+        assert_eq!(*calls.lock().unwrap(), [Some(true), None]);
     }
 
+    /// CC `:343` `if (detectionResult.needsIt2Setup && context.setToolJSX)`:
+    /// without a `setToolJSX` the prompt block is skipped, not an error.
     #[tokio::test]
-    async fn it2_setup_without_tool_jsx_sink_is_guarded_not_silent() {
+    async fn it2_setup_without_set_local_ui_skips_the_prompt_like_official() {
         let detection = crate::utils::swarm::backends::types::BackendDetectionResult {
             backend_type: crate::utils::swarm::backends::types::PaneBackendType::ITerm2,
             is_native: true,
             needs_it2_setup: true,
         };
-        let error = resolve_it2_setup_if_needed(detection, &crate::tool::ToolUseContext::default())
-            .await
-            .unwrap_err();
-        assert!(
-            error.contains("iTerm2 setup required")
-                && error.contains("no interactive ToolJSX prompt"),
-            "error={error}"
-        );
+        let resolved =
+            resolve_it2_setup_if_needed(detection.clone(), &crate::tool::ToolUseContext::default())
+                .await
+                .expect("no prompt, no error");
+        assert_eq!(resolved, detection);
     }
 
     // multi_thread on purpose: the in-process spawn path detaches the teammate

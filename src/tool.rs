@@ -533,24 +533,69 @@ impl PartialEq for HandleElicitationCallback {
 // placement fix, same rule as task #162).
 pub use crate::hooks::use_can_use_tool::CanUseToolCallback;
 
-/// Rust representation of the official `ToolUseContext.setToolJSX` path used
-/// by `spawnMultiAgent.ts` to mount `utils/swarm/It2SetupPrompt.tsx` and await
-/// its `onDone` result. The generic ReactNode payload is represented by the
-/// one official prompt currently consumed from tool execution.
+/// The element a tool mounts through [`SetLocalUi`] — CC's `jsx` for the two
+/// nodes tools hand `setToolJSX`: BashTool, PowerShellTool and AgentTool's
+/// `<BackgroundHint />` (`BashTool.tsx:1451-1456`, `PowerShellTool.tsx:
+/// 1234-1239`, `AgentTool.tsx:1173-1178`) and spawnMultiAgent's
+/// `<It2SetupPrompt onDone tmuxAvailable />` (`spawnMultiAgent.ts:350-356`),
+/// whose `onDone` is the request's responder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalUiElement {
+    BackgroundHint,
+    It2SetupPrompt(crate::utils::swarm::it2_setup_prompt::It2SetupPromptRequest),
+}
+
+/// The `args` of CC `SetToolJSXFn` (`Tool.ts:103-114`) as tools pass them.
+/// `isLocalJSXCommand`, `isImmediate` and `clearLocalJSX` are set only by the
+/// REPL's own command paths (`processSlashCommand.tsx`, `handlePromptSubmit.ts`,
+/// the immediate-command path in `REPL.tsx:4336-4427`), which the port keeps
+/// inside the REPL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalUiArgs {
+    pub element: LocalUiElement,
+    pub should_hide_prompt_input: bool,
+    pub should_continue_animation: bool,
+    pub show_spinner: bool,
+}
+
+/// Maps to: CC `ToolUseContext.setToolJSX?` (`Tool.ts:203`); `None` is
+/// `setToolJSX(null)`. Only the REPL provides one (its wrapper,
+/// `REPL.tsx:1489-1527`): subagent contexts clear it (`forkedAgent.ts:439`)
+/// and the headless engine's context has none (`QueryEngine.ts:335-400`).
 #[derive(Clone, Default)]
-pub struct It2SetupPromptSink(
-    pub  Option<
-        std::sync::Arc<
-            dyn Fn(
-                    bool,
-                ) -> BoxFuture<
-                    'static,
-                    crate::utils::swarm::it2_setup_prompt::It2SetupPromptResult,
-                > + Send
-                + Sync,
-        >,
-    >,
-);
+pub struct SetLocalUi(pub Option<std::sync::Arc<dyn Fn(Option<LocalUiArgs>) + Send + Sync>>);
+
+impl SetLocalUi {
+    pub fn new<F>(set: F) -> Self
+    where
+        F: Fn(Option<LocalUiArgs>) + Send + Sync + 'static,
+    {
+        Self(Some(std::sync::Arc::new(set)))
+    }
+
+    /// `if (setToolJSX) setToolJSX(args)`.
+    pub fn call(&self, args: Option<LocalUiArgs>) {
+        if let Some(set) = &self.0 {
+            set(args);
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// The `finally { if (setToolJSX) setToolJSX(null) }` around a tool's run
+/// (`BashTool.tsx:979-981`, `PowerShellTool.tsx:851-853`,
+/// `AgentTool.tsx:1536-1540`): calls `setToolJSX(null)` however the scope
+/// ends — returned, failed, panicked, or its future dropped.
+pub struct ClearLocalUiOnExit(pub SetLocalUi);
+
+impl Drop for ClearLocalUiOnExit {
+    fn drop(&mut self) {
+        self.0.call(None);
+    }
+}
 
 impl std::fmt::Debug for ToolProgressSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -569,17 +614,17 @@ impl PartialEq for ToolProgressSink {
     }
 }
 
-impl std::fmt::Debug for It2SetupPromptSink {
+impl std::fmt::Debug for SetLocalUi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(if self.0.is_some() {
-            "It2SetupPromptSink(set)"
+            "SetLocalUi(set)"
         } else {
-            "It2SetupPromptSink(unset)"
+            "SetLocalUi(unset)"
         })
     }
 }
 
-impl PartialEq for It2SetupPromptSink {
+impl PartialEq for SetLocalUi {
     // Contexts compare on sink presence; the closure itself is identity-free.
     fn eq(&self, other: &Self) -> bool {
         self.0.is_some() == other.0.is_some()
@@ -1296,9 +1341,8 @@ pub struct ToolUseContext {
     pub stream_mode_sink: StreamModeSink,
     pub on_compact_progress: CompactProgressCallback,
     pub api_metrics_sink: ApiMetricsSink,
-    /// Maps to CC `ToolUseContext.setToolJSX` when `spawnMultiAgent.ts` needs
-    /// to mount `It2SetupPrompt` and hide the prompt input.
-    pub it2_setup_prompt_sink: It2SetupPromptSink,
+    /// Maps to CC `ToolUseContext.setToolJSX` — see [`SetLocalUi`].
+    pub set_local_ui: SetLocalUi,
     /// Rust carrier for the dialog half of CC's `canUseTool` — see
     /// [`InteractivePermissionSink`].
     pub interactive_permission_sink: InteractivePermissionSink,
@@ -1481,7 +1525,7 @@ impl ToolUseContext {
             stream_mode_sink: StreamModeSink::default(),
             on_compact_progress: CompactProgressCallback::default(),
             api_metrics_sink: ApiMetricsSink::default(),
-            it2_setup_prompt_sink: It2SetupPromptSink::default(),
+            set_local_ui: SetLocalUi::default(),
             interactive_permission_sink: InteractivePermissionSink::default(),
             channel_permission_callbacks: None,
             can_use_tool: CanUseToolCallback::default(),

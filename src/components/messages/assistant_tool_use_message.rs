@@ -1200,7 +1200,10 @@ fn tool_use_progress_auxiliary_messages(
                 elapsed_time_seconds,
                 total_lines,
                 total_bytes,
-                task_id,
+                // `ShellProgressMessage` takes `taskId` and never reads it
+                // (`ShellProgressMessage.tsx:16`): the background hint is the
+                // tool's own `setToolJSX` UI, not a progress row.
+                task_id: _,
                 timeout_ms,
             } => Some(shell_progress_auxiliary_messages(
                 output,
@@ -1208,7 +1211,6 @@ fn tool_use_progress_auxiliary_messages(
                 *elapsed_time_seconds,
                 *total_lines,
                 *total_bytes,
-                task_id.as_deref(),
                 *timeout_ms,
                 verbose,
             )),
@@ -1250,7 +1252,6 @@ fn shell_progress_auxiliary_messages(
     elapsed_time_seconds: u64,
     total_lines: usize,
     total_bytes: Option<u64>,
-    task_id: Option<&str>,
     timeout_ms: Option<u64>,
     verbose: bool,
 ) -> Vec<String> {
@@ -1263,13 +1264,9 @@ fn shell_progress_auxiliary_messages(
     let time_display = shell_time_display(Some(elapsed_time_seconds), timeout_ms);
 
     if lines.is_empty() {
-        let mut messages = vec![join_non_empty(
+        return vec![join_non_empty(
             [Some("Running…".to_string()), time_display].into_iter(),
         )];
-        if let Some(hint) = shell_background_hint(task_id) {
-            messages.push(hint);
-        }
-        return messages;
     }
 
     let display_lines = if verbose {
@@ -1297,38 +1294,11 @@ fn shell_progress_auxiliary_messages(
     let byte_status = truthy_total_bytes.map(format_shell_file_size);
     let status_line = join_non_empty([line_status, time_display, byte_status].into_iter());
 
-    let mut messages = if status_line.is_empty() {
+    if status_line.is_empty() {
         vec![display_lines]
     } else {
         vec![display_lines, status_line]
-    };
-    if let Some(hint) = shell_background_hint(task_id) {
-        messages.push(hint);
     }
-    messages
-}
-
-fn shell_background_hint(task_id: Option<&str>) -> Option<String> {
-    if task_id.is_none()
-        || crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref(),
-        )
-    {
-        return None;
-    }
-    let base_shortcut = crate::keybindings::shortcut_format::get_shortcut_display_for_context_name(
-        "task:background",
-        "Task",
-        "ctrl+b",
-    );
-    let shortcut = if crate::utils::env::get().terminal.as_deref() == Some("tmux")
-        && base_shortcut == "ctrl+b"
-    {
-        "ctrl+b ctrl+b (twice)".to_string()
-    } else {
-        base_shortcut
-    };
-    Some(format!("({shortcut} to run in background)"))
 }
 
 fn task_output_progress_auxiliary_messages(task_description: &str) -> Vec<String> {

@@ -827,27 +827,41 @@ fn run_shell_command(
 
         if last_progress.elapsed() >= std::time::Duration::from_secs(1) {
             last_progress = std::time::Instant::now();
-            if on_progress.is_some()
+            // CC `BashTool.tsx:1427-1456`: past the threshold and with a
+            // `setToolJSX` to show it (a subagent's or the headless engine's
+            // context has none), register the command as a foreground task
+            // so Ctrl+B can background it, and mount the hint for it. The
+            // session-write gate is Rust-only (`write_gate`): with writes
+            // off, a task cannot move to the background, so neither the
+            // registration nor its hint happens.
+            if context.set_local_ui.is_set()
                 && !background_disabled
                 && crate::utils::session_storage::is_session_write_enabled()
-                && foreground_task_id.lock().is_ok_and(|id| id.is_none())
             {
-                if let Some(store) = task_store(context) {
-                    let id = crate::tasks::local_shell_task::register_foreground(
-                        crate::tasks::local_shell_task::LocalShellSpawnInput {
-                            command: command.to_string(),
-                            description: description.to_string(),
-                            shell_command: shell_command.clone(),
-                            tool_use_id: tool_use_id.map(ToOwned::to_owned),
-                            agent_id: context.agent_id.clone(),
-                            kind: None,
-                        },
-                        &store,
-                    );
-                    if let Ok(mut slot) = foreground_task_id.lock() {
-                        *slot = Some(id);
+                if foreground_task_id.lock().is_ok_and(|id| id.is_none()) {
+                    if let Some(store) = task_store(context) {
+                        let id = crate::tasks::local_shell_task::register_foreground(
+                            crate::tasks::local_shell_task::LocalShellSpawnInput {
+                                command: command.to_string(),
+                                description: description.to_string(),
+                                shell_command: shell_command.clone(),
+                                tool_use_id: tool_use_id.map(ToOwned::to_owned),
+                                agent_id: context.agent_id.clone(),
+                                kind: None,
+                            },
+                            &store,
+                        );
+                        if let Ok(mut slot) = foreground_task_id.lock() {
+                            *slot = Some(id);
+                        }
                     }
                 }
+                context.set_local_ui.call(Some(crate::tool::LocalUiArgs {
+                    element: crate::tool::LocalUiElement::BackgroundHint,
+                    should_hide_prompt_input: false,
+                    should_continue_animation: true,
+                    show_spinner: true,
+                }));
             }
             let progress = shell_command.task_output().poll_progress();
             if let Some(callback) = on_progress.as_deref_mut() {
@@ -940,7 +954,12 @@ pub(crate) fn bash_output(
         .and_then(serde_json::Value::as_str)
         .or_else(|| args.get("value").and_then(serde_json::Value::as_str))
         .unwrap_or_default();
-    let result = run_shell_command(args, context, tool_use_id, on_progress)?;
+    let result = {
+        // CC `BashTool.tsx:979-981`: the `finally` around the run takes the
+        // background hint down, however the run ended.
+        let _finally = crate::tool::ClearLocalUiOnExit(context.set_local_ui.clone());
+        run_shell_command(args, context, tool_use_id, on_progress)
+    }?;
     crate::tools::shared::git_operation_tracking::track_git_operations(
         command,
         result.code,
@@ -1452,6 +1471,76 @@ impl crate::tool::ToolCall for BashTool {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `BashTool.tsx:1427-1456` and `:979-981`: once the run is past the
+    /// threshold and has a `setToolJSX`, it registers as a foreground task
+    /// and mounts `<BackgroundHint />` (prompt kept, animation and spinner
+    /// on); the `finally` takes it down and the task leaves the foreground.
+    /// The command waits on a FIFO the test opens only after the hint came.
+    #[cfg(unix)]
+    #[test]
+    fn foreground_bash_mounts_the_background_hint_and_clears_it_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _enabled = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "cometix-bash-background-hint-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let gate = dir.0.join("gate");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (calls, call_rx) = std::sync::mpsc::channel();
+        let mut context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        context.set_local_ui = crate::tool::SetLocalUi::new(move |args| {
+            let _ = calls.send(args);
+        });
+        let args = serde_json::json!({
+            "command": format!("cat '{}'", gate.display()),
+            "dangerouslyDisableSandbox": true,
+        });
+        // No `onProgress`: the hint and the registration key on `setToolJSX`.
+        let run = std::thread::spawn(move || bash_output(&args, &context, None, None));
+
+        assert_eq!(
+            call_rx.recv().unwrap(),
+            Some(crate::tool::LocalUiArgs {
+                element: crate::tool::LocalUiElement::BackgroundHint,
+                should_hide_prompt_input: false,
+                should_continue_animation: true,
+                show_spinner: true,
+            })
+        );
+        assert!(crate::tasks::local_shell_task::has_foreground_tasks(
+            &store.get()
+        ));
+
+        std::fs::write(&gate, "done\n").unwrap();
+        let output = run.join().unwrap().expect("the command ran");
+        assert_eq!(output.stdout.trim(), "done");
+        let later = call_rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(later.last(), Some(&None), "{later:?}");
+        assert!(!crate::tasks::local_shell_task::has_foreground_tasks(
+            &store.get()
+        ));
+    }
 
     /// CC `BashTool.isReadOnly` (`BashTool.tsx:655-659`) →
     /// `checkReadOnlyConstraints`, which reads `getCwd()` for the bare-repo

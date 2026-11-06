@@ -321,8 +321,9 @@ impl PowerShellExecutionError {
 /// timeout, the pre-flight checks and `exec` (`:902-976`), then the settled
 /// result and the `finally` cleanup (`:1255-1264`). Not ported: explicit
 /// `run_in_background`, the auto-background `onTimeout` handler, the
-/// assistant-mode budget, interrupt backgrounding, Ctrl+B and the progress
-/// loop (`:977-1254`); the command runs in the foreground until it settles.
+/// assistant-mode budget, interrupt backgrounding, Ctrl+B, the background
+/// hint (`:1217-1240`) and the progress loop (`:977-1254`); the command runs
+/// in the foreground until it settles.
 ///
 /// What a user sees from that gap: submitting a new message while a command
 /// runs neither backgrounds it nor (with background tasks disabled) kills it
@@ -441,7 +442,14 @@ pub(crate) fn powershell_output(
     }
 
     let is_main_thread = context.agent_id.is_none();
-    let mut result = run_powershell_command(args, command, context, !is_main_thread);
+    let mut result = {
+        // CC `PowerShellTool.tsx:851-853`: the `finally` takes the background
+        // hint down. Mounting it belongs to the progress loop, which is not
+        // ported (see `run_powershell_command`); the rest of `call` after the
+        // run is synchronous, so clearing here is clearing at its end.
+        let _finally = crate::tool::ClearLocalUiOnExit(context.set_local_ui.clone());
+        run_powershell_command(args, command, context, !is_main_thread)
+    };
     // Rust-only no-write fallback: without an output file, ShellCommand pipes
     // the child's stderr apart from its stdout. CC's file mode gives the
     // child one fd for both (`Shell.ts:289-313`), so the child's stderr joins

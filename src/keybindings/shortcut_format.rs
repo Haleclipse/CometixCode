@@ -37,16 +37,6 @@ pub fn get_shortcut_display(action: &str, context: &ContextName, fallback: &str)
     resolved
 }
 
-/// Convenience adapter for UI props that carry official context strings.
-pub fn get_shortcut_display_for_context_name(
-    action: &str,
-    context: &str,
-    fallback: &str,
-) -> String {
-    let context = ContextName::from_official_str(context);
-    get_shortcut_display(action, &context, fallback)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,11 +89,19 @@ mod tests {
     #[test]
     fn shortcut_display_uses_default_bindings_for_official_context_names() {
         assert_eq!(
-            get_shortcut_display_for_context_name("confirm:no", "Confirmation", "Esc"),
+            get_shortcut_display(
+                "confirm:no",
+                &ContextName::from_official_str("Confirmation"),
+                "Esc"
+            ),
             "Esc"
         );
         assert_eq!(
-            get_shortcut_display_for_context_name("app:toggleTranscript", "Global", "ctrl+o"),
+            get_shortcut_display(
+                "app:toggleTranscript",
+                &ContextName::from_official_str("Global"),
+                "ctrl+o"
+            ),
             "ctrl+o"
         );
     }
