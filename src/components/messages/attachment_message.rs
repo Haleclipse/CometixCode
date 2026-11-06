@@ -26,7 +26,7 @@
 //! need the same `MixedText` treatment plus a `content`-as-spans refactor. Do
 //! not read the two fixed arms as evidence that the rest are aligned.
 
-use crate::components::ctrl_o_to_expand::ctrl_o_to_expand_hint;
+use crate::components::ctrl_o_to_expand::use_ctrl_o_to_expand;
 use crate::components::diagnostics_display::DiagnosticsDisplay;
 use crate::components::message_response::MessageResponse;
 use crate::components::messages::null_rendering_attachments::is_null_rendering_attachment_type;
@@ -118,9 +118,13 @@ pub struct AttachmentMessageProps {
 #[component]
 pub fn AttachmentMessage(
     props: &AttachmentMessageProps,
-    hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
+    // What the relevant-memories row's `<CtrlOToExpand />` renders (CC
+    // `:239-244`), read before any return to keep the hook order fixed; the
+    // hint joins the row's one `<Text>` so it wraps with it.
+    let ctrl_o_to_expand = use_ctrl_o_to_expand(&mut hooks);
 
     if props
         .attachment
@@ -200,7 +204,7 @@ pub fn AttachmentMessage(
         let expand_hint = if props.is_transcript_mode {
             String::new()
         } else {
-            format!(" {}", ctrl_o_to_expand_hint())
+            format!(" {}", ctrl_o_to_expand.unwrap_or_default())
         };
         return element! {
             View(

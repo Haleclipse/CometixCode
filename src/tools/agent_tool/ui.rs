@@ -11,7 +11,9 @@
 //! reaches into the shared components, never the reverse.
 
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
-use crate::components::ctrl_o_to_expand::{CtrlOToExpand, SubAgentProvider, ctrl_o_to_expand_hint};
+use crate::components::ctrl_o_to_expand::{CtrlOToExpand, SubAgentProvider};
+use crate::components::design_system::byline::Byline;
+use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
 use crate::components::fallback_tool_use_error_message::FallbackToolUseErrorMessage;
 use crate::components::fallback_tool_use_rejected_message::FallbackToolUseRejectedMessage;
 use crate::components::markdown::Markdown;
@@ -1307,14 +1309,34 @@ pub(crate) fn render_tool_result_message(
         }
         "async_launched" => {
             // CC `:364-380`: the ` (↓ to manage · ctrl+o to expand)`
-            // parenthetical is dim and renders only outside transcript mode;
-            // the expand leg needs a truthy prompt.
+            // parenthetical is a dim `<Byline>` of `KeyboardShortcutHint` and
+            // `ConfigurableShortcutHint` (which reads `useShortcutDisplay`),
+            // rendered only outside transcript mode; the expand leg needs a
+            // truthy prompt.
+            let has_prompt = prompt.as_deref().is_some_and(|prompt| !prompt.is_empty());
             let hint = (!is_transcript_mode).then(|| {
-                let mut hints = vec!["↓ to manage".to_string()];
-                if prompt.as_deref().is_some_and(|prompt| !prompt.is_empty()) {
-                    hints.push(ctrl_o_to_expand_hint().trim_matches(['(', ')']).to_string());
+                element! {
+                    View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
+                        Text(content: " (".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                        Byline {
+                            KeyboardShortcutHint(
+                                shortcut: "↓".to_string(),
+                                action: "manage".to_string(),
+                                dim: true,
+                            )
+                            #(has_prompt.then(|| element! {
+                                ConfigurableShortcutHint(
+                                    action: "app:toggleTranscript".to_string(),
+                                    context: "Global".to_string(),
+                                    fallback: "ctrl+o".to_string(),
+                                    description: "expand".to_string(),
+                                    dim: true,
+                                )
+                            }))
+                        }
+                        Text(content: ")".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    }
                 }
-                format!(" ({})", hints.join(" · "))
             });
             // CC `:383-387`: transcript mode swaps the hint for the prompt
             // block, gated on the same truthy prompt (no trim upstream).
@@ -1327,9 +1349,7 @@ pub(crate) fn render_tool_result_message(
                     View(flex_direction: FlexDirection::Column) {
                         MessageResponse {
                             Text(content: "Backgrounded agent".to_string(), wrap: TextWrap::NoWrap)
-                            #(hint.map(|hint| element! {
-                                Text(content: hint, dim: true, wrap: TextWrap::NoWrap)
-                            }))
+                            #(hint)
                         }
                         #(prompt_block.map(|prompt| element! {
                             AgentTranscriptMarkdownBlock(
@@ -1461,8 +1481,10 @@ pub(crate) fn render_tool_result_lines(
             let mut hint = None;
             if !options.is_transcript_mode {
                 let mut hints = vec!["↓ to manage".to_string()];
+                // `ConfigurableShortcutHint`'s `useShortcutDisplay`, as the
+                // drawing component read it.
                 if prompt.is_some_and(|prompt| !prompt.is_empty()) {
-                    hints.push(ctrl_o_to_expand_hint().trim_matches(['(', ')']).to_string());
+                    hints.push(format!("{} to expand", options.transcript_shortcut));
                 }
                 let parenthetical = format!(" ({})", hints.join(" · "));
                 text.push_str(&parenthetical);
@@ -1497,15 +1519,15 @@ pub(crate) fn render_tool_result_lines(
                 push_agent_response_lines(&mut lines, content);
             }
             lines.push(ToolRenderLine::new(text, ToolRenderTone::Normal));
-            // CC `UI.tsx:462-467` renders this hint through `CtrlOToExpand`,
-            // which self-suppresses inside a `SubAgentProvider`. The component
-            // path takes [`render_tool_result_message`], where the real
-            // component carries that gate; this line half serves only
-            // contexts with no component tree (top-level semantics), so the
-            // hint is unconditional here.
+            // CC `UI.tsx:462-467`: `{'  '}<CtrlOToExpand />` in a dim
+            // `<Text>`; the drawing component read what `CtrlOToExpand`
+            // renders there (nothing inside a `SubAgentProvider`).
             if !options.is_transcript_mode {
                 lines.push(ToolRenderLine::new(
-                    format!("  {}", ctrl_o_to_expand_hint()),
+                    format!(
+                        "  {}",
+                        options.ctrl_o_to_expand.as_deref().unwrap_or_default()
+                    ),
                     ToolRenderTone::Inactive,
                 ));
             }
@@ -4020,6 +4042,50 @@ mod tests {
         assert!(
             !nested.contains("(ctrl+o to expand)"),
             "the SubAgentContext gate must suppress the nested hint; canvas=\n{nested}"
+        );
+    }
+
+    /// CC `UI.tsx:364-380`: async_launched's expand leg is a
+    /// `ConfigurableShortcutHint` — the configured shortcut, and no
+    /// sub-agent gate (it is not `CtrlOToExpand`).
+    #[test]
+    fn async_launched_hint_reads_the_configured_shortcut_like_official() {
+        use crate::keybindings::keybinding_context::KeybindingRuntime;
+        use crate::keybindings::parser::parse_chord;
+        use crate::keybindings::types::{ContextName, ParsedBinding};
+        let runtime = KeybindingRuntime::new(vec![ParsedBinding {
+            chord: parse_chord("ctrl+y"),
+            action: Some("app:toggleTranscript".to_string()),
+            context: ContextName::Global,
+        }]);
+        let raw = serde_json::json!({
+            "status": "async_launched",
+            "agentId": "agent-2",
+            "description": "Run tests",
+            "prompt": "Run tests",
+            "outputFile": "/tmp/agent-2.jsonl",
+        });
+        let nested = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                ContextProvider(value: Context::owned(runtime)) {
+                    SubAgentProvider {
+                        UserToolResultMessage(
+                            tool_name: "Agent".to_string(),
+                            is_error: false,
+                            content: String::new(),
+                            tool_use_result: Some(raw),
+                            verbose: false,
+                            is_transcript_mode: false,
+                        )
+                    }
+                }
+            }
+        }
+        .render(Some(80))
+        .to_string();
+        assert!(
+            nested.contains("Backgrounded agent (↓ to manage · ctrl+y to expand)"),
+            "canvas=\n{nested}"
         );
     }
 }

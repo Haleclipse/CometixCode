@@ -23,12 +23,13 @@ pub fn get_tool_use_summary(input: Option<&serde_json::Value>) -> Option<String>
     ))
 }
 
-use crate::components::ctrl_o_to_expand::ctrl_o_to_expand_hint;
+use crate::components::ctrl_o_to_expand::ctrl_o_to_expand;
 use crate::components::messages::user_tool_result_message::utils::{
     ToolRenderLine, ToolRenderOptions, ToolRenderTone,
 };
 use crate::tools::bash_tool::sed_edit_parser::parse_sed_edit_command;
 use crate::utils::file::get_display_path;
+use crate::utils::string_utils::JsTrim;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const MAX_COMMAND_DISPLAY_LINES: usize = 2;
@@ -78,7 +79,7 @@ pub(crate) fn push_output_lines(
     lines: &mut Vec<ToolRenderLine>,
     output: &str,
     tone: ToolRenderTone,
-    options: ToolRenderOptions,
+    options: &ToolRenderOptions,
 ) {
     let output = output.trim_end();
     if output.is_empty() {
@@ -91,26 +92,13 @@ pub(crate) fn push_output_lines(
         return;
     }
 
-    let truncated = render_truncated_content(&output, options.terminal_width);
-    if !truncated.above_the_fold.is_empty() {
-        lines.push(ToolRenderLine::new(truncated.above_the_fold, tone));
+    // CC `OutputLine.tsx:89-95`: the folded block, dimmed fold line included,
+    // is one `<Ansi>` inside the error/warning-coloured `<Text>`.
+    let truncated =
+        render_truncated_content(&output, options.terminal_width, options.in_virtual_list);
+    if !truncated.is_empty() {
+        lines.push(ToolRenderLine::new(truncated, tone));
     }
-    if truncated.remaining_lines > 0 {
-        lines.push(ToolRenderLine::new(
-            format!(
-                "… +{} lines {}",
-                truncated.remaining_lines,
-                ctrl_o_to_expand_hint()
-            ),
-            ToolRenderTone::Inactive,
-        ));
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TruncatedContent {
-    pub(crate) above_the_fold: String,
-    pub(crate) remaining_lines: usize,
 }
 
 pub(crate) fn try_json_format_content(content: &str) -> String {
@@ -167,66 +155,92 @@ fn json_value_has_js_unsafe_number(value: &serde_json::Value) -> bool {
     }
 }
 
-pub(crate) fn render_truncated_content(content: &str, terminal_width: usize) -> TruncatedContent {
-    let trimmed = content.trim_end();
+/// Maps to: CC `utils/terminal.ts:71-113` `renderTruncatedContent` — the
+/// folded content, then `chalk.dim(\`… +N lines ${ctrlOToExpand()}\`)` as its
+/// own line. `suppress_expand_hint` is the caller's `inVirtualList`
+/// (`OutputLine.tsx:83`): it drops the hint and keeps the count.
+///
+/// Lengths are JS `.length` (UTF-16 code units). Where `.slice(0, maxChars)`
+/// would end between the halves of a surrogate pair, JS keeps the lone high
+/// half; a Rust string cannot hold it, so the cut drops the whole character.
+pub(crate) fn render_truncated_content(
+    content: &str,
+    terminal_width: usize,
+    suppress_expand_hint: bool,
+) -> String {
+    let trimmed = content.js_trim_end();
     if trimmed.is_empty() {
-        return TruncatedContent::default();
+        return String::new();
     }
 
     let wrap_width = terminal_width.saturating_sub(OUTPUT_WRAP_PADDING).max(10);
     let max_chars = MAX_OUTPUT_LINES * wrap_width * 4;
-    let char_count = trimmed.chars().count();
-    let pre_truncated = char_count > max_chars;
+    let length = trimmed.encode_utf16().count();
+    let pre_truncated = length > max_chars;
     let content_for_wrapping = if pre_truncated {
-        trimmed.chars().take(max_chars).collect::<String>()
+        let mut taken = 0usize;
+        trimmed
+            .chars()
+            .take_while(|ch| {
+                taken += ch.len_utf16();
+                taken <= max_chars
+            })
+            .collect::<String>()
     } else {
         trimmed.to_string()
     };
 
+    // CC `wrapText` (`:19-61`): exactly one line past the fold is shown
+    // directly, with nothing remaining, instead of "… +1 lines".
     let wrapped_lines = wrap_text(&content_for_wrapping, wrap_width);
     let remaining_lines = wrapped_lines.len().saturating_sub(MAX_OUTPUT_LINES);
+    let (shown_lines, remaining_lines) = if remaining_lines == 1 {
+        (MAX_OUTPUT_LINES + 1, 0)
+    } else {
+        (MAX_OUTPUT_LINES, remaining_lines)
+    };
+    let above_the_fold = wrapped_lines
+        .iter()
+        .take(shown_lines)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .js_trim_end()
+        .to_string();
+
+    // CC `:96-101`: the estimate applies after the fold, so a pre-truncated
+    // input still counts its unwrapped tail even when the fold showed one
+    // extra line.
     let estimated_remaining = if pre_truncated {
-        remaining_lines.max(
-            char_count
-                .div_ceil(wrap_width)
-                .saturating_sub(MAX_OUTPUT_LINES),
-        )
+        remaining_lines.max(length.div_ceil(wrap_width).saturating_sub(MAX_OUTPUT_LINES))
     } else {
         remaining_lines
     };
 
-    if remaining_lines == 1 {
-        return TruncatedContent {
-            above_the_fold: wrapped_lines
-                .iter()
-                .take(MAX_OUTPUT_LINES + 1)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n")
-                .trim_end()
-                .to_string(),
-            remaining_lines: 0,
+    let fold_line = if estimated_remaining > 0 {
+        let hint = if suppress_expand_hint {
+            String::new()
+        } else {
+            format!(" {}", ctrl_o_to_expand())
         };
-    }
-
-    TruncatedContent {
-        above_the_fold: wrapped_lines
-            .iter()
-            .take(MAX_OUTPUT_LINES)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim_end()
-            .to_string(),
-        remaining_lines: estimated_remaining,
-    }
+        chalk::Chalk::new()
+            .dim()
+            .apply(&format!("… +{estimated_remaining} lines{hint}"))
+    } else {
+        String::new()
+    };
+    [above_the_fold, fold_line]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn wrap_text(text: &str, wrap_width: usize) -> Vec<String> {
     let mut wrapped = Vec::new();
     for line in text.split('\n') {
         if display_width_ansi(line) <= wrap_width {
-            wrapped.push(line.trim_end().to_string());
+            wrapped.push(line.js_trim_end().to_string());
         } else {
             wrap_long_line(line, wrap_width, &mut wrapped);
         }
@@ -262,7 +276,7 @@ fn wrap_long_line(line: &str, wrap_width: usize, wrapped: &mut Vec<String>) {
     }
 
     if !current.is_empty() {
-        let mut line = current.trim_end().to_string();
+        let mut line = current.js_trim_end().to_string();
         if !active_sgr.is_empty() {
             line.push_str("\x1b[0m");
         }
@@ -276,7 +290,7 @@ fn push_wrapped_output_line(
     current_width: &mut usize,
     active_sgr: &str,
 ) {
-    let mut line = std::mem::take(current).trim_end().to_string();
+    let mut line = std::mem::take(current).js_trim_end().to_string();
     if !active_sgr.is_empty() {
         line.push_str("\x1b[0m");
     }
@@ -475,8 +489,8 @@ pub(crate) fn render_tool_result_message(
     }
 
     let mut lines = Vec::new();
-    push_output_lines(&mut lines, &parts.stdout, ToolRenderTone::Normal, options);
-    push_output_lines(&mut lines, &parts.stderr, ToolRenderTone::Error, options);
+    push_output_lines(&mut lines, &parts.stdout, ToolRenderTone::Normal, &options);
+    push_output_lines(&mut lines, &parts.stderr, ToolRenderTone::Error, &options);
     if let Some(warning) = parts
         .cwd_reset_warning
         .as_deref()
@@ -720,8 +734,65 @@ mod tests {
             },
         );
 
-        assert_eq!(collapsed[0].text.lines().count(), 3);
-        assert!(collapsed[1].text.contains("+6 lines"));
+        // Three folded rows, then the fold line in the same block.
+        let rows = collapsed[0].text.lines().collect::<Vec<_>>();
+        assert_eq!(rows.len(), 4);
+        assert!(rows[3].contains("+6 lines"));
+    }
+
+    /// CC `utils/terminal.ts:103-112`: `chalk.dim` around the count and
+    /// `ctrlOToExpand()` (itself dim — chalk reopens after the inner close),
+    /// on its own line below the fold; `suppressExpandHint` keeps the count.
+    /// Expected values from chalk 5.6.2 at level 3, identical under Node and
+    /// Bun.
+    #[test]
+    fn truncated_content_dims_the_fold_line_like_official() {
+        let previous_level = chalk::stdout_level();
+        chalk::set_stdout_level(3);
+        let content = "1\n2\n3\n4\n5";
+        let shown = render_truncated_content(content, 80, false);
+        let suppressed = render_truncated_content(content, 80, true);
+        chalk::set_stdout_level(previous_level);
+        assert_eq!(
+            shown,
+            "1\n2\n3\n\u{1b}[2m… +2 lines \u{1b}[2m(ctrl+o to expand)\u{1b}[22m\u{1b}[2m\u{1b}[22m"
+        );
+        assert_eq!(suppressed, "1\n2\n3\n\u{1b}[2m… +2 lines\u{1b}[22m");
+    }
+
+    /// CC `utils/terminal.ts:96-101`: the estimate runs after the fold.
+    /// Escape codes count toward `maxChars` but take no columns, so a
+    /// pre-truncated input can fold to exactly one extra row and still report
+    /// its unwrapped tail.
+    #[test]
+    fn pre_truncated_estimate_applies_after_the_one_extra_row_fold() {
+        // Width 80 → wrap width 70 → maxChars 840. Four rows of 62 bold
+        // toggles and one visible character: 4 × 249 + 3 = 999 units, of
+        // which the first 840 wrap to exactly four rows.
+        let row = format!("{}x", "\x1b[1m".repeat(62));
+        let content = [row.as_str(); 4].join("\n");
+        let length = content.encode_utf16().count();
+        assert_eq!(length, 999);
+        let rendered = render_truncated_content(&content, 80, true);
+        let expected = length.div_ceil(70) - MAX_OUTPUT_LINES;
+        assert!(
+            rendered.contains(&format!("… +{expected} lines")),
+            "{rendered:?}"
+        );
+    }
+
+    /// CC `OutputLine.tsx:87-95`: the fold line rides the same `<Ansi>` as
+    /// the output, inside the error-coloured `<Text>` for stderr.
+    #[test]
+    fn stderr_fold_line_keeps_the_error_colour_like_official() {
+        let lines = render_tool_result_message(
+            &shell_output("", "e1\ne2\ne3\ne4\ne5"),
+            None,
+            ToolRenderOptions::default(),
+        );
+        assert_eq!(lines[0].tone, ToolRenderTone::Error);
+        assert!(lines[0].text.contains("+2 lines"), "{lines:?}");
+        assert!(lines[0].text.contains("ctrl+o to expand"), "{lines:?}");
     }
 
     #[test]

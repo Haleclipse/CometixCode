@@ -180,8 +180,8 @@ pub(crate) fn render_tool_result_message(
     }
 
     let mut lines = Vec::new();
-    bash_tool::ui::push_output_lines(&mut lines, &output.stdout, ToolRenderTone::Normal, options);
-    bash_tool::ui::push_output_lines(&mut lines, &output.stderr, ToolRenderTone::Error, options);
+    bash_tool::ui::push_output_lines(&mut lines, &output.stdout, ToolRenderTone::Normal, &options);
+    bash_tool::ui::push_output_lines(&mut lines, &output.stderr, ToolRenderTone::Error, &options);
     if output.stdout.is_empty() && output.stderr.trim().is_empty() {
         let text = if output
             .background_task_id

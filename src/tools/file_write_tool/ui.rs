@@ -1,6 +1,5 @@
 //! UI-only port of official `tools/FileWriteTool/UI.tsx` result rendering.
 
-use crate::components::ctrl_o_to_expand::ctrl_o_to_expand_hint;
 use crate::components::messages::user_tool_result_message::utils::{
     ToolRenderLine, ToolRenderOptions, ToolRenderTone,
 };
@@ -289,6 +288,7 @@ pub fn render_tool_result_lines(
             return crate::components::fallback_tool_use_error_message::fallback_tool_use_error_lines(
                 fallback,
                 options.verbose,
+                &options.transcript_shortcut,
             );
         }
         if status == ToolResultStatus::Rejected {
@@ -403,18 +403,16 @@ pub fn render_tool_result_lines(
                 lines.push(ToolRenderLine::new(preview_text, ToolRenderTone::Inactive));
             }
         }
-        // CC UI.tsx:74-81: the "+N lines" marker keys on plain `verbose`.
-        // Accepted line-pipeline loss (Write audit W9): CC's <CtrlOToExpand/>
-        // suppresses itself inside SubAgent/InVirtualList contexts; the
-        // string projection has no component context, so the hint always
-        // renders here.
+        // CC UI.tsx:74-81: the "+N lines" marker keys on plain `verbose`;
+        // `<CtrlOToExpand />` is what the drawing component read (absent in a
+        // sub-agent or virtual list). The `{' '}` before it is unconditional.
         if !options.verbose && visible_count > MAX_LINES_TO_RENDER {
             let hidden = visible_count - MAX_LINES_TO_RENDER;
             lines.push(ToolRenderLine::new(
                 format!(
                     "… +{hidden} {} {}",
                     plural(hidden, "line", "lines"),
-                    ctrl_o_to_expand_hint()
+                    options.ctrl_o_to_expand.as_deref().unwrap_or_default()
                 ),
                 ToolRenderTone::Inactive,
             ));
@@ -769,7 +767,7 @@ mod tests {
             Some(&content),
             &[],
             &[],
-            transcript,
+            transcript.clone(),
         );
         let joined = lines
             .iter()

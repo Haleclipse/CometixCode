@@ -313,6 +313,7 @@ pub fn render_tool_result_lines(
         return crate::components::fallback_tool_use_error_message::fallback_tool_use_error_lines(
             fallback,
             options.verbose,
+            &options.transcript_shortcut,
         );
     }
     let target = path.unwrap_or("file");

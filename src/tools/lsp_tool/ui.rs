@@ -2,7 +2,7 @@
 
 use super::Output;
 use crate::components::messages::user_tool_result_message::utils::{
-    ToolRenderLine, ToolRenderSegment, ToolRenderTone,
+    ToolRenderLine, ToolRenderOptions, ToolRenderSegment, ToolRenderTone,
 };
 
 /// Maps to: CC `LSPTool/UI.tsx:12-26` `OPERATION_LABELS`, including the
@@ -103,8 +103,9 @@ pub(crate) fn render_tool_use_error_message(content: &str, verbose: bool) -> Opt
 /// errors).
 pub(crate) fn render_tool_result_message(
     raw_output: Option<&serde_json::Value>,
-    verbose: bool,
+    options: &ToolRenderOptions,
 ) -> Vec<ToolRenderLine> {
+    let verbose = options.verbose;
     let Some(output) = raw_output.and_then(parse_output) else {
         return Vec::new();
     };
@@ -148,9 +149,12 @@ pub(crate) fn render_tool_result_message(
     // the JSX space is unconditional; the hint appends only with results.
     summary.push(' ');
     segments.push(ToolRenderSegment::new(" "));
-    if result_count > 0 {
-        let hint = crate::components::ctrl_o_to_expand::ctrl_o_to_expand_hint();
-        summary.push_str(&hint);
+    if let Some(hint) = options
+        .ctrl_o_to_expand
+        .as_deref()
+        .filter(|_| result_count > 0)
+    {
+        summary.push_str(hint);
         segments.push(ToolRenderSegment::new(hint).with_dim(true));
     }
     vec![ToolRenderLine::new(summary, ToolRenderTone::Normal).with_segments(segments)]

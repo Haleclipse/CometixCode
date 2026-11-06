@@ -2,7 +2,7 @@
 //!
 //! Maps to: CC `components/DiagnosticsDisplay.tsx`.
 
-use crate::components::ctrl_o_to_expand::ctrl_o_to_expand_hint;
+use crate::components::ctrl_o_to_expand::use_ctrl_o_to_expand;
 use crate::components::message_response::MessageResponse;
 use crate::services::lsp::types::DiagnosticFile;
 use crate::utils::theme::Theme;
@@ -18,9 +18,12 @@ pub struct DiagnosticsDisplayProps {
 #[component]
 pub fn DiagnosticsDisplay(
     props: &DiagnosticsDisplayProps,
-    hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
+    // The summary's `<CtrlOToExpand />` (CC `:84-86`), read before any return;
+    // it joins the summary's one `<Text>` so it wraps with it.
+    let ctrl_o_to_expand = use_ctrl_o_to_expand(&mut hooks);
     if props.files.is_empty() {
         return element! { Fragment }.into_any();
     }
@@ -53,7 +56,7 @@ pub fn DiagnosticsDisplay(
     let summary = diagnostics_display_summary(&props.files);
     element! {
         MessageResponse(
-            content: format!("{} {}", summary, ctrl_o_to_expand_hint()),
+            content: format!("{} {}", summary, ctrl_o_to_expand.unwrap_or_default()),
             color: Some(theme.inactive),
         )
     }

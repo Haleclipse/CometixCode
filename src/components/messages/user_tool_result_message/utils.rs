@@ -95,13 +95,23 @@ impl ToolRenderLine {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRenderOptions {
     pub verbose: bool,
     pub is_transcript_mode: bool,
     pub terminal_width: usize,
     pub syntax_highlighting: bool,
     pub syntax_theme: SyntaxHighlightTheme,
+    /// CC `useShortcutDisplay('app:toggleTranscript', 'Global', 'ctrl+o')` as
+    /// the drawing component reads it — the shortcut the tool components that
+    /// call the hook themselves show (TaskOutput, the fallback error).
+    pub transcript_shortcut: String,
+    /// What CC's `<CtrlOToExpand />` renders where the drawing component sits:
+    /// `None` inside a sub-agent (`SubAgentProvider`) or virtual list.
+    pub ctrl_o_to_expand: Option<String>,
+    /// CC `InVirtualListContext` as `OutputLine` reads it — its
+    /// `renderTruncatedContent(…, inVirtualList)` drops the expand hint.
+    pub in_virtual_list: bool,
 }
 
 impl Default for ToolRenderOptions {
@@ -112,12 +122,15 @@ impl Default for ToolRenderOptions {
             terminal_width: 80,
             syntax_highlighting: true,
             syntax_theme: SyntaxHighlightTheme::Dark,
+            transcript_shortcut: "ctrl+o".to_string(),
+            ctrl_o_to_expand: Some("(ctrl+o to expand)".to_string()),
+            in_virtual_list: false,
         }
     }
 }
 
 impl ToolRenderOptions {
-    pub fn show_full(self) -> bool {
+    pub fn show_full(&self) -> bool {
         self.verbose || self.is_transcript_mode
     }
 }

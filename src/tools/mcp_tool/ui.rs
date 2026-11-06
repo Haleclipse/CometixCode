@@ -151,7 +151,7 @@ pub fn render_tool_result_message(
                 } else {
                     String::new()
                 };
-                lines.extend(mcp_text_output(&text, options));
+                lines.extend(mcp_text_output(&text, &options));
             }
         }
         // CC `:180 else if (!mcpOutput)` is JS truthiness, not a null/empty
@@ -163,15 +163,15 @@ pub fn render_tool_result_message(
             "(No content)",
             ToolRenderTone::Inactive,
         )),
-        Value::String(content) => lines.extend(mcp_text_output(content, options)),
-        other => lines.extend(mcp_text_output(&js_string(other), options)),
+        Value::String(content) => lines.extend(mcp_text_output(content, &options)),
+        other => lines.extend(mcp_text_output(&js_string(other), &options)),
     }
 
     lines
 }
 
 /// Maps to: CC `tools/MCPTool/UI.tsx:217-256` `MCPTextOutput`.
-fn mcp_text_output(content: &str, options: ToolRenderOptions) -> Vec<ToolRenderLine> {
+fn mcp_text_output(content: &str, options: &ToolRenderOptions) -> Vec<ToolRenderLine> {
     if let Some(unwrapped) = try_unwrap_text_payload(content) {
         let mut lines = Vec::new();
         if !unwrapped.extras.is_empty() {
@@ -227,7 +227,7 @@ fn mcp_text_output(content: &str, options: ToolRenderOptions) -> Vec<ToolRenderL
 /// `stripUnderlineAnsi`, with the strip on BOTH branches (`:80`, `:82-84`).
 /// It is the leak defense documented at `:98-104`, and MCP servers are exactly
 /// the untrusted ANSI source it hardens against.
-fn output_line(content: &str, options: ToolRenderOptions) -> Vec<ToolRenderLine> {
+fn output_line(content: &str, options: &ToolRenderOptions) -> Vec<ToolRenderLine> {
     let formatted = crate::components::shell::output_line::try_json_format_content_public(content);
     let formatted = linkify_urls_in_text(&formatted);
     if options.verbose {
@@ -237,30 +237,19 @@ fn output_line(content: &str, options: ToolRenderOptions) -> Vec<ToolRenderLine>
         )];
     }
 
-    let truncated =
-        crate::tools::bash_tool::ui::render_truncated_content(&formatted, options.terminal_width);
-    let mut lines = Vec::new();
+    let truncated = crate::tools::bash_tool::ui::render_truncated_content(
+        &formatted,
+        options.terminal_width,
+        options.in_virtual_list,
+    );
     // CC's `OutputLine` always renders its `MessageResponse`, even when the
     // formatted content is empty (`:89-95`) — whitespace-only MCP content
-    // still costs one blank row.
-    lines.push(ToolRenderLine::new(
-        crate::tools::bash_tool::ui::strip_underline_ansi(&truncated.above_the_fold),
+    // still costs one blank row. The dimmed fold line rides in the same
+    // `<Ansi>` block.
+    vec![ToolRenderLine::new(
+        crate::tools::bash_tool::ui::strip_underline_ansi(&truncated),
         ToolRenderTone::Normal,
-    ));
-    if truncated.remaining_lines > 0 {
-        lines.push(
-            ToolRenderLine::new(
-                format!(
-                    "… +{} lines {}",
-                    truncated.remaining_lines,
-                    crate::components::ctrl_o_to_expand::ctrl_o_to_expand_hint()
-                ),
-                ToolRenderTone::Inactive,
-            )
-            .with_dim(true),
-        );
-    }
-    lines
+    )]
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -634,6 +623,19 @@ mod tests {
         let lines = render_tool_result_message(&json!("   \n  "), None, options(false));
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "");
+    }
+
+    /// CC `OutputLine.tsx:82-95`: the folded output and its fold line are one
+    /// `renderTruncatedContent` string in one `<Ansi>`, default colour.
+    #[test]
+    fn mcp_fold_line_rides_the_output_block_like_official() {
+        let lines = render_tool_result_message(&json!("1\n2\n3\n4\n5"), None, options(false));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].tone, ToolRenderTone::Normal);
+        let rows = lines[0].text.lines().collect::<Vec<_>>();
+        assert_eq!(rows[..3], ["1", "2", "3"]);
+        assert!(rows[3].contains("… +2 lines"), "{rows:?}");
+        assert!(rows[3].contains("ctrl+o to expand"), "{rows:?}");
     }
 
     #[test]

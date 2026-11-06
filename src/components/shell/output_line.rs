@@ -87,20 +87,23 @@ pub fn OutputLine(props: &OutputLineProps, mut hooks: Hooks) -> impl Into<AnyEle
     // Maps to CC OutputLine: `shouldShowFull = verbose || expandShellOutput`.
     let should_show_full =
         props.verbose || crate::components::shell::use_expand_shell_output(&mut hooks);
+    let in_virtual_list = hooks
+        .try_use_context::<iocraft::components::InVirtualListContext>()
+        .is_some();
     // CC `:74-85` order: format → linkify → truncate → stripUnderlineAnsi. The
     // strip is last on BOTH branches (`:80`, `:82-84`).
     let mut formatted = try_json_format_content(&props.content);
     if props.linkify_urls {
         formatted = linkify_urls_in_text(&formatted);
     }
-    let (content, remaining) = if should_show_full {
-        (strip_underline_ansi(&formatted), 0)
+    let content = if should_show_full {
+        strip_underline_ansi(&formatted)
     } else {
-        let truncated = render_truncated_content(&formatted, columns as usize);
-        (
-            strip_underline_ansi(&truncated.above_the_fold),
-            truncated.remaining_lines,
-        )
+        strip_underline_ansi(&render_truncated_content(
+            &formatted,
+            columns as usize,
+            in_virtual_list,
+        ))
     };
     let color = if props.is_error {
         Some(theme.error)
@@ -110,15 +113,11 @@ pub fn OutputLine(props: &OutputLineProps, mut hooks: Hooks) -> impl Into<AnyEle
         None
     };
     // Already line-folded content — use NoWrap so soft re-wrap cannot push
-    // past the Bash/PowerShell success fold limit (Cometix: 6 visual lines).
+    // past the fold. The dimmed fold line is part of the same content (CC
+    // `:89-95`).
     element! {
         MessageResponse {
-            View(flex_direction: FlexDirection::Column) {
-                Ansi(content: content, color: color, wrap: TextWrap::NoWrap)
-                #(if remaining > 0 {
-                    Some(element! { Text(content: format!("… +{remaining} lines (ctrl+o to expand)"), color: theme.inactive, dim: true) })
-                } else { None })
-            }
+            Ansi(content: content, color: color, wrap: TextWrap::NoWrap)
         }
     }
 }

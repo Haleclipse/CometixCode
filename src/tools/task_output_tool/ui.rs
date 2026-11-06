@@ -1,7 +1,6 @@
 //! UI-only port of official `TaskOutputTool/TaskOutputTool.tsx`.
 
 use super::{Output, TaskOutput};
-use crate::components::ctrl_o_to_expand::ctrl_o_to_expand_hint;
 use crate::components::messages::user_tool_result_message::utils::{
     ToolRenderLine, ToolRenderOptions, ToolRenderTone,
 };
@@ -179,8 +178,10 @@ pub(crate) fn render_tool_result_message(
                         ToolRenderTone::Normal,
                     ));
                 } else {
+                    // CC `TaskOutputTool.tsx:540-543`: the component's own
+                    // `useShortcutDisplay`, not `<CtrlOToExpand />`.
                     lines.push(ToolRenderLine::new(
-                        format!("     {}", ctrl_o_to_expand_hint()),
+                        format!("     ({} to expand)", options.transcript_shortcut),
                         ToolRenderTone::Inactive,
                     ));
                 }
@@ -249,8 +250,10 @@ fn render_local_agent_lines(
             }
             return lines;
         }
+        // CC `TaskOutputTool.tsx:500`: `expandShortcut` is the component's
+        // `useShortcutDisplay` (`:431`).
         return vec![ToolRenderLine::new(
-            format!("Read output {}", ctrl_o_to_expand_hint()),
+            format!("Read output ({} to expand)", options.transcript_shortcut),
             ToolRenderTone::Inactive,
         )];
     }

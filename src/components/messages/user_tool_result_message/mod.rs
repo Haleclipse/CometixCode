@@ -356,7 +356,7 @@ fn render_tool_result_lines_by_tool_name(
                     &[],
                     status,
                     content,
-                    *options,
+                    options.clone(),
                 ));
             }
             let Some(output) = tool_use_result.and_then(file_edit_tool::ui::parse_output) else {
@@ -379,7 +379,7 @@ fn render_tool_result_lines_by_tool_name(
                 &output.structured_patch,
                 status,
                 content,
-                *options,
+                options.clone(),
             ));
         }
         if is_write {
@@ -393,7 +393,7 @@ fn render_tool_result_lines_by_tool_name(
                     None,
                     &[],
                     &[],
-                    *options,
+                    options.clone(),
                 ));
             }
             let Some(output) = tool_use_result.and_then(file_write_tool::ui::parse_output) else {
@@ -419,7 +419,7 @@ fn render_tool_result_lines_by_tool_name(
                 Some(&output.content),
                 &diff_lines,
                 &output.structured_patch,
-                *options,
+                options.clone(),
             ));
         }
     }
@@ -429,7 +429,7 @@ fn render_tool_result_lines_by_tool_name(
     // error leaf is `FallbackToolUseErrorMessage` (`UI.tsx:200` / `:168`).
     if tool_name.eq_ignore_ascii_case("Bash") || tool_name.eq_ignore_ascii_case("PowerShell") {
         if status == ToolResultStatus::Error {
-            return Some(fallback_shell_error_lines(content, *options));
+            return Some(fallback_shell_error_lines(content, options.clone()));
         }
         let Some(raw) = tool_use_result else {
             return Some(Vec::new());
@@ -438,15 +438,17 @@ fn render_tool_result_lines_by_tool_name(
         return Some(if tool_name.eq_ignore_ascii_case("Bash") {
             match bash_tool::ui::parse_output(raw) {
                 Some(output) => {
-                    bash_tool::ui::render_tool_result_message(&output, timeout_ms, *options)
+                    bash_tool::ui::render_tool_result_message(&output, timeout_ms, options.clone())
                 }
                 None => Vec::new(),
             }
         } else {
             match powershell_tool::ui::parse_output(raw) {
-                Some(output) => {
-                    powershell_tool::ui::render_tool_result_message(&output, timeout_ms, *options)
-                }
+                Some(output) => powershell_tool::ui::render_tool_result_message(
+                    &output,
+                    timeout_ms,
+                    options.clone(),
+                ),
                 None => Vec::new(),
             }
         });
@@ -461,14 +463,16 @@ fn render_tool_result_lines_by_tool_name(
     // intent: any present raw renders.
     if crate::services::mcp::utils::is_mcp_tool_name(tool_name) {
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         // A missing raw renders nothing (`UserToolSuccessMessage.tsx:72`).
         let Some(raw) = tool_use_result else {
             return Some(Vec::new());
         };
         return Some(mcp_tool::ui::render_tool_result_message(
-            raw, tool_input, *options,
+            raw,
+            tool_input,
+            options.clone(),
         ));
     }
     if tool_name.eq_ignore_ascii_case("Read") {
@@ -483,7 +487,7 @@ fn render_tool_result_lines_by_tool_name(
             return Some(
                 match file_read_tool::ui::render_tool_use_error_message(content, options.verbose) {
                     Some(message) => vec![ToolRenderLine::new(message, ToolRenderTone::Error)],
-                    None => fallback_tool_use_error_lines(content, options.verbose),
+                    None => fallback_tool_use_error_lines(content, options),
                 },
             );
         }
@@ -506,7 +510,7 @@ fn render_tool_result_lines_by_tool_name(
             return Some(
                 match grep_tool::ui::search_tool_use_error_message(content, options.verbose) {
                     Some(message) => vec![ToolRenderLine::new(message, ToolRenderTone::Error)],
-                    None => fallback_tool_use_error_lines(content, options.verbose),
+                    None => fallback_tool_use_error_lines(content, options),
                 },
             );
         }
@@ -529,7 +533,7 @@ fn render_tool_result_lines_by_tool_name(
             return Some(
                 match glob_tool::ui::render_tool_use_error_message(content, options.verbose) {
                     Some(message) => vec![ToolRenderLine::new(message, ToolRenderTone::Error)],
-                    None => fallback_tool_use_error_lines(content, options.verbose),
+                    None => fallback_tool_use_error_lines(content, options),
                 },
             );
         }
@@ -549,7 +553,7 @@ fn render_tool_result_lines_by_tool_name(
         // Neither tool defines renderToolUseErrorMessage, so the error leaf
         // is FallbackToolUseErrorMessage directly.
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(if tool_name.eq_ignore_ascii_case("EnterWorktree") {
             enter_worktree_tool::ui::render_tool_result_message(tool_use_result)
@@ -565,7 +569,7 @@ fn render_tool_result_lines_by_tool_name(
         // Neither tool defines renderToolUseErrorMessage, so the error leaf
         // is FallbackToolUseErrorMessage directly.
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(
             if tool_name
@@ -585,7 +589,7 @@ fn render_tool_result_lines_by_tool_name(
         // None of the cron tools define renderToolUseErrorMessage, so the
         // error leaf is FallbackToolUseErrorMessage directly.
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(if tool_name.eq_ignore_ascii_case("CronCreate") {
             schedule_cron_tool::ui::render_create_result_message(tool_use_result)
@@ -599,7 +603,7 @@ fn render_tool_result_lines_by_tool_name(
         // Neither tool defines renderToolUseErrorMessage, so the error leaf
         // is FallbackToolUseErrorMessage directly.
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         let render = if tool_name.eq_ignore_ascii_case("WebFetch") {
             web_fetch_tool::ui::render_tool_result_message
@@ -612,7 +616,7 @@ fn render_tool_result_lines_by_tool_name(
         // TaskStopTool defines no renderToolUseErrorMessage, so the error
         // leaf is FallbackToolUseErrorMessage directly.
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(task_stop_tool::ui::render_tool_result_message(
             tool_use_result,
@@ -637,7 +641,7 @@ fn render_tool_result_lines_by_tool_name(
         // RemoteTriggerTool defines no renderToolUseErrorMessage, so the
         // error leaf is FallbackToolUseErrorMessage directly.
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(remote_trigger_tool::ui::render_tool_result_message(
             tool_use_result,
@@ -648,7 +652,7 @@ fn render_tool_result_lines_by_tool_name(
     // which `?? FallbackToolUseErrorMessage` resolves to the fallback.
     if tool_name.eq_ignore_ascii_case("AskUserQuestion") && status != ToolResultStatus::Rejected {
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(ask_user_question_tool::ui::render_tool_result_message(
             tool_use_result,
@@ -658,7 +662,7 @@ fn render_tool_result_lines_by_tool_name(
     // it defines no renderToolUseErrorMessage.
     if tool_name.eq_ignore_ascii_case("EnterPlanMode") && status != ToolResultStatus::Rejected {
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(enter_plan_mode_tool::ui::render_tool_result_message(
             tool_use_result,
@@ -670,7 +674,7 @@ fn render_tool_result_lines_by_tool_name(
     // dispatch. No renderToolUseErrorMessage → fallback.
     if tool_name.eq_ignore_ascii_case("ExitPlanMode") && status != ToolResultStatus::Rejected {
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(exit_plan_mode_tool::ui::render_tool_result_message(
             tool_use_result,
@@ -685,7 +689,7 @@ fn render_tool_result_lines_by_tool_name(
     // plain-text consumers.
     if tool_name.eq_ignore_ascii_case("Agent") || tool_name.eq_ignore_ascii_case("Task") {
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         let Some(output) = tool_use_result.and_then(crate::tools::agent_tool::ui::parse_output)
         else {
@@ -701,7 +705,7 @@ fn render_tool_result_lines_by_tool_name(
             output.total_tool_use_count,
             output.total_duration_ms,
             output.total_tokens,
-            *options,
+            options.clone(),
         ));
     }
     // CC's BashOutputTool / AgentOutputTool are aliases of TaskOutputTool
@@ -716,11 +720,11 @@ fn render_tool_result_lines_by_tool_name(
         || tool_name.eq_ignore_ascii_case("AgentOutputTool")
     {
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(task_output_tool::ui::render_tool_result_message(
             tool_use_result,
-            *options,
+            options.clone(),
         ));
     }
     if tool_name.eq_ignore_ascii_case("Skill") {
@@ -729,7 +733,7 @@ fn render_tool_result_lines_by_tool_name(
         // lives outside the line pipeline, so the error leaf falls back
         // directly here.
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(skill_tool::ui::render_tool_result_message(tool_use_result));
     }
@@ -740,7 +744,7 @@ fn render_tool_result_lines_by_tool_name(
     if tool_name.eq_ignore_ascii_case("SendUserMessage") || tool_name.eq_ignore_ascii_case("Brief")
     {
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         let Some(output) = tool_use_result.and_then(crate::tools::brief_tool::ui::parse_output)
         else {
@@ -762,7 +766,7 @@ fn render_tool_result_lines_by_tool_name(
         // SendMessageTool defines no renderToolUseErrorMessage, so the error
         // leaf is FallbackToolUseErrorMessage directly.
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(send_message_tool::ui::render_tool_result_message(
             tool_use_result,
@@ -772,7 +776,7 @@ fn render_tool_result_lines_by_tool_name(
         // ConfigTool defines no renderToolUseErrorMessage, so the error leaf
         // is FallbackToolUseErrorMessage directly.
         if status == ToolResultStatus::Error {
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
         return Some(config_tool::ui::render_tool_result_message(tool_use_result));
     }
@@ -784,13 +788,13 @@ fn render_tool_result_lines_by_tool_name(
             return Some(
                 match lsp_tool::ui::render_tool_use_error_message(content, options.verbose) {
                     Some(message) => vec![ToolRenderLine::new(message, ToolRenderTone::Error)],
-                    None => fallback_tool_use_error_lines(content, options.verbose),
+                    None => fallback_tool_use_error_lines(content, options),
                 },
             );
         }
         return Some(lsp_tool::ui::render_tool_result_message(
             tool_use_result,
-            options.verbose,
+            options,
         ));
     }
     // NotebookEdit's rejected leaf renders from the tool INPUT
@@ -809,7 +813,7 @@ fn render_tool_result_lines_by_tool_name(
                     ToolRenderTone::Error,
                 )]);
             }
-            return Some(fallback_tool_use_error_lines(content, options.verbose));
+            return Some(fallback_tool_use_error_lines(content, options));
         }
 
         // Success leaf: parse the raw `toolUseResult` with the tool's own
@@ -894,10 +898,15 @@ fn generic_lines(tool_name: &str, status: ToolResultStatus, content: &str) -> Ve
 // Pure-row iocraft carrier for CC `FallbackToolUseErrorMessage`. Error
 // normalization and truncation stay in the canonical fallback owner; this
 // generic result owner only converts its render data for non-component users.
-fn fallback_tool_use_error_lines(content: &str, verbose: bool) -> Vec<ToolRenderLine> {
+fn fallback_tool_use_error_lines(
+    content: &str,
+    options: &ToolRenderOptions,
+) -> Vec<ToolRenderLine> {
     // Owner: the component's own line-pipeline projection.
     crate::components::fallback_tool_use_error_message::fallback_tool_use_error_lines(
-        content, verbose,
+        content,
+        options.verbose,
+        &options.transcript_shortcut,
     )
 }
 
@@ -915,13 +924,14 @@ fn fallback_shell_error_lines(content: &str, options: ToolRenderOptions) -> Vec<
     if render.hidden_lines > 0 {
         lines.push(ToolRenderLine::new(
             format!(
-                "… +{} {} (ctrl+o to see all)",
+                "… +{} {} ({} to see all)",
                 render.hidden_lines,
                 if render.hidden_lines == 1 {
                     "line"
                 } else {
                     "lines"
-                }
+                },
+                options.transcript_shortcut,
             ),
             ToolRenderTone::Inactive,
         ));

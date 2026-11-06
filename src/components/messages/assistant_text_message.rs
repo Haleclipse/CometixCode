@@ -1,6 +1,6 @@
 //! Maps to: CC `components/messages/AssistantTextMessage.tsx`.
 
-use crate::components::ctrl_o_to_expand::ctrl_o_to_expand_hint;
+use crate::components::ctrl_o_to_expand::CtrlOToExpand;
 use crate::components::interrupted_by_user::InterruptedByUser;
 use crate::components::markdown::{Markdown, StreamingMarkdown};
 use crate::components::message_response::MessageResponse;
@@ -69,11 +69,24 @@ pub fn AssistantTextMessage(
         .into_any();
     }
 
-    if let Some(content) =
+    if let Some((content, truncated)) =
         assistant_text_special_response(text, props.verbose, props.is_api_error_message)
     {
+        if !truncated {
+            return element! {
+                MessageResponse(content: content, color: Some(theme.error))
+            }
+            .into_any();
+        }
+        // CC `:183-193`: the cut text, then `<CtrlOToExpand />` on its own
+        // line in the same column.
         return element! {
-            MessageResponse(content: content, color: Some(theme.error))
+            MessageResponse {
+                View(flex_direction: FlexDirection::Column) {
+                    Text(content: content, color: theme.error)
+                    CtrlOToExpand
+                }
+            }
         }
         .into_any();
     }
@@ -155,24 +168,34 @@ fn is_rate_limit_error_message(text: &str) -> bool {
     .any(|prefix| text.starts_with(prefix))
 }
 
-fn truncate_api_error(text: &str) -> String {
-    let char_count = text.chars().count();
-    if char_count <= MAX_API_ERROR_CHARS {
-        return text.to_string();
+/// CC `AssistantTextMessage.tsx:181-191`: over `MAX_API_ERROR_CHARS` the text
+/// is cut and ends in `…`; the second value says whether it was, which mounts
+/// `<CtrlOToExpand />` below it (`:193`). Lengths are JS `.length` (UTF-16
+/// code units); a cut between the halves of a surrogate pair drops the whole
+/// character, where JS keeps the lone high half.
+fn truncate_api_error(text: &str) -> (String, bool) {
+    if text.encode_utf16().count() <= MAX_API_ERROR_CHARS {
+        return (text.to_string(), false);
     }
-    format!(
-        "{}…\n{}",
-        text.chars().take(MAX_API_ERROR_CHARS).collect::<String>(),
-        ctrl_o_to_expand_hint()
-    )
+    let mut taken = 0usize;
+    let kept = text
+        .chars()
+        .take_while(|ch| {
+            taken += ch.len_utf16();
+            taken <= MAX_API_ERROR_CHARS
+        })
+        .collect::<String>();
+    (format!("{kept}…"), true)
 }
 
+/// The error-coloured response text, and whether `<CtrlOToExpand />` follows
+/// it (only a truncated API error).
 fn assistant_text_special_response(
     text: &str,
     verbose: bool,
     is_api_error_message: bool,
-) -> Option<String> {
-    match text {
+) -> Option<(String, bool)> {
+    let response = match text {
         PROMPT_TOO_LONG_ERROR_MESSAGE => {
             Some("Context limit reached · /compact or /clear to continue".to_string())
         }
@@ -204,16 +227,20 @@ fn assistant_text_special_response(
             )
         )),
         _ if is_api_error_message || starts_with_api_error_prefix(text) => {
-            Some(if text == API_ERROR_MESSAGE_PREFIX {
-                "API Error: Please wait a moment and try again.".to_string()
+            return Some(if text == API_ERROR_MESSAGE_PREFIX {
+                (
+                    "API Error: Please wait a moment and try again.".to_string(),
+                    false,
+                )
             } else if verbose {
-                text.to_string()
+                (text.to_string(), false)
             } else {
                 truncate_api_error(text)
-            })
+            });
         }
         _ => None,
-    }
+    };
+    response.map(|text| (text, false))
 }
 
 #[cfg(test)]
@@ -273,7 +300,45 @@ mod tests {
         let long = format!("API Error: {}", "x".repeat(MAX_API_ERROR_CHARS + 50));
         let truncated = render_assistant_text(&long, false);
         assert!(truncated.contains("…"));
-        assert!(truncated.contains("ctrl+o to expand"));
+        // CC `:193`: `<CtrlOToExpand />` is its own row under the error
+        // text — dim default colour, not the error colour of the text.
+        let canvas = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                AssistantTextMessage(content: long.clone(), should_show_dot: true)
+            }
+        }
+        .render(Some(80));
+        let rows = canvas.to_string();
+        let (hint_y, hint_row) = rows
+            .lines()
+            .enumerate()
+            .find(|(_, row)| row.contains("ctrl+o to expand"))
+            .expect("expand hint row");
+        assert_eq!(hint_row.trim(), "(ctrl+o to expand)", "canvas=\n{rows}");
+        let hint_x = hint_row[..hint_row.find('(').expect("hint start")]
+            .chars()
+            .count();
+        let hint_style = canvas
+            .resolved_text_style(hint_x + 1, hint_y)
+            .expect("hint style");
+        assert!(hint_style.is_dim(), "{hint_style:?}");
+        assert_ne!(
+            hint_style.color,
+            Some(crate::utils::theme::current().error),
+            "{hint_style:?}"
+        );
+        // ...and, being the real component, it renders nothing in a sub-agent.
+        let nested = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::components::ctrl_o_to_expand::SubAgentProvider {
+                    AssistantTextMessage(content: long.clone(), should_show_dot: true)
+                }
+            }
+        }
+        .render(Some(80))
+        .to_string();
+        assert!(nested.contains("…"), "canvas=\n{nested}");
+        assert!(!nested.contains("to expand"), "canvas=\n{nested}");
 
         let verbose = render_assistant_text(&long, true);
         assert!(!verbose.contains("ctrl+o to expand"));

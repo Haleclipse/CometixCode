@@ -2,7 +2,7 @@
 
 use super::assistant_tool_use_message::AssistantToolUseMessage;
 use super::user_tool_result_message::UserToolResultMessage;
-use crate::components::ctrl_o_to_expand::ctrl_o_to_expand_hint;
+use crate::components::ctrl_o_to_expand::use_ctrl_o_to_expand;
 use crate::components::tool_use_loader::ToolUseLoader;
 use crate::types::message::{CollapsedReadSearchEntry, CollapsedReadSearchGroup};
 use crate::utils::format::format_seconds_short;
@@ -72,8 +72,11 @@ fn collapsed_has_visible_counts(message: &CollapsedReadSearchGroup) -> bool {
 #[component]
 pub fn CollapsedReadSearchContent(
     props: &CollapsedReadSearchContentProps,
-    _hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // The summary row's `<CtrlOToExpand />` (CC `:589`), read before any
+    // return; it joins the row's text so it wraps with it.
+    let ctrl_o_to_expand = use_ctrl_o_to_expand(&mut hooks);
     let message = props.message.clone().unwrap_or(CollapsedReadSearchGroup {
         read_count: 0,
         search_count: 0,
@@ -299,10 +302,26 @@ pub fn CollapsedReadSearchContent(
     if message.active && !summary.is_empty() {
         summary.push('…');
     }
+    // CC `:589`: `{' '}<CtrlOToExpand />` closes the summary `<Text>`. The
+    // hint is its own `<Text dimColor>`, so it stays dim while the active
+    // group's text is not.
+    let mut summary_contents = vec![MixedTextContent::new(&summary)];
     if !show_full && !summary.is_empty() {
-        summary.push(' ');
-        summary.push_str(&ctrl_o_to_expand_hint());
+        summary_contents.push(MixedTextContent::new(" "));
+        if let Some(hint) = ctrl_o_to_expand {
+            summary_contents.push(MixedTextContent::new(hint).dim());
+        }
     }
+    let summary_contents = summary_contents
+        .into_iter()
+        .map(|content| {
+            if message.active {
+                content
+            } else {
+                content.dim()
+            }
+        })
+        .collect::<Vec<_>>();
 
     if !show_expanded && !collapsed_has_visible_counts(&message) {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
@@ -327,7 +346,7 @@ pub fn CollapsedReadSearchContent(
                         } else {
                             Some(element! { View(min_width: 2u32, flex_shrink: 0.0f32) {} }.into_any())
                         })
-                        Text(content: summary, dim: !message.active, wrap: TextWrap::NoWrap)
+                        MixedText(contents: summary_contents, wrap: TextWrap::NoWrap)
                     }
                 })
             } else {
@@ -526,6 +545,39 @@ mod tests {
             rendered_summary(group(2, 0, 0, 1, true))
                 .contains("Reading 2 files, running 1 bash command… (ctrl+o to expand)")
         );
+    }
+
+    /// CC `:579-589`: the summary `<Text dimColor={!isActiveGroup}>` holds a
+    /// `<CtrlOToExpand />`, itself a `<Text dimColor>` — so in an active group
+    /// the counts are full intensity and the hint is still dim.
+    #[test]
+    fn active_group_keeps_the_expand_hint_dim_like_official() {
+        let canvas = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                CollapsedReadSearchContent(
+                    message: Some(group(2, 0, 0, 0, true)),
+                    add_margin: false,
+                    verbose: false,
+                    is_transcript_mode: false,
+                )
+            }
+        }
+        .render(Some(80));
+        let text = canvas.to_string();
+        let (y, row) = text
+            .lines()
+            .enumerate()
+            .find(|(_, row)| row.contains("Reading 2 files"))
+            .unwrap_or_else(|| panic!("summary row: {text}"));
+        let column = |needle: &str| row[..row.find(needle).expect(needle)].chars().count();
+        let counts = canvas
+            .resolved_text_style(column("Reading"), y)
+            .expect("summary style");
+        let hint = canvas
+            .resolved_text_style(column("(ctrl+o") + 1, y)
+            .expect("hint style");
+        assert!(!counts.is_dim(), "{counts:?}");
+        assert!(hint.is_dim(), "{hint:?}");
     }
 
     #[test]

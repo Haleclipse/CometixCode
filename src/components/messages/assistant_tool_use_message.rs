@@ -1500,10 +1500,16 @@ fn skill_progress_auxiliary_messages(
     // null: no visible line, but it already counted toward the slice window
     // and the hidden count. So the drop happens HERE, after both, never at
     // construction.
+    //
+    // CC `SkillTool/UI.tsx:108`: every row is `<Box height={1}
+    // overflow="hidden">`, so only its first line shows. The port keeps the
+    // first logical line; a first line wider than the terminal still wraps
+    // here, where Ink clips it to one row.
     let mut visible = rows
         .into_iter()
         .skip(hidden_row_count)
         .filter(|row| !row.is_empty())
+        .map(|row| row.lines().next().unwrap_or_default().to_string())
         .collect::<Vec<String>>();
     if hidden_row_count > 0 {
         // CC SkillTool/UI.tsx:127-131 — `+N more tool use(s)` with NO hint;
@@ -1534,9 +1540,21 @@ fn subagent_tool_result_progress_text(
             tool_use_result,
             None,
             &[],
+            // The skill progress view mounts its rows inside a
+            // `SubAgentProvider` (`SkillTool/UI.tsx:106-126`), where
+            // `<CtrlOToExpand />` renders nothing. CC renders these nested
+            // results blank (see `skill_progress_auxiliary_messages`), so no
+            // CC component reads the transcript shortcut here; the configured
+            // one is read through `getShortcutDisplay`, keeping a remapped key.
             ToolRenderOptions {
                 verbose,
                 is_transcript_mode: false,
+                transcript_shortcut: crate::keybindings::shortcut_format::get_shortcut_display(
+                    "app:toggleTranscript",
+                    &crate::keybindings::types::ContextName::Global,
+                    "ctrl+o",
+                ),
+                ctrl_o_to_expand: None,
                 ..ToolRenderOptions::default()
             },
         );
@@ -2958,6 +2976,68 @@ mod tests {
             .find(|row| row.contains("more tool"))
             .expect("skill hidden line");
         assert_eq!(skill_hidden, "+2 more tool uses");
+    }
+
+    /// The skill progress rows sit inside a `SubAgentProvider`
+    /// (`SkillTool/UI.tsx:106-126`), where a nested result's
+    /// `<CtrlOToExpand />` (Grep `UI.tsx:66-69`) renders nothing.
+    #[test]
+    fn skill_progress_rows_drop_the_nested_expand_hint() {
+        let progress = vec![
+            subagent_tool_use(
+                "toolu_nested_grep",
+                "Grep",
+                serde_json::json!({ "pattern": "fn main" }),
+            ),
+            subagent_tool_result(
+                "toolu_nested_grep",
+                "Found 2 files",
+                Some(serde_json::json!({
+                    "mode": "files_with_matches",
+                    "numFiles": 2,
+                    "filenames": ["a.rs", "b.rs"],
+                })),
+            ),
+        ];
+        let skill_rows = skill_progress_auxiliary_messages(&progress, false);
+        let grep_row = skill_rows
+            .iter()
+            .find(|row| row.starts_with("Found 2 files"))
+            .unwrap_or_else(|| panic!("nested grep row: {skill_rows:?}"));
+        assert_eq!(grep_row, "Found 2 files");
+    }
+
+    /// CC `SkillTool/UI.tsx:108`: each row is `<Box height={1}
+    /// overflow="hidden">` — a nested multi-line result shows its first line,
+    /// never the fold line under it.
+    #[test]
+    fn skill_progress_rows_show_one_line_each() {
+        let progress = vec![
+            subagent_tool_use(
+                "toolu_nested_bash",
+                "Bash",
+                serde_json::json!({ "command": "seq 5" }),
+            ),
+            subagent_tool_result(
+                "toolu_nested_bash",
+                "1\n2\n3\n4\n5",
+                Some(serde_json::json!({
+                    "stdout": "1\n2\n3\n4\n5",
+                    "stderr": "",
+                    "interrupted": false,
+                })),
+            ),
+        ];
+        let skill_rows = skill_progress_auxiliary_messages(&progress, false);
+        assert!(
+            skill_rows.iter().all(|row| !row.contains('\n')),
+            "{skill_rows:?}"
+        );
+        assert!(skill_rows.iter().any(|row| row == "1"), "{skill_rows:?}");
+        assert!(
+            skill_rows.iter().all(|row| !row.contains("+2 lines")),
+            "{skill_rows:?}"
+        );
     }
 
     /// CC renders `tool.userFacingName(data)` (`AssistantToolUseMessage.tsx:110`,

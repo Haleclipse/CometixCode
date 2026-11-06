@@ -105,10 +105,13 @@ fn strip_underline_ansi(input: &str) -> String {
 /// The line-pipeline projection of this component: same visible error and
 /// truncation marker, emitted as ToolRenderLines for the channels that render
 /// rows instead of elements (subagent collapsed progress, transcript,
-/// conversation recovery).
+/// conversation recovery). `transcript_shortcut` stands for the component's
+/// `useShortcutDisplay('app:toggleTranscript', …)`; the caller supplies it
+/// from its own options.
 pub fn fallback_tool_use_error_lines(
     content: &str,
     verbose: bool,
+    transcript_shortcut: &str,
 ) -> Vec<crate::components::messages::user_tool_result_message::utils::ToolRenderLine> {
     use crate::components::messages::user_tool_result_message::utils::{
         ToolRenderLine, ToolRenderTone,
@@ -120,13 +123,7 @@ pub fn fallback_tool_use_error_lines(
         .map(|line| ToolRenderLine::new(line, ToolRenderTone::Error))
         .collect::<Vec<_>>();
     if render.hidden_lines > 0 {
-        // The component reads `useShortcutDisplay`; a row renderer has no
-        // hooks, so it reads the same bindings through `getShortcutDisplay`.
-        let shortcut = crate::keybindings::shortcut_format::get_shortcut_display(
-            "app:toggleTranscript",
-            &crate::keybindings::types::ContextName::Global,
-            "ctrl+o",
-        );
+        let shortcut = transcript_shortcut;
         lines.push(
             ToolRenderLine::new(
                 format!(

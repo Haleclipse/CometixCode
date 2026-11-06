@@ -5,13 +5,17 @@ use super::{
     contains_ansi_escape, official_file_result_element, render_tool_result_lines_for_result,
     success_tool_result_is_nonvisual,
 };
+use crate::components::ctrl_o_to_expand::use_ctrl_o_to_expand;
 use crate::components::shell::use_expand_shell_output;
 use crate::components::structured_diff::color_diff::SyntaxHighlightTheme;
+use crate::keybindings::types::ContextName;
+use crate::keybindings::use_shortcut_display::use_shortcut_display;
 use crate::state::app_state::use_app_state;
 use crate::tools::brief_tool::ui::BriefToolResultMessage;
 use crate::types::message::ToolResultStatus;
 use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 use crate::utils::theme::Theme;
+use iocraft::components::InVirtualListContext;
 use iocraft::prelude::*;
 
 #[derive(Default, Props)]
@@ -67,6 +71,18 @@ pub fn UserToolSuccessMessage(
     };
     // Maps to CC OutputLine `shouldShowFull = verbose || expandShellOutput`.
     let expand_shell_output = use_expand_shell_output(&mut hooks);
+    // The per-tool result elements CC renders here call these hooks in their
+    // own components (`<CtrlOToExpand />`, TaskOutput's and the fallback
+    // error's `useShortcutDisplay`); the line renderers are plain functions,
+    // so the drawing component reads them and passes them down.
+    let ctrl_o_to_expand = use_ctrl_o_to_expand(&mut hooks);
+    let transcript_shortcut = use_shortcut_display(
+        &mut hooks,
+        "app:toggleTranscript",
+        ContextName::Global,
+        "ctrl+o",
+    );
+    let in_virtual_list = hooks.try_use_context::<InVirtualListContext>().is_some();
 
     // CC ToolSearch/TodoWrite have no renderToolResultMessage → success is null.
     if success_tool_result_is_nonvisual(&props.tool_name, props.tool_use_result.as_ref()) {
@@ -153,6 +169,9 @@ pub fn UserToolSuccessMessage(
             terminal_width: terminal_width as usize,
             syntax_highlighting: true,
             syntax_theme: SyntaxHighlightTheme::from_theme(*theme),
+            transcript_shortcut,
+            ctrl_o_to_expand,
+            in_virtual_list,
         },
     );
 
@@ -275,6 +294,117 @@ mod tests {
         assert!(transcript.contains("Hello there"), "canvas=\n{transcript}");
         assert!(transcript.contains(crate::constants::figures::BLACK_CIRCLE));
         assert!(!transcript.contains("Claude"));
+    }
+
+    fn render_tool_row(tool_name: &str, raw: serde_json::Value, in_sub_agent: bool) -> String {
+        use crate::keybindings::keybinding_context::KeybindingRuntime;
+        use crate::keybindings::parser::parse_chord;
+        use crate::keybindings::types::ParsedBinding;
+        let runtime = KeybindingRuntime::new(vec![ParsedBinding {
+            chord: parse_chord("ctrl+y"),
+            action: Some("app:toggleTranscript".to_string()),
+            context: ContextName::Global,
+        }]);
+        let row = element! {
+            UserToolSuccessMessage(
+                tool_name: tool_name.to_string(),
+                tool_use_result: Some(raw),
+            )
+        }
+        .into_any();
+        let body = if in_sub_agent {
+            element! {
+                crate::components::ctrl_o_to_expand::SubAgentProvider { #(Some(row)) }
+            }
+            .into_any()
+        } else {
+            row
+        };
+        element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                ContextProvider(value: Context::owned(runtime)) { #(Some(body)) }
+            }
+        }
+        .render(Some(80))
+        .to_string()
+    }
+
+    /// The per-tool result rows read the hints the way CC's components do,
+    /// through this drawing component: `<CtrlOToExpand />` (Grep `:66-69`)
+    /// shows the configured shortcut and renders nothing in a sub-agent,
+    /// while TaskOutput's own `useShortcutDisplay` (`TaskOutputTool.tsx:431`,
+    /// `:500`) has no sub-agent gate.
+    #[test]
+    fn tool_rows_read_expand_hints_from_the_drawing_component_like_official() {
+        let grep = serde_json::json!({
+            "mode": "files_with_matches",
+            "numFiles": 2,
+            "filenames": ["a.rs", "b.rs"],
+        });
+        let top_level = render_tool_row("Grep", grep.clone(), false);
+        assert!(
+            top_level.contains("Found 2 files (ctrl+y to expand)"),
+            "canvas=\n{top_level}"
+        );
+        let nested = render_tool_row("Grep", grep, true);
+        assert!(nested.contains("Found 2 files"), "canvas=\n{nested}");
+        assert!(!nested.contains("to expand"), "canvas=\n{nested}");
+
+        let task_output = serde_json::json!({
+            "retrieval_status": "success",
+            "task": {
+                "task_id": "task-7",
+                "task_type": "local_agent",
+                "status": "completed",
+                "description": "Review auth",
+                "output": "Done",
+                "result": "Done",
+                "prompt": "Inspect auth",
+            },
+        });
+        let nested = render_tool_row("TaskOutput", task_output, true);
+        assert!(
+            nested.contains("Read output (ctrl+y to expand)"),
+            "canvas=\n{nested}"
+        );
+    }
+
+    /// CC `OutputLine.tsx:87-95` with `utils/terminal.ts:103-112`: with colour
+    /// on, the fold line is chalk-dim inside the output's `<Ansi>`, under the
+    /// output's `<Text color>` — default colour for stdout, the error colour
+    /// for stderr.
+    #[test]
+    fn bash_fold_line_draws_dim_in_the_output_colour_like_official() {
+        let previous_level = chalk::stdout_level();
+        chalk::set_stdout_level(3);
+        let canvas = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                UserToolSuccessMessage(
+                    tool_name: "Bash".to_string(),
+                    tool_use_result: Some(serde_json::json!({
+                        "stdout": "o1\no2\no3\no4\no5",
+                        "stderr": "e1\ne2\ne3\ne4\ne5",
+                        "interrupted": false,
+                    })),
+                )
+            }
+        }
+        .render(Some(80));
+        chalk::set_stdout_level(previous_level);
+        let text = canvas.to_string();
+        let fold_rows = text
+            .lines()
+            .enumerate()
+            .filter(|(_, row)| row.contains("+2 lines"))
+            .collect::<Vec<_>>();
+        assert_eq!(fold_rows.len(), 2, "canvas=\n{text}");
+        let error = crate::utils::theme::current().error;
+        for ((y, row), expected_color) in fold_rows.into_iter().zip([None, Some(error)]) {
+            let x = row[..row.find('…').expect("fold marker")].chars().count();
+            let style = canvas.resolved_text_style(x, y).expect("fold style");
+            assert!(style.is_dim(), "row {y}: {style:?}");
+            assert_eq!(style.color, expected_color, "row {y}: {style:?}");
+        }
     }
 
     #[test]
