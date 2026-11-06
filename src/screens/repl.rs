@@ -21699,10 +21699,18 @@ mod tests {
                         }
                         1 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Down)),
                         2 if text.contains("❯ 1. Add a new rule") => Some(key(KeyCode::Enter)),
-                        3 if text.contains("Add allow permission rule") => Some(key(KeyCode::Enter)),
-                        4 if text.contains("Enter permission rule") => Some(key(KeyCode::Esc)),
-                        5 if text.contains("Claude Code won't ask") && !text.contains("Add allow permission rule") => Some(key(KeyCode::Esc)),
-                        6 if text.contains("Permissions dialog dismissed") && !text.contains("Claude Code won't ask") => { stage = 7; break; }
+                        // The empty submit changes nothing on screen, and an
+                        // unchanged canvas yields no frame to wait for, so
+                        // the Esc goes right behind it. Their order cannot
+                        // matter: the empty submit is a no-op either way.
+                        3 if text.contains("Add allow permission rule")
+                            && text.contains("Enter permission rule") =>
+                        {
+                            keys.try_send(key(KeyCode::Enter)).unwrap();
+                            Some(key(KeyCode::Esc))
+                        }
+                        4 if text.contains("Claude Code won't ask") && !text.contains("Add allow permission rule") => Some(key(KeyCode::Esc)),
+                        5 if text.contains("Permissions dialog dismissed") && !text.contains("Claude Code won't ask") => { stage = 6; break; }
                         _ => None,
                     };
                     if let Some(event) = event { keys.try_send(event).unwrap(); stage += 1; }
@@ -21710,7 +21718,7 @@ mod tests {
             }
         }
         assert_eq!(
-            stage, 7,
+            stage, 6,
             "actual REPL input cancel stalled at stage {stage}:\n{text}"
         );
         assert!(
