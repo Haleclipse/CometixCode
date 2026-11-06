@@ -357,9 +357,19 @@ pub(crate) fn system_message_from_entry(
             } else {
                 text
             },
+            // CC writes the jittered delay as a JS number, usually fractional
+            // (`withRetry.ts:546-547`); the port keeps whole milliseconds, as
+            // its own retry delays do.
             retry_in_ms: entry
                 .get("retryInMs")
-                .and_then(|value| value.as_u64())
+                .and_then(|value| {
+                    value.as_u64().or_else(|| {
+                        value
+                            .as_f64()
+                            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+                            .map(|ms| ms as u64)
+                    })
+                })
                 .or_else(|| {
                     entry
                         .get("retryInSeconds")
@@ -605,6 +615,30 @@ mod tests {
     };
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
+
+    /// CC writes `retryInMs` as the jittered JS number (`withRetry.ts:546-547`),
+    /// usually fractional; a resumed api_error keeps its delay instead of 0.
+    #[test]
+    fn api_error_reads_a_fractional_retry_delay_written_by_official() {
+        let entry = json!({
+            "type": "system",
+            "subtype": "api_error",
+            "level": "error",
+            "error": "Overloaded",
+            "retryInMs": 4321.7,
+            "retryAttempt": 5,
+            "maxRetries": 10,
+        });
+        match system_message_from_entry(&entry, "u".to_string(), chrono::Utc::now()) {
+            crate::types::message::SystemMessage::ApiError {
+                retry_in_ms,
+                retry_attempt,
+                max_retries,
+                ..
+            } => assert_eq!((retry_in_ms, retry_attempt, max_retries), (4321, 5, 10)),
+            other => panic!("expected an api_error, got {other:?}"),
+        }
+    }
 
     /// A2.3 extractor: rows carry the real message; the old assertions on the
     /// baked `(tool_name, description)` pair now derive both the way the

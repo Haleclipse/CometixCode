@@ -759,26 +759,42 @@ fn is_aborted(abort_rx: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
     }
 }
 
-/// Pre-format the API error text stored on `SystemMessage::ApiError.error`.
+/// The text stored on `SystemMessage::ApiError.error` for a retry the loop
+/// yields, or `None` when CC would not yield one.
 ///
-/// CC stores the whole `APIError` object and calls `formatAPIError(error)` at
-/// render time (`SystemAPIErrorMessage.tsx:41`); the D1 decision on the Rust
-/// enum is to format at yield time instead. This mirrors the branches of
-/// `services/api/errorUtils.ts:200-260` that apply to an `APIError` yielded
-/// here (heartbeats are only emitted for `RetryableError::Api`, so the
-/// connection/SSL cause-chain branches never apply): the message itself
-/// (`:259`), with the missing-message guard `API error (status …)`
-/// (`:248-252`).
-fn format_api_error(error: &ApiError) -> String {
-    if error.message.is_empty() {
-        return format!(
-            "API error (status {})",
-            error
-                .status
-                .map_or_else(|| "unknown".to_string(), |status| status.to_string())
-        );
-    }
-    error.message.clone()
+/// CC yields `createSystemAPIErrorMessage(error, …)` only `if (error
+/// instanceof APIError)` (`withRetry.ts:492`, `:508`) — the SDK's
+/// `APIConnectionError` (and its timeout subclass) is one, so a connection
+/// retry yields too — and stores the whole `APIError`, formatting it at
+/// render time (`SystemAPIErrorMessage.tsx:41`). The D1 decision on the Rust
+/// enum is to format at yield time instead, through the same
+/// `formatAPIError` (`services/api/errorUtils.ts:200-260`): connection and
+/// SSL details, HTML sanitizing, the missing-message guard.
+fn format_retry_error(error: &RetryableError) -> Option<String> {
+    use crate::services::api::errors::ApiErrorInfo;
+    let info = match error {
+        RetryableError::Api(error) => match error.status {
+            Some(status) => ApiErrorInfo::Http {
+                status,
+                message: error.message.clone(),
+                headers: error.headers.clone(),
+                body: error.body.clone(),
+            },
+            None => ApiErrorInfo::Other(error.message.clone()),
+        },
+        RetryableError::Connection(error) => ApiErrorInfo::Connection {
+            message: error.message.clone(),
+            details: error.code.clone().map(|code| {
+                crate::services::api::errors::ConnectionErrorDetails {
+                    is_ssl_error: crate::services::api::error_utils::is_ssl_error_code(&code),
+                    message: error.message.clone(),
+                    code,
+                }
+            }),
+        },
+        RetryableError::Aborted | RetryableError::Other(_) => return None,
+    };
+    Some(crate::services::api::error_utils::format_api_error(&info))
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,9 +1249,9 @@ where
                         // createSystemAPIErrorMessage(error, remaining,
                         // reportedAttempt, maxRetries)` — the system message
                         // itself, no intermediate carrier.
-                        if let Some(api_err) = error.as_api() {
+                        if let Some(formatted) = format_retry_error(&error) {
                             let msg = create_system_api_error_message(
-                                format_api_error(api_err),
+                                formatted,
                                 remaining,
                                 reported_attempt,
                                 max_retries,
@@ -1265,9 +1281,9 @@ where
                     // CC `withRetry.ts:508-510`: `yield
                     // createSystemAPIErrorMessage(error, delayMs, attempt,
                     // maxRetries)`.
-                    if let Some(api_err) = error.as_api() {
+                    if let Some(formatted) = format_retry_error(&error) {
                         let msg = create_system_api_error_message(
-                            format_api_error(api_err),
+                            formatted,
                             delay_ms,
                             attempt,
                             max_retries,
@@ -1596,6 +1612,66 @@ mod tests {
                 assert!(retry_in_ms > 0);
             }
             other => panic!("expected one ApiError heartbeat, got {other:?}"),
+        }
+    }
+
+    /// CC `withRetry.ts:508` yields for any `APIError`, and the SDK's
+    /// `APIConnectionError` is one: a connection retry yields its message
+    /// too, formatted by `formatAPIError`'s connection branches
+    /// (`errorUtils.ts:237-243`).
+    #[tokio::test]
+    async fn with_retry_yields_connection_retries_like_official() {
+        for (code, expected) in [
+            (
+                None,
+                "Unable to connect to API. Check your internet connection",
+            ),
+            (
+                Some("ECONNREFUSED"),
+                "Unable to connect to API (ECONNREFUSED)",
+            ),
+        ] {
+            let (heartbeat_tx, mut heartbeat_rx) = tokio::sync::mpsc::channel(4);
+            let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let attempts_for_closure = attempts.clone();
+            let result: Result<(), WithRetryError> = with_retry(
+                || async { Ok(()) },
+                move |_attempt, _context| {
+                    let attempts = attempts_for_closure.clone();
+                    async move {
+                        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                            Err(RetryableError::Connection(ConnectionError {
+                                message: "Connection error.".to_string(),
+                                code: code.map(str::to_string),
+                            }))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                },
+                RetryOptions {
+                    max_retries: Some(2),
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    fallback_model: None,
+                    thinking_config: ThinkingConfig::Disabled,
+                    fast_mode: None,
+                    abort_rx: None,
+                    query_source: Some(RetryQuerySource::ReplMainThread),
+                    initial_consecutive_529_errors: None,
+                },
+                heartbeat_tx,
+            )
+            .await;
+
+            assert!(result.is_ok());
+            match heartbeat_rx.try_recv() {
+                Ok(SystemMessage::ApiError { error, .. }) => assert_eq!(error, expected),
+                other => panic!("expected one ApiError heartbeat, got {other:?}"),
+            }
+            assert!(
+                heartbeat_rx.try_recv().is_err(),
+                "one failed attempt yields one message"
+            );
         }
     }
 

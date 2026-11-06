@@ -51,7 +51,7 @@ const SSL_ERROR_CODES: &[&str] = &[
 /// Returns true if the given code string matches a known SSL/TLS error code.
 ///
 /// Maps to: CC services/api/errorUtils.ts:5-29 (SSL_ERROR_CODES.has(code))
-fn is_ssl_error_code(code: &str) -> bool {
+pub(crate) fn is_ssl_error_code(code: &str) -> bool {
     SSL_ERROR_CODES.contains(&code)
 }
 

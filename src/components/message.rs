@@ -474,8 +474,8 @@ fn render_system(
             )
         }
         .into_any(),
-        // CC `SystemTextMessage.tsx:143-145` → `SystemAPIErrorMessage.tsx`:
-        // countdown seconds derive from `retryInMs`.
+        // CC `SystemTextMessage.tsx:143-145` →
+        // `<SystemAPIErrorMessage message verbose />` (no `addMargin`).
         SystemMessage::ApiError {
             error,
             retry_in_ms,
@@ -485,10 +485,10 @@ fn render_system(
         } => element! {
             SystemApiErrorMessage(
                 error: error.clone(),
+                retry_in_ms: *retry_in_ms,
                 retry_attempt: *retry_attempt,
                 max_retries: *max_retries,
-                retry_in_seconds: (*retry_in_ms / 1000) as u32,
-                add_margin: add_margin,
+                verbose: verbose,
             )
         }
         .into_any(),

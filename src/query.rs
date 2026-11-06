@@ -5461,8 +5461,8 @@ fn legacy_model_messages_from_params(params: &QueryParams) -> Vec<crate::types::
 /// row carrying `isApiErrorMessage: true`, not a system row of any kind.
 ///
 /// This used to emit `SystemApiError` with `retry_attempt`/`max_retries`/
-/// `retry_in_seconds` hardcoded to 0, and `SystemApiErrorMessage` renders its
-/// retry line unconditionally, so every general error came out as
+/// `retry_in_seconds` hardcoded to 0, and `SystemApiErrorMessage` then
+/// rendered its retry line unconditionally, so every general error came out as
 ///
 ///   API error (502): retrying in 527ms (attempt 1/10) · Retrying in 0s (attempt 0/0)
 ///

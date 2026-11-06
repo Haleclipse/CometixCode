@@ -3404,6 +3404,7 @@ pub async fn query_model_with_streaming(
                     &options,
                     &beta_capture,
                     None,
+                    tx.clone(),
                 )
                 .await
                 {
@@ -3490,6 +3491,7 @@ pub async fn query_model_with_streaming(
                 &options,
                 &beta_capture,
                 initial_consecutive_529_errors,
+                tx.clone(),
             )
             .await
             {
@@ -4316,6 +4318,7 @@ async fn execute_non_streaming_fallback_to_assistant(
     options: &Options,
     beta_capture: &SdkRequestBetaCapture,
     initial_consecutive_529_errors: Option<u32>,
+    tx: tokio::sync::mpsc::Sender<QueryModelStreamItem>,
 ) -> anyhow::Result<AssistantMessage> {
     // Maps to CC `queryModel(...)` streaming-error fallback: reuse the same
     // paramsFromContext shape as the streaming attempt, run
@@ -4352,6 +4355,7 @@ async fn execute_non_streaming_fallback_to_assistant(
             .abort_signal
             .as_ref()
             .map(anthropic_sdk::AbortSignal::watch_receiver),
+        Some(tx),
     )
     .await?;
     sdk_message_response_to_assistant_message(
@@ -4476,10 +4480,9 @@ fn stream_error_is_529(error: &anyhow::Error) -> bool {
 /// Encapsulates the common pattern of creating a withRetry generator,
 /// iterating to yield system messages, and returning the final message.
 ///
-/// In CC this is an async generator. In Rust this helper currently returns a
-/// `Result` with the successful message; retry heartbeat yielding remains a
-/// caller-facing TODO because no Rust non-streaming fallback caller consumes it
-/// yet.
+/// In CC this is an async generator. This entry has no item channel, so its
+/// retry messages are drained; the query's streaming fallback passes its own
+/// channel to the shared body instead.
 ///
 pub async fn execute_non_streaming_request(
     model: &str,
@@ -4498,6 +4501,7 @@ pub async fn execute_non_streaming_request(
         None,
         || Ok(anthropic_sdk::RequestOptions::default()),
         None,
+        None,
     )
     .await
 }
@@ -4512,17 +4516,30 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
     initial_consecutive_529_errors: Option<u32>,
     request_options_builder: impl Fn() -> anyhow::Result<anthropic_sdk::RequestOptions> + Send + Sync,
     abort_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    system_message_tx: Option<tokio::sync::mpsc::Sender<QueryModelStreamItem>>,
 ) -> anyhow::Result<serde_json::Value> {
     // Maps to: CC `executeNonStreamingRequest(...)`: create a `withRetry(...)`
     // generator, adjust params for the non-streaming fallback request on each
     // attempt, disable SDK auto-retry (`maxRetries: 0`), and return the final
-    // message body. This helper still exposes a `Result` rather than yielding
-    // retry heartbeat messages because no Rust caller consumes non-streaming
-    // fallback progress yet; the retry/fallback semantics and error types are
-    // now owned by `services/api/with_retry.rs`, matching the official API
-    // boundary without moving SDK adapter logic into query deps.
+    // message body. The retry/fallback semantics and error types are owned by
+    // `services/api/with_retry.rs`, matching the official API boundary without
+    // moving SDK adapter logic into query deps.
     let fallback_timeout_ms = get_nonstreaming_fallback_timeout_ms();
-    let (heartbeat_tx, _heartbeat_rx) = tokio::sync::mpsc::channel(8);
+    // CC `claude.ts:2551`, `:2650` `yield* executeNonStreamingRequest(...)`:
+    // the fallback's retry messages reach the query like the streaming
+    // path's (`open_sdk_message_stream_with_retry`). A caller with no item
+    // channel still drains them, so the retry loop never waits on a full
+    // channel; the forwarder is joined below so they land before the result.
+    let (heartbeat_tx, mut heartbeat_rx) = tokio::sync::mpsc::channel(8);
+    let heartbeat_forward = tokio::spawn(async move {
+        while let Some(heartbeat) = heartbeat_rx.recv().await {
+            if let Some(tx) = system_message_tx.as_ref() {
+                let _ = tx
+                    .send(QueryModelStreamItem::SystemApiError(heartbeat))
+                    .await;
+            }
+        }
+    });
     let source_for_retry = source.to_string();
     let original_model = model.to_string();
     let params_builder = std::sync::Arc::new(params_builder);
@@ -4644,6 +4661,9 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
         heartbeat_tx,
     )
     .await;
+    // `with_retry` dropped its sender, so the forwarder ends once it has
+    // passed every retry message on.
+    let _ = heartbeat_forward.await;
 
     result.map_err(with_retry_error_to_anyhow)
 }
@@ -8653,6 +8673,142 @@ mod tests {
         assert!(matches!(adjusted.thinking, Some(ThinkingConfig::Adaptive)));
     }
 
+    /// CC `claude.ts:2551`, `:2650` `yield* executeNonStreamingRequest(...)`:
+    /// the non-streaming fallback's retry messages reach the query's item
+    /// channel, all of them before the request returns. (Previously they went
+    /// into a channel nobody read, which blocked the retry loop on its ninth.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_streaming_fallback_passes_its_retry_messages_on_like_official() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-non-streaming-retry-forward-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        // Two 500s, then a message.
+        let server = tokio::spawn(async move {
+            for request_index in 0.. {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let body_start = loop {
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    if count == 0 {
+                        break None;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        break Some(end + 4);
+                    }
+                };
+                let Some(body_start) = body_start else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..body_start]).to_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while request.len() < body_start + length {
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let (status, body) = if request_index < 2 {
+                    (
+                        "500 Internal Server Error",
+                        serde_json::json!({
+                            "type": "error",
+                            "error": {"type": "api_error", "message": "boom"}
+                        }),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "id": "msg_retry_forward",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-sonnet-4-20250514",
+                            "content": [{"type": "text", "text": "ok"}],
+                            "stop_reason": "end_turn",
+                            "stop_sequence": null,
+                            "usage": {"input_tokens": 1, "output_tokens": 1}
+                        }),
+                    )
+                };
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let _guards = [
+            EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN"),
+            EnvVarGuard::unset("ANTHROPIC_API_KEY"),
+            EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "test-token"),
+            EnvVarGuard::set("ANTHROPIC_BASE_URL", &base_url),
+            EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_dir),
+            EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX"),
+            EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY"),
+            EnvVarGuard::unset("CLAUDE_CODE_MAX_RETRIES"),
+        ];
+        crate::bootstrap::state::reset_auth_file_descriptor_caches_for_testing();
+        crate::utils::config::set_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let result = execute_non_streaming_request_with_initial_consecutive_529_errors(
+            "claude-sonnet-4-20250514",
+            "repl_main_thread",
+            None,
+            &ThinkingConfig::Disabled,
+            || {
+                Ok(serde_json::json!({
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+            },
+            None,
+            None,
+            || Ok(anthropic_sdk::RequestOptions::default()),
+            None,
+            Some(tx),
+        )
+        .await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(&config_dir);
+        crate::utils::config::set_test_global_config(None);
+
+        result.expect("the third attempt succeeds");
+        let mut attempts = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                QueryModelStreamItem::SystemApiError(
+                    crate::types::message::SystemMessage::ApiError { retry_attempt, .. },
+                ) => attempts.push(retry_attempt),
+                _ => panic!("only retry messages travel here"),
+            }
+        }
+        assert_eq!(attempts, [1, 2]);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn non_streaming_oauth_refusal_precedes_request_plan_construction() {
         let _env_guard = TEST_ENV_LOCK
@@ -8710,6 +8866,7 @@ mod tests {
                 request_options_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(anthropic_sdk::RequestOptions::default())
             },
+            None,
             None,
         )
         .await;
