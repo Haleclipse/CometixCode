@@ -94,9 +94,12 @@ enum StructuredInput {
 
 pub fn run(config: &CliConfig) -> i32 {
     crate::utils::tls_provider::install_crypto_provider();
+    // CC `utils/debug.ts:85-89`: debug output goes to stderr only for
+    // `--debug-to-stderr` / `-d2e`, in print as anywhere else; it is not a
+    // print default.
     crate::utils::debug::init_from_parts(
         config.debug || config.mcp_debug,
-        true,
+        config.debug_to_stderr,
         config.debug_file.clone(),
         config.debug_filter.as_deref(),
     );
@@ -200,14 +203,13 @@ pub fn run(config: &CliConfig) -> i32 {
     // (Secondary native-Rust precedent: grok-build registers its
     // process-lifetime handle from every agent entrypoint, idempotently.)
     crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
-    // Both argv/stdin-text and SDK stdin sessions can emit stream-json.
-    // Other output formats have no event stream in this transport.
-    let _rate_limit_listener = (format == "stream-json")
-        .then(|| SdkRateLimitListener::new(std::sync::Arc::new(json_line)));
     if input_format == "stream-json" {
         if config.prompt.is_some() {
             return fail("--input-format=stream-json reads user messages from stdin");
         }
+        // SDK input requires stream-json output, so its rate-limit events
+        // are written as they come.
+        let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(json_line));
         return runtime.block_on(run_stream_json(config, schema, user_specified_model));
     }
 
@@ -216,7 +218,25 @@ pub fn run(config: &CliConfig) -> i32 {
         Ok(_) => return fail("print mode requires a prompt on argv or stdin"),
         Err(error) => return fail(&error),
     };
+    // CC `print.ts:787-793`, after the resume load and the input check.
+    let Some(verbose) = headless_verbose(config, &format) else {
+        return fail(STREAM_JSON_REQUIRES_VERBOSE);
+    };
     let started = std::time::Instant::now();
+    // CC runs text input through the same `runHeadlessStreaming` loop as SDK
+    // input (`print.ts:864-886`): the engine yields every SDK message and the
+    // output format decides which are written.
+    let output = std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new(&format, verbose)));
+    // CC `print.ts:1129-1140`: rate-limit events join the same outbound
+    // queue for every output format.
+    let listener_output = output.clone();
+    let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(move |event| {
+        listener_output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write(event);
+    }));
+    let engine_output = output.clone();
     let outcome = match runtime.block_on(async {
         let mcp_state = resolve_headless_mcp(config).await?;
         let mut engine = QueryEngine::new(QueryEngineConfig {
@@ -224,7 +244,12 @@ pub fn run(config: &CliConfig) -> i32 {
             schema: schema.clone(),
             resume_seed,
             mcp_state: Some(mcp_state),
-            output_sink: None,
+            output_sink: Some(QueryEngine::output_sink(move |message| {
+                engine_output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .write(message);
+            })),
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model,
@@ -234,7 +259,126 @@ pub fn run(config: &CliConfig) -> i32 {
         Ok(outcome) => outcome,
         Err(error) => return fail(&error),
     };
-    finish_outcome(&format, schema.is_some(), &outcome, started.elapsed())
+    let mut output = output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let exit_code = finish_outcome(
+        &format,
+        schema.is_some(),
+        &outcome,
+        started.elapsed(),
+        &mut |result| output.write(result),
+    );
+    match output.final_json() {
+        Ok(Some(value)) => {
+            stdout_json_line(value);
+            exit_code
+        }
+        Ok(None) => exit_code,
+        Err(error) => fail(&error),
+    }
+}
+
+const STREAM_JSON_REQUIRES_VERBOSE: &str =
+    "When using --print, --output-format=stream-json requires --verbose";
+
+/// The `verbose` print runs with — CC `main.tsx:1848` `options.verbose ??
+/// getGlobalConfig().verbose` — or `None` when stream-json output lacks it
+/// (`print.ts:787-793`).
+fn headless_verbose(config: &CliConfig, format: &str) -> Option<bool> {
+    let verbose = config.verbose
+        || crate::utils::config::load_global_config()
+            .verbose
+            .unwrap_or(false);
+    (format != "stream-json" || verbose).then_some(verbose)
+}
+
+/// CC `runHeadless`'s output loop (`print.ts:847-953`): every SDK message
+/// the engine yields passes through here. stream-json (which requires
+/// `--verbose`) writes it at once; json `--verbose` keeps them all for one
+/// array; the last one that is not control traffic or a stream event is
+/// what json prints otherwise.
+///
+/// Not ported: the `STREAMLINED_OUTPUT` transformer branch (`:854-883`,
+/// `CLAUDE_CODE_STREAMLINED_OUTPUT` with stream-json; `utils/
+/// streamlinedTransform.ts`), so that env var leaves stream-json unchanged.
+struct HeadlessOutput {
+    format: String,
+    verbose: bool,
+    messages: Vec<serde_json::Value>,
+    last_message: Option<serde_json::Value>,
+}
+
+impl HeadlessOutput {
+    fn new(format: &str, verbose: bool) -> Self {
+        Self {
+            format: format.to_string(),
+            verbose,
+            messages: Vec::new(),
+            last_message: None,
+        }
+    }
+
+    fn write(&mut self, message: serde_json::Value) {
+        if self.format == "stream-json" && self.verbose {
+            json_line(message.clone());
+        }
+        // `:892-914`: control traffic, stream events and the SDK-only system
+        // events stay out of `messages` and `lastMessage`.
+        let message_type = message.get("type").and_then(serde_json::Value::as_str);
+        let subtype = message.get("subtype").and_then(serde_json::Value::as_str);
+        let excluded = matches!(
+            message_type,
+            Some(
+                "control_response"
+                    | "control_request"
+                    | "control_cancel_request"
+                    | "stream_event"
+                    | "keep_alive"
+                    | "streamlined_text"
+                    | "streamlined_tool_use_summary"
+                    | "prompt_suggestion"
+            )
+        ) || (message_type == Some("system")
+            && matches!(
+                subtype,
+                Some(
+                    "session_state_changed"
+                        | "task_notification"
+                        | "task_started"
+                        | "task_progress"
+                        | "post_turn_summary"
+                )
+            ));
+        if excluded {
+            return;
+        }
+        // `needsFullArray` (`:851`).
+        if self.format == "json" && self.verbose {
+            self.messages.push(message.clone());
+        }
+        self.last_message = Some(message);
+    }
+
+    /// `:919-928`: what json prints at the end — the final result, or with
+    /// `--verbose` every message as one array. stream-json has written
+    /// everything already, and text output is still printed by
+    /// [`finish_outcome`], so both have nothing left.
+    fn final_json(&self) -> Result<Option<serde_json::Value>, String> {
+        if self.format != "json" {
+            return Ok(None);
+        }
+        let Some(last_message) = self.last_message.as_ref().filter(|message| {
+            message.get("type").and_then(serde_json::Value::as_str) == Some("result")
+        }) else {
+            return Err("No messages returned".to_string());
+        };
+        Ok(Some(if self.verbose {
+            serde_json::Value::Array(self.messages.clone())
+        } else {
+            last_message.clone()
+        }))
+    }
 }
 
 /// Maps to: CC `cli/print.ts:4893-5197` `loadInitialMessages`, the
@@ -499,7 +643,8 @@ fn emit_load_error(message: &str, output_format: &str) {
             "uuid": uuid::Uuid::new_v4().to_string(),
             "errors": [message],
         });
-        json_line(error_result);
+        // `process.stdout.write(jsonStringify(errorResult) + '\n')` (`:4862`).
+        stdout_json_line(error_result);
     } else {
         eprintln!("{message}");
     }
@@ -600,6 +745,10 @@ async fn run_stream_json(
         Ok(Err(())) => return 1,
         Err(error) => return fail(&error.to_string()),
     };
+    // CC `print.ts:787-793`, after `loadInitialMessages`.
+    if headless_verbose(config, "stream-json").is_none() {
+        return fail(STREAM_JSON_REQUIRES_VERBOSE);
+    }
     let workspace_trusted = crate::utils::config::check_has_trust_dialog_accepted();
     crate::main::initialize_lsp_if_trusted(workspace_trusted);
     let initial_mcp = match resolve_headless_mcp(config).await {
@@ -842,6 +991,7 @@ async fn run_stream_json(
                     engine.schema().is_some(),
                     &outcome,
                     std::time::Duration::ZERO,
+                    &mut json_line,
                 ));
                 continue;
             }
@@ -854,6 +1004,7 @@ async fn run_stream_json(
                     engine.schema().is_some(),
                     &outcome,
                     started.elapsed(),
+                    &mut json_line,
                 ));
             }
             Err(error) => {
@@ -865,6 +1016,7 @@ async fn run_stream_json(
                     engine.schema().is_some(),
                     &outcome,
                     started.elapsed(),
+                    &mut json_line,
                 ));
             }
         }
@@ -1926,6 +2078,7 @@ fn finish_outcome(
     structured_required: bool,
     outcome: &QueryEngineOutcome,
     duration: std::time::Duration,
+    write: &mut dyn FnMut(serde_json::Value),
 ) -> i32 {
     let missing_structured = structured_required && outcome.structured.is_none();
     let is_error = missing_structured
@@ -1958,13 +2111,13 @@ fn finish_outcome(
         if missing_structured {
             projected_errors.push("The model did not provide StructuredOutput".to_string());
         }
-        emit_result(
+        write(emit_result(
             outcome,
             duration.as_millis() as u64,
             is_error,
             missing_structured,
             &projected_errors,
-        );
+        ));
     }
     i32::from(is_error)
 }
@@ -2468,7 +2621,7 @@ fn emit_result(
     is_error: bool,
     missing_structured: bool,
     errors: &[String],
-) {
+) -> serde_json::Value {
     let subtype = if outcome.reason == "max_budget_usd" {
         "error_max_budget_usd"
     } else if outcome.reason == "max_turns" {
@@ -2537,24 +2690,39 @@ fn emit_result(
             result.insert("structured_output".to_string(), structured.clone());
         }
     }
-    json_line(result.into());
+    result.into()
 }
 
-/// One NDJSON line to stdout. CC has no single owner for this: `cli/print.ts`
-/// calls `writeToStdout(jsonStringify(…) + '\n')` directly (`:923`/`:926`) and
-/// `StructuredIO.write` (`cli/structuredIO.ts:465-467`) wraps the same pair as
-/// `ndjsonSafeStringify`. Both declaring files are third-party to this split
-/// (`utils/process.ts`, `utils/slowOperations.ts`, `cli/ndjsonSafeStringify.ts`),
-/// so it stays here and [`crate::cli::structured_io`] borrows it — including as
-/// the production `SdkControlBridge::emit`.
+/// One NDJSON line to stdout, as `StructuredIO.write` writes it
+/// (`cli/structuredIO.ts:465-467`): `ndjsonSafeStringify`, which escapes
+/// U+2028/U+2029 so a receiver splitting on JavaScript line terminators
+/// cannot cut the line (`cli/ndjsonSafeStringify.ts`). Every stream-json
+/// message, control request and response goes this way;
+/// [`crate::cli::structured_io`] borrows it — including as the production
+/// `SdkControlBridge::emit`. The final json output and `emitLoadError` write
+/// plain `jsonStringify` instead: [`stdout_json_line`].
 pub(super) fn json_line(value: serde_json::Value) {
+    write_stdout_line(&ndjson_safe_stringify(&value));
+}
+
+/// `ndjsonSafeStringify` (`cli/ndjsonSafeStringify.ts`).
+fn ndjson_safe_stringify(value: &serde_json::Value) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_default()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// `writeToStdout(jsonStringify(…) + '\n')` (`cli/print.ts:923`/`:926`,
+/// `:4862`): no line-terminator escaping.
+fn stdout_json_line(value: serde_json::Value) {
+    write_stdout_line(&serde_json::to_string(&value).unwrap_or_default());
+}
+
+fn write_stdout_line(line: &str) {
     use std::io::Write;
     let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(
-        stdout,
-        "{}",
-        serde_json::to_string(&value).unwrap_or_default()
-    );
+    let _ = writeln!(stdout, "{line}");
     let _ = stdout.flush();
 }
 
@@ -2868,6 +3036,142 @@ mod mcp_server_status_tests {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
+
+    fn sdk_stream() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"type": "system", "subtype": "init"}),
+            serde_json::json!({"type": "stream_event", "event": {}}),
+            serde_json::json!({"type": "assistant", "message": {}}),
+            serde_json::json!({"type": "system", "subtype": "task_started"}),
+            serde_json::json!({"type": "control_request", "request_id": "r"}),
+            serde_json::json!({"type": "result", "subtype": "success"}),
+            serde_json::json!({"type": "keep_alive"}),
+        ]
+    }
+
+    /// CC `print.ts:847-928`: json prints the last message that is not
+    /// control traffic, a stream event or an SDK-only system event — the
+    /// result — or with `--verbose` all such messages as one array.
+    #[test]
+    fn json_output_keeps_what_the_official_loop_keeps() {
+        let mut plain = HeadlessOutput::new("json", false);
+        let mut verbose = HeadlessOutput::new("json", true);
+        for message in sdk_stream() {
+            plain.write(message.clone());
+            verbose.write(message);
+        }
+        assert_eq!(
+            plain.final_json().unwrap(),
+            Some(serde_json::json!({"type": "result", "subtype": "success"}))
+        );
+        let Some(serde_json::Value::Array(all)) = verbose.final_json().unwrap() else {
+            panic!("verbose json prints one array");
+        };
+        assert_eq!(
+            all.iter()
+                .map(|message| message["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["system", "assistant", "result"]
+        );
+        assert_eq!(all[0]["subtype"], "init");
+    }
+
+    /// CC `print.ts:892-914`: the full exclusion list, and nothing else —
+    /// a message after the result (a rate-limit event, say) becomes the last
+    /// message, so json has no result to print.
+    #[test]
+    fn the_last_message_skips_exactly_the_official_exclusions() {
+        let excluded = [
+            serde_json::json!({"type": "control_response"}),
+            serde_json::json!({"type": "control_request"}),
+            serde_json::json!({"type": "control_cancel_request"}),
+            serde_json::json!({"type": "system", "subtype": "session_state_changed"}),
+            serde_json::json!({"type": "system", "subtype": "task_notification"}),
+            serde_json::json!({"type": "system", "subtype": "task_started"}),
+            serde_json::json!({"type": "system", "subtype": "task_progress"}),
+            serde_json::json!({"type": "system", "subtype": "post_turn_summary"}),
+            serde_json::json!({"type": "stream_event"}),
+            serde_json::json!({"type": "keep_alive"}),
+            serde_json::json!({"type": "streamlined_text"}),
+            serde_json::json!({"type": "streamlined_tool_use_summary"}),
+            serde_json::json!({"type": "prompt_suggestion"}),
+        ];
+        let result = serde_json::json!({"type": "result", "subtype": "success"});
+        let mut output = HeadlessOutput::new("json", true);
+        output.write(result.clone());
+        for message in excluded {
+            output.write(message);
+        }
+        // Other system subtypes are kept.
+        output.write(serde_json::json!({"type": "system", "subtype": "compact_boundary"}));
+        assert_eq!(output.messages.len(), 2);
+        assert_eq!(output.final_json(), Err("No messages returned".to_string()));
+
+        let mut late_event = HeadlessOutput::new("json", false);
+        late_event.write(result);
+        late_event.write(serde_json::json!({"type": "rate_limit_event"}));
+        assert_eq!(
+            late_event.final_json(),
+            Err("No messages returned".to_string())
+        );
+    }
+
+    /// CC `main.tsx:1848` (`--verbose ?? globalConfig.verbose`) and
+    /// `print.ts:787-793` (stream-json output requires it).
+    #[test]
+    fn headless_verbose_falls_back_to_the_global_config_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let flag = CliConfig {
+            verbose: true,
+            ..CliConfig::default()
+        };
+        let mut config = crate::utils::config::GlobalConfig::default();
+        crate::utils::config::set_test_global_config(Some(config.clone()));
+        assert_eq!(headless_verbose(&CliConfig::default(), "text"), Some(false));
+        assert_eq!(headless_verbose(&CliConfig::default(), "stream-json"), None);
+        assert_eq!(headless_verbose(&flag, "stream-json"), Some(true));
+        config.verbose = Some(true);
+        crate::utils::config::set_test_global_config(Some(config));
+        assert_eq!(
+            headless_verbose(&CliConfig::default(), "stream-json"),
+            Some(true)
+        );
+        crate::utils::config::set_test_global_config(None);
+    }
+
+    /// CC `cli/ndjsonSafeStringify.ts`: stream-json lines escape U+2028 and
+    /// U+2029; the value parses back unchanged.
+    #[test]
+    fn stream_json_lines_escape_javascript_line_terminators_like_official() {
+        let value = serde_json::json!({"text": "a\u{2028}b\u{2029}c"});
+        let line = ndjson_safe_stringify(&value);
+        assert_eq!(line, "{\"text\":\"a\\u2028b\\u2029c\"}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            value
+        );
+    }
+
+    /// CC `print.ts:919-921`: json without a final result throws `No messages
+    /// returned`; text and stream-json print nothing more at the end.
+    #[test]
+    fn only_json_has_a_final_print_like_official() {
+        let mut no_result = HeadlessOutput::new("json", false);
+        no_result.write(serde_json::json!({"type": "assistant", "message": {}}));
+        assert_eq!(
+            no_result.final_json(),
+            Err("No messages returned".to_string())
+        );
+        for format in ["text", "stream-json"] {
+            let mut output = HeadlessOutput::new(format, true);
+            for message in sdk_stream() {
+                output.write(message);
+            }
+            assert_eq!(output.final_json(), Ok(None), "{format}");
+        }
+    }
 
     /// CC print `--continue` (`print.ts:4908-4915` →
     /// `loadConversationForResume`) reads the original cwd's project
