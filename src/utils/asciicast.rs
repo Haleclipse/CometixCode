@@ -265,9 +265,17 @@ pub fn dispose_asciicast_recorder() {
 
 /// Write carrier for CC's process.stdout.write wrapper (:188-210).
 /// Injected using iocraft's existing stdout API; does not replace the OS fd.
+///
+/// It is also where the interactive renderer's output stops once a shutdown
+/// has detached the terminal (`graceful_shutdown::is_terminal_detached`, Ink's
+/// `detachForShutdown` render cancel): iocraft keeps its render loop private,
+/// and every frame it draws passes through here.
 pub struct RecordingStdout<W>(pub W);
 impl<W: Write> Write for RecordingStdout<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if crate::utils::graceful_shutdown::is_terminal_detached() {
+            return Ok(bytes.len());
+        }
         if let Some(recorder) = RECORDER.lock().unwrap().as_ref() {
             let _ = recorder.writer.write(&format!(
                 "{}\n",

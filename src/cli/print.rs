@@ -103,6 +103,9 @@ pub fn run(config: &CliConfig) -> i32 {
         config.debug_file.clone(),
         config.debug_filter.as_deref(),
     );
+    // CC `main.tsx:883-886`, as in `main::run` (its SIGINT handler returns
+    // at once in print mode, `:887-895`, so print registers none).
+    crate::utils::process_signals::on_exit(crate::main::reset_cursor);
     crate::utils::secure_storage::keychain_prefetch::start_keychain_prefetch();
     crate::plugins::bundled::init_builtin_plugins();
     if let Err(error) = crate::main::apply_live_startup_flags(&config.argv) {
@@ -112,10 +115,14 @@ pub fn run(config: &CliConfig) -> i32 {
     crate::utils::managed_env::apply_safe_config_environment_variables();
     // Maps to CC `entrypoints/init.ts:79` and `:136-150`, as in `main::run`.
     crate::utils::ca_certs_config::apply_extra_ca_certs_from_config();
+    // Maps to CC `entrypoints/init.ts:86-87`, as in `main::run`.
+    crate::utils::graceful_shutdown::setup_graceful_shutdown();
     crate::utils::mtls::configure_global_mtls();
     crate::utils::proxy::configure_global_agents();
     // Maps to CC `entrypoints/init.ts:186`, as in `main::run`.
     crate::utils::windows_paths::set_shell_if_windows();
+    // Maps to CC `entrypoints/init.ts:191-200`, as in `main::run`.
+    crate::utils::swarm::team_helpers::register_session_teams_cleanup();
     // PowerShellTool's module-level constant, evaluated where CC first
     // requires the module, as in `main::run`.
     std::sync::LazyLock::force(&crate::tools::powershell_tool::IS_BACKGROUND_TASKS_DISABLED);
@@ -254,6 +261,10 @@ pub fn run(config: &CliConfig) -> i32 {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model,
         });
+        crate::utils::process_signals::on(
+            crate::utils::process_signals::Signal::Int,
+            sigint_handler(engine.control_handle()),
+        );
         crate::query_engine::ask(&mut engine, prompt, None).await
     }) {
         Ok(outcome) => outcome,
@@ -479,6 +490,23 @@ fn load_headless_resume(
     Ok(Some(resumed_seed(config, result)))
 }
 
+/// Maps to: CC `sigintHandler` (`print.ts:1022-1034`), "Ctrl+C in -p mode":
+/// abort the in-flight query, then shut down gracefully — session state is
+/// persisted, and a failsafe force-exits if cleanup hangs.
+///
+/// The shutdown is started first: CC's abort and `void gracefulShutdown(0)`
+/// run in one turn of the event loop, so the aborted query cannot reach its
+/// exit before the shutdown is in progress. Here the query runs on another
+/// thread, which defers to the shutdown only once it is marked.
+fn sigint_handler(
+    control: crate::query_engine::QueryEngineControl,
+) -> impl Fn() + Send + Sync + 'static {
+    move || {
+        crate::utils::graceful_shutdown::graceful_shutdown(0, "other");
+        control.interrupt();
+    }
+}
+
 /// The shared tail of CC's `--continue` and `--resume` print branches
 /// (`print.ts:4917-4978`, `:5122-5177`) on what `loadConversationForResume`
 /// returned: the plan is already copied, the skills restored and the
@@ -506,10 +534,6 @@ fn resumed_seed(
         if !crate::bootstrap::state::is_session_persistence_disabled() {
             crate::utils::session_storage::reset_session_file_pointer();
         }
-        // CC's next `recordTranscript(messages)` parents the first new row on
-        // the last loaded row already in the file; the QueryEngine here writes
-        // from the cursor, so point it there.
-        crate::utils::session_storage::set_transcript_cursor_after_recorded_prefix(&loaded.entries);
     }
     // `restoreSessionMetadata(forkSession ? { ...result, worktreeSession:
     // undefined } : result)` (`:4958-4963`).
@@ -600,12 +624,12 @@ fn resumed_seed(
         main_thread_agent,
         std::sync::Arc::new(agent_definitions),
     );
-    // The first submit hands the whole conversation to the transcript, as
-    // CC's `recordTranscript(messages)` does (`QueryEngine.ts:450-452`): rows
+    // Every record hands the whole conversation to the transcript, as CC's
+    // `recordTranscript(messages)` does (`QueryEngine.ts:450-452`): rows
     // already in this session's file are skipped, the rest (the hooks'
     // messages, the deserialization's continuation and sentinel, or all of a
     // fork or a `.jsonl` source) are written.
-    QueryEngineResumeSeed::new(processed.messages.as_ref().clone(), Some(processed), true)
+    QueryEngineResumeSeed::new(processed.messages.as_ref().clone(), Some(processed))
 }
 
 /// Maps to: CC `cli/print.ts:4841-4866` `emitLoadError`.
@@ -807,6 +831,10 @@ async fn run_stream_json(
         user_specified_model,
     });
     let engine_control = engine.control_handle();
+    crate::utils::process_signals::on(
+        crate::utils::process_signals::Signal::Int,
+        sigint_handler(engine_control.clone()),
+    );
 
     let (input_tx, input_rx) = async_channel::unbounded::<Result<StructuredInput, String>>();
     let reader_engine_control = engine_control.clone();
@@ -1465,7 +1493,10 @@ async fn handle_control_request(
             Some(context) => {
                 // Maps to print.ts's awaited collectContextData. Its sync
                 // adapter can rediscover commands after cache invalidation.
-                let context = context.clone();
+                // `messages: mutableMessages` (`print.ts:2965`): the engine's
+                // conversation, which its carried context does not keep.
+                let mut context = context.clone();
+                context.messages = engine.get_messages().to_vec();
                 match tokio::task::spawn_blocking(move || context_usage_response(&context)).await {
                     Ok(response) => control_success(&control.request_id, Some(response)),
                     Err(error) => control_error(&control.request_id, &error.to_string()),
@@ -3315,6 +3346,46 @@ mod tests {
     fn spawn_messages_api(
         runtime: &tokio::runtime::Runtime,
     ) -> (Vec<EnvVarGuard>, tokio::task::JoinHandle<()>) {
+        spawn_scripted_messages_api(runtime, |_| ApiReply::Text("Done.".to_string()))
+    }
+
+    /// What [`spawn_scripted_messages_api`] answers one request with.
+    enum ApiReply {
+        /// A streamed reply of one text block.
+        Text(String),
+        /// An API error with this status and `retry-after: 0`, so a
+        /// retryable status is retried at once.
+        Status(u16),
+    }
+
+    /// The text of the last user text block in a Messages request that is not
+    /// a `<system-reminder>`-style wrapper: the prompt it answers.
+    fn last_user_text(request: &serde_json::Value) -> String {
+        request["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(|message| message["role"] == "user")
+            .flat_map(|message| match &message["content"] {
+                serde_json::Value::String(text) => vec![text.clone()],
+                serde_json::Value::Array(blocks) => blocks
+                    .iter()
+                    .rev()
+                    .filter_map(|block| block["text"].as_str().map(str::to_string))
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .find(|text| !text.starts_with('<'))
+            .unwrap_or_default()
+    }
+
+    /// [`spawn_messages_api`] with the reply to each request's JSON body
+    /// chosen by `reply`.
+    fn spawn_scripted_messages_api(
+        runtime: &tokio::runtime::Runtime,
+        reply: impl Fn(&serde_json::Value) -> ApiReply + Send + Sync + 'static,
+    ) -> (Vec<EnvVarGuard>, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -3356,27 +3427,40 @@ mod tests {
                     assert_ne!(count, 0);
                     request.extend_from_slice(&buffer[..count]);
                 }
-                let events = [
-                    serde_json::json!({"type":"message_start","message":{"id":"msg_record","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
-                    serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-                    serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}),
-                    serde_json::json!({"type":"content_block_stop","index":0}),
-                    serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
-                    serde_json::json!({"type":"message_stop"}),
-                ];
-                let body = events
-                    .iter()
-                    .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
-                    .collect::<String>();
-                let _ = stream
-                    .write_all(
+                let body = serde_json::from_slice::<serde_json::Value>(
+                    &request[header_end..header_end + length],
+                )
+                .unwrap_or_default();
+                let response = match reply(&body) {
+                    ApiReply::Text(text) => {
+                        let events = [
+                            serde_json::json!({"type":"message_start","message":{"id":"msg_record","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                            serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                            serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                            serde_json::json!({"type":"content_block_stop","index":0}),
+                            serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
+                            serde_json::json!({"type":"message_stop"}),
+                        ];
+                        let body = events
+                            .iter()
+                            .map(|event| {
+                                format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())
+                            })
+                            .collect::<String>();
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         )
-                        .as_bytes(),
-                    )
-                    .await;
+                    }
+                    ApiReply::Status(status) => {
+                        let body = serde_json::json!({"type":"error","error":{"type":"api_error","message":"scripted failure"}}).to_string();
+                        format!(
+                            "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nretry-after: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
             }
         });
         (guards, server)
@@ -3583,6 +3667,11 @@ mod tests {
         if let Err(error) = outcome {
             panic!("the turn failed: {error}");
         }
+        // The turn leaves its writes queued (no eager flush); the exit
+        // cleanup would drain them.
+        runtime
+            .block_on(crate::utils::session_storage::flush_session_storage())
+            .unwrap();
 
         let rows = crate::utils::json::parse_jsonl(&std::fs::read(&path).unwrap())
             .into_iter()
@@ -3635,6 +3724,138 @@ mod tests {
         for pair in rows.windows(2) {
             assert_eq!(pair[1]["parentUuid"], pair[0]["uuid"], "{:?}", pair[1]);
         }
+    }
+
+    /// CC's QueryEngine records the user's message before the request
+    /// (`QueryEngine.ts:450-463`) and every assistant/user message as it
+    /// arrives, from a `messages` copy that never receives the turn's system
+    /// messages (`:434`, `:897-916`). The next ask's copy does hold them, so
+    /// its first record writes a retry's `api_error` row under the prompt
+    /// and the next prompt under that row: the reply becomes a dead branch.
+    /// Measured on 2.1.88 (QE census §5 item 2) and kept as CC has it. The
+    /// file is read as each request arrives, flushed by
+    /// `CLAUDE_CODE_EAGER_FLUSH` before the request goes out.
+    #[test]
+    fn headless_turns_record_as_they_go_and_fork_after_a_retry_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("record-as-they-go");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _eager = EnvVarGuard::set("CLAUDE_CODE_EAGER_FLUSH", "1");
+        let id = uuid::Uuid::new_v4().to_string();
+        crate::bootstrap::state::switch_session(id.clone(), None);
+        crate::utils::session_storage::reset_session_file_pointer();
+        let path = crate::utils::session_storage::get_session_file_path(
+            &fixture.original.display().to_string(),
+            &id,
+        );
+        let read_rows = {
+            let path = path.clone();
+            move || {
+                std::fs::read(&path)
+                    .map(|bytes| crate::utils::json::parse_jsonl(&bytes))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|row| {
+                        row.get("uuid").is_some() && row["type"] != "file-history-snapshot"
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let label = |row: &serde_json::Value| {
+            let content = &row["message"]["content"];
+            let text = content
+                .as_str()
+                .or_else(|| content[0]["text"].as_str())
+                .unwrap_or_default();
+            match row["subtype"].as_str() {
+                Some(subtype) => format!("system {subtype}"),
+                None => format!("{} {text}", row["type"].as_str().unwrap_or_default()),
+            }
+        };
+        // Each request: its prompt, the messages it carried, and the file
+        // when it arrived.
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, {
+            let requests = requests.clone();
+            let read_rows = read_rows.clone();
+            move |body| {
+                let prompt = last_user_text(body);
+                let mut requests = requests.lock().unwrap();
+                let first_attempt = !requests
+                    .iter()
+                    .any(|(seen, _, _): &(String, String, Vec<String>)| *seen == prompt);
+                let on_disk = read_rows().iter().map(label).collect::<Vec<_>>();
+                requests.push((prompt.clone(), body["messages"].to_string(), on_disk));
+                match prompt.as_str() {
+                    "Q1" if first_attempt => ApiReply::Status(500),
+                    "Q1" => ApiReply::Text("A1".to_string()),
+                    "Q2" => ApiReply::Text("A2".to_string()),
+                    _ => ApiReply::Text("Done.".to_string()),
+                }
+            }
+        });
+        let mut engine = headless_engine(None);
+        for prompt in ["Q1", "Q2"] {
+            if let Err(error) = runtime.block_on(engine.submit_message(prompt.to_string(), None)) {
+                panic!("the {prompt} turn failed: {error}");
+            }
+        }
+        runtime
+            .block_on(crate::utils::session_storage::flush_session_storage())
+            .unwrap();
+        server.abort();
+        let rows = read_rows();
+
+        let requests = requests.lock().unwrap();
+        let on_arrival = requests
+            .iter()
+            .map(|(prompt, _, on_disk)| (prompt.as_str(), on_disk.clone()))
+            .collect::<Vec<_>>();
+        let owned = |labels: &[&str]| labels.iter().map(|label| label.to_string()).collect();
+        assert_eq!(
+            on_arrival,
+            vec![
+                // The prompt is on disk before the request.
+                ("Q1", owned(&["user Q1"])),
+                // The retry's system message stays in memory.
+                ("Q1", owned(&["user Q1"])),
+                (
+                    "Q2",
+                    owned(&["user Q1", "assistant A1", "system api_error", "user Q2"])
+                ),
+            ]
+        );
+        // The model still sees the whole conversation.
+        assert!(requests[2].1.contains("A1"), "{}", requests[2].1);
+        let uuid_of = |wanted: &str| {
+            rows.iter()
+                .find(|row| label(row) == wanted)
+                .map(|row| row["uuid"].clone())
+                .unwrap_or_else(|| panic!("no {wanted} row in {rows:?}"))
+        };
+        let parent_of = |wanted: &str| {
+            rows.iter()
+                .find(|row| label(row) == wanted)
+                .map(|row| row["parentUuid"].clone())
+                .unwrap()
+        };
+        assert_eq!(parent_of("assistant A1"), uuid_of("user Q1"));
+        assert_eq!(parent_of("system api_error"), uuid_of("user Q1"));
+        assert_eq!(parent_of("user Q2"), uuid_of("system api_error"));
+        assert_eq!(parent_of("assistant A2"), uuid_of("user Q2"));
+        let a1 = uuid_of("assistant A1");
+        assert!(
+            rows.iter().all(|row| row["parentUuid"] != a1),
+            "A1 is the dead branch CC leaves: {rows:?}"
+        );
     }
 
     /// CC print resumes with `switchSession` + `resetSessionFilePointer` +

@@ -605,6 +605,23 @@ async fn kill_orphaned_teammate_panes(team_name: &str) {
     }
 }
 
+/// Maps to: CC `entrypoints/init.ts:191-200`: gh-32730 — teams created this
+/// session (by subagents, or by the main agent without an explicit
+/// TeamDelete) are removed at exit, through the cleanup registry so every
+/// exit runs it, a signal shutdown's included. Killing teammate panes spawns
+/// processes on a runtime; the registry polls cleanups on a plain executor,
+/// so the cleanup brings its own.
+pub(crate) fn register_session_teams_cleanup() {
+    crate::utils::cleanup_registry::register_cleanup(|| async {
+        // `cleanupSessionTeams` returns at once with no teams; so does this,
+        // without building a runtime.
+        if crate::bootstrap::state::get_session_created_teams().is_empty() {
+            return;
+        }
+        let _ = crate::utils::process_runtime::block_on_from_sync(cleanup_session_teams());
+    });
+}
+
 /// Maps to: CC `teamHelpers.ts#cleanupSessionTeams`.
 pub(crate) async fn cleanup_session_teams() -> Vec<String> {
     let teams = crate::bootstrap::state::get_session_created_teams()

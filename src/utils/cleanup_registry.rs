@@ -63,9 +63,13 @@ pub fn run_cleanup_functions_sync() {
     futures::executor::block_on(run_cleanup_functions());
 }
 
+/// The Rust exit for CC's non-signal exits: a shutdown in progress decides
+/// the exit instead (`graceful_shutdown::wait_if_shutting_down`); otherwise
+/// the registry, then `process.exit(code)` with its `'exit'` listeners.
 pub fn exit_process(code: i32) -> ! {
+    crate::utils::graceful_shutdown::wait_if_shutting_down();
     run_cleanup_functions_sync();
-    std::process::exit(code)
+    crate::utils::graceful_shutdown::force_exit(code)
 }
 
 #[cfg(test)]

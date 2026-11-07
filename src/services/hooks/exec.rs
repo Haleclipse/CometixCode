@@ -21,9 +21,29 @@ pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 30;
 /// Maps to: CC STATUS_LINE_TIMEOUT_MS = 5000.
 pub const STATUSLINE_TIMEOUT_MS: u64 = 5_000;
 
-/// Timeout for session-end hooks.
-/// Maps to: CC getSessionEndHookTimeoutMs() default 1500ms.
-pub const SESSION_END_TIMEOUT_MS: u64 = 1_500;
+/// Maps to: CC `SESSION_END_HOOK_TIMEOUT_MS_DEFAULT` (`utils/hooks.ts:175`).
+const SESSION_END_HOOK_TIMEOUT_MS_DEFAULT: u64 = 1_500;
+
+/// Maps to: CC `getSessionEndHookTimeoutMs()` (`utils/hooks.ts:176-182`):
+/// `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` when it parses (`parseInt`, base
+/// 10) to a positive finite number, else the 1.5s default. Each of CC's
+/// SessionEnd runs takes it as each hook's default timeout and as the budget
+/// for the whole run (`gracefulShutdown.ts:412`, `REPL.tsx:2397`,
+/// `clear/conversation.ts:68`). Here every run takes the first; only the
+/// signal shutdown also bounds the whole run (QE census W2 registrations).
+pub fn get_session_end_hook_timeout_ms() -> u64 {
+    use crate::utils::process_env::JsTruthy;
+    let parsed = crate::utils::process_env::var("CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS")
+        .truthy()
+        .map_or(f64::NAN, |raw| {
+            crate::utils::string_utils::js_parse_int(&raw, Some(10))
+        });
+    if parsed.is_finite() && parsed > 0.0 {
+        parsed as u64
+    } else {
+        SESSION_END_HOOK_TIMEOUT_MS_DEFAULT
+    }
+}
 
 /// Execute a shell command with JSON stdin and capture output.
 /// Maps to: CC `utils/hooks.ts:747-1340#execCommandHook`.
@@ -271,6 +291,31 @@ pub async fn exec_command_hook(
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `getSessionEndHookTimeoutMs()` (`utils/hooks.ts:176-182`):
+    /// `parseInt(raw, 10)` of a truthy value, kept when finite and positive.
+    #[test]
+    fn session_end_hook_timeout_reads_the_env_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (raw, expected) in [
+            (None, 1_500),
+            (Some(""), 1_500),
+            (Some("3000"), 3_000),
+            (Some(" 2500ms"), 2_500),
+            (Some("0"), 1_500),
+            (Some("-5"), 1_500),
+            (Some("0x10"), 1_500),
+            (Some("soon"), 1_500),
+        ] {
+            let _env = match raw {
+                Some(raw) => EnvVarGuard::set("CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS", raw),
+                None => EnvVarGuard::unset("CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS"),
+            };
+            assert_eq!(get_session_end_hook_timeout_ms(), expected, "{raw:?}");
+        }
+    }
 
     #[tokio::test]
     async fn echo_command_captures_stdout() {

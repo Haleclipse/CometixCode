@@ -8,7 +8,7 @@
 //! executeHooksOutsideREPL({…})`. Both mint the `toolUseID` a callback hook
 //! receives; neither can hand it `undefined`.
 
-use super::exec::{SESSION_END_TIMEOUT_MS, exec_command_hook};
+use super::exec::{exec_command_hook, get_session_end_hook_timeout_ms};
 use super::matching::get_matching_hooks;
 use super::parsing::{
     HookJsonOutput, ParsedHookOutput, parse_hook_output, process_hook_json_output,
@@ -384,8 +384,8 @@ pub async fn execute_notification_hooks(
 }
 
 /// Maps to: CC `executeSessionEndHooks(reason, ...)` (hooks.ts:4097-4157).
-/// Uses shorter timeout (SESSION_END_TIMEOUT_MS) since the process is exiting
-/// or the conversation is being cleared.
+/// Uses the shorter SessionEnd timeout (`get_session_end_hook_timeout_ms`)
+/// since the process is exiting or the conversation is being cleared.
 pub async fn execute_session_end_hooks(
     config: &RegisteredHooks,
     reason: &str,
@@ -413,10 +413,14 @@ pub async fn execute_session_end_hooks(
         .set("reason", reason)
         .build()
         .to_string();
-    let mut results = Vec::new();
-    for hook in &matched {
+    // The matched hooks run in parallel, results in hook order
+    // (`matchingHooks.map(async …)` under `Promise.all`, `hooks.ts:3083`,
+    // `:3380`): one slow hook does not use up the budget of the others.
+    let input_str = &input_str;
+    let base_env = &base_env;
+    futures::future::join_all(matched.iter().map(|hook| async move {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
-        let result = match &hook.hook {
+        match &hook.hook {
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 // SessionEnd reaches CC's `executeHooksOutsideREPL` (`:4119`),
                 // which mints a fresh `randomUUID()` per callback hook
@@ -424,18 +428,19 @@ pub async fn execute_session_end_hooks(
                 // `execute_event` used to hand every other lifecycle event.
                 let json = super::exec::exec_callback_hook(
                     callback,
-                    &input_str,
+                    input_str,
                     Some(uuid::Uuid::new_v4().to_string()),
                 )
                 .await;
                 process_hook_json_output(&json, "callback")
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout_ms(SESSION_END_TIMEOUT_MS);
+                // Every CC caller passes `timeoutMs: getSessionEndHookTimeoutMs()`.
+                let timeout = command.timeout_ms(get_session_end_hook_timeout_ms());
                 let start = Instant::now();
                 let exec_result = exec_command_hook(
                     &command.command,
-                    &input_str,
+                    input_str,
                     Duration::from_millis(timeout),
                     base_env.clone(),
                     hook.plugin_root.as_deref(),
@@ -453,10 +458,9 @@ pub async fn execute_session_end_hooks(
                 attach_hook_execution_metadata(&mut result, &command.command, start, &exec_result);
                 result
             }
-        };
-        results.push(result);
-    }
-    results
+        }
+    }))
+    .await
 }
 
 /// The one loop every lifecycle event below runs through, standing in for both

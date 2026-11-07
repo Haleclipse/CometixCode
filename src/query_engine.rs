@@ -13,29 +13,18 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-struct HeadlessCarry {
-    history: Vec<Message>,
-    context: crate::tool::ToolUseContext,
-}
-
 /// Initial history/state supplied by `cli/print.ts` resume/fork loading.
 pub(crate) struct QueryEngineResumeSeed {
     history: Vec<Message>,
     processed: Option<crate::utils::session_restore::ProcessedResume>,
-    persist_full_history: bool,
 }
 
 impl QueryEngineResumeSeed {
     pub(crate) fn new(
         history: Vec<Message>,
         processed: Option<crate::utils::session_restore::ProcessedResume>,
-        persist_full_history: bool,
     ) -> Self {
-        Self {
-            history,
-            processed,
-            persist_full_history,
-        }
+        Self { history, processed }
     }
 
     #[cfg(test)]
@@ -77,7 +66,6 @@ pub(crate) struct QueryEngineOutcome {
     pub(crate) stop_reason: Option<String>,
     pub(crate) errors: Vec<String>,
     pub(crate) permission_denials: Vec<serde_json::Value>,
-    carry: Option<HeadlessCarry>,
 }
 
 /// L1 transport: CC async-generator `yield SDKMessage` ≙ ordered sink calls
@@ -211,8 +199,21 @@ pub(crate) struct QueryEngine {
     /// CC QueryEngineConfig.getAppState/setAppState refer to the print-owned
     /// store (main.tsx:3728-3731), independently of any submit's outcome.
     app_store: Option<crate::state::store::AppStore>,
-    carry: Option<HeadlessCarry>,
-    resume_seed: Option<QueryEngineResumeSeed>,
+    /// CC print's `mutableMessages` (`print.ts:1145`), handed to every `ask`
+    /// (`:2167`) and adopted by reference as the engine's `mutableMessages`
+    /// (`QueryEngine.ts:202`). Submits push into it in place, so a submit
+    /// that fails part-way keeps what it had added, as CC's array does.
+    mutable_messages: Vec<Message>,
+    /// The tool-use context the next submit continues from, for the
+    /// read-file state CC print keeps across asks (`print.ts:2168-2180`). It
+    /// also carries what CC's per-ask engine starts empty
+    /// (`loadedNestedMemoryPaths`, `QueryEngine.ts:198`, a new engine per
+    /// `ask` at `:1249`) — a deviation registered in the QE census. Its
+    /// `messages` is not kept; each submit sets it from `mutable_messages`.
+    context: Option<crate::tool::ToolUseContext>,
+    /// What `loadConversationForResume` restored besides the messages,
+    /// applied by the first submit.
+    resume: Option<crate::utils::session_restore::ProcessedResume>,
     output_sink: Option<QueryEngineOutputSink>,
     permission_resolver: Option<QueryEnginePermissionResolver>,
     handle_elicitation: crate::tool::HandleElicitationCallback,
@@ -223,6 +224,10 @@ pub(crate) struct QueryEngine {
 impl QueryEngine {
     pub(crate) fn new(config: QueryEngineConfig) -> Self {
         let state = SharedActiveQueryState::default();
+        let (mutable_messages, resume) = match config.resume_seed {
+            Some(QueryEngineResumeSeed { history, processed }) => (history, processed),
+            None => (Vec::new(), None),
+        };
         Self {
             overrides: QueryEngineOverrides {
                 mcp_state: config.mcp_state,
@@ -233,8 +238,9 @@ impl QueryEngine {
             schema: config.schema,
             init_schema: None,
             app_store: None,
-            carry: None,
-            resume_seed: config.resume_seed,
+            mutable_messages,
+            context: None,
+            resume,
             output_sink: config.output_sink,
             permission_resolver: config.permission_resolver,
             handle_elicitation: config.handle_elicitation,
@@ -262,11 +268,10 @@ impl QueryEngine {
         self.control.begin_user();
         let tool_schema = self.tool_schema().cloned();
         let engine_schema = self.schema().cloned();
-        // CC's print owns `mutableMessages` across asks (print.ts:1145, handed
-        // to each `ask` at :2167 and adopted at QueryEngine.ts:202/:1258), so
-        // no failed submit drops the history: `run_query` takes the carry
-        // and the seed out of these slots only where it consumes them, and
-        // leaves a carry behind on the paths that end without a query.
+        // The history is pushed into `mutable_messages` in place; the context
+        // and the resume state leave their slots only where `run_query`
+        // consumes them, and every path that ends early puts the context
+        // back, so no failed submit drops either.
         let result = run_query(QueryRunInput {
             config: &self.config,
             prompt,
@@ -275,8 +280,9 @@ impl QueryEngine {
             engine_schema,
             app_store: &mut self.app_store,
             stream_json: self.output_sink.is_some(),
-            carry: &mut self.carry,
-            resume_seed: &mut self.resume_seed,
+            messages: &mut self.mutable_messages,
+            context: &mut self.context,
+            resume: &mut self.resume,
             replay_input,
             run_session_start_hooks: !self.session_start_completed,
             overrides: &self.overrides,
@@ -287,18 +293,19 @@ impl QueryEngine {
         })
         .await;
         self.session_start_completed = true;
-        self.overrides.read_state_seeds.clear();
-        self.control.reset_after_query();
-        if let Ok(outcome) = &result {
-            self.carry = outcome.carry.as_ref().map(|carry| HeadlessCarry {
-                history: carry.history.clone(),
-                context: carry.context.clone(),
-            });
+        // CC `ask`'s finally (`QueryEngine.ts:1290-1294`) hands the engine's
+        // read-file state to print's `setReadFileCache` (`print.ts:2172-2180`),
+        // which applies each pending seed that is newer and clears them, even
+        // when the ask threw. With no context yet (a first submit that
+        // failed before building one) the seeds stay for the next submit,
+        // which applies them on the way in.
+        if let Some(context) = &self.context {
+            for seed in self.overrides.read_state_seeds.drain(..) {
+                apply_read_state_seed(&context.read_file_state, seed);
+            }
         }
-        result.map(|mut outcome| {
-            outcome.carry = None;
-            outcome
-        })
+        self.control.reset_after_query();
+        result
     }
 
     /// Maps to CC `QueryEngine.ts:1158-1160` `QueryEngine.interrupt()`.
@@ -308,35 +315,18 @@ impl QueryEngine {
         self.control.interrupt();
     }
 
-    /// Maps to CC `QueryEngine.ts:1162-1164` `QueryEngine.getMessages()`.
-    // CC public API (QueryEngine.ts:1158-1172); CC has no internal caller either.
-    #[allow(dead_code)]
+    /// Maps to CC `QueryEngine.ts:1162-1164` `QueryEngine.getMessages()`;
+    /// print reads the same array as its `mutableMessages`.
     pub(crate) fn get_messages(&self) -> &[Message] {
-        self.carry
-            .as_ref()
-            .map(|carry| carry.history.as_slice())
-            .or_else(|| {
-                self.resume_seed
-                    .as_ref()
-                    .map(|seed| seed.history.as_slice())
-            })
-            .unwrap_or(&[])
+        &self.mutable_messages
     }
 
     pub(crate) fn push_history(&mut self, message: Message) {
-        if let Some(carry) = self.carry.as_mut() {
-            carry.history.push(message);
-            carry.context.messages = carry.history.clone();
-        } else {
-            self.resume_seed
-                .get_or_insert_with(|| QueryEngineResumeSeed::new(Vec::new(), None, false))
-                .history
-                .push(message);
-        }
+        self.mutable_messages.push(message);
     }
 
     pub(crate) fn context(&self) -> Option<&crate::tool::ToolUseContext> {
-        self.carry.as_ref().map(|carry| &carry.context)
+        self.context.as_ref()
     }
 
     /// Maps to CC `QueryEngine.ts:1166-1168` `QueryEngine.getReadFileState()`.
@@ -464,6 +454,144 @@ fn emit_output(sink: Option<&QueryEngineOutputSink>, value: serde_json::Value) {
     }
 }
 
+/// CC `recordTranscript(messages)` as the QueryEngine calls it: no team
+/// info, no parent hint. A failure is kept for the result (the Rust-only
+/// `session_persistence_error`, QE census §5 item 7) rather than ending the
+/// turn.
+fn record_transcript<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+    persistence_error: &mut Option<String>,
+) {
+    if let Err(error) =
+        crate::utils::session_storage::record_typed_messages_with_team(messages, None, None)
+    {
+        persistence_error.get_or_insert_with(|| error.to_string());
+    }
+}
+
+/// CC `if (persistSession) { if (isEnvTruthy(CLAUDE_CODE_EAGER_FLUSH) ||
+/// isEnvTruthy(CLAUDE_CODE_IS_COWORK)) await flushSessionStorage() }`, the
+/// block every QueryEngine flush point repeats (`QueryEngine.ts:456-461`,
+/// `:610-615`, `:844-849`, `:974-979`, `:1017-1022`, `:1074-1079`).
+async fn flush_if_eager(persistence_error: &mut Option<String>) {
+    use crate::utils::env_utils::is_env_truthy;
+    use crate::utils::process_env::var;
+    if !crate::utils::session_storage::is_session_write_enabled()
+        || !(is_env_truthy(var("CLAUDE_CODE_EAGER_FLUSH").as_deref())
+            || is_env_truthy(var("CLAUDE_CODE_IS_COWORK").as_deref()))
+    {
+        return;
+    }
+    if let Err(error) = crate::utils::session_storage::flush_session_storage().await {
+        persistence_error.get_or_insert_with(|| error.to_string());
+    }
+}
+
+/// CC's local `messages` (`QueryEngine.ts:434`) read out of
+/// `mutableMessages`: everything up to `turn_start`, where CC copied it,
+/// then what the loop pushed to both arrays — all but the system messages
+/// other than compact boundaries, which go to `mutableMessages` only
+/// (`:897-916`).
+///
+/// Faithful to a CC defect: the next submit copies those system messages
+/// into its `messages`, and its first record writes them under the last
+/// recorded message before them, which the next user message then
+/// follows. A turn whose request retried (an `api_error` system message)
+/// leaves its reply on a dead branch that `--resume` drops (QE census §5
+/// item 2, measured on 2.1.88).
+fn transcript_view(messages: &[Message], turn_start: usize) -> impl Iterator<Item = &Message> {
+    let (copied, pushed) = messages.split_at(turn_start.min(messages.len()));
+    copied.iter().chain(pushed.iter().filter(|message| {
+        !matches!(
+            message,
+            Message::System(system)
+                if !matches!(system, crate::types::message::SystemMessage::CompactBoundary { .. })
+        )
+    }))
+}
+
+/// One message the query yielded, placed and recorded the way
+/// `QueryEngine.ts:686-933` does.
+fn push_query_message(
+    messages: &mut Vec<Message>,
+    turn_start: &mut usize,
+    message: Message,
+    persistence_error: &mut Option<String>,
+) {
+    use crate::types::message::SystemMessage;
+    match &message {
+        // `:687-731`: assistant, user and compact boundary messages join
+        // `messages` and are recorded (assistants without waiting, which a
+        // synchronous record here does not distinguish).
+        Message::Assistant(_)
+        | Message::User(_)
+        | Message::System(SystemMessage::CompactBoundary { .. }) => {
+            let mut splices = false;
+            if let Message::System(SystemMessage::CompactBoundary {
+                compact_metadata: Some(metadata),
+                ..
+            }) = &message
+            {
+                splices = true;
+                // `:695-716`: before writing the boundary, record what is
+                // still only in memory up through the preserved segment's
+                // tail — from `mutableMessages`, system messages included —
+                // so the tail→head relink on resume finds it.
+                let tail_uuid = metadata
+                    .preserved_segment
+                    .as_ref()
+                    .and_then(|segment| segment.get("tailUuid"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|uuid| !uuid.is_empty());
+                if let Some(tail_index) = tail_uuid.and_then(|tail_uuid| {
+                    messages
+                        .iter()
+                        .rposition(|message| message.uuid() == tail_uuid)
+                }) {
+                    record_transcript(&messages[..=tail_index], persistence_error);
+                }
+            }
+            messages.push(message);
+            record_transcript(transcript_view(messages, *turn_start), persistence_error);
+            if splices {
+                // `:918-933`: a boundary with metadata releases everything
+                // before it, in both arrays; what follows is all this turn's.
+                let boundary_index = messages.len() - 1;
+                messages.drain(..boundary_index);
+                *turn_start = 0;
+            }
+        }
+        // `:771-781`, `:829-835`: recorded inline, so the next record's
+        // prefix walk sees them as recorded (CC's reason; progress itself is
+        // dropped by `isLoggableMessage` and never reaches the file).
+        Message::Progress(_) | Message::Attachment(_) => {
+            messages.push(message);
+            record_transcript(transcript_view(messages, *turn_start), persistence_error);
+        }
+        Message::System(_) => messages.push(message),
+    }
+}
+
+/// One pending read-state seed applied as `mergeFileStateCaches`
+/// (`fileStateCache.ts:129-142`) and `setReadFileCache` (`print.ts:2174-2179`)
+/// apply it: over a missing entry or an older one. JS `>` with an undefined
+/// timestamp on either side is false.
+fn apply_read_state_seed(
+    read_file_state: &crate::tool::SharedFileStateCache,
+    seed: crate::utils::query_helpers::ReadFileStateEntry,
+) {
+    let newer = match read_file_state.get(std::path::Path::new(&seed.path)) {
+        None => true,
+        Some(existing) => matches!(
+            (seed.timestamp_ms, existing.timestamp_ms),
+            (Some(seed), Some(existing)) if seed > existing
+        ),
+    };
+    if newer {
+        read_file_state.set_entry(seed);
+    }
+}
+
 struct QueryRunInput<'a> {
     config: &'a CliConfig,
     prompt: String,
@@ -479,8 +607,10 @@ struct QueryRunInput<'a> {
     engine_schema: Option<serde_json::Value>,
     app_store: &'a mut Option<crate::state::store::AppStore>,
     stream_json: bool,
-    carry: &'a mut Option<HeadlessCarry>,
-    resume_seed: &'a mut Option<QueryEngineResumeSeed>,
+    /// CC `this.mutableMessages`.
+    messages: &'a mut Vec<Message>,
+    context: &'a mut Option<crate::tool::ToolUseContext>,
+    resume: &'a mut Option<crate::utils::session_restore::ProcessedResume>,
     replay_input: Option<QueryEngineReplayInput>,
     run_session_start_hooks: bool,
     overrides: &'a QueryEngineOverrides,
@@ -501,8 +631,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         engine_schema,
         app_store,
         stream_json,
-        carry: carry_slot,
-        resume_seed: resume_seed_slot,
+        messages,
+        context: context_slot,
+        resume: resume_slot,
         replay_input,
         run_session_start_hooks,
         overrides,
@@ -572,10 +703,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?
     };
-    if let Some(processed) = resume_seed_slot
-        .as_ref()
-        .and_then(|seed| seed.processed.as_ref())
-    {
+    if let Some(processed) = resume_slot.as_ref() {
         processed.apply_to_app_state(&mut initial_state);
     }
     if app_store.is_none() {
@@ -613,7 +741,8 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     // the "...running within the Claude Agent SDK." preset for `-p
     // --append-system-prompt` runs — the block the server's cache policy
     // prefix-matches on. Resolved here so a bad override fails before the
-    // carry is taken; assigned below with the other per-ask options.
+    // kept context leaves its slot; assigned below with the other per-ask
+    // options.
     let (custom_system_prompt, append_system_prompt) =
         resolve_system_prompt_overrides(config, overrides)?;
     let initial_main_loop_model = initial_main_loop_model(overrides);
@@ -652,47 +781,45 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         init_schema_tool.clone(),
     )
     .await?;
-    let mut prior_history = Vec::new();
-    let mut persist_full_history = false;
     // A resumed conversation, as `loadInitialMessages` loaded it.
-    let resumed = resume_seed_slot
-        .as_ref()
-        .is_some_and(|seed| seed.processed.is_some());
-    if let Some(seed) = resume_seed_slot.take() {
-        prior_history = seed.history;
-        persist_full_history = seed.persist_full_history;
-        if let Some(processed) = seed.processed {
-            context = context
-                .with_resume_restore_stores(processed.resume_restore_stores.as_ref().clone());
-        }
-        context.messages = prior_history.clone();
+    let resumed = resume_slot.is_some();
+    if let Some(processed) = resume_slot.take() {
+        context =
+            context.with_resume_restore_stores(processed.resume_restore_stores.as_ref().clone());
     }
-    if let Some(carry) = carry_slot.take() {
-        context = carry.context;
+    // From here on the context this submit runs on is the one the engine
+    // keeps: every early return puts it back into `context_slot`.
+    if let Some(mut carried) = context_slot.take() {
         // QueryEngine reuses its session cache but each submit constructs new
         // optional trigger Sets, matching QueryEngine.ts's processUserInput
         // context literals rather than retaining a prior submit's Set identity.
-        context.nested_memory_attachment_triggers = context
+        carried.nested_memory_attachment_triggers = carried
             .nested_memory_attachment_triggers
             .as_ref()
             .map(|_| crate::tool::SharedOrderedTriggerSet::fresh());
-        context.dynamic_skill_dir_triggers = context
+        carried.dynamic_skill_dir_triggers = carried
             .dynamic_skill_dir_triggers
             .as_ref()
             .map(|_| crate::tool::SharedOrderedTriggerSet::fresh());
-        context.structured_output = None;
+        carried.structured_output = None;
         // CC `print.ts:2004` calls `buildAllTools(appState)` on EVERY `ask()`,
         // so a carried-over context gets the pool rebuilt from the current
         // launch tools / permission context / MCP set rather than patched.
-        context.tools = build_all_tools_off_executor(
+        match build_all_tools_off_executor(
             launch_tools.clone(),
-            context.tool_permission_context.clone(),
-            context.mcp_state.tools.clone(),
+            carried.tool_permission_context.clone(),
+            carried.mcp_state.tools.clone(),
             init_schema_tool.clone(),
         )
-        .await?;
-        prior_history = carry.history;
-        context.messages = prior_history.clone();
+        .await
+        {
+            Ok(tools) => carried.tools = tools,
+            Err(error) => {
+                *context_slot = Some(carried);
+                return Err(error);
+            }
+        }
+        context = carried;
     }
     if let Some(mcp_state) = &overrides.mcp_state {
         context.mcp_state = mcp_state.clone();
@@ -700,13 +827,20 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         // `assembleToolPool(appState.toolPermissionContext, appState.mcp.tools)`
         // when late-connecting/dynamic servers change the MCP set — the
         // replacement set is deny-filtered and re-sorted with the rest.
-        context.tools = build_all_tools_off_executor(
+        match build_all_tools_off_executor(
             launch_tools.clone(),
             context.tool_permission_context.clone(),
             context.mcp_state.tools.clone(),
             init_schema_tool.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(tools) => context.tools = tools,
+            Err(error) => {
+                *context_slot = Some(context);
+                return Err(error);
+            }
+        }
     }
     // CC print builds `processUserInputContext` afresh on every ask
     // (QueryEngine.ts:335-395, print.ts:2155-2185) from the current app state
@@ -748,26 +882,25 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         permission.mode = mode;
         context.update_permission_context(permission);
     }
+    // CC `getReadFileCache` (`print.ts:2168-2171`): the pending seeds merge
+    // into the cache this ask starts from; the engine clears them once they
+    // are in the context it keeps (`QueryEngine::submit_message`).
     for seed in &overrides.read_state_seeds {
-        context.read_file_state.set_entry(seed.clone());
+        apply_read_state_seed(&context.read_file_state, seed.clone());
     }
-    let prior_persist_start = prior_history.len();
     if run_session_start_hooks {
         // CC runs SessionStart in `loadInitialMessages`, never in the
         // QueryEngine. A resumed conversation's 'resume' hooks ran in
         // `loadConversationForResume` and their messages are in the seed;
         // otherwise 'startup' runs with no agent type and no model
         // (`print.ts:5193-5196`, `main.tsx:3674-3677`), here at the first
-        // submit.
+        // submit, into the array `loadInitialMessages` would have filled.
         if !resumed {
             let hook_messages = crate::utils::session_start::process_session_start_hooks_async(
                 "startup", None, None, None,
             )
             .await;
-            if !hook_messages.is_empty() {
-                prior_history.extend(hook_messages.into_iter().map(Message::Attachment));
-                context.messages = prior_history.clone();
-            }
+            messages.extend(hook_messages.into_iter().map(Message::Attachment));
         }
         // `takeInitialUserMessage()` once after `loadInitialMessages`
         // (`print.ts:697-705`), whichever hooks set it.
@@ -779,9 +912,70 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     if context.abort_controller.is_aborted() {
         context.abort_controller = crate::tool::AbortController::default();
     }
+    // Maps to CC `QueryEngine.ts:288-300` `await fetchSystemPromptParts({
+    // tools, mainLoopModel: initialMainLoopModel, additionalWorkingDirectories:
+    // Array.from(initialAppState.toolPermissionContext
+    // .additionalWorkingDirectories.keys()), mcpClients, customSystemPrompt })`,
+    // before `processUserInput` (`:416`): the ask's tools and the app state it
+    // started from, so a failure here leaves the input unprocessed. This
+    // subtree also reads the skill catalog, including after settings/cache
+    // invalidation.
+    let additional_working_directories: Vec<String> = context
+        .tool_permission_context
+        .additional_working_directories
+        .keys()
+        .cloned()
+        .collect();
+    let prompt_config = config.clone();
+    let prompt_tools = context.tools.clone();
+    let prompt_clients = context.mcp_state.clients.clone();
+    let prompt_overrides = overrides.clone();
+    let prompt_model = initial_main_loop_model.clone();
+    let prompt_parts = tokio::task::spawn_blocking(move || {
+        resolve_system_prompt(
+            &prompt_config,
+            &prompt_model,
+            &prompt_tools,
+            &additional_working_directories,
+            &prompt_clients,
+            &prompt_overrides,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|parts| parts);
+    let (system_prompt, mut user_context, system_context) = match prompt_parts {
+        Ok(parts) => parts,
+        Err(error) => {
+            context.messages = Vec::new();
+            *context_slot = Some(context);
+            return Err(error);
+        }
+    };
+    // Maps to: CC `QueryEngine.ts:301-307`: coordinator context is an
+    // entrypoint-owned addition to fetchSystemPromptParts' base user context.
+    let mcp_names: Vec<&str> = context
+        .mcp_state
+        .clients
+        .iter()
+        .map(|server| server.name())
+        .collect();
+    let scratchpad_dir = crate::utils::permissions::filesystem::is_scratchpad_enabled()
+        .then(crate::utils::permissions::filesystem::get_scratchpad_dir);
+    user_context.extend(
+        crate::coordinator::coordinator_mode::get_coordinator_user_context(
+            &mcp_names,
+            scratchpad_dir.as_deref(),
+        ),
+    );
     let command_permission_store = context.app_store.store.clone();
-    // What the engine keeps if this submit ends without a query.
+    // What the engine keeps if this submit ends without a query. Cloned
+    // before the history goes in: the kept context does not hold it.
+    context.messages = Vec::new();
     let context_before_input = context.clone();
+    // CC `processUserInput({ context: { ...processUserInputContext,
+    // messages: this.mutableMessages } })` (`QueryEngine.ts:416-428`).
+    context.messages = messages.clone();
     // Headless input carries no pasted images.
     // Maps to QueryEngine.ts:416 await processUserInput. The existing Rust
     // async submitter still includes synchronous local command callbacks; run
@@ -797,10 +991,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     {
         Ok(Some(submitted)) => submitted,
         failed => {
-            *carry_slot = Some(HeadlessCarry {
-                history: prior_history,
-                context: context_before_input,
-            });
+            *context_slot = Some(context_before_input);
             return Err(match failed {
                 Err(error) => error.to_string(),
                 _ => "Unable to initialize input processing runtime".to_string(),
@@ -850,80 +1041,44 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         // this session's startup hook rows included — so later asks still
         // build on it. The submitted rows themselves, and the success result,
         // are QE-3; until then this path still ends in an error.
-        let new_history_start = if persist_full_history {
-            0
-        } else {
-            prior_persist_start
-        };
-        let recorded = crate::utils::session_storage::record_typed_messages(
-            &prior_history[new_history_start..],
-        )
-        .map_err(|error| error.to_string());
-        if recorded.is_ok() && crate::utils::session_storage::is_session_write_enabled() {
-            let _ = crate::utils::session_storage::flush_session_storage().await;
-        }
-        // `context.messages` already equals `prior_history`; the permission
-        // context takes this ask's reset command bucket, as the query path
-        // does below.
+        let mut persistence_error = None;
+        record_transcript(messages.iter(), &mut persistence_error);
+        flush_if_eager(&mut persistence_error).await;
+        // The permission context takes this ask's reset command bucket, as
+        // the query path does below.
         let mut context = context_before_input;
         context.tool_permission_context = command_permission_context;
-        *carry_slot = Some(HeadlessCarry {
-            history: prior_history,
-            context,
+        *context_slot = Some(context);
+        return Err(match persistence_error {
+            Some(error) => format!("Failed to persist session transcript: {error}"),
+            None => "prompt produced no model query".to_string(),
         });
-        recorded?;
-        return Err("prompt produced no model query".to_string());
     };
     base.tool_use_context.tool_permission_context = command_permission_context;
-    // Maps to CC `QueryEngine.ts:292-298` `fetchSystemPromptParts({...,
-    // additionalWorkingDirectories: Array.from(initialAppState
-    // .toolPermissionContext.additionalWorkingDirectories.keys()), mcpClients})`.
-    let additional_working_directories: Vec<String> = base
-        .tool_use_context
-        .tool_permission_context
-        .additional_working_directories
-        .keys()
-        .cloned()
-        .collect();
-    // Maps to QueryEngine.ts:292 await fetchSystemPromptParts; this subtree
-    // also reads the skill catalog, including after settings/cache invalidation.
-    let prompt_config = config.clone();
-    let prompt_tools = base.tool_use_context.tools.clone();
-    let prompt_clients = base.tool_use_context.mcp_state.clients.clone();
-    let prompt_overrides = overrides.clone();
-    // `fetchSystemPromptParts({ mainLoopModel: initialMainLoopModel })`: the
-    // value the context took, computed once per submit.
-    let prompt_model = initial_main_loop_model.clone();
-    let (system_prompt, mut user_context, system_context) =
-        tokio::task::spawn_blocking(move || {
-            resolve_system_prompt(
-                &prompt_config,
-                &prompt_model,
-                &prompt_tools,
-                &additional_working_directories,
-                &prompt_clients,
-                &prompt_overrides,
-            )
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-    // Maps to: CC `QueryEngine.ts:301-307`: coordinator context is an
-    // entrypoint-owned addition to fetchSystemPromptParts' base user context.
-    let mcp_names: Vec<&str> = base
-        .tool_use_context
-        .mcp_state
-        .clients
-        .iter()
-        .map(|server| server.name())
-        .collect();
-    let scratchpad_dir = crate::utils::permissions::filesystem::is_scratchpad_enabled()
-        .then(crate::utils::permissions::filesystem::get_scratchpad_dir);
-    user_context.extend(
-        crate::coordinator::coordinator_mode::get_coordinator_user_context(
-            &mcp_names,
-            scratchpad_dir.as_deref(),
-        ),
-    );
+    // CC `this.mutableMessages.push(...messagesFromUserInput)` and `const
+    // messages = [...this.mutableMessages]` (`QueryEngine.ts:431-435`), right
+    // after `processUserInput`. C3c-3: submitted rows carry their whole
+    // `UserMessage`; history extends with those directly. A rows-empty submit
+    // still seeds from `input` inside the query actor's legacy-parameter shim.
+    messages.extend(crate::query::user_model_messages_from_rows(&base.messages));
+    // CC's local `messages` is a copy taken here; the system messages the
+    // loop below appends to `mutableMessages` only (`:897-916`) never reach
+    // it. [`transcript_view`] reads it out of `messages` from this mark.
+    let mut turn_start = messages.len();
+    let mut persistence_error = None;
+    // CC `QueryEngine.ts:436-463`: the user's message(s) go to the transcript
+    // before the query loop, so a process killed before any API response
+    // still leaves a resumable transcript. `--bare` neither waits for the
+    // write (`void transcriptPromise`, so a failure goes unobserved) nor
+    // flushes.
+    if !base.messages.is_empty() {
+        if crate::utils::env_utils::is_bare_mode() {
+            record_transcript(messages.iter(), &mut None);
+        } else {
+            record_transcript(messages.iter(), &mut persistence_error);
+            flush_if_eager(&mut persistence_error).await;
+        }
+    }
     if let Some(active_abort) = active_abort {
         let controller = base.tool_use_context.abort_controller.clone();
         let should_abort = {
@@ -967,17 +1122,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
             }
         }
     }
-    let mut history = prior_history;
-    let new_history_start = if persist_full_history {
-        0
-    } else {
-        prior_persist_start
-    };
-    // C3c-3: submitted rows carry their whole `UserMessage`; history
-    // extends with those directly. The old row back-projection retired; a
-    // rows-empty submit still seeds from `input` inside the query actor's
-    // legacy-parameter shim.
-    history.extend(crate::query::user_model_messages_from_rows(&base.messages));
     let mut context = base.tool_use_context;
     // Maps to CC `QueryEngine.submitMessage()` file-history snapshot gate.
     // SDK checkpointing is opt-in through `file_history_enabled()` and only
@@ -1018,17 +1162,17 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         attempt += 1;
         let params = crate::query::QueryParams {
             turn_id: uuid::Uuid::new_v4().to_string(),
-            input: if history.is_empty() {
+            input: if messages.is_empty() {
                 base.input.clone()
             } else {
                 String::new()
             },
-            messages: if history.is_empty() {
+            messages: if messages.is_empty() {
                 base.messages.clone()
             } else {
                 Vec::new()
             },
-            model_messages: history.clone(),
+            model_messages: messages.clone(),
             query_source: crate::constants::query_source::QuerySource::Sdk,
             token_budget: base.token_budget,
             // `--task-budget` is `Number(value)`, a positive integer once
@@ -1067,11 +1211,18 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         // async-context stores spawn_query captures for the actor before
         // crossing the boundary (PORTING A5).
         let query_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
-        let handle = tokio::task::spawn_blocking(move || {
+        let handle = match tokio::task::spawn_blocking(move || {
             query_async_context.sync_scope(|| crate::query::spawn_query(params, deps))
         })
         .await
-        .map_err(|error| error.to_string())?;
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                context.messages = Vec::new();
+                *context_slot = Some(context);
+                return Err(error.to_string());
+            }
+        };
 
         while let Ok(event) = handle.events.recv().await {
             match event {
@@ -1116,25 +1267,28 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                             add_usage(&mut outcome.usage, usage);
                         }
                     }
-                    history.push(message.clone());
-                    if stream_json {
-                        if let Some(value) = stream_message_value(&message) {
-                            emit_output(output_sink, value);
-                        }
+                    let value = stream_json
+                        .then(|| stream_message_value(&message))
+                        .flatten();
+                    push_query_message(messages, &mut turn_start, message, &mut persistence_error);
+                    if let Some(value) = value {
+                        emit_output(output_sink, value);
                     }
                 }
                 // CC claude.ts:2229-2248 / QueryEngine.ts:718-726: the last
-                // per-block assistant is mutated in place after message_delta;
-                // the engine's copy converges here before the post-turn
-                // transcript record, exactly like CC's lazy jsonStringify
-                // observing the mutated reference. The usage total swaps the
-                // pre-delta contribution for the final one.
+                // per-block assistant is mutated in place after message_delta,
+                // and the transcript record CC fired without awaiting
+                // serializes it lazily, so both see the final values. Rust
+                // patches the history copy here and the queued record before
+                // its 100 ms drain (the REPL does the same, `repl.rs`
+                // `AssistantDelta`). The usage total swaps the pre-delta
+                // contribution for the final one.
                 QueryEvent::AssistantDelta {
                     uuid,
                     stop_reason,
                     usage,
                 } => {
-                    if let Some(Message::Assistant(assistant)) = history
+                    if let Some(Message::Assistant(assistant)) = messages
                         .iter_mut()
                         .rev()
                         .find(|message| message.uuid() == uuid.as_str())
@@ -1150,8 +1304,19 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                                 .ok()
                                 .and_then(|value| value.as_str().map(str::to_string));
                         }
-                        assistant.stop_reason = stop_reason;
-                        assistant.usage = usage;
+                        assistant.stop_reason = stop_reason.clone();
+                        assistant.usage = usage.clone();
+                    }
+                    if let Err(error) =
+                        crate::utils::session_storage::apply_assistant_delta_to_queued_record(
+                            &uuid,
+                            stop_reason,
+                            usage,
+                        )
+                    {
+                        crate::utils::debug::log_for_debugging(&format!(
+                            "Failed to record assistant delta: {error}"
+                        ));
                     }
                 }
                 QueryEvent::StreamRequestStart => {
@@ -1280,7 +1445,14 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                 origin: None,
                 summarize_metadata: None,
             };
-            history.push(Message::User(nudge));
+            // The hook's blocking message is a user message the query yields,
+            // recorded like any other (`QueryEngine.ts:701-731`).
+            push_query_message(
+                messages,
+                &mut turn_start,
+                Message::User(nudge),
+                &mut persistence_error,
+            );
             outcome.text.clear();
             outcome.reason.clear();
             continue;
@@ -1292,17 +1464,10 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     // overwrites `structuredOutputFromTool` per attachment, so the last call
     // wins silently. The former "must be called exactly once" error here had
     // no CC counterpart.
-    let persistence_error =
-        match crate::utils::session_storage::record_typed_messages(&history[new_history_start..]) {
-            Err(error) => Some(error.to_string()),
-            Ok(()) if crate::utils::session_storage::is_session_write_enabled() => {
-                crate::utils::session_storage::flush_session_storage()
-                    .await
-                    .err()
-                    .map(|error| error.to_string())
-            }
-            Ok(()) => None,
-        };
+    // CC `QueryEngine.ts:1069-1080`: buffered writes are flushed before the
+    // result only when the host kills the process right after it; otherwise
+    // the write queue's timer and the exit cleanup drain them.
+    flush_if_eager(&mut persistence_error).await;
     if let Some(error) = persistence_error {
         outcome
             .errors
@@ -1311,11 +1476,11 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
             outcome.reason = "session_persistence_error".to_string();
         }
     }
-    context.messages = history.clone();
+    context.messages = Vec::new();
     if context.abort_controller.is_aborted() {
         context.abort_controller = crate::tool::AbortController::default();
     }
-    outcome.carry = Some(HeadlessCarry { history, context });
+    *context_slot = Some(context);
     if let Some(active_abort) = active_abort {
         let mut state = active_abort
             .lock()
@@ -2260,10 +2425,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
         });
-        engine.carry = Some(HeadlessCarry {
-            history: Vec::new(),
-            context,
-        });
+        engine.context = Some(context);
         engine.app_store = Some(store.clone());
         engine.session_start_completed = true;
 
@@ -2303,10 +2465,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
         });
-        engine.carry = Some(HeadlessCarry {
-            history: Vec::new(),
-            context: crate::tool::ToolUseContext::default().with_app_store(store.clone()),
-        });
+        engine.context = Some(crate::tool::ToolUseContext::default().with_app_store(store.clone()));
         engine.app_store = Some(store);
         engine.session_start_completed = true;
 
@@ -2347,7 +2506,7 @@ mod tests {
         let mut engine = QueryEngine::new(QueryEngineConfig {
             cli_config: CliConfig::default(),
             schema: None,
-            resume_seed: Some(QueryEngineResumeSeed::new(resumed.clone(), None, true)),
+            resume_seed: Some(QueryEngineResumeSeed::new(resumed.clone(), None)),
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
             permission_resolver: None,
@@ -2364,10 +2523,7 @@ mod tests {
                 Some("prompt produced no model query")
             );
             assert_eq!(engine.get_messages(), resumed.as_slice());
-            assert_eq!(
-                engine.context().map(|context| context.messages.as_slice()),
-                Some(resumed.as_slice())
-            );
+            assert!(engine.context().is_some(), "the context stays");
         }
     }
 
@@ -2395,10 +2551,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
         });
-        engine.carry = Some(HeadlessCarry {
-            history: Vec::new(),
-            context: stale,
-        });
+        engine.context = Some(stale);
         engine.app_store = Some(store);
         engine.session_start_completed = true;
 
@@ -2408,7 +2561,7 @@ mod tests {
             result.err().as_deref(),
             Some("prompt produced no model query")
         );
-        let context = engine.context().expect("the carry stays");
+        let context = engine.context().expect("the context stays");
         assert_eq!(
             (context.effort_value.clone(), context.fast_mode),
             (
@@ -2417,6 +2570,274 @@ mod tests {
             )
         );
         assert!(!context.commands.is_empty());
+    }
+
+    fn read_state_entry(
+        path: &str,
+        timestamp_ms: i64,
+    ) -> crate::utils::query_helpers::ReadFileStateEntry {
+        crate::utils::query_helpers::ReadFileStateEntry {
+            path: path.to_string(),
+            content: Some(format!("seen at {timestamp_ms}")),
+            timestamp_ms: Some(timestamp_ms),
+            offset: None,
+            limit: None,
+            is_partial_view: false,
+            source: crate::utils::query_helpers::ReadFileStateSource::Read,
+        }
+    }
+
+    /// CC `ask`'s finally hands the engine's cache to print's
+    /// `setReadFileCache` (`QueryEngine.ts:1290-1294`, `print.ts:2172-2180`),
+    /// which applies each pending seed over a missing or older entry and
+    /// clears them, also when the ask threw before reaching the model.
+    #[tokio::test]
+    async fn a_failed_submit_still_applies_the_pending_seeds_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let context = crate::tool::ToolUseContext::default();
+        context
+            .read_file_state
+            .set_entry(read_state_entry("/seeded/newer-in-cache", 200));
+        let mut engine = QueryEngine::new(QueryEngineConfig {
+            cli_config: CliConfig {
+                tools: Some(vec!["NotAnOfficialTool".to_string()]),
+                ..CliConfig::default()
+            },
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: None,
+            permission_resolver: None,
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+        });
+        engine.context = Some(context);
+        engine.seed_read_state(read_state_entry("/seeded/newer-in-cache", 100));
+        engine.seed_read_state(read_state_entry("/seeded/missing", 100));
+
+        let result = engine.submit_message("hello".into(), None).await;
+
+        assert!(result.is_err(), "the unknown tool fails the submit");
+        let cache = &engine.context().unwrap().read_file_state;
+        let timestamp = |path: &str| {
+            cache
+                .get(std::path::Path::new(path))
+                .and_then(|entry| entry.timestamp_ms)
+        };
+        assert_eq!(
+            (
+                timestamp("/seeded/newer-in-cache"),
+                timestamp("/seeded/missing")
+            ),
+            (Some(200), Some(100))
+        );
+        assert!(engine.overrides.read_state_seeds.is_empty());
+
+        // A first submit that fails before any context exists keeps the
+        // seeds for the next one, which applies them on the way in.
+        let mut first = QueryEngine::new(QueryEngineConfig {
+            cli_config: CliConfig {
+                tools: Some(vec!["NotAnOfficialTool".to_string()]),
+                ..CliConfig::default()
+            },
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: None,
+            permission_resolver: None,
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+        });
+        first.seed_read_state(read_state_entry("/seeded/missing", 100));
+        assert!(first.submit_message("hello".into(), None).await.is_err());
+        assert!(first.context().is_none());
+        assert_eq!(
+            first.overrides.read_state_seeds,
+            vec![read_state_entry("/seeded/missing", 100)]
+        );
+    }
+
+    /// CC's local `messages` (`QueryEngine.ts:434`) never receives the
+    /// system messages the loop appends to `mutableMessages` (`:897-916`),
+    /// except compact boundaries; what was copied before the loop keeps them.
+    #[test]
+    fn the_transcript_view_leaves_out_this_turns_system_messages_like_official() {
+        use crate::types::message::{SystemBase, SystemMessage};
+        let system = |text: &str| {
+            Message::System(SystemMessage::LocalCommand {
+                base: SystemBase::new(),
+                content: text.to_string(),
+            })
+        };
+        let boundary = Message::System(SystemMessage::CompactBoundary {
+            base: SystemBase::new(),
+            compact_metadata: None,
+            logical_parent_uuid: None,
+        });
+        let messages = vec![
+            Message::User(crate::utils::messages::create_user_message(
+                "earlier".into(),
+            )),
+            system("copied"),
+            Message::User(crate::utils::messages::create_user_message("prompt".into())),
+            system("this turn"),
+            boundary.clone(),
+            Message::Assistant(crate::utils::messages::create_assistant_message(
+                "reply".into(),
+            )),
+        ];
+
+        let view = transcript_view(&messages, 3).collect::<Vec<_>>();
+
+        assert_eq!(
+            view,
+            [
+                &messages[0],
+                &messages[1],
+                &messages[2],
+                &messages[4],
+                &messages[5]
+            ]
+        );
+    }
+
+    /// `QueryEngine.ts:695-716`: before a compact boundary is written, what
+    /// `mutableMessages` holds up through the preserved segment's tail is
+    /// recorded — this turn's system messages included. Then the boundary is
+    /// recorded from `messages` (parent: the last recorded message) and both
+    /// arrays restart at it (`:918-933`).
+    #[test]
+    fn a_compact_boundary_records_the_preserved_tail_then_restarts_like_official() {
+        use crate::types::message::{CompactMetadata, SystemBase, SystemMessage};
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root =
+            std::env::temp_dir().join(format!("cometix-qe-boundary-{}", uuid::Uuid::new_v4()));
+        let original = root.join("project");
+        std::fs::create_dir_all(&original).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", root.join("config"));
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&original);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        let id = uuid::Uuid::new_v4().to_string();
+        let previous = (
+            crate::bootstrap::state::get_session_id(),
+            crate::bootstrap::state::get_session_project_dir(),
+        );
+        crate::bootstrap::state::switch_session(id.clone(), None);
+        crate::utils::session_storage::reset_session_file_pointer();
+
+        let user =
+            |text: &str| Message::User(crate::utils::messages::create_user_message(text.into()));
+        let assistant = |text: &str| {
+            Message::Assistant(crate::utils::messages::create_assistant_message(
+                text.into(),
+            ))
+        };
+        let retry = Message::System(crate::utils::messages::create_system_api_error_message(
+            "overloaded".into(),
+            0,
+            1,
+            10,
+        ));
+        let mut error = None;
+        let mut messages = vec![user("u1"), assistant("a1"), user("u2")];
+        record_transcript(messages.iter(), &mut error);
+        let mut turn_start = messages.len();
+        push_query_message(&mut messages, &mut turn_start, retry, &mut error);
+        push_query_message(&mut messages, &mut turn_start, assistant("a2"), &mut error);
+        let tail = messages.last().unwrap().uuid().to_string();
+        let boundary = Message::System(SystemMessage::CompactBoundary {
+            base: SystemBase::new(),
+            compact_metadata: Some(CompactMetadata {
+                preserved_segment: Some(serde_json::json!({
+                    "headUuid": messages[2].uuid(),
+                    "anchorUuid": messages[2].uuid(),
+                    "tailUuid": tail,
+                })),
+                trigger: Some("auto".into()),
+                ..CompactMetadata::default()
+            }),
+            logical_parent_uuid: None,
+        });
+        let boundary_uuid = boundary.uuid().to_string();
+        push_query_message(&mut messages, &mut turn_start, boundary, &mut error);
+        push_query_message(&mut messages, &mut turn_start, user("summary"), &mut error);
+        futures::executor::block_on(crate::utils::session_storage::flush_session_storage())
+            .unwrap();
+        let path = crate::utils::session_storage::get_session_file_path(
+            &original.display().to_string(),
+            &id,
+        );
+        let rows = crate::utils::json::parse_jsonl(&std::fs::read(&path).unwrap())
+            .into_iter()
+            .filter(|row| row.get("uuid").is_some())
+            .collect::<Vec<_>>();
+        crate::bootstrap::state::switch_session(previous.0, previous.1);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(error, None);
+        let label = |row: &serde_json::Value| {
+            let content = &row["message"]["content"];
+            let text = content
+                .as_str()
+                .or_else(|| content[0]["text"].as_str())
+                .unwrap_or_default();
+            row["subtype"]
+                .as_str()
+                .map_or_else(|| text.to_string(), str::to_string)
+        };
+        let uuid_of = |wanted: &str| {
+            rows.iter()
+                .find(|row| label(row) == wanted)
+                .map(|row| row["uuid"].clone())
+                .unwrap()
+        };
+        let parent_of = |wanted: &str| {
+            rows.iter()
+                .find(|row| label(row) == wanted)
+                .map(|row| row["parentUuid"].clone())
+                .unwrap()
+        };
+        assert_eq!(
+            rows.iter().map(label).collect::<Vec<_>>(),
+            [
+                "u1",
+                "a1",
+                "u2",
+                "a2",
+                "api_error",
+                "compact_boundary",
+                "summary"
+            ]
+        );
+        // The tail record found u2 as the last recorded message before the
+        // retry row; the boundary hangs off the last one `messages` holds.
+        assert_eq!(parent_of("api_error"), uuid_of("u2"));
+        assert_eq!(parent_of("compact_boundary"), serde_json::Value::Null);
+        assert_eq!(
+            rows.iter()
+                .find(|row| label(row) == "compact_boundary")
+                .map(|row| row["logicalParentUuid"].clone()),
+            Some(uuid_of("a2"))
+        );
+        assert_eq!(parent_of("summary"), serde_json::json!(boundary_uuid));
+        assert_eq!(
+            (
+                messages.iter().map(Message::uuid).collect::<Vec<_>>(),
+                turn_start
+            ),
+            (
+                vec![
+                    boundary_uuid.as_str(),
+                    rows.last().unwrap()["uuid"].as_str().unwrap()
+                ],
+                0
+            )
+        );
     }
 
     /// CC main.tsx:2596-2634 initializes once; QueryEngine.ts:273 uses getAppState.
@@ -2449,10 +2870,7 @@ mod tests {
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
         });
-        engine.carry = Some(HeadlessCarry {
-            history: Vec::new(),
-            context: crate::tool::ToolUseContext::default().with_app_store(store.clone()),
-        });
+        engine.context = Some(crate::tool::ToolUseContext::default().with_app_store(store.clone()));
         engine.app_store = Some(store.clone());
         engine.session_start_completed = true;
         for _ in 0..2 {

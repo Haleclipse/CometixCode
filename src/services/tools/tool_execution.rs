@@ -2925,7 +2925,7 @@ fn hook_permission_decision_attachment(
 /// TRANSCRIPT half still passes the ordinary attachment-writer gate
 /// (`utils/session_storage.rs#typed_message_entry`, CC `isLoggableMessage`,
 /// `sessionStorage.ts:4351-4367`): the model message reaches the JSONL through
-/// `record_typed_messages`, which withholds attachments from external
+/// `record_typed_messages_with_team`, which withholds attachments from external
 /// transcripts. The render half is a `HistoryEntry::Row` and is never recorded,
 /// so the user-visible row is audience-independent.
 fn push_hook_permission_decision_attachment(

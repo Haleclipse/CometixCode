@@ -759,7 +759,7 @@ fn progress_action_parts(action: TerminalProgressAction) -> (&'static str, Strin
     }
 }
 
-fn osc_terminator(env: &TerminalEscapeEnvironment<'_>) -> &'static str {
+pub(crate) fn osc_terminator(env: &TerminalEscapeEnvironment<'_>) -> &'static str {
     if env.terminal == Some("kitty") {
         "\x1b\\"
     } else {
@@ -780,7 +780,7 @@ pub fn terminal_progress_escape_sequence(
     wrap_for_multiplexer(&raw, env)
 }
 
-fn wrap_for_multiplexer(sequence: &str, env: &TerminalEscapeEnvironment<'_>) -> String {
+pub(crate) fn wrap_for_multiplexer(sequence: &str, env: &TerminalEscapeEnvironment<'_>) -> String {
     if env.tmux {
         let escaped = sequence.replace('\x1b', "\x1b\x1b");
         return format!("\x1bPtmux;{escaped}\x1b\\");

@@ -199,7 +199,35 @@ impl Project {
     }
 }
 
-static PROJECT: LazyLock<Project> = LazyLock::new(Project::new);
+/// Maps to: CC `getProject()` (`sessionStorage.ts:443-467`): the first call
+/// creates the Project and registers its exit cleanup, once. Exits run the
+/// registry (`cleanup_registry::exit_process`, the process entry's final
+/// `run_cleanup_functions_sync`, and `graceful_shutdown` for SIGTERM, SIGHUP
+/// and print's SIGINT), so neither the REPL nor print flushes on its own way
+/// out. As in CC, an interactive session's SIGINT exits without it
+/// (`main.tsx:887-895`).
+static PROJECT: LazyLock<Project> = LazyLock::new(|| {
+    let project = Project::new();
+    crate::utils::cleanup_registry::register_cleanup(|| async {
+        // Flush queued writes first, then re-append session metadata
+        // (customTitle, tag) so they always appear in the last 64KB tail
+        // window `readLiteMetadata` reads. A failed flush skips the
+        // re-append, as CC's rejected `await project?.flush()` does.
+        if let Err(error) = get_project().flush().await {
+            crate::utils::debug::log_for_debugging(&format!(
+                "Failed to flush session storage during shutdown: {error}"
+            ));
+            return;
+        }
+        // Best-effort, like CC's try/catch around `reAppendSessionMetadata`.
+        if let Err(error) = re_append_session_metadata() {
+            crate::utils::debug::log_for_debugging(&format!(
+                "Failed to re-append session metadata during shutdown: {error}"
+            ));
+        }
+    });
+    project
+});
 
 /// Maps to: CC `getProject()`.
 fn get_project() -> &'static Project {
@@ -511,64 +539,43 @@ pub fn remove_transcript_message(
     target_uuid: &str,
 ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static {
     let target_uuid = target_uuid.to_string();
-    let pending: anyhow::Result<Option<(PathBuf, async_channel::Receiver<Result<(), String>>)>> =
-        (|| {
-            if !is_session_write_enabled() {
-                return Ok(None);
-            }
-            let Some(path) = get_project()
-                .current_session_meta
-                .read()
-                .map_err(|_| anyhow::anyhow!("session metadata lock poisoned"))?
-                .session_file
-                .clone()
-            else {
-                return Ok(None);
-            };
-            let (reply, response) = async_channel::bounded(1);
-            get_project()
-                .sender
-                .send(ProjectWriteCommand::RemoveMessageByUuid {
-                    path: path.clone(),
-                    target_uuid: target_uuid.clone(),
-                    reply,
-                })
-                .map_err(|_| anyhow::anyhow!("Project write queue stopped"))?;
-            Ok(Some((path, response)))
-        })();
+    let pending: anyhow::Result<Option<async_channel::Receiver<Result<(), String>>>> = (|| {
+        if !is_session_write_enabled() {
+            return Ok(None);
+        }
+        let Some(path) = get_project()
+            .current_session_meta
+            .read()
+            .map_err(|_| anyhow::anyhow!("session metadata lock poisoned"))?
+            .session_file
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let (reply, response) = async_channel::bounded(1);
+        get_project()
+            .sender
+            .send(ProjectWriteCommand::RemoveMessageByUuid {
+                path,
+                target_uuid,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("Project write queue stopped"))?;
+        Ok(Some(response))
+    })();
 
+    // CC `removeMessageByUuid` (sessionStorage.ts:871-…) rewrites the file
+    // only; the session message set keeps the uuid, so a later
+    // `recordTranscript` still treats the message as recorded.
     async move {
-        let Some((path, response)) = pending? else {
+        let Some(response) = pending? else {
             return Ok(());
         };
         response
             .recv()
             .await
             .map_err(|_| anyhow::anyhow!("Project dropped removeMessageByUuid response"))?
-            .map_err(anyhow::Error::msg)?;
-
-        // CC `removeMessageByUuid` (sessionStorage.ts:871-…) rewrites the
-        // file only; the session message set keeps the uuid, so a later
-        // `recordTranscript` still treats the message as recorded.
-        let refresh_parent = get_project()
-            .current_session_meta
-            .read()
-            .is_ok_and(|meta| meta.last_message_uuid.as_deref() == Some(target_uuid.as_str()));
-        if refresh_parent {
-            let loaded = load_session_structured_from_path(&path);
-            let parent_uuid = loaded
-                .message_order
-                .iter()
-                .rev()
-                .find(|uuid| loaded.leaf_uuids.contains(*uuid))
-                .cloned();
-            if let Ok(mut meta) = get_project().current_session_meta.write() {
-                if meta.last_message_uuid.as_deref() == Some(target_uuid.as_str()) {
-                    meta.last_message_uuid = parent_uuid;
-                }
-            }
-        }
-        Ok(())
+            .map_err(anyhow::Error::msg)
     }
 }
 
@@ -4019,7 +4026,6 @@ pub fn record_transcript(
         return Ok(starting_parent_uuid_hint.map(String::from));
     }
 
-    let is_current_session = session_id == crate::bootstrap::state::get_session_id();
     let message_set = get_session_messages(session_id);
     let existing_uuids = message_set
         .read()
@@ -4061,17 +4067,7 @@ pub fn record_transcript(
         .find(|m| is_chain_participant(m))
         .and_then(|m| m.get("uuid").and_then(|v| v.as_str()).map(String::from));
 
-    let last_parent_uuid = last_recorded.or(starting_parent_uuid);
-    if is_current_session {
-        let mut meta = get_project()
-            .current_session_meta
-            .write()
-            .map_err(|_| anyhow::anyhow!("session metadata lock poisoned"))?;
-        // Keep existing incremental actor producers on the same branch as
-        // useLogMessages, including an all-recorded rewind prefix.
-        meta.last_message_uuid = last_parent_uuid.clone();
-    }
-    Ok(last_parent_uuid)
+    Ok(last_recorded.or(starting_parent_uuid))
 }
 
 /// Maps to CC `utils/sessionStorage.ts` `recordSidechainTranscript(...)` at the
@@ -4179,7 +4175,7 @@ pub fn record_typed_sidechain_transcript(
     // loop already passed that gate in the caller.
     let entries = typed_messages_as_transcript_values(messages);
     // CC `recordSidechainTranscript` takes no project path: `getProject()`
-    // owns it (`:1456`). Same value `record_typed_message` passes (`:3632`) —
+    // owns it (`:1456`). Same value `record_typed_messages_with_team` passes —
     // the routing that matters for sidechain entries is resolved downstream by
     // `agent_artifacts_project_dir`, and `materialize_session_file` likewise
     // prefers `get_session_project_dir()`.
@@ -4255,18 +4251,6 @@ pub struct TeamInfo {
     pub agent_name: Option<String>,
 }
 
-/// L1 incremental typed writer retained for headless callers. Interactive
-/// history uses `record_typed_messages_with_team` with an explicit parent hint.
-pub fn record_typed_messages(messages: &[crate::types::message::Message]) -> anyhow::Result<()> {
-    if !is_session_write_enabled() {
-        return Ok(());
-    }
-    for message in messages {
-        record_typed_message(message, None)?;
-    }
-    Ok(())
-}
-
 /// Maps to: CC `recordTranscript(messages, teamInfo, startingParentUuidHint)`
 /// (`utils/sessionStorage.ts:1408-1448`) on the typed union.
 ///
@@ -4277,8 +4261,12 @@ pub fn record_typed_messages(messages: &[crate::types::message::Message]) -> any
 /// a caller that hands the whole history every time pays one set lookup per
 /// recorded message, as CC does, not a conversion. [`record_transcript`]
 /// then writes them under the parent the walk found.
-pub fn record_typed_messages_with_team(
-    messages: &[crate::types::message::Message],
+///
+/// Takes an iterator so a caller whose CC array is a filtered view of the
+/// one it holds (the QueryEngine's `messages` beside `mutableMessages`) hands
+/// it over without copying the messages.
+pub fn record_typed_messages_with_team<'a>(
+    messages: impl IntoIterator<Item = &'a crate::types::message::Message>,
     team_info: Option<&TeamInfo>,
     starting_parent_uuid_hint: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
@@ -4297,11 +4285,11 @@ pub fn record_typed_messages_with_team(
             .read()
             .unwrap_or_else(|error| error.into_inner());
         for message in messages
-            .iter()
+            .into_iter()
             .filter(|message| is_loggable_message(message))
         {
             let uuid = message.uuid();
-            if !uuid.is_empty() && recorded.contains(uuid) {
+            if recorded.contains(uuid) {
                 // Every loggable message is a chain participant
                 // (`isChainParticipant` only excludes progress, :154-156).
                 if new_messages.is_empty() {
@@ -4583,65 +4571,6 @@ impl SidechainTranscriptRecorder {
             );
         }
     }
-}
-
-fn record_typed_message(
-    message: &crate::types::message::Message,
-    team_info: Option<&TeamInfo>,
-) -> anyhow::Result<()> {
-    let session_id = crate::bootstrap::state::get_session_id();
-    let project_path = crate::bootstrap::state::get_original_cwd()
-        .display()
-        .to_string();
-    // CC `recordTranscript` skips a message the file already has before any
-    // of it is written or materializes the session (`sessionStorage.ts:1420-1431`),
-    // so a whole resumed history is not serialized again row by row.
-    let message_uuid = message.uuid();
-    if !message_uuid.is_empty() && does_message_exist_in_session(&session_id, message_uuid) {
-        return Ok(());
-    }
-    // CC `recordTranscript` → `cleanMessagesForLogging` → `isLoggableMessage`
-    // (sessionStorage.ts:1414, 4351-4352): progress never reaches the JSONL.
-    let Some((entry, uuid)) = typed_message_entry(message) else {
-        return Ok(());
-    };
-
-    // Maps to CC `Project.insertMessageChain`: only user/assistant messages
-    // materialize a fresh session. Hook/system/attachment-only entries remain
-    // in `pendingEntries` until then.
-    if matches!(
-        message,
-        crate::types::message::Message::User(_) | crate::types::message::Message::Assistant(_)
-    ) {
-        materialize_session_file(&project_path, &session_id)?;
-    }
-
-    let parent_uuid = {
-        let meta = get_project()
-            .current_session_meta
-            .read()
-            .map_err(|_| anyhow::anyhow!("session metadata lock poisoned"))?;
-        if does_message_exist_in_session(&session_id, &uuid) {
-            return Ok(());
-        }
-        meta.last_message_uuid.clone()
-    };
-
-    // Entries carry `getCwd()` (`sessionStorage.ts:1059`), not the routing path.
-    let stamp = SessionStamp::new(&session_id, &crate::utils::cwd::get_cwd(), team_info);
-    insert_message_chain(
-        &project_path,
-        &session_id,
-        &[&entry],
-        parent_uuid.as_deref(),
-        None,
-        false,
-        &stamp,
-    )?;
-    if let Ok(mut meta) = get_project().current_session_meta.write() {
-        meta.last_message_uuid = Some(uuid);
-    }
-    Ok(())
 }
 
 /// Maps to: CC `Project.materializeSessionFile()`.
@@ -4978,16 +4907,11 @@ fn typed_message_entry(
     // new — the dedup could never hit, so a message recorded from two paths
     // landed twice, and re-recording an existing prefix (which the logging
     // effect does on its first non-ignored pass) rewrote it under new ids and
-    // re-parented the chain. Only a message with no identity of its own gets
-    // a fresh uuid.
-    let entry_uuid = {
-        let uuid = message.uuid();
-        if uuid.is_empty() {
-            uuid::Uuid::new_v4().to_string()
-        } else {
-            uuid.to_string()
-        }
-    };
+    // re-parented the chain. That holds for an empty uuid too: an SDK
+    // history message can carry `"uuid": ""` (`toInternalMessages` keeps it,
+    // `print.ts:4044-4046`), and CC writes it under `""` once, after which
+    // the set has `""` and every later record skips it.
+    let entry_uuid = message.uuid().to_string();
     match message {
         Message::User(message) => {
             let is_meta = message.content.iter().any(|block| {
@@ -5651,9 +5575,6 @@ struct CurrentSessionMeta {
     session_file: Option<PathBuf>,
     /// Maps to: CC `Project.pendingEntries` before first user/assistant.
     pending_entries: Vec<serde_json::Value>,
-    /// Rust writer cursor corresponding to CC `useLogMessages`' returned
-    /// `startingParentUuid` across incremental actor events.
-    last_message_uuid: Option<String>,
 }
 
 /// Maps to: CC `clearSessionMetadata()`.
@@ -5675,7 +5596,6 @@ pub fn reset_session_file_pointer() {
     if let Ok(mut meta) = get_project().current_session_meta.write() {
         meta.session_file = None;
         meta.pending_entries.clear();
-        meta.last_message_uuid = None;
     }
 }
 
@@ -5717,36 +5637,6 @@ pub fn restore_session_metadata(cache: &SessionMetadataCache) {
     }
 }
 
-/// Points the current session's write cursor at the parent CC's
-/// `recordTranscript` would give the first new row after `messages`
-/// (`sessionStorage.ts:1416-1428`): the last chain participant of the prefix
-/// already in the session file, or none.
-///
-/// Rust-only seam: CC's QueryEngine hands `recordTranscript` the whole
-/// history (`QueryEngine.ts:451`), which tracks that prefix as it skips it.
-/// The print QueryEngine here also hands over the whole resumed history, but
-/// records it row by row from a cursor that skipping does not move; a print
-/// resume has just reset it (`resetSessionFilePointer`), so this sets it.
-pub fn set_transcript_cursor_after_recorded_prefix(messages: &[serde_json::Value]) {
-    let session_id = crate::bootstrap::state::get_session_id();
-    let recorded = get_session_messages(&session_id);
-    let recorded = recorded.read().unwrap_or_else(|error| error.into_inner());
-    let mut cursor = None;
-    for message in messages {
-        let uuid = message.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
-        if !recorded.contains(uuid) {
-            break;
-        }
-        if is_chain_participant(message) {
-            cursor = Some(uuid.to_string());
-        }
-    }
-    drop(recorded);
-    if let Ok(mut meta) = get_project().current_session_meta.write() {
-        meta.last_message_uuid = cursor;
-    }
-}
-
 /// Maps to: CC `adoptResumedSessionFile()`.
 pub fn adopt_resumed_session_file() -> anyhow::Result<()> {
     let session_id = crate::bootstrap::state::get_session_id();
@@ -5758,17 +5648,9 @@ pub fn adopt_resumed_session_file() -> anyhow::Result<()> {
                 &session_id,
             )
         });
-    let loaded = load_session_structured_from_path(&path);
-    let leaf_uuid = loaded
-        .message_order
-        .iter()
-        .rev()
-        .find(|uuid| loaded.leaf_uuids.contains(*uuid))
-        .cloned();
     if let Ok(mut meta) = get_project().current_session_meta.write() {
         meta.session_file = Some(path);
         meta.pending_entries.clear();
-        meta.last_message_uuid = leaf_uuid;
     }
     let mut cache = get_current_session_metadata();
     re_append_session_metadata_inner("", &mut cache, true)
@@ -5801,6 +5683,19 @@ pub fn cache_session_title(custom_title: impl Into<String>) {
     if let Ok(mut meta) = get_project().current_session_meta.write() {
         meta.title = Some(custom_title.into());
     }
+}
+
+/// Maps to: CC `getCurrentSessionTitle(sessionId)` (`sessionStorage.ts:2739-2747`):
+/// the cached title, for the current session only (the only one cached).
+pub fn get_current_session_title(session_id: &str) -> Option<String> {
+    if session_id != crate::bootstrap::state::get_session_id() {
+        return None;
+    }
+    get_project()
+        .current_session_meta
+        .read()
+        .ok()
+        .and_then(|meta| meta.title.clone())
 }
 
 /// Snapshot of the process-level session metadata cache (for tests / UI).
@@ -7437,7 +7332,7 @@ mod tests {
     ///
     /// Every other tombstone test above writes its own JSONL lines with literal
     /// uuids, which is why none of them could see that: they never exercise the
-    /// write-side derivation. This one goes through `record_typed_messages`, so
+    /// write-side derivation. This one goes through the typed writer, so
     /// reintroducing a second uuid on the identity block fails it.
     #[test]
     fn transcript_row_is_removable_by_its_in_memory_uuid_matches_official() {
@@ -7472,7 +7367,7 @@ mod tests {
                 usage: None,
             });
 
-        record_typed_messages(std::slice::from_ref(&message)).unwrap();
+        record_typed_messages_with_team(std::slice::from_ref(&message), None, None).unwrap();
         futures::executor::block_on(flush_session_storage()).unwrap();
         let persisted = fs::read_to_string(&path).unwrap();
         assert!(
@@ -7600,24 +7495,28 @@ mod tests {
             "pending metadata must not create a metadata-only session"
         );
 
-        record_typed_messages(&[crate::types::message::Message::User(
-            crate::types::message::UserMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::UserContent::Text(
-                    "materialize".to_string(),
-                )],
-                is_compact_summary: false,
-                plan_content: None,
-                image_paste_ids: None,
-                is_visible_in_transcript_only: false,
-                mcp_meta: None,
-                source_tool_assistant_uuid: None,
-                permission_mode: None,
-                origin: None,
-                summarize_metadata: None,
-            },
-        )])
+        record_typed_messages_with_team(
+            &[crate::types::message::Message::User(
+                crate::types::message::UserMessage {
+                    uuid: uuid::Uuid::new_v4().to_string(),
+                    timestamp: chrono::Utc::now(),
+                    content: vec![crate::types::message::UserContent::Text(
+                        "materialize".to_string(),
+                    )],
+                    is_compact_summary: false,
+                    plan_content: None,
+                    image_paste_ids: None,
+                    is_visible_in_transcript_only: false,
+                    mcp_meta: None,
+                    source_tool_assistant_uuid: None,
+                    permission_mode: None,
+                    origin: None,
+                    summarize_metadata: None,
+                },
+            )],
+            None,
+            None,
+        )
         .unwrap();
         futures::executor::block_on(flush_session_storage()).unwrap();
 
@@ -7812,6 +7711,110 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// An SDK history message may carry `"uuid": ""`; CC writes it under
+    /// `""` once (`messageSet.has(m.uuid)`, `sessionStorage.ts:1416-1428`),
+    /// then treats it as recorded, so handing the whole history over again
+    /// neither rewrites it nor forks the next message off its predecessor.
+    #[test]
+    fn an_empty_uuid_is_recorded_once_like_official() {
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        let root = std::env::temp_dir().join(format!("cometix-empty-uuid-{}", Uuid::new_v4()));
+        let project_dir = root.join("project");
+        fs::create_dir_all(&project_dir).unwrap();
+        let session_id = Uuid::new_v4().to_string();
+        let path = project_dir.join(format!("{session_id}.jsonl"));
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        crate::bootstrap::state::switch_session(session_id.clone(), Some(project_dir));
+        clear_session_metadata();
+        reset_session_file_pointer();
+
+        let mut history = vec![
+            sidechain_user_message("first", "hello"),
+            streamed_sidechain_assistant("", "from the host"),
+        ];
+        record_typed_messages_with_team(&history, None, None).unwrap();
+        history.push(sidechain_user_message("next", "again"));
+        record_typed_messages_with_team(&history, None, None).unwrap();
+        futures::executor::block_on(flush_session_storage()).unwrap();
+        let rows = read_jsonl(&path)
+            .into_iter()
+            .filter(|row| row.get("uuid").is_some())
+            .collect::<Vec<_>>();
+        clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row["uuid"].clone(), row["parentUuid"].clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (json!("first"), Value::Null),
+                (json!(""), json!("first")),
+                (json!("next"), json!("")),
+            ]
+        );
+    }
+
+    /// CC `getProject()` registers the exit cleanup on first use
+    /// (`sessionStorage.ts:443-467`): exit drains the queued writes, then
+    /// re-appends the session metadata after them, with nothing flushed by
+    /// the writer itself.
+    #[test]
+    fn the_exit_cleanup_flushes_then_re_appends_metadata_like_official() {
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        let root = std::env::temp_dir().join(format!("cometix-exit-cleanup-{}", Uuid::new_v4()));
+        let project_dir = root.join("project");
+        fs::create_dir_all(&project_dir).unwrap();
+        let session_id = Uuid::new_v4().to_string();
+        let path = project_dir.join(format!("{session_id}.jsonl"));
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        crate::bootstrap::state::switch_session(session_id.clone(), Some(project_dir));
+        clear_session_metadata();
+        reset_session_file_pointer();
+        restore_session_metadata(&SessionMetadataCache {
+            session_id: session_id.clone(),
+            custom_title: Some("Kept title".to_string()),
+            ..SessionMetadataCache::default()
+        });
+
+        record_typed_messages_with_team(&[sidechain_user_message("queued", "hello")], None, None)
+            .unwrap();
+        futures::executor::block_on(crate::utils::cleanup_registry::run_cleanup_functions());
+        let entries = read_jsonl(&path);
+        clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = fs::remove_dir_all(&root);
+
+        let user = entries
+            .iter()
+            .position(|entry| entry["uuid"] == "queued")
+            .expect("the queued message is drained");
+        let last_title = entries
+            .iter()
+            .rposition(|entry| entry["type"] == "custom-title")
+            .expect("the title is re-appended");
+        assert!(last_title > user, "{entries:?}");
+        assert_eq!(entries[last_title]["customTitle"], "Kept title");
+    }
+
+    /// CC `adoptResumedSessionFile` (`sessionStorage.ts:1530-1534`) points
+    /// the writer at the resumed file and re-appends the session metadata; it
+    /// sets no parent. The new message's parent comes
+    /// from the recorded prefix its caller hands over with it (the REPL's
+    /// `useLogMessages` passes the whole conversation, resumed part included).
     #[test]
     fn adopted_resume_records_new_messages_on_the_existing_parent_chain() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
@@ -7844,18 +7847,25 @@ mod tests {
             ..SessionMetadataCache::default()
         });
         adopt_resumed_session_file().unwrap();
-        record_typed_messages(&[crate::types::message::Message::Assistant(
-            crate::types::message::AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::AssistantContent::Text(
-                    "continued".to_string(),
-                )],
-                model: Some("claude-test".to_string()),
-                stop_reason: Some(crate::types::message::StopReason::EndTurn),
-                usage: None,
-            },
-        )])
+        record_typed_messages_with_team(
+            &[
+                sidechain_user_message("existing-root", "existing"),
+                crate::types::message::Message::Assistant(
+                    crate::types::message::AssistantMessage {
+                        uuid: uuid::Uuid::new_v4().to_string(),
+                        timestamp: chrono::Utc::now(),
+                        content: vec![crate::types::message::AssistantContent::Text(
+                            "continued".to_string(),
+                        )],
+                        model: Some("claude-test".to_string()),
+                        stop_reason: Some(crate::types::message::StopReason::EndTurn),
+                        usage: None,
+                    },
+                ),
+            ],
+            None,
+            None,
+        )
         .unwrap();
         futures::executor::block_on(flush_session_storage()).unwrap();
 
@@ -8793,9 +8803,9 @@ mod tests {
     /// After a print resume (`switchSession` + `resetSessionFilePointer`, no
     /// file adoption), CC's `recordTranscript(messages)` (`QueryEngine.ts:451`)
     /// parents the first new row on the last loaded row already in the file
-    /// (`sessionStorage.ts:1416-1428`). The print QueryEngine records only the
-    /// new slice from the cursor, so the cursor is pointed there first; left
-    /// at the reset, the slice would start a fresh chain.
+    /// (`sessionStorage.ts:1416-1428`): the whole history is handed over and
+    /// the recorded prefix moves the starting parent. Handed only the new
+    /// message, the same write starts a fresh chain.
     #[test]
     fn resumed_history_records_on_the_existing_chain_like_official_record_transcript() {
         let _env_lock = TEST_ENV_LOCK
@@ -8829,24 +8839,29 @@ mod tests {
                 ),
             ],
         );
-        let loaded_entries = crate::utils::json::parse_jsonl(&fs::read(&path).unwrap());
-        let record = |seed_cursor: bool| {
+        let loaded = [
+            sidechain_user_message("old-user", "before"),
+            streamed_sidechain_assistant("old-assistant", "ok"),
+        ];
+        let record = |whole_history: bool| {
             crate::bootstrap::state::switch_session(&id, path.parent().map(Path::to_path_buf));
             clear_session_metadata();
             clear_session_messages_cache();
             reset_session_file_pointer();
-            if seed_cursor {
-                set_transcript_cursor_after_recorded_prefix(&loaded_entries);
-            }
             let new = sidechain_user_message(
-                if seed_cursor {
-                    "new-seeded"
+                if whole_history {
+                    "new-after-history"
                 } else {
-                    "new-unseeded"
+                    "new-alone"
                 },
                 "after",
             );
-            record_typed_messages(std::slice::from_ref(&new)).unwrap();
+            let history = if whole_history {
+                &loaded[..]
+            } else {
+                &loaded[..0]
+            };
+            record_typed_messages_with_team(history.iter().chain([&new]), None, None).unwrap();
             futures::executor::block_on(flush_session_storage()).unwrap();
         };
         record(true);
@@ -8865,8 +8880,8 @@ mod tests {
             rows.iter().filter(|row| row["uuid"] == "old-user").count(),
             1
         );
-        assert_eq!(parent_of("new-seeded"), Some(json!("old-assistant")));
-        assert_eq!(parent_of("new-unseeded"), Some(Value::Null));
+        assert_eq!(parent_of("new-after-history"), Some(json!("old-assistant")));
+        assert_eq!(parent_of("new-alone"), Some(Value::Null));
     }
 
     /// CC `sessionIdExists` (`sessionStorage.ts:401-411`) stats the file under
@@ -9123,9 +9138,8 @@ mod tests {
     /// single global park slot (the main session's
     /// the historical main-session deferred slot, which assumed exactly
     /// one conversation) would let agent B's record flush agent A's early, with
-    /// the pre-delta usage this fix exists to remove, and through
-    /// `record_typed_message` — i.e. into the MAIN session file rather than
-    /// A's. One recorder per run makes that unrepresentable; this drives two
+    /// the pre-delta usage this fix exists to remove, and through the main
+    /// session's writer — i.e. into the MAIN session file rather than A's. One recorder per run makes that unrepresentable; this drives two
     /// interleaved runs to prove it.
     #[test]
     fn interleaved_agent_recorders_do_not_disturb_each_other() {
@@ -12125,7 +12139,7 @@ mod tests {
         ] {
             assert_eq!(entry["message"]["usage"][field], 0, "{field}");
         }
-        record_typed_messages(&typed).unwrap();
+        record_typed_messages_with_team(&typed, None, None).unwrap();
         match futures::executor::block_on(futures::future::select(
             Box::pin(flush_session_storage()),
             Box::pin(futures_timer::Delay::new(std::time::Duration::from_secs(

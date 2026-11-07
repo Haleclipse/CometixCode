@@ -1592,6 +1592,22 @@ pub(crate) fn validate_session_id_option(config: &crate::cli::CliConfig) -> Resu
     Ok(())
 }
 
+/// Maps to: CC `resetCursor()` (`main.tsx:6555-6562`): show the cursor on
+/// stderr when it is a TTY, else on stdout when that is.
+pub(crate) fn reset_cursor() {
+    use std::io::{IsTerminal, Write};
+    let show = utils::graceful_shutdown::SHOW_CURSOR.as_bytes();
+    let _ = if std::io::stderr().is_terminal() {
+        let mut stderr = std::io::stderr().lock();
+        stderr.write_all(show).and_then(|()| stderr.flush())
+    } else if std::io::stdout().is_terminal() {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(show).and_then(|()| stdout.flush())
+    } else {
+        Ok(())
+    };
+}
+
 pub fn run(config: crate::cli::CliConfig) {
     let argv = config.argv.clone();
     utils::tls_provider::install_crypto_provider();
@@ -1603,6 +1619,22 @@ pub fn run(config: crate::cli::CliConfig) {
         config.debug_filter.as_deref(),
     );
     utils::debug::announce_debug_startup_if_enabled();
+    // CC `main.tsx:883-886`.
+    utils::process_signals::on_exit(reset_cursor);
+    // CC `main.tsx:887-895`: SIGINT outside print mode is `process.exit(0)`:
+    // the terminal resets Ink's exit hook writes, then the `'exit'`
+    // listeners, with no cleanup registry. Registered before `init()`'s
+    // graceful-shutdown listener, so that one never runs for SIGINT here.
+    utils::process_signals::on(utils::process_signals::Signal::Int, || {
+        if std::env::args().any(|arg| arg == "-p" || arg == "--print") {
+            return;
+        }
+        use std::io::IsTerminal;
+        if std::io::stdout().is_terminal() {
+            let _ = utils::graceful_shutdown::reset_terminal_modes();
+        }
+        utils::graceful_shutdown::force_exit(0);
+    });
     // Maps to CC `main.tsx:1-25`: launch both macOS keychain reads before
     // the remaining startup work so they run in parallel, then join before
     // settings/auth initialization below. This must never run from TUI update.
@@ -1619,6 +1651,9 @@ pub fn run(config: crate::cli::CliConfig) {
     // Maps to CC `entrypoints/init.ts:79`, before any TLS connection, then
     // `:136-150`: load the mTLS configuration and the proxy agents.
     utils::ca_certs_config::apply_extra_ca_certs_from_config();
+    // Maps to CC `entrypoints/init.ts:86-87`: "Make sure things get flushed
+    // on exit".
+    utils::graceful_shutdown::setup_graceful_shutdown();
     // Node writes every `process.env` assignment to the real environment; the
     // carrier does it this once, before the runtime and the background workers.
     utils::process_env::publish_startup_environment();
@@ -1628,6 +1663,7 @@ pub fn run(config: crate::cli::CliConfig) {
     // `SHELL` write lands in the carrier after the startup publication above,
     // which every spawn applies.
     utils::windows_paths::set_shell_if_windows();
+    utils::swarm::team_helpers::register_session_teams_cleanup();
     // CC `tools.ts:150-155` requires PowerShellTool lazily, at the first
     // `getTools()` (`main.tsx:2755`): after `init()` applied the safe settings
     // env and before the full apply. Its module-level
@@ -1874,6 +1910,17 @@ pub fn run(config: crate::cli::CliConfig) {
         setup_started.elapsed().as_millis()
     ));
 
+    // CC `useCostSummary()` (`costHook.ts:6-22`, mounted at `REPL.tsx:5101`):
+    // an `'exit'` listener that saves the session costs, so every exit saves
+    // them — a signal shutdown's included. Its cost summary for accounts with
+    // console billing access is not printed (no Rust exit prints it).
+    utils::process_signals::on_exit(|| {
+        if let Err(error) = crate::cost_tracker::save_current_session_costs() {
+            utils::debug::log_for_debugging(&format!(
+                "Failed to save current session costs during shutdown: {error}"
+            ));
+        }
+    });
     let exit_code = Arc::new(AtomicI32::new(0));
     let mount = || {
         element! {
@@ -1984,25 +2031,21 @@ pub fn run(config: crate::cli::CliConfig) {
                     stats_for_callback.lock().unwrap().record(&event);
                 })
                 .await;
-            if let Err(error) = crate::cost_tracker::save_current_session_costs() {
-                utils::debug::log_for_debugging(&format!(
-                    "Failed to save current session costs during shutdown: {error}"
-                ));
-            }
-            if let Err(error) = utils::session_storage::flush_session_storage().await {
-                utils::debug::log_for_debugging(&format!(
-                    "Failed to flush session storage during shutdown: {error}"
-                ));
-            }
-            if let Err(error) = utils::session_storage::re_append_session_metadata() {
-                utils::debug::log_for_debugging(&format!(
-                    "Failed to re-append session metadata during shutdown: {error}"
-                ));
-            }
-            utils::swarm::team_helpers::cleanup_session_teams().await;
+            // The session costs are saved by the `'exit'` listener registered
+            // before the render loop; the transcript flush, the metadata
+            // re-append and the session teams' cleanup run in the cleanup
+            // registry (sessionStorage.ts:443-467, entrypoints/init.ts:191-200).
             result
         });
         utils::asciicast::dispose_asciicast_recorder();
+        if render_result.is_err() {
+            // The panic below ends the process (release builds abort) past the
+            // process entry's exit run, so that run happens here — unless a
+            // shutdown in progress is the one to exit.
+            utils::graceful_shutdown::wait_if_shutting_down();
+            utils::cleanup_registry::run_cleanup_functions_sync();
+            utils::process_signals::emit_exit();
+        }
         render_result.unwrap();
         let requested_exit_code = exit_code.load(Ordering::SeqCst);
         if requested_exit_code != 0 {
@@ -2030,25 +2073,21 @@ pub fn run(config: crate::cli::CliConfig) {
                 .ignore_ctrl_c()
                 .stdout(utils::asciicast::RecordingStdout(std::io::stdout()))
                 .await;
-            if let Err(error) = crate::cost_tracker::save_current_session_costs() {
-                utils::debug::log_for_debugging(&format!(
-                    "Failed to save current session costs during shutdown: {error}"
-                ));
-            }
-            if let Err(error) = utils::session_storage::flush_session_storage().await {
-                utils::debug::log_for_debugging(&format!(
-                    "Failed to flush session storage during shutdown: {error}"
-                ));
-            }
-            if let Err(error) = utils::session_storage::re_append_session_metadata() {
-                utils::debug::log_for_debugging(&format!(
-                    "Failed to re-append session metadata during shutdown: {error}"
-                ));
-            }
-            utils::swarm::team_helpers::cleanup_session_teams().await;
+            // The session costs are saved by the `'exit'` listener registered
+            // before the render loop; the transcript flush, the metadata
+            // re-append and the session teams' cleanup run in the cleanup
+            // registry (sessionStorage.ts:443-467, entrypoints/init.ts:191-200).
             result
         });
         utils::asciicast::dispose_asciicast_recorder();
+        if render_result.is_err() {
+            // The panic below ends the process (release builds abort) past the
+            // process entry's exit run, so that run happens here — unless a
+            // shutdown in progress is the one to exit.
+            utils::graceful_shutdown::wait_if_shutting_down();
+            utils::cleanup_registry::run_cleanup_functions_sync();
+            utils::process_signals::emit_exit();
+        }
         render_result.unwrap();
         let requested_exit_code = exit_code.load(Ordering::SeqCst);
         if requested_exit_code != 0 {
