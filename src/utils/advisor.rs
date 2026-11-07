@@ -72,6 +72,20 @@ pub fn get_initial_advisor_setting() -> Option<String> {
         .flatten()
 }
 
+/// Maps to CC `getAdvisorUsage(usage)` (`utils/advisor.ts:115-128`): the
+/// `advisor_message` entries of `usage.iterations`, each a usage with its
+/// model. The Rust usage carries `iterations` as a count, not CC's array of
+/// iterations (`BILLING_CHAIN_CENSUS` §4), so there are none to read: the
+/// advisor's tokens go uncosted until that carrier lands.
+pub fn get_advisor_usage(
+    _usage: &crate::entrypoints::sdk::sdk_utility_types::NonNullableUsage,
+) -> Vec<(
+    String,
+    crate::entrypoints::sdk::sdk_utility_types::NonNullableUsage,
+)> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

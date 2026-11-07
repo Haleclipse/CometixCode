@@ -18,6 +18,7 @@ pub mod components;
 pub mod constants;
 pub mod context;
 pub mod coordinator;
+pub mod cost_hook;
 pub mod cost_tracker;
 pub mod dialog_launchers;
 pub mod entrypoints;

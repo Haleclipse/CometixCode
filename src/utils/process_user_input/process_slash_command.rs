@@ -819,53 +819,6 @@ pub(crate) fn open_local_command_ui(
     }
 }
 
-fn format_cost_summary() -> String {
-    // Maps to CC `cost-tracker.ts::formatTotalCost`; unlike the old preview,
-    // every value comes from the live/restored process cost state.
-    let cost = crate::cost_tracker::get_total_cost();
-    let cost = if cost > 0.5 {
-        format!("${cost:.2}")
-    } else {
-        format!("${cost:.4}")
-    };
-    let input = crate::cost_tracker::get_total_input_tokens();
-    let output = crate::cost_tracker::get_total_output_tokens();
-    let model_usage = crate::cost_tracker::get_model_usage();
-    let cache_read = model_usage
-        .values()
-        .map(|usage| usage.cache_read_input_tokens)
-        .sum::<u64>();
-    let cache_write = model_usage
-        .values()
-        .map(|usage| usage.cache_creation_input_tokens)
-        .sum::<u64>();
-    let lines_added = crate::cost_tracker::get_total_lines_added();
-    let lines_removed = crate::cost_tracker::get_total_lines_removed();
-
-    [
-        format!("Total cost:            {cost}"),
-        format!(
-            "Total duration (API):  {}",
-            crate::utils::format::format_duration(
-                crate::cost_tracker::get_total_api_duration()
-            )
-        ),
-        format!(
-            "Total duration (wall): {}",
-            crate::utils::format::format_duration(crate::cost_tracker::get_total_duration())
-        ),
-        format!(
-            "Total code changes:    {lines_added} {} added, {lines_removed} {} removed",
-            if lines_added == 1 { "line" } else { "lines" },
-            if lines_removed == 1 { "line" } else { "lines" },
-        ),
-        format!(
-            "Usage:                 {input} input, {output} output, {cache_read} cache read, {cache_write} cache write"
-        ),
-    ]
-    .join("\n")
-}
-
 fn invocation(command: &Command, args: &str) -> SlashCommandInvocation {
     SlashCommandInvocation::new(commands::get_command_name(command), args)
 }
@@ -1051,18 +1004,6 @@ pub(crate) fn call_version(
     local_text_command_messages(
         local_command_input_row(command, args, uuid),
         Ok(product::VERSION.to_string()),
-    )
-}
-
-pub(crate) fn call_cost(
-    command: &Command,
-    args: &str,
-    uuid: Option<String>,
-    _context: &crate::tool::ToolUseContext,
-) -> ProcessUserInputBaseResult {
-    local_text_command_messages(
-        local_command_input_row(command, args, uuid),
-        Ok(format_cost_summary()),
     )
 }
 
@@ -2287,8 +2228,12 @@ mod tests {
         );
     }
 
+    /// CC `commands/cost/cost.ts:23`: anyone who is not a Claude.ai
+    /// subscriber — logged out here, as the harness's mock identity is one —
+    /// gets `formatTotalCost()`.
     #[test]
     fn process_slash_command_cost_reads_live_cost_tracker_state() {
+        let (_logged_out, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
         crate::cost_tracker::reset_cost_state();
         crate::bootstrap::state::add_to_total_cost_state(
             1.25,
@@ -2308,6 +2253,31 @@ mod tests {
         assert!(local_output(&result).contains("Total duration (API):  4s"));
         assert!(local_output(&result).contains("7 input, 3 output"));
         crate::cost_tracker::reset_cost_state();
+    }
+
+    /// CC `commands/cost/cost.ts:6-21`: a Claude.ai subscriber (the harness's
+    /// mock identity) is told the subscription powers the session; an ant
+    /// also sees the cost.
+    #[test]
+    fn process_slash_command_cost_tells_a_subscriber_what_powers_the_session() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        assert!(crate::utils::auth::is_claude_ai_subscriber());
+        let result = process_slash_command("/cost", Some("cmd-1".to_string()), get_commands());
+
+        let subscription =
+            "You are currently using your subscription to power your Claude Code usage";
+        if crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::Commands,
+        ) {
+            assert!(local_output(&result).contains(&format!(
+                "{subscription}\n\n[ANT-ONLY] Showing cost anyway:\n "
+            )));
+        } else {
+            assert_eq!(
+                local_output(&result),
+                format!("<local-command-stdout>{subscription}</local-command-stdout>")
+            );
+        }
     }
 
     #[test]

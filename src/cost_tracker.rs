@@ -2,12 +2,8 @@
 //!
 //! The totals themselves live in `bootstrap/state.rs`, as CC's live in
 //! `bootstrap/state.ts`; this module re-exports the getters CC re-exports
-//! (`:49-69`) and owns the session cost save and restore.
-//!
-//! Not yet ported: `formatCost`/`formatModelUsage`/`formatTotalCost`
-//! (`:177-248`, still in `process_slash_command.rs`), `addToTotalModelUsage`
-//! and `addToTotalSessionCost` (`:250-323`) — the billing chain's second batch
-//! (`docs/BILLING_CHAIN_CENSUS.md`).
+//! (`:49-69`) and owns the session cost save and restore, the cost display,
+//! and the accumulation of a response's cost and usage.
 
 pub use crate::bootstrap::state::{
     add_to_total_lines_changed, get_model_usage, get_total_api_duration,
@@ -19,6 +15,7 @@ pub use crate::bootstrap::state::{
 };
 
 use crate::entrypoints::sdk::core_schemas::ModelUsage;
+use crate::entrypoints::sdk::sdk_utility_types::NonNullableUsage;
 
 /// Maps to: CC `cost-tracker.ts:71-80` `StoredCostState`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -152,6 +149,174 @@ pub fn save_current_session_costs() -> anyhow::Result<()> {
     })
 }
 
+/// Maps to: CC `cost-tracker.ts:177-179` `formatCost` (its default
+/// `maxDecimalPlaces` is 4): two places above half a dollar, otherwise up to
+/// `max_decimal_places`, as JS `toFixed` writes them.
+pub fn format_cost(cost: f64, max_decimal_places: u8) -> String {
+    let mut buffer = ryu_js::Buffer::new();
+    let digits = if cost > 0.5 {
+        buffer.format_to_fixed(round(cost, 100.0), 2)
+    } else {
+        buffer.format_to_fixed(cost, max_decimal_places)
+    };
+    format!("${digits}")
+}
+
+/// Maps to: CC `cost-tracker.ts:181-226` `formatModelUsage`: each model's
+/// usage summed by its canonical short name, in first-use order.
+fn format_model_usage() -> String {
+    let model_usage_map = get_model_usage();
+    if model_usage_map.is_empty() {
+        return "Usage:                 0 input, 0 output, 0 cache read, 0 cache write".to_string();
+    }
+
+    // Accumulate usage by short name.
+    let mut usage_by_short_name = indexmap::IndexMap::<String, ModelUsage>::new();
+    for (model, usage) in model_usage_map {
+        let short_name = crate::utils::model::model::get_canonical_name(&model);
+        let accumulated = usage_by_short_name.entry(short_name).or_default();
+        accumulated.input_tokens += usage.input_tokens;
+        accumulated.output_tokens += usage.output_tokens;
+        accumulated.cache_read_input_tokens += usage.cache_read_input_tokens;
+        accumulated.cache_creation_input_tokens += usage.cache_creation_input_tokens;
+        accumulated.web_search_requests += usage.web_search_requests;
+        accumulated.cost_usd += usage.cost_usd;
+    }
+
+    let format_number = crate::utils::format::format_number;
+    let mut result = "Usage by model:".to_string();
+    for (short_name, usage) in usage_by_short_name {
+        let web_search = if usage.web_search_requests > 0 {
+            format!(", {} web search", format_number(usage.web_search_requests))
+        } else {
+            String::new()
+        };
+        let usage_string = format!(
+            "  {} input, {} output, {} cache read, {} cache write{web_search} ({})",
+            format_number(usage.input_tokens),
+            format_number(usage.output_tokens),
+            format_number(usage.cache_read_input_tokens),
+            format_number(usage.cache_creation_input_tokens),
+            format_cost(usage.cost_usd, 4),
+        );
+        // `${shortName}:`.padStart(21)
+        result.push('\n');
+        result.push_str(&format!("{:>21}", format!("{short_name}:")));
+        result.push_str(&usage_string);
+    }
+    result
+}
+
+/// Maps to: CC `cost-tracker.ts:228-244` `formatTotalCost`: the session's
+/// cost, API and wall durations, code changes and model usage, dimmed.
+pub fn format_total_cost() -> String {
+    let unknown_models = if has_unknown_model_cost() {
+        " (costs may be inaccurate due to usage of unknown models)"
+    } else {
+        ""
+    };
+    let cost_display = format!("{}{unknown_models}", format_cost(get_total_cost(), 4));
+    let model_usage_display = format_model_usage();
+    let lines = |count: u64| if count == 1 { "line" } else { "lines" };
+    let added = get_total_lines_added();
+    let removed = get_total_lines_removed();
+    chalk::Chalk::new().dim().apply(&format!(
+        "Total cost:            {cost_display}\n\
+         Total duration (API):  {}\n\
+         Total duration (wall): {}\n\
+         Total code changes:    {added} {} added, {removed} {} removed\n\
+         {model_usage_display}",
+        crate::utils::format::format_duration(get_total_api_duration()),
+        crate::utils::format::format_duration(get_total_duration()),
+        lines(added),
+        lines(removed),
+    ))
+}
+
+/// Maps to: CC `cost-tracker.ts:246-248` `round`: `Math.round(number *
+/// precision) / precision`. Only costs above half a dollar reach it, and on
+/// non-negative values `f64::round` takes halves up as `Math.round` does.
+fn round(number: f64, precision: f64) -> f64 {
+    (number * precision).round() / precision
+}
+
+/// Maps to: CC `cost-tracker.ts:250-276` `addToTotalModelUsage`, on the cost
+/// state [`add_to_total_session_cost`] holds: the model's stored usage (or a
+/// zero one) plus this usage and cost, with the model's window and default
+/// output cap. Those two are read before the state is taken
+/// (`getContextWindowForModel(model, getSdkBetas())`,
+/// `getModelMaxOutputTokens(model).default`); they read no cost state.
+fn add_to_total_model_usage(
+    state: &crate::bootstrap::state::CostState,
+    cost: f64,
+    usage: &NonNullableUsage,
+    model: &str,
+    context_window: u64,
+    max_output_tokens: u64,
+) -> ModelUsage {
+    let mut model_usage = state.usage_for_model(model).cloned().unwrap_or_default();
+    model_usage.input_tokens = model_usage.input_tokens.saturating_add(usage.input_tokens);
+    model_usage.output_tokens = model_usage
+        .output_tokens
+        .saturating_add(usage.output_tokens);
+    model_usage.cache_read_input_tokens = model_usage
+        .cache_read_input_tokens
+        .saturating_add(usage.cache_read_input_tokens);
+    model_usage.cache_creation_input_tokens = model_usage
+        .cache_creation_input_tokens
+        .saturating_add(usage.cache_creation_input_tokens);
+    model_usage.web_search_requests = model_usage
+        .web_search_requests
+        .saturating_add(usage.server_tool_use.web_search_requests);
+    model_usage.cost_usd += cost;
+    model_usage.context_window = context_window;
+    model_usage.max_output_tokens = max_output_tokens;
+    model_usage
+}
+
+/// Maps to: CC `cost-tracker.ts:278-323` `addToTotalSessionCost`: adds one
+/// response's cost and usage to the session under `model`, then each advisor
+/// iteration's at its own model's prices; returns the cost added in all.
+///
+/// The OTel cost and token counters (`getCostCounter()?.add`,
+/// `getTokenCounter()?.add`) do not exist in the port, which `?.` skips.
+pub fn add_to_total_session_cost(cost: f64, usage: &NonNullableUsage, model: &str) -> f64 {
+    let betas = crate::bootstrap::state::get_sdk_betas().unwrap_or_default();
+    let context_window = u64::try_from(crate::utils::context::get_context_window_for_model(
+        model, &betas,
+    ))
+    .unwrap_or(0);
+    let max_output_tokens =
+        u64::from(crate::utils::context::get_model_max_output_tokens(model).default);
+    crate::bootstrap::state::update_cost_state(|state| {
+        let model_usage =
+            add_to_total_model_usage(state, cost, usage, model, context_window, max_output_tokens);
+        state.add_to_total_cost_state(cost, model_usage, model);
+    });
+
+    let mut total_cost = cost;
+    for (advisor_model, advisor_usage) in crate::utils::advisor::get_advisor_usage(usage) {
+        let advisor_cost =
+            crate::utils::model_cost::calculate_usd_cost(&advisor_model, &advisor_usage);
+        crate::services::analytics::log_event(
+            "tengu_advisor_tool_token_usage",
+            serde_json::json!({
+                "advisor_model": advisor_model,
+                "input_tokens": advisor_usage.input_tokens,
+                "output_tokens": advisor_usage.output_tokens,
+                "cache_read_input_tokens": advisor_usage.cache_read_input_tokens,
+                "cache_creation_input_tokens": advisor_usage.cache_creation_input_tokens,
+                // `Math.round(...)`, a JS integer.
+                "cost_usd_micros": crate::utils::zod::js_number_to_json(
+                    (advisor_cost * 1_000_000.0).round()
+                ),
+            }),
+        );
+        total_cost += add_to_total_session_cost(advisor_cost, &advisor_usage, &advisor_model);
+    }
+    total_cost
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +414,136 @@ mod tests {
         assert_eq!(get_total_lines_removed(), 1);
         // `if (modelUsage)`: without one the existing breakdown stays.
         assert!(get_usage_for_model("m").is_some());
+        reset_cost_state();
+    }
+
+    /// CC `cost-tracker.ts:177-179`/`:246-248`: what `formatCost` writes, as
+    /// computed by CC's own code under Node and Bun (identical).
+    #[test]
+    fn format_cost_matches_official_to_fixed() {
+        for (cost, expected) in [
+            (0.0, "$0.0000"),
+            (0.00006, "$0.0001"),
+            (0.125, "$0.1250"),
+            (0.12345, "$0.1235"),
+            (0.00005, "$0.0001"),
+            (0.5, "$0.5000"),
+            (0.505, "$0.51"),
+            (0.515, "$0.52"),
+            (1.005, "$1.00"),
+            (2.675, "$2.68"),
+            (12.3456, "$12.35"),
+        ] {
+            assert_eq!(format_cost(cost, 4), expected, "{cost}");
+        }
+    }
+
+    /// CC `cost-tracker.ts:181-244`: the summary `/cost` and the exit print,
+    /// with each model's line as CC's code writes it under Node and Bun.
+    #[test]
+    fn total_cost_summary_matches_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let previous_level = chalk::stdout_level();
+        chalk::set_stdout_level(0);
+        reset_cost_state();
+        let usage =
+            |input_tokens, output_tokens, cache_read, cache_creation, web, cost_usd| ModelUsage {
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens: cache_read,
+                cache_creation_input_tokens: cache_creation,
+                web_search_requests: web,
+                cost_usd,
+                context_window: 200_000,
+                max_output_tokens: 32_000,
+            };
+        crate::bootstrap::state::add_to_total_cost_state(
+            0.0371,
+            usage(12_345, 2, 1_500, 0, 0, 0.0371),
+            "claude-sonnet-4-6",
+        );
+        crate::bootstrap::state::add_to_total_cost_state(
+            0.6,
+            usage(900, 1_000, 0, 4, 3, 0.6),
+            "claude-haiku-4-5",
+        );
+        crate::bootstrap::state::add_to_total_duration_state(4_200, 4_000);
+        add_to_total_lines_changed(1, 2);
+
+        let summary = format_total_cost();
+
+        let lines = summary.lines().collect::<Vec<_>>();
+        assert_eq!(lines[0], "Total cost:            $0.64");
+        assert_eq!(lines[1], "Total duration (API):  4s");
+        assert!(lines[2].starts_with("Total duration (wall): "));
+        assert_eq!(
+            lines[3],
+            "Total code changes:    1 line added, 2 lines removed"
+        );
+        assert_eq!(
+            lines[4..].join("\n"),
+            "Usage by model:\n   claude-sonnet-4-6:  12.3k input, 2 output, 1.5k cache read, 0 cache write ($0.0371)\n    claude-haiku-4-5:  900 input, 1.0k output, 0 cache read, 4 cache write, 3 web search ($0.60)"
+        );
+
+        set_has_unknown_model_cost();
+        assert_eq!(
+            format_total_cost().lines().next(),
+            Some(
+                "Total cost:            $0.64 (costs may be inaccurate due to usage of unknown models)"
+            )
+        );
+        reset_cost_state();
+        assert!(
+            format_total_cost()
+                .ends_with("Usage:                 0 input, 0 output, 0 cache read, 0 cache write")
+        );
+        chalk::set_stdout_level(previous_level);
+    }
+
+    /// CC `cost-tracker.ts:250-323`: each response's usage and cost are added
+    /// to its model's entry, which takes the model's window and default output
+    /// cap; the session total grows by the cost, which is returned.
+    #[test]
+    fn session_cost_accumulates_per_model_like_official() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        reset_cost_state();
+        let usage = NonNullableUsage {
+            input_tokens: 10,
+            output_tokens: 2,
+            ..NonNullableUsage::default()
+        };
+        // What CC reports for this reply (`total_cost_usd` of a `-p` run).
+        let cost = crate::utils::model_cost::calculate_usd_cost("claude-sonnet-4-6", &usage);
+        assert_eq!(
+            crate::utils::zod::javascript_number_to_string(cost),
+            "0.00006"
+        );
+
+        assert_eq!(
+            add_to_total_session_cost(cost, &usage, "claude-sonnet-4-6"),
+            cost
+        );
+        add_to_total_session_cost(cost, &usage, "claude-sonnet-4-6");
+
+        let stored = get_usage_for_model("claude-sonnet-4-6").unwrap();
+        assert_eq!(
+            (
+                stored.input_tokens,
+                stored.output_tokens,
+                stored.context_window,
+                stored.max_output_tokens
+            ),
+            (20, 4, 200_000, 32_000)
+        );
+        assert_eq!(
+            crate::utils::zod::javascript_number_to_string(stored.cost_usd),
+            "0.00012"
+        );
+        assert_eq!(get_total_cost(), stored.cost_usd);
+        assert_eq!(
+            (get_total_input_tokens(), get_total_output_tokens()),
+            (20, 4)
+        );
         reset_cost_state();
     }
 

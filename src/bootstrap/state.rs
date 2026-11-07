@@ -706,6 +706,39 @@ fn write_cost_state<T>(write: impl FnOnce(&mut CostState) -> T) -> T {
     )
 }
 
+impl CostState {
+    /// `getUsageForModel` on the state already held.
+    pub(crate) fn usage_for_model(
+        &self,
+        model: &str,
+    ) -> Option<&crate::entrypoints::sdk::core_schemas::ModelUsage> {
+        self.model_usage.get(model)
+    }
+
+    /// `addToTotalCostState` on the state already held.
+    pub(crate) fn add_to_total_cost_state(
+        &mut self,
+        cost: f64,
+        model_usage: crate::entrypoints::sdk::core_schemas::ModelUsage,
+        model: &str,
+    ) {
+        self.model_usage.insert(model.to_string(), model_usage);
+        self.total_cost_usd += cost;
+    }
+}
+
+/// One write over the cost state, for `addToTotalSessionCost`: CC reads a
+/// model's usage, adds to it and stores it (`cost-tracker.ts:255-284`)
+/// without yielding to the event loop, so nothing lands in between; the Rust
+/// callers run on several query threads at once.
+///
+/// The closure runs under the write lock, which is not reentrant: it must not
+/// call the cost getters (or anything that reads them) or the config, which a
+/// cost save reads the totals under.
+pub(crate) fn update_cost_state<T>(update: impl FnOnce(&mut CostState) -> T) -> T {
+    write_cost_state(update)
+}
+
 /// Maps to: CC `bootstrap/state.ts:543-549` `addToTotalDurationState`.
 pub fn add_to_total_duration_state(duration: u64, duration_without_retries: u64) {
     write_cost_state(|state| {
@@ -722,10 +755,7 @@ pub fn add_to_total_cost_state(
     model_usage: crate::entrypoints::sdk::core_schemas::ModelUsage,
     model: &str,
 ) {
-    write_cost_state(|state| {
-        state.model_usage.insert(model.to_string(), model_usage);
-        state.total_cost_usd += cost;
-    });
+    write_cost_state(|state| state.add_to_total_cost_state(cost, model_usage, model));
 }
 
 /// Maps to: CC `bootstrap/state.ts:566-568` `getTotalCostUSD`.
@@ -826,11 +856,12 @@ pub fn get_model_usage()
 
 /// Maps to: CC `bootstrap/state.ts:830-832` `getUsageForModel`. A copy: CC
 /// hands out the stored object, which `addToTotalModelUsage` mutates before
-/// `addToTotalCostState` stores it again.
+/// `addToTotalCostState` stores it again — that pair runs through
+/// [`update_cost_state`].
 pub fn get_usage_for_model(
     model: &str,
 ) -> Option<crate::entrypoints::sdk::core_schemas::ModelUsage> {
-    read_cost_state(|state| state.model_usage.get(model).cloned())
+    read_cost_state(|state| state.usage_for_model(model).cloned())
 }
 
 /// Maps to: CC `bootstrap/state.ts:856-858` `getSdkBetas`.

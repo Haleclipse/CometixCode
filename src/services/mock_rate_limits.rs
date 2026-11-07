@@ -73,7 +73,6 @@ struct MockState {
     enabled: bool,
     headerless_429_message: Option<String>,
     subscription_type: Option<String>,
-    billing_access_override: Option<bool>,
     fast_mode_duration_ms: Option<i64>,
     fast_mode_expires_at_ms: Option<i64>,
     exceeded_limits: Vec<ExceededLimit>,
@@ -321,13 +320,11 @@ pub fn set_mock_rate_limit_scenario(scenario: MockScenario) {
         Vec::new()
     };
     let subscription_type = state.subscription_type.take();
-    let billing_access_override = state.billing_access_override;
     let fast_mode_duration_ms = state.fast_mode_duration_ms;
     let fast_mode_expires_at_ms = state.fast_mode_expires_at_ms;
     *state = MockState {
         enabled: true,
         subscription_type,
-        billing_access_override,
         fast_mode_duration_ms,
         fast_mode_expires_at_ms,
         exceeded_limits: preserved_exceeded,
@@ -563,23 +560,17 @@ pub fn should_use_mock_subscription() -> bool {
     state.enabled && state.subscription_type.is_some()
 }
 
+/// Maps to: CC `services/mockRateLimits.ts:833-840` `setMockBillingAccess`;
+/// the override itself lives in `utils/billing.ts`.
 pub fn set_mock_billing_access(value: Option<bool>) {
     if !internal_mock_capability() {
         return;
     }
-    let mut state = MOCK_STATE.lock().expect("mock limits lock poisoned");
-    state.enabled = true;
-    state.billing_access_override = value;
-}
-
-pub fn mock_billing_access_override() -> Option<bool> {
-    if !internal_mock_capability() {
-        return None;
-    }
     MOCK_STATE
         .lock()
         .expect("mock limits lock poisoned")
-        .billing_access_override
+        .enabled = true;
+    crate::utils::billing::set_mock_billing_access_override(value);
 }
 
 pub fn is_mock_fast_mode_rate_limit_scenario() -> bool {
@@ -602,7 +593,9 @@ pub fn check_mock_fast_mode_rate_limit(is_fast_mode_active: bool) -> Option<Mock
         .fast_mode_expires_at_ms
         .is_some_and(|expiry| now >= expiry)
     {
+        // `clearMockHeaders()` (`mockRateLimits.ts:864`, `:678-686`).
         *state = MockState::default();
+        crate::utils::billing::set_mock_billing_access_override(None);
         return None;
     }
     let expiry = *state
@@ -711,15 +704,18 @@ pub fn get_mock_status() -> String {
     lines.join("\n")
 }
 
+/// Maps to: CC `services/mockRateLimits.ts:678-686` `clearMockHeaders`.
 pub fn clear_mock_headers() {
     if internal_mock_capability() {
         *MOCK_STATE.lock().expect("mock limits lock poisoned") = MockState::default();
+        crate::utils::billing::set_mock_billing_access_override(None);
     }
 }
 
 #[cfg(test)]
 pub fn reset_for_test() {
     *MOCK_STATE.lock().expect("mock limits lock poisoned") = MockState::default();
+    crate::utils::billing::set_mock_billing_access_override(None);
 }
 
 #[cfg(test)]
@@ -744,6 +740,35 @@ mod tests {
         } else {
             assert!(get_mock_headers().is_none());
             assert!(!should_process_mock_limits());
+        }
+        reset_for_test();
+    }
+
+    /// CC `mockRateLimits.ts:833-840` and `:678-686`: the billing override
+    /// lives in `utils/billing.ts`; `setMockBillingAccess` (ant-only) sets it
+    /// and `clearMockHeaders` — `/mock-limits clear` and an expired fast-mode
+    /// limit (`:864`) — clears it.
+    #[test]
+    fn mock_billing_access_is_set_and_cleared_through_billing_like_official() {
+        let (_logged_out, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        reset_for_test();
+        set_mock_billing_access(Some(true));
+        assert_eq!(
+            crate::utils::billing::has_claude_ai_billing_access(),
+            internal_mock_capability()
+        );
+        clear_mock_headers();
+        assert!(!crate::utils::billing::has_claude_ai_billing_access());
+
+        if internal_mock_capability() {
+            set_mock_billing_access(Some(true));
+            {
+                let mut state = MOCK_STATE.lock().unwrap();
+                state.fast_mode_duration_ms = Some(1);
+                state.fast_mode_expires_at_ms = Some(0);
+            }
+            assert!(check_mock_fast_mode_rate_limit(true).is_none());
+            assert!(!crate::utils::billing::has_claude_ai_billing_access());
         }
         reset_for_test();
     }

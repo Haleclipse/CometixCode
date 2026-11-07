@@ -22,6 +22,7 @@ pub mod color;
 pub mod compact;
 pub mod context;
 pub mod copy;
+pub mod cost;
 pub mod diff;
 pub mod doctor;
 pub mod effort;
@@ -577,10 +578,6 @@ fn fast_hidden() -> bool {
     !fast_enabled()
 }
 
-fn cost_hidden() -> bool {
-    !is_internal_build() && is_claude_ai_subscriber()
-}
-
 fn terminal_setup_hidden() -> bool {
     crate::commands::terminal_setup::terminal_setup_command_is_hidden_for(
         crate::utils::env::get().terminal.as_deref(),
@@ -702,10 +699,7 @@ fn commands() -> Vec<Command> {
             .hidden_when(is_interactive)
             .supports_non_interactive()
             .executable(execution::call_context_noninteractive),
-        Command::local("cost", "Show the total cost and duration of the current session")
-            .hidden_when(cost_hidden)
-            .supports_non_interactive()
-            .executable(execution::call_cost),
+        cost::command(),
         Command::local_ui(diff::NAME, diff::DESCRIPTION).executable(execution::call_diff),
         Command::local_ui(
             "doctor",

@@ -28,15 +28,8 @@ impl RateLimitUiContext {
     pub fn from_global_config(config: &crate::utils::config::GlobalConfig) -> Self {
         let subscription_type = crate::utils::auth::get_subscription_type();
         let account = config.oauth_account.as_ref();
-        let org_role = account.and_then(|account| account.organization_role.as_deref());
-        let has_billing_access = crate::services::mock_rate_limits::mock_billing_access_override()
-            .unwrap_or_else(|| match subscription_type.as_deref() {
-                Some("max" | "pro") => true,
-                Some("team" | "enterprise") => org_role.is_some_and(|role| {
-                    matches!(role, "admin" | "billing" | "owner" | "primary_owner")
-                }),
-                _ => false,
-            });
+        // CC `rateLimitMessages.ts:91` asks `hasClaudeAiBillingAccess()`.
+        let has_billing_access = crate::utils::billing::has_claude_ai_billing_access();
         let billing_type = account.and_then(|account| account.billing_type.as_deref());
         let overage_provisioning_allowed = subscription_type.is_some()
             && matches!(

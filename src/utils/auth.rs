@@ -985,7 +985,7 @@ pub fn get_anthropic_api_key_with_source(
                 key: if opts.skip_retrieving_key_from_api_key_helper {
                     None
                 } else {
-                    get_api_key_from_api_key_helper(false)
+                    get_api_key_from_api_key_helper_cached()
                 },
                 source: ApiKeySource::ApiKeyHelper,
             };
@@ -1049,12 +1049,16 @@ pub fn get_anthropic_api_key_with_source(
         };
     }
 
+    // CC `auth.ts:320-336`: "use sync cache, never block". The cache may be
+    // cold; the source still wins over the keychain. Callers that need the
+    // key run the helper first (`services/api/client.rs`,
+    // `hooks/use_api_key_verification.rs`).
     if get_configured_api_key_helper().is_some() {
         return AnthropicApiKeyWithSource {
             key: if opts.skip_retrieving_key_from_api_key_helper {
                 None
             } else {
-                get_api_key_from_api_key_helper(false)
+                get_api_key_from_api_key_helper_cached()
             },
             source: ApiKeySource::ApiKeyHelper,
         };

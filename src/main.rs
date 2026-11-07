@@ -1867,17 +1867,6 @@ pub fn run(config: crate::cli::CliConfig) {
         setup_started.elapsed().as_millis()
     ));
 
-    // CC `useCostSummary()` (`costHook.ts:6-22`, mounted at `REPL.tsx:5101`):
-    // an `'exit'` listener that saves the session costs, so every exit saves
-    // them — a signal shutdown's included. Its cost summary for accounts with
-    // console billing access is not printed (no Rust exit prints it).
-    utils::process_signals::on_exit(|| {
-        if let Err(error) = crate::cost_tracker::save_current_session_costs() {
-            utils::debug::log_for_debugging(&format!(
-                "Failed to save current session costs during shutdown: {error}"
-            ));
-        }
-    });
     let exit_code = Arc::new(AtomicI32::new(0));
     let mount = || {
         element! {
@@ -1988,8 +1977,8 @@ pub fn run(config: crate::cli::CliConfig) {
                     stats_for_callback.lock().unwrap().record(&event);
                 })
                 .await;
-            // The session costs are saved by the `'exit'` listener registered
-            // before the render loop; the transcript flush, the metadata
+            // The session costs are saved by the `'exit'` listener the REPL
+            // registers when it mounts (`cost_hook.rs`); the transcript flush, the metadata
             // re-append and the session teams' cleanup run in the cleanup
             // registry (sessionStorage.ts:443-467, entrypoints/init.ts:191-200).
             result
@@ -2030,8 +2019,8 @@ pub fn run(config: crate::cli::CliConfig) {
                 .ignore_ctrl_c()
                 .stdout(utils::asciicast::RecordingStdout(std::io::stdout()))
                 .await;
-            // The session costs are saved by the `'exit'` listener registered
-            // before the render loop; the transcript flush, the metadata
+            // The session costs are saved by the `'exit'` listener the REPL
+            // registers when it mounts (`cost_hook.rs`); the transcript flush, the metadata
             // re-append and the session teams' cleanup run in the cleanup
             // registry (sessionStorage.ts:443-467, entrypoints/init.ts:191-200).
             result

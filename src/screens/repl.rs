@@ -8953,6 +8953,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             conversation_id: conversation_id.get(),
         });
     }
+    // Maps to: CC `REPL.tsx:5100-5101` "Register cost summary tracker":
+    // `useCostSummary(useFpsMetrics())`.
+    crate::cost_hook::use_cost_summary(&mut hooks);
     // Maps to: CC `REPL.tsx:5107`
     // `useLogMessages(messages, messages.length === initialMessages?.length)` —
     // the single transcript-recording site for the conversation. While the

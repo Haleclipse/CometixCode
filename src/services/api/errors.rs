@@ -1266,14 +1266,11 @@ pub fn get_assistant_message_from_error(error: &ApiErrorInfo, model: &str) -> Ap
 }
 
 /// `getAnthropicApiKeyWithSource().source`, the only part the org-disabled
-/// and x-api-key branches read. CC's default call only reads the apiKeyHelper
-/// cache (`auth.ts:320-336`); the Rust default runs the helper on a cold
-/// cache, so skip the key here — the source is the same either way.
+/// and x-api-key branches read. The default call only reads the apiKeyHelper
+/// cache (`auth.ts:320-336`).
 fn api_key_source() -> crate::utils::auth::ApiKeySource {
     crate::utils::auth::get_anthropic_api_key_with_source(
-        crate::utils::auth::GetAnthropicApiKeyOptions {
-            skip_retrieving_key_from_api_key_helper: true,
-        },
+        crate::utils::auth::GetAnthropicApiKeyOptions::default(),
     )
     .source
 }
