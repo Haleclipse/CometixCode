@@ -659,7 +659,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // CC's engine fields (`QueryEngine.ts:188-189`), fresh for every ask since
     // print builds a new engine per ask (`:1249`).
     let mut permission_denials = Vec::new();
-    let mut total_usage = crate::services::api::claude::EMPTY_USAGE;
+    let mut total_usage = crate::services::api::logging::EMPTY_USAGE;
     // A4: source command loading is awaited; the process executor must stay
     // available for the canonical plugin promises while this sync facade waits.
     let command_cwd = cwd.clone();
@@ -1169,7 +1169,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // one a message or a `message_delta` carried; the turn count starts at 1
     // and adds every user message the query yields; the error watermark
     // scopes `error_during_execution`'s errors to this turn.
-    let mut current_message_usage = crate::services::api::claude::EMPTY_USAGE;
+    let mut current_message_usage = crate::services::api::logging::EMPTY_USAGE;
     let mut turn_count: i64 = 1;
     let mut structured_output_from_tool: Option<serde_json::Value> = None;
     let mut last_stop_reason: Option<String> = None;
@@ -1266,9 +1266,8 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 QueryEvent::Stream(crate::types::message::StreamEvent::ApiEvent {
                     event, ..
                 }) => {
-                    use crate::services::api::claude::{
-                        EMPTY_USAGE, accumulate_usage, update_usage,
-                    };
+                    use crate::services::api::claude::{accumulate_usage, update_usage};
+                    use crate::services::api::logging::EMPTY_USAGE;
                     match event.get("type").and_then(serde_json::Value::as_str) {
                         Some("message_start") => {
                             current_message_usage = update_usage(
@@ -2038,7 +2037,7 @@ struct ResultFrame<'a> {
     started: std::time::Instant,
     num_turns: i64,
     stop_reason: Option<&'a str>,
-    usage: &'a crate::services::api::claude::NonNullableUsage,
+    usage: &'a crate::services::api::logging::NonNullableUsage,
     permission_denials: &'a [serde_json::Value],
     /// `getFastModeState`'s arguments; the state is read as the result is
     /// built.
@@ -2130,7 +2129,7 @@ impl ResultFrame<'_> {
 /// tier or the geo (`claude.ts:2955`, `:2983`). The Rust type carries
 /// `iterations` as a number, not CC's array, so it is always `[]` here.
 pub(crate) fn sdk_usage_value(
-    usage: &crate::services::api::claude::NonNullableUsage,
+    usage: &crate::services::api::logging::NonNullableUsage,
 ) -> serde_json::Value {
     serde_json::json!({
         "input_tokens": usage.input_tokens,
@@ -2152,7 +2151,9 @@ pub(crate) fn sdk_usage_value(
     })
 }
 
-/// CC `getModelUsage()` as a result's `modelUsage`.
+/// CC `getModelUsage()` as a result's `modelUsage`: each model's stored usage,
+/// whose window and output cap were written as it accumulated
+/// (`cost-tracker.ts:273-274`), in the order the models were first used.
 fn model_usage_value() -> serde_json::Value {
     crate::cost_tracker::get_model_usage()
         .into_iter()
@@ -2164,8 +2165,8 @@ fn model_usage_value() -> serde_json::Value {
                 "cacheCreationInputTokens": usage.cache_creation_input_tokens,
                 "webSearchRequests": usage.web_search_requests,
                 "costUSD": crate::utils::zod::js_number_to_json(usage.cost_usd),
-                "contextWindow": crate::utils::context::get_context_window_for_model(&model, &[]),
-                "maxOutputTokens": crate::services::api::claude::get_max_output_tokens_for_model(&model),
+                "contextWindow": usage.context_window,
+                "maxOutputTokens": usage.max_output_tokens,
             });
             (model, value)
         })
@@ -3271,6 +3272,38 @@ mod tests {
                 .additional_working_directories,
             permission.additional_working_directories
         );
+    }
+
+    /// CC `getModelUsage()` (`bootstrap/state.ts:826-828`) as a result's
+    /// `modelUsage`: each model's stored window and output cap, the cost as a
+    /// JS number, the models in the order they were first used.
+    #[test]
+    fn model_usage_reads_the_stored_usage_like_official() {
+        crate::cost_tracker::reset_cost_state();
+        let usage = |cost_usd| crate::entrypoints::sdk::core_schemas::ModelUsage {
+            input_tokens: 1,
+            cost_usd,
+            context_window: 123,
+            max_output_tokens: 456,
+            ..Default::default()
+        };
+        crate::bootstrap::state::add_to_total_cost_state(0.0, usage(0.0), "model-b");
+        crate::bootstrap::state::add_to_total_cost_state(1.5, usage(1.5), "model-a");
+
+        let value = model_usage_value();
+
+        let models = value.as_object().unwrap();
+        assert_eq!(models.keys().collect::<Vec<_>>(), ["model-b", "model-a"]);
+        assert_eq!(
+            (
+                &models["model-b"]["contextWindow"],
+                &models["model-b"]["maxOutputTokens"]
+            ),
+            (&serde_json::json!(123), &serde_json::json!(456))
+        );
+        assert_eq!(models["model-b"]["costUSD"].to_string(), "0");
+        assert_eq!(models["model-a"]["costUSD"].to_string(), "1.5");
+        crate::cost_tracker::reset_cost_state();
     }
 
     /// CC `QueryEngine.ts:274-276`: a model alias is resolved, both the one

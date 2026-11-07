@@ -3756,8 +3756,8 @@ fn resume(
             },
         );
     }
-    if let Some(costs) = target_session_costs.as_ref() {
-        crate::cost_tracker::set_cost_state_for_restore(costs);
+    if let Some(costs) = target_session_costs {
+        crate::bootstrap::state::set_cost_state_for_restore(costs.into());
     }
     Ok(processed)
 }

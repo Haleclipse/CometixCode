@@ -796,7 +796,7 @@ mod tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _env = EnvVarGuard::unset("CLAUDE_CODE_EFFORT_LEVEL");
         let _config = ConfigGuard::new(serde_json::json!({}));
-        crate::cost_tracker::reset_cost_state_for_tests();
+        crate::cost_tracker::reset_cost_state();
         let high = named("high");
         let low = named("low");
         assert!(!should_confirm_effort_cache_break(
@@ -806,7 +806,14 @@ mod tests {
             0,
             true
         ));
-        crate::cost_tracker::add_to_total_tokens(0, 10);
+        crate::bootstrap::state::add_to_total_cost_state(
+            0.0,
+            crate::entrypoints::sdk::core_schemas::ModelUsage {
+                output_tokens: 10,
+                ..Default::default()
+            },
+            "claude-opus-4-6",
+        );
         assert!(!should_confirm_effort_cache_break(
             Some(&low),
             Some(&high),
@@ -857,6 +864,6 @@ mod tests {
             0,
             true
         ));
-        crate::cost_tracker::reset_cost_state_for_tests();
+        crate::cost_tracker::reset_cost_state();
     }
 }

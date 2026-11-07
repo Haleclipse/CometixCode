@@ -11,6 +11,12 @@ pub mod api_trace;
 /// Maps to: CC services/api/claude.ts
 pub mod claude;
 
+/// Maps to: CC services/api/emptyUsage.ts
+pub mod empty_usage;
+
+/// Maps to: CC services/api/logging.ts
+pub mod logging;
+
 /// Request/response dump for debugging (`COMETIX_DUMP_PROMPTS` → `dump-prompts/`).
 /// Maps to: CC services/api/dumpPrompts.ts
 pub mod dump_prompts;

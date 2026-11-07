@@ -2,12 +2,12 @@
 //! Maps to CC `utils/modelCost.ts`.
 //!
 //! TODO(parity): the token-accounting half of the source (`tokensToUSDCost`
-//! `:131-142`, `getModelCosts` `:144-164`, `calculateUSDCost` `:177-180`,
-//! `calculateCostFromTokens` `:186-202`) is unported. `getModelCosts`'
-//! unknown-model path calls `bootstrap/state.ts#setHasUnknownModelCost`
-//! (`:172`), which has no Rust counterpart, and `src/cost_tracker.rs` only
-//! accumulates USD computed elsewhere — so nothing here would consume it yet.
-//! The pricing tables and formatters below are complete.
+//! `:131-142`, `getModelCosts` `:144-164`, `trackUnknownModelCost`
+//! `:166-173`, `calculateUSDCost` `:177-180`, `calculateCostFromTokens`
+//! `:186-202`) is the billing chain's second batch
+//! (`docs/BILLING_CHAIN_CENSUS.md` M1); its state (`setHasUnknownModelCost`)
+//! is in `bootstrap/state.rs`. The pricing tables and formatters below are
+//! complete.
 
 use crate::utils::model::configs::{
     CLAUDE_3_5_HAIKU_CONFIG, CLAUDE_3_5_V2_SONNET_CONFIG, CLAUDE_3_7_SONNET_CONFIG,

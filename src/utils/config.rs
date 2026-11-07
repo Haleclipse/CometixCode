@@ -360,7 +360,11 @@ pub struct ProjectConfig {
     pub disabled_mcp_servers: Option<Vec<String>>,
     pub enabled_mcp_servers: Option<Vec<String>>,
 
+    // CC's keys keep the acronym (`config.ts:80-81`); camelCase would write
+    // `lastApiDuration`, which CC never reads.
+    #[serde(rename = "lastAPIDuration")]
     pub last_api_duration: Option<f64>,
+    #[serde(rename = "lastAPIDurationWithoutRetries")]
     pub last_api_duration_without_retries: Option<f64>,
     pub last_tool_duration: Option<f64>,
     pub last_cost: Option<f64>,
@@ -375,7 +379,8 @@ pub struct ProjectConfig {
     pub last_fps_average: Option<f64>,
     pub last_fps_low_1_pct: Option<f64>,
     pub last_session_id: Option<String>,
-    pub last_model_usage: Option<HashMap<String, ModelUsageStats>>,
+    /// A JSON object: its keys keep the order the models were first used.
+    pub last_model_usage: Option<indexmap::IndexMap<String, ModelUsageStats>>,
     pub last_session_metrics: Option<HashMap<String, f64>>,
 
     pub example_files: Option<Vec<String>>,
@@ -450,6 +455,8 @@ pub struct ModelUsageStats {
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
     pub web_search_requests: u64,
+    /// `costUSD` (`config.ts:103`), not camelCase's `costUsd`.
+    #[serde(rename = "costUSD")]
     pub cost_usd: f64,
 }
 

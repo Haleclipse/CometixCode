@@ -61,6 +61,9 @@ fn evaluate_import_time_constants() {
     // `bootstrap/state.ts:260-298,429`: `originalCwd`, `projectRoot` and `cwd`
     // all take `getInitialState()`'s `resolvedCwd` at module load.
     std::sync::LazyLock::force(&crate::bootstrap::state::RESOLVED_CWD);
+    // `bootstrap/state.ts:290`: `startTime: Date.now()`, the wall duration's
+    // origin.
+    std::sync::LazyLock::force(&crate::bootstrap::state::COST_STATE);
     // `env.ts:316-333`: `isCI`, `platform`, `terminal`.
     crate::utils::env::get();
     // `BashTool.tsx:332`, `AgentTool.tsx:145`.

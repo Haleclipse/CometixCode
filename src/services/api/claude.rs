@@ -113,67 +113,9 @@ pub const MAX_NON_STREAMING_TOKENS: u32 = 64_000;
 // Beta header constants are sourced from `utils/betas.rs`, which maps to
 // CC `constants/betas.ts` / `utils/betas.ts`.
 
-// ---------------------------------------------------------------------------
-// Usage types mirroring CC services/api/logging.ts
-// ---------------------------------------------------------------------------
-
-/// Maps to: CC services/api/logging.ts:NonNullableUsage
-/// Cumulative token usage statistics with no nullable fields.
-/// All fields default to 0 rather than being Option.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NonNullableUsage {
-    pub input_tokens: u64,
-    pub cache_creation_input_tokens: u64,
-    pub cache_read_input_tokens: u64,
-    pub output_tokens: u64,
-    pub server_tool_use: ServerToolUse,
-    pub service_tier: Option<String>,
-    pub cache_creation: CacheCreation,
-    pub inference_geo: Option<String>,
-    pub iterations: Option<u64>,
-    pub speed: Option<String>,
-}
-
-/// Maps to: CC services/api/logging.ts:NonNullableUsage.server_tool_use
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ServerToolUse {
-    pub web_search_requests: u64,
-    pub web_fetch_requests: u64,
-}
-
-/// Maps to: CC services/api/logging.ts:NonNullableUsage.cache_creation
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CacheCreation {
-    pub ephemeral_1h_input_tokens: u64,
-    pub ephemeral_5m_input_tokens: u64,
-}
-
-/// Maps to: CC services/api/logging.ts:EMPTY_USAGE
-pub const EMPTY_USAGE: NonNullableUsage = NonNullableUsage {
-    input_tokens: 0,
-    cache_creation_input_tokens: 0,
-    cache_read_input_tokens: 0,
-    output_tokens: 0,
-    server_tool_use: ServerToolUse {
-        web_search_requests: 0,
-        web_fetch_requests: 0,
-    },
-    service_tier: None,
-    cache_creation: CacheCreation {
-        ephemeral_1h_input_tokens: 0,
-        ephemeral_5m_input_tokens: 0,
-    },
-    inference_geo: None,
-    iterations: None,
-    speed: None,
-};
-
-/// Maps to: CC services/api/logging.ts:GlobalCacheStrategy
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GlobalCacheStrategy {
-    None,
-    SystemPrompt,
-}
+// CC `claude.ts:238-245` takes these from `./logging.js`.
+use super::logging::NonNullableUsage;
+use crate::entrypoints::sdk::sdk_utility_types::{CacheCreation, ServerToolUse};
 
 // ---------------------------------------------------------------------------
 // Stream event types

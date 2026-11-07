@@ -2250,7 +2250,7 @@ mod tests {
     /// caveat in front.
     #[test]
     fn local_commands_answer_with_a_system_stdout_row_like_official() {
-        crate::cost_tracker::reset_cost_state_for_tests();
+        crate::cost_tracker::reset_cost_state();
         let result = process_slash_command("/cost", Some("cmd-1".to_string()), get_commands());
         let rows = rows_after_caveat(&result);
         assert_eq!(rows.len(), 2, "{:?}", result.messages);
@@ -2289,9 +2289,17 @@ mod tests {
 
     #[test]
     fn process_slash_command_cost_reads_live_cost_tracker_state() {
-        crate::cost_tracker::reset_cost_state_for_tests();
-        crate::cost_tracker::add_to_total_cost(1.25, 4_200);
-        crate::cost_tracker::add_to_total_tokens(7, 3);
+        crate::cost_tracker::reset_cost_state();
+        crate::bootstrap::state::add_to_total_cost_state(
+            1.25,
+            crate::entrypoints::sdk::core_schemas::ModelUsage {
+                input_tokens: 7,
+                output_tokens: 3,
+                ..Default::default()
+            },
+            "claude-test",
+        );
+        crate::bootstrap::state::add_to_total_duration_state(4_200, 4_200);
         let result = process_slash_command("/cost", Some("cmd-1".to_string()), get_commands());
 
         assert!(!result.should_query);
@@ -2299,7 +2307,7 @@ mod tests {
         assert!(local_output(&result).contains("Total cost:            $1.25"));
         assert!(local_output(&result).contains("Total duration (API):  4s"));
         assert!(local_output(&result).contains("7 input, 3 output"));
-        crate::cost_tracker::reset_cost_state_for_tests();
+        crate::cost_tracker::reset_cost_state();
     }
 
     #[test]

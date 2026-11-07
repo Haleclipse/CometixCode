@@ -472,7 +472,7 @@ pub struct ForkedAgentParams {
 /// Maps to: CC `ForkedAgentResult`.
 pub struct ForkedAgentResult {
     pub messages: Vec<crate::types::message::Message>,
-    pub total_usage: crate::services::api::claude::NonNullableUsage,
+    pub total_usage: crate::services::api::logging::NonNullableUsage,
     /// Typed metadata for API errors yielded by query. Display-compatible
     /// System messages remain in `messages` for official output semantics.
     pub api_errors: Vec<crate::types::message::SystemApiErrorMessage>,
@@ -483,8 +483,9 @@ pub struct ForkedAgentResult {
 
 fn usage_from_stream_event(
     event: &crate::types::message::StreamEvent,
-) -> Option<crate::services::api::claude::NonNullableUsage> {
-    use crate::services::api::claude::{EMPTY_USAGE, update_usage};
+) -> Option<crate::services::api::logging::NonNullableUsage> {
+    use crate::services::api::claude::update_usage;
+    use crate::services::api::logging::EMPTY_USAGE;
 
     let crate::types::message::StreamEvent::ApiEvent { event, .. } = event;
     if event.get("type").and_then(serde_json::Value::as_str) != Some("message_delta") {
@@ -537,7 +538,8 @@ where
     D: crate::query::deps::QueryDeps,
 {
     use crate::query::{QueryCommand, QueryEvent, QueryParams};
-    use crate::services::api::claude::{EMPTY_USAGE, accumulate_usage};
+    use crate::services::api::claude::accumulate_usage;
+    use crate::services::api::logging::EMPTY_USAGE;
     use crate::types::permissions::{PermissionPromptChoice, PermissionPromptResponse};
 
     let ForkedAgentParams {

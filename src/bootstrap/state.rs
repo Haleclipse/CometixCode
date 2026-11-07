@@ -646,6 +646,277 @@ pub fn set_use_cowork_plugins(value: bool) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Session cost, duration and usage totals: CC `State` (`:51-67`), which
+// `cost-tracker.ts` re-exports (`:49-69`).
+// ---------------------------------------------------------------------------
+
+/// The cost fields of CC's single `STATE` object, behind one lock so each CC
+/// function reads or writes them in one step, as it does on CC's one thread.
+pub(crate) struct CostState {
+    total_cost_usd: f64,
+    total_api_duration: u64,
+    total_api_duration_without_retries: u64,
+    total_tool_duration: u64,
+    /// CC `startTime: Date.now()` in the initial state (`:290`), taken when
+    /// the module first loads; `entrypoints::cli::run` forces [`COST_STATE`]
+    /// at process entry. Wall-clock time, as `Date.now()` is: a restore moves
+    /// it back by the last session's duration, which may be longer than this
+    /// process has run.
+    start_time: std::time::SystemTime,
+    total_lines_added: u64,
+    total_lines_removed: u64,
+    has_unknown_model_cost: bool,
+    /// CC `modelUsage: { [modelName: string]: ModelUsage }`: an object, so
+    /// its keys keep insertion order.
+    model_usage: indexmap::IndexMap<String, crate::entrypoints::sdk::core_schemas::ModelUsage>,
+}
+
+pub(crate) static COST_STATE: LazyLock<RwLock<CostState>> = LazyLock::new(|| {
+    RwLock::new(CostState {
+        total_cost_usd: 0.0,
+        total_api_duration: 0,
+        total_api_duration_without_retries: 0,
+        total_tool_duration: 0,
+        start_time: std::time::SystemTime::now(),
+        total_lines_added: 0,
+        total_lines_removed: 0,
+        has_unknown_model_cost: false,
+        model_usage: indexmap::IndexMap::new(),
+    })
+});
+
+/// CC `sdkBetas: string[] | undefined` (`:195`). Its writer, `main.tsx:3764`
+/// (`--betas` through `filterAllowedSdkBetas`), is not ported yet.
+static SDK_BETAS: LazyLock<RwLock<Option<Vec<String>>>> = LazyLock::new(|| RwLock::new(None));
+
+fn read_cost_state<T>(read: impl FnOnce(&CostState) -> T) -> T {
+    read(
+        &COST_STATE
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+fn write_cost_state<T>(write: impl FnOnce(&mut CostState) -> T) -> T {
+    write(
+        &mut COST_STATE
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// Maps to: CC `bootstrap/state.ts:543-549` `addToTotalDurationState`.
+pub fn add_to_total_duration_state(duration: u64, duration_without_retries: u64) {
+    write_cost_state(|state| {
+        state.total_api_duration = state.total_api_duration.saturating_add(duration);
+        state.total_api_duration_without_retries = state
+            .total_api_duration_without_retries
+            .saturating_add(duration_without_retries);
+    });
+}
+
+/// Maps to: CC `bootstrap/state.ts:557-564` `addToTotalCostState`.
+pub fn add_to_total_cost_state(
+    cost: f64,
+    model_usage: crate::entrypoints::sdk::core_schemas::ModelUsage,
+    model: &str,
+) {
+    write_cost_state(|state| {
+        state.model_usage.insert(model.to_string(), model_usage);
+        state.total_cost_usd += cost;
+    });
+}
+
+/// Maps to: CC `bootstrap/state.ts:566-568` `getTotalCostUSD`.
+pub fn get_total_cost_usd() -> f64 {
+    read_cost_state(|state| state.total_cost_usd)
+}
+
+/// Maps to: CC `bootstrap/state.ts:570-572` `getTotalAPIDuration`.
+pub fn get_total_api_duration() -> u64 {
+    read_cost_state(|state| state.total_api_duration)
+}
+
+/// Maps to: CC `bootstrap/state.ts:574-576` `getTotalDuration`. CC would go
+/// negative if the clock moved back past `startTime`; this reads 0 then.
+pub fn get_total_duration() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(read_cost_state(|state| state.start_time))
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// Maps to: CC `bootstrap/state.ts:578-580` `getTotalAPIDurationWithoutRetries`.
+pub fn get_total_api_duration_without_retries() -> u64 {
+    read_cost_state(|state| state.total_api_duration_without_retries)
+}
+
+/// Maps to: CC `bootstrap/state.ts:582-584` `getTotalToolDuration`. Its
+/// writer, `addToToolDuration` (`toolExecution.ts:1224/1591`), is not ported
+/// yet, so only a restore sets it.
+pub fn get_total_tool_duration() -> u64 {
+    read_cost_state(|state| state.total_tool_duration)
+}
+
+/// Maps to: CC `bootstrap/state.ts:691-694` `addToTotalLinesChanged`.
+pub fn add_to_total_lines_changed(added: u64, removed: u64) {
+    write_cost_state(|state| {
+        state.total_lines_added = state.total_lines_added.saturating_add(added);
+        state.total_lines_removed = state.total_lines_removed.saturating_add(removed);
+    });
+}
+
+/// Maps to: CC `bootstrap/state.ts:696-698` `getTotalLinesAdded`.
+pub fn get_total_lines_added() -> u64 {
+    read_cost_state(|state| state.total_lines_added)
+}
+
+/// Maps to: CC `bootstrap/state.ts:700-702` `getTotalLinesRemoved`.
+pub fn get_total_lines_removed() -> u64 {
+    read_cost_state(|state| state.total_lines_removed)
+}
+
+/// `sumBy(Object.values(STATE.modelUsage), field)`.
+fn sum_model_usage(
+    field: impl Fn(&crate::entrypoints::sdk::core_schemas::ModelUsage) -> u64,
+) -> u64 {
+    read_cost_state(|state| state.model_usage.values().map(field).sum())
+}
+
+/// Maps to: CC `bootstrap/state.ts:704-706` `getTotalInputTokens`.
+pub fn get_total_input_tokens() -> u64 {
+    sum_model_usage(|usage| usage.input_tokens)
+}
+
+/// Maps to: CC `bootstrap/state.ts:708-710` `getTotalOutputTokens`.
+pub fn get_total_output_tokens() -> u64 {
+    sum_model_usage(|usage| usage.output_tokens)
+}
+
+/// Maps to: CC `bootstrap/state.ts:712-714` `getTotalCacheReadInputTokens`.
+pub fn get_total_cache_read_input_tokens() -> u64 {
+    sum_model_usage(|usage| usage.cache_read_input_tokens)
+}
+
+/// Maps to: CC `bootstrap/state.ts:716-718` `getTotalCacheCreationInputTokens`.
+pub fn get_total_cache_creation_input_tokens() -> u64 {
+    sum_model_usage(|usage| usage.cache_creation_input_tokens)
+}
+
+/// Maps to: CC `bootstrap/state.ts:720-722` `getTotalWebSearchRequests`.
+pub fn get_total_web_search_requests() -> u64 {
+    sum_model_usage(|usage| usage.web_search_requests)
+}
+
+/// Maps to: CC `bootstrap/state.ts:745-747` `setHasUnknownModelCost`.
+pub fn set_has_unknown_model_cost() {
+    write_cost_state(|state| state.has_unknown_model_cost = true);
+}
+
+/// Maps to: CC `bootstrap/state.ts:749-751` `hasUnknownModelCost`.
+pub fn has_unknown_model_cost() -> bool {
+    read_cost_state(|state| state.has_unknown_model_cost)
+}
+
+/// Maps to: CC `bootstrap/state.ts:826-828` `getModelUsage`.
+pub fn get_model_usage()
+-> indexmap::IndexMap<String, crate::entrypoints::sdk::core_schemas::ModelUsage> {
+    read_cost_state(|state| state.model_usage.clone())
+}
+
+/// Maps to: CC `bootstrap/state.ts:830-832` `getUsageForModel`. A copy: CC
+/// hands out the stored object, which `addToTotalModelUsage` mutates before
+/// `addToTotalCostState` stores it again.
+pub fn get_usage_for_model(
+    model: &str,
+) -> Option<crate::entrypoints::sdk::core_schemas::ModelUsage> {
+    read_cost_state(|state| state.model_usage.get(model).cloned())
+}
+
+/// Maps to: CC `bootstrap/state.ts:856-858` `getSdkBetas`.
+pub fn get_sdk_betas() -> Option<Vec<String>> {
+    SDK_BETAS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Maps to: CC `bootstrap/state.ts:860-862` `setSdkBetas`.
+pub fn set_sdk_betas(betas: Option<Vec<String>>) {
+    *SDK_BETAS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = betas;
+}
+
+/// Maps to: CC `bootstrap/state.ts:864-875` `resetCostState`. Its
+/// `promptId = null` has no Rust state to clear yet.
+pub fn reset_cost_state() {
+    write_cost_state(|state| {
+        state.total_cost_usd = 0.0;
+        state.total_api_duration = 0;
+        state.total_api_duration_without_retries = 0;
+        state.total_tool_duration = 0;
+        state.start_time = std::time::SystemTime::now();
+        state.total_lines_added = 0;
+        state.total_lines_removed = 0;
+        state.has_unknown_model_cost = false;
+        state.model_usage.clear();
+    });
+}
+
+/// Maps to: CC `bootstrap/state.ts:881-899` `setCostStateForRestore`'s
+/// parameter object (cost-tracker's `StoredCostState` passes as it).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SetCostStateForRestoreParams {
+    pub total_cost_usd: f64,
+    pub total_api_duration: u64,
+    pub total_api_duration_without_retries: u64,
+    pub total_tool_duration: u64,
+    pub total_lines_added: u64,
+    pub total_lines_removed: u64,
+    pub last_duration: Option<u64>,
+    pub model_usage:
+        Option<indexmap::IndexMap<String, crate::entrypoints::sdk::core_schemas::ModelUsage>>,
+}
+
+/// Maps to: CC `bootstrap/state.ts:881-916` `setCostStateForRestore`.
+pub fn set_cost_state_for_restore(params: SetCostStateForRestoreParams) {
+    let SetCostStateForRestoreParams {
+        total_cost_usd,
+        total_api_duration,
+        total_api_duration_without_retries,
+        total_tool_duration,
+        total_lines_added,
+        total_lines_removed,
+        last_duration,
+        model_usage,
+    } = params;
+    write_cost_state(|state| {
+        state.total_cost_usd = total_cost_usd;
+        state.total_api_duration = total_api_duration;
+        state.total_api_duration_without_retries = total_api_duration_without_retries;
+        state.total_tool_duration = total_tool_duration;
+        state.total_lines_added = total_lines_added;
+        state.total_lines_removed = total_lines_removed;
+        // Restore per-model usage breakdown.
+        if let Some(model_usage) = model_usage {
+            state.model_usage = model_usage;
+        }
+        // `if (lastDuration)`: wall duration accumulates across the resume.
+        if let Some(last_duration) = last_duration.filter(|duration| *duration != 0) {
+            state.start_time = std::time::SystemTime::now()
+                .checked_sub(std::time::Duration::from_millis(last_duration))
+                .unwrap_or(std::time::UNIX_EPOCH);
+        }
+    });
+}
+
+/// The wall duration's origin, for tests that check a restore moved it.
+#[cfg(test)]
+pub(crate) fn cost_start_time() -> std::time::SystemTime {
+    read_cost_state(|state| state.start_time)
+}
+
 /// Return the active session id.
 ///
 /// Maps to: CC `bootstrap/state.ts:getSessionId`.

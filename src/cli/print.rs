@@ -320,7 +320,7 @@ fn ask_error_result(error: &str) -> serde_json::Value {
         "stop_reason": null,
         "session_id": crate::bootstrap::state::get_session_id(),
         "total_cost_usd": 0,
-        "usage": crate::query_engine::sdk_usage_value(&crate::services::api::claude::EMPTY_USAGE),
+        "usage": crate::query_engine::sdk_usage_value(&crate::services::api::logging::EMPTY_USAGE),
         "modelUsage": {},
         "permission_denials": [],
         "uuid": uuid::Uuid::new_v4().to_string(),
@@ -784,7 +784,7 @@ fn emit_load_error(message: &str, output_format: &str) {
             "session_id": crate::bootstrap::state::get_session_id(),
             "total_cost_usd": 0,
             // CC `services/api/emptyUsage.ts:8-22` `EMPTY_USAGE`.
-            "usage": crate::query_engine::sdk_usage_value(&crate::services::api::claude::EMPTY_USAGE),
+            "usage": crate::query_engine::sdk_usage_value(&crate::services::api::logging::EMPTY_USAGE),
             "modelUsage": {},
             "permission_denials": [],
             "uuid": uuid::Uuid::new_v4().to_string(),
@@ -4320,7 +4320,11 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _fixture = PrintResumeFixture::new("result-budget");
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
-        crate::cost_tracker::add_to_total_cost(1.0, 0);
+        crate::bootstrap::state::add_to_total_cost_state(
+            1.0,
+            crate::entrypoints::sdk::core_schemas::ModelUsage::default(),
+            "an-earlier-ask",
+        );
 
         let emitted = run_scripted_ask(
             CliConfig {
