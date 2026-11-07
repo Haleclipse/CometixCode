@@ -948,6 +948,85 @@ pub(crate) fn cost_start_time() -> std::time::SystemTime {
     read_cost_state(|state| state.start_time)
 }
 
+/// CC `lastApiCompletionTimestamp: number | null` (`:252`): `Date.now()` of
+/// the last successful API call, for `tengu_api_success`'s
+/// `timeSinceLastApiCallMs`.
+static LAST_API_COMPLETION_TIMESTAMP: LazyLock<RwLock<Option<i64>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// Maps to: CC `bootstrap/state.ts:761-763` `getLastApiCompletionTimestamp`.
+pub fn get_last_api_completion_timestamp() -> Option<i64> {
+    *LAST_API_COMPLETION_TIMESTAMP
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Maps to: CC `bootstrap/state.ts:765-767` `setLastApiCompletionTimestamp`.
+pub fn set_last_api_completion_timestamp(timestamp: i64) {
+    *LAST_API_COMPLETION_TIMESTAMP
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(timestamp);
+}
+
+/// CC `pendingPostCompaction` (`:253-256`): set after a compaction, consumed
+/// by `logAPISuccess` to tag the first API call after it.
+static PENDING_POST_COMPACTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Maps to: CC `bootstrap/state.ts:769-773` `markPostCompaction`.
+pub fn mark_post_compaction() {
+    PENDING_POST_COMPACTION.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Maps to: CC `bootstrap/state.ts:775-781` `consumePostCompaction`: true
+/// once after a compaction, then false until the next.
+pub fn consume_post_compaction() -> bool {
+    PENDING_POST_COMPACTION.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Maps to: CC `bootstrap/state.ts:171-175` `teleportedSessionInfo`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TeleportedSessionInfo {
+    pub is_teleported: bool,
+    pub has_logged_first_message: bool,
+    pub session_id: Option<String>,
+}
+
+static TELEPORTED_SESSION_INFO: LazyLock<RwLock<Option<TeleportedSessionInfo>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// Maps to: CC `bootstrap/state.ts:1477-1485` `setTeleportedSessionInfo`. Its
+/// callers (`main.tsx:4863`, `useTeleportResume.tsx:44`) belong to the
+/// teleport flow, which is not ported.
+pub fn set_teleported_session_info(session_id: Option<String>) {
+    *TELEPORTED_SESSION_INFO
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TeleportedSessionInfo {
+        is_teleported: true,
+        has_logged_first_message: false,
+        session_id,
+    });
+}
+
+/// Maps to: CC `bootstrap/state.ts:1487-1493` `getTeleportedSessionInfo`.
+pub fn get_teleported_session_info() -> Option<TeleportedSessionInfo> {
+    TELEPORTED_SESSION_INFO
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Maps to: CC `bootstrap/state.ts:1495-1499` `markFirstTeleportMessageLogged`.
+pub fn mark_first_teleport_message_logged() {
+    if let Some(info) = TELEPORTED_SESSION_INFO
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        info.has_logged_first_message = true;
+    }
+}
+
 /// Return the active session id.
 ///
 /// Maps to: CC `bootstrap/state.ts:getSessionId`.

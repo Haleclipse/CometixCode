@@ -1347,6 +1347,9 @@ pub(crate) fn aws_uri_encode(value: &str) -> String {
 /// clients sign every header; both are valid signatures. The signing name is
 /// `bedrock` for both endpoints CC calls.
 ///
+/// A failure is the error the AWS client's `send` would throw; CC's callers
+/// `logError` it and return `null`.
+///
 /// [`get_proxy_fetch_options`]: crate::utils::proxy::get_proxy_fetch_options
 pub(crate) async fn send_bedrock_request(
     method: reqwest::Method,
@@ -1355,22 +1358,13 @@ pub(crate) async fn send_bedrock_request(
     body: Vec<u8>,
     region: &str,
     auth: &BedrockAuth,
-) -> Option<serde_json::Value> {
+) -> anyhow::Result<serde_json::Value> {
     let url = reqwest::Url::parse(&format!(
         "{}/{}",
         endpoint.trim_end_matches('/'),
         path.trim_start_matches('/')
-    ))
-    .ok()?;
-    let client = match crate::utils::proxy::get_proxy_fetch_options(false)
-        .and_then(|builder| Ok(builder.build()?))
-    {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(%error, "Bedrock provider request transport failed");
-            return None;
-        }
-    };
+    ))?;
+    let client = crate::utils::proxy::get_proxy_fetch_options(false)?.build()?;
     let mut request = client
         .request(method.clone(), url.clone())
         .header("content-type", "application/json");
@@ -1380,7 +1374,11 @@ pub(crate) async fn send_bedrock_request(
     let credentials = match auth {
         // The `Authorization` `get_anthropic_client` built from its snapshot.
         BedrockAuth::BearerToken { extra_headers } => {
-            let authorization = extra_headers.get("Authorization").cloned().flatten()?;
+            let authorization = extra_headers
+                .get("Authorization")
+                .cloned()
+                .flatten()
+                .ok_or_else(|| anyhow::anyhow!("Bedrock bearer token has no Authorization"))?;
             request = request.header(reqwest::header::AUTHORIZATION, authorization);
             None
         }
@@ -1392,18 +1390,12 @@ pub(crate) async fn send_bedrock_request(
             let resolved = match default_aws_chain() {
                 Ok(chain) => chain.get_credentials().await,
                 Err(error) => Err(anthropic_sdk::ApiError::Sdk(error.to_string())),
-            };
-            match resolved {
-                Ok(resolved) => Some(AwsCredentials {
-                    access_key_id: resolved.access_key_id,
-                    secret_access_key: resolved.secret_access_key,
-                    session_token: resolved.session_token,
-                }),
-                Err(error) => {
-                    tracing::warn!(%error, "Bedrock default credential chain failed");
-                    return None;
-                }
-            }
+            }?;
+            Some(AwsCredentials {
+                access_key_id: resolved.access_key_id,
+                secret_access_key: resolved.secret_access_key,
+                session_token: resolved.session_token,
+            })
         }
         BedrockAuth::SkipAuth => None,
     };
@@ -1417,29 +1409,26 @@ pub(crate) async fn send_bedrock_request(
             credential_provider: None,
             skip_auth: false,
         };
-        let headers = match anthropic_sdk_bedrock::get_auth_headers(
+        let headers = anthropic_sdk_bedrock::get_auth_headers(
             method.as_str(),
             url.as_str(),
             &body,
             &signing,
-        ) {
-            Ok(headers) => headers,
-            Err(error) => {
-                tracing::warn!(%error, "Bedrock provider request signing failed");
-                return None;
-            }
-        };
+        )?;
         // The client sends the host from the URL, as the SDK's own requests.
         for (name, value) in headers.into_iter().filter(|(name, _)| name != "host") {
             request = request.header(name, value);
         }
     }
-    let response = request.send().await.ok()?;
-    if !response.status().is_success() {
-        tracing::warn!(status = %response.status(), "Bedrock provider request failed");
-        return None;
+    let response = request.send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        // The AWS client throws the service's error, whose message is the
+        // response body's.
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!("Bedrock request failed with status {status}: {body}");
     }
-    response.json::<serde_json::Value>().await.ok()
+    Ok(response.json::<serde_json::Value>().await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -2665,7 +2654,7 @@ mod tests {
             &BedrockAuth::DefaultChain,
         )
         .await;
-        assert_eq!(response, Some(serde_json::json!({"inputTokens": 7})));
+        assert_eq!(response.ok(), Some(serde_json::json!({"inputTokens": 7})));
 
         let heads = heads.lock().unwrap().clone();
         let proxied = proxied.lock().unwrap().clone();

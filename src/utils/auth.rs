@@ -1169,6 +1169,11 @@ pub fn is_team_premium_subscriber() -> bool {
         && get_rate_limit_tier().as_deref() == Some("default_claude_max_5x")
 }
 
+/// Maps to: CC `utils/auth.ts:1694-1696` `isEnterpriseSubscriber`.
+pub fn is_enterprise_subscriber() -> bool {
+    get_subscription_type().as_deref() == Some("enterprise")
+}
+
 /// Maps to: CC `utils/auth.ts:1698-1700` `isProSubscriber`.
 pub fn is_pro_subscriber() -> bool {
     get_subscription_type().as_deref() == Some("pro")

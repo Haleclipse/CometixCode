@@ -411,18 +411,21 @@ pub fn extract_quota_status_from_headers_with(
     emit_status_change(compute_new_limits_from_headers(headers, now_seconds));
 }
 
-/// Maps to CC `extractQuotaStatusFromError`.
+/// Maps to CC `extractQuotaStatusFromError` (`claudeAiLimits.ts:487-515`):
+/// only a 429 from a session that processes rate limits reads the headers,
+/// the extra-usage cache included.
 pub fn extract_quota_status_from_error(
     status: Option<u16>,
     headers: Option<&HashMap<String, String>>,
 ) {
+    let should_process = should_process_rate_limits();
+    if !should_process || status != Some(429) {
+        return;
+    }
     let processed_headers =
         headers.map(crate::services::rate_limit_mocking::process_rate_limit_headers);
-    let should_process = should_process_rate_limits();
-    if should_process {
-        if let Some(headers) = processed_headers.as_ref() {
-            cache_extra_usage_disabled_reason(headers);
-        }
+    if let Some(headers) = processed_headers.as_ref() {
+        cache_extra_usage_disabled_reason(headers);
     }
     extract_quota_status_from_error_with(
         status,

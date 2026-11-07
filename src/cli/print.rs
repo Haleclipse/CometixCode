@@ -4163,8 +4163,23 @@ mod tests {
                 &serde_json::json!("off"),
             )
         );
-        // A JS Number, as `JSON.stringify` writes it.
-        assert_eq!(result["total_cost_usd"].to_string(), "0");
+        // A JS Number, as `JSON.stringify` writes it: 10 input and 2 output
+        // tokens at the default model's tier, CC's `tokensToUSDCost` evaluated
+        // under Node and Bun — Sonnet 4.6's `COST_TIER_3_15` externally (also
+        // what CC's own `-p` run prints), Opus 4.6's `COST_TIER_5_25` for the
+        // internal audience's default.
+        let (model, cost) = if cfg!(feature = "anthropic_internal") {
+            ("claude-opus-4-6[1m]", "0.00009999999999999999")
+        } else {
+            ("claude-sonnet-4-6", "0.00006")
+        };
+        assert_eq!(
+            result["modelUsage"]
+                .as_object()
+                .map(|usage| usage.keys().cloned().collect::<Vec<_>>()),
+            Some(vec![model.to_string()])
+        );
+        assert_eq!(result["total_cost_usd"].to_string(), cost);
         assert_eq!(
             result["usage"],
             serde_json::json!({

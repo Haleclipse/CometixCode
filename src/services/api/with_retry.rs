@@ -514,14 +514,14 @@ fn should_retry(error: &ApiError) -> bool {
         return true;
     }
 
-    // x-should-retry header
+    // x-should-retry header. For Max and Pro users it says true, but in
+    // several hours, so they do not retry on it; Enterprise users can, as they
+    // typically use PAYG instead of rate limits.
     let should_retry_header = error.header("x-should-retry");
-    if should_retry_header == Some("true") {
-        // For Max/Pro users should-retry is true but retry-after is hours.
-        // Enterprise users can retry.
-        // TODO: Check isClaudeAISubscriber/isEnterpriseSubscriber once auth is ported.
-        // See CC `utils/auth.ts:isClaudeAISubscriber`, `isEnterpriseSubscriber`.
-        // For now: allow retry (safe default for API-key users).
+    if should_retry_header == Some("true")
+        && (!crate::utils::auth::is_claude_ai_subscriber()
+            || crate::utils::auth::is_enterprise_subscriber())
+    {
         return true;
     }
     if should_retry_header == Some("false") {
@@ -541,16 +541,20 @@ fn should_retry(error: &ApiError) -> bool {
         None => false,
         Some(408) => true, // Request timeout
         Some(409) => true, // Lock timeout
+        // Rate limits, but not for Claude.ai subscribers; Enterprise users
+        // can retry (`withRetry.ts:765-769`).
         Some(429) => {
-            // TODO: Subscriber gate — see CC `utils/auth.ts`.
-            // Default: allow retry for API-key users.
-            true
+            !crate::utils::auth::is_claude_ai_subscriber()
+                || crate::utils::auth::is_enterprise_subscriber()
         }
+        // `:771-776`: clear the API key cache and retry; OAuth 401s are
+        // handled in the retry loop.
         Some(401) => {
-            // TODO: clearApiKeyHelperCache() once auth is ported.
-            // See CC `utils/auth.ts:clearApiKeyHelperCache`.
+            crate::utils::auth::clear_api_key_helper_cache();
             true
         }
+        // `:778-781`: a 403 "token revoked" refreshes like a 401.
+        Some(403) if error.message.contains("OAuth token has been revoked") => true,
         Some(status) if status >= 500 => true,
         _ => false,
     }
@@ -960,11 +964,9 @@ where
         );
 
         // Execute the operation, or inject the internal mock 429 before I/O.
+        // CC throws it like any API error; the quota state takes it only in
+        // `queryModel`'s outer catch (`claude.ts:2710`, `:2765`).
         let operation_result = if let Some(mock) = mock_error {
-            crate::services::claude_ai_limits::extract_quota_status_from_error(
-                Some(429),
-                Some(&mock.headers),
-            );
             Err(RetryableError::Api(ApiError {
                 status: Some(429),
                 message: mock.message.clone(),
@@ -1762,6 +1764,54 @@ mod tests {
         ));
     }
 
+    /// CC `withRetry.ts:733-741`, `:765-781`: a Claude.ai subscriber (not
+    /// Enterprise) neither retries a 429 nor takes `x-should-retry: true` as
+    /// leave to; everyone else does. A 401 retries, and a 403 "token revoked"
+    /// retries like it.
+    #[test]
+    fn rate_limits_are_retried_only_outside_a_subscription_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _signed_out = crate::utils::test_env::IsolatedModelOptions::new(serde_json::json!({}));
+        let _persistent =
+            crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_UNATTENDED_RETRY");
+        let error = |status: u16, message: &str, should_retry: Option<&str>| ApiError {
+            status: Some(status),
+            message: message.to_string(),
+            headers: should_retry
+                .map(|value| {
+                    std::collections::HashMap::from([(
+                        "x-should-retry".to_string(),
+                        value.to_string(),
+                    )])
+                })
+                .unwrap_or_default(),
+            body: None,
+        };
+        let rate_limited = error(429, "rate limited", None);
+        let told_to_retry = error(429, "rate limited", Some("true"));
+        let revoked = error(403, "OAuth token has been revoked", None);
+        let forbidden = error(403, "forbidden", None);
+
+        assert!(!crate::utils::auth::is_claude_ai_subscriber());
+        assert!(should_retry(&rate_limited));
+        assert!(should_retry(&told_to_retry));
+        assert!(should_retry(&error(401, "unauthorized", None)));
+        assert!(should_retry(&revoked));
+        assert!(!should_retry(&forbidden));
+
+        let _oauth = crate::utils::test_env::EnvVarGuard::set(
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "sk-ant-oat01-with-retry-test",
+        );
+        assert!(crate::utils::auth::is_claude_ai_subscriber());
+        assert!(!crate::utils::auth::is_enterprise_subscriber());
+        assert!(!should_retry(&rate_limited));
+        assert!(!should_retry(&told_to_retry));
+        assert!(should_retry(&revoked));
+    }
+
     #[cfg(feature = "anthropic_internal")]
     #[tokio::test]
     async fn internal_mock_429_short_circuits_network_and_normal_retry() {
@@ -1808,7 +1858,9 @@ mod tests {
         assert!(matches!(result, Err(WithRetryError::CannotRetry(_))));
         assert_eq!(client_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(operation_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(
+        // `withRetry` only throws it; the quota state is `queryModel`'s to
+        // update from the error it ends with.
+        assert_ne!(
             crate::services::claude_ai_limits::current_limits().status,
             crate::services::claude_ai_limits::QuotaStatus::Rejected
         );

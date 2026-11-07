@@ -704,6 +704,9 @@ pub async fn compact_conversation(
         )
         .await;
 
+        // CC `compact.ts:704`: the next API success is tagged post-compaction.
+        crate::bootstrap::state::mark_post_compaction();
+
         // Maps to CC `compact.ts` `reAppendSessionMetadata()` after a successful
         // compact so custom title/tag stay inside the resume tail window.
         if let Err(error) = crate::utils::session_storage::re_append_session_metadata() {
@@ -1007,7 +1010,9 @@ pub async fn partial_compact_conversation(
                 ..Default::default()
             });
         }
-        // CC notifyCompaction/markPostCompaction feed API telemetry only (PORTING.md: n-a).
+        // CC `compact.ts:1053`: the next API success is tagged post-compaction.
+        // (`notifyCompaction` is prompt-cache-break detection, not ported.)
+        crate::bootstrap::state::mark_post_compaction();
         if let Err(error) = crate::utils::session_storage::re_append_session_metadata() {
             crate::utils::debug::log_for_debugging(&format!(
                 "Failed to re-append session metadata after compact: {error}"

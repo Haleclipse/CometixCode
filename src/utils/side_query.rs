@@ -332,10 +332,44 @@ pub async fn side_query(opts: SideQueryOptions) -> anyhow::Result<Message> {
         .await
         .map_err(|e| anyhow::Error::new(e).context("side_query failed"))?;
 
-    // Maps to: CC `logEvent('tengu_api_success', { requestId, querySource, model, ... })`
-    // + `setLastApiCompletionTimestamp(now)`. Full analytics wiring is a follow-up;
-    // duration/query_source kept so the hook site is obvious.
-    let _ = (start.elapsed(), &opts.query_source);
+    // Maps to: CC `sideQuery.ts:198-219`: the success event, timed from just
+    // before the request, then this completion recorded for the next call's
+    // `timeSinceLastApiCallMs`.
+    let duration_ms_including_retries = start.elapsed().as_millis() as u64;
+    let now = chrono::Utc::now().timestamp_millis();
+    let last_completion = crate::bootstrap::state::get_last_api_completion_timestamp();
+    let mut event = serde_json::Map::new();
+    if let Some(request_id) = response.request_id.as_ref() {
+        event.insert("requestId".into(), request_id.clone().into());
+    }
+    event.insert("querySource".into(), opts.query_source.clone().into());
+    event.insert("model".into(), params.model.clone().into());
+    event.insert("inputTokens".into(), response.usage.input_tokens.into());
+    event.insert("outputTokens".into(), response.usage.output_tokens.into());
+    event.insert(
+        "cachedInputTokens".into(),
+        response.usage.cache_read_input_tokens.unwrap_or(0).into(),
+    );
+    event.insert(
+        "uncachedInputTokens".into(),
+        response
+            .usage
+            .cache_creation_input_tokens
+            .unwrap_or(0)
+            .into(),
+    );
+    event.insert(
+        "durationMsIncludingRetries".into(),
+        duration_ms_including_retries.into(),
+    );
+    if let Some(last_completion) = last_completion {
+        event.insert(
+            "timeSinceLastApiCallMs".into(),
+            (now - last_completion).into(),
+        );
+    }
+    crate::services::analytics::log_event("tengu_api_success", event.into());
+    crate::bootstrap::state::set_last_api_completion_timestamp(now);
 
     serde_json::from_value(serde_json::to_value(response)?)
         .map_err(|error| anyhow::anyhow!("side_query response: {error}"))

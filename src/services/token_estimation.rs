@@ -69,7 +69,7 @@ async fn count_tokens_with_bedrock(
     let model_id = if crate::utils::model::bedrock::is_foundation_model(model) {
         model.to_string()
     } else {
-        crate::utils::model::bedrock::get_inference_profile_backing_model(model, auth).await?
+        crate::utils::model::bedrock::get_inference_profile_backing_model(model).await?
     };
     let mut invoke_body = serde_json::json!({
         "anthropic_version": "bedrock-2023-05-31",
@@ -113,7 +113,15 @@ async fn count_tokens_with_bedrock(
         &region,
         auth,
     )
-    .await?;
+    .await;
+    // CC `tokenEstimation.ts:491-494`: a failed send is logged, then `null`.
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+            return None;
+        }
+    };
     response
         .get("inputTokens")
         .and_then(Value::as_u64)

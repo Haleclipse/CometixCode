@@ -30,19 +30,42 @@ pub fn extract_model_id_from_arn(model_id: &str) -> String {
 static INFERENCE_PROFILE_BACKING_MODELS: LazyLock<Mutex<HashMap<String, Option<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Maps to: CC `utils/model/bedrock.ts:50-94` `createBedrockClient`, as the
+/// auth its requests carry: none under `CLAUDE_CODE_SKIP_BEDROCK_AUTH`; with
+/// `AWS_BEARER_TOKEN_BEDROCK` the AWS client's own bearer-token auth; else
+/// the refreshed credentials, or the default chain when there are none.
+async fn create_bedrock_client() -> crate::services::api::client::BedrockAuth {
+    use crate::services::api::client::BedrockAuth;
+    if crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_SKIP_BEDROCK_AUTH").as_deref(),
+    ) {
+        return BedrockAuth::SkipAuth;
+    }
+    if let Some(bearer) = crate::utils::process_env::var("AWS_BEARER_TOKEN_BEDROCK").truthy() {
+        return BedrockAuth::BearerToken {
+            extra_headers: HashMap::from([(
+                "Authorization".to_string(),
+                Some(format!("Bearer {bearer}")),
+            )]),
+        };
+    }
+    match crate::utils::auth::refresh_and_get_aws_credentials().await {
+        Some(credentials) => BedrockAuth::Credentials(credentials),
+        None => BedrockAuth::DefaultChain,
+    }
+}
+
 /// Maps to: CC `utils/model/bedrock.ts:141-176`
-/// `getInferenceProfileBackingModel`, memoized: each profile is looked up
-/// once for the life of the process, and a failure (CC's caught `null`)
-/// is kept too. lodash keeps the promise, so concurrent first calls share
-/// one lookup; this keeps the result, so they each look up once.
+/// `getInferenceProfileBackingModel`, memoized over the whole lookup, client
+/// creation included: each profile is looked up once for the life of the
+/// process, and a failure (CC's caught `null`, logged) is kept too. lodash
+/// keeps the promise, so concurrent first calls share one lookup; this keeps
+/// the result, so they each look up once.
 ///
 /// The region is `createBedrockClient`'s, `getAWSRegion()`
 /// (`utils/model/bedrock.ts:50-56`), never the small-fast-model override the
 /// API client may use.
-pub async fn get_inference_profile_backing_model(
-    profile_id: &str,
-    auth: &crate::services::api::client::BedrockAuth,
-) -> Option<String> {
+pub async fn get_inference_profile_backing_model(profile_id: &str) -> Option<String> {
     if let Some(cached) = INFERENCE_PROFILE_BACKING_MODELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -52,12 +75,13 @@ pub async fn get_inference_profile_backing_model(
     }
     // The function `memoize` wraps.
     let model = async {
+        let auth = create_bedrock_client().await;
         let region = crate::utils::env_utils::get_aws_region();
         let endpoint = crate::utils::process_env::var("ANTHROPIC_BEDROCK_BASE_URL")
             .truthy()
             .or_else(|| crate::utils::process_env::var("AWS_ENDPOINT_URL_BEDROCK").truthy())
             .unwrap_or_else(|| format!("https://bedrock.{region}.amazonaws.com"));
-        let response = crate::services::api::client::send_bedrock_request(
+        let response = match crate::services::api::client::send_bedrock_request(
             reqwest::Method::GET,
             &endpoint,
             &format!(
@@ -66,15 +90,23 @@ pub async fn get_inference_profile_backing_model(
             ),
             Vec::new(),
             &region,
-            auth,
+            &auth,
         )
-        .await?;
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                return None;
+            }
+        };
         let model_arn = response
             .get("models")?
             .as_array()?
             .first()?
             .get("modelArn")?
-            .as_str()?;
+            .as_str()
+            .filter(|arn| !arn.is_empty())?;
         Some(
             model_arn
                 .rsplit_once('/')
