@@ -547,15 +547,13 @@ pub fn remove_transcript_message(
             .map_err(|_| anyhow::anyhow!("Project dropped removeMessageByUuid response"))?
             .map_err(anyhow::Error::msg)?;
 
-        let refresh_parent = if let Ok(meta) = get_project().current_session_meta.write() {
-            get_session_messages(&crate::bootstrap::state::get_session_id())
-                .write()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&target_uuid);
-            meta.last_message_uuid.as_deref() == Some(target_uuid.as_str())
-        } else {
-            false
-        };
+        // CC `removeMessageByUuid` (sessionStorage.ts:871-…) rewrites the
+        // file only; the session message set keeps the uuid, so a later
+        // `recordTranscript` still treats the message as recorded.
+        let refresh_parent = get_project()
+            .current_session_meta
+            .read()
+            .is_ok_and(|meta| meta.last_message_uuid.as_deref() == Some(target_uuid.as_str()));
         if refresh_parent {
             let loaded = load_session_structured_from_path(&path);
             let parent_uuid = loaded
@@ -987,11 +985,22 @@ fn get_agent_transcript_from_path(path: &Path, agent_id: &str) -> Option<AgentTr
         .filter_map(|message| message.get("parentUuid").and_then(|value| value.as_str()))
         .map(str::to_string)
         .collect::<HashSet<_>>();
-    let leaf_uuid = agent_message_uuids
-        .iter()
-        .rev()
-        .find(|uuid| !parent_uuids.contains(*uuid))
-        .cloned()?;
+    // CC `findLatestMessage(agentMessages, msg => !parentUuids.has(msg.uuid))`
+    // (sessionStorage.ts:4209-4214): the newest leaf by timestamp, not the
+    // last one in the file — parallel tool results each end a branch.
+    let leaf_uuid = find_latest_message(
+        agent_message_uuids
+            .iter()
+            .filter_map(|uuid| session.messages.get(uuid)),
+        |message| {
+            message
+                .get("uuid")
+                .and_then(|value| value.as_str())
+                .is_some_and(|uuid| !parent_uuids.contains(uuid))
+        },
+    )
+    .and_then(|message| message.get("uuid").and_then(|value| value.as_str()))
+    .map(str::to_string)?;
     let messages = build_conversation_chain(&session, &leaf_uuid)
         .into_iter()
         .filter(|message| message.get("agentId").and_then(|value| value.as_str()) == Some(agent_id))
@@ -1590,8 +1599,8 @@ fn extract_first_prompt(transcript: &[serde_json::Value]) -> String {
 /// not meta, a compact summary, a built-in or argument-less slash command, or
 /// a skipped tag; a custom command with arguments reads as `"/cmd args"` and
 /// bash input as `"! input"`.
-fn get_first_meaningful_user_message_text_content(
-    transcript: &[serde_json::Value],
+fn get_first_meaningful_user_message_text_content<'a>(
+    transcript: impl IntoIterator<Item = &'a serde_json::Value>,
 ) -> Option<String> {
     let truthy = |message: &serde_json::Value, key: &str| {
         message
@@ -4259,8 +4268,15 @@ pub fn record_typed_messages(messages: &[crate::types::message::Message]) -> any
 }
 
 /// Maps to: CC `recordTranscript(messages, teamInfo, startingParentUuidHint)`
-/// (`utils/sessionStorage.ts:1408-1448`). L1 typed-union → wire adapter;
-/// deduplication and prefix-parent selection remain in `record_transcript`.
+/// (`utils/sessionStorage.ts:1408-1448`) on the typed union.
+///
+/// CC filters (`cleanMessagesForLogging`, :1414), then walks the messages
+/// against the session set: recorded ones form the prefix that moves the
+/// starting parent, the rest are written (:1416-1430). The walk runs here on
+/// the typed messages, so only the new ones are converted to wire entries —
+/// a caller that hands the whole history every time pays one set lookup per
+/// recorded message, as CC does, not a conversion. [`record_transcript`]
+/// then writes them under the parent the walk found.
 pub fn record_typed_messages_with_team(
     messages: &[crate::types::message::Message],
     team_info: Option<&TeamInfo>,
@@ -4273,7 +4289,37 @@ pub fn record_typed_messages_with_team(
     let project_path = crate::bootstrap::state::get_original_cwd()
         .display()
         .to_string();
-    let entries = typed_messages_as_transcript_values(messages);
+    let mut starting_parent_uuid = starting_parent_uuid_hint.map(String::from);
+    let mut new_messages = Vec::new();
+    {
+        let message_set = get_session_messages(&session_id);
+        let recorded = message_set
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        for message in messages
+            .iter()
+            .filter(|message| is_loggable_message(message))
+        {
+            let uuid = message.uuid();
+            if !uuid.is_empty() && recorded.contains(uuid) {
+                // Every loggable message is a chain participant
+                // (`isChainParticipant` only excludes progress, :154-156).
+                if new_messages.is_empty() {
+                    starting_parent_uuid = Some(uuid.to_string());
+                }
+            } else {
+                new_messages.push(message);
+            }
+        }
+    }
+    // Converted after the set's lock is released: `append_entry` takes it for
+    // writing, and a large batch (images) should not hold other writers up.
+    // A loggable message always converts, so the walk above saw the same
+    // messages as new.
+    let entries = new_messages
+        .into_iter()
+        .filter_map(|message| typed_message_entry(message).map(|(entry, _)| entry))
+        .collect::<Vec<_>>();
     // The file is routed by the original cwd; the entries carry `getCwd()`
     // (`sessionStorage.ts:1059`).
     let stamp = SessionStamp::new(&session_id, &crate::utils::cwd::get_cwd(), team_info);
@@ -4281,7 +4327,7 @@ pub fn record_typed_messages_with_team(
         &project_path,
         &session_id,
         &entries,
-        starting_parent_uuid_hint,
+        starting_parent_uuid.as_deref(),
         &stamp,
     )
 }
@@ -4338,9 +4384,11 @@ pub fn apply_assistant_delta_to_queued_record(
 /// The one CC branch that DOES detach is
 /// `transformMessagesForExternalTranscript` (`:4396-4447`, non-`ant` only),
 /// and only for a message that is `isVirtual` or that had a REPL tool
-/// use/result stripped; every other message returns as `[m]`, unchanged. None
-/// of `isVirtual`, the REPL tool, or that transform exists in this port, so
-/// the identity-preserving branch is the whole surface here.
+/// use/result stripped; it also drops a user or assistant whose content
+/// array is empty (`filtered.length === 0 → []`), and every other message
+/// returns as `[m]`, unchanged. None of `isVirtual`, the REPL tool, or that
+/// transform exists in this port, and no Rust producer records an empty
+/// content array, so the identity-preserving branch is the whole surface here.
 ///
 /// Subagents are on that exact path, not merely inheriting it from the main
 /// loop: `runAgent.ts:750` and `forkedAgent.ts:546` both drive `query()`, and
@@ -5154,14 +5202,14 @@ fn typed_message_entry(
         }
         Message::System(message) => Some((system_entry_json(message, &entry_uuid), entry_uuid)),
         Message::Attachment(message) => {
-            let payload = message.payload_for_transcript();
             // CC `isLoggableMessage` (sessionStorage.ts:4351-4367) — the other
             // half of the rule whose `progress` arm is implemented below; the
-            // gate itself lives in `attachment_row_is_withheld` because every
+            // gate itself lives in `attachment_type_is_withheld` because every
             // attachment-typed row takes it, not just this arm.
-            if attachment_row_is_withheld(&payload) {
+            if attachment_type_is_withheld(attachment_transcript_type(message)) {
                 return None;
             }
+            let payload = message.payload_for_transcript();
             Some((
                 serde_json::json!({
                     "type":"attachment",
@@ -5204,16 +5252,40 @@ fn typed_message_entry(
 /// utils/attachments.ts:3201-3210; hooks.ts:2168-2716,
 /// sessionStart.ts:164-171), and CC keys the filter on the wire type
 /// (sessionStorage.ts:4357).
-fn attachment_row_is_withheld(payload: &serde_json::Value) -> bool {
+fn attachment_type_is_withheld(attachment_type: &str) -> bool {
     if crate::utils::build_profile::build_audience().is_internal() {
         return false;
     }
-    let is_hook_context =
-        payload.get("type").and_then(|value| value.as_str()) == Some("hook_additional_context");
     let keep_hook_context = crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT").as_deref(),
     );
-    !(is_hook_context && keep_hook_context)
+    !(attachment_type == "hook_additional_context" && keep_hook_context)
+}
+
+/// The `attachment.type` the written row carries: the verbatim payload's
+/// when the attachment came off a transcript, else the typed one's.
+fn attachment_transcript_type(message: &crate::types::message::AttachmentMessage) -> &str {
+    message
+        .wire_payload
+        .as_ref()
+        .and_then(|payload| payload.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| message.attachment_type())
+}
+
+/// Maps to: CC `isLoggableMessage` (sessionStorage.ts:4351-4367) on the typed
+/// union: progress is never written, and attachments only per
+/// [`attachment_type_is_withheld`]. Checked before any conversion so
+/// `recordTranscript`'s dedup walk only ever sees loggable messages, as
+/// `cleanMessagesForLogging` runs first there (:1414).
+fn is_loggable_message(message: &crate::types::message::Message) -> bool {
+    match message {
+        crate::types::message::Message::Progress(_) => false,
+        crate::types::message::Message::Attachment(attachment) => {
+            !attachment_type_is_withheld(attachment_transcript_type(attachment))
+        }
+        _ => true,
+    }
 }
 
 /// Maps to: CC `utils/sessionStorage.ts#isTranscriptMessage`.
@@ -5268,6 +5340,17 @@ fn insert_message_chain(
         let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let is_boundary = msg_type == "system"
             && msg.get("subtype").and_then(|v| v.as_str()) == Some(SUBTYPE_COMPACT_BOUNDARY);
+        // CC `insertMessageChain` (sessionStorage.ts:1029-1037): a tool result
+        // hangs off the assistant that called the tool, set when it was
+        // created, rather than off whatever was written just before it.
+        let effective_parent_uuid = msg_type
+            .eq("user")
+            .then(|| msg.get("sourceToolAssistantUUID"))
+            .flatten()
+            .and_then(serde_json::Value::as_str)
+            .filter(|uuid| !uuid.is_empty())
+            .map(String::from)
+            .or_else(|| parent_uuid.clone());
 
         let mut entry = (*msg).clone();
         if let Some(obj) = entry.as_object_mut() {
@@ -5280,7 +5363,7 @@ fn insert_message_chain(
                 if is_boundary {
                     serde_json::Value::Null
                 } else {
-                    parent_uuid
+                    effective_parent_uuid
                         .as_ref()
                         .map(|parent| serde_json::Value::String(parent.clone()))
                         .unwrap_or(serde_json::Value::Null)
@@ -5364,6 +5447,20 @@ fn insert_message_chain(
         if is_chain_participant(msg) {
             if let Some(uuid) = msg.get("uuid").and_then(|v| v.as_str()) {
                 parent_uuid = Some(uuid.to_string());
+            }
+        }
+    }
+
+    // CC :1071-1081: cache this batch's user prompt for
+    // `reAppendSessionMetadata`, so the resume picker shows what the user was
+    // last doing; overwritten on every batch that has one.
+    if !is_sidechain && session_id == crate::bootstrap::state::get_session_id() {
+        if let Some(text) = get_first_meaningful_user_message_text_content(messages.iter().copied())
+        {
+            let flat = text.replace('\n', " ");
+            let last_prompt = truncate_prompt_text(flat.js_trim(), 200);
+            if let Ok(mut meta) = get_project().current_session_meta.write() {
+                meta.last_prompt = Some(last_prompt);
             }
         }
     }
@@ -5859,7 +5956,12 @@ fn re_append_session_metadata_inner(
     let sid = cache.session_id.clone();
     let mut entries = Vec::new();
 
-    if let Some(ref prompt) = cache.last_prompt {
+    // `if (this.currentSessionLastPrompt)`: an empty prompt is not written.
+    if let Some(prompt) = cache
+        .last_prompt
+        .as_ref()
+        .filter(|prompt| !prompt.is_empty())
+    {
         entries.push(serde_json::json!({
             "type": "last-prompt",
             "lastPrompt": prompt,
@@ -8393,6 +8495,299 @@ mod tests {
         assert_eq!(row["cwd"], moved.display().to_string());
         assert_eq!(row["slug"], "stamped-plan");
         assert_eq!(row["entrypoint"], "cli");
+    }
+
+    /// Runs `body` against a fresh main-session transcript with writes on, and
+    /// returns the file's rows after a flush.
+    fn with_main_transcript(body: impl FnOnce(&str)) -> Vec<Value> {
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        let root = std::env::temp_dir().join(format!("cometix-main-chain-{}", Uuid::new_v4()));
+        let _projects = set_test_projects_dir_override(root.join("projects"));
+        let original = root.join("project");
+        fs::create_dir_all(&original).unwrap();
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        let _project = PinnedProjectDir::at(&original);
+        let session_id = Uuid::new_v4().to_string();
+        crate::bootstrap::state::switch_session(&session_id, None);
+        clear_session_metadata();
+        reset_session_file_pointer();
+
+        body(&session_id);
+        futures::executor::block_on(flush_session_storage()).unwrap();
+
+        let rows = read_jsonl(&get_session_file_path(
+            &original.display().to_string(),
+            &session_id,
+        ));
+        clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        let _ = fs::remove_dir_all(&root);
+        rows
+    }
+
+    fn parent_of<'a>(rows: &'a [Value], uuid: &str) -> Option<&'a str> {
+        rows.iter()
+            .find(|row| row["uuid"] == uuid)
+            .unwrap_or_else(|| panic!("{uuid} was written"))["parentUuid"]
+            .as_str()
+    }
+
+    /// CC `recordTranscript` (`sessionStorage.ts:1408-1448`): handed the whole
+    /// history again, the recorded messages are a prefix that moves the
+    /// starting parent and only the new tail is written.
+    #[test]
+    fn the_whole_history_again_writes_only_the_new_tail_like_official() {
+        let first = [
+            sidechain_user_message("u1", "first"),
+            streamed_sidechain_assistant("a1", "answer"),
+        ];
+        let rows = with_main_transcript(|_| {
+            record_typed_messages_with_team(&first, None, None).unwrap();
+            let mut again = first.to_vec();
+            again.push(sidechain_user_message("u2", "second"));
+            record_typed_messages_with_team(&again, None, None).unwrap();
+        });
+        let uuids = rows
+            .iter()
+            .filter_map(|row| row["uuid"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(uuids, ["u1", "a1", "u2"]);
+        assert_eq!(parent_of(&rows, "u2"), Some("a1"));
+    }
+
+    /// CC `insertMessageChain` (`sessionStorage.ts:1029-1037`): a tool result
+    /// hangs off the assistant that called the tool; what follows chains on
+    /// from the tool result itself.
+    #[test]
+    fn a_tool_result_hangs_off_its_calling_assistant_like_official() {
+        let crate::types::message::Message::User(mut result) =
+            sidechain_user_message("result", "tool output")
+        else {
+            unreachable!()
+        };
+        result.source_tool_assistant_uuid = Some("caller".to_string());
+        let rows = with_main_transcript(|_| {
+            record_typed_messages_with_team(
+                &[
+                    sidechain_user_message("prompt", "go"),
+                    streamed_sidechain_assistant("caller", "calling"),
+                    streamed_sidechain_assistant("sibling", "another block"),
+                    crate::types::message::Message::User(result),
+                    sidechain_user_message("next", "then"),
+                ],
+                None,
+                None,
+            )
+            .unwrap();
+        });
+        assert_eq!(parent_of(&rows, "sibling"), Some("caller"));
+        assert_eq!(parent_of(&rows, "result"), Some("caller"));
+        assert_eq!(parent_of(&rows, "next"), Some("result"));
+    }
+
+    /// What the writer now produces for parallel tool calls — each result
+    /// under its own caller, one branch per result — reads back whole: the
+    /// chain from the last result recovers the sibling result
+    /// (`recoverOrphanedParallelToolResults`, sessionStorage.ts:2118-2196).
+    #[test]
+    fn parallel_tool_results_written_on_their_callers_read_back_whole_like_official() {
+        let calling = |uuid: &str, tool_use_id: &str| {
+            crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
+                uuid: uuid.to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![
+                    crate::types::message::AssistantContent::ToolUse(
+                        crate::types::message::ToolUseBlock {
+                            id: crate::types::ids::ToolUseId(tool_use_id.to_string()),
+                            name: "Bash".to_string(),
+                            input: serde_json::json!({"command": "true"}),
+                        },
+                    ),
+                    crate::types::message::AssistantContent::MessageIdentity(
+                        crate::types::message::AssistantMessageIdentity::new(
+                            None,
+                            Some("msg_parallel".to_string()),
+                        ),
+                    ),
+                ],
+                model: Some("claude-test".to_string()),
+                stop_reason: None,
+                usage: None,
+            })
+        };
+        let result = |uuid: &str, tool_use_id: &str, caller: &str| {
+            let crate::types::message::Message::User(mut user) =
+                sidechain_user_message(uuid, "unused")
+            else {
+                unreachable!()
+            };
+            user.content = vec![crate::types::message::UserContent::ToolResult(
+                crate::types::message::ToolResult {
+                    tool_use_id: crate::types::ids::ToolUseId(tool_use_id.to_string()),
+                    content: "ok".to_string(),
+                    is_error: false,
+                    content_blocks: Vec::new(),
+                    tool_use_result: None,
+                },
+            )];
+            user.source_tool_assistant_uuid = Some(caller.to_string());
+            crate::types::message::Message::User(user)
+        };
+        let rows = with_main_transcript(|_| {
+            record_typed_messages_with_team(
+                &[
+                    sidechain_user_message("prompt", "run both"),
+                    calling("a1", "toolu_1"),
+                    calling("a2", "toolu_2"),
+                    result("r1", "toolu_1", "a1"),
+                    result("r2", "toolu_2", "a2"),
+                ],
+                None,
+                None,
+            )
+            .unwrap();
+        });
+        assert_eq!(parent_of(&rows, "r1"), Some("a1"));
+        assert_eq!(parent_of(&rows, "r2"), Some("a2"));
+
+        let session = build_session(
+            rows.into_iter()
+                .filter(|row| is_transcript_message(row))
+                .collect(),
+        );
+        let chain = build_conversation_chain(&session, "r2");
+        assert_eq!(uuids(&chain), vec!["prompt", "a1", "a2", "r1", "r2"]);
+    }
+
+    /// CC `removeTranscriptMessage` (`sessionStorage.ts:1472-1474`, `:871`)
+    /// rewrites the file only: the uuid stays in the session set, so the same
+    /// message handed in again is treated as recorded.
+    #[test]
+    fn a_removed_message_stays_recorded_in_the_session_set_like_official() {
+        let rows = with_main_transcript(|session_id| {
+            record_typed_messages_with_team(&[sidechain_user_message("gone", "draft")], None, None)
+                .unwrap();
+            futures::executor::block_on(flush_session_storage()).unwrap();
+            futures::executor::block_on(remove_transcript_message("gone")).unwrap();
+            assert!(does_message_exist_in_session(session_id, "gone"));
+            record_typed_messages_with_team(&[sidechain_user_message("gone", "draft")], None, None)
+                .unwrap();
+        });
+        assert!(rows.iter().all(|row| row["uuid"] != "gone"), "{rows:?}");
+    }
+
+    /// CC `insertMessageChain` (`sessionStorage.ts:1071-1081`): each batch's
+    /// first meaningful user text, `replace(/\n/g, ' ').trim()`, and past 200
+    /// UTF-16 units `slice(0, 200).trim() + '…'`, becomes the session's last
+    /// prompt — not for a sidechain batch — and `reAppendSessionMetadata`
+    /// writes it only when non-empty (`:767-772`).
+    #[test]
+    fn the_last_user_prompt_is_cached_for_the_resume_picker_like_official() {
+        let mut cached = Vec::new();
+        let record = |uuid: &str, text: &str| {
+            record_typed_messages_with_team(&[sidechain_user_message(uuid, text)], None, None)
+                .unwrap();
+            get_current_session_metadata().last_prompt
+        };
+        let rows = with_main_transcript(|session_id| {
+            cached.push(record("p1", "  fix the\nbuild  "));
+            // A batch with no user text leaves it as it was.
+            record_typed_messages_with_team(
+                &[streamed_sidechain_assistant("a1", "done")],
+                None,
+                None,
+            )
+            .unwrap();
+            cached.push(get_current_session_metadata().last_prompt);
+            // A sidechain batch does not touch it.
+            let (entry, _) = typed_message_entry(&sidechain_user_message("side", "agent work"))
+                .expect("a user message converts");
+            let project_path = crate::bootstrap::state::get_original_cwd()
+                .display()
+                .to_string();
+            let stamp = SessionStamp::new(session_id, &crate::utils::cwd::get_cwd(), None);
+            insert_message_chain(
+                &project_path,
+                session_id,
+                &[&entry],
+                None,
+                Some("agent-1"),
+                true,
+                &stamp,
+            )
+            .unwrap();
+            cached.push(get_current_session_metadata().last_prompt);
+            // Sliced, then trimmed, then the ellipsis.
+            cached.push(record(
+                "p2",
+                &format!("{} {}", "x".repeat(199), "y".repeat(10)),
+            ));
+            // UTF-16 units: each emoji is two.
+            cached.push(record("p3", &"😀".repeat(150)));
+            re_append_session_metadata().unwrap();
+            // Whitespace only caches "", which the re-append skips.
+            cached.push(record("p4", " \n "));
+            re_append_session_metadata().unwrap();
+        });
+        assert_eq!(
+            cached,
+            [
+                Some("fix the build".to_string()),
+                Some("fix the build".to_string()),
+                Some("fix the build".to_string()),
+                Some(format!("{}…", "x".repeat(199))),
+                Some(format!("{}…", "😀".repeat(100))),
+                Some(String::new()),
+            ]
+        );
+        let written = rows
+            .iter()
+            .filter(|row| row["type"] == "last-prompt")
+            .map(|row| row["lastPrompt"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(written, [format!("{}…", "😀".repeat(100))]);
+    }
+
+    /// CC `recordTranscript` filters (`cleanMessagesForLogging`, :1414) before
+    /// it walks the set (:1416-1430): a progress message between recorded
+    /// ones is gone before the walk, so it cannot end the recorded prefix.
+    #[test]
+    fn the_prefix_walk_runs_on_loggable_messages_only_like_official() {
+        let progress =
+            crate::types::message::Message::Progress(crate::types::message::ProgressMessage {
+                uuid: "tick".to_string(),
+                timestamp: chrono::Utc::now(),
+                tool_use_id: "toolu_progress".to_string(),
+                parent_tool_use_id: "toolu_progress".to_string(),
+                data: crate::types::message::ToolUseProgressMessage::BashProgress {
+                    output: "tick".to_string(),
+                    full_output: "tick".to_string(),
+                    elapsed_time_seconds: 1,
+                    total_lines: 1,
+                    total_bytes: None,
+                    task_id: None,
+                    timeout_ms: None,
+                },
+            });
+        let first = [
+            sidechain_user_message("u1", "first"),
+            progress,
+            streamed_sidechain_assistant("a1", "answer"),
+        ];
+        let rows = with_main_transcript(|_| {
+            record_typed_messages_with_team(&first, None, None).unwrap();
+            let mut again = first.to_vec();
+            again.push(sidechain_user_message("u2", "second"));
+            record_typed_messages_with_team(&again, None, None).unwrap();
+        });
+        assert!(rows.iter().all(|row| row["uuid"] != "tick"));
+        assert_eq!(parent_of(&rows, "u2"), Some("a1"));
     }
 
     /// After a print resume (`switchSession` + `resetSessionFilePointer`, no
