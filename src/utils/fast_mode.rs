@@ -113,6 +113,23 @@ pub fn is_fast_mode_cooldown() -> bool {
     COOLDOWN_UNTIL_MS.load(Ordering::Relaxed) > now_ms()
 }
 
+/// Maps to: CC `getFastModeState(model, fastModeUserEnabled)`
+/// (`utils/fastMode.ts:319-335`), the `fast_mode_state` an SDK result and
+/// the init message carry.
+pub fn get_fast_mode_state(model: Option<&str>, fast_mode_user_enabled: bool) -> &'static str {
+    let enabled = is_fast_mode_enabled()
+        && is_fast_mode_available()
+        && fast_mode_user_enabled
+        && is_fast_mode_supported_by_model(model);
+    if enabled && is_fast_mode_cooldown() {
+        return "cooldown";
+    }
+    if enabled {
+        return "on";
+    }
+    "off"
+}
+
 pub fn trigger_fast_mode_cooldown(duration: std::time::Duration) {
     COOLDOWN_UNTIL_MS.store(
         now_ms().saturating_add(duration.as_millis() as u64),

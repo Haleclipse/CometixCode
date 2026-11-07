@@ -1478,49 +1478,6 @@ pub fn initialize_is_interactive(cli_args: &[String]) {
     apply_is_interactive(cli_args, std::io::stdout().is_terminal());
 }
 
-/// Maps to: CC `main.tsx:2108-2170` — the print action's `systemPrompt` /
-/// `appendSystemPrompt` resolution (`--system-prompt[-file]`,
-/// `--append-system-prompt[-file]`), returned as the
-/// `(customSystemPrompt, appendSystemPrompt)` pair `main.tsx` later hands
-/// `cli/print.ts#ask` and, through it, `QueryEngine.ts:141-142`.
-///
-/// CC has no named function here — the block is inline in the commander
-/// action — so this is the extraction. `--foo` and `--foo-file` together are
-/// a parse-time error in `cli/parse.rs` (CC `:2111-2117` / `:2145-2151`), so
-/// only the file read remains: ENOENT and other read failures both surface as
-/// the returned error (CC `:2124-2138` writes them to stderr and exits 1).
-///
-/// `which` selects one half so the headless engine can resolve lazily, only
-/// when an SDK `initialize` override (`print.ts:4369-4375`) has not already
-/// supplied that half.
-pub(crate) fn resolve_headless_system_prompt(
-    config: &crate::cli::CliConfig,
-    which: HeadlessSystemPromptSlot,
-) -> Result<Option<String>, String> {
-    let (inline, file) = match which {
-        HeadlessSystemPromptSlot::Custom => (&config.system_prompt, &config.system_prompt_file),
-        HeadlessSystemPromptSlot::Append => (
-            &config.append_system_prompt,
-            &config.append_system_prompt_file,
-        ),
-    };
-    match (inline, file) {
-        (Some(prompt), _) => Ok(Some(prompt.clone())),
-        (_, Some(path)) => std::fs::read_to_string(path)
-            .map(Some)
-            .map_err(|error| format!("failed to read {}: {error}", path.display())),
-        _ => Ok(None),
-    }
-}
-
-/// The two halves of `main.tsx:2108-2170`: `systemPrompt` (`:2109-2140`) and
-/// `appendSystemPrompt` (`:2143-2170`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HeadlessSystemPromptSlot {
-    Custom,
-    Append,
-}
-
 /// Maps to: CC `main.tsx:2755-2785` — the print action's `tools` value, i.e.
 /// the `tools` argument `cli/print.ts#ask` receives and feeds `buildAllTools`
 /// as `initialTools` (`print.ts:1481`).

@@ -2,6 +2,16 @@
 //!
 //! Maps to CC `utils/messages/systemInit.ts:1-95`.
 
+/// Maps to: CC `sdkCompatToolName(name)` (`utils/messages/systemInit.ts:23-25`):
+/// SDK consumers still see the Agent tool under its legacy name.
+pub(crate) fn sdk_compat_tool_name(name: &str) -> &str {
+    if name == crate::tools::agent_tool::constants::AGENT_TOOL_NAME {
+        crate::tools::agent_tool::constants::LEGACY_AGENT_TOOL_NAME
+    } else {
+        name
+    }
+}
+
 fn mcp_server_statuses(state: &crate::state::app_state_store::McpState) -> Vec<serde_json::Value> {
     state
         .clients
@@ -38,13 +48,7 @@ pub(crate) fn build_system_init_message(
     let tools = context
         .tools
         .iter()
-        .map(|tool| {
-            if tool.name == "Agent" {
-                "Task".to_string()
-            } else {
-                tool.name.clone()
-            }
-        })
+        .map(|tool| sdk_compat_tool_name(&tool.name).to_string())
         .collect::<Vec<_>>();
     let mcp_servers = mcp_server_statuses(&context.mcp_state);
     let commands = context

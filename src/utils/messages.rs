@@ -241,16 +241,34 @@ pub fn is_synthetic_message(message: &crate::types::message::Message) -> bool {
         },
         _ => None,
     };
-    text.is_some_and(|text| {
-        matches!(
-            text,
-            INTERRUPT_MESSAGE
-                | INTERRUPT_MESSAGE_FOR_TOOL_USE
-                | CANCEL_MESSAGE
-                | REJECT_MESSAGE
-                | NO_RESPONSE_REQUESTED
-        )
-    })
+    text.is_some_and(|text| SYNTHETIC_MESSAGES.contains(&text))
+}
+
+/// Maps to: CC `utils/messages.ts:302-308` `SYNTHETIC_MESSAGES`.
+pub const SYNTHETIC_MESSAGES: [&str; 5] = [
+    INTERRUPT_MESSAGE,
+    INTERRUPT_MESSAGE_FOR_TOOL_USE,
+    CANCEL_MESSAGE,
+    REJECT_MESSAGE,
+    NO_RESPONSE_REQUESTED,
+];
+
+/// Maps to: CC `countToolCalls(messages, toolName)` (`utils/messages.ts:
+/// 4691-4714`): the assistant messages with at least one `tool_use` block
+/// for `tool_name`. The `maxCount` early exit has no caller here.
+pub fn count_tool_calls(messages: &[crate::types::message::Message], tool_name: &str) -> usize {
+    use crate::types::message::{AssistantContent, Message};
+    messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+                Message::Assistant(assistant) if assistant.content.iter().any(|block| {
+                    matches!(block, AssistantContent::ToolUse(tool_use) if tool_use.name == tool_name)
+                })
+            )
+        })
+        .count()
 }
 
 /// Maps to: CC `utils/messages.ts` `SYNTHETIC_TOOL_RESULT_PLACEHOLDER`.

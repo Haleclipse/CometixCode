@@ -466,6 +466,14 @@ impl AssistantMessage {
             .find(|content| !matches!(content, AssistantContent::MessageIdentity(_)))
     }
 
+    /// CC `last(message.message.content)`: the last real content block.
+    pub fn last_content_block(&self) -> Option<&AssistantContent> {
+        self.content
+            .iter()
+            .rev()
+            .find(|content| !matches!(content, AssistantContent::MessageIdentity(_)))
+    }
+
     /// Attaches one canonical identity while preserving API content order.
     pub fn attach_identity(&mut self, identity: AssistantMessageIdentity) {
         self.content

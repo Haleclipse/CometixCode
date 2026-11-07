@@ -6,7 +6,7 @@
 
 use crate::cli::CliConfig;
 use crate::query::{QueryCommand, QueryEvent};
-use crate::types::message::{AssistantContent, Message, TokenUsage};
+use crate::types::message::{AssistantContent, Message};
 use crate::utils::process_env::JsTruthy;
 use crate::utils::string_utils::{js_parse_int, js_string_to_number};
 use std::future::Future;
@@ -53,19 +53,6 @@ struct QueryEngineOverrides {
     permission_mode: Option<crate::types::permissions::PermissionMode>,
     mcp_state: Option<crate::state::app_state_store::McpState>,
     read_state_seeds: Vec<crate::utils::query_helpers::ReadFileStateEntry>,
-}
-
-/// Values consumed by `cli/print.ts` result framing.
-#[derive(Default)]
-pub(crate) struct QueryEngineOutcome {
-    pub(crate) text: String,
-    pub(crate) structured: Option<serde_json::Value>,
-    pub(crate) usage: TokenUsage,
-    pub(crate) turns: usize,
-    pub(crate) reason: String,
-    pub(crate) stop_reason: Option<String>,
-    pub(crate) errors: Vec<String>,
-    pub(crate) permission_denials: Vec<serde_json::Value>,
 }
 
 /// L1 transport: CC async-generator `yield SDKMessage` ≙ ordered sink calls
@@ -264,7 +251,7 @@ impl QueryEngine {
         &mut self,
         prompt: String,
         replay_input: Option<QueryEngineReplayInput>,
-    ) -> Result<QueryEngineOutcome, String> {
+    ) -> Result<(), String> {
         self.control.begin_user();
         let tool_schema = self.tool_schema().cloned();
         let engine_schema = self.schema().cloned();
@@ -279,7 +266,6 @@ impl QueryEngine {
             tool_schema_from_init: self.schema.is_none() && self.init_schema.is_some(),
             engine_schema,
             app_store: &mut self.app_store,
-            stream_json: self.output_sink.is_some(),
             messages: &mut self.mutable_messages,
             context: &mut self.context,
             resume: &mut self.resume,
@@ -440,11 +426,14 @@ impl QueryEngine {
 }
 
 /// Maps to CC `QueryEngine.ts:1186-1295` exported `ask(...)`, retaining one engine across SDK turns.
+///
+/// Everything the ask yields, its result included, goes to the output sink;
+/// `Err` is CC's ask throwing (print's `run()` catch, `print.ts:2424-2452`).
 pub(crate) async fn ask(
     engine: &mut QueryEngine,
     prompt: String,
     replay_input: Option<QueryEngineReplayInput>,
-) -> Result<QueryEngineOutcome, String> {
+) -> Result<(), String> {
     engine.submit_message(prompt, replay_input).await
 }
 
@@ -455,36 +444,42 @@ fn emit_output(sink: Option<&QueryEngineOutputSink>, value: serde_json::Value) {
 }
 
 /// CC `recordTranscript(messages)` as the QueryEngine calls it: no team
-/// info, no parent hint. A failure is kept for the result (the Rust-only
-/// `session_persistence_error`, QE census §5 item 7) rather than ending the
-/// turn.
-fn record_transcript<'a>(
-    messages: impl IntoIterator<Item = &'a Message>,
-    persistence_error: &mut Option<String>,
-) {
-    if let Err(error) =
-        crate::utils::session_storage::record_typed_messages_with_team(messages, None, None)
-    {
-        persistence_error.get_or_insert_with(|| error.to_string());
+/// info, no parent hint. Where CC awaits it, a failure throws out of the ask
+/// (`Err`); where CC does not ([`log_void_record`]), it is only logged.
+fn record_transcript<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Result<(), String> {
+    crate::utils::session_storage::record_typed_messages_with_team(messages, None, None)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// A record CC fires with `void` (assistant, progress and attachment
+/// messages, `--bare`'s pre-query write): its failure is an unhandled
+/// rejection, which the process logs and carries on from.
+fn log_void_record(recorded: Result<(), String>) {
+    if let Err(error) = recorded {
+        crate::utils::debug::log_for_debugging(&format!(
+            "Failed to record the transcript: {error}"
+        ));
     }
 }
 
 /// CC `if (persistSession) { if (isEnvTruthy(CLAUDE_CODE_EAGER_FLUSH) ||
 /// isEnvTruthy(CLAUDE_CODE_IS_COWORK)) await flushSessionStorage() }`, the
 /// block every QueryEngine flush point repeats (`QueryEngine.ts:456-461`,
-/// `:610-615`, `:844-849`, `:974-979`, `:1017-1022`, `:1074-1079`).
-async fn flush_if_eager(persistence_error: &mut Option<String>) {
+/// `:610-615`, `:844-849`, `:974-979`, `:1017-1022`, `:1074-1079`). Awaited,
+/// so a failure throws out of the ask.
+async fn flush_if_eager() -> Result<(), String> {
     use crate::utils::env_utils::is_env_truthy;
     use crate::utils::process_env::var;
     if !crate::utils::session_storage::is_session_write_enabled()
         || !(is_env_truthy(var("CLAUDE_CODE_EAGER_FLUSH").as_deref())
             || is_env_truthy(var("CLAUDE_CODE_IS_COWORK").as_deref()))
     {
-        return;
+        return Ok(());
     }
-    if let Err(error) = crate::utils::session_storage::flush_session_storage().await {
-        persistence_error.get_or_insert_with(|| error.to_string());
-    }
+    crate::utils::session_storage::flush_session_storage()
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// CC's local `messages` (`QueryEngine.ts:434`) read out of
@@ -511,21 +506,22 @@ fn transcript_view(messages: &[Message], turn_start: usize) -> impl Iterator<Ite
 }
 
 /// One message the query yielded, placed and recorded the way
-/// `QueryEngine.ts:686-933` does.
+/// `QueryEngine.ts:686-933` does. `Err` is an awaited record failing, which
+/// throws out of CC's ask.
 fn push_query_message(
     messages: &mut Vec<Message>,
     turn_start: &mut usize,
     message: Message,
-    persistence_error: &mut Option<String>,
-) {
+) -> Result<(), String> {
     use crate::types::message::SystemMessage;
     match &message {
         // `:687-731`: assistant, user and compact boundary messages join
-        // `messages` and are recorded (assistants without waiting, which a
-        // synchronous record here does not distinguish).
+        // `messages` and are recorded — assistants without waiting (`void`),
+        // the others awaited.
         Message::Assistant(_)
         | Message::User(_)
         | Message::System(SystemMessage::CompactBoundary { .. }) => {
+            let awaited = !matches!(message, Message::Assistant(_));
             let mut splices = false;
             if let Message::System(SystemMessage::CompactBoundary {
                 compact_metadata: Some(metadata),
@@ -548,11 +544,21 @@ fn push_query_message(
                         .iter()
                         .rposition(|message| message.uuid() == tail_uuid)
                 }) {
-                    record_transcript(&messages[..=tail_index], persistence_error);
+                    record_transcript(&messages[..=tail_index])?;
                 }
             }
             messages.push(message);
-            record_transcript(transcript_view(messages, *turn_start), persistence_error);
+            let recorded = record_transcript(transcript_view(messages, *turn_start));
+            if awaited {
+                if let Err(error) = recorded {
+                    // CC threw before its switch pushed the message onto
+                    // `mutableMessages`.
+                    messages.pop();
+                    return Err(error);
+                }
+            } else {
+                log_void_record(recorded);
+            }
             if splices {
                 // `:918-933`: a boundary with metadata releases everything
                 // before it, in both arrays; what follows is all this turn's.
@@ -566,10 +572,11 @@ fn push_query_message(
         // dropped by `isLoggableMessage` and never reaches the file).
         Message::Progress(_) | Message::Attachment(_) => {
             messages.push(message);
-            record_transcript(transcript_view(messages, *turn_start), persistence_error);
+            log_void_record(record_transcript(transcript_view(messages, *turn_start)));
         }
         Message::System(_) => messages.push(message),
     }
+    Ok(())
 }
 
 /// One pending read-state seed applied as `mergeFileStateCaches`
@@ -606,7 +613,6 @@ struct QueryRunInput<'a> {
     /// print.ts:2166).
     engine_schema: Option<serde_json::Value>,
     app_store: &'a mut Option<crate::state::store::AppStore>,
-    stream_json: bool,
     /// CC `this.mutableMessages`.
     messages: &'a mut Vec<Message>,
     context: &'a mut Option<crate::tool::ToolUseContext>,
@@ -622,7 +628,7 @@ struct QueryRunInput<'a> {
 
 /// Internal Rust lowering of CC `QueryEngine.ts:209-1156` `submitMessage()`
 /// onto the shared `query.ts` actor.
-async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, String> {
+async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     let QueryRunInput {
         config,
         mut prompt,
@@ -630,7 +636,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         tool_schema_from_init,
         engine_schema,
         app_store,
-        stream_json,
         messages,
         context: context_slot,
         resume: resume_slot,
@@ -642,31 +647,19 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         permission_resolver,
         handle_elicitation,
     } = input;
-    // Task-required L2 validation before startup/context construction. QueryEngine
-    // owns only the unknown-name error; the source-shaped permission owner parses
-    // `--tools`, and the canonical Tool registry owns primary/alias lookup.
-    if let Some(raw_tools) = config.tools.as_deref() {
-        let requested_tools =
-            crate::utils::permissions::permission_setup::parse_base_tools_from_cli(raw_tools);
-        let available_tools = tokio::task::spawn_blocking(crate::tools::get_all_base_tools)
-            .await
-            .map_err(|error| error.to_string())?;
-        let unknown_tools = requested_tools
-            .into_iter()
-            .filter(|name| crate::types::tools::find_tool_by_name(&available_tools, name).is_none())
-            .collect::<Vec<_>>();
-        if !unknown_tools.is_empty() {
-            return Err(format!(
-                "Unknown tool(s) passed to --tools: {}",
-                unknown_tools.join(", ")
-            ));
-        }
-    }
     // CC `print.ts:2155` passes `cwd: cwd()` (the process cwd) into each
     // `ask()`, and `QueryEngine.ts:239` `setCwd(cwd)` starts every submit from
-    // it: a Bash `cd` lasts for one ask's tool loop, not across asks.
+    // it: a Bash `cd` lasts for one ask's tool loop, not across asks. A name
+    // in `--tools` that matches no tool is not an error: the permission setup
+    // disallows every tool outside the list (`permissionSetup.ts:902-910`).
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     crate::utils::shell::set_cwd(&cwd, None)?;
+    // CC `QueryEngine.ts:241`; every result's `duration_ms` counts from here.
+    let started = std::time::Instant::now();
+    // CC's engine fields (`QueryEngine.ts:188-189`), fresh for every ask since
+    // print builds a new engine per ask (`:1249`).
+    let mut permission_denials = Vec::new();
+    let mut total_usage = crate::services::api::claude::EMPTY_USAGE;
     // A4: source command loading is awaited; the process executor must stay
     // available for the canonical plugin promises while this sync facade waits.
     let command_cwd = cwd.clone();
@@ -740,11 +733,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     // from "You are a Claude agent, built on Anthropic's Claude Agent SDK." to
     // the "...running within the Claude Agent SDK." preset for `-p
     // --append-system-prompt` runs — the block the server's cache policy
-    // prefix-matches on. Resolved here so a bad override fails before the
-    // kept context leaves its slot; assigned below with the other per-ask
-    // options.
+    // prefix-matches on. Assigned below with the other per-ask options.
     let (custom_system_prompt, append_system_prompt) =
-        resolve_system_prompt_overrides(config, overrides)?;
+        resolve_system_prompt_overrides(config, overrides);
     let initial_main_loop_model = initial_main_loop_model(overrides);
     let structured_required = engine_schema.is_some();
     // The Rust engine derives from `CliConfig` what CC threads through three
@@ -926,6 +917,15 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         .keys()
         .cloned()
         .collect();
+    // CC `QueryEngine.ts:327-333`: the Stop-hook enforcement (the stand-in
+    // after the query) is registered only when the pool holds the tool.
+    let structured_output_enforced = structured_required
+        && context.tools.iter().any(|tool| {
+            crate::types::tools::tool_matches_name(
+                tool,
+                crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME,
+            )
+        });
     let prompt_config = config.clone();
     let prompt_tools = context.tools.clone();
     let prompt_clients = context.mcp_state.clients.clone();
@@ -1027,7 +1027,25 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     if let Some(store) = &command_permission_store {
         store.set_tool_permission_context(command_permission_context.clone());
     }
+    // `getFastModeState(mainLoopModel, initialAppState.fastMode)`: the ask's
+    // model and starting setting, read where each result is yielded.
+    let fast_mode = (initial_main_loop_model.as_str(), initial_state.fast_mode);
+    // CC `QueryEngine.ts:540-551`: the init message, every ask, whether or not
+    // it queries, once the user's message(s) went to the transcript
+    // (`:436-463`). Its model is the one the ask runs with. (Every yield
+    // reaches the sink; with none, the values are not built.)
+    let emit_init = |context: &crate::tool::ToolUseContext| {
+        if output_sink.is_some() {
+            emit_output(
+                output_sink,
+                crate::utils::messages::system_init::build_system_init_message(context),
+            );
+        }
+    };
     let Some(mut base) = submitted.query_params else {
+        // The submitted rows join the history, and are written ahead of the
+        // init (`:436-463`), in QE-3.
+        emit_init(&context_before_input);
         if let Some(active_abort) = active_abort {
             let mut state = active_abort
                 .lock()
@@ -1039,20 +1057,27 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         // CC `QueryEngine.ts:556-639` (`!shouldQuery`): the history stays
         // with the engine and is recorded (`:608-616`) — a resumed seed and
         // this session's startup hook rows included — so later asks still
-        // build on it. The submitted rows themselves, and the success result,
-        // are QE-3; until then this path still ends in an error.
-        let mut persistence_error = None;
-        record_transcript(messages.iter(), &mut persistence_error);
-        flush_if_eager(&mut persistence_error).await;
-        // The permission context takes this ask's reset command bucket, as
-        // the query path does below.
+        // build on it. The permission context takes this ask's reset command
+        // bucket, as the query path does below.
         let mut context = context_before_input;
         context.tool_permission_context = command_permission_context;
         *context_slot = Some(context);
-        return Err(match persistence_error {
-            Some(error) => format!("Failed to persist session transcript: {error}"),
-            None => "prompt produced no model query".to_string(),
-        });
+        record_transcript(messages.iter())?;
+        flush_if_eager().await?;
+        // `:618-638`. The submitted rows do not join the history yet, and
+        // the command's `resultText` and its local output messages (`:561-
+        // 606`) are QE-3: `num_turns` counts the rows as `messages` would hold
+        // them, and `result` is empty.
+        let frame = ResultFrame {
+            started,
+            num_turns: (messages.len() + submitted.messages.len()) as i64 - 1,
+            stop_reason: None,
+            usage: &total_usage,
+            permission_denials: &permission_denials,
+            fast_mode,
+        };
+        emit_output(output_sink, frame.success(false, String::new(), None));
+        return Ok(());
     };
     base.tool_use_context.tool_permission_context = command_permission_context;
     // CC `this.mutableMessages.push(...messagesFromUserInput)` and `const
@@ -1065,20 +1090,28 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
     // loop below appends to `mutableMessages` only (`:897-916`) never reach
     // it. [`transcript_view`] reads it out of `messages` from this mark.
     let mut turn_start = messages.len();
-    let mut persistence_error = None;
     // CC `QueryEngine.ts:436-463`: the user's message(s) go to the transcript
     // before the query loop, so a process killed before any API response
-    // still leaves a resumable transcript. `--bare` neither waits for the
-    // write (`void transcriptPromise`, so a failure goes unobserved) nor
-    // flushes.
+    // still leaves a resumable transcript. The write is awaited, so a
+    // failure ends the ask; `--bare` neither waits for it (`void
+    // transcriptPromise`, so a failure goes unobserved) nor flushes.
     if !base.messages.is_empty() {
-        if crate::utils::env_utils::is_bare_mode() {
-            record_transcript(messages.iter(), &mut None);
+        let recorded = if crate::utils::env_utils::is_bare_mode() {
+            log_void_record(record_transcript(messages.iter()));
+            Ok(())
         } else {
-            record_transcript(messages.iter(), &mut persistence_error);
-            flush_if_eager(&mut persistence_error).await;
+            match record_transcript(messages.iter()) {
+                Ok(()) => flush_if_eager().await,
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = recorded {
+            base.tool_use_context.messages = Vec::new();
+            *context_slot = Some(base.tool_use_context);
+            return Err(error);
         }
     }
+    emit_init(&base.tool_use_context);
     if let Some(active_abort) = active_abort {
         let controller = base.tool_use_context.abort_controller.clone();
         let should_abort = {
@@ -1093,11 +1126,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
             controller.abort();
         }
     }
-    if stream_json {
-        emit_output(
-            output_sink,
-            crate::utils::messages::system_init::build_system_init_message(&base.tool_use_context),
-        );
+    if output_sink.is_some() {
         if config.replay_user_messages {
             // Maps to: CC `QueryEngine.ts:466-474` — the replay-ack set is
             // filtered from the SUBMITTED messages, not minted from the raw
@@ -1106,8 +1135,8 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
             // Compact boundaries join CC's set but its ack loop only yields
             // `type === 'user'` entries (`:735-750`), so they emit nothing.
             // Declared deviation: CC acks after the first transcript record
-            // inside the query loop; this emits at the same pre-query slot
-            // the init message uses.
+            // inside the query loop; this emits before the query starts,
+            // after the init message.
             if base.messages.is_empty() {
                 // Legacy pure-prompt shim: the prompt itself is the one
                 // user-authored message.
@@ -1134,32 +1163,35 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
             crate::utils::file_history::file_history_make_snapshot(store, &base.turn_id).await;
         }
     }
-    let mut outcome = QueryEngineOutcome::default();
-    // CC `QueryEngine.ts:1011-1015`: `parseInt(env || '5', 10)`, compared as
-    // `callsThisQuery >= maxRetries` at each user message. NaN never compares
-    // true, so CC would retry without end; it takes the default here
-    // (deviation, `ENV_REDESIGN` D9). The stand-in loop below bounds nudges,
-    // not CC's count: zero or a negative value, which CC turns into
-    // `error_max_structured_output_retries` at the first user message, still
-    // runs one attempt here.
-    let max_attempts = {
-        let parsed = js_parse_int(
-            crate::utils::process_env::var("MAX_STRUCTURED_OUTPUT_RETRIES")
-                .truthy()
-                .as_deref()
-                .unwrap_or("5"),
-            Some(10),
-        );
-        if parsed.is_nan() {
-            5
-        } else {
-            parsed.max(0.0) as usize
-        }
+    // CC `QueryEngine.ts:657-673`: what the results read. The usage is the
+    // stream's (`message_start` resets, `message_delta` updates,
+    // `message_stop` adds to the ask's total); the stop reason is the last
+    // one a message or a `message_delta` carried; the turn count starts at 1
+    // and adds every user message the query yields; the error watermark
+    // scopes `error_during_execution`'s errors to this turn.
+    let mut current_message_usage = crate::services::api::claude::EMPTY_USAGE;
+    let mut turn_count: i64 = 1;
+    let mut structured_output_from_tool: Option<serde_json::Value> = None;
+    let mut last_stop_reason: Option<String> = None;
+    let error_log_watermark = crate::utils::log::get_in_memory_errors().pop();
+    let initial_structured_output_calls = if structured_required {
+        crate::utils::messages::count_tool_calls(
+            messages,
+            crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME,
+        )
+    } else {
+        0
     };
+    // The queries this ask has run; the Stop-hook stand-in below bounds them.
     let mut attempt = 0usize;
+    // How the ask ended before the query finished: CC's `yield {result};
+    // return` inside the loop, or its throw.
+    let mut ended: Option<Result<serde_json::Value, String>> = None;
+    let mut terminal_reason = String::new();
 
     loop {
         attempt += 1;
+        terminal_reason.clear();
         let params = crate::query::QueryParams {
             turn_id: uuid::Uuid::new_v4().to_string(),
             input: if messages.is_empty() {
@@ -1210,9 +1242,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         // keep driving plugin readers during that fallback. Preserve the
         // async-context stores spawn_query captures for the actor before
         // crossing the boundary (PORTING A5).
+        // CC consumes the query with `for await` (`QueryEngine.ts:675`): the
+        // generator advances only once the engine has handled its last
+        // yield, a return closes it, and what it throws is the ask's throw.
         let query_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
         let handle = match tokio::task::spawn_blocking(move || {
-            query_async_context.sync_scope(|| crate::query::spawn_query(params, deps))
+            query_async_context.sync_scope(|| crate::query::spawn_query_generator(params, deps))
         })
         .await
         {
@@ -1225,17 +1260,44 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         };
 
         while let Ok(event) = handle.events.recv().await {
+            let mut user_message = false;
             match event {
+                // CC `QueryEngine.ts:788-828`.
                 QueryEvent::Stream(crate::types::message::StreamEvent::ApiEvent {
                     event, ..
                 }) => {
-                    if let Some(stop_reason) = event
-                        .pointer("/delta/stop_reason")
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        outcome.stop_reason = Some(stop_reason.to_string());
+                    use crate::services::api::claude::{
+                        EMPTY_USAGE, accumulate_usage, update_usage,
+                    };
+                    match event.get("type").and_then(serde_json::Value::as_str) {
+                        Some("message_start") => {
+                            current_message_usage = update_usage(
+                                &EMPTY_USAGE,
+                                event
+                                    .pointer("/message/usage")
+                                    .and_then(serde_json::Value::as_object),
+                            );
+                        }
+                        Some("message_delta") => {
+                            current_message_usage = update_usage(
+                                &current_message_usage,
+                                event.get("usage").and_then(serde_json::Value::as_object),
+                            );
+                            // The streamed assistant is yielded with no stop
+                            // reason; the real one arrives here.
+                            if let Some(stop_reason) = event
+                                .pointer("/delta/stop_reason")
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                last_stop_reason = Some(stop_reason.to_string());
+                            }
+                        }
+                        Some("message_stop") => {
+                            total_usage = accumulate_usage(&total_usage, &current_message_usage);
+                        }
+                        _ => {}
                     }
-                    if stream_json && config.include_partial_messages {
+                    if output_sink.is_some() && config.include_partial_messages {
                         emit_output(
                             output_sink,
                             serde_json::json!({
@@ -1252,27 +1314,73 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                 // CC yield); the headless engine consumes it exactly like the
                 // history-only `ModelMessage` transport (no row projection).
                 QueryEvent::Message(message) | QueryEvent::ModelMessage(message) => {
+                    // `:761-767`: a synthetic assistant arrives with its stop
+                    // reason already set.
                     if let Message::Assistant(assistant) = &message {
                         if let Some(stop_reason) = &assistant.stop_reason {
-                            outcome.stop_reason = serde_json::to_value(stop_reason)
+                            last_stop_reason = serde_json::to_value(stop_reason)
                                 .ok()
                                 .and_then(|value| value.as_str().map(str::to_string));
                         }
-                        for content in &assistant.content {
-                            if let AssistantContent::Text(text) = content {
-                                outcome.text.push_str(text);
-                            }
-                        }
-                        if let Some(usage) = &assistant.usage {
-                            add_usage(&mut outcome.usage, usage);
-                        }
                     }
-                    let value = stream_json
+                    user_message = matches!(message, Message::User(_));
+                    // `:753-755`.
+                    if user_message {
+                        turn_count += 1;
+                    }
+                    let attachment = match &message {
+                        Message::Attachment(attachment) => Some(attachment.attachment.clone()),
+                        _ => None,
+                    };
+                    let value = output_sink
+                        .is_some()
                         .then(|| stream_message_value(&message))
                         .flatten();
-                    push_query_message(messages, &mut turn_start, message, &mut persistence_error);
+                    if let Err(error) = push_query_message(messages, &mut turn_start, message) {
+                        ended = Some(Err(error));
+                        break;
+                    }
                     if let Some(value) = value {
                         emit_output(output_sink, value);
+                    }
+                    match attachment {
+                        // `:836-840`: the last StructuredOutput call wins.
+                        Some(crate::types::message::Attachment::StructuredOutput { data }) => {
+                            structured_output_from_tool = Some(data);
+                        }
+                        // `:841-873`: the query's max-turns signal ends the ask.
+                        // The attachment's `maxTurns` is the `--max-turns`
+                        // Number itself; the Rust one is the turn cap the
+                        // query derived from it, so the text reads the option.
+                        Some(crate::types::message::Attachment::MaxTurnsReached {
+                            max_turns,
+                            turn_count: reached,
+                        }) => {
+                            let max_turns = config.max_turns.as_deref().map_or_else(
+                                || max_turns.to_string(),
+                                |value| {
+                                    crate::utils::zod::javascript_number_to_string(
+                                        js_string_to_number(value),
+                                    )
+                                },
+                            );
+                            ended = Some(flush_if_eager().await.map(|()| {
+                                ResultFrame {
+                                    started,
+                                    num_turns: i64::from(reached),
+                                    stop_reason: last_stop_reason.as_deref(),
+                                    usage: &total_usage,
+                                    permission_denials: &permission_denials,
+                                    fast_mode,
+                                }
+                                .error(
+                                    "error_max_turns",
+                                    vec![format!("Reached maximum number of turns ({max_turns})")],
+                                )
+                            }));
+                            break;
+                        }
+                        _ => {}
                     }
                 }
                 // CC claude.ts:2229-2248 / QueryEngine.ts:718-726: the last
@@ -1281,8 +1389,8 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                 // serializes it lazily, so both see the final values. Rust
                 // patches the history copy here and the queued record before
                 // its 100 ms drain (the REPL does the same, `repl.rs`
-                // `AssistantDelta`). The usage total swaps the pre-delta
-                // contribution for the final one.
+                // `AssistantDelta`). The result's usage and stop reason come
+                // from the stream events, as CC's do.
                 QueryEvent::AssistantDelta {
                     uuid,
                     stop_reason,
@@ -1293,17 +1401,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                         .rev()
                         .find(|message| message.uuid() == uuid.as_str())
                     {
-                        if let Some(old) = &assistant.usage {
-                            sub_usage(&mut outcome.usage, old);
-                        }
-                        if let Some(new) = &usage {
-                            add_usage(&mut outcome.usage, new);
-                        }
-                        if stop_reason.is_some() {
-                            outcome.stop_reason = serde_json::to_value(&stop_reason)
-                                .ok()
-                                .and_then(|value| value.as_str().map(str::to_string));
-                        }
                         assistant.stop_reason = stop_reason.clone();
                         assistant.usage = usage.clone();
                     }
@@ -1319,15 +1416,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                         ));
                     }
                 }
-                QueryEvent::StreamRequestStart => {
-                    outcome.turns += 1;
-                    outcome.text.clear();
-                }
-                QueryEvent::StructuredOutput(value) => outcome.structured = Some(value),
                 QueryEvent::ToolContextUpdate(next) => {
-                    if next.structured_output.is_some() {
-                        outcome.structured = next.structured_output.clone();
-                    }
                     context = next.as_ref().clone();
                 }
                 QueryEvent::PermissionContextUpdate(next) => {
@@ -1347,9 +1436,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                             response.choice,
                             crate::types::permissions::PermissionPromptChoice::Deny
                         ) {
-                            outcome
-                                .permission_denials
-                                .push(permission_denial_value(&request));
+                            permission_denials.push(permission_denial_value(&request));
                         }
                         let _ = handle
                             .commands
@@ -1358,124 +1445,164 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
                                 response,
                             })
                             .await;
-                        continue;
+                    } else {
+                        permission_denials.push(permission_denial_value(&request));
+                        let _ = handle
+                            .commands
+                            .send(QueryCommand::PermissionDecision {
+                                tool_use_id: request.tool_use_id,
+                                choice: crate::types::permissions::PermissionPromptChoice::Deny,
+                            })
+                            .await;
                     }
-                    outcome
-                        .permission_denials
-                        .push(permission_denial_value(&request));
-                    let _ = handle
-                        .commands
-                        .send(QueryCommand::PermissionDecision {
-                            tool_use_id: request.tool_use_id,
-                            choice: crate::types::permissions::PermissionPromptChoice::Deny,
-                        })
-                        .await;
                 }
-                // The message text: `error` is now the SDK category, or
-                // empty. CC ends an API error as a `success` result with
-                // `is_error` and this text as `result` (`QueryEngine.ts:
-                // 1119-1150`); that projection belongs to the QE write batch.
-                QueryEvent::ApiError(error) => outcome.errors.push(error.content),
+                // The API error's category travels on the assistant error
+                // message the query also yields (`stream_message_value`); the
+                // result reads that message, as CC's does.
+                // An error that escaped the query loop is what the generator
+                // throws: it passes through `yield*` and out of the ask
+                // (`query.ts:231-234`).
                 QueryEvent::Terminal(terminal) => {
-                    outcome.reason = terminal.reason;
-                    if outcome.reason == "max_turns" && outcome.errors.is_empty() {
-                        // `${message.attachment.maxTurns}` prints the Number.
-                        if let Some(max_turns) = config.max_turns.as_deref() {
-                            outcome.errors.push(format!(
-                                "Reached maximum number of turns ({})",
-                                crate::utils::zod::javascript_number_to_string(
-                                    js_string_to_number(max_turns)
-                                )
-                            ));
-                        }
-                    } else if outcome.reason.starts_with("aborted_") && outcome.errors.is_empty() {
-                        outcome.errors.push("Request aborted".to_string());
+                    match terminal.exception {
+                        Some(exception) => ended = Some(Err(exception)),
+                        None => terminal_reason = terminal.reason,
                     }
                     break;
                 }
                 _ => {}
             }
-            if let Some(max_budget_usd) = config
-                .max_budget_usd
-                .as_deref()
-                .map(js_string_to_number)
-                .filter(|amount| !amount.is_nan())
-            {
-                if crate::cost_tracker::get_total_cost() >= max_budget_usd {
-                    handle.abort_controller.abort();
-                    outcome.reason = "max_budget_usd".to_string();
-                    outcome.errors.push(format!(
-                        "Reached maximum budget (${})",
-                        crate::utils::zod::javascript_number_to_string(max_budget_usd)
-                    ));
-                    break;
-                }
+            // `:971-1047`, after every message.
+            if let Some((subtype, error)) = ask_limit_reached(
+                config,
+                messages,
+                user_message,
+                structured_required.then_some(initial_structured_output_calls),
+            ) {
+                ended = Some(flush_if_eager().await.map(|()| {
+                    ResultFrame {
+                        started,
+                        num_turns: turn_count,
+                        stop_reason: last_stop_reason.as_deref(),
+                        usage: &total_usage,
+                        permission_denials: &permission_denials,
+                        fast_mode,
+                    }
+                    .error(subtype, vec![error])
+                }));
+                break;
+            }
+            // The `for await`'s next step: only now may the query run past
+            // the yield it is suspended at.
+            if let Some(resume) = &handle.resume {
+                resume.advance();
             }
         }
+        // Finished or not, the query is done with. A `return` out of the `for
+        // await` closes the generator (`AsyncGenerator.return`): it runs no
+        // further, and no abort signal is set.
+        if let Some(resume) = &handle.resume {
+            resume.close();
+        }
+        handle.events.close();
+        if ended.is_some() {
+            break;
+        }
 
-        // L1 stand-in for CC's Stop-hook enforcement: QueryEngine.ts:330-333
-        // registers `registerStructuredOutputEnforcement` (a Stop function
-        // hook, hookHelpers.ts:70-83) and the hook engine injects the same
-        // copy when the turn stops without a successful StructuredOutput
-        // call. The Rust function-hook registration exists and is faithful
-        // (hook_helpers.rs `register_structured_output_enforcement`) but the
-        // Stop-evaluation side of the function-hook engine is not wired into
-        // the query loop yet, so this manual nudge-and-retry reproduces the
-        // observable behavior (same message, same keep-going semantics)
-        // until that wiring lands (separate batch).
-        if structured_required
-            && outcome.structured.is_none()
-            && outcome.errors.is_empty()
-            && attempt < max_attempts
-        {
-            let nudge = crate::types::message::UserMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::UserContent::Text(format!(
-                    "You MUST call the {} tool to complete this request. Call this tool now.",
-                    crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME
-                ))],
-                is_compact_summary: false,
-                plan_content: None,
-                image_paste_ids: None,
-                is_visible_in_transcript_only: false,
-                mcp_meta: None,
-                source_tool_assistant_uuid: None,
-                permission_mode: None,
-                origin: None,
-                summarize_metadata: None,
-            };
-            // The hook's blocking message is a user message the query yields,
-            // recorded like any other (`QueryEngine.ts:701-731`).
-            push_query_message(
+        // L1 stand-in for CC's Stop-hook enforcement. `QueryEngine.ts:330-333`
+        // registers `registerStructuredOutputEnforcement`, a Stop function
+        // hook (`hookHelpers.ts:70-83`): when the model stops on its own (not
+        // on an API error) and the messages hold no successful
+        // StructuredOutput call, the hook blocks, and `stopHooks.ts:257-263`
+        // yields its feedback as a meta user message the query goes on from
+        // (`query.ts:1282-1305`). The Rust registration exists
+        // (`hook_helpers::register_structured_output_enforcement`) but no
+        // function hook is evaluated yet (separate batch), so the engine adds
+        // that message and runs the query again, handling it as any user
+        // message the query yields: a turn, recorded, sent, and checked
+        // against the limits.
+        //
+        // CC sets no bound on these stops. The stand-in stops at the retry
+        // limit and ends as that limit does (Rust-only); a limit of zero or
+        // less is reached by CC's own check at the first nudge.
+        let stopped_on_api_error = matches!(
+            messages.last(),
+            Some(Message::Assistant(assistant))
+                if assistant.identity().is_some_and(|identity| identity.is_api_error_message)
+        );
+        if structured_output_enforced
+            && terminal_reason == "completed"
+            && !stopped_on_api_error
+            && !crate::utils::hooks::hook_helpers::has_successful_tool_call(
                 messages,
-                &mut turn_start,
-                Message::User(nudge),
-                &mut persistence_error,
-            );
-            outcome.text.clear();
-            outcome.reason.clear();
+                crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME,
+            )
+        {
+            let max_retries = max_structured_output_retries();
+            if max_retries > 0.0 && attempt as f64 >= max_retries {
+                ended = Some(flush_if_eager().await.map(|()| {
+                    ResultFrame {
+                        started,
+                        num_turns: turn_count,
+                        stop_reason: last_stop_reason.as_deref(),
+                        usage: &total_usage,
+                        permission_denials: &permission_denials,
+                        fast_mode,
+                    }
+                    .error(
+                        "error_max_structured_output_retries",
+                        vec![structured_output_retries_error(max_retries)],
+                    )
+                }));
+                break;
+            }
+            let nudge = Message::User(crate::utils::messages::create_user_message_with_meta(
+                crate::services::hooks::get_stop_hook_message(
+                    &crate::services::hooks::HookBlockingError {
+                        blocking_error: format!(
+                            "You MUST call the {} tool to complete this request. Call this tool now.",
+                            crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME
+                        ),
+                        command: "function".to_string(),
+                    },
+                ),
+                true,
+            ));
+            turn_count += 1;
+            let value = output_sink
+                .is_some()
+                .then(|| stream_message_value(&nudge))
+                .flatten();
+            if let Err(error) = push_query_message(messages, &mut turn_start, nudge) {
+                ended = Some(Err(error));
+                break;
+            }
+            if let Some(value) = value {
+                emit_output(output_sink, value);
+            }
+            if let Some((subtype, error)) = ask_limit_reached(
+                config,
+                messages,
+                true,
+                Some(initial_structured_output_calls),
+            ) {
+                ended = Some(flush_if_eager().await.map(|()| {
+                    ResultFrame {
+                        started,
+                        num_turns: turn_count,
+                        stop_reason: last_stop_reason.as_deref(),
+                        usage: &total_usage,
+                        permission_denials: &permission_denials,
+                        fast_mode,
+                    }
+                    .error(subtype, vec![error])
+                }));
+                break;
+            }
             continue;
         }
         break;
     }
 
-    // CC never errors on repeated StructuredOutput calls: QueryEngine.ts:838
-    // overwrites `structuredOutputFromTool` per attachment, so the last call
-    // wins silently. The former "must be called exactly once" error here had
-    // no CC counterpart.
-    // CC `QueryEngine.ts:1069-1080`: buffered writes are flushed before the
-    // result only when the host kills the process right after it; otherwise
-    // the write queue's timer and the exit cleanup drain them.
-    flush_if_eager(&mut persistence_error).await;
-    if let Some(error) = persistence_error {
-        outcome
-            .errors
-            .push(format!("Failed to persist session transcript: {error}"));
-        if outcome.reason.is_empty() || outcome.reason == "completed" {
-            outcome.reason = "session_persistence_error".to_string();
-        }
-    }
     context.messages = Vec::new();
     if context.abort_controller.is_aborted() {
         context.abort_controller = crate::tool::AbortController::default();
@@ -1489,7 +1616,83 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<QueryEngineOutcome, Strin
         state.starting_query = false;
         state.pending_abort = false;
     }
-    Ok(outcome)
+    let result = match ended {
+        Some(ended) => ended?,
+        None => {
+            // `:1051-1060`: the last assistant or user message of `messages`
+            // — stop hooks can leave progress or attachments after it.
+            let result = transcript_view(messages, turn_start)
+                .filter(|message| matches!(message, Message::Assistant(_) | Message::User(_)))
+                .last();
+            // `:1064-1068`.
+            let (ede_result_type, ede_last_content_type) = match result {
+                None => ("undefined", "n/a".to_string()),
+                Some(Message::Assistant(assistant)) => (
+                    "assistant",
+                    assistant
+                        .last_content_block()
+                        .and_then(assistant_content_value)
+                        .and_then(|block| block["type"].as_str().map(str::to_string))
+                        .unwrap_or_else(|| "none".to_string()),
+                ),
+                Some(_) => ("user", "n/a".to_string()),
+            };
+            // `:1069-1080`: buffered writes are flushed before the result
+            // only when the host kills the process right after it; otherwise
+            // the write queue's timer and the exit cleanup drain them.
+            flush_if_eager().await?;
+            let frame = ResultFrame {
+                started,
+                num_turns: turn_count,
+                stop_reason: last_stop_reason.as_deref(),
+                usage: &total_usage,
+                permission_denials: &permission_denials,
+                fast_mode,
+            };
+            if !crate::utils::query_helpers::is_result_successful(
+                result,
+                last_stop_reason.as_deref(),
+            ) {
+                // `:1082-1117`: what `isResultSuccessful` checked, then this
+                // turn's in-memory errors — everything after the watermark,
+                // or the whole buffer when the watermark has rotated out.
+                let errors = crate::utils::log::get_in_memory_errors();
+                let start = error_log_watermark
+                    .as_ref()
+                    .and_then(|watermark| errors.iter().rposition(|error| error == watermark))
+                    .map_or(0, |index| index + 1);
+                let mut ede = vec![format!(
+                    "[ede_diagnostic] result_type={ede_result_type} last_content_type={ede_last_content_type} stop_reason={}",
+                    last_stop_reason.as_deref().unwrap_or("null")
+                )];
+                ede.extend(errors[start..].iter().map(|error| error.error.clone()));
+                frame.error("error_during_execution", ede)
+            } else {
+                // `:1120-1133`: the last block's text unless it is one of the
+                // synthetic messages, and `is_error` from the API error flag.
+                let (text_result, is_api_error) = match result {
+                    Some(Message::Assistant(assistant)) => (
+                        match assistant.last_content_block() {
+                            Some(AssistantContent::Text(text))
+                                if !crate::utils::messages::SYNTHETIC_MESSAGES
+                                    .contains(&text.as_str()) =>
+                            {
+                                text.clone()
+                            }
+                            _ => String::new(),
+                        },
+                        assistant
+                            .identity()
+                            .is_some_and(|identity| identity.is_api_error_message),
+                    ),
+                    _ => (String::new(), false),
+                };
+                frame.success(is_api_error, text_result, structured_output_from_tool)
+            }
+        }
+    };
+    emit_output(output_sink, result);
+    Ok(())
 }
 
 pub(crate) fn replayed_user_message_value(
@@ -1597,11 +1800,13 @@ fn replayed_row_value(row: &crate::types::message::RenderableMessage) -> serde_j
     })
 }
 
+/// Maps to: CC `QueryEngine.ts:261-268`: one `permissionDenials` entry, the
+/// tool named the way SDK consumers know it (`sdkCompatToolName`).
 fn permission_denial_value(
     request: &crate::types::permissions::PermissionRequest,
 ) -> serde_json::Value {
     serde_json::json!({
-        "tool_name": request.tool_name,
+        "tool_name": crate::utils::messages::system_init::sdk_compat_tool_name(&request.tool_name),
         "tool_use_id": request.tool_use_id,
         "tool_input": request.input,
     })
@@ -1693,9 +1898,9 @@ fn initial_thinking_config(
 ///   (`print.ts:4369-4375` `options.systemPrompt = request.systemPrompt`
 ///   / `options.appendSystemPrompt = request.appendSystemPrompt`) — held in
 ///   [`QueryEngineOverrides`] and taken first;
-/// * otherwise the argv/file value `main.tsx:2108-2170` resolved,
-///   [`crate::main::resolve_headless_system_prompt`] — read lazily so a
-///   `--system-prompt-file` that an override replaces is never opened.
+/// * otherwise the argv value, whose files print read at launch
+///   (`main.tsx:2108-2170`, `crate::cli::print::run`) — the engine never
+///   opens them.
 ///
 /// Shared by [`resolve_system_prompt`] (prompt assembly) and [`run_query`]
 /// (the `ToolUseContext` options, `QueryEngine.ts:360-361`), so both read the
@@ -1703,17 +1908,17 @@ fn initial_thinking_config(
 fn resolve_system_prompt_overrides(
     config: &CliConfig,
     overrides: &QueryEngineOverrides,
-) -> Result<(Option<String>, Option<String>), String> {
-    use crate::main::{HeadlessSystemPromptSlot, resolve_headless_system_prompt};
-    let custom = match &overrides.system_prompt {
-        Some(prompt) => Some(prompt.clone()),
-        None => resolve_headless_system_prompt(config, HeadlessSystemPromptSlot::Custom)?,
-    };
-    let append = match &overrides.append_system_prompt {
-        Some(prompt) => Some(prompt.clone()),
-        None => resolve_headless_system_prompt(config, HeadlessSystemPromptSlot::Append)?,
-    };
-    Ok((custom, append))
+) -> (Option<String>, Option<String>) {
+    (
+        overrides
+            .system_prompt
+            .clone()
+            .or_else(|| config.system_prompt.clone()),
+        overrides
+            .append_system_prompt
+            .clone()
+            .or_else(|| config.append_system_prompt.clone()),
+    )
 }
 
 fn resolve_system_prompt(
@@ -1731,7 +1936,7 @@ fn resolve_system_prompt(
     ),
     String,
 > {
-    let (custom, append) = resolve_system_prompt_overrides(config, overrides)?;
+    let (custom, append) = resolve_system_prompt_overrides(config, overrides);
     // Maps to: CC `QueryEngine.ts:287-300` and `queryContext.ts:44-74`.
     let (default_system_prompt, user_context, system_context) =
         crate::utils::query_context::fetch_system_prompt_parts(
@@ -1761,30 +1966,211 @@ fn resolve_system_prompt(
     Ok((prompt, user_context, system_context))
 }
 
-fn add_usage(total: &mut TokenUsage, usage: &TokenUsage) {
-    total.input_tokens += usage.input_tokens;
-    total.output_tokens += usage.output_tokens;
-    total.cache_creation_input_tokens += usage.cache_creation_input_tokens;
-    total.cache_read_input_tokens += usage.cache_read_input_tokens;
-    total.cache_deleted_input_tokens += usage.cache_deleted_input_tokens;
+/// `QueryEngine.ts:971-1047`, after each message: the ask's spend against
+/// `--max-budget-usd` (`Number(value)`, `main.tsx:1450-1460`), then, at a
+/// user message while a schema is in force (`initial_structured_output_calls`
+/// is the count the ask started from), the StructuredOutput calls this ask
+/// has made against the retry limit. A compaction can drop earlier calls from
+/// `mutableMessages`, which CC lets the count go negative for. Returns the
+/// error result's subtype and error.
+fn ask_limit_reached(
+    config: &CliConfig,
+    messages: &[Message],
+    user_message: bool,
+    initial_structured_output_calls: Option<usize>,
+) -> Option<(&'static str, String)> {
+    if let Some(max_budget_usd) = config
+        .max_budget_usd
+        .as_deref()
+        .map(js_string_to_number)
+        .filter(|amount| !amount.is_nan())
+    {
+        if crate::cost_tracker::get_total_cost() >= max_budget_usd {
+            return Some((
+                "error_max_budget_usd",
+                format!(
+                    "Reached maximum budget (${})",
+                    crate::utils::zod::javascript_number_to_string(max_budget_usd)
+                ),
+            ));
+        }
+    }
+    let initial_calls = initial_structured_output_calls.filter(|_| user_message)?;
+    let calls_this_query = crate::utils::messages::count_tool_calls(
+        messages,
+        crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME,
+    ) as f64
+        - initial_calls as f64;
+    let max_retries = max_structured_output_retries();
+    (calls_this_query >= max_retries).then(|| {
+        (
+            "error_max_structured_output_retries",
+            structured_output_retries_error(max_retries),
+        )
+    })
 }
 
-/// Inverse of [`add_usage`] for the AssistantDelta write-back: the pre-delta
-/// contribution of the mutated message leaves the total before the final one
-/// is added. Saturating because the delta always carries merged-forward
-/// values (message_start usage plus message_delta output tokens).
-fn sub_usage(total: &mut TokenUsage, usage: &TokenUsage) {
-    total.input_tokens = total.input_tokens.saturating_sub(usage.input_tokens);
-    total.output_tokens = total.output_tokens.saturating_sub(usage.output_tokens);
-    total.cache_creation_input_tokens = total
-        .cache_creation_input_tokens
-        .saturating_sub(usage.cache_creation_input_tokens);
-    total.cache_read_input_tokens = total
-        .cache_read_input_tokens
-        .saturating_sub(usage.cache_read_input_tokens);
-    total.cache_deleted_input_tokens = total
-        .cache_deleted_input_tokens
-        .saturating_sub(usage.cache_deleted_input_tokens);
+/// `QueryEngine.ts:1011-1014`: `parseInt(MAX_STRUCTURED_OUTPUT_RETRIES ||
+/// '5', 10)`, read at each check. NaN never compares true, so CC would retry
+/// without end; it takes the default here (deviation, `ENV_REDESIGN` D9).
+fn max_structured_output_retries() -> f64 {
+    let parsed = js_parse_int(
+        crate::utils::process_env::var("MAX_STRUCTURED_OUTPUT_RETRIES")
+            .truthy()
+            .as_deref()
+            .unwrap_or("5"),
+        Some(10),
+    );
+    if parsed.is_nan() { 5.0 } else { parsed }
+}
+
+fn structured_output_retries_error(max_retries: f64) -> String {
+    format!(
+        "Failed to provide valid structured output after {} attempts",
+        crate::utils::zod::javascript_number_to_string(max_retries)
+    )
+}
+
+/// What every result the QueryEngine yields carries besides its subtype and
+/// outcome (`QueryEngine.ts:618-638`, `:851-871`, `:981-1001`, `:1024-1046`,
+/// `:1083-1117`, `:1135-1155`).
+struct ResultFrame<'a> {
+    started: std::time::Instant,
+    num_turns: i64,
+    stop_reason: Option<&'a str>,
+    usage: &'a crate::services::api::claude::NonNullableUsage,
+    permission_denials: &'a [serde_json::Value],
+    /// `getFastModeState`'s arguments; the state is read as the result is
+    /// built.
+    fast_mode: (&'a str, bool),
+}
+
+impl ResultFrame<'_> {
+    /// `subtype: 'success'`, keys in CC's order; `structured_output` is left
+    /// out when undefined, as `JSON.stringify` leaves it.
+    fn success(
+        &self,
+        is_error: bool,
+        result: String,
+        structured_output: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut value = serde_json::Map::new();
+        value.insert("type".into(), "result".into());
+        value.insert("subtype".into(), "success".into());
+        value.insert("is_error".into(), is_error.into());
+        self.insert_durations(&mut value);
+        value.insert("num_turns".into(), self.num_turns.into());
+        value.insert("result".into(), result.into());
+        self.insert_accounting(&mut value);
+        if let Some(structured_output) = structured_output {
+            value.insert("structured_output".into(), structured_output);
+        }
+        value.insert("fast_mode_state".into(), self.fast_mode_state().into());
+        value.insert("uuid".into(), uuid::Uuid::new_v4().to_string().into());
+        value.into()
+    }
+
+    /// The `error_*` subtypes, which order their keys differently from
+    /// `success` and end with `errors`.
+    fn error(&self, subtype: &str, errors: Vec<String>) -> serde_json::Value {
+        let mut value = serde_json::Map::new();
+        value.insert("type".into(), "result".into());
+        value.insert("subtype".into(), subtype.into());
+        self.insert_durations(&mut value);
+        value.insert("is_error".into(), true.into());
+        value.insert("num_turns".into(), self.num_turns.into());
+        self.insert_accounting(&mut value);
+        value.insert("fast_mode_state".into(), self.fast_mode_state().into());
+        value.insert("uuid".into(), uuid::Uuid::new_v4().to_string().into());
+        value.insert("errors".into(), errors.into());
+        value.into()
+    }
+
+    fn fast_mode_state(&self) -> &'static str {
+        let (model, fast_mode) = self.fast_mode;
+        crate::utils::fast_mode::get_fast_mode_state(Some(model), fast_mode)
+    }
+
+    fn insert_durations(&self, value: &mut serde_json::Map<String, serde_json::Value>) {
+        value.insert(
+            "duration_ms".into(),
+            (self.started.elapsed().as_millis() as u64).into(),
+        );
+        value.insert(
+            "duration_api_ms".into(),
+            crate::cost_tracker::get_total_api_duration().into(),
+        );
+    }
+
+    /// `stop_reason` through `permission_denials`, the run every subtype
+    /// shares (`success` puts `result` before it).
+    fn insert_accounting(&self, value: &mut serde_json::Map<String, serde_json::Value>) {
+        value.insert("stop_reason".into(), self.stop_reason.into());
+        value.insert(
+            "session_id".into(),
+            crate::bootstrap::state::get_session_id().into(),
+        );
+        // A JS Number: `0`, not serde's `0.0`.
+        value.insert(
+            "total_cost_usd".into(),
+            crate::utils::zod::js_number_to_json(crate::cost_tracker::get_total_cost()),
+        );
+        value.insert("usage".into(), sdk_usage_value(self.usage));
+        value.insert("modelUsage".into(), model_usage_value());
+        value.insert(
+            "permission_denials".into(),
+            self.permission_denials.to_vec().into(),
+        );
+    }
+}
+
+/// A `NonNullableUsage` as CC serializes it. The Rust type leaves unset what
+/// CC's `EMPTY_USAGE` (`services/api/emptyUsage.ts:8-22`) starts as
+/// `'standard'`, `''`, `[]` and `'standard'`; `updateUsage` never replaces the
+/// tier or the geo (`claude.ts:2955`, `:2983`). The Rust type carries
+/// `iterations` as a number, not CC's array, so it is always `[]` here.
+pub(crate) fn sdk_usage_value(
+    usage: &crate::services::api::claude::NonNullableUsage,
+) -> serde_json::Value {
+    serde_json::json!({
+        "input_tokens": usage.input_tokens,
+        "cache_creation_input_tokens": usage.cache_creation_input_tokens,
+        "cache_read_input_tokens": usage.cache_read_input_tokens,
+        "output_tokens": usage.output_tokens,
+        "server_tool_use": {
+            "web_search_requests": usage.server_tool_use.web_search_requests,
+            "web_fetch_requests": usage.server_tool_use.web_fetch_requests,
+        },
+        "service_tier": usage.service_tier.as_deref().unwrap_or("standard"),
+        "cache_creation": {
+            "ephemeral_1h_input_tokens": usage.cache_creation.ephemeral_1h_input_tokens,
+            "ephemeral_5m_input_tokens": usage.cache_creation.ephemeral_5m_input_tokens,
+        },
+        "inference_geo": usage.inference_geo.as_deref().unwrap_or(""),
+        "iterations": [],
+        "speed": usage.speed.as_deref().unwrap_or("standard"),
+    })
+}
+
+/// CC `getModelUsage()` as a result's `modelUsage`.
+fn model_usage_value() -> serde_json::Value {
+    crate::cost_tracker::get_model_usage()
+        .into_iter()
+        .map(|(model, usage)| {
+            let value = serde_json::json!({
+                "inputTokens": usage.input_tokens,
+                "outputTokens": usage.output_tokens,
+                "cacheReadInputTokens": usage.cache_read_input_tokens,
+                "cacheCreationInputTokens": usage.cache_creation_input_tokens,
+                "webSearchRequests": usage.web_search_requests,
+                "costUSD": crate::utils::zod::js_number_to_json(usage.cost_usd),
+                "contextWindow": crate::utils::context::get_context_window_for_model(&model, &[]),
+                "maxOutputTokens": crate::services::api::claude::get_max_output_tokens_for_model(&model),
+            });
+            (model, value)
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 pub(crate) fn stream_message_value(message: &Message) -> Option<serde_json::Value> {
@@ -2359,47 +2745,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_tool_selection_integration_rejects_file_read_and_accepts_real_aliases() {
-        let mut file_read_config = CliConfig::default();
-        file_read_config.tools = Some(vec!["FileRead,Bash".to_string()]);
-        let mut file_read_engine = QueryEngine::new(QueryEngineConfig {
-            cli_config: file_read_config,
-            schema: None,
-            resume_seed: None,
-            mcp_state: Some(crate::state::app_state_store::McpState::default()),
-            output_sink: None,
-            permission_resolver: None,
-            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
-            user_specified_model: None,
-        });
-        let error = file_read_engine
-            .submit_message("unused".to_string(), None)
-            .await
-            .err()
-            .expect("FileRead must be rejected before starting a query");
-        assert_eq!(error, "Unknown tool(s) passed to --tools: FileRead");
+    async fn unknown_tools_in_the_selection_are_not_an_error_like_official() {
+        // CC `permissionSetup.ts:902-910`: `--tools` disallows every tool
+        // outside the list; a name that matches no tool simply matches
+        // nothing. `FileRead` is not a tool name (FileReadTool is `Read`),
+        // and `Task` is the Agent tool's legacy name, which the init message
+        // shows again (`sdkCompatToolName`).
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        // Simple mode would cut the pool to its own tools first.
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        for (selection, expected_tools) in [
+            ("FileRead,Bash", vec!["Bash"]),
+            ("Task,NotAnOfficialTool", vec!["Task"]),
+        ] {
+            let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_emitted = emitted.clone();
+            let mut engine = QueryEngine::new(QueryEngineConfig {
+                cli_config: CliConfig {
+                    tools: Some(vec![selection.to_string()]),
+                    ..CliConfig::default()
+                },
+                schema: None,
+                resume_seed: None,
+                mcp_state: Some(crate::state::app_state_store::McpState::default()),
+                output_sink: Some(QueryEngine::output_sink(move |message| {
+                    sink_emitted.lock().unwrap().push(message);
+                })),
+                permission_resolver: None,
+                handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+                user_specified_model: None,
+            });
+            engine.session_start_completed = true;
 
-        let mut alias_config = CliConfig::default();
-        alias_config.tools = Some(vec!["Task,NotAnOfficialTool".to_string()]);
-        let mut alias_engine = QueryEngine::new(QueryEngineConfig {
-            cli_config: alias_config,
-            schema: None,
-            resume_seed: None,
-            mcp_state: Some(crate::state::app_state_store::McpState::default()),
-            output_sink: None,
-            permission_resolver: None,
-            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
-            user_specified_model: None,
-        });
-        let error = alias_engine
-            .submit_message("unused".to_string(), None)
-            .await
-            .err()
-            .expect("the unknown peer should reject the selection");
-        assert_eq!(
-            error,
-            "Unknown tool(s) passed to --tools: NotAnOfficialTool"
-        );
+            let result = engine.submit_message("/help".to_string(), None).await;
+
+            assert_eq!(result, Ok(()), "{selection}");
+            let emitted = emitted.lock().unwrap();
+            assert_eq!(emitted[0]["subtype"], "init", "{selection}");
+            assert_eq!(
+                emitted[0]["tools"],
+                serde_json::json!(expected_tools),
+                "{selection}"
+            );
+            assert_eq!(emitted.last().unwrap()["subtype"], "success", "{selection}");
+        }
     }
 
     #[tokio::test]
@@ -2431,10 +2821,7 @@ mod tests {
 
         let result = engine.submit_message("/help".to_string(), None).await;
 
-        assert!(
-            result.is_err(),
-            "local command should not start a model query"
-        );
+        assert_eq!(result, Ok(()), "a local command ends in a success result");
         assert_eq!(
             store.tool_permission_context().always_allow_rules
                 [&crate::types::permissions::PermissionRuleSource::Command],
@@ -2472,12 +2859,9 @@ mod tests {
         let result = engine.submit_message("/help".into(), None).await;
 
         assert_eq!(
+            (result, crate::bootstrap::state::get_cwd_state()),
             (
-                result.err().as_deref(),
-                crate::bootstrap::state::get_cwd_state()
-            ),
-            (
-                Some("prompt produced no model query"),
+                Ok(()),
                 std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
             )
         );
@@ -2518,10 +2902,7 @@ mod tests {
 
         for _ in 0..2 {
             let result = engine.submit_message("/help".into(), None).await;
-            assert_eq!(
-                result.err().as_deref(),
-                Some("prompt produced no model query")
-            );
+            assert_eq!(result, Ok(()));
             assert_eq!(engine.get_messages(), resumed.as_slice());
             assert!(engine.context().is_some(), "the context stays");
         }
@@ -2557,10 +2938,7 @@ mod tests {
 
         let result = engine.submit_message("/help".into(), None).await;
 
-        assert_eq!(
-            result.err().as_deref(),
-            Some("prompt produced no model query")
-        );
+        assert_eq!(result, Ok(()));
         let context = engine.context().expect("the context stays");
         assert_eq!(
             (context.effort_value.clone(), context.fast_mode),
@@ -2591,6 +2969,9 @@ mod tests {
     /// `setReadFileCache` (`QueryEngine.ts:1290-1294`, `print.ts:2172-2180`),
     /// which applies each pending seed over a missing or older entry and
     /// clears them, also when the ask threw before reaching the model.
+    ///
+    /// The throw: an `--add-dir` with a NUL byte fails the permission setup
+    /// (`expandPath`, `utils/path.ts`), which the engine runs on its first ask.
     #[tokio::test]
     async fn a_failed_submit_still_applies_the_pending_seeds_like_official() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
@@ -2601,7 +2982,7 @@ mod tests {
             .set_entry(read_state_entry("/seeded/newer-in-cache", 200));
         let mut engine = QueryEngine::new(QueryEngineConfig {
             cli_config: CliConfig {
-                tools: Some(vec!["NotAnOfficialTool".to_string()]),
+                add_dirs: vec![std::path::PathBuf::from("bad\0dir")],
                 ..CliConfig::default()
             },
             schema: None,
@@ -2618,7 +2999,7 @@ mod tests {
 
         let result = engine.submit_message("hello".into(), None).await;
 
-        assert!(result.is_err(), "the unknown tool fails the submit");
+        assert!(result.is_err(), "the permission setup fails the submit");
         let cache = &engine.context().unwrap().read_file_state;
         let timestamp = |path: &str| {
             cache
@@ -2638,7 +3019,7 @@ mod tests {
         // seeds for the next one, which applies them on the way in.
         let mut first = QueryEngine::new(QueryEngineConfig {
             cli_config: CliConfig {
-                tools: Some(vec!["NotAnOfficialTool".to_string()]),
+                add_dirs: vec![std::path::PathBuf::from("bad\0dir")],
                 ..CliConfig::default()
             },
             schema: None,
@@ -2743,12 +3124,11 @@ mod tests {
             1,
             10,
         ));
-        let mut error = None;
         let mut messages = vec![user("u1"), assistant("a1"), user("u2")];
-        record_transcript(messages.iter(), &mut error);
+        record_transcript(messages.iter()).unwrap();
         let mut turn_start = messages.len();
-        push_query_message(&mut messages, &mut turn_start, retry, &mut error);
-        push_query_message(&mut messages, &mut turn_start, assistant("a2"), &mut error);
+        push_query_message(&mut messages, &mut turn_start, retry).unwrap();
+        push_query_message(&mut messages, &mut turn_start, assistant("a2")).unwrap();
         let tail = messages.last().unwrap().uuid().to_string();
         let boundary = Message::System(SystemMessage::CompactBoundary {
             base: SystemBase::new(),
@@ -2764,8 +3144,8 @@ mod tests {
             logical_parent_uuid: None,
         });
         let boundary_uuid = boundary.uuid().to_string();
-        push_query_message(&mut messages, &mut turn_start, boundary, &mut error);
-        push_query_message(&mut messages, &mut turn_start, user("summary"), &mut error);
+        push_query_message(&mut messages, &mut turn_start, boundary).unwrap();
+        push_query_message(&mut messages, &mut turn_start, user("summary")).unwrap();
         futures::executor::block_on(crate::utils::session_storage::flush_session_storage())
             .unwrap();
         let path = crate::utils::session_storage::get_session_file_path(
@@ -2779,7 +3159,6 @@ mod tests {
         crate::bootstrap::state::switch_session(previous.0, previous.1);
         let _ = std::fs::remove_dir_all(&root);
 
-        assert_eq!(error, None);
         let label = |row: &serde_json::Value| {
             let content = &row["message"]["content"];
             let text = content
@@ -2875,10 +3254,7 @@ mod tests {
         engine.session_start_completed = true;
         for _ in 0..2 {
             let result = engine.submit_message("/help".into(), None).await;
-            assert_eq!(
-                result.err().as_deref(),
-                Some("prompt produced no model query")
-            );
+            assert_eq!(result, Ok(()));
             assert_eq!(
                 engine
                     .app_store
@@ -3028,12 +3404,10 @@ mod sdk_mapper_tests {
                 .await
                 .expect("first local query kept its event loop running")
             });
-            // Existing headless handling of a non-querying local command. This
-            // fixture never reaches a model call, and does not alter its result.
-            match result {
-                Err(error) => assert_eq!(error, "prompt produced no model query"),
-                Ok(_) => panic!("local /cost must not launch a model query"),
-            }
+            // A non-querying local command ends in a success result
+            // (`QueryEngine.ts:556-639`); this fixture never reaches a model
+            // call, and does not alter that.
+            assert_eq!(result, Ok(()));
             let state = engine.app_store.as_ref().unwrap().get();
             assert!(
                 state

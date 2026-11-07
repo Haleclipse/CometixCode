@@ -11,6 +11,42 @@ use std::path::{Path, PathBuf};
 
 pub const ASK_READ_FILE_STATE_CACHE_SIZE: usize = 10;
 
+/// Maps to: CC `isResultSuccessful(message, stopReason)`
+/// (`utils/queryHelpers.ts:56-94`): an assistant ending in text or thinking,
+/// a user message made only of tool results, or — the carve-out for an API
+/// turn that ended with no content — any message once the turn stopped with
+/// `end_turn`.
+pub fn is_result_successful(
+    message: Option<&crate::types::message::Message>,
+    stop_reason: Option<&str>,
+) -> bool {
+    use crate::types::message::{AssistantContent, Message, UserContent};
+    let Some(message) = message else {
+        return false;
+    };
+    if let Message::Assistant(assistant) = message {
+        return matches!(
+            assistant.last_content_block(),
+            Some(
+                AssistantContent::Text(_)
+                    | AssistantContent::Thinking { .. }
+                    | AssistantContent::RedactedThinking { .. }
+            )
+        );
+    }
+    if let Message::User(user) = message {
+        if !user.content.is_empty()
+            && user
+                .content
+                .iter()
+                .all(|block| matches!(block, UserContent::ToolResult(_)))
+        {
+            return true;
+        }
+    }
+    stop_reason == Some("end_turn")
+}
+
 const FILE_READ_TOOL_NAME: &str = "Read";
 const FILE_WRITE_TOOL_NAME: &str = "Write";
 const FILE_EDIT_TOOL_NAME: &str = "Edit";

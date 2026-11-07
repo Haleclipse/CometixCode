@@ -17,8 +17,8 @@ use crate::cli::structured_io::{
     SdkControlBridge, create_hook_callback, request_sdk_elicitation, request_sdk_tool_permission,
 };
 use crate::query_engine::{
-    QueryEngine, QueryEngineConfig, QueryEngineOutcome, QueryEnginePermissionResolver,
-    QueryEngineReplayInput, QueryEngineResumeSeed,
+    QueryEngine, QueryEngineConfig, QueryEnginePermissionResolver, QueryEngineReplayInput,
+    QueryEngineResumeSeed,
 };
 #[cfg(test)]
 use crate::types::message::AssistantContent;
@@ -176,6 +176,27 @@ pub fn run(config: &CliConfig) -> i32 {
     if let Err(error) = validate_headless_options(config, &format, input_format) {
         return fail(&error);
     }
+    // CC `main.tsx:2108-2170`: the prompt files are read once, at launch,
+    // and every ask gets their text; one that cannot be read ends the launch
+    // on stderr with 1.
+    let config = &match crate::utils::system_prompt::resolve_cli_system_prompts(
+        config.system_prompt.as_deref(),
+        config.system_prompt_file.as_deref(),
+        config.append_system_prompt.as_deref(),
+        config.append_system_prompt_file.as_deref(),
+    ) {
+        Ok((system_prompt, append_system_prompt)) => CliConfig {
+            system_prompt,
+            system_prompt_file: None,
+            append_system_prompt,
+            append_system_prompt_file: None,
+            ..config.clone()
+        },
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
     let schema = match parse_schema(config.json_schema.as_deref()) {
         Ok(schema) => schema,
         Err(error) => return fail(&error),
@@ -214,9 +235,6 @@ pub fn run(config: &CliConfig) -> i32 {
         if config.prompt.is_some() {
             return fail("--input-format=stream-json reads user messages from stdin");
         }
-        // SDK input requires stream-json output, so its rate-limit events
-        // are written as they come.
-        let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(json_line));
         return runtime.block_on(run_stream_json(config, schema, user_specified_model));
     }
 
@@ -229,33 +247,35 @@ pub fn run(config: &CliConfig) -> i32 {
     let Some(verbose) = headless_verbose(config, &format) else {
         return fail(STREAM_JSON_REQUIRES_VERBOSE);
     };
-    let started = std::time::Instant::now();
     // CC runs text input through the same `runHeadlessStreaming` loop as SDK
     // input (`print.ts:864-886`): the engine yields every SDK message and the
     // output format decides which are written.
-    let output = std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new(&format, verbose)));
+    let output: SharedHeadlessOutput =
+        std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new(&format, verbose)));
     // CC `print.ts:1129-1140`: rate-limit events join the same outbound
     // queue for every output format.
     let listener_output = output.clone();
     let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(move |event| {
-        listener_output
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .write(event);
+        write_output(&listener_output, event);
     }));
+    // An invalid `--mcp-config` is a launch error (`main.tsx:2270-2279`):
+    // stderr and exit 1, before `run()` and its catch.
+    let mcp_state = match runtime.block_on(resolve_headless_mcp(config)) {
+        Ok(mcp_state) => mcp_state,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
     let engine_output = output.clone();
-    let outcome = match runtime.block_on(async {
-        let mcp_state = resolve_headless_mcp(config).await?;
+    match runtime.block_on(async {
         let mut engine = QueryEngine::new(QueryEngineConfig {
             cli_config: config.clone(),
             schema: schema.clone(),
             resume_seed,
             mcp_state: Some(mcp_state),
             output_sink: Some(QueryEngine::output_sink(move |message| {
-                engine_output
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .write(message);
+                write_output(&engine_output, message);
             })),
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
@@ -267,27 +287,45 @@ pub fn run(config: &CliConfig) -> i32 {
         );
         crate::query_engine::ask(&mut engine, prompt, None).await
     }) {
-        Ok(outcome) => outcome,
-        Err(error) => return fail(&error),
-    };
-    let mut output = output
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let exit_code = finish_outcome(
-        &format,
-        schema.is_some(),
-        &outcome,
-        started.elapsed(),
-        &mut |result| output.write(result),
-    );
-    match output.final_json() {
-        Ok(Some(value)) => {
-            stdout_json_line(value);
-            exit_code
+        Ok(()) => {}
+        Err(error) => {
+            json_line(ask_error_result(&error));
+            return 1;
         }
-        Ok(None) => exit_code,
-        Err(error) => fail(&error),
-    }
+    };
+    output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .finish(config)
+}
+
+/// Maps to: CC `print.ts:2424-2452`, `run()`'s catch: the ask threw, so an
+/// error result goes straight to stdout through `structuredIO.write`,
+/// whatever the output format, and the process shuts down with 1
+/// (`gracefulShutdownSync(1)`).
+fn ask_error_result(error: &str) -> serde_json::Value {
+    let mut errors = vec![error.to_string()];
+    errors.extend(
+        crate::utils::log::get_in_memory_errors()
+            .into_iter()
+            .map(|error| error.error),
+    );
+    serde_json::json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "duration_ms": 0,
+        "duration_api_ms": 0,
+        "is_error": true,
+        "num_turns": 0,
+        "stop_reason": null,
+        "session_id": crate::bootstrap::state::get_session_id(),
+        "total_cost_usd": 0,
+        "usage": crate::query_engine::sdk_usage_value(&crate::services::api::claude::EMPTY_USAGE),
+        "modelUsage": {},
+        "permission_denials": [],
+        "uuid": uuid::Uuid::new_v4().to_string(),
+        "errors": errors,
+    })
 }
 
 const STREAM_JSON_REQUIRES_VERBOSE: &str =
@@ -318,6 +356,17 @@ struct HeadlessOutput {
     verbose: bool,
     messages: Vec<serde_json::Value>,
     last_message: Option<serde_json::Value>,
+}
+
+/// The one output queue of a session: the engine's sink and everything
+/// written beside it (`output.enqueue`).
+type SharedHeadlessOutput = std::sync::Arc<std::sync::Mutex<HeadlessOutput>>;
+
+fn write_output(output: &SharedHeadlessOutput, message: serde_json::Value) {
+    output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .write(message);
 }
 
 impl HeadlessOutput {
@@ -371,10 +420,99 @@ impl HeadlessOutput {
         self.last_message = Some(message);
     }
 
+    /// `:917-974`, the end of `runHeadless`: json and text print from the
+    /// last message, and the exit code is that result's `is_error`.
+    ///
+    /// Without a result to print, CC throws `No messages returned` inside the
+    /// `void`-called `runHeadless` (`main.tsx:3928`): an unhandled rejection,
+    /// which is only logged. Nothing is printed and the shutdown that would
+    /// set the exit code never runs, so the process ends with 0.
+    fn finish(&self, config: &CliConfig) -> i32 {
+        let printed = match self.format.as_str() {
+            "json" => self.final_json().map(|value| {
+                if let Some(value) = value {
+                    stdout_json_line(value);
+                }
+            }),
+            "stream-json" => Ok(()),
+            _ => self.final_text(config).map(|text| {
+                use std::io::Write;
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(text.as_bytes());
+                let _ = stdout.flush();
+            }),
+        };
+        if let Err(error) = printed {
+            crate::utils::debug::log_for_debugging(&error);
+            return 0;
+        }
+        // `:972-974`.
+        i32::from(
+            self.last_result().is_some_and(|result| {
+                result.get("is_error") == Some(&serde_json::Value::Bool(true))
+            }),
+        )
+    }
+
+    fn last_result(&self) -> Option<&serde_json::Value> {
+        self.last_message.as_ref().filter(|message| {
+            message.get("type").and_then(serde_json::Value::as_str) == Some("result")
+        })
+    }
+
+    /// `:931-956`: what text prints — the success result, with a newline
+    /// when it has none, or one short line per error subtype, written as is.
+    fn final_text(&self, config: &CliConfig) -> Result<String, String> {
+        let result = self
+            .last_result()
+            .ok_or_else(|| "No messages returned".to_string())?;
+        // `${options.maxTurns}` / `${options.maxBudgetUsd}`: the parsed
+        // Number, or `undefined`.
+        let option_number = |value: Option<&str>| {
+            value.map_or_else(
+                || "undefined".to_string(),
+                |value| {
+                    crate::utils::zod::javascript_number_to_string(
+                        crate::utils::string_utils::js_string_to_number(value),
+                    )
+                },
+            )
+        };
+        Ok(
+            match result.get("subtype").and_then(serde_json::Value::as_str) {
+                Some("success") => {
+                    let text = result
+                        .get("result")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    if text.ends_with('\n') {
+                        text.to_string()
+                    } else {
+                        format!("{text}\n")
+                    }
+                }
+                Some("error_during_execution") => "Execution error".to_string(),
+                Some("error_max_turns") => format!(
+                    "Error: Reached max turns ({})",
+                    option_number(config.max_turns.as_deref())
+                ),
+                Some("error_max_budget_usd") => format!(
+                    "Error: Exceeded USD budget ({})",
+                    option_number(config.max_budget_usd.as_deref())
+                ),
+                Some("error_max_structured_output_retries") => {
+                    "Error: Failed to provide valid structured output after maximum retries"
+                        .to_string()
+                }
+                _ => String::new(),
+            },
+        )
+    }
+
     /// `:919-928`: what json prints at the end — the final result, or with
     /// `--verbose` every message as one array. stream-json has written
-    /// everything already, and text output is still printed by
-    /// [`finish_outcome`], so both have nothing left.
+    /// everything already, and text output is printed by [`Self::finish`],
+    /// so both have nothing left.
     fn final_json(&self) -> Result<Option<serde_json::Value>, String> {
         if self.format != "json" {
             return Ok(None);
@@ -645,23 +783,8 @@ fn emit_load_error(message: &str, output_format: &str) {
             "stop_reason": null,
             "session_id": crate::bootstrap::state::get_session_id(),
             "total_cost_usd": 0,
-            // CC `services/api/emptyUsage.ts:8-22` `EMPTY_USAGE`. The Rust
-            // constant leaves the tier/geo/iterations/speed fields unset.
-            "usage": {
-                "input_tokens": 0,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0,
-                "output_tokens": 0,
-                "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
-                "service_tier": "standard",
-                "cache_creation": {
-                    "ephemeral_1h_input_tokens": 0,
-                    "ephemeral_5m_input_tokens": 0,
-                },
-                "inference_geo": "",
-                "iterations": [],
-                "speed": "standard",
-            },
+            // CC `services/api/emptyUsage.ts:8-22` `EMPTY_USAGE`.
+            "usage": crate::query_engine::sdk_usage_value(&crate::services::api::claude::EMPTY_USAGE),
             "modelUsage": {},
             "permission_denials": [],
             "uuid": uuid::Uuid::new_v4().to_string(),
@@ -674,6 +797,8 @@ fn emit_load_error(message: &str, output_format: &str) {
     }
 }
 
+/// An error is a launch error: the whole line written to stderr before the
+/// process exits 1, as `main.tsx:2270-2300` writes it.
 async fn resolve_headless_mcp(
     config: &CliConfig,
 ) -> Result<crate::state::app_state_store::McpState, String> {
@@ -689,7 +814,7 @@ async fn resolve_headless_mcp(
     } else {
         crate::services::mcp::config::get_all_mcp_configs(&global, &project)
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("Error: {error}"))?
             .servers
     };
     configs.extend(startup.dynamic);
@@ -777,7 +902,10 @@ async fn run_stream_json(
     crate::main::initialize_lsp_if_trusted(workspace_trusted);
     let initial_mcp = match resolve_headless_mcp(config).await {
         Ok(mcp) => mcp,
-        Err(error) => return fail(&error),
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
     };
 
     let sdk_control = SdkControlBridge::default();
@@ -820,12 +948,26 @@ async fn run_stream_json(
     } else {
         crate::tool::HandleElicitationCallback::default()
     };
+    // SDK input requires stream-json output, which requires `--verbose`:
+    // every message is written as it comes, and the last one decides the
+    // exit code (`print.ts:972-974`).
+    let output: SharedHeadlessOutput = std::sync::Arc::new(std::sync::Mutex::new(
+        HeadlessOutput::new("stream-json", true),
+    ));
+    // CC `print.ts:1129-1140`: rate-limit events join the same queue.
+    let listener_output = output.clone();
+    let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(move |event| {
+        write_output(&listener_output, event);
+    }));
+    let engine_output = output.clone();
     let mut engine = QueryEngine::new(QueryEngineConfig {
         cli_config: config.clone(),
         schema,
         resume_seed,
         mcp_state: Some(initial_mcp),
-        output_sink: Some(QueryEngine::output_sink(json_line)),
+        output_sink: Some(QueryEngine::output_sink(move |message| {
+            write_output(&engine_output, message);
+        })),
         permission_resolver,
         handle_elicitation,
         user_specified_model,
@@ -961,7 +1103,6 @@ async fn run_stream_json(
 
     let mut initialized = false;
     let mut received_user_uuids = std::collections::HashSet::new();
-    let mut exit_code = 0;
     while let Ok(input) = input_rx.recv().await {
         let (prompt, replay_input) = match input {
             Ok(StructuredInput::User(user)) if !user.text.is_empty() => {
@@ -969,13 +1110,16 @@ async fn run_stream_json(
                     if !received_user_uuids.insert(uuid.clone()) {
                         engine_control.cancel_queued_user();
                         if config.replay_user_messages {
-                            json_line(crate::query_engine::replayed_user_message_value(
-                                &user.text,
-                                Some(&QueryEngineReplayInput {
-                                    uuid: user.uuid.clone(),
-                                    timestamp: user.timestamp.clone(),
-                                }),
-                            ));
+                            write_output(
+                                &output,
+                                crate::query_engine::replayed_user_message_value(
+                                    &user.text,
+                                    Some(&QueryEngineReplayInput {
+                                        uuid: user.uuid.clone(),
+                                        timestamp: user.timestamp.clone(),
+                                    }),
+                                ),
+                            );
                         }
                         continue;
                     }
@@ -990,15 +1134,21 @@ async fn run_stream_json(
             Ok(StructuredInput::History(message)) => {
                 if config.replay_user_messages {
                     if let Some(value) = crate::query_engine::stream_message_value(&message) {
-                        json_line(value);
+                        write_output(&output, value);
                     }
                 }
                 engine.push_history(message);
                 continue;
             }
             Ok(StructuredInput::Control(control)) => {
-                if handle_control_request(control, &mut initialized, &mut engine, &sdk_control)
-                    .await
+                if handle_control_request(
+                    control,
+                    &mut initialized,
+                    &mut engine,
+                    &sdk_control,
+                    &output,
+                )
+                .await
                 {
                     break;
                 }
@@ -1010,46 +1160,24 @@ async fn run_stream_json(
                 | StructuredInput::KeepAlive
                 | StructuredInput::EnvironmentUpdate(_),
             ) => continue,
+            // The port's own arm (see `StreamInputError::Reported`): an error
+            // result shaped like the catch's, and reading continues.
             Err(error) => {
-                let mut outcome = QueryEngineOutcome::default();
-                outcome.reason = "input_error".to_string();
-                outcome.errors.push(error);
-                exit_code = exit_code.max(finish_outcome(
-                    "stream-json",
-                    engine.schema().is_some(),
-                    &outcome,
-                    std::time::Duration::ZERO,
-                    &mut json_line,
-                ));
+                write_output(&output, ask_error_result(&error));
                 continue;
             }
         };
-        let started = std::time::Instant::now();
-        match crate::query_engine::ask(&mut engine, prompt, replay_input).await {
-            Ok(outcome) => {
-                exit_code = exit_code.max(finish_outcome(
-                    "stream-json",
-                    engine.schema().is_some(),
-                    &outcome,
-                    started.elapsed(),
-                    &mut json_line,
-                ));
-            }
-            Err(error) => {
-                let mut outcome = QueryEngineOutcome::default();
-                outcome.reason = "error_during_execution".to_string();
-                outcome.errors.push(error);
-                exit_code = exit_code.max(finish_outcome(
-                    "stream-json",
-                    engine.schema().is_some(),
-                    &outcome,
-                    started.elapsed(),
-                    &mut json_line,
-                ));
-            }
+        if let Err(error) = crate::query_engine::ask(&mut engine, prompt, replay_input).await {
+            // `print.ts:2424-2452`: the ask threw; the result goes out and
+            // the session shuts down with 1.
+            json_line(ask_error_result(&error));
+            return 1;
         }
     }
-    exit_code
+    output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .finish(config)
 }
 
 async fn handle_control_request(
@@ -1057,6 +1185,7 @@ async fn handle_control_request(
     initialized: &mut bool,
     engine: &mut QueryEngine,
     sdk_control: &SdkControlBridge,
+    output: &SharedHeadlessOutput,
 ) -> bool {
     let subtype = control
         .request
@@ -1230,14 +1359,18 @@ async fn handle_control_request(
             };
             engine.set_permission_mode(mode);
             control_success(&control.request_id, None);
-            json_line(serde_json::json!({
-                "type": "system",
-                "subtype": "status",
-                "status": null,
-                "permissionMode": crate::utils::permissions::permission_mode::to_external_permission_mode(mode),
-                "uuid": uuid::Uuid::new_v4().to_string(),
-                "session_id": crate::bootstrap::state::get_session_id(),
-            }));
+            // `print.ts:1062-1080`, through the output queue.
+            write_output(
+                output,
+                serde_json::json!({
+                    "type": "system",
+                    "subtype": "status",
+                    "status": null,
+                    "permissionMode": crate::utils::permissions::permission_mode::to_external_permission_mode(mode),
+                    "uuid": uuid::Uuid::new_v4().to_string(),
+                    "session_id": crate::bootstrap::state::get_session_id(),
+                }),
+            );
         }
         "mcp_status" => {
             let servers = engine
@@ -2104,55 +2237,6 @@ fn control_error(request_id: &str, error: &str) {
     }));
 }
 
-fn finish_outcome(
-    format: &str,
-    structured_required: bool,
-    outcome: &QueryEngineOutcome,
-    duration: std::time::Duration,
-    write: &mut dyn FnMut(serde_json::Value),
-) -> i32 {
-    let missing_structured = structured_required && outcome.structured.is_none();
-    let is_error = missing_structured
-        || !outcome.errors.is_empty()
-        || matches!(
-            outcome.reason.as_str(),
-            "model_error"
-                | "aborted_streaming"
-                | "aborted_tools"
-                | "prompt_too_long"
-                | "input_error"
-                | "max_turns"
-                | "max_budget_usd"
-        );
-    if format == "text" {
-        if is_error {
-            for error in &outcome.errors {
-                eprintln!("Error: {error}");
-            }
-            if missing_structured {
-                eprintln!("Error: The model did not provide StructuredOutput");
-            }
-        } else if let Some(value) = &outcome.structured {
-            println!("{}", serde_json::to_string(value).unwrap_or_default());
-        } else {
-            println!("{}", outcome.text);
-        }
-    } else {
-        let mut projected_errors = outcome.errors.clone();
-        if missing_structured {
-            projected_errors.push("The model did not provide StructuredOutput".to_string());
-        }
-        write(emit_result(
-            outcome,
-            duration.as_millis() as u64,
-            is_error,
-            missing_structured,
-            &projected_errors,
-        ));
-    }
-    i32::from(is_error)
-}
-
 fn read_prompt(config: &CliConfig) -> Result<String, String> {
     if let Some(prompt) = &config.prompt {
         return Ok(prompt.clone());
@@ -2646,84 +2730,6 @@ fn effective_output_format(config: &CliConfig) -> String {
     }
 }
 
-fn emit_result(
-    outcome: &QueryEngineOutcome,
-    duration_ms: u64,
-    is_error: bool,
-    missing_structured: bool,
-    errors: &[String],
-) -> serde_json::Value {
-    let subtype = if outcome.reason == "max_budget_usd" {
-        "error_max_budget_usd"
-    } else if outcome.reason == "max_turns" {
-        "error_max_turns"
-    } else if missing_structured {
-        "error_max_structured_output_retries"
-    } else if is_error {
-        "error_during_execution"
-    } else {
-        "success"
-    };
-    let model_usage = crate::cost_tracker::get_model_usage()
-        .into_iter()
-        .map(|(model, usage)| {
-            let value = serde_json::json!({
-                "inputTokens": usage.input_tokens,
-                "outputTokens": usage.output_tokens,
-                "cacheReadInputTokens": usage.cache_read_input_tokens,
-                "cacheCreationInputTokens": usage.cache_creation_input_tokens,
-                "webSearchRequests": usage.web_search_requests,
-                "costUSD": usage.cost_usd,
-                "contextWindow": crate::utils::context::get_context_window_for_model(&model, &[]),
-                "maxOutputTokens": crate::services::api::claude::get_max_output_tokens_for_model(&model),
-            });
-            (model, value)
-        })
-        .collect::<serde_json::Map<_, _>>();
-    let mut result = serde_json::Map::from_iter([
-        ("type".to_string(), serde_json::json!("result")),
-        ("subtype".to_string(), serde_json::json!(subtype)),
-        ("is_error".to_string(), serde_json::json!(is_error)),
-        ("duration_ms".to_string(), serde_json::json!(duration_ms)),
-        (
-            "duration_api_ms".to_string(),
-            serde_json::json!(crate::cost_tracker::get_total_api_duration()),
-        ),
-        ("num_turns".to_string(), serde_json::json!(outcome.turns)),
-        (
-            "stop_reason".to_string(),
-            serde_json::json!(outcome.stop_reason),
-        ),
-        (
-            "session_id".to_string(),
-            serde_json::json!(crate::bootstrap::state::get_session_id()),
-        ),
-        (
-            "total_cost_usd".to_string(),
-            serde_json::json!(crate::cost_tracker::get_total_cost()),
-        ),
-        ("usage".to_string(), serde_json::json!(outcome.usage)),
-        ("modelUsage".to_string(), model_usage.into()),
-        (
-            "permission_denials".to_string(),
-            serde_json::json!(outcome.permission_denials),
-        ),
-        (
-            "uuid".to_string(),
-            serde_json::json!(uuid::Uuid::new_v4().to_string()),
-        ),
-    ]);
-    if is_error {
-        result.insert("errors".to_string(), serde_json::json!(errors));
-    } else {
-        result.insert("result".to_string(), serde_json::json!(outcome.text));
-        if let Some(structured) = &outcome.structured {
-            result.insert("structured_output".to_string(), structured.clone());
-        }
-    }
-    result.into()
-}
-
 /// One NDJSON line to stdout, as `StructuredIO.write` writes it
 /// (`cli/structuredIO.ts:465-467`): `ndjsonSafeStringify`, which escapes
 /// U+2028/U+2029 so a receiver splitting on JavaScript line terminators
@@ -3080,6 +3086,14 @@ mod tests {
         ]
     }
 
+    /// An SDK session's output queue (stream-json requires `--verbose`).
+    fn sdk_output() -> SharedHeadlessOutput {
+        std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new(
+            "stream-json",
+            true,
+        )))
+    }
+
     /// CC `print.ts:847-928`: json prints the last message that is not
     /// control traffic, a stream event or an SDK-only system event — the
     /// result — or with `--verbose` all such messages as one array.
@@ -3202,6 +3216,129 @@ mod tests {
             }
             assert_eq!(output.final_json(), Ok(None), "{format}");
         }
+    }
+
+    /// CC `print.ts:931-956`: text prints the success result with a newline
+    /// added when it has none, and one short line per error subtype, written
+    /// as is; `${options.maxTurns}` is the Number or `undefined`. The exit
+    /// code is the last result's `is_error` (`:972-974`).
+    #[test]
+    fn text_prints_the_last_result_like_official() {
+        let result = |subtype: &str, is_error: bool, text: &str| serde_json::json!({"type": "result", "subtype": subtype, "is_error": is_error, "result": text});
+        let with_max_turns = CliConfig {
+            max_turns: Some("0x3".to_string()),
+            ..CliConfig::default()
+        };
+        for (config, last, printed, exit_code) in [
+            (
+                CliConfig::default(),
+                result("success", false, "done"),
+                "done\n",
+                0,
+            ),
+            (
+                CliConfig::default(),
+                result("success", false, "done\n"),
+                "done\n",
+                0,
+            ),
+            (
+                CliConfig::default(),
+                result("success", true, "API Error: 500"),
+                "API Error: 500\n",
+                1,
+            ),
+            (
+                CliConfig::default(),
+                result("error_during_execution", true, ""),
+                "Execution error",
+                1,
+            ),
+            (
+                with_max_turns,
+                result("error_max_turns", true, ""),
+                "Error: Reached max turns (3)",
+                1,
+            ),
+            (
+                CliConfig::default(),
+                result("error_max_budget_usd", true, ""),
+                "Error: Exceeded USD budget (undefined)",
+                1,
+            ),
+            (
+                CliConfig::default(),
+                result("error_max_structured_output_retries", true, ""),
+                "Error: Failed to provide valid structured output after maximum retries",
+                1,
+            ),
+        ] {
+            let mut output = HeadlessOutput::new("text", false);
+            output.write(last.clone());
+            assert_eq!(
+                output.final_text(&config),
+                Ok(printed.to_string()),
+                "{last}"
+            );
+            assert_eq!(output.finish(&config), exit_code, "{last}");
+        }
+        // No result to print: CC's `No messages returned` rejection is only
+        // logged, and nothing sets the exit code.
+        let mut no_result = HeadlessOutput::new("text", false);
+        no_result.write(serde_json::json!({"type": "assistant", "message": {}}));
+        assert_eq!(
+            no_result.final_text(&CliConfig::default()),
+            Err("No messages returned".to_string())
+        );
+        assert_eq!(no_result.finish(&CliConfig::default()), 0);
+    }
+
+    /// CC `print.ts:2424-2452`: the error result `run()`'s catch writes when
+    /// the ask throws — zero durations and turns, empty accounting, and the
+    /// error followed by every in-memory error.
+    #[test]
+    fn a_throwing_ask_ends_in_the_catch_result_like_official() {
+        let result = ask_error_result("boom");
+        assert_eq!(
+            result
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "type",
+                "subtype",
+                "duration_ms",
+                "duration_api_ms",
+                "is_error",
+                "num_turns",
+                "stop_reason",
+                "session_id",
+                "total_cost_usd",
+                "usage",
+                "modelUsage",
+                "permission_denials",
+                "uuid",
+                "errors"
+            ]
+        );
+        assert_eq!(
+            (
+                &result["subtype"],
+                &result["is_error"],
+                &result["num_turns"],
+                &result["errors"][0],
+                &result["usage"]["service_tier"]
+            ),
+            (
+                &serde_json::json!("error_during_execution"),
+                &serde_json::json!(true),
+                &serde_json::json!(0),
+                &serde_json::json!("boom"),
+                &serde_json::json!("standard")
+            )
+        );
     }
 
     /// CC print `--continue` (`print.ts:4908-4915` →
@@ -3353,9 +3490,48 @@ mod tests {
     enum ApiReply {
         /// A streamed reply of one text block.
         Text(String),
+        /// A streamed reply of these content blocks, each a `text` block
+        /// (`{"type":"text","text":…}`) or a `tool_use` block (`{"type":
+        /// "tool_use","id":…,"name":…,"input":…}`); it stops with `tool_use`
+        /// when it has one.
+        Blocks(Vec<serde_json::Value>),
         /// An API error with this status and `retry-after: 0`, so a
         /// retryable status is retried at once.
         Status(u16),
+    }
+
+    /// The SSE body of a streamed reply made of `blocks`: 10 input tokens at
+    /// `message_start`, 2 output tokens at `message_delta`.
+    fn streamed_reply(blocks: &[serde_json::Value]) -> String {
+        let mut events = vec![
+            serde_json::json!({"type":"message_start","message":{"id":"msg_record","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+        ];
+        for (index, block) in blocks.iter().enumerate() {
+            if block["type"] == "tool_use" {
+                events.push(serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":block["id"],"name":block["name"],"input":{}}}));
+                events.push(serde_json::json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":block["input"].to_string()}}));
+            } else {
+                events.push(serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}));
+                events.push(serde_json::json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":block["text"]}}));
+            }
+            events.push(serde_json::json!({"type":"content_block_stop","index":index}));
+        }
+        let stop_reason = if blocks.iter().any(|block| block["type"] == "tool_use") {
+            "tool_use"
+        } else {
+            "end_turn"
+        };
+        events.push(serde_json::json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":null},"usage":{"output_tokens":2}}));
+        events.push(serde_json::json!({"type":"message_stop"}));
+        events
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect()
     }
 
     /// The text of the last user text block in a Messages request that is not
@@ -3432,21 +3608,15 @@ mod tests {
                 )
                 .unwrap_or_default();
                 let response = match reply(&body) {
-                    ApiReply::Text(text) => {
-                        let events = [
-                            serde_json::json!({"type":"message_start","message":{"id":"msg_record","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
-                            serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-                            serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
-                            serde_json::json!({"type":"content_block_stop","index":0}),
-                            serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}),
-                            serde_json::json!({"type":"message_stop"}),
-                        ];
-                        let body = events
-                            .iter()
-                            .map(|event| {
-                                format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())
-                            })
-                            .collect::<String>();
+                    reply @ (ApiReply::Text(_) | ApiReply::Blocks(_)) => {
+                        let blocks = match reply {
+                            ApiReply::Text(text) => {
+                                vec![serde_json::json!({"type": "text", "text": text})]
+                            }
+                            ApiReply::Blocks(blocks) => blocks,
+                            ApiReply::Status(_) => unreachable!(),
+                        };
+                        let body = streamed_reply(&blocks);
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -3858,6 +4028,320 @@ mod tests {
         );
     }
 
+    /// An engine for `config` (its `--json-schema` parsed as print does)
+    /// whose every yielded message lands in the returned list.
+    fn collecting_engine(
+        config: CliConfig,
+    ) -> (
+        QueryEngine,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = emitted.clone();
+        let schema = parse_schema(config.json_schema.as_deref()).unwrap();
+        let engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
+            cli_config: config,
+            schema,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: Some(QueryEngine::output_sink(move |message| {
+                sink.lock().unwrap().push(message);
+            })),
+            permission_resolver: None,
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+        });
+        (engine, emitted)
+    }
+
+    fn keys(value: &serde_json::Value) -> Vec<&str> {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    const ERROR_RESULT_KEYS: [&str; 15] = [
+        "type",
+        "subtype",
+        "duration_ms",
+        "duration_api_ms",
+        "is_error",
+        "num_turns",
+        "stop_reason",
+        "session_id",
+        "total_cost_usd",
+        "usage",
+        "modelUsage",
+        "permission_denials",
+        "fast_mode_state",
+        "uuid",
+        "errors",
+    ];
+
+    /// One ask against the scripted API on a fresh engine for `config`; what
+    /// it yielded.
+    fn run_scripted_ask(
+        config: CliConfig,
+        reply: impl Fn(&serde_json::Value) -> ApiReply + Send + Sync + 'static,
+    ) -> Vec<serde_json::Value> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, reply);
+        let (mut engine, emitted) = collecting_engine(config);
+        let outcome = runtime.block_on(engine.submit_message("Q".to_string(), None));
+        server.abort();
+        if let Err(error) = outcome {
+            panic!("the ask threw: {error}");
+        }
+        emitted.lock().unwrap().clone()
+    }
+
+    /// CC `QueryEngine.ts:1050-1155`: the ask ends with the result of its
+    /// last assistant message — that message's last text block — carrying
+    /// the stream's usage (a reply of two blocks counted once, from
+    /// `message_start` and `message_delta`), the `message_delta` stop reason
+    /// and `num_turns` 1 plus the user messages the query yielded, with the
+    /// keys in CC's order and `EMPTY_USAGE`'s defaults.
+    #[test]
+    fn a_turn_ends_in_the_result_the_engine_builds_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("result-success");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+
+        let emitted = run_scripted_ask(CliConfig::default(), |_| {
+            ApiReply::Blocks(vec![
+                serde_json::json!({"type": "text", "text": "first"}),
+                serde_json::json!({"type": "text", "text": "Done."}),
+            ])
+        });
+
+        assert_eq!(emitted[0]["subtype"], "init");
+        let result = emitted.last().unwrap();
+        assert_eq!(
+            keys(result),
+            [
+                "type",
+                "subtype",
+                "is_error",
+                "duration_ms",
+                "duration_api_ms",
+                "num_turns",
+                "result",
+                "stop_reason",
+                "session_id",
+                "total_cost_usd",
+                "usage",
+                "modelUsage",
+                "permission_denials",
+                "fast_mode_state",
+                "uuid"
+            ]
+        );
+        assert_eq!(
+            (
+                &result["subtype"],
+                &result["is_error"],
+                &result["result"],
+                &result["num_turns"],
+                &result["stop_reason"],
+                &result["fast_mode_state"],
+            ),
+            (
+                &serde_json::json!("success"),
+                &serde_json::json!(false),
+                &serde_json::json!("Done."),
+                &serde_json::json!(1),
+                &serde_json::json!("end_turn"),
+                &serde_json::json!("off"),
+            )
+        );
+        // A JS Number, as `JSON.stringify` writes it.
+        assert_eq!(result["total_cost_usd"].to_string(), "0");
+        assert_eq!(
+            result["usage"],
+            serde_json::json!({
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 2,
+                "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
+                "service_tier": "standard",
+                "cache_creation": {"ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 0},
+                "inference_geo": "",
+                "iterations": [],
+                "speed": "standard",
+            })
+        );
+    }
+
+    /// CC `QueryEngine.ts:1119-1129`: an API error ends the ask with a
+    /// `success` result whose `is_error` is the error message's flag and
+    /// whose `result` is its text.
+    #[test]
+    fn an_api_error_is_a_success_result_with_is_error_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("result-api-error");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+
+        let emitted = run_scripted_ask(CliConfig::default(), |_| ApiReply::Status(400));
+
+        let result = emitted.last().unwrap();
+        assert_eq!(
+            (&result["subtype"], &result["is_error"]),
+            (&serde_json::json!("success"), &serde_json::json!(true)),
+            "{result}"
+        );
+        assert!(
+            result["result"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("API Error")),
+            "{result}"
+        );
+    }
+
+    /// CC `QueryEngine.ts:841-873`: the query's `max_turns_reached`
+    /// attachment ends the ask with `error_max_turns`, its turn count from
+    /// the attachment and `Reached maximum number of turns (N)`.
+    #[test]
+    fn the_max_turns_attachment_ends_the_ask_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("result-max-turns");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+
+        // The text shows the `--max-turns` Number as given; 1.5 caps the
+        // same turns as 1.
+        for (max_turns, error) in [
+            ("1", "Reached maximum number of turns (1)"),
+            ("1.5", "Reached maximum number of turns (1.5)"),
+        ] {
+            let emitted = run_scripted_ask(
+                CliConfig {
+                    max_turns: Some(max_turns.to_string()),
+                    ..CliConfig::default()
+                },
+                |_| {
+                    ApiReply::Blocks(vec![serde_json::json!({
+                        "type": "tool_use", "id": "toolu_1", "name": "NoSuchTool", "input": {}
+                    })])
+                },
+            );
+
+            let result = emitted.last().unwrap();
+            assert_eq!(keys(result), ERROR_RESULT_KEYS);
+            assert_eq!(
+                (&result["subtype"], &result["num_turns"], &result["errors"]),
+                (
+                    &serde_json::json!("error_max_turns"),
+                    &serde_json::json!(2),
+                    &serde_json::json!([error])
+                ),
+                "{result}"
+            );
+        }
+    }
+
+    /// The Stop-hook stand-in for CC's structured output enforcement
+    /// (`hookHelpers.ts:70-83`, `stopHooks.ts:257-263`): a model that stops
+    /// without calling StructuredOutput gets the hook's feedback as a meta
+    /// user message — a turn the engine records and sends — and is asked
+    /// again. CC asks without bound; the stand-in ends at the retry limit
+    /// with `error_max_structured_output_retries`.
+    #[test]
+    fn structured_output_nudges_end_at_the_retry_limit() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("result-structured-nudges");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        // The tool joins the pool only in a non-interactive session.
+        let _headless = EnvVarGuard::set("CLAUDE_CODE_NON_INTERACTIVE", "1");
+        let _retries = EnvVarGuard::set("MAX_STRUCTURED_OUTPUT_RETRIES", "2");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+
+        let emitted = run_scripted_ask(
+            CliConfig {
+                json_schema: Some(r#"{"type":"object"}"#.to_string()),
+                ..CliConfig::default()
+            },
+            move |request| {
+                if request["stream"] == true {
+                    seen.lock().unwrap().push(last_user_text(request));
+                }
+                ApiReply::Text("No tool.".to_string())
+            },
+        );
+
+        let feedback = "Stop hook feedback:\nYou MUST call the StructuredOutput tool to complete this request. Call this tool now.";
+        assert_eq!(*requests.lock().unwrap(), ["Q", feedback]);
+        assert!(
+            emitted.iter().any(|message| message["type"] == "user"
+                && message.to_string().contains("Stop hook feedback")),
+            "the nudge is yielded"
+        );
+        let result = emitted.last().unwrap();
+        assert_eq!(keys(result), ERROR_RESULT_KEYS);
+        assert_eq!(
+            (&result["subtype"], &result["num_turns"], &result["errors"]),
+            (
+                &serde_json::json!("error_max_structured_output_retries"),
+                &serde_json::json!(2),
+                &serde_json::json!(["Failed to provide valid structured output after 2 attempts"])
+            ),
+            "{result}"
+        );
+    }
+
+    /// CC `QueryEngine.ts:964-1002`: once the session's cost reaches
+    /// `--max-budget-usd`, the ask ends with `error_max_budget_usd` at the
+    /// next message. The session has spent before this ask (the port does
+    /// not yet add an API reply's cost, `calculateUSDCost` /
+    /// `addToTotalSessionCost` at `message_delta`, QE census).
+    #[test]
+    fn the_budget_ends_the_ask_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("result-budget");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        crate::cost_tracker::add_to_total_cost(1.0, 0);
+
+        let emitted = run_scripted_ask(
+            CliConfig {
+                max_budget_usd: Some("0.000001".to_string()),
+                ..CliConfig::default()
+            },
+            |_| ApiReply::Text("Done.".to_string()),
+        );
+
+        let result = emitted.last().unwrap();
+        assert_eq!(keys(result), ERROR_RESULT_KEYS);
+        assert_eq!(
+            (&result["subtype"], &result["errors"]),
+            (
+                &serde_json::json!("error_max_budget_usd"),
+                &serde_json::json!(["Reached maximum budget ($0.000001)"])
+            ),
+            "{result}"
+        );
+    }
+
     /// CC print resumes with `switchSession` + `resetSessionFilePointer` +
     /// `restoreSessionStateFromLog` + `restoreSessionMetadata`
     /// (`print.ts:5148-5165`): unlike the interactive
@@ -4116,6 +4600,7 @@ mod tests {
                 &mut initialized,
                 &mut engine,
                 &SdkControlBridge::default(),
+                &sdk_output(),
             )
             .await;
             assert_eq!(
@@ -4522,7 +5007,14 @@ mod tests {
             serde_json::json!(0),
             serde_json::Value::Null,
         ] {
-            handle_control_request(set(tokens), &mut initialized, &mut budget, &bridge).await;
+            handle_control_request(
+                set(tokens),
+                &mut initialized,
+                &mut budget,
+                &bridge,
+                &sdk_output(),
+            )
+            .await;
             seen.push(budget.initial_thinking_config_for_test(&thinking_on));
         }
         seen.push(budget.initial_thinking_config_for_test(&thinking_off));
@@ -4534,6 +5026,7 @@ mod tests {
             &mut initialized,
             &mut disabled,
             &bridge,
+            &sdk_output(),
         )
         .await;
         seen.push(disabled.initial_thinking_config_for_test(&thinking_on));
@@ -4609,6 +5102,7 @@ mod tests {
             &mut initialized,
             &mut engine,
             &bridge,
+            &sdk_output(),
         )
         .await;
         assert_eq!(engine.user_specified_model_for_test(), Some("opus"));
@@ -4619,6 +5113,7 @@ mod tests {
             &mut initialized,
             &mut engine,
             &bridge,
+            &sdk_output(),
         )
         .await;
         assert_eq!(get_main_loop_model(), "custom-sonnet");
@@ -4634,6 +5129,7 @@ mod tests {
             &mut initialized,
             &mut engine,
             &bridge,
+            &sdk_output(),
         )
         .await;
         assert_eq!(engine.user_specified_model_for_test(), Some("kept"));
@@ -4647,6 +5143,7 @@ mod tests {
             &mut initialized,
             &mut engine,
             &bridge,
+            &sdk_output(),
         )
         .await;
         assert_eq!(

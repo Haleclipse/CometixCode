@@ -147,7 +147,9 @@ pub fn build_effective_system_prompt(args: BuildEffectiveSystemPromptArgs<'_>) -
 
 /// Resolve CLI system-prompt flags (inline text or file contents).
 ///
-/// Maps to: CC `main.tsx` ~2108–2160 mutual exclusion + `readFileSync`.
+/// Maps to: CC `main.tsx:2108-2170`, the launch block both the REPL and print
+/// read the flags through. An error is the line CC writes to stderr before
+/// `process.exit(1)`.
 pub fn resolve_cli_system_prompts(
     system_prompt: Option<&str>,
     system_prompt_file: Option<&std::path::Path>,
@@ -155,38 +157,75 @@ pub fn resolve_cli_system_prompts(
     append_system_prompt_file: Option<&std::path::Path>,
 ) -> Result<(Option<String>, Option<String>), String> {
     if system_prompt.is_some() && system_prompt_file.is_some() {
-        return Err("Cannot specify both --system-prompt and --system-prompt-file".to_string());
-    }
-    if append_system_prompt.is_some() && append_system_prompt_file.is_some() {
         return Err(
-            "Cannot specify both --append-system-prompt and --append-system-prompt-file"
+            "Error: Cannot use both --system-prompt and --system-prompt-file. Please use only one."
                 .to_string(),
         );
     }
-
-    let custom = if let Some(path) = system_prompt_file {
-        Some(std::fs::read_to_string(path).map_err(|error| {
-            format!(
-                "Failed to read --system-prompt-file {}: {error}",
-                path.display()
-            )
-        })?)
-    } else {
-        system_prompt.map(str::to_string)
+    let custom = match system_prompt_file {
+        Some(path) => Some(read_system_prompt_file(
+            path,
+            "System prompt",
+            "system prompt",
+        )?),
+        None => system_prompt.map(str::to_string),
     };
 
-    let append = if let Some(path) = append_system_prompt_file {
-        Some(std::fs::read_to_string(path).map_err(|error| {
-            format!(
-                "Failed to read --append-system-prompt-file {}: {error}",
-                path.display()
-            )
-        })?)
-    } else {
-        append_system_prompt.map(str::to_string)
+    if append_system_prompt.is_some() && append_system_prompt_file.is_some() {
+        return Err(
+            "Error: Cannot use both --append-system-prompt and --append-system-prompt-file. Please use only one."
+                .to_string(),
+        );
+    }
+    let append = match append_system_prompt_file {
+        Some(path) => Some(read_system_prompt_file(
+            path,
+            "Append system prompt",
+            "append system prompt",
+        )?),
+        None => append_system_prompt.map(str::to_string),
     };
 
     Ok((custom, append))
+}
+
+/// `readFileSync(resolve(path), 'utf8')` and its two error lines: ENOENT
+/// names the resolved path, anything else is Node's message for the call
+/// that failed.
+fn read_system_prompt_file(
+    path: &std::path::Path,
+    not_found: &str,
+    reading: &str,
+) -> Result<String, String> {
+    use crate::utils::fs_operations::path::SugarPath as _;
+    let file_path = path
+        .try_absolutize()
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| path.to_path_buf());
+    let read = std::fs::File::open(&file_path)
+        .map_err(|error| (error, "open"))
+        .and_then(|mut file| {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes)
+                .map(|_| bytes)
+                .map_err(|error| (error, "read"))
+        });
+    match read {
+        // `'utf8'` decoding replaces what is not UTF-8 rather than failing.
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err((error, _)) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "Error: {not_found} file not found: {}",
+            file_path.display()
+        )),
+        Err((error, operation)) => Err(format!(
+            "Error reading {reading} file: {}",
+            crate::utils::errors::format_native_file_error(
+                &error,
+                operation,
+                (operation == "open").then_some(file_path.as_path()),
+            )
+        )),
+    }
 }
 
 /// Session-scoped CLI overrides reconstructed from CC-aligned `ReplProps`.
@@ -373,6 +412,43 @@ mod tests {
 
         let _ = std::fs::remove_file(&custom_path);
         let _ = std::fs::remove_file(&append_path);
+    }
+
+    /// CC `main.tsx:2124-2138` / `:2158-2168`: a missing file names its
+    /// resolved path; any other failure is Node's message for the call.
+    #[test]
+    fn unreadable_prompt_files_fail_with_the_official_lines() {
+        let missing = std::env::temp_dir().join(format!(
+            "cometix-sysprompt-missing-{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        assert_eq!(
+            resolve_cli_system_prompts(None, Some(missing.as_path()), None, None),
+            Err(format!(
+                "Error: System prompt file not found: {}",
+                missing.display()
+            ))
+        );
+        assert_eq!(
+            resolve_cli_system_prompts(None, None, None, Some(missing.as_path())),
+            Err(format!(
+                "Error: Append system prompt file not found: {}",
+                missing.display()
+            ))
+        );
+        // A directory opens on unix and fails the read, as in Node. Windows
+        // refuses the open itself (WINDOWS_TEST_CHECKLIST W22).
+        #[cfg(unix)]
+        {
+            let directory = std::env::temp_dir();
+            assert_eq!(
+                resolve_cli_system_prompts(None, Some(directory.as_path()), None, None),
+                Err(
+                    "Error reading system prompt file: EISDIR: illegal operation on a directory, read"
+                        .to_string()
+                )
+            );
+        }
     }
 
     #[test]
