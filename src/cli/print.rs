@@ -3729,6 +3729,10 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// The `request-id` header [`spawn_scripted_messages_api`] answers a
+    /// streamed reply with.
+    const SCRIPTED_REQUEST_ID: &str = "req_scripted_stream";
+
     /// [`spawn_messages_api`] with the reply to each request's JSON body
     /// chosen by `reply`.
     fn spawn_scripted_messages_api(
@@ -3823,8 +3827,10 @@ mod tests {
                             ApiReply::Status(_) | ApiReply::StallInTextBlock(..) => unreachable!(),
                         };
                         let body = streamed_reply(&blocks);
+                        // The API's response header, which CC puts on each
+                        // streamed assistant (`claude.ts:2201`).
                         format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nrequest-id: {SCRIPTED_REQUEST_ID}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         )
                     }
@@ -5421,6 +5427,93 @@ mod tests {
                 .iter()
                 .any(|value| value["uuid"] == "queued-command-uuid"),
             "{quiet:#?}"
+        );
+    }
+
+    /// CC's oracle with `--include-partial-messages` (Node and Bun): `claude.ts`
+    /// yields each part after handling it (`:2299-2303`), so each block's
+    /// assistant goes out before its `content_block_stop` event and before
+    /// the next block starts, and the event is the part itself, with nothing
+    /// added to it (`QueryEngine.ts:818-826`). The response header's request
+    /// id goes on each assistant instead (`:2201`).
+    #[test]
+    fn a_blocks_assistant_precedes_its_stop_event_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("stream-event-order");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, |_| {
+            ApiReply::Blocks(vec![
+                serde_json::json!({"type": "text", "text": "first"}),
+                serde_json::json!({"type": "text", "text": "Done."}),
+            ])
+        });
+        let (mut engine, emitted) = collecting_engine(CliConfig {
+            include_partial_messages: true,
+            ..CliConfig::default()
+        });
+        let asked = runtime.block_on(engine.submit_message("Q".to_string(), None));
+        server.abort();
+        asked.expect("the ask");
+
+        let emitted = emitted.lock().unwrap().clone();
+        let order = emitted
+            .iter()
+            .filter_map(|value| match value["type"].as_str() {
+                Some("stream_event") => value["event"]["type"].as_str().map(str::to_string),
+                Some("assistant") => Some("assistant".to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "assistant",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "assistant",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ],
+            "{emitted:#?}"
+        );
+        let request_ids = engine
+            .get_messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::Assistant(assistant) => Some(assistant.request_id()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            request_ids,
+            [Some(SCRIPTED_REQUEST_ID), Some(SCRIPTED_REQUEST_ID)]
+        );
+        let start = emitted
+            .iter()
+            .find(|value| value["event"]["type"] == "message_start")
+            .unwrap();
+        assert_eq!(
+            keys(start),
+            ["type", "event", "session_id", "parent_tool_use_id", "uuid"]
+        );
+        assert!(
+            emitted
+                .iter()
+                .filter(|value| value["type"] == "stream_event")
+                .all(|value| value["event"].get("request_id").is_none()),
+            "{emitted:#?}"
         );
     }
 

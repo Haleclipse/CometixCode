@@ -330,8 +330,7 @@ where
     )
     .await?;
 
-    // The assistant envelope is canonical. The aggregate request-id list is
-    // retained for compatibility with non-message stream consumers only.
+    // The request id rides the assistant envelope, as CC's `requestId` does.
     let generation_request_id = result.messages.iter().find_map(|message| match message {
         Message::Assistant(assistant) => assistant.request_id().map(ToString::to_string),
         _ => None,
@@ -664,10 +663,7 @@ mod tests {
                 let (tx, rx) = tokio::sync::mpsc::channel(3);
                 tx.send(crate::services::api::claude::QueryModelStreamItem::Stream(
                     crate::types::message::StreamEvent::ApiEvent {
-                        event: serde_json::json!({
-                            "type": "message_start",
-                            "request_id": "req_suggestion_1"
-                        }),
+                        event: serde_json::json!({"type": "message_start"}),
                         ttft_ms: Some(5),
                     },
                 ))

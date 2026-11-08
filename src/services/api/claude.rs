@@ -3524,7 +3524,8 @@ pub async fn query_model_with_streaming(
                 );
                 let _ = tx.send(QueryModelStreamItem::StreamingFallback).await;
                 // `:2650-2660`: neither `initialConsecutive529Errors` nor
-                // `querySource` in this branch's retry options.
+                // `querySource` in this branch's retry options. No stream
+                // opened, so no `streamRequestId` either.
                 match execute_non_streaming_fallback_to_assistant(
                     &messages,
                     &system_prompt,
@@ -3533,6 +3534,7 @@ pub async fn query_model_with_streaming(
                     &options,
                     &beta_capture,
                     retry_fast_mode,
+                    None,
                     None,
                     None,
                     on_fallback_attempt,
@@ -3701,6 +3703,7 @@ pub async fn query_model_with_streaming(
             retry_fast_mode,
             initial_consecutive_529_errors,
             Some(&options.query_source),
+            stream_request_id.clone(),
             on_fallback_attempt,
             tx.clone(),
         )
@@ -4089,7 +4092,6 @@ async fn drain_sdk_message_stream_to_channel(
     let mut new_messages_len = 0usize;
     let mut has_tool_use = false;
     let mut response_model = Some(options.model.clone());
-    let mut response_request_id = None;
     let mut response_api_message_id = None;
     let mut stop_reason = None;
     let mut usage = None;
@@ -4267,25 +4269,10 @@ async fn drain_sdk_message_stream_to_channel(
             }
             _ => None,
         };
-        let event_request_id = match &event {
-            anthropic_sdk::resources::messages::MessageStreamEvent::MessageStart { message } => {
-                message.request_id.clone()
-            }
-            _ => None,
-        };
-        let mut raw_event =
-            serde_json::to_value(&event).unwrap_or_else(|_| serde_json::Value::Null);
-        // The SDK deliberately skips `_request_id` when serializing Message;
-        // preserve the response-header metadata on the typed stream envelope
-        // so forked suggestion consumers can join generation outcomes.
-        if let Some(object) = raw_event.as_object_mut() {
-            if let Some(request_id) = event_request_id {
-                object.insert(
-                    "request_id".to_string(),
-                    serde_json::Value::String(request_id),
-                );
-            }
-        }
+        // CC yields the part itself (`claude.ts:2299-2303`), with nothing
+        // added to it; the response header's request id goes on each
+        // assistant (`:2201`).
+        let raw_event = serde_json::to_value(&event).unwrap_or_else(|_| serde_json::Value::Null);
         // CC `claude.ts:1983`, `:2213-2256`: the attempt's usage takes each
         // `message_start` and `message_delta`, and a `message_delta` is priced
         // and added to the session before the event is yielded.
@@ -4318,6 +4305,127 @@ async fn drain_sdk_message_stream_to_channel(
             }
             _ => {}
         }
+        // The part is handled first — a stopped block's assistant goes out
+        // here — and yielded after (`claude.ts:2299-2303`), so the assistant
+        // precedes its `content_block_stop` event.
+        'handled: {
+            match event {
+                anthropic_sdk::resources::messages::MessageStreamEvent::MessageStart {
+                    message,
+                } => {
+                    response_api_message_id = Some(message.id.clone());
+                    response_model = Some(message.model);
+                    usage = Some(sdk_usage_to_token_usage(&message.usage));
+                }
+                anthropic_sdk::resources::messages::MessageStreamEvent::MessageDelta {
+                    delta,
+                    usage: delta_usage,
+                } => {
+                    let raw_stop_reason = delta.stop_reason.clone();
+                    if let Some(reason) = sdk_stop_reason_to_message_stop_reason(delta.stop_reason)
+                    {
+                        stop_reason = Some(reason);
+                    }
+                    if matches!(
+                        raw_stop_reason,
+                        Some(anthropic_sdk::resources::messages::StopReason::MaxTokens)
+                    ) {
+                        deferred_api_error = Some(max_output_tokens_system_api_error_message(
+                            max_output_tokens,
+                        ));
+                    }
+                    usage = Some(merge_sdk_delta_usage(usage, &delta_usage));
+                    if tx
+                        .send(QueryModelStreamItem::AssistantDelta {
+                            stop_reason: stop_reason.clone(),
+                            usage: usage.clone(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Ok(false);
+                    }
+                }
+                anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockStart {
+                    content_block,
+                    index,
+                } => {
+                    blocks.insert(
+                        index,
+                        ActiveClaudeStreamBlock::from_content_block(content_block),
+                    );
+                }
+                anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockDelta {
+                    delta,
+                    index,
+                } => {
+                    let delta_item = stream_item_for_delta(&delta);
+                    if let Some(block) = blocks.get_mut(&index) {
+                        block.push_delta(delta);
+                    }
+                    if let Some(item) = delta_item {
+                        if tx.send(QueryModelStreamItem::Content(item)).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                }
+                anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockStop {
+                    index,
+                } => {
+                    if let Some(mut block) = blocks.remove(&index) {
+                        // CC pushes one of `newMessages` per stopped block.
+                        new_messages_len += 1;
+                        block.normalize_api_content(
+                            tools,
+                            options.agent_id.as_ref().map(|id| id.0.as_str()),
+                        )?;
+                        if let Some(item) = block.into_item() {
+                            has_tool_use |= matches!(
+                                item,
+                                ClaudeStreamItem::ToolUse {
+                                    is_server: false,
+                                    ..
+                                }
+                            );
+                            let Some(assistant_content) =
+                                claude_stream_item_to_assistant_content(item)
+                            else {
+                                break 'handled;
+                            };
+                            content_block_count += 1;
+                            // CC `:2201` `requestId: streamRequestId ??
+                            // undefined`: the response header's id. The
+                            // SDK's `Message.request_id` is never filled on
+                            // a stream (`_request_id` is skipped on the
+                            // beta-to-typed round trip).
+                            let assistant = assistant_message_for_completed_block(
+                                assistant_content,
+                                response_model.clone(),
+                                stream_request_id.map(str::to_string),
+                                response_api_message_id.clone(),
+                                stop_reason.clone(),
+                                usage.clone(),
+                            );
+                            // Maps to CC `services/api/claude.ts:2171-2208`: every
+                            // completed API content block is a distinct typed
+                            // AssistantMessage with its own transcript UUID,
+                            // pushed onto `newMessages` before it is yielded.
+                            if locals.first_message_model.is_none() {
+                                locals.first_message_model = assistant.model.clone();
+                            }
+                            if tx
+                                .send(QueryModelStreamItem::Assistant(assistant))
+                                .await
+                                .is_err()
+                            {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if tx
             .send(QueryModelStreamItem::Stream(StreamEvent::ApiEvent {
                 event: raw_event,
@@ -4327,112 +4435,6 @@ async fn drain_sdk_message_stream_to_channel(
             .is_err()
         {
             return Ok(false);
-        }
-        match event {
-            anthropic_sdk::resources::messages::MessageStreamEvent::MessageStart { message } => {
-                response_request_id = message.request_id.clone();
-                response_api_message_id = Some(message.id.clone());
-                response_model = Some(message.model);
-                usage = Some(sdk_usage_to_token_usage(&message.usage));
-            }
-            anthropic_sdk::resources::messages::MessageStreamEvent::MessageDelta {
-                delta,
-                usage: delta_usage,
-            } => {
-                let raw_stop_reason = delta.stop_reason.clone();
-                if let Some(reason) = sdk_stop_reason_to_message_stop_reason(delta.stop_reason) {
-                    stop_reason = Some(reason);
-                }
-                if matches!(
-                    raw_stop_reason,
-                    Some(anthropic_sdk::resources::messages::StopReason::MaxTokens)
-                ) {
-                    deferred_api_error = Some(max_output_tokens_system_api_error_message(
-                        max_output_tokens,
-                    ));
-                }
-                usage = Some(merge_sdk_delta_usage(usage, &delta_usage));
-                if tx
-                    .send(QueryModelStreamItem::AssistantDelta {
-                        stop_reason: stop_reason.clone(),
-                        usage: usage.clone(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return Ok(false);
-                }
-            }
-            anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockStart {
-                content_block,
-                index,
-            } => {
-                blocks.insert(
-                    index,
-                    ActiveClaudeStreamBlock::from_content_block(content_block),
-                );
-            }
-            anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockDelta {
-                delta,
-                index,
-            } => {
-                let delta_item = stream_item_for_delta(&delta);
-                if let Some(block) = blocks.get_mut(&index) {
-                    block.push_delta(delta);
-                }
-                if let Some(item) = delta_item {
-                    if tx.send(QueryModelStreamItem::Content(item)).await.is_err() {
-                        return Ok(false);
-                    }
-                }
-            }
-            anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockStop { index } => {
-                if let Some(mut block) = blocks.remove(&index) {
-                    // CC pushes one of `newMessages` per stopped block.
-                    new_messages_len += 1;
-                    block.normalize_api_content(
-                        tools,
-                        options.agent_id.as_ref().map(|id| id.0.as_str()),
-                    )?;
-                    if let Some(item) = block.into_item() {
-                        has_tool_use |= matches!(
-                            item,
-                            ClaudeStreamItem::ToolUse {
-                                is_server: false,
-                                ..
-                            }
-                        );
-                        let Some(assistant_content) = claude_stream_item_to_assistant_content(item)
-                        else {
-                            continue;
-                        };
-                        content_block_count += 1;
-                        let assistant = assistant_message_for_completed_block(
-                            assistant_content,
-                            response_model.clone(),
-                            response_request_id.clone(),
-                            response_api_message_id.clone(),
-                            stop_reason.clone(),
-                            usage.clone(),
-                        );
-                        // Maps to CC `services/api/claude.ts:2171-2208`: every
-                        // completed API content block is a distinct typed
-                        // AssistantMessage with its own transcript UUID,
-                        // pushed onto `newMessages` before it is yielded.
-                        if locals.first_message_model.is_none() {
-                            locals.first_message_model = assistant.model.clone();
-                        }
-                        if tx
-                            .send(QueryModelStreamItem::Assistant(assistant))
-                            .await
-                            .is_err()
-                        {
-                            return Ok(false);
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -4769,6 +4771,7 @@ async fn execute_non_streaming_fallback_to_assistant(
     fast_mode: Option<bool>,
     initial_consecutive_529_errors: Option<u32>,
     query_source: Option<&str>,
+    stream_request_id: Option<String>,
     on_attempt: impl Fn(u32) + Send + Sync,
     tx: tokio::sync::mpsc::Sender<QueryModelStreamItem>,
 ) -> anyhow::Result<NonStreamingFallbackMessage> {
@@ -4825,6 +4828,7 @@ async fn execute_non_streaming_fallback_to_assistant(
         result,
         tools,
         options.agent_id.as_ref().map(|id| id.0.as_str()),
+        stream_request_id,
     )?;
     Ok(NonStreamingFallbackMessage {
         assistant,
@@ -4873,10 +4877,13 @@ async fn yield_non_streaming_fallback_message(
     delivered
 }
 
+/// `stream_request_id` is CC's `streamRequestId` (`claude.ts:2580`): the
+/// failed stream's response-header id, not the fallback response's own.
 fn sdk_message_response_to_assistant_message(
     mut value: serde_json::Value,
     tools: &[Tool],
     agent_id: Option<&str>,
+    stream_request_id: Option<String>,
 ) -> anyhow::Result<AssistantMessage> {
     // CC :2574/:2671 normalizes before the yielded assistant enters persistence.
     if let Some(content) = value.get("content").and_then(serde_json::Value::as_array) {
@@ -4891,7 +4898,7 @@ fn sdk_message_response_to_assistant_message(
             anyhow::anyhow!("failed to parse non-streaming fallback response: {error}")
         })?;
     let identity = crate::types::message::AssistantMessageIdentity::new(
-        message.request_id.clone(),
+        stream_request_id,
         Some(message.id.clone()),
     );
     let mut content = message
@@ -5559,9 +5566,13 @@ mod tests {
             "stop_reason":"tool_use", "stop_sequence":null,
             "usage":{"input_tokens":1,"output_tokens":1}
         });
-        let assistant =
-            sdk_message_response_to_assistant_message(response, &tools, Some("agent-fixture"))
-                .unwrap();
+        let assistant = sdk_message_response_to_assistant_message(
+            response,
+            &tools,
+            Some("agent-fixture"),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             assistant.content[0],
             crate::types::message::AssistantContent::Text(String::new())
@@ -10891,10 +10902,18 @@ mod tests {
             }
         });
 
-        let assistant = sdk_message_response_to_assistant_message(response, &[], None).unwrap();
+        let assistant = sdk_message_response_to_assistant_message(
+            response,
+            &[],
+            None,
+            Some("req_stream".to_string()),
+        )
+        .unwrap();
 
         assert_eq!(assistant.model.as_deref(), Some("claude-fallback"));
-        assert_eq!(assistant.request_id(), Some("req_fallback"));
+        // CC `claude.ts:2580`: the failed stream's `streamRequestId`, not the
+        // fallback response's own id.
+        assert_eq!(assistant.request_id(), Some("req_stream"));
         assert_eq!(assistant.api_message_id(), Some("msg_fallback"));
         assert!(!assistant.uuid.is_empty());
         assert_eq!(

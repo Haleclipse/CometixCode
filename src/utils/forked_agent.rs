@@ -478,8 +478,6 @@ pub struct ForkedAgentResult {
     /// Typed metadata for API errors yielded by query. Display-compatible
     /// System messages remain in `messages` for official output semantics.
     pub api_errors: Vec<crate::types::message::SystemApiErrorMessage>,
-    /// Request IDs from assistant `message_start` stream events, in turn order.
-    pub request_ids: Vec<String>,
     pub progress: Vec<ForkedAgentProgress>,
 }
 
@@ -604,7 +602,6 @@ where
     let mut output_messages = Vec::new();
     let mut total_usage = EMPTY_USAGE;
     let mut api_errors = Vec::new();
-    let mut request_ids = Vec::new();
     let mut progress = Vec::new();
 
     loop {
@@ -612,14 +609,6 @@ where
             Ok(QueryEvent::Stream(event)) => {
                 if let Some(turn_usage) = usage_from_stream_event(&event) {
                     total_usage = accumulate_usage(&total_usage, &turn_usage);
-                }
-                let crate::types::message::StreamEvent::ApiEvent { event, .. } = &event;
-                if let Some(request_id) = event
-                    .get("request_id")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|request_id| !request_ids.iter().any(|seen| seen == request_id))
-                {
-                    request_ids.push(request_id.to_string());
                 }
             }
             Ok(QueryEvent::ApiError(error)) => {
@@ -651,14 +640,6 @@ where
             // `ModelMessage` transport — headless output has no row
             // projection.
             Ok(QueryEvent::Message(message)) | Ok(QueryEvent::ModelMessage(message)) => {
-                if let crate::types::message::Message::Assistant(assistant) = &message {
-                    if let Some(request_id) = assistant
-                        .request_id()
-                        .filter(|request_id| !request_ids.iter().any(|seen| seen == request_id))
-                    {
-                        request_ids.push(request_id.to_string());
-                    }
-                }
                 if let Some(callback) = on_message.as_ref() {
                     callback(&message);
                 }
@@ -725,7 +706,6 @@ where
         messages: output_messages,
         total_usage,
         api_errors,
-        request_ids,
         progress,
     })
 }
