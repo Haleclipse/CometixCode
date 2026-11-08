@@ -919,6 +919,24 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // CC QueryEngine.ts:348/496 — the config's handleElicitation leg rides the
     // tool-use context so MCP URL-elicitation retries reach the SDK consumer.
     context.handle_elicitation = handle_elicitation;
+    // `QueryEngine.ts:394`, `:526`: print's `setSDKStatus`
+    // (`print.ts:2201-2209`) writes a `system/status` message straight to the
+    // output, between whatever the ask yields around it.
+    context.set_sdk_status = match output_sink {
+        Some(sink) => {
+            let sink = sink.clone();
+            crate::tool::SetSdkStatus::new(move |status| {
+                sink(serde_json::json!({
+                    "type": "system",
+                    "subtype": "status",
+                    "status": status,
+                    "session_id": crate::bootstrap::state::get_session_id(),
+                    "uuid": uuid::Uuid::new_v4().to_string(),
+                }));
+            })
+        }
+        None => crate::tool::SetSdkStatus::default(),
+    };
     context.fast_mode = Some(initial_state.fast_mode);
     // `--max-budget-usd` is `Number(value)` (`main.tsx:1450-1460`).
     context.max_budget_usd = config

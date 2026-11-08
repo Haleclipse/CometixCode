@@ -60,7 +60,7 @@ pub struct SubagentContextOverrides {
 /// - abort: override > share parent > `AbortController::child_of(parent)`
 /// - fresh `localDenialTracking` when setAppState is isolated
 /// - UI sinks cleared (`add_notification`, `set_local_ui`,
-///   `stream_mode_sink`, channel permission callbacks)
+///   `stream_mode_sink`, `set_sdk_status`, channel permission callbacks)
 /// - fresh `in_progress_tool_use_ids`
 pub fn create_subagent_context(
     parent: &ToolUseContext,
@@ -191,14 +191,16 @@ pub fn create_subagent_context(
     // are the one explicit opt-in, exactly matching shareSetResponseLength.
     // CC `forkedAgent.ts:437-442`: "UI callbacks - undefined for subagents
     // (can't control parent UI)" — `addNotification`, `setToolJSX`,
-    // `setStreamMode` (`setSDKStatus`/`openMessageSelector` have no field
+    // `setStreamMode`, `setSDKStatus` (`openMessageSelector` has no field
     // here). A subagent's Stop hook error or auto-mode denial must not raise a
-    // notification in the parent REPL. `onCompactProgress` is not among the
-    // fields CC lists (`:376-461`), so a subagent's own compaction leaves the
-    // parent's spinner alone.
+    // notification in the parent REPL, nor its compaction a status line in
+    // the SDK output. `onCompactProgress` is not among the fields CC lists
+    // (`:376-461`), so a subagent's own compaction leaves the parent's
+    // spinner alone.
     child.add_notification = crate::tool::AddNotification::default();
     child.set_local_ui = crate::tool::SetLocalUi::default();
     child.stream_mode_sink = crate::tool::StreamModeSink::default();
+    child.set_sdk_status = crate::tool::SetSdkStatus::default();
     child.on_compact_progress = crate::tool::CompactProgressCallback::default();
     child.channel_permission_callbacks = None;
     child.tool_progress_sink = crate::tool::ToolProgressSink::default();
@@ -747,12 +749,16 @@ mod tests {
             crate::tool::StreamModeSink(Some(std::sync::Arc::new(|_: &str| {})));
         parent.on_compact_progress = crate::tool::CompactProgressCallback::new(|_| {});
         parent.set_local_ui = crate::tool::SetLocalUi::new(|_| {});
+        parent.set_sdk_status = crate::tool::SetSdkStatus::new(|_| {});
 
         let child = create_subagent_context(&parent, SubagentContextOverrides::default());
 
         assert!(child.add_notification.0.is_none());
         assert!(child.stream_mode_sink.0.is_none());
         assert!(child.on_compact_progress.0.is_none());
+        // `:441` `setSDKStatus: undefined`: a subagent's compaction writes no
+        // status line to the SDK.
+        assert!(child.set_sdk_status.0.is_none());
         // `forkedAgent.ts:439` `setToolJSX: undefined`: a subagent's Bash shows
         // no background hint and registers no foreground task.
         assert!(!child.set_local_ui.is_set());

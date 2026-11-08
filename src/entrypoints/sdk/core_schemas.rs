@@ -22,3 +22,11 @@ pub struct ModelUsage {
     pub context_window: u64,
     pub max_output_tokens: u64,
 }
+
+/// Maps to: CC `entrypoints/sdk/coreSchemas.ts:1268-1270` `SDKStatusSchema` —
+/// `'compacting' | null`; the `null` is `None` wherever a status is carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SdkStatus {
+    Compacting,
+}

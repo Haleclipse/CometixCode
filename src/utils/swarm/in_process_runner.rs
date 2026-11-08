@@ -1742,7 +1742,14 @@ mod tests {
 
     #[tokio::test]
     async fn teammate_history_compaction_does_not_fake_success_when_summary_aborts() {
+        // The aborted compaction goes through the summary fork and its
+        // streaming fallback as CC's does (no early abort check): the fork's
+        // tool pool loads plugins on the process runtime, and a closed local
+        // port keeps the request off the network should the abort ever not
+        // stop it first.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _base_url = EnvVarGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
         let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
             .lock()
             .unwrap();
@@ -1778,10 +1785,13 @@ mod tests {
         .await
         .expect_err("aborted compaction must not synthesize a local summary");
 
+        // An aborted request yields nothing (`claude.ts:2794-2799`), so the
+        // summary stream ends without a response (`compact.ts:1388`).
         assert!(
             error
                 .to_string()
-                .contains(crate::services::compact::compact::ERROR_MESSAGE_USER_ABORT)
+                .contains(crate::services::compact::compact::ERROR_MESSAGE_INCOMPLETE_RESPONSE),
+            "{error}"
         );
         assert_eq!(all_messages, original_messages);
         assert!(

@@ -891,6 +891,50 @@ impl PartialEq for CompactProgressCallback {
     }
 }
 
+/// Maps to CC `ToolUseContext.setSDKStatus?: (status: SDKStatus) => void`
+/// (`Tool.ts:236`): print's sink writes a `system/status` message
+/// (`print.ts:2201-2209`); subagents have none (`forkedAgent.ts:441`).
+#[derive(Clone, Default)]
+pub struct SetSdkStatus(
+    pub  Option<
+        std::sync::Arc<
+            dyn Fn(Option<crate::entrypoints::sdk::core_schemas::SdkStatus>) + Send + Sync,
+        >,
+    >,
+);
+
+impl SetSdkStatus {
+    pub fn new<F>(callback: F) -> Self
+    where
+        F: Fn(Option<crate::entrypoints::sdk::core_schemas::SdkStatus>) + Send + Sync + 'static,
+    {
+        Self(Some(std::sync::Arc::new(callback)))
+    }
+
+    /// `context.setSDKStatus?.(status)`.
+    pub fn call(&self, status: Option<crate::entrypoints::sdk::core_schemas::SdkStatus>) {
+        if let Some(callback) = &self.0 {
+            callback(status);
+        }
+    }
+}
+
+impl std::fmt::Debug for SetSdkStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "SetSdkStatus(set)"
+        } else {
+            "SetSdkStatus(unset)"
+        })
+    }
+}
+
+impl PartialEq for SetSdkStatus {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
+    }
+}
+
 /// Maps to CC `ToolUseContext.pushApiMetricsEntry`.
 #[derive(Clone, Default)]
 pub struct ApiMetricsSink(pub Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>);
@@ -1340,6 +1384,7 @@ pub struct ToolUseContext {
     pub response_length_sink: ResponseLengthSink,
     pub stream_mode_sink: StreamModeSink,
     pub on_compact_progress: CompactProgressCallback,
+    pub set_sdk_status: SetSdkStatus,
     pub api_metrics_sink: ApiMetricsSink,
     /// Maps to CC `ToolUseContext.setToolJSX` — see [`SetLocalUi`].
     pub set_local_ui: SetLocalUi,
@@ -1524,6 +1569,7 @@ impl ToolUseContext {
             response_length_sink: ResponseLengthSink::default(),
             stream_mode_sink: StreamModeSink::default(),
             on_compact_progress: CompactProgressCallback::default(),
+            set_sdk_status: SetSdkStatus::default(),
             api_metrics_sink: ApiMetricsSink::default(),
             set_local_ui: SetLocalUi::default(),
             interactive_permission_sink: InteractivePermissionSink::default(),

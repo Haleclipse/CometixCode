@@ -4423,6 +4423,16 @@ mod tests {
         "errors",
     ];
 
+    /// The `status` values of the `system/status` lines `setSDKStatus` wrote
+    /// (`print.ts:2201-2209`), in order.
+    fn sdk_statuses(emitted: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        emitted
+            .iter()
+            .filter(|value| value["type"] == "system" && value["subtype"] == "status")
+            .map(|value| value["status"].clone())
+            .collect()
+    }
+
     /// A scripted reply for the compaction tests: the first turn's answer,
     /// else a summary (the compaction request carries the compact prompt).
     fn compaction_reply(request: &serde_json::Value) -> ApiReply {
@@ -4436,8 +4446,10 @@ mod tests {
     /// CC's headless `/compact` compacts for real (`compact.ts:40-127`, a
     /// `local` command with `supportsNonInteractive`): the ask yields init,
     /// the boundary, the summary (not a replay, synthetic), the command's
-    /// stdout and a result with no text (`QueryEngine.ts:556-638`). CC's
-    /// `setSDKStatus` pair before init is QE-4's. The post-compact block is
+    /// stdout and a result with no text (`QueryEngine.ts:556-638`), after the
+    /// `setSDKStatus` pair the compaction writes straight to the output —
+    /// `compacting` at its start, `null` in its `finally` (`compact.ts:412`,
+    /// `:761`; `print.ts:2201-2209`). The post-compact block is
     /// appended, not spliced: the earlier turn stays in the history and
     /// `num_turns` counts it; the transcript's boundary starts a new chain;
     /// the next ask's request reads only past the boundary, one merged user
@@ -4502,6 +4514,8 @@ mod tests {
         assert_eq!(
             shape,
             [
+                "system/status",
+                "system/status",
                 "system/init",
                 "system/compact_boundary",
                 "user/summary",
@@ -4510,6 +4524,15 @@ mod tests {
             ],
             "{emitted:#?}"
         );
+        assert_eq!(
+            keys(&emitted[0]),
+            ["type", "subtype", "status", "session_id", "uuid"]
+        );
+        assert_eq!(emitted[0]["status"], "compacting");
+        assert_eq!(emitted[1]["status"], serde_json::Value::Null);
+        assert_eq!(emitted[0]["session_id"], emitted[2]["session_id"]);
+        assert_ne!(emitted[0]["uuid"], emitted[1]["uuid"]);
+        let emitted = emitted[2..].to_vec();
         assert_eq!(emitted[1]["compact_metadata"]["trigger"], "manual");
         assert_eq!(emitted[2]["isSynthetic"], true);
         // Not verbose: the transcript shortcut follows (`compact.ts:240-242`).
@@ -4645,6 +4668,12 @@ mod tests {
         );
         // The caveat, the command row and the stderr row.
         assert_eq!(emitted_empty.last().unwrap()["num_turns"], 2);
+        // The command throws before it compacts (`compact.ts:47-51`): no
+        // status at all.
+        assert!(
+            sdk_statuses(&emitted_empty).is_empty(),
+            "{emitted_empty:#?}"
+        );
 
         let (mut engine, emitted) = collecting_engine(CliConfig::default());
         let first = runtime.block_on(engine.submit_message("hello".to_string(), None));
@@ -4657,6 +4686,61 @@ mod tests {
         assert!(
             text.starts_with("Error: Error during compaction: Error: API Error: 400"),
             "{text}"
+        );
+        // A failed compaction still ends its status in the `finally`.
+        assert_eq!(
+            sdk_statuses(&emitted.lock().unwrap()),
+            [serde_json::json!("compacting"), serde_json::Value::Null]
+        );
+    }
+
+    /// An auto-compaction runs inside the query on the ask's context
+    /// (`autoCompact.ts` → `compactConversation`), which carries print's
+    /// `setSDKStatus`: its status pair goes out mid-turn, after init and
+    /// before the compact boundary.
+    #[test]
+    fn an_auto_compaction_writes_its_status_mid_turn_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("auto-compact-status");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        // A threshold this low compacts a first turn of a few dozen tokens,
+        // as in CC's oracle; the blocking limit stays where it is.
+        let _threshold = EnvVarGuard::set("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "0.001");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, compaction_reply);
+        // The scripted API turns auto-compaction off for every other test.
+        let _auto_compact = EnvVarGuard::unset("DISABLE_AUTO_COMPACT");
+        let (mut engine, emitted) = collecting_engine(CliConfig::default());
+        let asked = runtime.block_on(engine.submit_message(
+            "Please read the whole conversation so far and answer at length.".repeat(8),
+            None,
+        ));
+        server.abort();
+        asked.expect("the ask");
+
+        let emitted = emitted.lock().unwrap().clone();
+        let position = |matches: &dyn Fn(&serde_json::Value) -> bool| {
+            emitted
+                .iter()
+                .position(|value| matches(value))
+                .unwrap_or_else(|| panic!("{emitted:#?}"))
+        };
+        let init = position(&|value| value["subtype"] == "init");
+        let compacting = position(&|value| value["status"] == "compacting");
+        let boundary = position(&|value| value["subtype"] == "compact_boundary");
+        assert!(init < compacting, "{emitted:#?}");
+        assert_eq!(emitted[compacting + 1]["subtype"], "status");
+        assert_eq!(emitted[compacting + 1]["status"], serde_json::Value::Null);
+        assert!(compacting + 1 < boundary, "{emitted:#?}");
+        assert_eq!(
+            sdk_statuses(&emitted),
+            [serde_json::json!("compacting"), serde_json::Value::Null]
         );
     }
 
@@ -4752,6 +4836,12 @@ mod tests {
             "nothing was compacted"
         );
         assert_eq!(emitted.last().unwrap()["result"], "");
+        // `compactConversation` does not check the signal before it starts:
+        // the status goes to `compacting` and back (`compact.ts:412`, `:761`).
+        assert_eq!(
+            sdk_statuses(&emitted),
+            [serde_json::json!("compacting"), serde_json::Value::Null]
+        );
     }
 
     /// An interrupt while the summary request is in flight reaches the
@@ -4800,6 +4890,10 @@ mod tests {
                 .any(|value| value["type"] == "assistant"
                     && value["message"]["content"][0]["text"] == "Error: Compaction canceled."),
             "{compact_emitted:#?}"
+        );
+        assert_eq!(
+            sdk_statuses(&compact_emitted),
+            [serde_json::json!("compacting"), serde_json::Value::Null]
         );
         let next_emitted = emitted.lock().unwrap().clone();
         let result = next_emitted.last().unwrap();

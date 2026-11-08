@@ -580,9 +580,10 @@ pub async fn compact_conversation(
         if messages.is_empty() {
             return Err(ERROR_MESSAGE_NOT_ENOUGH_MESSAGES.to_string());
         }
-        if context.abort_controller.is_aborted() {
-            return Err(ERROR_MESSAGE_USER_ABORT.to_string());
-        }
+        // No abort check here: CC hands the signal to the PreCompact hooks and
+        // the summary request, and an aborted request's `API Error: Request
+        // was aborted.` is thrown as an API error (`:507-514`), after the
+        // status went to `compacting`.
 
         let pre_compact_token_count = crate::utils::tokens::token_count_with_estimation(&messages);
         let trigger = if is_auto_compact { "auto" } else { "manual" };
@@ -593,6 +594,10 @@ pub async fn compact_conversation(
             .call(CompactProgressEvent::HooksStart {
                 hook_type: CompactHookType::PreCompact,
             });
+        // CC `:411-412`: "Execute PreCompact hooks".
+        context
+            .set_sdk_status
+            .call(Some(crate::entrypoints::sdk::core_schemas::SdkStatus::Compacting));
         let pre_hook = crate::services::hooks::compaction::execute_pre_compact_hooks(
             &hooks_config,
             trigger,
@@ -768,6 +773,7 @@ pub async fn compact_conversation(
     context
         .on_compact_progress
         .call(CompactProgressEvent::CompactEnd);
+    context.set_sdk_status.call(None);
     result
 }
 
@@ -862,6 +868,10 @@ pub async fn partial_compact_conversation(
             .call(CompactProgressEvent::HooksStart {
                 hook_type: CompactHookType::PreCompact,
             });
+        // CC `:817`.
+        context
+            .set_sdk_status
+            .call(Some(crate::entrypoints::sdk::core_schemas::SdkStatus::Compacting));
         let pre_hook = crate::services::hooks::compaction::execute_pre_compact_hooks(
             &hooks_config,
             "manual",
@@ -1072,6 +1082,7 @@ pub async fn partial_compact_conversation(
     context
         .on_compact_progress
         .call(CompactProgressEvent::CompactEnd);
+    context.set_sdk_status.call(None);
     result
 }
 
@@ -2305,11 +2316,21 @@ mod tests {
 
     /// CC `compact.ts:749-756`, `:1097-1099`, `:1108-1123`: a failed
     /// compaction raises `Error compacting conversation` through the context —
-    /// a partial one always, a full one only when manual — unless it was
-    /// aborted or had too few messages.
+    /// a partial one always, a full one only when manual — unless its error
+    /// is exactly the abort message or too few messages.
     #[tokio::test]
     async fn compaction_errors_notify_like_official_catch() {
         use crate::types::message::PartialCompactDirection;
+        // The aborted compaction below goes through the PreCompact hooks and
+        // the summary fork, as CC's does: the fork's tool pool loads plugins
+        // on the process runtime, and a closed local port keeps the request
+        // off the network should the abort ever not stop it first.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _base_url =
+            crate::utils::test_env::EnvVarGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
         let notified = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let mut context = crate::tool::ToolUseContext::default();
         let sink = notified.clone();
@@ -2350,14 +2371,24 @@ mod tests {
             )]
         );
 
-        // An abort never notifies.
+        // An abort before the request: neither the fork nor its streaming
+        // fallback yields a response (`claude.ts:2794-2799`), so the
+        // compaction ends without one (`compact.ts:1388`). That is not the
+        // exact abort message the catch exempts, so a manual compaction
+        // notifies (`:749-756`, `:1108-1123`).
         notified.lock().unwrap().clear();
         context.abort_controller.abort();
         let error = compact_conversation(messages, &context, &cache, false, None, false)
             .await
             .unwrap_err();
-        assert_eq!(error, ERROR_MESSAGE_USER_ABORT);
-        assert!(notified.lock().unwrap().is_empty());
+        assert_eq!(error, ERROR_MESSAGE_INCOMPLETE_RESPONSE);
+        assert_eq!(
+            *notified.lock().unwrap(),
+            [(
+                "error-compacting-conversation".to_string(),
+                "Error compacting conversation".to_string()
+            )]
+        );
     }
 
     /// CC `compact.ts:396-399`: the empty-history throw is inside the `try`,
@@ -2366,6 +2397,11 @@ mod tests {
     async fn compact_conversation_ends_its_progress_when_it_fails_at_once_like_official() {
         let mut context = crate::tool::ToolUseContext::default();
         let reported = ProgressRecorder::install(&mut context);
+        let statuses = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let status_sink = statuses.clone();
+        context.set_sdk_status = crate::tool::SetSdkStatus::new(move |status| {
+            status_sink.lock().unwrap().push(status);
+        });
         let error = compact_conversation(
             Vec::new(),
             &context,
@@ -2382,6 +2418,10 @@ mod tests {
             [crate::tool::CompactProgressEvent::CompactEnd]
         );
         reported.assert_requesting_and_reset_at_both_ends();
+        // The throw comes before `setSDKStatus('compacting')` but inside the
+        // `try`, so only the `finally`'s `null` goes out (`compact.ts:396-412`,
+        // `:761`).
+        assert_eq!(*statuses.lock().unwrap(), [None]);
     }
 
     #[test]
