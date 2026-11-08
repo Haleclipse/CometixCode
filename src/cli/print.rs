@@ -79,6 +79,57 @@ struct UserInput {
     text: String,
     uuid: Option<String>,
     timestamp: Option<serde_json::Value>,
+    /// The line's `message` as sent, which a duplicate's acknowledgment
+    /// echoes (`print.ts:4080`).
+    message: serde_json::Value,
+}
+
+/// CC `print.ts:393-413`: the user message ids this session has received,
+/// the oldest forgotten past 10,000.
+#[derive(Default)]
+struct ReceivedMessageUuids {
+    ids: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl ReceivedMessageUuids {
+    const MAX: usize = 10_000;
+
+    fn has(&self, uuid: &str) -> bool {
+        self.ids.contains(uuid)
+    }
+
+    /// `trackReceivedMessageUuid`.
+    fn track(&mut self, uuid: &str) {
+        if !self.ids.insert(uuid.to_string()) {
+            return;
+        }
+        self.order.push_back(uuid.to_string());
+        while self.order.len() > Self::MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.ids.remove(&old);
+            }
+        }
+    }
+}
+
+/// CC `print.ts:4063-4097`: a user message whose id the transcript or this
+/// session already holds is a duplicate, acknowledged instead of run; a new
+/// id is tracked. An empty id is none.
+fn duplicate_user_message_uuid<'a>(
+    uuid: Option<&'a str>,
+    received: &mut ReceivedMessageUuids,
+) -> Option<&'a str> {
+    let uuid = uuid.filter(|uuid| !uuid.is_empty())?;
+    let session_id = crate::bootstrap::state::get_session_id();
+    if crate::utils::session_storage::does_message_exist_in_session(&session_id, uuid)
+        || received.has(uuid)
+    {
+        crate::utils::debug::log_for_debugging(&format!("Skipping duplicate user message: {uuid}"));
+        return Some(uuid);
+    }
+    received.track(uuid);
+    None
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,6 +318,12 @@ pub fn run(config: &CliConfig) -> i32 {
             return 1;
         }
     };
+    // The command table is the launch's (`main.tsx:2837`), loaded before
+    // `run()`, so a failure is not the ask's catch.
+    let commands = match runtime.block_on(headless_launch_commands(config, &mcp_state)) {
+        Ok(commands) => commands,
+        Err(error) => return fail(&error),
+    };
     let engine_output = output.clone();
     match runtime.block_on(async {
         let mut engine = QueryEngine::new(QueryEngineConfig {
@@ -280,6 +337,7 @@ pub fn run(config: &CliConfig) -> i32 {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model,
+            commands,
         });
         crate::utils::process_signals::on(
             crate::utils::process_signals::Signal::Int,
@@ -875,6 +933,29 @@ fn apply_headless_mcp_connection_attempt(
         .retain(|command| command_names.insert(command.name.clone()));
 }
 
+/// The commands headless mode starts with: the launch's `getCommands(cwd)`
+/// (`main.tsx:2837`) filtered for headless use (`main.tsx:3691-3699`), then
+/// the MCP commands already connected, appended without dedupe
+/// (`print.ts:867`).
+///
+/// CC reads that cwd with `getCwd()` before `setup()` (`main.tsx:2817`), or
+/// after it when setup entered a worktree. The port loads the table once
+/// print starts, after setup and the resume load, from the same `getCwd()`.
+async fn headless_launch_commands(
+    config: &CliConfig,
+    mcp_state: &crate::state::app_state_store::McpState,
+) -> Result<std::sync::Arc<Vec<crate::commands::Command>>, String> {
+    let cwd = crate::utils::cwd::get_cwd();
+    // A4: source command loading is awaited; the process executor must stay
+    // available for the canonical plugin promises while it runs.
+    let commands = tokio::task::spawn_blocking(move || crate::commands::get_commands(&cwd))
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut commands = crate::main::headless_commands(&commands, config.disable_slash_commands);
+    commands.extend(mcp_state.commands.iter().cloned());
+    Ok(std::sync::Arc::new(commands))
+}
+
 async fn run_stream_json(
     config: &CliConfig,
     schema: Option<serde_json::Value>,
@@ -960,6 +1041,10 @@ async fn run_stream_json(
         write_output(&listener_output, event);
     }));
     let engine_output = output.clone();
+    let commands = match headless_launch_commands(config, &initial_mcp).await {
+        Ok(commands) => commands,
+        Err(error) => return fail(&error),
+    };
     let mut engine = QueryEngine::new(QueryEngineConfig {
         cli_config: config.clone(),
         schema,
@@ -971,6 +1056,7 @@ async fn run_stream_json(
         permission_resolver,
         handle_elicitation,
         user_specified_model,
+        commands,
     });
     let engine_control = engine.control_handle();
     crate::utils::process_signals::on(
@@ -1102,27 +1188,52 @@ async fn run_stream_json(
         .expect("failed to spawn SDK stdin reader");
 
     let mut initialized = false;
-    let mut received_user_uuids = std::collections::HashSet::new();
+    let mut received_user_uuids = ReceivedMessageUuids::default();
     while let Ok(input) = input_rx.recv().await {
         let (prompt, replay_input) = match input {
-            Ok(StructuredInput::User(user)) if !user.text.is_empty() => {
-                if let Some(uuid) = user.uuid.as_ref() {
-                    if !received_user_uuids.insert(uuid.clone()) {
+            // No message and no text is the empty line, CC's `undefined`
+            // (`structuredIO.ts:336-339`).
+            Ok(StructuredInput::User(user)) if !user.message.is_null() || !user.text.is_empty() => {
+                // CC `print.ts:4060`: any user message implicitly initializes.
+                initialized = true;
+                if let Some(uuid) =
+                    duplicate_user_message_uuid(user.uuid.as_deref(), &mut received_user_uuids)
+                {
+                    // The reader queued only a non-empty prompt.
+                    if !user.text.is_empty() {
                         engine_control.cancel_queued_user();
-                        if config.replay_user_messages {
-                            write_output(
-                                &output,
-                                crate::query_engine::replayed_user_message_value(
-                                    &user.text,
-                                    Some(&QueryEngineReplayInput {
-                                        uuid: user.uuid.clone(),
-                                        timestamp: user.timestamp.clone(),
-                                    }),
-                                ),
-                            );
-                        }
-                        continue;
                     }
+                    if config.replay_user_messages {
+                        crate::utils::debug::log_for_debugging(&format!(
+                            "Sending acknowledgment for duplicate user message: {uuid}"
+                        ));
+                        // `:4076-4084`, keys in CC's order; an absent
+                        // `message`/`timestamp` drops out like `undefined`.
+                        let mut ack = serde_json::Map::new();
+                        ack.insert("type".into(), "user".into());
+                        if !user.message.is_null() {
+                            ack.insert("message".into(), user.message.clone());
+                        }
+                        ack.insert(
+                            "session_id".into(),
+                            crate::bootstrap::state::get_session_id().into(),
+                        );
+                        ack.insert("parent_tool_use_id".into(), serde_json::Value::Null);
+                        ack.insert("uuid".into(), uuid.into());
+                        if let Some(timestamp) = user.timestamp.clone() {
+                            ack.insert("timestamp".into(), timestamp);
+                        }
+                        ack.insert("isReplay".into(), true.into());
+                        write_output(&output, ack.into());
+                    }
+                    // `notifyCommandLifecycle` has a listener only in
+                    // remote IO (`cli/remoteIO.ts:159`), which the port
+                    // does not run.
+                    continue;
+                }
+                // The port does not run an empty prompt; CC enqueues it.
+                if user.text.is_empty() {
+                    continue;
                 }
                 let replay = QueryEngineReplayInput {
                     uuid: user.uuid.clone(),
@@ -1132,6 +1243,28 @@ async fn run_stream_json(
             }
             Ok(StructuredInput::User(_)) => continue,
             Ok(StructuredInput::History(message)) => {
+                // CC runs `:4060-4100` for every user message; the port takes
+                // a tool-result one in as history, and it initializes and
+                // dedupes the same. Its acknowledgment is the port's own
+                // projection of the message, marked as a replay.
+                if let Message::User(user) = &message {
+                    initialized = true;
+                    if let Some(uuid) =
+                        duplicate_user_message_uuid(Some(&user.uuid), &mut received_user_uuids)
+                    {
+                        if config.replay_user_messages
+                            && let Some(mut ack) =
+                                crate::query_engine::stream_message_value(&message)
+                        {
+                            crate::utils::debug::log_for_debugging(&format!(
+                                "Sending acknowledgment for duplicate user message: {uuid}"
+                            ));
+                            ack["isReplay"] = true.into();
+                            write_output(&output, ack);
+                        }
+                        continue;
+                    }
+                }
                 if config.replay_user_messages {
                     if let Some(value) = crate::query_engine::stream_message_value(&message) {
                         write_output(&output, value);
@@ -1300,7 +1433,7 @@ async fn handle_control_request(
             }
             // Maps to print.ts:2880 await handleInitializeRequest, followed
             // by initialized=true: the response completes before that flag.
-            match initialize_control_response().await {
+            match initialize_control_response(engine.commands().clone()).await {
                 Ok(response) => {
                     control_success(&control.request_id, Some(response));
                     *initialized = true;
@@ -2154,19 +2287,23 @@ fn sdk_model_infos() -> Vec<serde_json::Value> {
 /// Maps to print.ts#handleInitializeRequest's awaited response construction.
 /// A4: keep the print executor running while existing sync command/agent
 /// readers await plugin promises scheduled on that same executor.
-async fn initialize_control_response() -> Result<serde_json::Value, tokio::task::JoinError> {
-    // CC `print.ts:4431` `getAllOutputStyles(getCwd())`. CC's commands and
-    // agents are the lists the session holds (`main.tsx:2817/2948-2955`, both
-    // loaded from `getCwd()`); they are reloaded here from the same directory.
+async fn initialize_control_response(
+    commands: std::sync::Arc<Vec<crate::commands::Command>>,
+) -> Result<serde_json::Value, tokio::task::JoinError> {
+    // CC `print.ts:4431` `getAllOutputStyles(getCwd())`. The commands are
+    // `runHeadlessStreaming`'s `commands` (`print.ts:867`, `:4453-4460`): the
+    // launch's headless table with the MCP commands of its start, never the
+    // hot-reloaded one. The agents are the list the session holds
+    // (`main.tsx:2948-2955`), reloaded here from the same directory.
     let cwd = crate::utils::cwd::get_cwd();
     tokio::task::spawn_blocking(move || {
-        let commands = crate::commands::get_commands(&cwd)
-            .into_iter()
+        let commands = commands
+            .iter()
             .filter(|command| command.user_invocable)
             .map(|command| {
                 serde_json::json!({
-                    "name": crate::commands::get_command_name(&command),
-                    "description": crate::commands::format_description_with_source(&command),
+                    "name": crate::commands::get_command_name(command),
+                    "description": crate::commands::format_description_with_source(command),
                     "argumentHint": command.argument_hint.as_deref().unwrap_or(""),
                 })
             })
@@ -2360,6 +2497,7 @@ fn parse_stream_json_line(
             text: String::new(),
             uuid: None,
             timestamp: None,
+            message: serde_json::Value::Null,
         }));
     }
     // CC `:341` `jsonParse(line)` — the one failure inside `processLine`'s
@@ -2486,6 +2624,10 @@ fn parse_stream_json_value(
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string),
                 timestamp: value.get("timestamp").cloned(),
+                message: value
+                    .get("message")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
             })
         }),
         Some(kind) => Err(format!(
@@ -3654,7 +3796,138 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: crate::query_engine::headless_commands_for_tests(),
         })
+    }
+
+    /// CC `QueryEngine.ts:425` hands the SDK message's own id to
+    /// `processUserInput`, so the submitted message keeps it
+    /// (`createUserMessage`'s `uuid || randomUUID()`, `messages.ts:513`).
+    #[test]
+    fn the_sdk_messages_id_is_the_submitted_messages_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("sdk-uuid");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_messages_api(&runtime);
+        let sdk_id = uuid::Uuid::new_v4().to_string();
+        let mut engine = headless_engine(None);
+        let outcome = runtime.block_on(engine.submit_message(
+            "hello".to_string(),
+            Some(crate::query_engine::QueryEngineReplayInput {
+                uuid: Some(sdk_id.clone()),
+                timestamp: None,
+            }),
+        ));
+        server.abort();
+        if let Err(error) = outcome {
+            panic!("the turn failed: {error}");
+        }
+
+        let submitted = engine
+            .get_messages()
+            .iter()
+            .find_map(|message| match message {
+                crate::types::message::Message::User(user)
+                    if user.content
+                        == vec![crate::types::message::UserContent::Text("hello".into())] =>
+                {
+                    Some(user.uuid.clone())
+                }
+                _ => None,
+            });
+        assert_eq!(submitted, Some(sdk_id));
+    }
+
+    /// CC's MCP prompt is a prompt command (`client.ts:2073-2093`), so the
+    /// headless ask runs it through `getMessagesForPromptSlashCommand`
+    /// (`processSlashCommand.tsx:1170-1253`): the loading metadata under the
+    /// SDK message's id, the server's prompt as a meta message, then the
+    /// command's permissions.
+    #[test]
+    fn an_mcp_prompt_is_a_prompt_command_in_the_headless_ask_like_official() {
+        use crate::services::mcp::client::session_http_fixture::{
+            SESSION_NOT_FOUND, SessionHttpFixture,
+        };
+        use crate::types::message::{Attachment, UserContent};
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("mcp-prompt");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_messages_api(&runtime);
+        let sdk_id = uuid::Uuid::new_v4().to_string();
+        const SERVER: &str = "headless-prompt-fixture";
+        let (outcome, history, log) = runtime.block_on(async {
+            let mcp_server = SessionHttpFixture::spawn(|_, _| false, SESSION_NOT_FOUND).await;
+            let discovery = crate::services::mcp::client::reconnect_mcp_server_impl(
+                SERVER,
+                &mcp_server.config(),
+            )
+            .await;
+            let mut mcp = crate::state::app_state_store::McpState::default();
+            apply_headless_mcp_connection_attempt(&mut mcp, discovery);
+            let mut engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
+                cli_config: CliConfig::default(),
+                schema: None,
+                resume_seed: None,
+                mcp_state: Some(mcp),
+                output_sink: None,
+                permission_resolver: None,
+                handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+                user_specified_model: None,
+                commands: crate::query_engine::headless_commands_for_tests(),
+            });
+            let outcome = engine
+                .submit_message(
+                    format!("/mcp__{SERVER}__daily"),
+                    Some(crate::query_engine::QueryEngineReplayInput {
+                        uuid: Some(sdk_id.clone()),
+                        timestamp: None,
+                    }),
+                )
+                .await;
+            crate::services::mcp::client::clear_server_cache(SERVER, None).await;
+            (outcome, engine.get_messages().to_vec(), mcp_server.log())
+        });
+        server.abort();
+        if let Err(error) = outcome {
+            panic!("the turn failed: {error}");
+        }
+
+        assert_eq!(log, ["initialize s1", "prompts/get s1"]);
+        let start = history
+            .iter()
+            .position(|message| matches!(message, Message::User(user) if user.uuid == sdk_id))
+            .expect("the loading metadata keeps the SDK message's id");
+        let Message::User(metadata) = &history[start] else {
+            unreachable!()
+        };
+        assert_eq!(
+            metadata.content,
+            vec![UserContent::Text(format!(
+                "<command-message>mcp__{SERVER}__daily</command-message>\n<command-name>/mcp__{SERVER}__daily</command-name>"
+            ))]
+        );
+        assert!(matches!(
+            &history[start + 1],
+            Message::User(prompt)
+                if prompt.content == vec![UserContent::MetaText("prompt:s1".into())]
+        ));
+        assert!(matches!(
+            &history[start + 2],
+            Message::Attachment(attachment)
+                if matches!(attachment.attachment, Attachment::CommandPermissions { .. })
+        ));
     }
 
     /// CC runs SessionStart in `loadInitialMessages`, never in the
@@ -4050,6 +4323,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: crate::query_engine::headless_commands_for_tests(),
         });
         (engine, emitted)
     }
@@ -4606,6 +4880,7 @@ mod tests {
                 permission_resolver: None,
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
+                commands: crate::query_engine::headless_commands_for_tests(),
             });
             let mut initialized = false;
             handle_control_request(
@@ -4838,6 +5113,7 @@ mod tests {
                 text: String::new(),
                 uuid: None,
                 timestamp: None,
+                message: serde_json::Value::Null,
             }),
             "`!line` is true only for the empty string, which LF produces"
         );
@@ -4874,12 +5150,116 @@ mod tests {
         ));
     }
 
+    /// CC `print.ts:393-413`: received ids are remembered up to 10,000, the
+    /// oldest forgotten first.
+    #[test]
+    fn received_message_ids_forget_the_oldest_past_the_cap_like_official() {
+        let mut received = ReceivedMessageUuids::default();
+        for index in 0..=ReceivedMessageUuids::MAX {
+            received.track(&format!("id-{index}"));
+        }
+        assert!(!received.has("id-0"), "the oldest is evicted");
+        assert!(received.has("id-1"));
+        assert!(received.has(&format!("id-{}", ReceivedMessageUuids::MAX)));
+        received.track("id-1");
+        assert_eq!(received.order.len(), ReceivedMessageUuids::MAX);
+    }
+
+    /// `--disable-slash-commands` empties the launch's own table
+    /// (`main.tsx:3691-3699`), but `runHeadlessStreaming` still appends the
+    /// connected MCP commands to it (`print.ts:867`).
+    #[test]
+    fn disabled_slash_commands_still_carry_the_mcp_commands_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("disabled-commands");
+        let mut mcp = crate::state::app_state_store::McpState::default();
+        mcp.commands
+            .push(crate::services::mcp::client::mcp_command_for_test(
+                "docs",
+                "summarize",
+                None,
+                &[],
+            ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let commands = runtime
+            .block_on(headless_launch_commands(
+                &CliConfig {
+                    disable_slash_commands: true,
+                    ..CliConfig::default()
+                },
+                &mcp,
+            ))
+            .unwrap();
+        assert_eq!(
+            commands
+                .iter()
+                .map(|command| command.name.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["mcp__docs__summarize"]
+        );
+    }
+
+    /// CC `print.ts:4063-4097`: a repeated id is a duplicate; a new one is
+    /// tracked, and an empty one is none.
+    #[test]
+    fn a_repeated_user_message_id_is_a_duplicate_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("duplicate-id");
+        let mut received = ReceivedMessageUuids::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(duplicate_user_message_uuid(Some(&id), &mut received), None);
+        assert_eq!(
+            duplicate_user_message_uuid(Some(&id), &mut received),
+            Some(id.as_str())
+        );
+        assert_eq!(duplicate_user_message_uuid(Some(""), &mut received), None);
+        assert_eq!(duplicate_user_message_uuid(Some(""), &mut received), None);
+        assert_eq!(duplicate_user_message_uuid(None, &mut received), None);
+        assert!(!received.has(""));
+    }
+
+    /// CC `print.ts:4453-4460`: `initialize` lists the table it was handed —
+    /// the launch's headless commands — not a fresh `getCommands`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn initialize_lists_the_launch_commands_like_official() {
+        let launch = crate::query_engine::headless_commands_for_tests();
+        let response = initialize_control_response(launch.clone())
+            .await
+            .expect("response worker");
+        let names = response["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|command| command["name"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"cost".to_string()));
+        assert!(
+            !names.contains(&"help".to_string()),
+            "local-jsx is not headless"
+        );
+        assert_eq!(
+            names.len(),
+            launch
+                .iter()
+                .filter(|command| command.user_invocable)
+                .count()
+        );
+    }
+
     #[test]
     fn stream_json_input_extracts_sdk_text_blocks() {
         let input = r#"{"type":"user","uuid":"user-1","timestamp":"2026-01-01T00:00:00Z","message":{"content":[{"type":"text","text":"hello"}]}}"#;
         assert!(matches!(
             parse_stream_json_line(input, 1).unwrap(),
-            StructuredInput::User(UserInput { text, uuid: Some(uuid), timestamp: Some(_) })
+            StructuredInput::User(UserInput { text, uuid: Some(uuid), timestamp: Some(_), .. })
                 if text == "hello" && uuid == "user-1"
         ));
     }
@@ -4899,6 +5279,7 @@ mod tests {
                 text: String::new(),
                 uuid: None,
                 timestamp: None,
+                message: serde_json::Value::Null,
             }),
             "`!line` is true for the empty string: CC yields no message, and an \
              empty-text user turn is what both consumers here skip"
@@ -5002,6 +5383,7 @@ mod tests {
                 permission_resolver: None,
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
+                commands: crate::query_engine::headless_commands_for_tests(),
             })
         };
         let bridge = SdkControlBridge::default();
@@ -5107,6 +5489,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model,
+            commands: crate::query_engine::headless_commands_for_tests(),
         });
         assert_eq!(engine.user_specified_model_for_test(), Some("haiku"));
         let bridge = SdkControlBridge::default();
@@ -5526,11 +5909,18 @@ mod sdk_mapper_tests {
                 .build()
                 .unwrap();
             crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
+            // The launch loads the command table (cold plugins included) on
+            // this executor; `initialize` then lists it.
             let response = runtime.block_on(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    initialize_control_response(),
-                )
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    let commands = headless_launch_commands(
+                        &CliConfig::default(),
+                        &crate::state::app_state_store::McpState::default(),
+                    )
+                    .await
+                    .expect("launch commands");
+                    initialize_control_response(commands).await
+                })
                 .await
                 .expect("SDK initialize kept its event loop running")
                 .expect("response worker")

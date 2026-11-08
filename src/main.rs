@@ -687,6 +687,27 @@ pub fn pending_mcpjson_approval_servers(
 // the invalidation CC gets from `updateSettingsForSource` is explicit there),
 // and `use_manage_mcp_connections` picks the result up at REPL mount.
 
+/// Maps to CC `main.tsx:3691-3699` `commandsHeadless`: headless mode runs
+/// every prompt command that does not opt out, and the local commands that
+/// opt in; `--disable-slash-commands` leaves none.
+pub(crate) fn headless_commands(
+    commands: &[crate::commands::Command],
+    disable_slash_commands: bool,
+) -> Vec<crate::commands::Command> {
+    if disable_slash_commands {
+        return Vec::new();
+    }
+    commands
+        .iter()
+        .filter(|command| match command.kind {
+            crate::commands::CommandKind::Prompt => !command.disable_non_interactive,
+            crate::commands::CommandKind::Local => command.supports_non_interactive,
+            crate::commands::CommandKind::LocalUi => false,
+        })
+        .cloned()
+        .collect()
+}
+
 /// Maps to CC `initializeLspServerManager()` after workspace trust.
 pub fn initialize_lsp_if_trusted(workspace_trusted: bool) {
     if workspace_trusted {
@@ -2054,6 +2075,22 @@ mod tests {
         std::iter::once("cometix".to_string())
             .chain(args.iter().map(|arg| arg.to_string()))
             .collect()
+    }
+
+    /// CC `main.tsx:3691-3699`: prompt commands that do not opt out and local
+    /// commands that opt in; no local-jsx; none under
+    /// `--disable-slash-commands`.
+    #[test]
+    fn headless_mode_keeps_the_commands_official_headless_mode_keeps() {
+        let declared = crate::commands::declared_commands_for_tests();
+        let kept = headless_commands(&declared, false);
+        let has = |name: &str| kept.iter().any(|command| command.name == name);
+        assert!(has("init"), "a prompt command");
+        assert!(!has("statusline"), "a prompt command that opts out");
+        assert!(has("cost"), "a local command that opts in");
+        assert!(!has("clear"), "a local command that does not");
+        assert!(!has("help"), "a local-jsx command");
+        assert!(headless_commands(&declared, true).is_empty());
     }
 
     /// CC `main.tsx:2023-2058`, both modes: the flag conflict is reported

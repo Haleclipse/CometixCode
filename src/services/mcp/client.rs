@@ -701,25 +701,6 @@ impl std::fmt::Display for McpSessionExpiredError {
 
 impl std::error::Error for McpSessionExpiredError {}
 
-/// Flattens MCP prompt content for the current transcript/model-message bridge.
-/// Maps to CC `processPromptSlashCommand(...)` returning `ContentBlockParam[]`.
-/// Rust currently stores prompt submissions as text-only `RenderableMessage` rows, so
-/// non-text prompt blocks are preserved as JSON text until native block-carrying
-/// transcript parity lands.
-pub fn mcp_prompt_content_blocks_summary(blocks: &[Value]) -> String {
-    blocks
-        .iter()
-        .map(|block| {
-            block
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| block.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Maps to the callback result of getMcpToolsCommandsAndResources and
 /// reconnectMcpServerImpl. Keep the actual capability payload separately from
 /// the connection record: resource helper tools are callback-local.
@@ -5549,17 +5530,6 @@ rl.on('line', line => {
             )
         );
         assert!(state.resources.is_empty());
-    }
-
-    #[test]
-    fn mcp_prompt_content_blocks_summary_preserves_text_and_json_blocks() {
-        assert_eq!(
-            mcp_prompt_content_blocks_summary(&[
-                serde_json::json!({"type":"text","text":"first"}),
-                serde_json::json!({"type":"image","source":{"type":"base64","data":"abc"}})
-            ]),
-            "first\n{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"abc\"}}"
-        );
     }
 
     #[test]

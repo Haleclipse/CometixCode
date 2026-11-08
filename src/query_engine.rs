@@ -53,6 +53,10 @@ struct QueryEngineOverrides {
     permission_mode: Option<crate::types::permissions::PermissionMode>,
     mcp_state: Option<crate::state::app_state_store::McpState>,
     read_state_seeds: Vec<crate::utils::query_helpers::ReadFileStateEntry>,
+    /// CC print's `currentCommands` (`print.ts:1750`): the launch's headless
+    /// commands with the MCP commands present at the start
+    /// (`print.ts:867`). Each ask adds the app state's MCP commands to it.
+    commands: Arc<Vec<crate::commands::Command>>,
 }
 
 /// L1 transport: CC async-generator `yield SDKMessage` ≙ ordered sink calls
@@ -168,6 +172,8 @@ pub(crate) struct QueryEngineConfig {
     /// print's `activeUserSpecifiedModel`, first the launch `effectiveModel`
     /// (`print.ts:1220`).
     pub(crate) user_specified_model: Option<String>,
+    /// The `commands` `runHeadlessStreaming` starts with (`print.ts:867`).
+    pub(crate) commands: Arc<Vec<crate::commands::Command>>,
 }
 
 /// Maps to CC `QueryEngine.ts:184-1183` `QueryEngine`.
@@ -206,6 +212,11 @@ pub(crate) struct QueryEngine {
     handle_elicitation: crate::tool::HandleElicitationCallback,
     session_start_completed: bool,
     control: QueryEngineControl,
+    /// The dynamic-skills generation the command table reflects, for CC
+    /// print's skill change subscription (`print.ts:1823-1829`); `None` when
+    /// nothing subscribes — bare mode skips `skillChangeDetector.initialize`
+    /// (`main.tsx:651-661`, `:690-692`).
+    commands_generation: Option<u64>,
 }
 
 impl QueryEngine {
@@ -219,6 +230,7 @@ impl QueryEngine {
             overrides: QueryEngineOverrides {
                 mcp_state: config.mcp_state,
                 model: config.user_specified_model,
+                commands: config.commands,
                 ..QueryEngineOverrides::default()
             },
             config: config.cli_config,
@@ -233,6 +245,8 @@ impl QueryEngine {
             handle_elicitation: config.handle_elicitation,
             session_start_completed: false,
             control: QueryEngineControl { state },
+            commands_generation: (!crate::utils::env_utils::is_bare_mode())
+                .then(crate::skills::load_skills_dir::dynamic_skills_generation),
         }
     }
 
@@ -246,6 +260,12 @@ impl QueryEngine {
         self.control.clone()
     }
 
+    /// The launch's command table (`print.ts:867`), which the SDK
+    /// `initialize` response lists (`:4453-4460`).
+    pub(crate) fn commands(&self) -> &Arc<Vec<crate::commands::Command>> {
+        &self.overrides.commands
+    }
+
     /// Maps to CC `QueryEngine.ts:209-1156` `QueryEngine.submitMessage()`.
     pub(crate) async fn submit_message(
         &mut self,
@@ -253,6 +273,7 @@ impl QueryEngine {
         replay_input: Option<QueryEngineReplayInput>,
     ) -> Result<(), String> {
         self.control.begin_user();
+        self.refresh_commands_on_skill_change().await;
         let tool_schema = self.tool_schema().cloned();
         let engine_schema = self.schema().cloned();
         // The history is pushed into `mutable_messages` in place; the context
@@ -292,6 +313,33 @@ impl QueryEngine {
         }
         self.control.reset_after_query();
         result
+    }
+
+    /// CC print's skill change subscription (`print.ts:1823-1829`): when
+    /// dynamic skills load (`skillChangeDetector.ts:92-100`), the command
+    /// table becomes a fresh `getCommands(cwd())` — unfiltered, unlike the
+    /// launch table. CC swaps it from a promise callback between asks; the
+    /// port reads the generation that signal bumps when the next ask starts.
+    /// The chokidar half of the detector (`:104-140`) is not ported.
+    async fn refresh_commands_on_skill_change(&mut self) {
+        let Some(seen) = self.commands_generation else {
+            return;
+        };
+        let generation = crate::skills::load_skills_dir::dynamic_skills_generation();
+        if generation == seen {
+            return;
+        }
+        self.commands_generation = Some(generation);
+        crate::commands::clear_commands_cache();
+        let Ok(cwd) = std::env::current_dir() else {
+            return;
+        };
+        // A4: command loading awaits the plugin readers on this executor.
+        if let Ok(commands) =
+            tokio::task::spawn_blocking(move || crate::commands::get_commands(&cwd)).await
+        {
+            self.overrides.commands = Arc::new(commands);
+        }
     }
 
     /// Maps to CC `QueryEngine.ts:1158-1160` `QueryEngine.interrupt()`.
@@ -660,13 +708,24 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // print builds a new engine per ask (`:1249`).
     let mut permission_denials = Vec::new();
     let mut total_usage = crate::services::api::logging::EMPTY_USAGE;
-    // A4: source command loading is awaited; the process executor must stay
-    // available for the canonical plugin promises while this sync facade waits.
-    let command_cwd = cwd.clone();
+    // CC `print.ts:2148-2151`: `uniqBy([...currentCommands,
+    // ...appState.mcp.commands], 'name')` — the launch's table and the MCP
+    // commands the app state holds now, the first of a name winning.
+    let mut command_names = std::collections::HashSet::new();
     let commands = Arc::new(
-        tokio::task::spawn_blocking(move || crate::commands::get_commands(&command_cwd))
-            .await
-            .map_err(|error| error.to_string())?,
+        overrides
+            .commands
+            .iter()
+            .chain(
+                overrides
+                    .mcp_state
+                    .as_ref()
+                    .map(|mcp| mcp.commands.as_slice())
+                    .unwrap_or_default(),
+            )
+            .filter(|command| command_names.insert(command.name.clone()))
+            .cloned()
+            .collect::<Vec<_>>(),
     );
     let deps = crate::query::deps::ProductionDeps;
     let submitter = crate::utils::handle_prompt_submit::HandlePromptSubmit::new(commands.clone());
@@ -976,26 +1035,74 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // CC `processUserInput({ context: { ...processUserInputContext,
     // messages: this.mutableMessages } })` (`QueryEngine.ts:416-428`).
     context.messages = messages.clone();
-    // Headless input carries no pasted images.
-    // Maps to QueryEngine.ts:416 await processUserInput. The existing Rust
-    // async submitter still includes synchronous local command callbacks; run
-    // that whole subtree off the print executor, not just a warmed catalog.
-    let submitted = match tokio::task::spawn_blocking(move || {
-        crate::utils::process_runtime::block_on_from_sync(async move {
-            submitter
-                .submit_prompt_deferred_query_with_context(prompt, context, Vec::new(), Vec::new())
-                .await
+    // An MCP prompt command: CC awaits its `getPromptForCommand` inside
+    // `processUserInput` (`processSlashCommand.tsx:1170`); the port fetches
+    // it first, as the REPL does, and the result takes the same hook tail
+    // (`processUserInput.ts:174-262`).
+    let mcp_prompt = prompt
+        .starts_with('/')
+        .then(|| crate::utils::slash_command_parsing::parse_slash_command(&prompt))
+        .flatten()
+        .and_then(|parsed| {
+            crate::services::mcp::client::find_mcp_prompt_command(&parsed.name, &context.commands)
+                .filter(|command| crate::commands::is_command_enabled(command))
+                .map(|command| (command.clone(), parsed.args))
+        });
+    // CC `QueryEngine.ts:425`: the SDK message's own id is the submitted
+    // message's (`uuid || randomUUID()`, so an empty one is none).
+    let submitted_uuid = replay_input
+        .as_ref()
+        .and_then(|input| input.uuid.clone())
+        .filter(|uuid| !uuid.is_empty());
+    let submitted = if let Some((mcp_command, args)) = mcp_prompt {
+        let processed =
+            crate::utils::process_user_input::process_slash_command::process_mcp_prompt_slash_command(
+                Some(
+                    submitted_uuid
+                        .clone()
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                ),
+                &mcp_command,
+                &args,
+            )
+            .await;
+        submitter
+            .complete_local_command_deferred_query(
+                prompt,
+                processed,
+                context,
+                &crate::bootstrap::state::get_session_id(),
+            )
+            .await
+    } else {
+        // Headless input carries no pasted images.
+        // Maps to QueryEngine.ts:416 await processUserInput. The existing Rust
+        // async submitter still includes synchronous local command callbacks;
+        // run that whole subtree off the print executor, not just a warmed
+        // catalog.
+        match tokio::task::spawn_blocking(move || {
+            crate::utils::process_runtime::block_on_from_sync(async move {
+                submitter
+                    .submit_prompt_deferred_query_with_context(
+                        prompt,
+                        context,
+                        Vec::new(),
+                        Vec::new(),
+                        submitted_uuid,
+                    )
+                    .await
+            })
         })
-    })
-    .await
-    {
-        Ok(Some(submitted)) => submitted,
-        failed => {
-            *context_slot = Some(context_before_input);
-            return Err(match failed {
-                Err(error) => error.to_string(),
-                _ => "Unable to initialize input processing runtime".to_string(),
-            });
+        .await
+        {
+            Ok(Some(submitted)) => submitted,
+            failed => {
+                *context_slot = Some(context_before_input);
+                return Err(match failed {
+                    Err(error) => error.to_string(),
+                    _ => "Unable to initialize input processing runtime".to_string(),
+                });
+            }
         }
     };
     // CC `this.mutableMessages.push(...messagesFromUserInput)` and `const
@@ -1179,15 +1286,26 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         }
     }
     let mut context = base.tool_use_context;
-    // Maps to CC `QueryEngine.submitMessage()` file-history snapshot gate.
-    // SDK checkpointing is opt-in through `file_history_enabled()` and only
-    // runs for persisted sessions.
+    // Maps to CC `QueryEngine.ts:641-654`: every selectable user message from
+    // the input is snapshotted under its own id. SDK checkpointing is opt-in
+    // through `file_history_enabled()` and only runs for persisted sessions.
     if crate::utils::env_utils::is_cometix_write_enabled()
         && crate::utils::file_history::file_history_enabled()
         && crate::utils::session_storage::is_session_write_enabled()
     {
         if let Some(store) = context.app_store.store.as_ref() {
-            crate::utils::file_history::file_history_make_snapshot(store, &base.turn_id).await;
+            for row in &base.messages {
+                let crate::types::message::RenderableMessageKind::User { message } = &row.kind
+                else {
+                    continue;
+                };
+                if crate::components::message_selector::selectable_user_messages_filter(
+                    &crate::types::message::Message::User(message.clone()),
+                ) {
+                    crate::utils::file_history::file_history_make_snapshot(store, &message.uuid)
+                        .await;
+                }
+            }
         }
     }
     // CC `QueryEngine.ts:657-673`: what the results read. The usage is the
@@ -2465,6 +2583,16 @@ fn user_content_value(content: &crate::types::message::UserContent) -> serde_jso
     }
 }
 
+/// A launch command table for engine tests: the declared commands, filtered
+/// as headless mode filters them.
+#[cfg(test)]
+pub(crate) fn headless_commands_for_tests() -> Arc<Vec<crate::commands::Command>> {
+    Arc::new(crate::main::headless_commands(
+        &crate::commands::declared_commands_for_tests(),
+        false,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2815,6 +2943,37 @@ mod tests {
         assert!(projected.get("tool_use_result").is_none());
     }
 
+    /// CC print's skill change subscription (`print.ts:1823-1829`) replaces
+    /// the command table only when skills load, and with an unfiltered
+    /// `getCommands(cwd())` — the launch table's headless filter is gone.
+    #[tokio::test]
+    async fn loaded_skills_swap_in_a_fresh_unfiltered_command_table_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let mut engine = QueryEngine::new(QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: None,
+            permission_resolver: None,
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: Arc::new(Vec::new()),
+        });
+
+        engine.refresh_commands_on_skill_change().await;
+        assert!(engine.commands().is_empty(), "no skills loaded, no swap");
+
+        crate::skills::load_skills_dir::clear_dynamic_skills();
+        engine.refresh_commands_on_skill_change().await;
+        assert!(
+            engine
+                .commands()
+                .iter()
+                .any(|command| command.kind == crate::commands::CommandKind::LocalUi)
+        );
+    }
+
     /// The two schema slots keep CC's opposite winners: tool creation
     /// prefers argv (print.ts:1492-1498 `initJsonSchema &&
     /// !options.jsonSchema`), the engine-level jsonSchema prefers init
@@ -2833,6 +2992,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         assert_eq!(engine.schema(), Some(&argv));
         assert_eq!(engine.tool_schema(), Some(&argv));
@@ -2854,6 +3014,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         init_only.set_init_schema(init.clone());
         assert_eq!(init_only.schema(), Some(&init));
@@ -2891,6 +3052,7 @@ mod tests {
                 permission_resolver: None,
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
+                commands: headless_commands_for_tests(),
             });
             engine.session_start_completed = true;
 
@@ -2924,6 +3086,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         engine.session_start_completed = true;
         let result = engine.submit_message(input.to_string(), None).await;
@@ -3032,6 +3195,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         engine.context = Some(context);
         engine.app_store = Some(store.clone());
@@ -3069,6 +3233,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         engine.context = Some(crate::tool::ToolUseContext::default().with_app_store(store.clone()));
         engine.app_store = Some(store);
@@ -3114,14 +3279,20 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         engine.app_store = Some(store);
         engine.session_start_completed = true;
 
-        for _ in 0..2 {
+        // `/help` is local-jsx, which headless mode does not hold: each ask
+        // answers it as an unknown skill (caveat and answer), on top of the
+        // resumed history.
+        for ask in 1..=2 {
             let result = engine.submit_message("/help".into(), None).await;
             assert_eq!(result, Ok(()));
-            assert_eq!(engine.get_messages(), resumed.as_slice());
+            let history = engine.get_messages();
+            assert_eq!(&history[..resumed.len()], resumed.as_slice());
+            assert_eq!(history.len(), resumed.len() + 2 * ask);
             assert!(engine.context().is_some(), "the context stays");
         }
     }
@@ -3149,6 +3320,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         engine.context = Some(stale);
         engine.app_store = Some(store);
@@ -3210,6 +3382,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         engine.context = Some(context);
         engine.seed_read_state(read_state_entry("/seeded/newer-in-cache", 100));
@@ -3247,6 +3420,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         first.seed_read_state(read_state_entry("/seeded/missing", 100));
         assert!(first.submit_message("hello".into(), None).await.is_err());
@@ -3466,6 +3640,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         engine.context = Some(crate::tool::ToolUseContext::default().with_app_store(store.clone()));
         engine.app_store = Some(store.clone());
@@ -3560,6 +3735,7 @@ mod tests {
             permission_resolver: None,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
+            commands: headless_commands_for_tests(),
         });
         engine.set_model("claude-test".to_string());
         assert_eq!(initial_main_loop_model(&engine.overrides), "claude-test");
@@ -3645,6 +3821,7 @@ mod sdk_mapper_tests {
                 permission_resolver: None,
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
+                commands: headless_commands_for_tests(),
             });
             let result = runtime.block_on(async {
                 tokio::time::timeout(

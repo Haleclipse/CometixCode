@@ -216,8 +216,12 @@ mod tests {
             Some(SlashCommandAction::EditKeybindings {
                 invocation,
                 user_message,
+            // A fresh command row (`processSlashCommand.tsx:862`), not the
+            // submitted id.
             }) if invocation == SlashCommandInvocation::new("keybindings", "")
-                && user_message.uuid == "keybindings-command"
+                && user_message.uuid != "keybindings-command"
+                && uuid::Uuid::parse_str(&user_message.uuid)
+                    .is_ok_and(|id| id.get_version_num() == 4)
         ));
     }
 

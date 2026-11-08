@@ -693,16 +693,28 @@ where
 }
 
 async fn maybe_make_file_history_snapshot(params: &QueryParams) {
-    // Maps to CC `handlePromptSubmit` / REPL `fileHistoryMakeSnapshot(...)`.
-    // The source fire-and-forgets this before starting the query; awaiting at
-    // the query boundary guarantees the initial snapshot exists before a fast
-    // Write tool result can attempt to attach its pre-edit backup.
+    // Maps to CC `handlePromptSubmit.ts:525-537`: every selectable user
+    // message the submission produced is snapshotted under its own id — the
+    // id rewind looks it up by. The source fire-and-forgets this before
+    // starting the query; awaiting at the query boundary guarantees the
+    // initial snapshot exists before a fast Write tool result can attempt to
+    // attach its pre-edit backup.
     if matches!(params.query_source, QuerySource::Prompt)
         && crate::utils::env_utils::is_cometix_write_enabled()
         && crate::utils::file_history::file_history_enabled()
     {
         if let Some(store) = params.tool_use_context.app_store.store.as_ref() {
-            crate::utils::file_history::file_history_make_snapshot(store, &params.turn_id).await;
+            for row in &params.messages {
+                let RenderableMessageKind::User { message } = &row.kind else {
+                    continue;
+                };
+                if crate::components::message_selector::selectable_user_messages_filter(
+                    &Message::User(message.clone()),
+                ) {
+                    crate::utils::file_history::file_history_make_snapshot(store, &message.uuid)
+                        .await;
+                }
+            }
         }
     }
 }
@@ -6260,10 +6272,20 @@ mod tests {
         );
         let mut context = crate::tool::ToolUseContext::default();
         context.app_store = crate::tool::AppStoreRef::new(store.clone());
+        // CC `handlePromptSubmit.ts:525-537` snapshots the selectable user
+        // messages under their own ids: a command's loading metadata, not
+        // its meta prompt or its output, and not under any turn id.
         let params = QueryParams {
             turn_id: "user-file-history-turn".to_string(),
             input: "hello".to_string(),
-            messages: vec![RenderableMessage::user("user-file-history-turn", "hello")],
+            messages: vec![
+                RenderableMessage::user("submitted-row", "hello"),
+                RenderableMessage::user_block("meta-row", UserContent::MetaText("body".into())),
+                RenderableMessage::user(
+                    "stdout-row",
+                    "<local-command-stdout>out</local-command-stdout>",
+                ),
+            ],
             model_messages: Vec::new(),
             query_source: QuerySource::Prompt,
             token_budget: None,
@@ -6278,10 +6300,7 @@ mod tests {
         let _ = run_query_once(params, EndTurnDeps).await.unwrap();
         let state = store.get();
         assert_eq!(state.file_history.snapshots.len(), 1);
-        assert_eq!(
-            state.file_history.snapshots[0].message_id,
-            "user-file-history-turn"
-        );
+        assert_eq!(state.file_history.snapshots[0].message_id, "submitted-row");
     }
 
     /// CC's `setToolJSX` is the caller's: a query never makes one up, so a

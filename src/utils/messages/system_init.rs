@@ -51,11 +51,13 @@ pub(crate) fn build_system_init_message(
         .map(|tool| sdk_compat_tool_name(&tool.name).to_string())
         .collect::<Vec<_>>();
     let mcp_servers = mcp_server_statuses(&context.mcp_state);
+    // CC `systemInit.ts:69-71`: the command's own `name` (an MCP prompt is
+    // `mcp__server__prompt`, not its display name).
     let commands = context
         .commands
         .iter()
         .filter(|command| command.user_invocable)
-        .map(|command| crate::commands::get_command_name(command).to_string())
+        .map(|command| command.name.to_string())
         .collect::<Vec<_>>();
     let agents = context
         .agent_definitions
@@ -89,4 +91,29 @@ pub(crate) fn build_system_init_message(
         "plugins": [],
         "uuid": uuid::Uuid::new_v4().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CC `systemInit.ts:69-71` lists `c.name`: an MCP prompt goes out as
+    /// `mcp__server__prompt`, not as its `server:prompt (MCP)` display name.
+    #[test]
+    fn slash_commands_list_command_names_like_official() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let mut context = crate::tool::ToolUseContext::default();
+        context.commands =
+            std::sync::Arc::new(vec![crate::services::mcp::client::mcp_command_for_test(
+                "docs",
+                "summarize",
+                None,
+                &[],
+            )]);
+        let init = build_system_init_message(&context);
+        assert_eq!(
+            init["slash_commands"],
+            serde_json::json!(["mcp__docs__summarize"])
+        );
+    }
 }

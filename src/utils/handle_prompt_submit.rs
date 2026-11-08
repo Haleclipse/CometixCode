@@ -303,6 +303,7 @@ impl HandlePromptSubmit {
             crate::tool::ToolUseContext::with_permission_context(tool_permission_context),
             Vec::new(),
             Vec::new(),
+            None,
         )
         .await
     }
@@ -316,14 +317,22 @@ impl HandlePromptSubmit {
     /// `image_content_blocks` / `image_paste_ids` are CC's pasted-image inputs
     /// (`processTextPrompt.ts:66-88`); they become blocks of the single
     /// submitted user message rather than a message of their own.
+    ///
+    /// `uuid` is the caller's own id for the submitted message (CC
+    /// `QueryEngine.ts:425` passes the SDK message's); an empty one is none,
+    /// as `createUserMessage`'s `uuid || randomUUID()` reads it
+    /// (`messages.ts:513`).
     pub async fn submit_prompt_deferred_query_with_context(
         &self,
         input: String,
         tool_use_context: crate::tool::ToolUseContext,
         image_content_blocks: Vec<crate::types::message::UserContent>,
         image_paste_ids: Vec<u32>,
+        uuid: Option<String>,
     ) -> HandlePromptSubmitResult {
-        let turn_id = Uuid::new_v4().to_string();
+        let turn_id = uuid
+            .filter(|uuid| !uuid.is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
         let params = ProcessUserInputParams {
             input: input.clone(),
             uuid: Some(turn_id.clone()),
@@ -955,6 +964,7 @@ mod tests {
                 context,
                 Vec::new(),
                 Vec::new(),
+                None,
             )
             .await;
 
@@ -984,6 +994,7 @@ mod tests {
                 context,
                 Vec::new(),
                 Vec::new(),
+                None,
             )
             .await;
 
@@ -998,6 +1009,34 @@ mod tests {
                 .mode,
             crate::types::permissions::PermissionMode::Plan
         );
+    }
+
+    /// CC `QueryEngine.ts:425` → `processTextPrompt` → `createUserMessage({
+    /// uuid })`: the caller's id is the prompt message's own; an empty one is
+    /// none (`uuid || randomUUID()`, `messages.ts:513`).
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_callers_id_is_the_submitted_messages_like_official() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let handler = HandlePromptSubmit::new(std::sync::Arc::new(Vec::new()));
+        let submit = |uuid: Option<&str>| {
+            handler.submit_prompt_deferred_query_with_context(
+                "hello".to_string(),
+                crate::tool::ToolUseContext::default(),
+                Vec::new(),
+                Vec::new(),
+                uuid.map(str::to_string),
+            )
+        };
+
+        let given = submit(Some("sdk-1")).await;
+        assert_eq!(given.messages[0].uuid, "sdk-1");
+        assert_eq!(given.query_params.as_ref().unwrap().turn_id, "sdk-1");
+
+        let empty = submit(Some("")).await;
+        assert!(!empty.messages[0].uuid.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

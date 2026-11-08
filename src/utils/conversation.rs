@@ -804,7 +804,7 @@ fn parse_user_content(value: &serde_json::Value) -> Vec<UserContent> {
     }
 }
 
-fn parse_user_content_block(
+pub(crate) fn parse_user_content_block(
     block: &serde_json::Value,
     enclosing_message: &serde_json::Value,
 ) -> Option<UserContent> {

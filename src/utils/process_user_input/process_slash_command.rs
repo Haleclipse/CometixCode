@@ -274,10 +274,11 @@ fn unanswered_slash_input_result(
     }
 }
 
-fn warning_result(uuid: Option<String>, text: impl Into<String>) -> ProcessUserInputBaseResult {
+fn warning_result(text: impl Into<String>) -> ProcessUserInputBaseResult {
+    // A system row of its own, not the submitted message.
     ProcessUserInputBaseResult {
         messages: vec![RenderableMessage::system_notice(
-            next_id(uuid),
+            Uuid::new_v4().to_string(),
             text,
             SystemMessageLevel::Warning,
         )],
@@ -312,38 +313,62 @@ fn format_command_input_tags(command: &str, args: &str) -> String {
     )
 }
 
-fn prompt_command_message(id: String, command: &str, args: &str) -> RenderableMessage {
-    RenderableMessage::user(id, format_command_input_tags(command, args))
-}
-
 /// Builds the transcript/query result for a resolved MCP prompt slash command.
-/// Maps to CC `utils/processUserInput/processSlashCommand.tsx`
-/// `processPromptSlashCommand(...)` returning command metadata plus prompt
-/// content blocks for the model turn.
+/// Maps to CC `processSlashCommand.tsx:1170-1260`: an MCP prompt is a
+/// `type: 'prompt'` command whose `getPromptForCommand` asks the server
+/// (`client.ts:2073-2093`), so what the server returned goes through the same
+/// `getMessagesForPromptSlashCommand` tail as any prompt command.
 pub fn mcp_prompt_slash_command_result(
     uuid: Option<String>,
     command: &Command,
     submitted_args: &str,
     content_blocks: &[Value],
 ) -> ProcessUserInputBaseResult {
-    let command_id = next_id(uuid);
-    let prompt_id = Uuid::new_v4().to_string();
-    ProcessUserInputBaseResult {
-        messages: vec![
-            prompt_command_message(command_id, &command.name, submitted_args),
-            RenderableMessage::user_block(
-                prompt_id,
-                crate::types::message::UserContent::MetaText(
-                    crate::services::mcp::client::mcp_prompt_content_blocks_summary(content_blocks),
-                ),
-            ),
-        ],
-        should_query: true,
-        allowed_tools: None,
-        local_action: None,
-        query_source: QuerySource::Prompt,
-        model: None,
-        result_text: None,
+    let prompt = content_blocks
+        .iter()
+        .filter_map(|block| {
+            crate::utils::conversation::parse_user_content_block(block, &Value::Null)
+        })
+        .collect();
+    prompt_slash_command_messages(command, submitted_args, prompt, None, Vec::new(), uuid)
+}
+
+/// CC `processSlashCommand.tsx:705-708` then `:1170` for an MCP prompt
+/// command: its use is recorded, its prompt fetched from the server, and the
+/// answer is the prompt turn or, on a failed fetch, the prompt-command catch
+/// (`:989-1003`). The port's slash dispatch is synchronous, so callers fetch
+/// it here, before the hook tail.
+pub(crate) async fn process_mcp_prompt_slash_command(
+    uuid: Option<String>,
+    command: &Command,
+    submitted_args: &str,
+) -> ProcessUserInputBaseResult {
+    if command.user_invocable {
+        crate::utils::suggestions::skill_usage_tracking::record_skill_usage(&command.name);
+    }
+    let Some(binding) = command.mcp_prompt.as_ref() else {
+        return mcp_prompt_slash_command_error_result(
+            uuid,
+            command,
+            submitted_args,
+            &anyhow::anyhow!("MCP prompt {} has no server", command.name),
+        );
+    };
+    let arg_names = command
+        .arg_names
+        .iter()
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>();
+    match crate::services::mcp::client::get_mcp_prompt_for_command(
+        &binding.connection,
+        &binding.prompt_name,
+        &arg_names,
+        submitted_args,
+    )
+    .await
+    {
+        Ok(blocks) => mcp_prompt_slash_command_result(uuid, command, submitted_args, &blocks),
+        Err(error) => mcp_prompt_slash_command_error_result(uuid, command, submitted_args, &error),
     }
 }
 
@@ -354,12 +379,14 @@ pub fn mcp_prompt_slash_command_result(
 /// outside `process_slash_command_with_context`, the caveat its exit
 /// prepends (`:675-681`).
 pub fn mcp_prompt_slash_command_error_result(
-    uuid: Option<String>,
+    _uuid: Option<String>,
     command: &Command,
     submitted_args: &str,
     error: &anyhow::Error,
 ) -> ProcessUserInputBaseResult {
-    let command_id = next_id(uuid);
+    // The catch's command row is a fresh `createUserMessage`, not the
+    // submitted message.
+    let command_id = Uuid::new_v4().to_string();
     let output_id = Uuid::new_v4().to_string();
     let mut result = ProcessUserInputBaseResult {
         messages: vec![
@@ -468,6 +495,29 @@ fn get_messages_for_prompt_slash_command(
         );
     };
     let prompt = get_prompt(command, args, context)?;
+    Ok(prompt_slash_command_messages(
+        command,
+        args,
+        prompt,
+        context.agent_id.as_deref(),
+        image_content_blocks,
+        uuid,
+    ))
+}
+
+/// CC `getMessagesForPromptSlashCommand` (`processSlashCommand.tsx:1170-1260`)
+/// once the command's prompt is in hand — its own or, for an MCP prompt,
+/// what the server returned (`:1170`): the loading metadata under the
+/// submitted id, the prompt as one meta message, the command's permissions,
+/// and its model.
+pub(crate) fn prompt_slash_command_messages(
+    command: &Command,
+    args: &str,
+    prompt: Vec<UserContent>,
+    agent_id: Option<&str>,
+    image_content_blocks: Vec<UserContent>,
+    uuid: Option<String>,
+) -> ProcessUserInputBaseResult {
     // CC registers permitted frontmatter hooks before recording invocation.
     if let Some(skill) = &command.prompt_command {
         skill.register_skill_hooks(&crate::bootstrap::state::get_session_id());
@@ -493,7 +543,7 @@ fn get_messages_for_prompt_slash_command(
         command.name.as_ref(),
         format!("{source}:{}", command.name),
         skill_content,
-        context.agent_id.as_deref(),
+        agent_id,
     );
     let allowed_tools = crate::utils::permissions::permission_setup::parse_tool_list_from_cli(
         &command.allowed_tools,
@@ -525,7 +575,7 @@ fn get_messages_for_prompt_slash_command(
         .prompt_command
         .as_ref()
         .and_then(|prompt| prompt.model.clone());
-    Ok(ProcessUserInputBaseResult {
+    ProcessUserInputBaseResult {
         messages: vec![
             RenderableMessage::user(
                 next_id(uuid),
@@ -549,7 +599,7 @@ fn get_messages_for_prompt_slash_command(
         // CC `:1254-1260`: `model: command.model`.
         model,
         result_text: None,
-    })
+    }
 }
 
 fn local_command_output_message(
@@ -573,7 +623,7 @@ fn local_command_output_message(
 /// Maps to CC `processSlashCommand.tsx:741-798` plus
 /// `utils/messages.ts:576-582` `formatCommandInputTags`.
 pub(crate) fn system_display_local_command_result(
-    uuid: Option<String>,
+    _uuid: Option<String>,
     command: &str,
     args: &str,
     output: &str,
@@ -603,8 +653,9 @@ pub(crate) fn system_display_local_command_result(
     );
     ProcessUserInputBaseResult {
         messages: vec![
+            // Fresh, as CC's `createCommandInputMessage` mints it.
             RenderableMessage {
-                uuid: next_id(uuid),
+                uuid: Uuid::new_v4().to_string(),
                 kind: RenderableMessageKind::System(SystemMessage::local_command(input)),
             },
             RenderableMessage {
@@ -624,7 +675,7 @@ pub(crate) fn system_display_local_command_result(
 }
 
 fn local_command_result(
-    uuid: Option<String>,
+    _uuid: Option<String>,
     command: impl Into<String>,
     args: impl Into<String>,
     output: impl Into<String>,
@@ -633,7 +684,8 @@ fn local_command_result(
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: vec![
-            command_message(next_id(uuid), command, args),
+            // A fresh `createUserMessage`, not the submitted message.
+            command_message(Uuid::new_v4().to_string(), command, args),
             local_command_output_message(Uuid::new_v4().to_string(), output, is_error),
         ],
         should_query: false,
@@ -646,7 +698,7 @@ fn local_command_result(
 }
 
 pub(crate) fn model_visible_local_command_result(
-    uuid: Option<String>,
+    _uuid: Option<String>,
     command: &str,
     args: &str,
     output: &str,
@@ -655,10 +707,13 @@ pub(crate) fn model_visible_local_command_result(
 ) -> ProcessUserInputBaseResult {
     // CC processSlashCommand.tsx:779-806: both onDone branches send the
     // formatCommandInputTags breadcrumb (NOT a bare `/command`) followed by
-    // the `<local-command-stdout>` wrapped result.
+    // the `<local-command-stdout>` wrapped result, each a fresh message.
     ProcessUserInputBaseResult {
         messages: vec![
-            RenderableMessage::user(next_id(uuid), format_command_input_tags(command, args)),
+            RenderableMessage::user(
+                Uuid::new_v4().to_string(),
+                format_command_input_tags(command, args),
+            ),
             local_command_output_message(Uuid::new_v4().to_string(), output.to_string(), false),
         ],
         should_query,
@@ -799,8 +854,9 @@ pub(crate) fn local_command_ui_done_result(
 /// inside `call` (an early exit): `process_slash_command_with_context` adds
 /// it on the way out (`:672-681`). The result also carries the onDone as
 /// [`SlashCommandAction::LocalCommandUiDone`], so REPL can answer through its
-/// immediate path instead. Seam: `uuid` keeps the submitted turn's id on the
-/// command row, as on the other synchronous command rows here.
+/// immediate path instead. Its rows are fresh `createUserMessage`s
+/// (`processSlashCommand.tsx:779-808`), not the submitted message, so `uuid`
+/// names none of them.
 pub(crate) fn local_command_ui_done_messages(
     uuid: Option<String>,
     invocation: SlashCommandInvocation,
@@ -933,13 +989,8 @@ pub(crate) fn call_fast(
 ) -> ProcessUserInputBaseResult {
     use crate::utils::string_utils::JsTrim;
     let arg = args.js_trim().to_lowercase();
-    // A headless session never reaches CC's `call`: `main.tsx:3693-3699`
-    // keeps only `supportsNonInteractive` commands, which leaves local-jsx
-    // out. That filter is not ported yet, so the shortcut's settings write is
-    // held back here instead.
-    if context.is_non_interactive_session {
-        return open_local_command_ui(LocalCommandUi::Fast, invocation(command, args));
-    }
+    // A headless session never reaches this: its command table holds no
+    // local-jsx command (`main.tsx:3691-3699`, `main::headless_commands`).
     if let (Some(store), "on" | "off") = (context.app_store.store.as_ref(), arg.as_str()) {
         let result = commands::fast::handle_fast_mode_shortcut(arg == "on", store);
         return local_command_ui_done_messages(
@@ -1011,19 +1062,16 @@ pub(crate) fn call_resume(
 /// precedingInputBlocks})`. `precedingInputBlocks` only comes from array
 /// input (`processUserInput.ts:301-345`); the REPL submits a string, so it is
 /// empty, and the pasted images (`imageContentBlocks`) never reach this row.
-/// The port has no carrier for it, so the row is the text alone. Seam: the
-/// submitted turn's id stays on it, as on the other command rows here; CC's
-/// `createUserMessage` mints a fresh one.
+/// The port has no carrier for it, so the row is the text alone. Its id is
+/// fresh, as CC's `createUserMessage` mints it: the submitted id belongs to a
+/// prompt's own message, not to a local command's row (so an SDK message id
+/// never lands on it). The parameter stays for the callers' shape.
 pub(crate) fn local_command_input_row(
     command: &Command,
     args: &str,
-    uuid: Option<String>,
+    _uuid: Option<String>,
 ) -> crate::types::message::UserMessage {
-    let mut user_message = local_text_command_input(&invocation(command, args));
-    if let Some(uuid) = uuid {
-        user_message.uuid = uuid;
-    }
-    user_message
+    local_text_command_input(&invocation(command, args))
 }
 
 pub(crate) fn call_compact(
@@ -1619,13 +1667,10 @@ fn process_slash_command_inner(
         CommandKind::Local => "local command",
         CommandKind::LocalUi => "local command UI",
     };
-    warning_result(
-        uuid,
-        format!(
-            "Command /{} is registered as a {kind}, but its execution is not wired.",
-            commands::get_command_name(command)
-        ),
-    )
+    warning_result(format!(
+        "Command /{} is registered as a {kind}, but its execution is not wired.",
+        commands::get_command_name(command)
+    ))
 }
 
 #[cfg(test)]
@@ -2026,23 +2071,34 @@ mod tests {
             ],
         );
 
+        // CC `processSlashCommand.tsx:1228-1253`: the loading metadata under
+        // the submitted id, the server's blocks as one meta message, then the
+        // command's permissions.
         assert!(result.should_query);
         assert!(result.local_action.is_none());
-        assert_eq!(result.messages.len(), 2);
-        // The command breadcrumb is CC formatCommandInputTags verbatim
-        // (utils/messages.ts:577-583) — template indentation preserved.
+        assert_eq!(result.messages.len(), 3);
+        assert_eq!(result.messages[0].uuid, "cmd-1");
         assert_eq!(
             user_text(&result.messages[0]),
-            "<command-name>/mcp__docs__summarize</command-name>\n            <command-message>mcp__docs__summarize</command-message>\n            <command-args>README.md</command-args>"
+            "<command-message>mcp__docs__summarize</command-message>\n<command-name>/mcp__docs__summarize</command-name>\n<command-args>README.md</command-args>"
+        );
+        let RenderableMessageKind::User { message } = &result.messages[1].kind else {
+            panic!("expected the prompt message");
+        };
+        assert_eq!(
+            message.content,
+            vec![
+                crate::types::message::UserContent::MetaText("Read README.md".to_string()),
+                crate::types::message::UserContent::MetaText("Summarize key points".to_string()),
+            ]
         );
         assert!(matches!(
-            &result.messages[1].kind,
-            RenderableMessageKind::User { message } if matches!(
-                message.first_content_block(),
-                Some(crate::types::message::UserContent::MetaText(text))
-                    if text == "Read README.md\nSummarize key points"
-            )
+            &result.messages[2].kind,
+            RenderableMessageKind::Attachment(
+                crate::utils::attachments::Attachment::CommandPermissions { allowed_tools, model: None }
+            ) if allowed_tools.is_empty()
         ));
+        assert_eq!(result.allowed_tools, Some(Vec::new()));
     }
 
     #[test]
@@ -2389,9 +2445,12 @@ mod tests {
         let rows = rows_after_caveat(&result);
         assert_eq!(rows.len(), 2, "{:?}", result.messages);
         assert_eq!(result.messages.len(), 3, "the caveat comes first");
+        // The command row is a fresh message, not the submitted id
+        // (`processSlashCommand.tsx:862`).
         assert!(matches!(
             &rows[0].kind,
-            RenderableMessageKind::User { message } if message.uuid == "cmd-1"
+            RenderableMessageKind::User { message } if message.uuid != "cmd-1"
+                && Uuid::parse_str(&message.uuid).is_ok_and(|id| id.get_version_num() == 4)
         ));
         assert!(
             matches!(
@@ -2950,7 +3009,11 @@ mod tests {
                 Some(SlashCommandAction::LocalCommandUiDone { .. })
             ));
             assert_eq!(result.messages.len(), 2);
-            assert_eq!(result.messages[0].uuid, "rename-source-id");
+            // A fresh `createCommandInputMessage`, not the submitted id.
+            assert_ne!(result.messages[0].uuid, "rename-source-id");
+            assert!(
+                Uuid::parse_str(&result.messages[0].uuid).is_ok_and(|id| id.get_version_num() == 4)
+            );
             assert!(
                 result
                     .messages
