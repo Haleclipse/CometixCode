@@ -12243,9 +12243,13 @@ mod raw_image_tests {
                 let agent_blocks =
                     transcript_user_content_blocks(&serde_json::json!([block]), is_meta);
                 assert_eq!(agent_blocks, user.content);
-                let sdk = crate::query_engine::stream_message_value(&message).unwrap();
+                let sdk = crate::utils::query_helpers::normalize_message(&message).remove(0);
                 assert_eq!(sdk["message"]["content"][0], *block);
-                assert_eq!(sdk["isSynthetic"], is_meta);
+                // `isMeta || isVisibleInTranscriptOnly`: undefined drops out.
+                assert_eq!(
+                    sdk.get("isSynthetic").cloned(),
+                    is_meta.then_some(serde_json::Value::Bool(true))
+                );
             }
         }
     }

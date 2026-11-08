@@ -611,8 +611,7 @@ where
             let _ = event_tx
                 .send(QueryEvent::ApiError(system_error.clone()))
                 .await;
-            let _ =
-                send_assistant_api_error_message(&event_tx, &params.turn_id, &system_error).await;
+            let _ = send_assistant_api_error_message(&event_tx, &system_error).await;
             let mut terminal = transitions::Terminal::new("model_error");
             terminal.exception = Some(error_text);
             terminal
@@ -625,7 +624,6 @@ where
 /// unlike errors outside the model sampling block that escape to the caller.
 async fn yield_query_model_error(
     event_tx: &QueryEventSender,
-    params: &QueryParams,
     error: &anyhow::Error,
     assistant_messages: &[crate::types::message::AssistantMessage],
 ) -> transitions::Terminal {
@@ -646,7 +644,7 @@ async fn yield_query_model_error(
     let _ = event_tx
         .send(QueryEvent::ApiError(system_error.clone()))
         .await;
-    let _ = send_assistant_api_error_message(event_tx, &params.turn_id, &system_error).await;
+    let _ = send_assistant_api_error_message(event_tx, &system_error).await;
     transitions::Terminal::new("model_error")
 }
 
@@ -1243,7 +1241,6 @@ where
                     // CC `query.ts:642-645`.
                     if send_assistant_api_error_message(
                         &event_tx,
-                        &params.turn_id,
                         &crate::types::message::SystemApiErrorMessage {
                             content: crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE
                                 .to_string(),
@@ -1363,7 +1360,7 @@ where
                             continue;
                         }
                     }
-                    return Ok(yield_query_model_error(&event_tx, &params, &error, &[]).await);
+                    return Ok(yield_query_model_error(&event_tx, &error, &[]).await);
                 }
             }
         };
@@ -1992,7 +1989,7 @@ where
                                 fallback_model,
                             },
                         );
-                        return Ok(yield_query_model_error(&event_tx, &params, &error, &attempt_assistants).await);
+                        return Ok(yield_query_model_error(&event_tx, &error,&attempt_assistants).await);
                     }
                     fallback_retry_used = true;
                     // `:898-903`: what this attempt yielded stays in the
@@ -2337,7 +2334,7 @@ where
                     );
                     let terminal_reason = terminal_reason_for_system_api_error(&error);
                     let _ = event_tx.send(QueryEvent::ApiError(error.clone())).await;
-                    let _ = send_assistant_api_error_message(&event_tx, &params.turn_id, &error).await;
+                    let _ = send_assistant_api_error_message(&event_tx, &error).await;
                     return Ok(transitions::Terminal::new(terminal_reason));
                 }
                 crate::services::api::claude::QueryModelStreamItem::Stream(event) => {
@@ -2685,7 +2682,7 @@ where
                 }
                 schedule_stop_failure_hooks_for_api_error(error.clone(), &params.tool_use_context);
                 let _ = event_tx.send(QueryEvent::ApiError(error.clone())).await;
-                if send_assistant_api_error_message(&event_tx, &params.turn_id, &error)
+                if send_assistant_api_error_message(&event_tx, &error)
                     .await
                     .is_err()
                 {
@@ -2776,7 +2773,7 @@ where
                         &params.tool_use_context,
                     );
                     let _ = event_tx.send(QueryEvent::ApiError(error.clone())).await;
-                    if send_assistant_api_error_message(&event_tx, &params.turn_id, &error)
+                    if send_assistant_api_error_message(&event_tx, &error)
                         .await
                         .is_err()
                     {
@@ -5226,7 +5223,7 @@ pub(crate) fn query_model_stream_items_to_pending_events(
                 }
             }
             crate::services::api::claude::QueryModelStreamItem::SystemError(error) => {
-                pending.push(sdk_error_event(turn_id, &error.content));
+                pending.push(sdk_error_event(&error.content));
                 index += 1;
             }
             crate::services::api::claude::QueryModelStreamItem::CompletedContent(item) => {
@@ -5414,7 +5411,7 @@ fn legacy_model_messages_from_params(params: &QueryParams) -> Vec<crate::types::
 ///
 /// `content` is shown as given: a caller holding raw error text redacts it
 /// first, and CC's own copy must not be rewritten.
-pub(crate) fn sdk_error_event(turn_id: &str, content: &str) -> PendingQueryEvent {
+pub(crate) fn sdk_error_event(content: &str) -> PendingQueryEvent {
     // CC `query.ts:974,990` — `yield createAssistantAPIErrorMessage({ content })`.
     let message = crate::utils::messages::create_assistant_api_error_message(
         content.to_string(),
@@ -5438,7 +5435,8 @@ pub(crate) fn sdk_error_event(turn_id: &str, content: &str) -> PendingQueryEvent
     });
     PendingQueryEvent {
         event: QuerySourceEvent {
-            uuid: format!("sdk-{turn_id}-error"),
+            // `createAssistantAPIErrorMessage`'s `randomUUID()`.
+            uuid: message.uuid.clone(),
             kind: QuerySourceEventKind::AssistantText {
                 text,
                 is_api_error_message,
@@ -5461,9 +5459,8 @@ pub(crate) fn sdk_error_event(turn_id: &str, content: &str) -> PendingQueryEvent
 /// C3c-3: this is now the single CC yield — one `QueryEvent::Message`
 /// carrying the whole assistant message. Receiving edges treat it as model
 /// history and (in the interactive REPL) derive the transcript row via
-/// `normalize_messages`, exactly the CC data flow. The uuid keeps the stable
-/// `sdk-{turn}-error` identity the transcript row carried before the
-/// dual-carrier collapse.
+/// `normalize_messages`, exactly the CC data flow. Its uuid is
+/// `createAssistantAPIErrorMessage`'s `randomUUID()` (`messages.ts:388`).
 ///
 /// The message carries the error's `apiError`, `error` and `errorDetails`
 /// (empty fields are absent, as CC leaves them `undefined`). Callers holding
@@ -5471,11 +5468,9 @@ pub(crate) fn sdk_error_event(turn_id: &str, content: &str) -> PendingQueryEvent
 /// arrive with CC's own copy, which must not be rewritten.
 pub(crate) async fn send_assistant_api_error_message(
     event_tx: &QueryEventSender,
-    turn_id: &str,
     error: &crate::types::message::SystemApiErrorMessage,
 ) -> Result<(), ()> {
-    let mut message = error.to_assistant_message();
-    message.uuid = format!("sdk-{turn_id}-error");
+    let message = error.to_assistant_message();
     event_tx
         .send(QueryEvent::Message(Message::Assistant(message)))
         .await
@@ -5673,10 +5668,7 @@ where
 {
     match run_query_once_blocking(params.clone(), deps.clone()) {
         Ok(events) => events,
-        Err(error) => vec![sdk_error_event(
-            &params.turn_id,
-            &redact_error_text(&error.to_string()),
-        )],
+        Err(error) => vec![sdk_error_event(&redact_error_text(&error.to_string()))],
     }
     .into_iter()
     .flat_map(|pending| {

@@ -132,6 +132,32 @@ fn duplicate_user_message_uuid<'a>(
     None
 }
 
+/// CC `print.ts:4076-4084`: a duplicate user message is acknowledged with
+/// the `message` it was sent with, keys in CC's order; an absent `message`
+/// or `timestamp` drops out like `undefined`.
+fn duplicate_user_message_ack(
+    message: &serde_json::Value,
+    uuid: &str,
+    timestamp: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut ack = serde_json::Map::new();
+    ack.insert("type".into(), "user".into());
+    if !message.is_null() {
+        ack.insert("message".into(), message.clone());
+    }
+    ack.insert(
+        "session_id".into(),
+        crate::bootstrap::state::get_session_id().into(),
+    );
+    ack.insert("parent_tool_use_id".into(), serde_json::Value::Null);
+    ack.insert("uuid".into(), uuid.into());
+    if let Some(timestamp) = timestamp {
+        ack.insert("timestamp".into(), timestamp.clone());
+    }
+    ack.insert("isReplay".into(), true.into());
+    ack.into()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum StructuredInput {
     User(UserInput),
@@ -140,7 +166,9 @@ enum StructuredInput {
     ControlCancel(String),
     KeepAlive,
     EnvironmentUpdate(indexmap::IndexMap<String, String>),
-    History(Message),
+    /// A message taken in as history, and the line as it was sent: CC echoes
+    /// an assistant line itself (`print.ts:4047-4049` `output.enqueue(message)`).
+    History(Message, serde_json::Value),
 }
 
 pub fn run(config: &CliConfig) -> i32 {
@@ -1207,24 +1235,14 @@ async fn run_stream_json(
                         crate::utils::debug::log_for_debugging(&format!(
                             "Sending acknowledgment for duplicate user message: {uuid}"
                         ));
-                        // `:4076-4084`, keys in CC's order; an absent
-                        // `message`/`timestamp` drops out like `undefined`.
-                        let mut ack = serde_json::Map::new();
-                        ack.insert("type".into(), "user".into());
-                        if !user.message.is_null() {
-                            ack.insert("message".into(), user.message.clone());
-                        }
-                        ack.insert(
-                            "session_id".into(),
-                            crate::bootstrap::state::get_session_id().into(),
+                        write_output(
+                            &output,
+                            duplicate_user_message_ack(
+                                &user.message,
+                                uuid,
+                                user.timestamp.as_ref(),
+                            ),
                         );
-                        ack.insert("parent_tool_use_id".into(), serde_json::Value::Null);
-                        ack.insert("uuid".into(), uuid.into());
-                        if let Some(timestamp) = user.timestamp.clone() {
-                            ack.insert("timestamp".into(), timestamp);
-                        }
-                        ack.insert("isReplay".into(), true.into());
-                        write_output(&output, ack.into());
                     }
                     // `notifyCommandLifecycle` has a listener only in
                     // remote IO (`cli/remoteIO.ts:159`), which the port
@@ -1242,33 +1260,41 @@ async fn run_stream_json(
                 (user.text, Some(replay))
             }
             Ok(StructuredInput::User(_)) => continue,
-            Ok(StructuredInput::History(message)) => {
-                // CC runs `:4060-4100` for every user message; the port takes
-                // a tool-result one in as history, and it initializes and
-                // dedupes the same. Its acknowledgment is the port's own
-                // projection of the message, marked as a replay.
-                if let Message::User(user) = &message {
-                    initialized = true;
-                    if let Some(uuid) =
-                        duplicate_user_message_uuid(Some(&user.uuid), &mut received_user_uuids)
-                    {
-                        if config.replay_user_messages
-                            && let Some(mut ack) =
-                                crate::query_engine::stream_message_value(&message)
-                        {
-                            crate::utils::debug::log_for_debugging(&format!(
-                                "Sending acknowledgment for duplicate user message: {uuid}"
-                            ));
-                            ack["isReplay"] = true.into();
-                            write_output(&output, ack);
+            Ok(StructuredInput::History(message, raw)) => {
+                match &message {
+                    // CC runs `:4060-4100` for every user message; the port
+                    // takes a tool-result one in as history, and it
+                    // initializes and dedupes the same, by the id the line
+                    // carries. It is not echoed: CC's acknowledgment set
+                    // leaves out tool results (`QueryEngine.ts:466-474`).
+                    Message::User(_) => {
+                        initialized = true;
+                        if let Some(uuid) = duplicate_user_message_uuid(
+                            raw.get("uuid").and_then(serde_json::Value::as_str),
+                            &mut received_user_uuids,
+                        ) {
+                            if config.replay_user_messages {
+                                crate::utils::debug::log_for_debugging(&format!(
+                                    "Sending acknowledgment for duplicate user message: {uuid}"
+                                ));
+                                write_output(
+                                    &output,
+                                    duplicate_user_message_ack(
+                                        raw.get("message").unwrap_or(&serde_json::Value::Null),
+                                        uuid,
+                                        raw.get("timestamp"),
+                                    ),
+                                );
+                            }
+                            continue;
                         }
-                        continue;
                     }
-                }
-                if config.replay_user_messages {
-                    if let Some(value) = crate::query_engine::stream_message_value(&message) {
-                        write_output(&output, value);
+                    // `:4041-4050`: an assistant line is echoed as it was
+                    // sent ("so CCR displays them"); a system one is not.
+                    Message::Assistant(_) if config.replay_user_messages => {
+                        write_output(&output, raw.clone());
                     }
+                    _ => {}
                 }
                 engine.push_history(message);
                 continue;
@@ -2603,18 +2629,18 @@ fn parse_stream_json_value(
                     .map(str::to_string),
             }))
         }
-        Some("assistant") => {
-            parse_stream_assistant_history(value, line_number).map(StructuredInput::History)
-        }
+        Some("assistant") => parse_stream_assistant_history(value, line_number)
+            .map(|message| StructuredInput::History(message, value.clone())),
         Some("system") => Ok(crate::utils::conversation::into_typed_messages(
             crate::utils::messages::mappers::to_internal_messages(std::slice::from_ref(value)),
         )
         .into_iter()
         .next()
-        .map(StructuredInput::History)
+        .map(|message| StructuredInput::History(message, value.clone()))
         .unwrap_or(StructuredInput::KeepAlive)),
         Some("user") | None if stream_user_has_tool_result(value) => {
-            parse_stream_user_history(value, line_number).map(StructuredInput::History)
+            parse_stream_user_history(value, line_number)
+                .map(|message| StructuredInput::History(message, value.clone()))
         }
         Some("user") | None => parse_stream_user_content(value, line_number).map(|text| {
             StructuredInput::User(UserInput {
@@ -4909,6 +4935,29 @@ mod tests {
         emitted.lock().unwrap().clone()
     }
 
+    /// CC's oracle for a whitespace-only reply (Node and Bun): no assistant
+    /// line — `normalizeMessage` skips what `isNotEmptyMessage` rejects
+    /// (`queryHelpers.ts:105-108`) — while the result still reads that
+    /// message's text, `"   "` (`QueryEngine.ts:1050-1060` reads the history).
+    #[test]
+    fn a_blank_reply_yields_no_assistant_but_its_result_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("blank-reply");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+
+        let emitted = run_scripted_ask(CliConfig::default(), |_| ApiReply::Text("   ".to_string()));
+        assert!(
+            !emitted.iter().any(|value| value["type"] == "assistant"),
+            "{emitted:#?}"
+        );
+        let result = emitted.last().unwrap();
+        assert_eq!(result["subtype"], "success", "{emitted:#?}");
+        assert_eq!(result["result"], "   ");
+    }
+
     /// CC `QueryEngine.ts:1050-1155`: the ask ends with the result of its
     /// last assistant message — that message's last text block — carrying
     /// the stream's usage (a reply of two blocks counted once, from
@@ -5760,6 +5809,93 @@ mod tests {
         assert!(!received.has(""));
     }
 
+    /// CC `print.ts:4076-4084` (oracle `histdup`, Node and Bun): a duplicate
+    /// is acknowledged with the `message` it was sent with — not a rebuilt
+    /// one — keys in CC's order, and no `timestamp` when the line had none.
+    #[test]
+    fn a_duplicate_is_acknowledged_with_the_message_it_was_sent_with_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let message = serde_json::json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_h1", "content": "r1"}]
+        });
+        let ack = duplicate_user_message_ack(&message, "dup-id", None);
+        assert_eq!(
+            ack.as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "type",
+                "message",
+                "session_id",
+                "parent_tool_use_id",
+                "uuid",
+                "isReplay"
+            ]
+        );
+        assert_eq!(ack["message"], message);
+        assert_eq!(ack["uuid"], "dup-id");
+        assert_eq!(ack["isReplay"], true);
+
+        let timestamp = serde_json::json!("2026-11-08T05:02:42.067Z");
+        let stamped = duplicate_user_message_ack(&message, "dup-id", Some(&timestamp));
+        assert_eq!(stamped["timestamp"], timestamp);
+        assert_eq!(
+            stamped
+                .as_object()
+                .unwrap()
+                .keys()
+                .nth(5)
+                .map(String::as_str),
+            Some("timestamp")
+        );
+    }
+
+    /// CC `print.ts:4041-4050` echoes an assistant history line as it was
+    /// sent (oracle `histasst`: two blocks stay one line under their uuid, a
+    /// blank one is echoed too), so the parser keeps the line itself beside
+    /// the message it takes in.
+    #[test]
+    fn a_history_line_keeps_what_was_sent_like_official() {
+        for line in [
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                "session_id": "",
+                "message": {
+                    "id": "msg_hist",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5",
+                    "content": [
+                        {"type": "text", "text": "Alpha."},
+                        {"type": "text", "text": "Beta."}
+                    ],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                },
+                "parent_tool_use_id": null
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "   "}]},
+                "parent_tool_use_id": null
+            }),
+        ] {
+            let parsed = parse_stream_json_value(&line, 1).unwrap();
+            let StructuredInput::History(Message::Assistant(_), raw) = parsed else {
+                panic!("an assistant line is history: {parsed:?}");
+            };
+            assert_eq!(raw, line);
+        }
+    }
+
     /// CC `print.ts:4453-4460`: `initialize` lists the table it was handed —
     /// the launch's headless commands — not a fresh `getCommands`.
     #[tokio::test(flavor = "current_thread")]
@@ -6117,7 +6253,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             parsed,
-            StructuredInput::History(Message::User(user))
+            StructuredInput::History(Message::User(user), _)
                 if matches!(
                     user.content.as_slice(),
                     [crate::types::message::UserContent::ToolResult(result)]
@@ -6135,7 +6271,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             parsed,
-            StructuredInput::History(Message::Assistant(assistant))
+            StructuredInput::History(Message::Assistant(assistant), _)
                 if assistant.uuid == "assistant-1"
                     && assistant.api_message_id() == Some("msg_1")
                     && assistant.content.iter().any(|content| matches!(
@@ -6358,7 +6494,7 @@ mod sdk_mapper_tests {
             r#"{"type":"system","subtype":"compact_boundary","uuid":"compact-uuid","compact_metadata":{"trigger":"manual","pre_tokens":42,"preserved_segment":{"head_uuid":"h","anchor_uuid":"a","tail_uuid":"t"}}}"#,
             1,
         ).unwrap();
-        let StructuredInput::History(Message::System(message)) = parsed else {
+        let StructuredInput::History(Message::System(message), _) = parsed else {
             panic!("SDK compact boundaries must enter headless history");
         };
         let metadata = message.compact_metadata().unwrap();

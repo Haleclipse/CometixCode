@@ -210,6 +210,51 @@ pub fn create_user_interruption_message(tool_use: bool) -> crate::types::message
 pub const NO_CONTENT_MESSAGE: &str = "(no content)";
 pub const NO_RESPONSE_REQUESTED: &str = "No response requested.";
 
+/// Maps to: CC `utils/messages.ts:689-718` `isNotEmptyMessage`. Progress,
+/// attachment and system messages always count; a user or assistant message
+/// with no block does not, one with several does, and a lone text block
+/// counts unless it is blank, `(no content)` or the tool-use interrupt
+/// marker. The port's user content is always blocks (CC's string content
+/// arrives as one text block), and an assistant's `MessageIdentity` sibling
+/// is not an API block.
+pub fn is_not_empty_message(message: &crate::types::message::Message) -> bool {
+    use crate::types::message::{AssistantContent, Message, UserContent};
+    use crate::utils::string_utils::JsTrim;
+    let lone_block = |count: usize, first_text: Option<Option<&str>>| match (count, first_text) {
+        (0, _) => false,
+        (1, Some(Some(text))) => {
+            !text.js_trim().is_empty()
+                && text != NO_CONTENT_MESSAGE
+                && text != INTERRUPT_MESSAGE_FOR_TOOL_USE
+        }
+        _ => true,
+    };
+    match message {
+        Message::Progress(_) | Message::Attachment(_) | Message::System(_) => true,
+        Message::User(user) => lone_block(
+            user.content.len(),
+            user.content.first().map(|block| match block {
+                UserContent::Text(text) | UserContent::MetaText(text) => Some(text.as_str()),
+                _ => None,
+            }),
+        ),
+        Message::Assistant(assistant) => {
+            let blocks = assistant
+                .content
+                .iter()
+                .filter(|block| !matches!(block, AssistantContent::MessageIdentity(_)))
+                .collect::<Vec<_>>();
+            lone_block(
+                blocks.len(),
+                blocks.first().map(|block| match block {
+                    AssistantContent::Text(text) => Some(text.as_str()),
+                    _ => None,
+                }),
+            )
+        }
+    }
+}
+
 /// Maps to: CC `utils/messages.ts:300` `SYNTHETIC_MODEL`.
 pub const SYNTHETIC_MODEL: &str = "<synthetic>";
 

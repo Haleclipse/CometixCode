@@ -399,10 +399,468 @@ fn normalize_path_string(path: PathBuf) -> String {
     path.components().collect::<PathBuf>().display().to_string()
 }
 
+/// Maps to: CC `utils/queryHelpers.ts:101-221` `normalizeMessage`, the SDK
+/// messages one message becomes. An assistant or user message is split one
+/// block per message (`normalizeMessages([message])`: a message of several
+/// blocks derives each block's uuid, `messages.ts:741-777`), and an
+/// assistant split that `isNotEmptyMessage` rejects is left out. Progress is
+/// QE-4e's; anything else yields nothing.
+pub(crate) fn normalize_message(message: &crate::types::message::Message) -> Vec<Value> {
+    use crate::types::message::{Message, RenderableMessageKind};
+    if !matches!(message, Message::Assistant(_) | Message::User(_)) {
+        return Vec::new();
+    }
+    crate::utils::messages::normalize_messages(std::slice::from_ref(message))
+        .into_iter()
+        .filter_map(|split| match split.kind {
+            RenderableMessageKind::Assistant { message } => {
+                let message = Message::Assistant(message);
+                crate::utils::messages::is_not_empty_message(&message).then(|| {
+                    let Message::Assistant(assistant) = &message else {
+                        unreachable!()
+                    };
+                    sdk_assistant_message(assistant, None)
+                })
+            }
+            RenderableMessageKind::User { message: split } => {
+                let Message::User(envelope) = message else {
+                    unreachable!("a user message splits into user messages")
+                };
+                Some(sdk_user_message(&split, envelope, None))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// CC `normalizeMessage`'s assistant yield (`queryHelpers.ts:109-116`):
+/// `{type, message, parent_tool_use_id, session_id, uuid, error}`, `error`
+/// dropped when undefined. `message` is the API message with this one block
+/// and `context_management: … ?? null` (`messages.ts:766-770`); a synthetic
+/// one has `createAssistantMessage`'s shape (`messages.ts:386-401`).
+pub(crate) fn sdk_assistant_message(
+    assistant: &crate::types::message::AssistantMessage,
+    parent_tool_use_id: Option<&str>,
+) -> Value {
+    let content = assistant
+        .content
+        .iter()
+        .filter_map(assistant_content_value)
+        .collect::<Vec<_>>();
+    let id = assistant.api_message_id().unwrap_or(&assistant.uuid);
+    let message = if assistant.model.as_deref() == Some(crate::utils::messages::SYNTHETIC_MODEL) {
+        serde_json::json!({
+            "id": id,
+            "container": null,
+            "model": crate::utils::messages::SYNTHETIC_MODEL,
+            "role": "assistant",
+            "stop_reason": "stop_sequence",
+            "stop_sequence": "",
+            "type": "message",
+            "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "server_tool_use": { "web_search_requests": 0, "web_fetch_requests": 0 },
+                "service_tier": null,
+                "cache_creation": {
+                    "ephemeral_1h_input_tokens": 0,
+                    "ephemeral_5m_input_tokens": 0,
+                },
+                "inference_geo": null,
+                "iterations": null,
+                "speed": null,
+            },
+            "content": content,
+            "context_management": null,
+        })
+    } else {
+        serde_json::json!({
+            "id": id,
+            "type": "message",
+            "role": "assistant",
+            "model": assistant.model,
+            "content": content,
+            "stop_reason": assistant.stop_reason,
+            "stop_sequence": null,
+            "usage": assistant.usage,
+            "context_management": null,
+        })
+    };
+    let mut value = serde_json::json!({
+        "type": "assistant",
+        "message": message,
+        "parent_tool_use_id": parent_tool_use_id,
+        "session_id": crate::bootstrap::state::get_session_id(),
+        "uuid": assistant.uuid,
+    });
+    if let Some(error) = assistant
+        .identity()
+        .and_then(|identity| identity.error.clone())
+    {
+        value["error"] = error;
+    }
+    value
+}
+
+/// CC `normalizeMessage`'s user yield (`queryHelpers.ts:203-218`):
+/// `{type, message, parent_tool_use_id, session_id, uuid, timestamp,
+/// isSynthetic: isMeta || isVisibleInTranscriptOnly, tool_use_result}`, the
+/// last two dropped when undefined; `tool_use_result` is wrapped as
+/// `{content, ...mcpMeta}` when the envelope carries mcpMeta (`content`
+/// dropped when there is no result). `split` is one block of `envelope`:
+/// CC copies the envelope's `toolUseResult`, `mcpMeta`, `isMeta` and
+/// `isVisibleInTranscriptOnly` onto every split (`messages.ts:806-815`); the
+/// port carries the result on the tool_result block and meta-ness on the
+/// blocks, so they are read off the whole message.
+pub(crate) fn sdk_user_message(
+    split: &crate::types::message::UserMessage,
+    envelope: &crate::types::message::UserMessage,
+    parent_tool_use_id: Option<&str>,
+) -> Value {
+    use crate::types::message::UserContent;
+    let user = split;
+    let is_meta = matches!(
+        envelope.first_content_block(),
+        Some(
+            UserContent::MetaText(_)
+                | UserContent::MetaImage { .. }
+                | UserContent::RawImage { is_meta: true, .. }
+                | UserContent::MetaDocument { .. }
+        )
+    );
+    let raw = envelope.content.iter().find_map(|block| match block {
+        UserContent::ToolResult(result) => result.tool_use_result.clone(),
+        _ => None,
+    });
+    let tool_use_result = match (&envelope.mcp_meta, raw) {
+        (Some(mcp_meta), raw) => {
+            let mut object = serde_json::Map::new();
+            if let Some(raw) = raw {
+                object.insert("content".to_string(), raw);
+            }
+            if let Some(map) = mcp_meta.as_object() {
+                for (key, value) in map {
+                    object.insert(key.clone(), value.clone());
+                }
+            }
+            Some(Value::Object(object))
+        }
+        (None, raw) => raw,
+    };
+    let mut value = serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": user.content.iter().map(user_content_value).collect::<Vec<_>>(),
+        },
+        "parent_tool_use_id": parent_tool_use_id,
+        "session_id": crate::bootstrap::state::get_session_id(),
+        "uuid": user.uuid,
+        "timestamp": user.timestamp,
+    });
+    let object = value
+        .as_object_mut()
+        .expect("the user message is an object");
+    if is_meta || envelope.is_visible_in_transcript_only {
+        object.insert("isSynthetic".to_string(), Value::Bool(true));
+    }
+    if let Some(tool_use_result) = tool_use_result {
+        object.insert("tool_use_result".to_string(), tool_use_result);
+    }
+    value
+}
+
+/// An assistant content block as the API shapes it; the port's
+/// `MessageIdentity` sibling is not a block.
+pub(crate) fn assistant_content_value(
+    content: &crate::types::message::AssistantContent,
+) -> Option<Value> {
+    use crate::types::message::AssistantContent;
+    match content {
+        AssistantContent::Text(text) => Some(serde_json::json!({"type":"text","text":text})),
+        AssistantContent::Thinking { text, signature } => Some(serde_json::json!({
+            "type":"thinking", "thinking":text, "signature":signature
+        })),
+        AssistantContent::RedactedThinking { data } => {
+            Some(serde_json::json!({"type":"redacted_thinking","data":data}))
+        }
+        AssistantContent::ToolUse(tool) => Some(serde_json::json!({
+            "type":"tool_use", "id":tool.id.0, "name":tool.name, "input":tool.input
+        })),
+        AssistantContent::ServerToolUse(tool) => Some(serde_json::json!({
+            "type":"server_tool_use", "id":tool.id.0, "name":tool.name, "input":tool.input
+        })),
+        AssistantContent::WebSearchToolResult {
+            tool_use_id,
+            content,
+        } => Some(
+            serde_json::json!({"type":"web_search_tool_result","tool_use_id":tool_use_id.0,"content":content}),
+        ),
+        AssistantContent::Advisor {
+            tool_use_id,
+            content,
+        } => Some(serde_json::json!({
+            "type":"advisor_tool_result",
+            "tool_use_id":tool_use_id.0,
+            "content":content
+        })),
+        AssistantContent::MessageIdentity(_) => None,
+    }
+}
+
+/// A user content block as the API shapes it.
+pub(crate) fn user_content_value(content: &crate::types::message::UserContent) -> Value {
+    use crate::types::message::UserContent;
+    match content {
+        UserContent::Text(text) | UserContent::MetaText(text) => {
+            serde_json::json!({"type":"text","text":text})
+        }
+        UserContent::RawImage { block, .. } => block.clone(),
+        UserContent::Image { media_type, data } | UserContent::MetaImage { media_type, data } => {
+            serde_json::json!({
+                "type":"image", "source":{"type":"base64","media_type":media_type,"data":data}
+            })
+        }
+        UserContent::Document { media_type, data }
+        | UserContent::MetaDocument { media_type, data } => serde_json::json!({
+            "type":"document", "source":{"type":"base64","media_type":media_type,"data":data}
+        }),
+        UserContent::ToolResult(result) => {
+            let content = if result.content_blocks.is_empty() {
+                Value::String(result.content.clone())
+            } else {
+                serde_json::to_value(&result.content_blocks)
+                    .unwrap_or_else(|_| Value::String(result.content.clone()))
+            };
+            serde_json::json!({
+                "type":"tool_result",
+                "tool_use_id":result.tool_use_id.0,
+                "content":content,
+                "is_error":result.is_error
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn assistant(
+        uuid: &str,
+        content: Vec<crate::types::message::AssistantContent>,
+    ) -> crate::types::message::Message {
+        crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
+            uuid: uuid.to_string(),
+            timestamp: chrono::Utc::now(),
+            content,
+            model: Some("claude-test".to_string()),
+            stop_reason: None,
+            usage: None,
+        })
+    }
+
+    /// CC `normalizeMessage` over `normalizeMessages([message])`
+    /// (`messages.ts:741-777`): a message of several blocks yields one SDK
+    /// message per block, every block's uuid derived — index 0 included —
+    /// and the API message id kept (CC's oracle: a fallback answer of two
+    /// blocks arrives as `…000000000000` and `…000000000001`). A single
+    /// block keeps the message's uuid.
+    #[test]
+    fn a_message_of_several_blocks_splits_with_derived_uuids_like_official() {
+        use crate::types::message::AssistantContent;
+        let uuid = "916c9c1f-a0ad-4f4b-8ff2-1234567890ab";
+        let values = normalize_message(&assistant(
+            uuid,
+            vec![
+                AssistantContent::Text("Alpha.".to_string()),
+                AssistantContent::Text("Beta.".to_string()),
+            ],
+        ));
+        assert_eq!(
+            values
+                .iter()
+                .map(|value| value["uuid"].clone())
+                .collect::<Vec<_>>(),
+            [
+                json!("916c9c1f-a0ad-4f4b-8ff2-000000000000"),
+                json!("916c9c1f-a0ad-4f4b-8ff2-000000000001")
+            ]
+        );
+        assert_eq!(
+            values[1]["message"]["content"],
+            json!([{"type":"text","text":"Beta."}])
+        );
+
+        let single = normalize_message(&assistant(
+            uuid,
+            vec![AssistantContent::Text("Alone.".to_string())],
+        ));
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0]["uuid"], uuid);
+    }
+
+    /// CC `normalizeMessage` skips what `isNotEmptyMessage` rejects
+    /// (`queryHelpers.ts:105-108`, `messages.ts:689-718`): a lone blank text
+    /// block, `(no content)` and the tool-use interrupt marker yield nothing
+    /// (CC's oracle: a whitespace-only reply has no assistant line).
+    #[test]
+    fn an_empty_assistant_yields_nothing_like_official() {
+        use crate::types::message::AssistantContent;
+        for text in [
+            "   ",
+            crate::utils::messages::NO_CONTENT_MESSAGE,
+            crate::utils::messages::INTERRUPT_MESSAGE_FOR_TOOL_USE,
+        ] {
+            assert!(
+                normalize_message(&assistant(
+                    "a",
+                    vec![AssistantContent::Text(text.to_string())]
+                ))
+                .is_empty(),
+                "{text:?}"
+            );
+        }
+        assert!(normalize_message(&assistant("a", Vec::new())).is_empty());
+        // A non-text lone block, or several blocks, always count.
+        assert_eq!(
+            normalize_message(&assistant(
+                "a",
+                vec![AssistantContent::RedactedThinking {
+                    data: "x".to_string()
+                }]
+            ))
+            .len(),
+            1
+        );
+    }
+
+    fn identity(error: Option<&str>) -> crate::types::message::AssistantContent {
+        crate::types::message::AssistantContent::MessageIdentity(
+            crate::types::message::AssistantMessageIdentity {
+                api_message_id: Some("msg_identity".to_string()),
+                is_api_error_message: error.is_some(),
+                error: error.map(|error| json!(error)),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Production assistants carry their identity sibling, which is not an
+    /// API block: a blank text block with it is still a lone blank block and
+    /// yields nothing (`messages.ts:689-718`), API error or not.
+    #[test]
+    fn an_empty_assistant_with_its_identity_yields_nothing_like_official() {
+        use crate::types::message::AssistantContent;
+        for error in [None, Some("unknown")] {
+            assert!(
+                normalize_message(&assistant(
+                    "a",
+                    vec![AssistantContent::Text("   ".to_string()), identity(error)]
+                ))
+                .is_empty(),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// Every split of an assistant keeps the envelope (`messages.ts:757-772`):
+    /// the API message id and the error category ride each SDK message.
+    #[test]
+    fn every_split_keeps_the_message_id_and_error_like_official() {
+        use crate::types::message::AssistantContent;
+        let values = normalize_message(&assistant(
+            "916c9c1f-a0ad-4f4b-8ff2-1234567890ab",
+            vec![
+                AssistantContent::Text("Alpha.".to_string()),
+                AssistantContent::Text("Beta.".to_string()),
+                identity(Some("unknown")),
+            ],
+        ));
+        assert_eq!(values.len(), 2);
+        for value in &values {
+            assert_eq!(value["message"]["id"], "msg_identity");
+            assert_eq!(value["error"], "unknown");
+            assert_eq!(value["message"]["content"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    /// CC copies the envelope's `toolUseResult` onto every split of a user
+    /// message (`messages.ts:806-815`): a tool result with accepted feedback
+    /// after it yields both SDK messages with the result.
+    #[test]
+    fn every_user_split_carries_the_tool_use_result_like_official() {
+        use crate::types::message::UserContent;
+        let raw = json!({"type": "text", "file": {"filePath": "README.md"}});
+        let message = crate::types::message::Message::User(crate::types::message::UserMessage {
+            uuid: "user-0000-0000-0000-0000-000000000000".to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![
+                UserContent::ToolResult(crate::types::message::ToolResult {
+                    tool_use_id: crate::types::ids::ToolUseId("toolu-1".to_string()),
+                    content: "ok".to_string(),
+                    is_error: false,
+                    content_blocks: Vec::new(),
+                    tool_use_result: Some(raw.clone()),
+                }),
+                UserContent::Text("Use tabs.".to_string()),
+            ],
+            is_compact_summary: false,
+            plan_content: None,
+            image_paste_ids: None,
+            is_visible_in_transcript_only: false,
+            mcp_meta: None,
+            source_tool_assistant_uuid: None,
+            permission_mode: None,
+            origin: None,
+            summarize_metadata: None,
+        });
+        let values = normalize_message(&message);
+        assert_eq!(values.len(), 2);
+        assert!(
+            values.iter().all(|value| value["tool_use_result"] == raw),
+            "{values:?}"
+        );
+    }
+
+    /// CC's user split (`queryHelpers.ts:203-218`): one SDK message per
+    /// block, derived uuids, the envelope's timestamp on each.
+    #[test]
+    fn a_user_message_of_several_blocks_splits_like_official() {
+        use crate::types::message::UserContent;
+        let message = crate::types::message::Message::User(crate::types::message::UserMessage {
+            uuid: "user-0000-0000-0000-0000-000000000000".to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![
+                UserContent::Text("one".to_string()),
+                UserContent::Text("two".to_string()),
+            ],
+            is_compact_summary: false,
+            plan_content: None,
+            image_paste_ids: None,
+            is_visible_in_transcript_only: false,
+            mcp_meta: None,
+            source_tool_assistant_uuid: None,
+            permission_mode: None,
+            origin: None,
+            summarize_metadata: None,
+        });
+        let values = normalize_message(&message);
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0]["uuid"], "user-0000-0000-0000-0000000000000000");
+        assert_eq!(
+            values[1]["message"]["content"],
+            json!([{"type":"text","text":"two"}])
+        );
+        assert!(
+            values
+                .iter()
+                .all(|value| value.get("isSynthetic").is_none())
+        );
+    }
 
     #[test]
     fn extract_read_files_caches_whole_read_results_like_official() {

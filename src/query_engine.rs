@@ -1557,15 +1557,16 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                         Message::Attachment(attachment) => Some(attachment.attachment.clone()),
                         _ => None,
                     };
-                    let value = output_sink
-                        .is_some()
-                        .then(|| stream_message_value(&message))
-                        .flatten();
+                    let values = if output_sink.is_some() {
+                        query_message_sdk_values(&message)
+                    } else {
+                        Vec::new()
+                    };
                     if let Err(error) = push_query_message(messages, &mut turn_start, message) {
                         ended = Some(Err(error));
                         break;
                     }
-                    if let Some(value) = value {
+                    for value in values {
                         emit_output(output_sink, value);
                     }
                     match attachment {
@@ -1682,7 +1683,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                     }
                 }
                 // The API error's category travels on the assistant error
-                // message the query also yields (`stream_message_value`); the
+                // message the query also yields (`normalize_message`); the
                 // result reads that message, as CC's does.
                 // An error that escaped the query loop is what the generator
                 // throws: it passes through `yield*` and out of the ask
@@ -1793,15 +1794,16 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 true,
             ));
             turn_count += 1;
-            let value = output_sink
-                .is_some()
-                .then(|| stream_message_value(&nudge))
-                .flatten();
+            let values = if output_sink.is_some() {
+                query_message_sdk_values(&nudge)
+            } else {
+                Vec::new()
+            };
             if let Err(error) = push_query_message(messages, &mut turn_start, nudge) {
                 ended = Some(Err(error));
                 break;
             }
-            if let Some(value) = value {
+            for value in values {
                 emit_output(output_sink, value);
             }
             if let Some((subtype, error)) = ask_limit_reached(
@@ -1856,7 +1858,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                     "assistant",
                     assistant
                         .last_content_block()
-                        .and_then(assistant_content_value)
+                        .and_then(crate::utils::query_helpers::assistant_content_value)
                         .and_then(|block| block["type"].as_str().map(str::to_string))
                         .unwrap_or_else(|| "none".to_string()),
                 ),
@@ -2014,7 +2016,7 @@ fn replayed_row_value(row: &crate::types::message::RenderableMessage) -> serde_j
             "content": message
                 .content
                 .iter()
-                .map(user_content_value)
+                .map(crate::utils::query_helpers::user_content_value)
                 .collect::<Vec<_>>(),
         },
         "parent_tool_use_id": null,
@@ -2519,185 +2521,35 @@ fn local_command_output_value(message: &Message) -> Option<serde_json::Value> {
         }
         Message::System(
             SystemMessage::LocalCommand { .. } | SystemMessage::CompactBoundary { .. },
-        ) => stream_message_value(message),
+        ) => system_message_value(message),
         _ => None,
     }
 }
 
-pub(crate) fn stream_message_value(message: &Message) -> Option<serde_json::Value> {
-    let session_id = crate::bootstrap::state::get_session_id();
+/// The SDK messages one message the query loop yields becomes
+/// (`QueryEngine.ts:757-969`): an assistant or user message through
+/// `normalizeMessage` (`utils::query_helpers::normalize_message`), a system
+/// message through its own mapper; the rest yield nothing here.
+pub(crate) fn query_message_sdk_values(message: &Message) -> Vec<serde_json::Value> {
     match message {
-        Message::Assistant(assistant) => {
-            let content = assistant
-                .content
-                .iter()
-                .filter_map(assistant_content_value)
-                .collect::<Vec<_>>();
-            // CC `normalizeMessage`'s assistant branch yields `uuid: _.uuid`
-            // (`utils/queryHelpers.ts:115`) — the envelope, the same value the
-            // transcript row carries.
-            let uuid = assistant.uuid.clone();
-            let mut value = serde_json::json!({
-                "type": "assistant",
-                "message": {
-                    "id": assistant.api_message_id().unwrap_or(&uuid),
-                    "type": "message",
-                    "role": "assistant",
-                    "model": assistant.model,
-                    "content": content,
-                    "stop_reason": assistant.stop_reason,
-                    "stop_sequence": null,
-                    "usage": assistant.usage,
-                },
-                "parent_tool_use_id": null,
-                "session_id": session_id,
-                "uuid": uuid,
-            });
-            // `error: _.error` (`queryHelpers.ts:116`); `undefined` drops
-            // out of the serialized line.
-            if let Some(error) = assistant
-                .identity()
-                .and_then(|identity| identity.error.clone())
-            {
-                value["error"] = error;
-            }
-            Some(value)
+        Message::Assistant(_) | Message::User(_) => {
+            crate::utils::query_helpers::normalize_message(message)
         }
-        Message::User(user) => {
-            // CC `normalizeMessage`'s user branch (`queryHelpers.ts:203-218`)
-            // yields uuid/timestamp, `isSynthetic: isMeta ||
-            // isVisibleInTranscriptOnly`, and the raw `tool_use_result` —
-            // wrapped as `{ content, ...mcpMeta }` when mcpMeta rides the
-            // envelope. The SDK schema carries the field
-            // (`coreSchemas.ts:1279`); absence means "no tool output", so the
-            // key is omitted rather than nulled (jsonStringify drops
-            // undefined).
-            let is_meta = matches!(
-                user.first_content_block(),
-                Some(
-                    crate::types::message::UserContent::MetaText(_)
-                        | crate::types::message::UserContent::MetaImage { .. }
-                        | crate::types::message::UserContent::RawImage { is_meta: true, .. }
-                        | crate::types::message::UserContent::MetaDocument { .. }
-                )
-            );
-            let raw = user.content.iter().find_map(|block| match block {
-                crate::types::message::UserContent::ToolResult(result) => {
-                    result.tool_use_result.clone()
-                }
-                _ => None,
-            });
-            let tool_use_result = match (&user.mcp_meta, raw) {
-                (Some(mcp_meta), raw) => {
-                    let mut object = serde_json::Map::new();
-                    object.insert(
-                        "content".to_string(),
-                        raw.unwrap_or(serde_json::Value::Null),
-                    );
-                    if let Some(map) = mcp_meta.as_object() {
-                        for (key, value) in map {
-                            object.insert(key.clone(), value.clone());
-                        }
-                    }
-                    Some(serde_json::Value::Object(object))
-                }
-                (None, raw) => raw,
-            };
-            let mut value = serde_json::json!({
-                "type": "user",
-                "message": {
-                    "role": "user",
-                    "content": user.content.iter().map(user_content_value).collect::<Vec<_>>(),
-                },
-                "parent_tool_use_id": null,
-                "session_id": session_id,
-                "uuid": user.uuid,
-                "timestamp": user.timestamp,
-                "isSynthetic": is_meta || user.is_visible_in_transcript_only,
-            });
-            if let (Some(object), Some(tool_use_result)) = (value.as_object_mut(), tool_use_result)
-            {
-                object.insert("tool_use_result".to_string(), tool_use_result);
-            }
-            Some(value)
-        }
-        Message::System(system) => {
-            // Maps to CC QueryEngine.ts:583-604/:918-941. System output has
-            // its own mapper; live assistant/user normalization above remains
-            // queryHelpers.ts behavior (including MCP output wrapping).
-            let entry = crate::utils::session_storage::system_entry_json(system, message.uuid());
-            crate::utils::messages::mappers::to_sdk_messages(&[entry])
-                .into_iter()
-                .next()
-        }
-        _ => None,
+        Message::System(_) => system_message_value(message).into_iter().collect(),
+        _ => Vec::new(),
     }
 }
 
-fn assistant_content_value(content: &AssistantContent) -> Option<serde_json::Value> {
-    match content {
-        AssistantContent::Text(text) => Some(serde_json::json!({"type":"text","text":text})),
-        AssistantContent::Thinking { text, signature } => Some(serde_json::json!({
-            "type":"thinking", "thinking":text, "signature":signature
-        })),
-        AssistantContent::RedactedThinking { data } => {
-            Some(serde_json::json!({"type":"redacted_thinking","data":data}))
-        }
-        AssistantContent::ToolUse(tool) => Some(serde_json::json!({
-            "type":"tool_use", "id":tool.id.0, "name":tool.name, "input":tool.input
-        })),
-        AssistantContent::ServerToolUse(tool) => Some(serde_json::json!({
-            "type":"server_tool_use", "id":tool.id.0, "name":tool.name, "input":tool.input
-        })),
-        AssistantContent::WebSearchToolResult {
-            tool_use_id,
-            content,
-        } => Some(
-            serde_json::json!({"type":"web_search_tool_result","tool_use_id":tool_use_id.0,"content":content}),
-        ),
-        AssistantContent::Advisor {
-            tool_use_id,
-            content,
-        } => Some(serde_json::json!({
-            "type":"advisor_tool_result",
-            "tool_use_id":tool_use_id.0,
-            "content":content
-        })),
-        AssistantContent::MessageIdentity(_) => None,
-    }
-}
-
-fn user_content_value(content: &crate::types::message::UserContent) -> serde_json::Value {
-    use crate::types::message::UserContent;
-    match content {
-        UserContent::Text(text) | UserContent::MetaText(text) => {
-            serde_json::json!({"type":"text","text":text})
-        }
-        UserContent::RawImage { block, .. } => block.clone(),
-        UserContent::Image { media_type, data } | UserContent::MetaImage { media_type, data } => {
-            serde_json::json!({
-                "type":"image", "source":{"type":"base64","media_type":media_type,"data":data}
-            })
-        }
-        UserContent::Document { media_type, data }
-        | UserContent::MetaDocument { media_type, data } => serde_json::json!({
-            "type":"document", "source":{"type":"base64","media_type":media_type,"data":data}
-        }),
-        UserContent::ToolResult(result) => {
-            let content = if result.content_blocks.is_empty() {
-                serde_json::Value::String(result.content.clone())
-            } else {
-                serde_json::to_value(&result.content_blocks)
-                    .unwrap_or_else(|_| serde_json::Value::String(result.content.clone()))
-            };
-            serde_json::json!({
-                "type":"tool_result",
-                "tool_use_id":result.tool_use_id.0,
-                "content":content,
-                "is_error":result.is_error
-            })
-        }
-    }
+/// A system message's SDK message (CC `QueryEngine.ts:583-604`, `:918-941`):
+/// its own mapper.
+fn system_message_value(message: &Message) -> Option<serde_json::Value> {
+    let Message::System(system) = message else {
+        return None;
+    };
+    let entry = crate::utils::session_storage::system_entry_json(system, message.uuid());
+    crate::utils::messages::mappers::to_sdk_messages(&[entry])
+        .into_iter()
+        .next()
 }
 
 /// A launch command table for engine tests: the declared commands, filtered
@@ -2920,11 +2772,17 @@ mod tests {
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
             usage: None,
         });
-        let projected = stream_message_value(&message).unwrap();
+        let projected = crate::utils::query_helpers::normalize_message(&message).remove(0);
         assert_eq!(projected["type"], "assistant");
         assert_eq!(projected["uuid"], "assistant-uuid");
         assert_eq!(projected["message"]["id"], "msg_1");
         assert_eq!(projected["message"]["content"].as_array().unwrap().len(), 1);
+        // `context_management: … ?? null` (`messages.ts:766-770`).
+        assert_eq!(
+            projected["message"]["context_management"],
+            serde_json::Value::Null
+        );
+        assert!(projected["message"].get("context_management").is_some());
         assert!(projected.get("error").is_none());
     }
 
@@ -2940,8 +2798,37 @@ mod tests {
                 Some(serde_json::json!("unknown")),
                 None,
             ));
-        let projected = stream_message_value(&message).unwrap();
+        let projected = crate::utils::query_helpers::normalize_message(&message).remove(0);
         assert_eq!(projected["error"], "unknown");
+        // `createAssistantMessage`'s message (`messages.ts:386-401`), keys in
+        // its order.
+        assert_eq!(
+            projected["message"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "id",
+                "container",
+                "model",
+                "role",
+                "stop_reason",
+                "stop_sequence",
+                "type",
+                "usage",
+                "content",
+                "context_management"
+            ]
+        );
+        assert_eq!(projected["message"]["model"], "<synthetic>");
+        assert_eq!(projected["message"]["stop_reason"], "stop_sequence");
+        assert_eq!(projected["message"]["stop_sequence"], "");
+        assert_eq!(
+            projected["message"]["usage"]["server_tool_use"],
+            serde_json::json!({"web_search_requests": 0, "web_fetch_requests": 0})
+        );
     }
 
     /// Maps to: CC `QueryEngine.ts:466-474` — the replay-ack set filters the
@@ -3029,15 +2916,18 @@ mod tests {
             })
         };
 
-        let projected = stream_message_value(&user(None)).unwrap();
+        let projected = crate::utils::query_helpers::normalize_message(&user(None)).remove(0);
         assert_eq!(projected["uuid"], "user-uuid");
-        assert_eq!(projected["isSynthetic"], false);
+        // `isMeta || isVisibleInTranscriptOnly` is undefined: the key drops.
+        assert!(projected.get("isSynthetic").is_none());
         assert!(projected["timestamp"].is_string());
         assert_eq!(projected["tool_use_result"], raw);
 
         // mcpMeta wraps the raw as `{ content, ...mcpMeta }`.
-        let wrapped =
-            stream_message_value(&user(Some(serde_json::json!({"serverName": "linear"})))).unwrap();
+        let wrapped = crate::utils::query_helpers::normalize_message(&user(Some(
+            serde_json::json!({"serverName": "linear"}),
+        )))
+        .remove(0);
         assert_eq!(wrapped["tool_use_result"]["content"], raw);
         assert_eq!(wrapped["tool_use_result"]["serverName"], "linear");
 
@@ -3056,7 +2946,7 @@ mod tests {
             origin: None,
             summarize_metadata: None,
         });
-        let projected = stream_message_value(&plain).unwrap();
+        let projected = crate::utils::query_helpers::normalize_message(&plain).remove(0);
         assert!(projected.get("tool_use_result").is_none());
     }
 
@@ -3880,7 +3770,7 @@ mod sdk_mapper_tests {
                 ..Default::default()
             }),
         ));
-        let sdk = stream_message_value(&boundary).unwrap();
+        let sdk = system_message_value(&boundary).unwrap();
         assert_eq!(sdk["type"], "system");
         assert_eq!(sdk["subtype"], "compact_boundary");
         assert_eq!(sdk["uuid"], boundary.uuid());
@@ -3895,7 +3785,7 @@ mod sdk_mapper_tests {
         })])
         .pop()
         .unwrap();
-        let sdk = stream_message_value(&command).unwrap();
+        let sdk = system_message_value(&command).unwrap();
         assert_eq!(sdk["type"], "assistant");
         assert_eq!(sdk["uuid"], "local-output");
         assert_eq!(sdk["message"]["content"][0]["text"], "cost");
@@ -3905,7 +3795,7 @@ mod sdk_mapper_tests {
         })])
         .pop()
         .unwrap();
-        assert!(stream_message_value(&input).is_none());
+        assert!(system_message_value(&input).is_none());
     }
     #[test]
     fn first_local_query_without_sdk_initialize_keeps_process_executor_live() {
