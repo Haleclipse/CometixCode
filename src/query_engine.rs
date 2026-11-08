@@ -38,7 +38,10 @@ impl QueryEngineResumeSeed {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct QueryEngineReplayInput {
     pub(crate) uuid: Option<String>,
-    pub(crate) timestamp: Option<serde_json::Value>,
+    /// The SDK message's `message` as sent: a plain prompt's submitted
+    /// message takes its content (`processTextPrompt.ts:90-95`), which the
+    /// acknowledgment then echoes (`QueryEngine.ts:735-750`).
+    pub(crate) message: serde_json::Value,
 }
 
 #[derive(Clone, Default)]
@@ -696,6 +699,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         permission_resolver,
         handle_elicitation,
     } = input;
+    // The prompt as the SDK sent it, before a SessionStart
+    // `initialUserMessage` is put in front of it.
+    let sent_prompt = prompt.clone();
     // CC `print.ts:2155` passes `cwd: cwd()` (the process cwd) into each
     // `ask()`, and `QueryEngine.ts:239` `setCwd(cwd)` starts every submit from
     // it: a Bash `cd` lasts for one ask's tool loop, not across asks. A name
@@ -1341,31 +1347,44 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             controller.abort();
         }
     }
-    if output_sink.is_some() {
-        if config.replay_user_messages {
-            // Maps to: CC `QueryEngine.ts:466-474` — the replay-ack set is
-            // filtered from the SUBMITTED messages, not minted from the raw
-            // prompt: user rows that are not meta, carry no tool result, and
-            // pass `selectableUserMessagesFilter` (MessageSelector.tsx:895).
-            // Compact boundaries join CC's set but its ack loop only yields
-            // `type === 'user'` entries (`:735-750`), so they emit nothing.
-            // Declared deviation: CC acks after the first transcript record
-            // inside the query loop; this emits before the query starts,
-            // after the init message.
-            if base.messages.is_empty() {
-                // Legacy pure-prompt shim: the prompt itself is the one
-                // user-authored message.
-                emit_output(
-                    output_sink,
-                    replayed_user_message_value(&base.input, replay_input.as_ref()),
-                );
-            } else {
-                for row in base.messages.iter().filter(|row| replayable_user_row(row)) {
-                    emit_output(output_sink, replayed_row_value(row));
-                }
-            }
-        }
-    }
+    // CC `QueryEngine.ts:466-474`: what this ask acknowledges — the submitted
+    // users a person wrote (not meta, no tool result,
+    // `selectableUserMessagesFilter`). Compact boundaries join CC's set but
+    // its ack loop yields only users (`:735-750`), so they change nothing
+    // here. The acknowledgment goes out once the first recordable message
+    // the query yields is recorded (`:739-750`).
+    let replay_acks = if output_sink.is_some() && config.replay_user_messages {
+        // The SDK content is the submitted message's own only when that
+        // message is the prompt as sent (`processTextPrompt.ts:90-95`
+        // `createUserMessage({ content: input })`): a slash input's rows are
+        // made from strings (`processSlashCommand.tsx:481-487`, `:1235-1238`
+        // the loading metadata takes the submitted uuid), and a prompt with
+        // an `initialUserMessage` in front of it is a new string too.
+        let sent_content = replay_input
+            .as_ref()
+            .and_then(|input| input.message.get("content"))
+            .filter(|content| !content.is_null() && !sent_prompt.starts_with('/'));
+        let is_sent_prompt = |user: &crate::types::message::UserMessage| {
+            user.uuid == base.turn_id
+                && matches!(
+                    user.content.as_slice(),
+                    [crate::types::message::UserContent::Text(text)] if *text == sent_prompt
+                )
+        };
+        messages_from_user_input
+            .iter()
+            .filter_map(|message| match message {
+                Message::User(user) if replayable_user_message(message) => Some(replay_ack_value(
+                    user,
+                    sent_content.filter(|_| is_sent_prompt(user)),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut acknowledged = replay_acks.is_empty();
     let mut context = base.tool_use_context;
     // Maps to CC `QueryEngine.ts:641-654`: every selectable user message from
     // the input is snapshotted under its own id. SDK checkpointing is opt-in
@@ -1562,9 +1581,16 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                     } else {
                         Vec::new()
                     };
+                    let recordable = is_recordable_query_message(&message);
                     if let Err(error) = push_query_message(messages, &mut turn_start, message) {
                         ended = Some(Err(error));
                         break;
+                    }
+                    if recordable && !acknowledged {
+                        acknowledged = true;
+                        for ack in &replay_acks {
+                            emit_output(output_sink, ack.clone());
+                        }
                     }
                     for value in values {
                         emit_output(output_sink, value);
@@ -1803,6 +1829,14 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 ended = Some(Err(error));
                 break;
             }
+            // CC's nudge is a user message the query yields, so it too is
+            // where the acknowledgment goes out if nothing came before.
+            if !acknowledged {
+                acknowledged = true;
+                for ack in &replay_acks {
+                    emit_output(output_sink, ack.clone());
+                }
+            }
             for value in values {
                 emit_output(output_sink, value);
             }
@@ -1922,109 +1956,77 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn replayed_user_message_value(
-    prompt: &str,
-    input: Option<&QueryEngineReplayInput>,
-) -> serde_json::Value {
-    let uuid = input
-        .and_then(|input| input.uuid.clone())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let mut replay = serde_json::Map::from_iter([
-        ("type".to_string(), serde_json::json!("user")),
-        (
-            "message".to_string(),
-            serde_json::json!({
-                "role": "user",
-                "content": [{"type":"text", "text": prompt}],
-            }),
-        ),
-        ("parent_tool_use_id".to_string(), serde_json::Value::Null),
-        (
-            "session_id".to_string(),
-            serde_json::json!(crate::bootstrap::state::get_session_id()),
-        ),
-        ("uuid".to_string(), serde_json::json!(uuid)),
-        ("isReplay".to_string(), serde_json::json!(true)),
-    ]);
-    if let Some(timestamp) = input.and_then(|input| input.timestamp.clone()) {
-        replay.insert("timestamp".to_string(), timestamp);
-    }
-    replay.into()
-}
-
-/// Maps to: CC `QueryEngine.ts:466-473` replayable filter — `!msg.isMeta`,
-/// `!msg.toolUseResult`, and `selectableUserMessagesFilter`
-/// (`MessageSelector.tsx:895-940`: first-block tool_result, synthetic text
-/// (`utils/messages.ts:302-319` SYNTHETIC_MESSAGES), compact-summary /
-/// transcript-only envelopes, and non-user-authored text tags all excluded).
-/// On single-block rows the envelope `toolUseResult` test and the filter's
-/// first-block tool_result test collapse into one.
-fn replayable_user_row(row: &crate::types::message::RenderableMessage) -> bool {
-    use crate::types::message::{RenderableMessageKind, UserContent};
-    let RenderableMessageKind::User { message } = &row.kind else {
+/// CC `QueryEngine.ts:466-473`: a submitted message the ask acknowledges — a
+/// user message, not meta, with no tool result, that
+/// `selectableUserMessagesFilter` keeps (`MessageSelector.tsx:895-940`: no
+/// first-block tool_result, synthetic text, compact summary, transcript-only
+/// envelope or non-user-authored tag; meta-ness rides the port's first
+/// block).
+fn replayable_user_message(message: &Message) -> bool {
+    let Message::User(user) = message else {
         return false;
     };
-    let first = message.first_content_block();
-    if matches!(first, Some(UserContent::ToolResult(_))) {
-        return false;
-    }
-    if matches!(
-        first,
-        Some(
-            UserContent::MetaText(_)
-                | UserContent::MetaImage { .. }
-                | UserContent::RawImage { is_meta: true, .. }
-                | UserContent::MetaDocument { .. }
+    let has_tool_use_result = user.content.iter().any(|block| {
+        matches!(
+            block,
+            crate::types::message::UserContent::ToolResult(result)
+                if result.tool_use_result.is_some()
         )
-    ) {
-        return false;
-    }
-    if let Some(UserContent::Text(text)) = first {
-        let synthetic = [
-            crate::utils::messages::INTERRUPT_MESSAGE,
-            crate::utils::messages::INTERRUPT_MESSAGE_FOR_TOOL_USE,
-            crate::utils::messages::CANCEL_MESSAGE,
-            crate::utils::messages::REJECT_MESSAGE,
-            crate::utils::messages::NO_RESPONSE_REQUESTED,
-        ];
-        if synthetic.contains(&text.as_str()) {
-            return false;
-        }
-    }
-    if message.is_compact_summary || message.is_visible_in_transcript_only {
-        return false;
-    }
-    // CC reads the LAST content block and only if it is text
-    // (`MessageSelector.tsx:918-925`); anything else compares as "".
-    let last_text = match message.content.last() {
-        Some(UserContent::Text(text)) => text.trim(),
-        _ => "",
-    };
-    !crate::components::message_selector::is_non_user_authored_message_text(last_text)
+    });
+    !has_tool_use_result
+        && crate::components::message_selector::selectable_user_messages_filter(message)
 }
 
-/// The per-row SDK replay event — CC `QueryEngine.ts:738-749`: the row's own
-/// message content, uuid and timestamp, `isReplay: true`.
-fn replayed_row_value(row: &crate::types::message::RenderableMessage) -> serde_json::Value {
-    let crate::types::message::RenderableMessageKind::User { message } = &row.kind else {
-        return serde_json::Value::Null;
-    };
-    serde_json::json!({
-        "type": "user",
-        "message": {
-            "role": "user",
-            "content": message
-                .content
-                .iter()
-                .map(crate::utils::query_helpers::user_content_value)
-                .collect::<Vec<_>>(),
-        },
-        "parent_tool_use_id": null,
-        "session_id": crate::bootstrap::state::get_session_id(),
-        "uuid": message.uuid,
-        "timestamp": message.timestamp,
-        "isReplay": true,
-    })
+/// CC `QueryEngine.ts:739-748`: `{type: 'user', message: msgToAck.message,
+/// session_id, parent_tool_use_id: null, uuid, timestamp, isReplay: true}`.
+/// `message` is the message as `createUserMessage` made it, `{role, content}`
+/// (`messages.ts:504-507`): for the prompt as sent, the SDK content itself
+/// (`sent_content`); otherwise read back from the port's blocks — a lone
+/// text block was a string content.
+fn replay_ack_value(
+    user: &crate::types::message::UserMessage,
+    sent_content: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let content = sent_content
+        .cloned()
+        .unwrap_or_else(|| match user.content.as_slice() {
+            [crate::types::message::UserContent::Text(text)] => {
+                serde_json::Value::String(text.clone())
+            }
+            blocks => serde_json::Value::Array(
+                blocks
+                    .iter()
+                    .map(crate::utils::query_helpers::user_content_value)
+                    .collect(),
+            ),
+        });
+    let message = serde_json::json!({ "role": "user", "content": content });
+    let mut ack = serde_json::Map::new();
+    ack.insert("type".into(), "user".into());
+    ack.insert("message".into(), message);
+    ack.insert(
+        "session_id".into(),
+        crate::bootstrap::state::get_session_id().into(),
+    );
+    ack.insert("parent_tool_use_id".into(), serde_json::Value::Null);
+    ack.insert("uuid".into(), user.uuid.clone().into());
+    ack.insert(
+        "timestamp".into(),
+        serde_json::to_value(user.timestamp).unwrap_or_default(),
+    );
+    ack.insert("isReplay".into(), true.into());
+    ack.into()
+}
+
+/// CC `QueryEngine.ts:687-692`: the messages the ask records — assistant,
+/// user, and compact boundaries.
+fn is_recordable_query_message(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Assistant(_)
+            | Message::User(_)
+            | Message::System(crate::types::message::SystemMessage::CompactBoundary { .. })
+    )
 }
 
 /// Maps to: CC `QueryEngine.ts:261-268`: one `permissionDenials` entry, the
@@ -2836,51 +2838,105 @@ mod tests {
     /// compact-summary/transcript-only envelopes, and non-user-authored tag
     /// text are all excluded; plain user prompts pass.
     #[test]
-    fn replayable_user_rows_match_official_filter() {
-        use crate::types::message::{RenderableMessage, ToolResult, UserContent};
-        let user_text = |uuid: &str, text: &str| {
-            RenderableMessage::user_block(uuid, UserContent::Text(text.to_string()))
+    fn replayable_user_messages_match_official_filter() {
+        use crate::types::message::{ToolResult, UserContent};
+        let user = |content: UserContent| {
+            Message::User(crate::types::message::UserMessage {
+                uuid: "u1".to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![content],
+                is_compact_summary: false,
+                plan_content: None,
+                image_paste_ids: None,
+                is_visible_in_transcript_only: false,
+                mcp_meta: None,
+                source_tool_assistant_uuid: None,
+                permission_mode: None,
+                origin: None,
+                summarize_metadata: None,
+            })
         };
+        let text = |text: &str| user(UserContent::Text(text.to_string()));
 
-        assert!(replayable_user_row(&user_text("u1", "please fix the bug")));
-
-        // Meta rows (synthetic caveats) skip.
-        assert!(!replayable_user_row(&RenderableMessage::user_block(
-            "meta",
-            UserContent::MetaText("caveat".to_string()),
-        )));
-        // Tool results skip — they ack from the query itself.
-        assert!(!replayable_user_row(&RenderableMessage::user_block(
-            "result",
-            UserContent::ToolResult(ToolResult {
+        assert!(replayable_user_message(&text("please fix the bug")));
+        // Meta messages (synthetic caveats) skip.
+        assert!(!replayable_user_message(&user(UserContent::MetaText(
+            "caveat".to_string()
+        ))));
+        // Tool results skip.
+        assert!(!replayable_user_message(&user(UserContent::ToolResult(
+            ToolResult {
                 tool_use_id: crate::types::ids::ToolUseId("toolu-1".to_string()),
                 content: "ok".to_string(),
                 is_error: false,
                 content_blocks: Vec::new(),
                 tool_use_result: Some(serde_json::json!({"ok": true})),
-            }),
-        )));
+            }
+        ))));
         // Synthetic sentinel text skips (SYNTHETIC_MESSAGES).
-        assert!(!replayable_user_row(&user_text(
-            "synthetic",
-            crate::utils::messages::INTERRUPT_MESSAGE,
+        assert!(!replayable_user_message(&text(
+            crate::utils::messages::INTERRUPT_MESSAGE
         )));
         // Non-user-authored tag text skips (task notifications, command output).
-        assert!(!replayable_user_row(&user_text(
-            "notification",
-            "<local-command-stdout>done</local-command-stdout>",
+        assert!(!replayable_user_message(&text(
+            "<local-command-stdout>done</local-command-stdout>"
         )));
-        // Assistant rows are not user acks.
-        assert!(!replayable_user_row(&RenderableMessage::assistant_block(
-            "assistant",
-            crate::types::message::AssistantContent::Text("hi".to_string()),
+        // Assistants are not user acks.
+        assert!(!replayable_user_message(&Message::Assistant(
+            crate::utils::messages::create_assistant_message("hi".to_string())
         )));
+    }
 
-        // The replay event carries the row's own uuid and isReplay.
-        let row = user_text("u-replay", "hello");
-        let value = replayed_row_value(&row);
-        assert_eq!(value["isReplay"], true);
-        assert_eq!(value["message"]["content"][0]["text"], "hello");
+    /// CC `QueryEngine.ts:739-748` (oracle, Node and Bun): the ack echoes
+    /// the message as it was made — the SDK message's own for the submitted
+    /// one, a string content for a lone text block otherwise — keys in CC's
+    /// order.
+    #[test]
+    fn a_replay_ack_echoes_the_message_as_made_like_official() {
+        let user = crate::utils::messages::create_user_message("please SCEN_TEXT".to_string());
+        let ack = replay_ack_value(&user, None);
+        assert_eq!(
+            ack.as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "type",
+                "message",
+                "session_id",
+                "parent_tool_use_id",
+                "uuid",
+                "timestamp",
+                "isReplay"
+            ]
+        );
+        assert_eq!(
+            ack["message"],
+            serde_json::json!({"role": "user", "content": "please SCEN_TEXT"})
+        );
+        assert_eq!(ack["uuid"], serde_json::json!(user.uuid));
+
+        // The prompt as sent keeps the SDK content, under a fresh
+        // `{role, content}` (`messages.ts:504-507`).
+        let sent = serde_json::json!([{"type": "text", "text": "please SCEN_TEXT"}]);
+        assert_eq!(
+            replay_ack_value(&user, Some(&sent))["message"],
+            serde_json::json!({"role": "user", "content": sent})
+        );
+
+        // Several blocks read back as blocks.
+        let mut blocks = user.clone();
+        blocks
+            .content
+            .push(crate::types::message::UserContent::Text("more".to_string()));
+        assert_eq!(
+            replay_ack_value(&blocks, None)["message"]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "please SCEN_TEXT"},
+                {"type": "text", "text": "more"}
+            ])
+        );
     }
 
     /// Maps to: CC `normalizeMessage`'s user branch (`queryHelpers.ts:203-218`)

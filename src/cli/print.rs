@@ -1255,7 +1255,7 @@ async fn run_stream_json(
                 }
                 let replay = QueryEngineReplayInput {
                     uuid: user.uuid.clone(),
-                    timestamp: user.timestamp.clone(),
+                    message: user.message.clone(),
                 };
                 (user.text, Some(replay))
             }
@@ -3886,7 +3886,7 @@ mod tests {
             "hello".to_string(),
             Some(crate::query_engine::QueryEngineReplayInput {
                 uuid: Some(sdk_id.clone()),
-                timestamp: None,
+                message: serde_json::json!({"role": "user", "content": "hello"}),
             }),
         ));
         server.abort();
@@ -3957,7 +3957,10 @@ mod tests {
                     format!("/mcp__{SERVER}__daily"),
                     Some(crate::query_engine::QueryEngineReplayInput {
                         uuid: Some(sdk_id.clone()),
-                        timestamp: None,
+                        message: serde_json::json!({
+                            "role": "user",
+                            "content": format!("/mcp__{SERVER}__daily"),
+                        }),
                     }),
                 )
                 .await;
@@ -4933,6 +4936,183 @@ mod tests {
             panic!("the ask threw: {error}");
         }
         emitted.lock().unwrap().clone()
+    }
+
+    /// One replayed ask of `prompt` under `sdk_id`, the SDK message's
+    /// content `content`, against `reply`; what it yielded.
+    fn run_replayed_ask(
+        config: CliConfig,
+        prompt: &str,
+        sdk_id: &str,
+        content: serde_json::Value,
+        reply: impl Fn(&serde_json::Value) -> ApiReply + Send + Sync + 'static,
+    ) -> Vec<serde_json::Value> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, reply);
+        let (mut engine, emitted) = collecting_engine(config);
+        let outcome = runtime.block_on(engine.submit_message(
+            prompt.to_string(),
+            Some(crate::query_engine::QueryEngineReplayInput {
+                uuid: Some(sdk_id.to_string()),
+                message: serde_json::json!({ "role": "user", "content": content }),
+            }),
+        ));
+        server.abort();
+        outcome.expect("the turn");
+        emitted.lock().unwrap().clone()
+    }
+
+    fn replay_config() -> CliConfig {
+        CliConfig {
+            replay_user_messages: true,
+            include_partial_messages: true,
+            ..CliConfig::default()
+        }
+    }
+
+    /// CC's oracle with `--replay-user-messages --include-partial-messages`
+    /// (Node and Bun): the acknowledgment comes once — not again for the
+    /// tool result and the answer after it — after the stream's first events
+    /// and before the first assistant, once that assistant is recorded
+    /// (`QueryEngine.ts:739-750`); it echoes the prompt's content as sent
+    /// under a fresh `{role, content}`.
+    #[test]
+    fn the_replay_ack_follows_the_first_recorded_message_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("replay-ack");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let sdk_id = uuid::Uuid::new_v4().to_string();
+        let content = serde_json::json!([{"type": "text", "text": "please SCEN_TEXT"}]);
+        let emitted = run_replayed_ask(
+            replay_config(),
+            "please SCEN_TEXT",
+            &sdk_id,
+            content.clone(),
+            |request| {
+                if request.to_string().contains("tool_result") {
+                    ApiReply::Text("Done.".to_string())
+                } else {
+                    ApiReply::Blocks(vec![
+                        serde_json::json!({"type": "text", "text": "Reading."}),
+                        serde_json::json!({
+                            "type": "tool_use",
+                            "id": "toolu_read_1",
+                            "name": "Read",
+                            "input": {"file_path": "README.md"}
+                        }),
+                    ])
+                }
+            },
+        );
+
+        assert!(
+            emitted
+                .iter()
+                .filter(|value| value["type"] == "assistant")
+                .count()
+                >= 2,
+            "a turn of several recorded messages: {emitted:#?}"
+        );
+        let acks = emitted
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| value["isReplay"] == true)
+            .collect::<Vec<_>>();
+        assert_eq!(acks.len(), 1, "{emitted:#?}");
+        let (ack_at, ack) = acks[0];
+        assert_eq!(ack["uuid"], serde_json::json!(sdk_id));
+        assert_eq!(
+            ack["message"],
+            serde_json::json!({"role": "user", "content": content})
+        );
+        let message_start = emitted
+            .iter()
+            .position(|value| value["event"]["type"] == "message_start")
+            .expect("partial messages are on");
+        let first_assistant = emitted
+            .iter()
+            .position(|value| value["type"] == "assistant")
+            .expect("the reply");
+        assert!(
+            message_start < ack_at && ack_at + 1 == first_assistant,
+            "{emitted:#?}"
+        );
+    }
+
+    /// CC's oracle for a prompt command (Node and Bun): the submitted uuid
+    /// went to the command's loading metadata
+    /// (`processSlashCommand.tsx:1235-1238`), so that is what the
+    /// acknowledgment echoes — not the `/init` the SDK sent.
+    #[test]
+    fn a_prompt_commands_ack_echoes_its_loading_metadata_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("replay-ack-command");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let sdk_id = uuid::Uuid::new_v4().to_string();
+        let emitted = run_replayed_ask(
+            replay_config(),
+            "/init",
+            &sdk_id,
+            serde_json::json!("/init"),
+            |_| ApiReply::Text("Done.".to_string()),
+        );
+        let ack = emitted
+            .iter()
+            .find(|value| value["isReplay"] == true)
+            .unwrap_or_else(|| panic!("an ack: {emitted:#?}"));
+        assert_eq!(ack["uuid"], serde_json::json!(sdk_id));
+        assert_eq!(
+            ack["message"]["content"],
+            "<command-message>init</command-message>\n<command-name>/init</command-name>"
+        );
+    }
+
+    /// An API error first: the synthetic error assistant is the first
+    /// recorded message, so the acknowledgment comes right before it (CC's
+    /// oracle: ack, assistant, result); with replay off there is none.
+    #[test]
+    fn the_replay_ack_precedes_a_first_api_error_and_needs_replay_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("replay-ack-error");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let sdk_id = uuid::Uuid::new_v4().to_string();
+        let emitted = run_replayed_ask(
+            replay_config(),
+            "hello",
+            &sdk_id,
+            serde_json::json!("hello"),
+            |_| ApiReply::Status(400),
+        );
+        let ack_at = emitted
+            .iter()
+            .position(|value| value["isReplay"] == true)
+            .unwrap_or_else(|| panic!("an ack: {emitted:#?}"));
+        assert_eq!(emitted[ack_at + 1]["type"], "assistant", "{emitted:#?}");
+        assert_eq!(emitted[ack_at]["message"]["content"], "hello");
+
+        let quiet = run_replayed_ask(
+            CliConfig::default(),
+            "hello",
+            &sdk_id,
+            serde_json::json!("hello"),
+            |_| ApiReply::Text("Done.".to_string()),
+        );
+        assert!(
+            !quiet.iter().any(|value| value["isReplay"] == true),
+            "{quiet:#?}"
+        );
     }
 
     /// CC's oracle for a whitespace-only reply (Node and Bun): no assistant
