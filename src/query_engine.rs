@@ -8,6 +8,7 @@ use crate::cli::CliConfig;
 use crate::query::{QueryCommand, QueryEvent};
 use crate::types::message::{AssistantContent, Message};
 use crate::utils::process_env::JsTruthy;
+use crate::utils::process_user_input::process_slash_command::{self, SlashCommandAction};
 use crate::utils::string_utils::{js_parse_int, js_string_to_number};
 use std::future::Future;
 use std::pin::Pin;
@@ -900,6 +901,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     context.commands = commands;
     context.agent_definitions = initial_state.agent_definitions.clone();
     context.is_non_interactive_session = true;
+    // `QueryEngine.ts:353` `verbose`: print's (`print.ts:2157`), the launch's
+    // `options.verbose ?? getGlobalConfig().verbose` (`main.tsx:1848`).
+    context.verbose = config.verbose
+        || crate::utils::config::load_global_config()
+            .verbose
+            .unwrap_or(false);
     context.custom_system_prompt = custom_system_prompt;
     context.append_system_prompt = append_system_prompt;
     context.effort_value = initial_state.effort_value.clone();
@@ -1031,7 +1038,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // What the engine keeps if this submit ends without a query. Cloned
     // before the history goes in: the kept context does not hold it.
     context.messages = Vec::new();
-    let context_before_input = context.clone();
+    let mut context_before_input = context.clone();
     // CC `processUserInput({ context: { ...processUserInputContext,
     // messages: this.mutableMessages } })` (`QueryEngine.ts:416-428`).
     context.messages = messages.clone();
@@ -1105,11 +1112,85 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             }
         }
     };
+    let mut submitted = submitted;
+    // CC runs a `local` command's `call` inside `processUserInput`
+    // (`processSlashCommand.tsx:869-947`), so what it answers with is the
+    // input's messages. The port's dispatch hands the awaited calls back as
+    // actions; of those, the headless table holds `/compact` and `/advisor`.
+    let local_command_messages = match submitted.local_action.take() {
+        Some(SlashCommandAction::CompactConversation {
+            custom_instructions,
+            context: compact_context,
+            user_message,
+            synthetic_caveat_message,
+            ..
+        }) => {
+            let compact_context = Arc::unwrap_or_clone(compact_context);
+            // `interrupt()` aborts the controller the compaction runs under
+            // (`QueryEngine.ts:1158-1160`), one that came before it included.
+            if let Some(active_abort) = active_abort {
+                let controller = compact_context.abort_controller.clone();
+                let should_abort = {
+                    let mut state = active_abort
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.abort_controller = Some(controller.clone());
+                    std::mem::take(&mut state.pending_abort)
+                };
+                if should_abort {
+                    controller.abort();
+                }
+            }
+            match run_compact_command(compact_context, custom_instructions).await {
+                Ok(command_result) => {
+                    // `compactConversation` clears the context's nested
+                    // memory paths (`compact.ts:522`); the kept context is
+                    // where this engine carries them.
+                    context_before_input.loaded_nested_memory_paths.clear();
+                    Some(process_slash_command::compact_command_messages(
+                        command_result,
+                        synthetic_caveat_message,
+                        user_message,
+                    ))
+                }
+                // The local catch logs it and answers with `String(e)`
+                // (`:935-946`).
+                Err(error) => {
+                    crate::utils::log::log_error(crate::utils::log::LogError::new(&error));
+                    Some(messages_from_user_input(
+                        &process_slash_command::local_text_command_result(
+                            user_message,
+                            Err(format!("Error: {error}")),
+                        )
+                        .messages,
+                    ))
+                }
+            }
+        }
+        Some(SlashCommandAction::Advisor {
+            args,
+            context: advisor_context,
+            user_message,
+            ..
+        }) => {
+            let processed = process_slash_command::local_text_command_result(
+                user_message,
+                crate::commands::advisor::advisor::call(&args, &advisor_context).await,
+            );
+            // `:924-934`: a text result is the ask's `resultText`.
+            submitted.result_text = processed.result_text;
+            Some(messages_from_user_input(&processed.messages))
+        }
+        _ => None,
+    };
     // CC `this.mutableMessages.push(...messagesFromUserInput)` and `const
     // messages = [...this.mutableMessages]` (`QueryEngine.ts:431-435`), right
     // after `processUserInput`: every message the input produced — users,
-    // attachments, system rows — joins the history, querying or not.
-    let messages_from_user_input = messages_from_user_input(&submitted.messages);
+    // attachments, system rows — joins the history, querying or not. A
+    // compaction's are appended too: only the query loop splices
+    // (`:918-933`), and the request reads past the boundary.
+    let messages_from_user_input =
+        local_command_messages.unwrap_or_else(|| messages_from_user_input(&submitted.messages));
     messages.extend(messages_from_user_input.iter().cloned());
     // CC's local `messages` is a copy taken here; the system messages the
     // query loop appends to `mutableMessages` only (`:897-916`) never reach
@@ -2317,6 +2398,42 @@ fn model_usage_value() -> serde_json::Value {
         })
         .collect::<serde_json::Map<_, _>>()
         .into()
+}
+
+/// `/compact`'s `call` (`commands/compact/compact.ts:40-127`) off the print
+/// executor, as the REPL runs it: on a thread of its own with the query
+/// actor's 8 MiB stack and a runtime of its own, the caller's async context
+/// carried over (PORTING.md A5). The prompt rebuild inside reads the skill
+/// catalog, whose cold load waits on the process executor this ask holds.
+async fn run_compact_command(
+    context: crate::tool::ToolUseContext,
+    custom_instructions: String,
+) -> Result<crate::commands::compact::compact::CompactCommandResult, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    std::thread::Builder::new()
+        .name("cometix-compact".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => async_context.sync_scope(|| {
+                    runtime.block_on(crate::commands::compact::compact::call(
+                        context.messages.clone(),
+                        &context,
+                        &custom_instructions,
+                    ))
+                }),
+                Err(error) => Err(format!("Failed to start compact runtime: {error}")),
+            };
+            let _ = sender.send(result);
+        })
+        .map_err(|error| format!("Failed to start compact worker: {error}"))?;
+    receiver
+        .await
+        .map_err(|_| "The compact worker ended without a result".to_string())?
 }
 
 /// CC `messagesFromUserInput` (`QueryEngine.ts:410-431`), the typed messages

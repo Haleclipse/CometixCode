@@ -176,6 +176,16 @@ pub enum TokenWarningTone {
 #[component]
 pub fn TokenWarning(props: &TokenWarningProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
+    // CC `TokenWarning.tsx:82-86` reads `getUpgradeMessage('warning')` once
+    // the warning is shown, past the threshold/suppression return.
+    let upgrade_message = props.upgrade_message.clone().or_else(|| {
+        let state = calculate_token_warning_state(props.token_usage, &props.model);
+        (state.is_above_warning_threshold && !props.suppress_warning)
+            .then(|| {
+                crate::utils::model::context_window_upgrade_check::get_upgrade_message("warning")
+            })
+            .flatten()
+    });
     let body = token_warning_text(
         props.token_usage,
         &props.model,
@@ -184,7 +194,7 @@ pub fn TokenWarning(props: &TokenWarningProps, hooks: Hooks) -> impl Into<AnyEle
         props.reactive_only_mode,
         props.collapse_mode,
         props.collapse_label.as_ref(),
-        props.upgrade_message.as_deref(),
+        upgrade_message.as_deref(),
     )
     .map(|(text, tone)| {
         let (color, dim) = match tone {

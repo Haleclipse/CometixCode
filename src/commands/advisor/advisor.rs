@@ -68,7 +68,7 @@ pub async fn call(args: &str, context: &ToolUseContext) -> Result<String, String
             .get_app_state()
             .and_then(|state| state.advisor_model.clone());
         context.set_app_state(|state| state.advisor_model = None);
-        persist_advisor_setting(None)?;
+        persist_advisor_setting(None);
         return Ok(previous
             .map(|previous| format!("Advisor disabled (was {previous})."))
             .unwrap_or_else(|| "Advisor already unset.".to_string()));
@@ -93,7 +93,7 @@ pub async fn call(args: &str, context: &ToolUseContext) -> Result<String, String
     }
 
     context.set_app_state(|state| state.advisor_model = Some(normalized_model.clone()));
-    persist_advisor_setting(Some(&normalized_model))?;
+    persist_advisor_setting(Some(&normalized_model));
 
     if !crate::utils::advisor::model_supports_advisor(&base_model) {
         return Ok(format!(
@@ -103,7 +103,11 @@ pub async fn call(args: &str, context: &ToolUseContext) -> Result<String, String
     Ok(format!("Advisor set to {normalized_model}."))
 }
 
-fn persist_advisor_setting(value: Option<&str>) -> Result<(), String> {
+/// CC `updateSettingsForSource('userSettings', { advisorModel })`: a failed
+/// write is logged and reported as `{ error }`, never thrown
+/// (`settings.ts:514-520`), and `advisor.ts` ignores the result, so the
+/// command still answers with its text.
+fn persist_advisor_setting(value: Option<&str>) {
     let mut updates = serde_json::Map::new();
     updates.insert(
         "advisorModel".to_string(),
@@ -111,9 +115,10 @@ fn persist_advisor_setting(value: Option<&str>) -> Result<(), String> {
             .map(|value| serde_json::Value::String(value.to_string()))
             .unwrap_or(serde_json::Value::Null),
     );
-    crate::utils::settings::update_settings_for_source(
+    if let Err(error) = crate::utils::settings::update_settings_for_source(
         crate::utils::settings::SettingSource::User,
         &updates,
-    )
-    .map_err(|error| error.to_string())
+    ) {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+    }
 }

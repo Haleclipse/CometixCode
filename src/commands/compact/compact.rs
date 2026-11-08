@@ -9,22 +9,15 @@ use crate::services::compact::compact::CompactionResult;
 use crate::types::message::Message;
 
 #[derive(Clone, Debug)]
-pub struct CompactCommandCacheContext {
-    pub system_prompt: crate::services::api::claude::SystemPrompt,
-    pub user_context: std::collections::BTreeMap<String, String>,
-    pub system_context: std::collections::BTreeMap<String, String>,
-}
-
-#[derive(Clone, Debug)]
 pub struct CompactCommandResult {
     pub compaction_result: CompactionResult,
     pub display_text: String,
 }
 
 /// Maps to CC `commands/compact/compact.ts:230-248` `buildDisplayText(...)`,
-/// `chalk.dim` over the whole text included. Upgrade-tip delivery remains with
-/// the future model-upgrade service; the command preserves source ordering for
-/// the transcript shortcut and hook text.
+/// `chalk.dim` over the whole text included: the transcript shortcut unless
+/// verbose, the hook text, then the upgrade tip (`getUpgradeMessage('tip')`,
+/// which `call` reads).
 pub fn build_display_text(
     verbose: bool,
     transcript_shortcut: &str,
@@ -72,15 +65,16 @@ fn compaction_error_message(context: &crate::tool::ToolUseContext, error: String
 /// Maps to CC `commands/compact/compact.ts:40-127` `call(...)`, excluding the
 /// still-explicit SessionMemory/reactive alternatives. This is the traditional
 /// model-backed branch: boundary projection → microcompact → compact → cleanup.
-pub async fn call<F>(
+///
+/// Not ported after the compaction: `setLastSummarizedMessageId(undefined)`
+/// (`:112`, SessionMemory has no port) and `suppressCompactWarning()`
+/// (`:115`, a second `createStore` instance, which waits on `AppStore`
+/// becoming generic — `state/store.rs`).
+pub async fn call(
     messages: Vec<Message>,
     context: &crate::tool::ToolUseContext,
-    cache_context: F,
     custom_instructions: &str,
-) -> Result<CompactCommandResult, String>
-where
-    F: FnOnce() -> CompactCommandCacheContext + Send,
-{
+) -> Result<CompactCommandResult, String> {
     let messages = crate::utils::messages::get_messages_after_compact_boundary(&messages);
     if messages.is_empty() {
         return Err("No messages to compact".to_string());
@@ -92,25 +86,22 @@ where
         &crate::constants::query_source::QuerySource::Compact,
     )
     .messages;
-    let cache_context = cache_context();
-    let cache_safe_params = AutoCompactCacheSafeParams {
-        system_prompt: cache_context.system_prompt,
-        user_context: cache_context.user_context,
-        system_context: cache_context.system_context,
-        fork_context_messages: compact_messages.clone(),
-    };
-    let instructions = (!custom_instructions.is_empty()).then_some(custom_instructions);
+    let cache_safe_params = get_cache_sharing_params(context, compact_messages.clone());
+    // `args.trim()` goes down as it is (`:52`): an empty string is not
+    // nullish, so PreCompact hooks see `""` (`services/compact/compact.ts:
+    // 416` `customInstructions ?? null`).
     let compaction_result = crate::services::compact::compact::compact_conversation(
         compact_messages,
         context,
         &cache_safe_params,
         false,
-        instructions,
+        Some(custom_instructions),
         false,
     )
     .await
     .map_err(|error| compaction_error_message(context, error))?;
 
+    crate::context::clear_user_context_cache();
     crate::services::compact::post_compact_cleanup::run_post_compact_cleanup(None);
     let shortcut = crate::keybindings::shortcut_format::get_shortcut_display(
         "app:toggleTranscript",
@@ -121,12 +112,73 @@ where
         context.verbose,
         &shortcut,
         compaction_result.user_display_message.as_deref(),
-        None,
+        crate::utils::model::context_window_upgrade_check::get_upgrade_message("tip").as_deref(),
     );
     Ok(CompactCommandResult {
         compaction_result,
         display_text,
     })
+}
+
+/// Maps to CC `commands/compact/compact.ts:250-287` `getCacheSharingParams`:
+/// the default system prompt for the context's tools, model, additional
+/// working directories and MCP clients, made effective with the context's
+/// custom and append prompts and no main-thread agent; the user and system
+/// context as `getUserContext()`/`getSystemContext()` give them.
+fn get_cache_sharing_params(
+    context: &crate::tool::ToolUseContext,
+    fork_context_messages: Vec<Message>,
+) -> AutoCompactCacheSafeParams {
+    let main_loop_model = context
+        .main_loop_model
+        .clone()
+        .unwrap_or_else(crate::utils::model::model::get_main_loop_model);
+    // `context.getAppState().toolPermissionContext
+    // .additionalWorkingDirectories`; without a live store the context's
+    // snapshot is the same map.
+    let additional_working_directories: Vec<String> = context
+        .get_app_state()
+        .map(|state| {
+            state
+                .tool_permission_context
+                .additional_working_directories
+                .keys()
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            context
+                .tool_permission_context
+                .additional_working_directories
+                .keys()
+                .cloned()
+                .collect()
+        });
+    let default_system_prompt = crate::constants::prompts::get_system_prompt(
+        &context.tools,
+        &main_loop_model,
+        &additional_working_directories,
+        &context.mcp_state.clients,
+    );
+    let options = crate::utils::system_prompt::ToolUseContextOptions {
+        main_loop_model: Some(main_loop_model),
+    };
+    let system_prompt = crate::utils::system_prompt::build_effective_system_prompt(
+        crate::utils::system_prompt::BuildEffectiveSystemPromptArgs {
+            main_thread_agent_definition: None,
+            tool_use_context_options: Some(&options),
+            custom_system_prompt: context.custom_system_prompt.as_deref(),
+            default_system_prompt,
+            append_system_prompt: context.append_system_prompt.as_deref(),
+            override_system_prompt: None,
+        },
+    );
+    AutoCompactCacheSafeParams {
+        system_prompt,
+        user_context: crate::context::get_user_context(),
+        system_context: crate::context::get_system_context(),
+        fork_context_messages,
+    }
 }
 
 #[cfg(test)]
@@ -161,26 +213,32 @@ mod tests {
         );
     }
 
+    /// CC `compact.ts:48-50` throws before the try for an empty history.
     #[tokio::test]
-    async fn call_rejects_empty_history_before_building_cache_context() {
-        let cache_built = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cache_built_for_call = cache_built.clone();
-        let result = call(
-            Vec::new(),
-            &crate::tool::ToolUseContext::default(),
-            move || {
-                cache_built_for_call.store(true, std::sync::atomic::Ordering::SeqCst);
-                CompactCommandCacheContext {
-                    system_prompt: Vec::new(),
-                    user_context: std::collections::BTreeMap::new(),
-                    system_context: std::collections::BTreeMap::new(),
-                }
-            },
-            "",
-        )
-        .await;
+    async fn call_rejects_empty_history() {
+        let result = call(Vec::new(), &crate::tool::ToolUseContext::default(), "").await;
         assert_eq!(result.unwrap_err(), "No messages to compact");
-        assert!(!cache_built.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// CC `getCacheSharingParams` (`compact.ts:264-270`) makes the prompt
+    /// effective with no main-thread agent: the context's custom prompt
+    /// replaces the default and its append prompt follows.
+    #[test]
+    fn cache_sharing_params_use_the_contexts_prompts_without_an_agent() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        // The coordinator prompt would take precedence (`systemPrompt.ts`).
+        let _coordinator =
+            crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE");
+        let context = crate::tool::ToolUseContext {
+            custom_system_prompt: Some("CUSTOM".to_string()),
+            append_system_prompt: Some("APPEND".to_string()),
+            ..crate::tool::ToolUseContext::default()
+        };
+        let params = get_cache_sharing_params(&context, Vec::new());
+        assert_eq!(
+            params.system_prompt,
+            vec!["CUSTOM".to_string(), "APPEND".to_string()]
+        );
     }
 
     /// Expected values from CC's chalk 5.6.2 (`new Chalk({ level: 3 }).dim`),

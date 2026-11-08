@@ -4984,7 +4984,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // dispatch (`processSlashCommand.tsx:862`), the rest here.
     let compact_processing_channel = hooks.use_const(|| {
         std::sync::Arc::new(async_channel::unbounded::<(
-            crate::types::message::UserMessage,
+            // The caveat made before `call` (`:866`) and the command row.
+            (
+                crate::types::message::UserMessage,
+                crate::types::message::UserMessage,
+            ),
             Result<crate::commands::compact::compact::CompactCommandResult, String>,
             async_channel::Sender<LocalCommandResult>,
         )>())
@@ -4992,7 +4996,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let compact_processing_tx = compact_processing_channel.0.clone();
     let compact_processing_rx = compact_processing_channel.1.clone();
     hooks.use_future(async move {
-        while let Ok((user_message, result, work_done)) = compact_processing_rx.recv().await {
+        while let Ok(((synthetic_caveat_message, user_message), result, work_done)) =
+            compact_processing_rx.recv().await
+        {
             // The command's messages go back to `execute_user_input`, whose
             // `onQuery` tail appends them (CC `processSlashCommand.tsx:
             // 885-946` → `REPL.tsx:3901`).
@@ -5001,27 +5007,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             };
             match result {
                 Ok(command_result) => {
-                    let crate::commands::compact::compact::CompactCommandResult {
-                        compaction_result: mut result,
-                        display_text: output,
-                    } = command_result;
                     let mut restored = resume_restore_stores.read().clone();
-                    restored.read_file_state = result.rebuilt_read_file_state.clone();
+                    restored.read_file_state =
+                        command_result.compaction_result.rebuilt_read_file_state.clone();
                     resume_restore_stores.set(restored);
                     loaded_nested_memory_paths.set(std::collections::HashSet::new());
-                    // CC `processSlashCommand.tsx:885-918`: the command's
+                    // CC `processSlashCommand.tsx:883-922`: the command's
                     // messages are kept after the summary.
-                    let command_messages =
-                        crate::utils::process_user_input::process_slash_command::compact_slash_command_messages(
-                            user_message,
-                            &output,
-                        );
-                    result
-                        .messages_to_keep
-                        .get_or_insert_with(Vec::new)
-                        .extend(command_messages);
                     let post_messages =
-                        crate::services::compact::compact::build_post_compact_messages(&result);
+                        crate::utils::process_user_input::process_slash_command::compact_command_messages(
+                            command_result,
+                            synthetic_caveat_message,
+                            user_message,
+                        );
                     // CC's manual /compact APPENDS the post-compact block to
                     // the one array (REPL.tsx:3901 via
                     // processSlashCommand.tsx:915-921) — it never replaces it.
@@ -5044,8 +5042,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     answer(LocalCommandResult::Messages(post_messages));
                 }
                 // What `compact.ts` threw (`commands::compact::compact::call`
-                // maps it), through the local catch's `String(e)` (`:935-946`).
+                // maps it), logged and answered through the local catch's
+                // `String(e)` (`:935-946`).
                 Err(error) => {
+                    crate::utils::log::log_error(crate::utils::log::LogError::new(&error));
                     answer(
                         crate::utils::process_user_input::process_slash_command::local_text_command_result(
                             user_message,
@@ -7389,12 +7389,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         custom_instructions,
                         context,
                         user_message,
+                        synthetic_caveat_message,
                         ..
                     }) => {
                         let context = Arc::unwrap_or_clone(context);
                         let messages = context.messages.clone();
-                        let main_thread_agent = main_thread_agent_definition_for_submit.read().clone();
-                        let prompt_overrides = system_prompt_overrides.clone();
                         let abort_controller = context.abort_controller.clone();
                         active_compact_abort_for_submit.set(Some(abort_controller));
                         // The spinner mode and length are the compaction's own
@@ -7402,7 +7401,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // its `finally`).
                         let sender = compact_processing_tx_for_submit.clone();
                         let worker_sender = sender.clone();
-                        let worker_user_message = user_message.clone();
+                        let worker_rows = (synthetic_caveat_message.clone(), user_message.clone());
                         let worker_done = done.clone();
                         let spawn_result = std::thread::Builder::new()
                             .name("cometix-compact".to_string())
@@ -7416,58 +7415,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     crate::commands::compact::compact::call(
                                         messages,
                                         &context,
-                                        || {
-                                            let model = context.main_loop_model.clone().unwrap_or_else(
-                                                crate::utils::model::model::get_main_loop_model,
-                                            );
-                                            // Maps to CC `REPL.tsx:6927-6935`: the compact-family
-                                            // prompt rebuild reads `context.getAppState()
-                                            // .toolPermissionContext.additionalWorkingDirectories`
-                                            // and `context.options.mcpClients`. Without a live
-                                            // store the context snapshot is the same map.
-                                            let additional_working_directories: Vec<String> = context
-                                                .get_app_state()
-                                                .map(|state| {
-                                                    state
-                                                        .tool_permission_context
-                                                        .additional_working_directories
-                                                        .keys()
-                                                        .cloned()
-                                                        .collect()
-                                                })
-                                                .unwrap_or_else(|| {
-                                                    context
-                                                        .tool_permission_context
-                                                        .additional_working_directories
-                                                        .keys()
-                                                        .cloned()
-                                                        .collect()
-                                                });
-                                            let (system_prompt, user_context, system_context) =
-                                                build_repl_query_prompt_contexts(
-                                                    &prompt_overrides,
-                                                    crate::constants::prompts::get_system_prompt(
-                                                        &context.tools,
-                                                        &model,
-                                                        &additional_working_directories,
-                                                        &context.mcp_state.clients,
-                                                    ),
-                                                    main_thread_agent.as_deref(),
-                                                    &context.mcp_state,
-                                                );
-                                            crate::commands::compact::compact::CompactCommandCacheContext {
-                                                system_prompt,
-                                                user_context,
-                                                system_context,
-                                            }
-                                        },
                                         &custom_instructions,
                                     )
                                     .await
                                 }),
                                 Err(error) => Err(format!("Failed to start compact runtime: {error}")),
                             };
-                            let _ = worker_sender.send_blocking((worker_user_message, result, worker_done));
+                            let _ = worker_sender.send_blocking((worker_rows, result, worker_done));
                         });
                         // A worker that never started dropped its copy; the
                         // error row carries the other, so it lands before the
@@ -7475,7 +7429,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         match spawn_result {
                             Err(error) => {
                                 let _ = sender.send_blocking((
-                                    user_message,
+                                    (synthetic_caveat_message, user_message),
                                     Err(format!("Failed to start compact worker: {error}")),
                                     done,
                                 ));

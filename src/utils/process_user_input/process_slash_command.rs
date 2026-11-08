@@ -210,6 +210,9 @@ pub enum SlashCommandAction {
         /// CC `processSlashCommand.tsx:862`: the command row, built before
         /// `call` and retained across it.
         user_message: crate::types::message::UserMessage,
+        /// CC `:866`: the caveat a compact result keeps, also made before
+        /// `call`.
+        synthetic_caveat_message: crate::types::message::UserMessage,
     },
     /// Creates/preserves keybindings.json, hands terminal ownership to the
     /// external editor, then reloads the live keybinding runtime off-frame.
@@ -783,14 +786,16 @@ pub(crate) fn local_text_command_messages(
 /// there is display text, its stdout as a user row timed 100 ms ahead ("--resume
 /// looks at latest timestamp message to determine which message to resume
 /// from"). They are kept after the summary (`messagesToKeep`), which is why
-/// the caveat is not left to `prepend_local_command_caveat` (`isCompactResult`).
+/// the caveat is not left to `prepend_local_command_caveat` (`isCompactResult`);
+/// it is the one made before `call` (`:866`).
 pub(crate) fn compact_slash_command_messages(
+    synthetic_caveat_message: crate::types::message::UserMessage,
     user_message: crate::types::message::UserMessage,
     display_text: &str,
 ) -> Vec<crate::types::message::Message> {
     use crate::types::message::Message;
     let mut messages = vec![
-        Message::User(crate::utils::messages::create_synthetic_user_caveat_message()),
+        Message::User(synthetic_caveat_message),
         Message::User(user_message),
     ];
     if !display_text.is_empty() {
@@ -802,6 +807,32 @@ pub(crate) fn compact_slash_command_messages(
         messages.push(Message::User(stdout));
     }
     messages
+}
+
+/// CC's `compact` branch of a `local` command (`processSlashCommand.tsx:
+/// 883-922`): the command's own messages are kept after the summary, the
+/// microcompact state is reset ("full compact replaces all messages"), and
+/// the messages are the post-compact block. Shared by the REPL and the
+/// headless engine, which both run `call` outside the dispatch.
+pub(crate) fn compact_command_messages(
+    command_result: crate::commands::compact::compact::CompactCommandResult,
+    synthetic_caveat_message: crate::types::message::UserMessage,
+    user_message: crate::types::message::UserMessage,
+) -> Vec<crate::types::message::Message> {
+    let crate::commands::compact::compact::CompactCommandResult {
+        compaction_result: mut result,
+        display_text,
+    } = command_result;
+    result
+        .messages_to_keep
+        .get_or_insert_with(Vec::new)
+        .extend(compact_slash_command_messages(
+            synthetic_caveat_message,
+            user_message,
+            &display_text,
+        ));
+    crate::services::compact::micro_compact::reset_microcompact_state();
+    crate::services::compact::compact::build_post_compact_messages(&result)
 }
 
 /// [`local_text_command_messages`] with the caveat CC prepends after `call`
@@ -1089,6 +1120,8 @@ pub(crate) fn call_compact(
             context: std::sync::Arc::new(context.clone()),
             invocation: invocation(command, args),
             user_message: local_command_input_row(command, args, uuid),
+            synthetic_caveat_message: crate::utils::messages::create_synthetic_user_caveat_message(
+            ),
         }),
         query_source: QuerySource::Prompt,
         model: None,
@@ -2400,25 +2433,21 @@ mod tests {
         ));
     }
 
-    /// CC `processSlashCommand.tsx:887-904`: a compact result keeps the caveat,
-    /// the command row and, when there is display text, a user stdout row
-    /// timed 100 ms ahead so `--resume` lands on it.
+    /// CC `processSlashCommand.tsx:887-904`: a compact result keeps the caveat
+    /// made before `call` (`:866`), the command row and, when there is
+    /// display text, a user stdout row timed 100 ms ahead so `--resume` lands
+    /// on it.
     #[test]
     fn compact_keeps_the_caveat_command_and_a_later_stdout_like_official() {
         use crate::types::message::{Message, UserContent};
         let command = local_text_command_input(&SlashCommandInvocation::new("compact", ""));
+        let caveat = crate::utils::messages::create_synthetic_user_caveat_message();
         let before = chrono::Utc::now();
-        let messages = compact_slash_command_messages(command.clone(), "Compacted (ctrl+o)");
+        let messages =
+            compact_slash_command_messages(caveat.clone(), command.clone(), "Compacted (ctrl+o)");
 
         assert_eq!(messages.len(), 3);
-        assert!(matches!(
-            &messages[0],
-            Message::User(caveat) if matches!(
-                caveat.first_content_block(),
-                Some(UserContent::MetaText(text))
-                    if text.starts_with(&format!("<{}>", crate::constants::xml::LOCAL_COMMAND_CAVEAT_TAG))
-            )
-        ));
+        assert!(matches!(&messages[0], Message::User(kept) if *kept == caveat));
         assert!(matches!(&messages[1], Message::User(row) if row.uuid == command.uuid));
         let Message::User(stdout) = &messages[2] else {
             panic!("expected the stdout row, got {:?}", messages[2]);
@@ -2431,7 +2460,7 @@ mod tests {
         );
         assert!(stdout.timestamp >= before + chrono::Duration::milliseconds(100));
 
-        assert_eq!(compact_slash_command_messages(command, "").len(), 2);
+        assert_eq!(compact_slash_command_messages(caveat, command, "").len(), 2);
     }
 
     /// CC `processSlashCommand.tsx:924-934`: a `type: 'local'` command's text
@@ -2549,10 +2578,19 @@ mod tests {
                     command_name,
                     args,
                 },
+                synthetic_caveat_message,
                 ..
             }) if custom_instructions == "preserve imports"
                 && command_name == "compact"
                 && args == "preserve imports"
+                && matches!(
+                    synthetic_caveat_message.first_content_block(),
+                    Some(crate::types::message::UserContent::MetaText(text))
+                        if text.starts_with(&format!(
+                            "<{}>",
+                            crate::constants::xml::LOCAL_COMMAND_CAVEAT_TAG
+                        ))
+                )
         ));
     }
 

@@ -186,9 +186,14 @@ fn truncate_api_error(text: &str) -> (String, bool) {
 /// it (only a truncated API error).
 fn assistant_text_special_response(text: &str, verbose: bool) -> Option<(String, bool)> {
     let response = match text {
-        PROMPT_TOO_LONG_ERROR_MESSAGE => {
-            Some("Context limit reached · /compact or /clear to continue".to_string())
-        }
+        // CC `AssistantTextMessage.tsx:94-104`: the 1M upgrade, when there is
+        // one, follows the advice.
+        PROMPT_TOO_LONG_ERROR_MESSAGE => Some(format!(
+            "Context limit reached · /compact or /clear to continue{}",
+            crate::utils::model::context_window_upgrade_check::get_upgrade_message("warning")
+                .map(|hint| format!(" · {hint}"))
+                .unwrap_or_default()
+        )),
         CREDIT_BALANCE_TOO_LOW_ERROR_MESSAGE => Some(
             "Credit balance too low · Add funds: https://platform.claude.com/settings/billing"
                 .to_string(),

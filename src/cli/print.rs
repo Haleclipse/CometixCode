@@ -4355,6 +4355,390 @@ mod tests {
         "errors",
     ];
 
+    /// A scripted reply for the compaction tests: the first turn's answer,
+    /// else a summary (the compaction request carries the compact prompt).
+    fn compaction_reply(request: &serde_json::Value) -> ApiReply {
+        ApiReply::Text(match last_user_text(request).as_str() {
+            "hello" => "Hi there.".to_string(),
+            "next" => "Next answer.".to_string(),
+            _ => "<summary>The user said hello.</summary>".to_string(),
+        })
+    }
+
+    /// CC's headless `/compact` compacts for real (`compact.ts:40-127`, a
+    /// `local` command with `supportsNonInteractive`): the ask yields init,
+    /// the boundary, the summary (not a replay, synthetic), the command's
+    /// stdout and a result with no text (`QueryEngine.ts:556-638`). CC's
+    /// `setSDKStatus` pair before init is QE-4's. The post-compact block is
+    /// appended, not spliced: the earlier turn stays in the history and
+    /// `num_turns` counts it; the transcript's boundary starts a new chain;
+    /// the next ask's request reads only past the boundary, one merged user
+    /// message (as CC's oracle sends it, Node and Bun).
+    #[test]
+    fn headless_compact_compacts_and_appends_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("headless-compact");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            compaction_reply(request)
+        });
+        let (mut engine, emitted) = collecting_engine(CliConfig::default());
+        let first = runtime.block_on(engine.submit_message("hello".to_string(), None));
+        // CC's cleanup drops the session-message cache and the queue flushes
+        // on a timer, so the first turn is on disk before the compaction.
+        runtime
+            .block_on(crate::utils::session_storage::flush_session_storage())
+            .unwrap();
+        emitted.lock().unwrap().clear();
+        let compacted = runtime.block_on(engine.submit_message("/compact".to_string(), None));
+        let compact_emitted = std::mem::take(&mut *emitted.lock().unwrap());
+        let history_after_compact = engine.get_messages().to_vec();
+        let next = runtime.block_on(engine.submit_message("next".to_string(), None));
+        runtime
+            .block_on(crate::utils::session_storage::flush_session_storage())
+            .unwrap();
+        server.abort();
+        first.expect("the first turn");
+        compacted.expect("the compaction");
+        next.expect("the next turn");
+
+        let emitted = compact_emitted;
+        let shape = emitted
+            .iter()
+            .map(|value| {
+                format!(
+                    "{}/{}",
+                    value["type"].as_str().unwrap_or_default(),
+                    value["subtype"]
+                        .as_str()
+                        .or_else(|| value["isReplay"].as_bool().map(|replay| if replay {
+                            "replay"
+                        } else {
+                            "summary"
+                        }))
+                        .unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shape,
+            [
+                "system/init",
+                "system/compact_boundary",
+                "user/summary",
+                "user/replay",
+                "result/success"
+            ],
+            "{emitted:#?}"
+        );
+        assert_eq!(emitted[1]["compact_metadata"]["trigger"], "manual");
+        assert_eq!(emitted[2]["isSynthetic"], true);
+        // Not verbose: the transcript shortcut follows (`compact.ts:240-242`).
+        assert_eq!(
+            emitted[3]["message"]["content"],
+            "<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>"
+        );
+        assert!(
+            history_after_compact.iter().any(|message| matches!(
+                message,
+                Message::User(user)
+                    if user.content == vec![crate::types::message::UserContent::Text("hello".into())]
+            )),
+            "the earlier turn stays"
+        );
+        assert_eq!(emitted[4]["result"], "");
+        // The first turn's two messages and the five of the post-compact
+        // block (boundary, summary, caveat, command, stdout). The internal
+        // audience also re-announces the deferred tools after the compaction
+        // (`compact.ts:563-571`, a delta gated on the ant user type). CC's
+        // external oracle gives 7: its first turn also holds a
+        // `skill_listing` attachment for the bundled `update-config` skill,
+        // and the port has no bundled skills.
+        let deferred_tools_delta = history_after_compact.iter().any(|message| {
+            matches!(
+                message,
+                Message::Attachment(attachment) if matches!(
+                    attachment.attachment,
+                    crate::utils::attachments::Attachment::DeferredToolsDelta { .. }
+                )
+            )
+        });
+        assert_eq!(deferred_tools_delta, cfg!(feature = "anthropic_internal"));
+        assert_eq!(
+            emitted[4]["num_turns"],
+            if deferred_tools_delta { 7 } else { 6 },
+            "{history_after_compact:#?}"
+        );
+
+        let next_request = requests.lock().unwrap().last().cloned().unwrap();
+        let next_messages = next_request["messages"].as_array().unwrap();
+        assert_eq!(next_messages.len(), 1, "{next_request:#}");
+        assert!(next_request.to_string().contains("The user said hello."));
+        assert!(!next_request.to_string().contains("Hi there."));
+
+        let path = crate::utils::session_storage::get_session_file_path(
+            &fixture.original.display().to_string(),
+            &crate::bootstrap::state::get_session_id(),
+        );
+        let rows = crate::utils::json::parse_jsonl(&std::fs::read(&path).unwrap());
+        let boundary = rows
+            .iter()
+            .find(|row| row["subtype"] == "compact_boundary")
+            .expect("the boundary is recorded");
+        assert_eq!(boundary["parentUuid"], serde_json::Value::Null);
+        assert!(boundary["logicalParentUuid"].is_string(), "{boundary}");
+    }
+
+    /// Verbose print (`main.tsx:1848`, stream-json requires it) reaches the
+    /// command's context (`QueryEngine.ts:353`), so the display text has no
+    /// shortcut hint (`compact.ts:240-242`).
+    #[test]
+    fn verbose_headless_compact_drops_the_shortcut_hint_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("headless-compact-verbose");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, compaction_reply);
+        let (mut engine, emitted) = collecting_engine(CliConfig {
+            verbose: true,
+            ..CliConfig::default()
+        });
+        let first = runtime.block_on(engine.submit_message("hello".to_string(), None));
+        let compacted = runtime.block_on(engine.submit_message("/compact".to_string(), None));
+        server.abort();
+        first.expect("the first turn");
+        compacted.expect("the compaction");
+
+        let emitted = emitted.lock().unwrap().clone();
+        assert!(
+            emitted.iter().any(|value| value["message"]["content"]
+                == "<local-command-stdout>Compacted </local-command-stdout>"),
+            "{emitted:#?}"
+        );
+    }
+
+    /// The local catch answers what `call` threw on stderr, yielded as an
+    /// assistant message (`processSlashCommand.tsx:935-946`,
+    /// `QueryEngine.ts:584-596`): nothing to compact is thrown before the
+    /// try (`compact.ts:48-50`); a failed summary request is wrapped
+    /// (`:131-134`).
+    #[test]
+    fn headless_compact_failures_answer_on_stderr_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("headless-compact-failures");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, |request| {
+            if last_user_text(request) == "hello" {
+                ApiReply::Text("Hi there.".to_string())
+            } else {
+                ApiReply::Status(400)
+            }
+        });
+        let assistant_text = |emitted: &[serde_json::Value]| {
+            emitted
+                .iter()
+                .find(|value| value["type"] == "assistant")
+                .and_then(|value| value["message"]["content"][0]["text"].as_str())
+                .map(str::to_string)
+        };
+
+        let (mut empty, emitted) = collecting_engine(CliConfig::default());
+        runtime
+            .block_on(empty.submit_message("/compact".to_string(), None))
+            .expect("the empty compaction answers");
+        let emitted_empty = emitted.lock().unwrap().clone();
+        assert_eq!(
+            assistant_text(&emitted_empty).as_deref(),
+            Some("Error: No messages to compact")
+        );
+        // The caveat, the command row and the stderr row.
+        assert_eq!(emitted_empty.last().unwrap()["num_turns"], 2);
+
+        let (mut engine, emitted) = collecting_engine(CliConfig::default());
+        let first = runtime.block_on(engine.submit_message("hello".to_string(), None));
+        emitted.lock().unwrap().clear();
+        let failed = runtime.block_on(engine.submit_message("/compact".to_string(), None));
+        server.abort();
+        first.expect("the first turn");
+        failed.expect("the failed compaction answers");
+        let text = assistant_text(&emitted.lock().unwrap()).unwrap_or_default();
+        assert!(
+            text.starts_with("Error: Error during compaction: Error: API Error: 400"),
+            "{text}"
+        );
+    }
+
+    /// CC's headless `/advisor` runs its `call` (`advisor.ts:16-96`, `local`
+    /// with `supportsNonInteractive`): its text is the stdout row the ask
+    /// yields as an assistant message and the result's text
+    /// (`processSlashCommand.tsx:924-934`, `QueryEngine.ts:584-638`). The
+    /// command is gated (`canUserConfigureAdvisor`); the table here lifts it.
+    #[test]
+    fn headless_advisor_answers_with_its_text_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("headless-advisor");
+        let mut advisor = crate::commands::advisor::command();
+        advisor.is_enabled = None;
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = emitted.clone();
+        let mut engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: Some(QueryEngine::output_sink(move |message| {
+                sink.lock().unwrap().push(message);
+            })),
+            permission_resolver: None,
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: std::sync::Arc::new(vec![advisor]),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(engine.submit_message("/advisor".to_string(), None))
+            .expect("the ask");
+
+        const TEXT: &str =
+            "Advisor: not set\nUse \"/advisor <model>\" to enable (e.g. \"/advisor opus\").";
+        let emitted = emitted.lock().unwrap().clone();
+        assert!(
+            emitted.iter().any(|value| value["type"] == "assistant"
+                && value["message"]["content"][0]["text"] == TEXT),
+            "{emitted:#?}"
+        );
+        assert_eq!(emitted.last().unwrap()["result"], TEXT);
+    }
+
+    /// `interrupt()` aborts the controller a headless compaction runs under
+    /// (`QueryEngine.ts:1158-1160`), so one that arrives while the ask starts
+    /// cancels it: `compact.ts:125-127` throws `Compaction canceled.`, which
+    /// the local catch answers on stderr (`processSlashCommand.tsx:935-946`),
+    /// a `local_command` row the ask yields as an assistant message
+    /// (`QueryEngine.ts:584-596`).
+    #[test]
+    fn an_interrupt_cancels_a_headless_compaction_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("headless-compact-abort");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_messages_api(&runtime);
+        let (mut engine, emitted) = collecting_engine(CliConfig::default());
+        let first = runtime.block_on(engine.submit_message("hello".to_string(), None));
+        emitted.lock().unwrap().clear();
+        let control = engine.control_handle();
+        control.queue_user();
+        control.interrupt();
+        let compacted = runtime.block_on(engine.submit_message("/compact".to_string(), None));
+        server.abort();
+        first.expect("the first turn");
+        compacted.expect("the canceled compaction still answers");
+
+        let emitted = emitted.lock().unwrap().clone();
+        assert!(
+            emitted.iter().any(|value| value["type"] == "assistant"
+                && value["message"]["content"][0]["text"] == "Error: Compaction canceled."),
+            "{emitted:#?}"
+        );
+        assert!(
+            !engine.get_messages().iter().any(|message| matches!(
+                message,
+                Message::System(crate::types::message::SystemMessage::CompactBoundary { .. })
+            )),
+            "nothing was compacted"
+        );
+        assert_eq!(emitted.last().unwrap()["result"], "");
+    }
+
+    /// An interrupt while the summary request is in flight reaches the
+    /// compaction's controller too, and the next ask starts unaborted (CC's
+    /// oracle: `Error: Compaction canceled.`, then a normal turn). The
+    /// summary request answers 400 after the interrupt, so only the
+    /// controller decides the message (`compact.ts:125-127` checks it
+    /// first).
+    #[test]
+    fn an_interrupt_during_a_headless_compaction_cancels_only_it_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("headless-compact-interrupt");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut engine, emitted) = collecting_engine(CliConfig::default());
+        let control = engine.control_handle();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            match last_user_text(request).as_str() {
+                "hello" => ApiReply::Text("Hi there.".to_string()),
+                "next" => ApiReply::Text("Next answer.".to_string()),
+                _ => {
+                    control.interrupt();
+                    ApiReply::Status(400)
+                }
+            }
+        });
+        let first = runtime.block_on(engine.submit_message("hello".to_string(), None));
+        emitted.lock().unwrap().clear();
+        let compacted = runtime.block_on(engine.submit_message("/compact".to_string(), None));
+        let compact_emitted = std::mem::take(&mut *emitted.lock().unwrap());
+        let next = runtime.block_on(engine.submit_message("next".to_string(), None));
+        server.abort();
+        first.expect("the first turn");
+        compacted.expect("the canceled compaction still answers");
+        next.expect("the next turn");
+
+        assert!(
+            compact_emitted
+                .iter()
+                .any(|value| value["type"] == "assistant"
+                    && value["message"]["content"][0]["text"] == "Error: Compaction canceled."),
+            "{compact_emitted:#?}"
+        );
+        let next_emitted = emitted.lock().unwrap().clone();
+        let result = next_emitted.last().unwrap();
+        assert_eq!(result["subtype"], "success", "{next_emitted:#?}");
+        assert_eq!(result["result"], "Next answer.");
+    }
+
     /// One ask against the scripted API on a fresh engine for `config`; what
     /// it yielded.
     fn run_scripted_ask(

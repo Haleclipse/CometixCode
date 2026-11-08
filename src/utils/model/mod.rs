@@ -4,6 +4,7 @@ pub mod ant_models;
 pub mod bedrock;
 pub mod check_1m_access;
 pub mod configs;
+pub mod context_window_upgrade_check;
 pub mod model;
 pub mod model_allowlist;
 pub mod model_options;
