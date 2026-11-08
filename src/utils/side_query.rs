@@ -44,11 +44,11 @@ use crate::services::api::claude::get_api_metadata;
 use crate::utils::fingerprint::compute_fingerprint;
 use crate::utils::model::model::normalize_model_string_for_api;
 use anthropic_sdk::resources::beta::messages::{
-    BetaMessageContent, BetaMessageCreateParams, BetaMessageParam, BetaToolUnion,
+    BetaMessage, BetaMessageContent, BetaMessageCreateParams, BetaMessageParam, BetaToolUnion,
 };
 use anthropic_sdk::resources::messages::{
-    Message, MessageContent, MessageParam, Metadata, SystemPrompt, TextBlockParam, ThinkingConfig,
-    Tool, ToolChoice, ToolUnion,
+    MessageContent, MessageParam, Metadata, SystemPrompt, TextBlockParam, ThinkingConfig, Tool,
+    ToolChoice, ToolUnion,
 };
 
 /// Maps to: CC `SideQueryOptions` (`utils/sideQuery.ts`:29-64).
@@ -204,7 +204,7 @@ fn text_block(text: impl Into<String>) -> TextBlockParam {
 ///
 /// This IS the wrapper that handles OAuth attribution (CC biome-ignore note:
 /// do not bypass this for side calls).
-pub async fn side_query(opts: SideQueryOptions) -> anyhow::Result<Message> {
+pub async fn side_query(opts: SideQueryOptions) -> anyhow::Result<BetaMessage> {
     // Defaults match CC destructuring: max_tokens = 1024, maxRetries = 2.
     let max_tokens = opts.max_tokens.unwrap_or(1024);
     let max_retries = opts.max_retries.unwrap_or(2);
@@ -371,8 +371,7 @@ pub async fn side_query(opts: SideQueryOptions) -> anyhow::Result<Message> {
     crate::services::analytics::log_event("tengu_api_success", event.into());
     crate::bootstrap::state::set_last_api_completion_timestamp(now);
 
-    serde_json::from_value(serde_json::to_value(response)?)
-        .map_err(|error| anyhow::anyhow!("side_query response: {error}"))
+    Ok(response)
 }
 
 /// Build a custom `ToolUnion` from name + JSON schema (e.g. classifier tools).
@@ -554,6 +553,9 @@ mod tests {
                 let response =
                     result.expect("configured retries must reach the successful response");
                 assert_eq!(response.id, "msg_side_retry");
+                // CC's classifiers read `result._request_id`; it rides the
+                // SDK's message, which a round trip through JSON dropped.
+                assert_eq!(response.request_id.as_deref(), Some("req_side_fixture"));
                 assert_eq!(
                     serde_json::to_value(response).unwrap()["content"][0]["text"],
                     "retried successfully"

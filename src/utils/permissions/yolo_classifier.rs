@@ -11,9 +11,11 @@ use crate::utils::process_env::JsTruthy;
 #[cfg(not(test))]
 use crate::utils::side_query::side_query;
 use crate::utils::side_query::{SideQueryOptions, SideQuerySystem, SideQueryThinking};
+// The side query's response is the SDK's `BetaMessage`, as CC's
+// `sideQuery(): Promise<BetaMessage>` is.
+use anthropic_sdk::resources::beta::messages::BetaMessage as ApiMessage;
 use anthropic_sdk::resources::messages::{
-    CacheControlEphemeral, ContentBlockParam, Message as ApiMessage, MessageContent, MessageParam,
-    TextBlockParam,
+    CacheControlEphemeral, ContentBlockParam, MessageContent, MessageParam, TextBlockParam,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

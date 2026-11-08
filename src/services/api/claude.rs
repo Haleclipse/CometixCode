@@ -2827,27 +2827,22 @@ pub async fn query_model_streaming_items(
     let mut blocks: HashMap<usize, ActiveClaudeStreamBlock> = HashMap::new();
     let mut items = Vec::new();
 
+    use anthropic_sdk::resources::beta::messages::BetaMessageStreamEvent as Event;
     use futures::StreamExt;
     while let Some(event) = stream.next().await {
-        match serde_json::from_value(serde_json::to_value(&event?)?)? {
-            anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockStart {
+        match event? {
+            Event::ContentBlockStart {
                 content_block,
                 index,
             } => {
-                blocks.insert(
-                    index,
-                    ActiveClaudeStreamBlock::from_content_block(content_block),
-                );
+                blocks.insert(index, ActiveClaudeStreamBlock::started(content_block));
             }
-            anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockDelta {
-                delta,
-                index,
-            } => {
+            Event::ContentBlockDelta { delta, index } => {
                 if let Some(block) = blocks.get_mut(&index) {
                     block.push_delta(delta);
                 }
             }
-            anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockStop { index } => {
+            Event::ContentBlockStop { index } => {
                 if let Some(mut block) = blocks.remove(&index) {
                     block.normalize_api_content(
                         &[],
@@ -2866,17 +2861,12 @@ pub async fn query_model_streaming_items(
 }
 
 fn stream_item_for_delta(
-    delta: &anthropic_sdk::resources::messages::ContentBlockDelta,
+    delta: &anthropic_sdk::resources::beta::messages::BetaContentBlockDelta,
 ) -> Option<ClaudeStreamItem> {
+    use anthropic_sdk::resources::beta::messages::BetaContentBlockDelta as Delta;
     match delta {
-        anthropic_sdk::resources::messages::ContentBlockDelta::TextDelta { text }
-            if !text.is_empty() =>
-        {
-            Some(ClaudeStreamItem::Text(text.clone()))
-        }
-        anthropic_sdk::resources::messages::ContentBlockDelta::ThinkingDelta { thinking }
-            if !thinking.is_empty() =>
-        {
+        Delta::TextDelta { text } if !text.is_empty() => Some(ClaudeStreamItem::Text(text.clone())),
+        Delta::ThinkingDelta { thinking } if !thinking.is_empty() => {
             // Preview-only; signature arrives via SignatureDelta on the active
             // block and is attached at content_block_stop.
             Some(ClaudeStreamItem::Thinking {
@@ -2906,85 +2896,111 @@ enum ActiveClaudeStreamBlock {
         tool_use_id: String,
         content: JsonValue,
     },
+    /// A beta block CC keeps as it came (`claude.ts:2041-2048`, the
+    /// `default` arm) and the port has no assistant content for:
+    /// `compaction`, `mcp_tool_use`, the code-execution and fetch results.
+    /// CC yields it as an assistant of its own; leaving it out also moves
+    /// the `message_delta` write-back (stop reason, usage) to the assistant
+    /// before it, and a response of nothing else leaves no assistant at all.
+    Raw(JsonValue),
 }
 
 impl ActiveClaudeStreamBlock {
-    fn from_content_block(block: anthropic_sdk::resources::messages::ContentBlock) -> Self {
+    /// A whole block, as a non-streaming response carries it.
+    fn from_content_block(block: anthropic_sdk::resources::beta::messages::BetaContentBlock) -> Self {
+        use anthropic_sdk::resources::beta::messages::BetaContentBlock as Block;
         match block {
-            anthropic_sdk::resources::messages::ContentBlock::Text { text, .. } => Self::Text(text),
-            anthropic_sdk::resources::messages::ContentBlock::Thinking { .. } => {
-                // Maps to CC `services/api/claude.ts` content_block_start:
-                // reset thinking text and initialize signature so the field
-                // exists even if signature_delta never arrives.
-                Self::Thinking {
-                    thinking: String::new(),
-                    signature: String::new(),
-                }
-            }
-            anthropic_sdk::resources::messages::ContentBlock::RedactedThinking { data } => {
-                Self::RedactedThinking(data)
-            }
-            anthropic_sdk::resources::messages::ContentBlock::ToolUse { id, input, name } => {
-                Self::ToolUse {
-                    id,
-                    name,
-                    input_json: initial_tool_input_json(input),
-                    is_server: false,
-                }
-            }
-            anthropic_sdk::resources::messages::ContentBlock::ServerToolUse { id, input, name } => {
-                if name == "advisor" {
-                    // Maps to CC: `[AdvisorTool] Advisor tool called`
-                    crate::utils::debug::log_for_debugging("[AdvisorTool] Advisor tool called");
-                }
-                Self::ToolUse {
-                    id,
-                    name,
-                    input_json: initial_tool_input_json(input),
-                    is_server: true,
-                }
-            }
-            anthropic_sdk::resources::messages::ContentBlock::WebSearchToolResult {
+            Block::Text { text, .. } => Self::Text(text),
+            Block::Thinking {
+                thinking,
+                signature,
+            } => Self::Thinking {
+                thinking,
+                signature,
+            },
+            Block::RedactedThinking { data } => Self::RedactedThinking(data),
+            Block::ToolUse {
+                id, input, name, ..
+            } => Self::ToolUse {
+                id,
+                name,
+                input_json: initial_tool_input_json(input),
+                is_server: false,
+            },
+            Block::ServerToolUse {
+                id, input, name, ..
+            } => Self::ToolUse {
+                id,
+                name: serde_json::to_value(name)
+                    .ok()
+                    .and_then(|name| name.as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                input_json: initial_tool_input_json(
+                    serde_json::to_value(input).unwrap_or(JsonValue::Null),
+                ),
+                is_server: true,
+            },
+            Block::WebSearchToolResult {
                 content,
                 tool_use_id,
             } => Self::WebSearchToolResult {
                 tool_use_id,
                 content: serde_json::to_value(content).unwrap_or(JsonValue::Null),
             },
+            other => Self::Raw(serde_json::to_value(other).unwrap_or(JsonValue::Null)),
         }
     }
 
-    fn push_delta(&mut self, delta: anthropic_sdk::resources::messages::ContentBlockDelta) {
+    /// Maps to CC `claude.ts:1995-2049` `content_block_start`: the fields
+    /// the deltas fill start empty — text (the SDK can repeat start text in
+    /// a delta), thinking and its signature, a tool's input.
+    fn started(block: anthropic_sdk::resources::beta::messages::BetaContentBlock) -> Self {
+        match Self::from_content_block(block) {
+            Self::Text(_) => Self::Text(String::new()),
+            Self::Thinking { .. } => Self::Thinking {
+                thinking: String::new(),
+                signature: String::new(),
+            },
+            Self::ToolUse {
+                id,
+                name,
+                is_server,
+                ..
+            } => {
+                // Unreachable until the SDK's `BetaServerToolName` takes
+                // `advisor`: the stream fails to parse such a block first.
+                if is_server && name == "advisor" {
+                    // Maps to CC: `[AdvisorTool] Advisor tool called`
+                    crate::utils::debug::log_for_debugging("[AdvisorTool] Advisor tool called");
+                }
+                Self::ToolUse {
+                    id,
+                    name,
+                    input_json: String::new(),
+                    is_server,
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Maps to CC `claude.ts:2050-2163` `content_block_delta`. A citations
+    /// delta is CC's TODO and a compaction delta has no arm there: both
+    /// change nothing.
+    fn push_delta(&mut self, delta: anthropic_sdk::resources::beta::messages::BetaContentBlockDelta) {
+        use anthropic_sdk::resources::beta::messages::BetaContentBlockDelta as Delta;
         match (self, delta) {
-            (
-                Self::Text(text),
-                anthropic_sdk::resources::messages::ContentBlockDelta::TextDelta { text: delta },
-            ) => {
+            (Self::Text(text), Delta::TextDelta { text: delta }) => {
                 text.push_str(&delta);
             }
-            (
-                Self::Thinking { thinking, .. },
-                anthropic_sdk::resources::messages::ContentBlockDelta::ThinkingDelta {
-                    thinking: delta,
-                },
-            ) => {
+            (Self::Thinking { thinking, .. }, Delta::ThinkingDelta { thinking: delta }) => {
                 thinking.push_str(&delta);
             }
-            (
-                Self::Thinking { signature, .. },
-                anthropic_sdk::resources::messages::ContentBlockDelta::SignatureDelta {
-                    signature: delta,
-                },
-            ) => {
+            (Self::Thinking { signature, .. }, Delta::SignatureDelta { signature: delta }) => {
                 // Maps to CC: `contentBlock.signature = delta.signature`
                 *signature = delta;
             }
-            (
-                Self::ToolUse { input_json, .. },
-                anthropic_sdk::resources::messages::ContentBlockDelta::InputJsonDelta {
-                    partial_json,
-                },
-            ) => {
+            (Self::ToolUse { input_json, .. }, Delta::InputJsonDelta { partial_json }) => {
                 input_json.push_str(&partial_json);
             }
             _ => {}
@@ -3046,6 +3062,15 @@ impl ActiveClaudeStreamBlock {
                 tool_use_id,
                 content,
             }),
+            Self::Raw(block) => {
+                // CC yields it as the assistant's content; without a carrier
+                // the port leaves it out rather than fail the response.
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Dropping {} content block: no assistant content carries it",
+                    block["type"].as_str().unwrap_or("unknown")
+                ));
+                None
+            }
             _ => None,
         }
     }
@@ -4027,26 +4052,17 @@ fn stream_idle_timeout_ms() -> u64 {
 const STREAM_STALL_THRESHOLD_MS: u64 = 30_000;
 
 fn stream_event_type_label(
-    event: &anthropic_sdk::resources::messages::MessageStreamEvent,
+    event: &anthropic_sdk::resources::beta::messages::BetaMessageStreamEvent,
 ) -> &'static str {
+    use anthropic_sdk::resources::beta::messages::BetaMessageStreamEvent as Event;
     match event {
-        anthropic_sdk::resources::messages::MessageStreamEvent::MessageStart { .. } => {
-            "message_start"
-        }
-        anthropic_sdk::resources::messages::MessageStreamEvent::MessageDelta { .. } => {
-            "message_delta"
-        }
-        anthropic_sdk::resources::messages::MessageStreamEvent::MessageStop => "message_stop",
-        anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockStart { .. } => {
-            "content_block_start"
-        }
-        anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockDelta { .. } => {
-            "content_block_delta"
-        }
-        anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockStop { .. } => {
-            "content_block_stop"
-        }
-        anthropic_sdk::resources::messages::MessageStreamEvent::Ping => "ping",
+        Event::MessageStart { .. } => "message_start",
+        Event::MessageDelta { .. } => "message_delta",
+        Event::MessageStop => "message_stop",
+        Event::ContentBlockStart { .. } => "content_block_start",
+        Event::ContentBlockDelta { .. } => "content_block_delta",
+        Event::ContentBlockStop { .. } => "content_block_stop",
+        Event::Ping => "ping",
     }
 }
 
@@ -4120,6 +4136,7 @@ async fn drain_sdk_message_stream_to_channel(
     // is insufficient once the body stream is open).
     let abort_signal = options.abort_signal.clone();
 
+    use anthropic_sdk::resources::beta::messages::{BetaMessageStreamEvent as Event, BetaStopReason};
     use futures::StreamExt;
     loop {
         // Maps to CC `signal.aborted` checks around the stream consumer.
@@ -4207,26 +4224,28 @@ async fn drain_sdk_message_stream_to_channel(
         let Some(event) = event else {
             break;
         };
-        // `beta_event` is CC's raw `part`: the typed conversion below drops the
-        // beta usage fields (`speed`, `iterations`) that pricing reads.
-        let (event, beta_event): (anthropic_sdk::resources::messages::MessageStreamEvent, _) =
-            match event {
-                Ok(event) => {
-                    let beta_event = serde_json::to_value(&event)?;
-                    (serde::Deserialize::deserialize(&beta_event)?, beta_event)
-                }
-                Err(error) => {
-                    super::api_trace::emit_current(
-                        "request_failed",
-                        serde_json::json!({
-                            "reason": "stream_error",
-                            "error": error.to_string(),
-                            "event_count": stream_event_count,
-                        }),
-                    );
-                    return Err(error.into());
-                }
-            };
+        // The event stays the beta `part` CC's loop reads (`claude.ts:1979`):
+        // narrowing it to the non-beta type failed on every beta-only value,
+        // a stop reason such as `model_context_window_exceeded` included.
+        // `beta_event` is its JSON, for the usage fields (`speed`,
+        // `iterations`) pricing reads and for the yielded stream event.
+        let (event, beta_event) = match event {
+            Ok(event) => {
+                let beta_event = serde_json::to_value(&event)?;
+                (event, beta_event)
+            }
+            Err(error) => {
+                super::api_trace::emit_current(
+                    "request_failed",
+                    serde_json::json!({
+                        "reason": "stream_error",
+                        "error": error.to_string(),
+                        "event_count": stream_event_count,
+                    }),
+                );
+                return Err(error.into());
+            }
+        };
         stream_event_count += 1;
         let event_label = stream_event_type_label(&event);
         if stream_event_types.len() < 64 {
@@ -4264,7 +4283,7 @@ async fn drain_sdk_message_stream_to_channel(
         // CC `claude.ts:1982`, `:2302`: `ttftMs = Date.now() - start` from the
         // attempt's start at `message_start`, the one event that carries it.
         let ttft_ms = match &event {
-            anthropic_sdk::resources::messages::MessageStreamEvent::MessageStart { .. } => {
+            Event::MessageStart { .. } => {
                 let ms = attempt_start.elapsed().as_millis() as u64;
                 locals.ttft_ms = ms;
                 first_ttft_ms = Some(ms);
@@ -4272,15 +4291,11 @@ async fn drain_sdk_message_stream_to_channel(
             }
             _ => None,
         };
-        // CC yields the part itself (`claude.ts:2299-2303`), with nothing
-        // added to it; the response header's request id goes on each
-        // assistant (`:2201`).
-        let raw_event = serde_json::to_value(&event).unwrap_or_else(|_| serde_json::Value::Null);
         // CC `claude.ts:1983`, `:2213-2256`: the attempt's usage takes each
         // `message_start` and `message_delta`, and a `message_delta` is priced
         // and added to the session before the event is yielded.
         match &event {
-            anthropic_sdk::resources::messages::MessageStreamEvent::MessageStart { message } => {
+            Event::MessageStart { message } => {
                 locals.partial_message_model = Some(message.model.clone());
                 locals.usage = update_usage(
                     &locals.usage,
@@ -4289,7 +4304,7 @@ async fn drain_sdk_message_stream_to_channel(
                         .and_then(JsonValue::as_object),
                 );
             }
-            anthropic_sdk::resources::messages::MessageStreamEvent::MessageDelta { .. } => {
+            Event::MessageDelta { .. } => {
                 locals.usage = update_usage(
                     &locals.usage,
                     beta_event.get("usage").and_then(JsonValue::as_object),
@@ -4313,29 +4328,45 @@ async fn drain_sdk_message_stream_to_channel(
         // precedes its `content_block_stop` event.
         'handled: {
             match event {
-                anthropic_sdk::resources::messages::MessageStreamEvent::MessageStart {
-                    message,
-                } => {
+                Event::MessageStart { message } => {
+                    let message = *message;
                     response_api_message_id = Some(message.id.clone());
                     response_model = Some(message.model);
                     usage = Some(sdk_usage_to_token_usage(&message.usage));
                 }
-                anthropic_sdk::resources::messages::MessageStreamEvent::MessageDelta {
+                Event::MessageDelta {
                     delta,
                     usage: delta_usage,
+                    ..
                 } => {
                     let raw_stop_reason = delta.stop_reason.clone();
-                    if let Some(reason) = sdk_stop_reason_to_message_stop_reason(delta.stop_reason)
-                    {
-                        stop_reason = Some(reason);
-                    }
-                    if matches!(
-                        raw_stop_reason,
-                        Some(anthropic_sdk::resources::messages::StopReason::MaxTokens)
-                    ) {
-                        deferred_api_error = Some(max_output_tokens_system_api_error_message(
-                            max_output_tokens,
-                        ));
+                    // CC `claude.ts:2242`: `stopReason = part.delta.stop_reason`,
+                    // a null included.
+                    stop_reason = sdk_stop_reason_to_message_stop_reason(delta.stop_reason);
+                    match raw_stop_reason {
+                        Some(BetaStopReason::MaxTokens) => {
+                            crate::services::analytics::log_event(
+                                "tengu_max_tokens_reached",
+                                serde_json::json!({"max_tokens": max_output_tokens}),
+                            );
+                            deferred_api_error = Some(max_output_tokens_system_api_error_message(
+                                max_output_tokens,
+                            ));
+                        }
+                        // CC `claude.ts:2279-2292`: the same recovery as
+                        // `max_tokens` — the response was cut off.
+                        Some(BetaStopReason::ModelContextWindowExceeded) => {
+                            crate::services::analytics::log_event(
+                                "tengu_context_window_exceeded",
+                                serde_json::json!({
+                                    "max_tokens": max_output_tokens,
+                                    "output_tokens": locals.usage.output_tokens,
+                                }),
+                            );
+                            deferred_api_error =
+                                Some(context_window_exceeded_system_api_error_message());
+                        }
+                        _ => {}
                     }
                     usage = Some(merge_sdk_delta_usage(usage, &delta_usage));
                     if tx
@@ -4349,19 +4380,13 @@ async fn drain_sdk_message_stream_to_channel(
                         return Ok(false);
                     }
                 }
-                anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockStart {
+                Event::ContentBlockStart {
                     content_block,
                     index,
                 } => {
-                    blocks.insert(
-                        index,
-                        ActiveClaudeStreamBlock::from_content_block(content_block),
-                    );
+                    blocks.insert(index, ActiveClaudeStreamBlock::started(content_block));
                 }
-                anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockDelta {
-                    delta,
-                    index,
-                } => {
+                Event::ContentBlockDelta { delta, index } => {
                     let delta_item = stream_item_for_delta(&delta);
                     if let Some(block) = blocks.get_mut(&index) {
                         block.push_delta(delta);
@@ -4372,9 +4397,7 @@ async fn drain_sdk_message_stream_to_channel(
                         }
                     }
                 }
-                anthropic_sdk::resources::messages::MessageStreamEvent::ContentBlockStop {
-                    index,
-                } => {
+                Event::ContentBlockStop { index } => {
                     if let Some(mut block) = blocks.remove(&index) {
                         // CC pushes one of `newMessages` per stopped block.
                         new_messages_len += 1;
@@ -4398,9 +4421,8 @@ async fn drain_sdk_message_stream_to_channel(
                             content_block_count += 1;
                             // CC `:2201` `requestId: streamRequestId ??
                             // undefined`: the response header's id. The
-                            // SDK's `Message.request_id` is never filled on
-                            // a stream (`_request_id` is skipped on the
-                            // beta-to-typed round trip).
+                            // `message_start` message's `_request_id` is
+                            // not on the wire, so never filled on a stream.
                             let assistant = assistant_message_for_completed_block(
                                 assistant_content,
                                 response_model.clone(),
@@ -4429,9 +4451,12 @@ async fn drain_sdk_message_stream_to_channel(
                 _ => {}
             }
         }
+        // CC yields the part itself (`claude.ts:2299-2303`), with nothing
+        // added to it; the response header's request id goes on each
+        // assistant (`:2201`).
         if tx
             .send(QueryModelStreamItem::Stream(StreamEvent::ApiEvent {
-                event: raw_event,
+                event: beta_event,
                 ttft_ms,
             }))
             .await
@@ -4602,6 +4627,20 @@ fn max_output_tokens_system_api_error_message(max_output_tokens: i64) -> SystemA
     }
 }
 
+/// Maps to: CC `claude.ts:2279-2292` — the `max_output_tokens` error of a
+/// response the model's context window cut off.
+fn context_window_exceeded_system_api_error_message() -> SystemApiErrorMessage {
+    SystemApiErrorMessage {
+        content: format!(
+            "{}: The model has reached its context window limit.",
+            crate::services::api::errors::API_ERROR_MESSAGE_PREFIX,
+        ),
+        api_error: "max_output_tokens".to_string(),
+        error: "max_output_tokens".to_string(),
+        error_details: None,
+    }
+}
+
 fn refusal_system_api_error_message(model: &str) -> Option<SystemApiErrorMessage> {
     let api_message = crate::services::api::errors::get_error_message_if_refusal(
         Some(crate::services::api::errors::ApiStopReason::Refusal),
@@ -4625,32 +4664,24 @@ fn refusal_system_api_error_message(model: &str) -> Option<SystemApiErrorMessage
 }
 
 fn sdk_stop_reason_to_message_stop_reason(
-    stop_reason: Option<anthropic_sdk::resources::messages::StopReason>,
+    stop_reason: Option<anthropic_sdk::resources::beta::messages::BetaStopReason>,
 ) -> Option<crate::types::message::StopReason> {
+    use crate::types::message::StopReason;
+    use anthropic_sdk::resources::beta::messages::BetaStopReason;
     stop_reason.map(|reason| match reason {
-        anthropic_sdk::resources::messages::StopReason::EndTurn => {
-            crate::types::message::StopReason::EndTurn
-        }
-        anthropic_sdk::resources::messages::StopReason::ToolUse => {
-            crate::types::message::StopReason::ToolUse
-        }
-        anthropic_sdk::resources::messages::StopReason::MaxTokens => {
-            crate::types::message::StopReason::MaxTokens
-        }
-        anthropic_sdk::resources::messages::StopReason::StopSequence => {
-            crate::types::message::StopReason::StopSequence
-        }
-        anthropic_sdk::resources::messages::StopReason::PauseTurn => {
-            crate::types::message::StopReason::PauseTurn
-        }
-        anthropic_sdk::resources::messages::StopReason::Refusal => {
-            crate::types::message::StopReason::Refusal
-        }
+        BetaStopReason::EndTurn => StopReason::EndTurn,
+        BetaStopReason::ToolUse => StopReason::ToolUse,
+        BetaStopReason::MaxTokens => StopReason::MaxTokens,
+        BetaStopReason::StopSequence => StopReason::StopSequence,
+        BetaStopReason::PauseTurn => StopReason::PauseTurn,
+        BetaStopReason::Compaction => StopReason::Compaction,
+        BetaStopReason::Refusal => StopReason::Refusal,
+        BetaStopReason::ModelContextWindowExceeded => StopReason::ModelContextWindowExceeded,
     })
 }
 
 fn sdk_usage_to_token_usage(
-    usage: &anthropic_sdk::resources::messages::Usage,
+    usage: &anthropic_sdk::resources::beta::messages::BetaUsage,
 ) -> crate::types::message::TokenUsage {
     crate::types::message::TokenUsage {
         input_tokens: nonnegative_i64_to_u64(usage.input_tokens),
@@ -4671,7 +4702,7 @@ fn sdk_usage_to_token_usage(
 
 fn merge_sdk_delta_usage(
     current: Option<crate::types::message::TokenUsage>,
-    delta: &anthropic_sdk::resources::messages::MessageDeltaUsage,
+    delta: &anthropic_sdk::resources::beta::messages::BetaMessageDeltaUsage,
 ) -> crate::types::message::TokenUsage {
     let current = current.unwrap_or_default();
     crate::types::message::TokenUsage {
@@ -4896,8 +4927,9 @@ fn sdk_message_response_to_assistant_message(
                 .into();
     }
     let cache_deleted_input_tokens = value.get("usage").and_then(sdk_cache_deleted_input_tokens);
-    let message: anthropic_sdk::resources::messages::Message = serde_json::from_value(value)
-        .map_err(|error| {
+    // The beta message `executeNonStreamingRequest` returns (`claude.ts:841`).
+    let message: anthropic_sdk::resources::beta::messages::BetaMessage =
+        serde_json::from_value(value).map_err(|error| {
             anyhow::anyhow!("failed to parse non-streaming fallback response: {error}")
         })?;
     let identity = crate::types::message::AssistantMessageIdentity::new(
@@ -8867,32 +8899,28 @@ mod tests {
 
     #[test]
     fn streaming_usage_and_stop_reason_helpers_preserve_sdk_metadata() {
-        let usage = anthropic_sdk::resources::messages::Usage {
-            cache_creation: None,
-            cache_creation_input_tokens: Some(12),
-            cache_read_input_tokens: Some(34),
-            inference_geo: None,
-            input_tokens: 100,
-            output_tokens: 0,
-            server_tool_use: None,
-            service_tier: None,
-        };
+        use anthropic_sdk::resources::beta::messages::BetaStopReason;
+        let usage: anthropic_sdk::resources::beta::messages::BetaUsage =
+            serde_json::from_value(serde_json::json!({
+                "cache_creation_input_tokens": 12,
+                "cache_read_input_tokens": 34,
+                "input_tokens": 100,
+                "output_tokens": 0
+            }))
+            .unwrap();
         let initial = sdk_usage_to_token_usage(&usage);
         assert_eq!(initial.input_tokens, 100);
         assert_eq!(initial.cache_creation_input_tokens, 12);
         assert_eq!(initial.cache_read_input_tokens, 34);
         assert_eq!(initial.cache_deleted_input_tokens, 0);
 
-        let merged = merge_sdk_delta_usage(
-            Some(initial),
-            &anthropic_sdk::resources::messages::MessageDeltaUsage {
-                cache_creation_input_tokens: None,
-                cache_read_input_tokens: Some(55),
-                input_tokens: None,
-                output_tokens: 77,
-                server_tool_use: None,
-            },
-        );
+        let delta: anthropic_sdk::resources::beta::messages::BetaMessageDeltaUsage =
+            serde_json::from_value(serde_json::json!({
+                "cache_read_input_tokens": 55,
+                "output_tokens": 77
+            }))
+            .unwrap();
+        let merged = merge_sdk_delta_usage(Some(initial), &delta);
         assert_eq!(merged.input_tokens, 100);
         assert_eq!(merged.output_tokens, 77);
         assert_eq!(merged.cache_creation_input_tokens, 12);
@@ -8906,24 +8934,35 @@ mod tests {
             Some(64)
         );
 
-        assert_eq!(
-            sdk_stop_reason_to_message_stop_reason(Some(
-                anthropic_sdk::resources::messages::StopReason::ToolUse
-            )),
-            Some(crate::types::message::StopReason::ToolUse)
-        );
-        assert_eq!(
-            sdk_stop_reason_to_message_stop_reason(Some(
-                anthropic_sdk::resources::messages::StopReason::PauseTurn
-            )),
-            Some(crate::types::message::StopReason::PauseTurn)
-        );
-        assert_eq!(
-            sdk_stop_reason_to_message_stop_reason(Some(
-                anthropic_sdk::resources::messages::StopReason::Refusal
-            )),
-            Some(crate::types::message::StopReason::Refusal)
-        );
+        // Every beta stop reason has its own value, the beta-only ones too.
+        for (reason, expected) in [
+            (
+                BetaStopReason::ToolUse,
+                crate::types::message::StopReason::ToolUse,
+            ),
+            (
+                BetaStopReason::PauseTurn,
+                crate::types::message::StopReason::PauseTurn,
+            ),
+            (
+                BetaStopReason::Refusal,
+                crate::types::message::StopReason::Refusal,
+            ),
+            (
+                BetaStopReason::Compaction,
+                crate::types::message::StopReason::Compaction,
+            ),
+            (
+                BetaStopReason::ModelContextWindowExceeded,
+                crate::types::message::StopReason::ModelContextWindowExceeded,
+            ),
+        ] {
+            let expected_json = serde_json::to_value(&reason).unwrap();
+            let mapped = sdk_stop_reason_to_message_stop_reason(Some(reason)).unwrap();
+            assert_eq!(mapped, expected);
+            // The transcript writes the API's string back.
+            assert_eq!(serde_json::to_value(&mapped).unwrap(), expected_json);
+        }
     }
 
     // -- verify_api_key stub --
@@ -9603,6 +9642,9 @@ mod tests {
         ContextOverflow,
         /// [`Self::Message`] stopping on `max_tokens`.
         MaxTokensMessage,
+        /// [`Self::Message`] stopping on the beta-only
+        /// `model_context_window_exceeded`.
+        ContextWindowExceededMessage,
         /// [`Self::Message`] stopping on `refusal`; the response reports
         /// model `claude-sonnet-4-20250514`.
         RefusalMessage,
@@ -9763,11 +9805,15 @@ mod tests {
                         }
                         StubReply::Message
                         | StubReply::MaxTokensMessage
+                        | StubReply::ContextWindowExceededMessage
                         | StubReply::RefusalMessage
                         | StubReply::FastMessage
                         | StubReply::RejectedMessage => {
                             let stop_reason = match reply {
                                 StubReply::MaxTokensMessage => "max_tokens",
+                                StubReply::ContextWindowExceededMessage => {
+                                    "model_context_window_exceeded"
+                                }
                                 StubReply::RefusalMessage => "refusal",
                                 _ => "end_turn",
                             };
@@ -10049,6 +10095,41 @@ mod tests {
             "API Error: Claude's response exceeded the 4000 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable."
         );
         assert_eq!(errors[0].api_error, "max_output_tokens");
+        // CC `:2266-2269`.
+        assert_eq!(
+            queued_events_named("tengu_max_tokens_reached"),
+            [serde_json::json!({"max_tokens": 4000})]
+        );
+    }
+
+    /// CC `claude.ts:2279-2292`: a response the context window cut off
+    /// yields the `max_output_tokens` error that `max_tokens` recovery reads,
+    /// and logs the attempt's limit and the output so far (the
+    /// `message_delta` usage, merged first).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_context_window_cut_yields_the_max_output_tokens_error_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let errors = stub_system_errors(
+            vec![StubReply::ContextOverflow, StubReply::ContextWindowExceededMessage],
+            "claude-sonnet-4-20250514",
+        )
+        .await;
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            errors[0].content,
+            "API Error: The model has reached its context window limit."
+        );
+        assert_eq!(errors[0].api_error, "max_output_tokens");
+        assert_eq!(errors[0].error, "max_output_tokens");
+        assert_eq!(errors[0].error_details, None);
+        assert_eq!(
+            queued_events_named("tengu_context_window_exceeded"),
+            [serde_json::json!({"max_tokens": 4000, "output_tokens": 1})]
+        );
+        assert!(queued_events_named("tengu_max_tokens_reached").is_empty());
     }
 
     /// CC `claude.ts:2258-2261` hands `getErrorMessageIfRefusal` the
@@ -10876,6 +10957,107 @@ mod tests {
             }
             other => panic!("expected SystemApiError(ApiError), got {other:?}"),
         }
+    }
+
+    /// The fallback response is the beta message (`claude.ts:841`): a
+    /// beta-only stop reason or block parses, where the non-beta type failed
+    /// the whole fallback, and a whole thinking block keeps its text and
+    /// signature.
+    #[test]
+    fn non_streaming_fallback_reads_the_beta_message_like_official() {
+        let response = serde_json::json!({
+            "id": "msg_beta",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-fallback",
+            "content": [
+                { "type": "thinking", "thinking": "weighing", "signature": "sig_w" },
+                { "type": "compaction", "content": "earlier turns" },
+                { "type": "text", "text": "cut" }
+            ],
+            "stop_reason": "model_context_window_exceeded",
+            "stop_sequence": null,
+            "usage": { "input_tokens": 10, "output_tokens": 20 }
+        });
+
+        let assistant =
+            sdk_message_response_to_assistant_message(response, &[], None, None).unwrap();
+
+        assert_eq!(
+            assistant.stop_reason,
+            Some(crate::types::message::StopReason::ModelContextWindowExceeded)
+        );
+        assert_eq!(
+            assistant
+                .content
+                .iter()
+                .filter(|block| {
+                    !matches!(block, crate::types::message::AssistantContent::MessageIdentity(_))
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![
+                crate::types::message::AssistantContent::Thinking {
+                    text: "weighing".to_string(),
+                    signature: "sig_w".to_string(),
+                },
+                crate::types::message::AssistantContent::Text("cut".to_string()),
+            ]
+        );
+    }
+
+    /// CC `claude.ts:1995-2049`: a started block's streamed fields begin
+    /// empty, whatever `content_block_start` carried.
+    #[test]
+    fn a_started_block_begins_empty_like_official() {
+        let block = |value| serde_json::from_value(value).unwrap();
+        assert!(matches!(
+            ActiveClaudeStreamBlock::started(block(serde_json::json!(
+                {"type": "text", "text": "repeated in a delta"}
+            ))),
+            ActiveClaudeStreamBlock::Text(text) if text.is_empty()
+        ));
+        assert!(matches!(
+            ActiveClaudeStreamBlock::started(block(serde_json::json!(
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "a"}}
+            ))),
+            ActiveClaudeStreamBlock::ToolUse { input_json, .. } if input_json.is_empty()
+        ));
+        assert!(matches!(
+            ActiveClaudeStreamBlock::started(block(serde_json::json!(
+                {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"}}
+            ))),
+            ActiveClaudeStreamBlock::ToolUse { name, input_json, is_server: true, .. }
+                if name == "web_search" && input_json.is_empty()
+        ));
+        assert!(matches!(
+            ActiveClaudeStreamBlock::started(block(serde_json::json!(
+                {"type": "thinking", "thinking": "x", "signature": "y"}
+            ))),
+            ActiveClaudeStreamBlock::Thinking { thinking, signature }
+                if thinking.is_empty() && signature.is_empty()
+        ));
+        // The `default` arm keeps the block as it came.
+        assert!(matches!(
+            ActiveClaudeStreamBlock::started(block(serde_json::json!(
+                {"type": "redacted_thinking", "data": "opaque"}
+            ))),
+            ActiveClaudeStreamBlock::RedactedThinking(data) if data == "opaque"
+        ));
+        assert!(matches!(
+            ActiveClaudeStreamBlock::started(block(serde_json::json!(
+                {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}
+            ))),
+            ActiveClaudeStreamBlock::WebSearchToolResult { tool_use_id, content }
+                if tool_use_id == "srvtoolu_1" && content == serde_json::json!([])
+        ));
+        // A beta block with no assistant content stays as it came and is
+        // left out of the response, which goes on.
+        let raw = ActiveClaudeStreamBlock::started(block(serde_json::json!(
+            {"type": "container_upload", "file_id": "file_1"}
+        )));
+        assert!(matches!(&raw, ActiveClaudeStreamBlock::Raw(value) if value["file_id"] == "file_1"));
+        assert!(raw.into_item().is_none());
     }
 
     #[test]

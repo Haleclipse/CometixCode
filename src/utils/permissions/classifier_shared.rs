@@ -1,7 +1,7 @@
 //! Maps to: CC `utils/permissions/classifierShared.ts`.
-//! The source operates on SDK response blocks; local conversation messages do
-//! not need a second classifier parser.
-use anthropic_sdk::resources::messages::ContentBlock;
+//! The source operates on SDK response blocks (`BetaContentBlock`, `:9`); local
+//! conversation messages do not need a second classifier parser.
+use anthropic_sdk::resources::beta::messages::BetaContentBlock as ContentBlock;
 use serde::de::DeserializeOwned;
 
 /// Maps to: CC `classifierShared.ts:15-24` `extractToolUseBlock`.

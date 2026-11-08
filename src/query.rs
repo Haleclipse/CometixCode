@@ -2702,16 +2702,15 @@ where
                 ));
             }
 
-            // Maps to CC `query.ts` `isWithheldMaxOutputTokens(...)` recovery
-            // branch before stop hooks. A `max_tokens` response or withheld
-            // `apiError === 'max_output_tokens'` is not final work: ask the
-            // model to resume directly, preserving the assistant output in
-            // typed history and continuing the same query loop.
-            let saw_max_output_tokens = assistant_messages
-                .last()
-                .and_then(|message| message.stop_reason.as_ref())
-                == Some(&crate::types::message::StopReason::MaxTokens)
-                || is_withheld_max_output_tokens(&withheld_api_error);
+            // Maps to CC `query.ts:1188` `isWithheldMaxOutputTokens(...)`
+            // recovery branch before stop hooks. Only the withheld
+            // `apiError === 'max_output_tokens'` error counts (`:175-179`),
+            // which the stream yields for `max_tokens` and a context-window
+            // cut; a non-streaming fallback stopping on `max_tokens` yields
+            // none, so it is final there. The recovery asks the model to
+            // resume directly, keeping the assistant output in typed history
+            // and continuing the same query loop.
+            let saw_max_output_tokens = is_withheld_max_output_tokens(&withheld_api_error);
             if saw_max_output_tokens {
                 if should_escalate_max_output_tokens(max_output_tokens_override) {
                     // Maps to CC `query.ts` `tengu_otk_slot_v1` branch: retry
@@ -12540,6 +12539,7 @@ mod tests {
                             crate::types::message::StopReason::EndTurn,
                         )
                     };
+                    let cut = stop_reason == crate::types::message::StopReason::MaxTokens;
                     tx.send(
                         crate::services::api::claude::QueryModelStreamItem::Assistant(
                             crate::types::message::AssistantMessage {
@@ -12554,6 +12554,22 @@ mod tests {
                     )
                     .await
                     .ok();
+                    // CC `claude.ts:2266-2277`: the stream follows a
+                    // `max_tokens` stop with the error recovery reads.
+                    if cut {
+                        tx.send(
+                            crate::services::api::claude::QueryModelStreamItem::SystemError(
+                                crate::types::message::SystemApiErrorMessage {
+                                    content: "API Error: cut".to_string(),
+                                    api_error: "max_output_tokens".to_string(),
+                                    error: "max_output_tokens".to_string(),
+                                    error_details: None,
+                                },
+                            ),
+                        )
+                        .await
+                        .ok();
+                    }
                     Ok(rx)
                 })
             }
@@ -12633,6 +12649,81 @@ mod tests {
             recovery_events, 0,
             "the max_output_tokens recovery message must not cross the actor boundary"
         );
+    }
+
+    /// CC `query.ts:175-179`, `:1188`: recovery reads the withheld
+    /// `max_output_tokens` error, not the stop reason. A non-streaming
+    /// fallback stopping on `max_tokens` yields no such error, so its answer
+    /// is final.
+    #[test]
+    fn a_max_tokens_stop_without_its_error_is_final_like_official() {
+        #[derive(Clone, Debug)]
+        struct FallbackMaxTokensDeps {
+            attempts: std::sync::Arc<std::sync::Mutex<u32>>,
+        }
+
+        impl crate::query::deps::QueryDeps for FallbackMaxTokensDeps {
+            fn call_model(
+                &self,
+                _request: crate::query::deps::CallModelRequest,
+            ) -> crate::query::deps::CallModelStreamFuture {
+                *self.attempts.lock().unwrap() += 1;
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(4);
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            crate::types::message::AssistantMessage {
+                                uuid: uuid::Uuid::new_v4().to_string(),
+                                timestamp: chrono::Utc::now(),
+                                content: vec![crate::types::message::AssistantContent::Text(
+                                    "partial".to_string(),
+                                )],
+                                model: None,
+                                stop_reason: Some(crate::types::message::StopReason::MaxTokens),
+                                usage: None,
+                            },
+                        ),
+                    )
+                    .await
+                    .ok();
+                    Ok(rx)
+                })
+            }
+        }
+
+        let params = QueryParams {
+            turn_id: "turn-fallback-max-tokens".to_string(),
+            input: "long answer".to_string(),
+            messages: vec![RenderableMessage::user("u1", "long answer")],
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: std::collections::BTreeMap::new(),
+            system_context: std::collections::BTreeMap::new(),
+            query_source: QuerySource::Prompt,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            tool_use_context: crate::tool::ToolUseContext::default(),
+        };
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_query_actor(
+                params,
+                FallbackMaxTokensDeps {
+                    attempts: attempts.clone(),
+                },
+                event_tx,
+                command_rx,
+            ));
+
+        assert_eq!(terminal.reason, "completed");
+        assert_eq!(*attempts.lock().unwrap(), 1);
     }
 
     #[test]

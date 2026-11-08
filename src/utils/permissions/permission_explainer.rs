@@ -280,10 +280,10 @@ pub async fn generate_permission_explanation(
     };
 
     // Extract structured data from tool use block (CC response.content.find tool_use).
-    // side_query returns anthropic_sdk Message.
-    use anthropic_sdk::resources::messages::ContentBlock;
+    // side_query returns the SDK's BetaMessage, as CC's does.
+    use anthropic_sdk::resources::beta::messages::BetaContentBlock;
     let tool_input = response.content.iter().find_map(|block| match block {
-        ContentBlock::ToolUse { name, input, .. } if name == "explain_command" => {
+        BetaContentBlock::ToolUse { name, input, .. } if name == "explain_command" => {
             Some(input.clone())
         }
         _ => None,

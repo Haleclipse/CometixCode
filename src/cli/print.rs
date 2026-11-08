@@ -3659,10 +3659,14 @@ mod tests {
         /// A streamed reply of one text block.
         Text(String),
         /// A streamed reply of these content blocks, each a `text` block
-        /// (`{"type":"text","text":…}`) or a `tool_use` block (`{"type":
-        /// "tool_use","id":…,"name":…,"input":…}`); it stops with `tool_use`
-        /// when it has one.
+        /// (`{"type":"text","text":…}`), a `tool_use` block (`{"type":
+        /// "tool_use","id":…,"name":…,"input":…}`) or a block that comes
+        /// whole at its `content_block_start` with no delta after (such as
+        /// `compaction`); a `thinking` block sent so would start empty and
+        /// stay so. It stops with `tool_use` when it has one.
         Blocks(Vec<serde_json::Value>),
+        /// [`Self::Blocks`] stopping with this `stop_reason`.
+        Stopped(Vec<serde_json::Value>, &'static str),
         /// An API error with this status and `retry-after: 0`, so a
         /// retryable status is retried at once.
         Status(u16),
@@ -3687,8 +3691,9 @@ mod tests {
     }
 
     /// The SSE body of a streamed reply made of `blocks`: 10 input tokens at
-    /// `message_start`, 2 output tokens at `message_delta`.
-    fn streamed_reply(blocks: &[serde_json::Value]) -> String {
+    /// `message_start`, 2 output tokens at `message_delta`, which carries
+    /// `stop_reason` (by default `tool_use` with a tool call, else `end_turn`).
+    fn streamed_reply(blocks: &[serde_json::Value], stop_reason: Option<&str>) -> String {
         let mut events = vec![
             serde_json::json!({"type":"message_start","message":{"id":scripted_message_id("msg_record"),"type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
         ];
@@ -3696,17 +3701,21 @@ mod tests {
             if block["type"] == "tool_use" {
                 events.push(serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":block["id"],"name":block["name"],"input":{}}}));
                 events.push(serde_json::json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":block["input"].to_string()}}));
-            } else {
+            } else if block["type"] == "text" {
                 events.push(serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}));
                 events.push(serde_json::json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":block["text"]}}));
+            } else {
+                events.push(serde_json::json!({"type":"content_block_start","index":index,"content_block":block}));
             }
             events.push(serde_json::json!({"type":"content_block_stop","index":index}));
         }
-        let stop_reason = if blocks.iter().any(|block| block["type"] == "tool_use") {
-            "tool_use"
-        } else {
-            "end_turn"
-        };
+        let stop_reason = stop_reason.unwrap_or(
+            if blocks.iter().any(|block| block["type"] == "tool_use") {
+                "tool_use"
+            } else {
+                "end_turn"
+            },
+        );
         events.push(serde_json::json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":null},"usage":{"output_tokens":2}}));
         events.push(serde_json::json!({"type":"message_stop"}));
         events
@@ -3854,17 +3863,18 @@ mod tests {
                     continue;
                 }
                 let response = match reply.expect("a stall answered above") {
-                    reply @ (ApiReply::Text(_) | ApiReply::Blocks(_)) => {
-                        let blocks = match reply {
+                    reply @ (ApiReply::Text(_) | ApiReply::Blocks(_) | ApiReply::Stopped(..)) => {
+                        let (blocks, stop_reason) = match reply {
                             ApiReply::Text(text) => {
-                                vec![serde_json::json!({"type": "text", "text": text})]
+                                (vec![serde_json::json!({"type": "text", "text": text})], None)
                             }
-                            ApiReply::Blocks(blocks) => blocks,
+                            ApiReply::Blocks(blocks) => (blocks, None),
+                            ApiReply::Stopped(blocks, stop_reason) => (blocks, Some(stop_reason)),
                             ApiReply::Status(_)
                             | ApiReply::StallInTextBlock(..)
                             | ApiReply::StallAfterThinking(..) => unreachable!(),
                         };
-                        let body = streamed_reply(&blocks);
+                        let body = streamed_reply(&blocks, stop_reason);
                         // The API's response header, which CC puts on each
                         // streamed assistant (`claude.ts:2201`).
                         format!(
@@ -5153,6 +5163,111 @@ mod tests {
             !next_request.to_string().contains("pondering"),
             "{next_request:#}"
         );
+    }
+
+    /// CC `claude.ts:2279-2292`: a response the context window cut off
+    /// (`model_context_window_exceeded`, a beta-only stop reason) yields the
+    /// `max_output_tokens` error, and the query resumes as from `max_tokens`.
+    /// The stream event carries the stop reason as the API sent it.
+    #[test]
+    fn a_response_the_context_window_cut_off_resumes_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("context-window-exceeded");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let emitted = run_scripted_ask(
+            CliConfig {
+                include_partial_messages: true,
+                ..CliConfig::default()
+            },
+            move |request| {
+                seen.lock().unwrap().push(request.clone());
+                if request.to_string().contains("Output token limit hit") {
+                    ApiReply::Text("Done.".to_string())
+                } else {
+                    ApiReply::Stopped(
+                        vec![serde_json::json!({"type": "text", "text": "partial"})],
+                        "model_context_window_exceeded",
+                    )
+                }
+            },
+        );
+
+        assert!(
+            emitted.iter().any(|value| value["type"] == "stream_event"
+                && value["event"]["delta"]["stop_reason"] == "model_context_window_exceeded"),
+            "{emitted:#?}"
+        );
+        let result = emitted.last().unwrap();
+        assert_eq!(result["type"], "result", "{emitted:#?}");
+        assert_eq!(result["is_error"], false, "{result:#}");
+        assert_eq!(result["result"], "Done.", "{result:#}");
+        let resumed = requests.lock().unwrap().last().cloned().unwrap();
+        assert!(resumed.to_string().contains("partial"), "{resumed:#}");
+    }
+
+    /// CC `query.ts:1223-1255`: three recoveries (`tengu_otk_slot_v1` off by
+    /// default, so no escalation), then the withheld error is surfaced.
+    #[test]
+    fn a_context_window_that_keeps_cutting_off_surfaces_its_error_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("context-window-exhausted");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        let emitted = run_scripted_ask(CliConfig::default(), move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ApiReply::Stopped(
+                vec![serde_json::json!({"type": "text", "text": "partial"})],
+                "model_context_window_exceeded",
+            )
+        });
+
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let error = emitted
+            .iter()
+            .rfind(|value| value["type"] == "assistant")
+            .unwrap();
+        assert_eq!(
+            error["message"]["content"][0]["text"],
+            "API Error: The model has reached its context window limit.",
+            "{emitted:#?}"
+        );
+    }
+
+    /// A beta block with no Rust assistant content (`compaction`) no longer
+    /// fails the response: CC keeps it (`claude.ts:2041-2048`), the port
+    /// leaves it out and goes on.
+    #[test]
+    fn a_beta_only_block_does_not_fail_the_response() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("beta-only-block");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let emitted = run_scripted_ask(CliConfig::default(), |_| {
+            ApiReply::Stopped(
+                vec![
+                    serde_json::json!({"type": "compaction", "content": "earlier turns"}),
+                    serde_json::json!({"type": "text", "text": "after"}),
+                ],
+                "compaction",
+            )
+        });
+
+        let result = emitted.last().unwrap();
+        assert_eq!(result["type"], "result", "{emitted:#?}");
+        assert_eq!(result["is_error"], false, "{result:#}");
+        assert_eq!(result["result"], "after", "{result:#}");
+        assert_eq!(result["stop_reason"], "compaction", "{result:#}");
     }
 
     /// One ask against the scripted API on a fresh engine for `config`; what

@@ -1943,13 +1943,13 @@ pub fn get_assistant_message_text(message: &crate::types::message::Message) -> O
 /// L1: this caller set uses SDK response blocks. Other source structural block
 /// unions are not silently converted through local conversation messages.
 pub fn extract_text_content(
-    blocks: &[anthropic_sdk::resources::messages::ContentBlock],
+    blocks: &[anthropic_sdk::resources::beta::messages::BetaContentBlock],
     separator: Option<&str>,
 ) -> String {
     blocks
         .iter()
         .filter_map(|block| match block {
-            anthropic_sdk::resources::messages::ContentBlock::Text { text, .. } => {
+            anthropic_sdk::resources::beta::messages::BetaContentBlock::Text { text, .. } => {
                 Some(text.as_str())
             }
             _ => None,
@@ -3940,7 +3940,7 @@ mod tests {
 
     #[test]
     fn extract_text_content_joins_only_text_with_source_separator() {
-        let blocks: Vec<anthropic_sdk::resources::messages::ContentBlock> =
+        let blocks: Vec<anthropic_sdk::resources::beta::messages::BetaContentBlock> =
             serde_json::from_value(serde_json::json!([
                 {"type":"text","text":"<bl"},
                 {"type":"thinking","thinking":"ignore","signature":"sig"},

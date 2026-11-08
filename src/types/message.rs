@@ -1209,6 +1209,8 @@ pub enum SystemMessageLevel {
     Suggestion,
 }
 
+/// Maps to: the SDK's `BetaStopReason`, the `stop_reason` CC's assistant
+/// messages carry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -1217,7 +1219,9 @@ pub enum StopReason {
     MaxTokens,
     StopSequence,
     PauseTurn,
+    Compaction,
     Refusal,
+    ModelContextWindowExceeded,
 }
 
 fn is_zero_u64(value: &u64) -> bool {

@@ -876,7 +876,9 @@ fn parse_assistant_stop_reason(value: &serde_json::Value) -> Option<StopReason> 
         "max_tokens" | "MaxTokens" => Some(StopReason::MaxTokens),
         "stop_sequence" | "StopSequence" => Some(StopReason::StopSequence),
         "pause_turn" | "PauseTurn" => Some(StopReason::PauseTurn),
+        "compaction" => Some(StopReason::Compaction),
         "refusal" | "Refusal" => Some(StopReason::Refusal),
+        "model_context_window_exceeded" => Some(StopReason::ModelContextWindowExceeded),
         _ => None,
     }
 }
@@ -1257,6 +1259,37 @@ mod tests {
                             && usage.cache_read_input_tokens == 6
                     )
         ));
+    }
+
+    /// The beta-only stop reasons a transcript holds read back as written.
+    #[test]
+    fn into_typed_messages_reads_beta_only_stop_reasons() {
+        for (raw, expected) in [
+            ("compaction", StopReason::Compaction),
+            (
+                "model_context_window_exceeded",
+                StopReason::ModelContextWindowExceeded,
+            ),
+        ] {
+            let typed = into_typed_messages(vec![json!({
+                "type": "assistant",
+                "uuid": "assistant-beta-stop",
+                "message": {
+                    "id": "msg-beta-stop",
+                    "role": "assistant",
+                    "stop_reason": raw,
+                    "content": [{"type": "text", "text": "cut"}]
+                },
+                "timestamp": "2026-06-13T13:00:01.000Z"
+            })]);
+            assert!(
+                matches!(
+                    typed.as_slice(),
+                    [Message::Assistant(assistant)] if assistant.stop_reason.as_ref() == Some(&expected)
+                ),
+                "{raw}: {typed:#?}"
+            );
+        }
     }
 
     #[test]
