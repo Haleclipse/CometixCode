@@ -7,11 +7,22 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
     sync::{Arc, LazyLock},
 };
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes `parse_jsonl_bun` read past serde's failure to delimit a value
+    /// (the `IgnoredAny` pass, to its end or its error), the part a deep
+    /// value made quadratic.
+    static JSONL_FALLBACK_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bytes `value_nests_past_serde_limit` scanned.
+    static JSONL_PROBE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Maps to: CC `utils/json.ts#CachedParse`.
 /// Arc preserves the shared object returned by cached JSON.parse results.
@@ -727,6 +738,10 @@ impl JsoncParser {
                 let close = if array { 4 } else { 2 };
                 self.advance();
                 let mut object = serde_json::Map::new();
+                // Where each own key sits in `properties`: a repeated key
+                // overwrites in place (CreateDataProperty) without a scan of
+                // the keys before it, which made an object of k keys O(k²).
+                let mut property_index: HashMap<Vec<u16>, usize> = HashMap::new();
                 while self.token().kind != close && self.token().kind != 17 {
                     if self.token().kind == 5 {
                         self.advance();
@@ -746,12 +761,15 @@ impl JsoncParser {
                             if let Some(child) = self.parse_value() {
                                 // JS ordinary object assignment treats __proto__ as
                                 // a prototype setter rather than an own JSON property.
-                                let has_proto_setter = !self.strict_objects
-                                    && !properties.iter().any(|(name, _)| *name == key_units)
+                                // The key is tested first: the setter lookup walks
+                                // the prototype chain's keys.
+                                let has_proto_setter = key == "__proto__"
+                                    && !self.strict_objects
+                                    && !property_index.contains_key(&key_units)
                                     && prototype.as_ref().map_or(object_prototype, |prototype| {
                                         prototype.has_proto_setter()
                                     });
-                                if key == "__proto__" && has_proto_setter {
+                                if has_proto_setter {
                                     if child.kind == 7 {
                                         prototype = None;
                                         object_prototype = false;
@@ -761,11 +779,10 @@ impl JsoncParser {
                                     }
                                 } else {
                                     object.insert(key, child.value.clone());
-                                    if let Some((_, previous)) =
-                                        properties.iter_mut().find(|(name, _)| *name == key_units)
-                                    {
-                                        *previous = child;
+                                    if let Some(&index) = property_index.get(&key_units) {
+                                        properties[index].1 = child;
                                     } else {
+                                        property_index.insert(key_units.clone(), properties.len());
                                         properties.push((key_units, child));
                                     }
                                 }
@@ -1014,18 +1031,38 @@ fn parse_jsonl_bun(data: &[u8]) -> Vec<Value> {
     let mut values = Vec::new();
     while !remaining.is_empty() {
         let mut decoder = serde_json::Deserializer::from_str(remaining);
-        if let Ok(value) = Value::deserialize(&mut decoder) {
-            let consumed = decoder.into_iter::<Value>().byte_offset();
-            values.push(value);
-            remaining = &remaining[consumed..];
-        } else {
-            let mut decoder = serde_json::Deserializer::from_str(remaining);
-            if serde::de::IgnoredAny::deserialize(&mut decoder).is_ok() {
+        match Value::deserialize(&mut decoder) {
+            Ok(value) => {
                 let consumed = decoder.into_iter::<Value>().byte_offset();
-                let text = &remaining[..consumed];
-                if !nests_past_serde_limit(text) {
-                    values.push(parse_json_value_after_validation(text).to_json());
-                    remaining = &remaining[consumed..];
+                values.push(value);
+                remaining = &remaining[consumed..];
+            }
+            // A value nesting as deep as serde rejects is rejected whatever
+            // else it holds, so it is not delimited: `IgnoredAny` has no
+            // nesting bound and would read a deep value spanning many lines
+            // whole again from each line it is retried at — serde having
+            // stopped at the bound, or before it at a lone surrogate.
+            Err(_) if value_nests_past_serde_limit(remaining) => {}
+            Err(_) => {
+                let mut decoder = serde_json::Deserializer::from_str(remaining);
+                match serde::de::IgnoredAny::deserialize(&mut decoder) {
+                    Ok(_) => {
+                        let consumed = decoder.into_iter::<Value>().byte_offset();
+                        #[cfg(test)]
+                        JSONL_FALLBACK_BYTES.with(|bytes| bytes.set(bytes.get() + consumed));
+                        let text = &remaining[..consumed];
+                        if !nests_past_serde_limit(text) {
+                            values.push(parse_json_value_after_validation(text).to_json());
+                            remaining = &remaining[consumed..];
+                        }
+                    }
+                    #[cfg(test)]
+                    Err(error) => {
+                        let read = serde_error_end(remaining, &error);
+                        JSONL_FALLBACK_BYTES.with(|bytes| bytes.set(bytes.get() + read));
+                    }
+                    #[cfg(not(test))]
+                    Err(_) => {}
                 }
             }
         }
@@ -1035,6 +1072,72 @@ fn parse_jsonl_bun(data: &[u8]) -> Vec<Value> {
         remaining = &remaining[newline + 1..];
     }
     values
+}
+
+/// Whether the value `text` starts with nests as deep as serde rejects, read
+/// only as far as that takes: to its 128th open container, or to where its
+/// containers close (or the text ends). A string-aware bracket scan, as
+/// [`nests_past_serde_limit`]; a value that is not a container does not nest.
+///
+/// Where `IgnoredAny` delimits the value, the scan agrees with it: that text
+/// is JSON, so the string state is exact and the depth first returns to 0 at
+/// the value's end. Bounded at 128 levels, at most 127 starts nested in one
+/// another scan any one byte, so retrying it from every line stays linear.
+fn value_nests_past_serde_limit(text: &str) -> bool {
+    let bytes = text
+        .trim_start_matches([' ', '\t', '\n', '\r'])
+        .as_bytes();
+    if !matches!(bytes.first(), Some(b'[' | b'{')) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        #[cfg(test)]
+        JSONL_PROBE_BYTES.with(|probed| probed.set(probed.get() + 1));
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth >= SERDE_NESTING_LIMIT {
+                    return true;
+                }
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The end of what serde read of `text` before `error`, from the `line` and
+/// byte `column` the error carries: just past the byte it peeked at for an
+/// error there, or past the last byte it consumed. Measures the reads the
+/// tests count.
+#[cfg(test)]
+fn serde_error_end(text: &str, error: &serde_json::Error) -> usize {
+    let line_start: usize = text
+        .split_inclusive('\n')
+        .take(error.line().saturating_sub(1))
+        .map(str::len)
+        .sum();
+    (line_start + error.column()).min(text.len())
 }
 
 const MAX_JSONL_READ_BYTES: usize = 100 * 1024 * 1024;
@@ -1193,6 +1296,154 @@ mod tests {
         // A JSONL line past the bound is dropped like any value serde rejects.
         let jsonl = format!("{}\n2", nested(200_000, r#""\ud83d""#));
         assert_eq!(parse_jsonl(jsonl.as_bytes()), vec![json!(2)]);
+    }
+
+    /// The tests' measure of what serde read before failing: for a value too
+    /// deep for it, just past the container it refused.
+    #[test]
+    fn serde_error_end_stops_at_the_refused_container() {
+        for text in [
+            format!("{}1{}", "[".repeat(200_000), "]".repeat(200_000)),
+            format!("{}1{}", "[\r\n".repeat(200_000), "]".repeat(200_000)),
+            format!("\"é\"\n{}", "[".repeat(200)),
+        ] {
+            let error = serde_json::from_str::<Value>(&text).unwrap_err();
+            let end = serde_error_end(&text, &error);
+            assert!(end <= 3 * SERDE_NESTING_LIMIT + 6, "{end}");
+            assert!(text.is_char_boundary(end), "{end}");
+        }
+        let text = format!("{}1", "[\n".repeat(200));
+        let end = serde_error_end(&text, &serde_json::from_str::<Value>(&text).unwrap_err());
+        assert!(nests_past_serde_limit(&text[..end]));
+        assert!(!nests_past_serde_limit(&text[..end - 1]));
+    }
+
+    /// The nesting probe reads only as far as it takes: to the 128th open
+    /// container, or to where the value's containers close; a value that is
+    /// not a container, and brackets inside strings, do not nest.
+    #[test]
+    fn value_nests_past_serde_limit_reads_only_as_far_as_it_takes() {
+        let probed = |text: &str| {
+            JSONL_PROBE_BYTES.with(|probed| probed.set(0));
+            let deep = value_nests_past_serde_limit(text);
+            (deep, JSONL_PROBE_BYTES.with(std::cell::Cell::get))
+        };
+        let nested =
+            |depth: usize, leaf: &str| format!("{}{leaf}{}", "[".repeat(depth), "]".repeat(depth));
+        assert_eq!(
+            probed(&nested(200_000, "1")),
+            (true, SERDE_NESTING_LIMIT)
+        );
+        assert_eq!(
+            probed(&format!("\n  {}", "[\n".repeat(200_000))),
+            (true, 2 * SERDE_NESTING_LIMIT - 1)
+        );
+        // A value that fits ends the scan, whatever follows it.
+        let fits = nested(SERDE_NESTING_LIMIT - 1, r#""\ud800""#);
+        let (deep, read) = probed(&format!("{fits}\n{}", "[".repeat(10_000)));
+        assert!(!deep);
+        assert_eq!(read, fits.len());
+        assert_eq!(probed(&format!("\"\\ud800\"\n{}", "[".repeat(10_000))), (false, 0));
+        assert!(!probed(&format!(r#"["{}\"", 1]"#, "[{".repeat(200))).0);
+    }
+
+    /// Deep values spanning many lines: each line a value is retried from
+    /// nests the rest less deep, and a start nesting 128 levels or more is
+    /// rejected without the fallback reading the value again — serde having
+    /// stopped at the bound, or before it at a lone surrogate or an
+    /// out-of-range number. The output is as before: the first value that
+    /// fits, then what follows its line.
+    #[test]
+    fn deep_values_over_many_lines_are_not_reread_from_each_line() {
+        let depth = 4_000;
+        // `levels` arrays, each `[head, …]`, the innermost `[head, leaf]`.
+        let fragment = |head: Option<Value>, leaf: Option<Value>| {
+            let mut value = match (&head, leaf) {
+                (Some(head), Some(leaf)) => json!([head, leaf]),
+                _ => json!([]),
+            };
+            for _ in 1..SERDE_NESTING_LIMIT - 1 {
+                value = match &head {
+                    Some(head) => json!([head, value]),
+                    None => json!([value]),
+                };
+            }
+            value
+        };
+        let close = "]".repeat(depth);
+        for (text, expected) in [
+            (
+                format!("{}{close}\n2", "[\n".repeat(depth)),
+                vec![fragment(None, None), json!(2)],
+            ),
+            (
+                format!("{}1{close}\n2", "[\"\\ud800\",\n".repeat(depth)),
+                vec![fragment(Some(json!("\u{fffd}")), Some(json!(1))), json!(2)],
+            ),
+            (
+                format!("{}1{close}\n2", "[1e999,\n".repeat(depth)),
+                vec![fragment(Some(Value::Null), Some(json!(1))), json!(2)],
+            ),
+            // Never closed: no start fits until the line after.
+            (
+                format!("{}\n2", "[\"\\ud800\",\n".repeat(depth)),
+                vec![json!(2)],
+            ),
+            // A syntax error at a container opened past 127 levels.
+            (
+                format!("{}1[]{}\n2", "[".repeat(SERDE_NESTING_LIMIT - 1), close),
+                vec![json!(2)],
+            ),
+            // A line that fits before a deep one keeps its value.
+            (
+                format!("\"\\ud800\"\n{}", "[".repeat(depth)),
+                vec![json!("\u{fffd}")],
+            ),
+        ] {
+            JSONL_FALLBACK_BYTES.with(|bytes| bytes.set(0));
+            JSONL_PROBE_BYTES.with(|bytes| bytes.set(0));
+            assert_eq!(parse_jsonl(text.as_bytes()), expected, "{}", &text[..40]);
+            let fallback = JSONL_FALLBACK_BYTES.with(std::cell::Cell::get);
+            let probe = JSONL_PROBE_BYTES.with(std::cell::Cell::get);
+            assert!(fallback <= 4 * text.len(), "{fallback} for {}", text.len());
+            assert!(probe <= SERDE_NESTING_LIMIT * text.len(), "{probe}");
+        }
+    }
+
+    /// An object's own keys, now found through an index rather than a scan
+    /// of the keys before each member: a repeated key overwrites in place,
+    /// keys that differ only in a lone surrogate stay apart, and `__proto__`
+    /// is a setter only where JS makes it one.
+    #[test]
+    fn jsonc_object_keys_keep_their_semantics_through_the_index() {
+        let keys = |value: &JsoncValue| {
+            value
+                .properties
+                .iter()
+                .map(|(name, child)| (String::from_utf16_lossy(name), child.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        let repeated = parse_json_value_after_validation(r#"{"a":1,"b":2,"a":3}"#);
+        assert_eq!(
+            keys(&repeated),
+            [("a".to_string(), json!(3)), ("b".to_string(), json!(2))]
+        );
+        let surrogates = parse_json_value_after_validation(r#"{"\ud800":1,"\ud801":2}"#);
+        assert_eq!(surrogates.properties.len(), 2);
+        // The JSONC reading: `__proto__` sets the prototype, keys after it
+        // are own keys; once it is an own key (JSON.parse) it stays one.
+        let mut parser = JsoncParser::new(r#"{"x":1,"__proto__":{"y":2},"x":3}"#);
+        let setter = parser.parse_value().unwrap();
+        assert_eq!(keys(&setter), [("x".to_string(), json!(3))]);
+        assert!(setter.prototype.is_some());
+        let own = parse_json_value_after_validation(r#"{"__proto__":1,"x":2,"__proto__":3}"#);
+        assert_eq!(
+            keys(&own),
+            [
+                ("__proto__".to_string(), json!(3)),
+                ("x".to_string(), json!(2))
+            ]
+        );
     }
 
     #[test]
