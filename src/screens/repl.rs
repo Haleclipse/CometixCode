@@ -2003,6 +2003,8 @@ fn result_with_rows(messages: Vec<RenderableMessage>) -> LocalCommandResult {
             allowed_tools: None,
             local_action: None,
             query_source: crate::constants::query_source::QuerySource::Prompt,
+            model: None,
+            result_text: None,
         },
     )
 }

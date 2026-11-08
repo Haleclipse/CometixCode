@@ -79,6 +79,8 @@ pub async fn execute_user_prompt_submit_hooks(
     .build()
     .to_string();
 
+    // CC `:3849`: one `toolUseID: randomUUID()` for the whole run.
+    let tool_use_id = uuid::Uuid::new_v4().to_string();
     let mut results = Vec::new();
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
@@ -89,6 +91,7 @@ pub async fn execute_user_prompt_submit_hooks(
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
                 let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
+                let started = std::time::Instant::now();
                 let exec_result = exec_command_hook(
                     &command.command,
                     &input_str,
@@ -108,12 +111,51 @@ pub async fn execute_user_prompt_submit_hooks(
                 } else {
                     exec_result.stderr.as_str()
                 };
+                let duration_ms = Some(started.elapsed().as_millis() as u64);
                 let mut result = match parse_hook_output(output) {
                     ParsedHookOutput::Json(json) => {
                         process_hook_json_output(&json, &command.command)
                     }
-                    ParsedHookOutput::PlainText(text) => HookResult {
-                        system_message: Some(text),
+                    // CC `hooks.ts:2617-2643`: plain output of a hook that
+                    // exited 0 is a `hook_success` attachment, its content the
+                    // trimmed stdout.
+                    ParsedHookOutput::PlainText(_) if exec_result.status == 0 => HookResult {
+                        message: Some(crate::types::message::AttachmentMessage::new(
+                            crate::utils::attachments::Attachment::HookSuccess {
+                                content: exec_result.stdout.trim().to_string(),
+                                hook_name: "UserPromptSubmit".to_string(),
+                                tool_use_id: tool_use_id.clone(),
+                                hook_event: "UserPromptSubmit".to_string(),
+                                stdout: Some(exec_result.stdout.clone()),
+                                stderr: Some(exec_result.stderr.clone()),
+                                exit_code: Some(i64::from(exec_result.status)),
+                                command: Some(command.command.clone()),
+                                duration_ms,
+                            },
+                        )),
+                        ..Default::default()
+                    },
+                    // `:2668-2690`: any exit status other than 0 and 2 is a
+                    // non-blocking error shown to the user.
+                    ParsedHookOutput::PlainText(_) if exec_result.status != 2 => HookResult {
+                        message: Some(crate::types::message::AttachmentMessage::new(
+                            crate::utils::attachments::Attachment::HookNonBlockingError {
+                                hook_name: "UserPromptSubmit".to_string(),
+                                stderr: format!(
+                                    "Failed with non-blocking status code: {}",
+                                    match exec_result.stderr.trim() {
+                                        "" => "No stderr output",
+                                        stderr => stderr,
+                                    }
+                                ),
+                                stdout: exec_result.stdout.clone(),
+                                exit_code: i64::from(exec_result.status),
+                                tool_use_id: tool_use_id.clone(),
+                                hook_event: "UserPromptSubmit".to_string(),
+                                command: Some(command.command.clone()),
+                                duration_ms,
+                            },
+                        )),
                         ..Default::default()
                     },
                     _ => HookResult::default(),
@@ -226,9 +268,8 @@ mod tests {
         );
     }
 
-    /// Exit 0 keeps reading stdout, so the success path is unchanged — including
-    /// its trailing newline, which the plain-text branch has always preserved.
-    /// The blocking branch trims instead; see the note there.
+    /// CC `hooks.ts:2617-2643`: exit 0 with plain output is a `hook_success`
+    /// attachment, its content the trimmed stdout and its stdout the raw one.
     #[tokio::test(flavor = "current_thread")]
     async fn exit_zero_still_reports_stdout() {
         let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
@@ -238,6 +279,44 @@ mod tests {
             execute_user_prompt_submit_hooks(&config, "a prompt", "default", Vec::new()).await;
 
         assert!(results[0].blocking_error.is_none());
-        assert_eq!(results[0].system_message.as_deref(), Some("just a note\n"));
+        assert!(results[0].system_message.is_none());
+        let Some(crate::utils::attachments::Attachment::HookSuccess {
+            content,
+            hook_name,
+            stdout,
+            exit_code,
+            ..
+        }) = results[0]
+            .message
+            .as_ref()
+            .map(|message| &message.attachment)
+        else {
+            panic!(
+                "expected a hook_success attachment, got {:?}",
+                results[0].message
+            );
+        };
+        assert_eq!(content, "just a note");
+        assert_eq!(hook_name, "UserPromptSubmit");
+        assert_eq!(stdout.as_deref(), Some("just a note\n"));
+        assert_eq!(*exit_code, Some(0));
+    }
+
+    /// `:2668-2690`: any exit status other than 0 and 2 is a
+    /// `hook_non_blocking_error` attachment.
+    #[tokio::test(flavor = "current_thread")]
+    async fn another_failure_is_a_non_blocking_error_like_official() {
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let config = config_with("echo 'went wrong' >&2; exit 1");
+
+        let results =
+            execute_user_prompt_submit_hooks(&config, "a prompt", "default", Vec::new()).await;
+
+        assert!(results[0].blocking_error.is_none());
+        assert!(matches!(
+            results[0].message.as_ref().map(|message| &message.attachment),
+            Some(crate::utils::attachments::Attachment::HookNonBlockingError { stderr, exit_code: 1, .. })
+                if stderr == "Failed with non-blocking status code: went wrong"
+        ));
     }
 }

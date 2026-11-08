@@ -1893,12 +1893,11 @@ mod tests {
     /// CC 2.1.88's `commands/fork/index.ts` is a `@generated-stub` (`export {}`
     /// only), so `commands.ts:113-117`'s `forkCmd` has no portable body and
     /// Cometix registers no `/fork` — the same treatment every other
-    /// stub-backed CC command gets here. The user-visible consequence is the
-    /// unknown-command warning from
-    /// `process_slash_command.rs:983-985`, reached before any command is
-    /// enabled-checked or executed.
+    /// stub-backed CC command gets here. The user-visible consequence is an
+    /// unknown skill (`processSlashCommand.tsx:443-470`), as for any name the
+    /// command list does not hold.
     #[test]
-    fn fork_resolves_to_the_unknown_command_warning_like_other_stub_commands() {
+    fn fork_resolves_to_an_unknown_skill_like_other_stub_commands() {
         let catalog = commands();
         for stub_backed in ["fork", "buddy", "peers", "share", "teleport", "workflows"] {
             assert!(
@@ -1911,11 +1910,14 @@ mod tests {
             "/fork", None, &catalog,
         );
         assert!(!result.should_query);
+        assert_eq!(result.result_text.as_deref(), Some("Unknown skill: fork"));
         assert!(result.messages.iter().any(|message| matches!(
             &message.kind,
-            crate::types::message::RenderableMessageKind::System(
-                crate::types::message::SystemMessage::Informational { content, .. },
-            ) if content == "Unknown command: /fork"
+            crate::types::message::RenderableMessageKind::User { message }
+                if matches!(
+                    message.content.as_slice(),
+                    [crate::types::message::UserContent::Text(text)] if text == "Unknown skill: fork"
+                )
         )));
     }
 

@@ -998,6 +998,42 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             });
         }
     };
+    // CC `this.mutableMessages.push(...messagesFromUserInput)` and `const
+    // messages = [...this.mutableMessages]` (`QueryEngine.ts:431-435`), right
+    // after `processUserInput`: every message the input produced — users,
+    // attachments, system rows — joins the history, querying or not.
+    let messages_from_user_input = messages_from_user_input(&submitted.messages);
+    messages.extend(messages_from_user_input.iter().cloned());
+    // CC's local `messages` is a copy taken here; the system messages the
+    // query loop appends to `mutableMessages` only (`:897-916`) never reach
+    // it. [`transcript_view`] reads it out of `messages` from this mark.
+    let mut turn_start = messages.len();
+    // CC `QueryEngine.ts:436-463`: the input's messages go to the transcript
+    // before anything else, so a process killed before any API response
+    // still leaves a resumable transcript. The write is awaited, so a
+    // failure ends the ask; `--bare` neither waits for it (`void
+    // transcriptPromise`, so a failure goes unobserved) nor flushes.
+    if !messages_from_user_input.is_empty() {
+        let recorded = if crate::utils::env_utils::is_bare_mode() {
+            log_void_record(record_transcript(messages.iter()));
+            Ok(())
+        } else {
+            match record_transcript(messages.iter()) {
+                Ok(()) => flush_if_eager().await,
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = recorded {
+            *context_slot = Some(match submitted.query_params {
+                Some(mut base) => {
+                    base.tool_use_context.messages = Vec::new();
+                    base.tool_use_context
+                }
+                None => context_before_input,
+            });
+            return Err(error);
+        }
+    }
     // Maps to CC `QueryEngine.ts:476-486`: every processed headless turn
     // replaces the command-scoped allow bucket, including the empty reset on a
     // normal prompt or non-querying local command.
@@ -1027,25 +1063,40 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     if let Some(store) = &command_permission_store {
         store.set_tool_permission_context(command_permission_context.clone());
     }
+    // CC `QueryEngine.ts:488`: a prompt command's own model runs this ask
+    // (the system prompt was built with the initial one).
+    let main_loop_model = submitted
+        .model
+        .clone()
+        .unwrap_or_else(|| initial_main_loop_model.clone());
     // `getFastModeState(mainLoopModel, initialAppState.fastMode)`: the ask's
     // model and starting setting, read where each result is yielded.
-    let fast_mode = (initial_main_loop_model.as_str(), initial_state.fast_mode);
+    let fast_mode = (main_loop_model.as_str(), initial_state.fast_mode);
     // CC `QueryEngine.ts:540-551`: the init message, every ask, whether or not
     // it queries, once the user's message(s) went to the transcript
     // (`:436-463`). Its model is the one the ask runs with. (Every yield
     // reaches the sink; with none, the values are not built.)
+    // Its permission mode is `initialAppState`'s (`:544-545`), the one the ask
+    // started with, whatever the input's command did to the store since.
+    let initial_permission_mode = initial_state.tool_permission_context.mode;
     let emit_init = |context: &crate::tool::ToolUseContext| {
         if output_sink.is_some() {
-            emit_output(
-                output_sink,
-                crate::utils::messages::system_init::build_system_init_message(context),
+            let mut init = crate::utils::messages::system_init::build_system_init_message(context);
+            init["permissionMode"] = serde_json::json!(
+                crate::utils::permissions::permission_mode::to_external_permission_mode(
+                    initial_permission_mode
+                )
             );
+            emit_output(output_sink, init);
         }
     };
     let Some(mut base) = submitted.query_params else {
-        // The submitted rows join the history, and are written ahead of the
-        // init (`:436-463`), in QE-3.
-        emit_init(&context_before_input);
+        // The permission context takes this ask's reset command bucket, as
+        // the query path does below, and the ask's model.
+        let mut context = context_before_input;
+        context.tool_permission_context = command_permission_context;
+        context.main_loop_model = Some(main_loop_model.clone());
+        emit_init(&context);
         if let Some(active_abort) = active_abort {
             let mut state = active_abort
                 .lock()
@@ -1054,63 +1105,39 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             state.starting_query = false;
             state.pending_abort = false;
         }
-        // CC `QueryEngine.ts:556-639` (`!shouldQuery`): the history stays
-        // with the engine and is recorded (`:608-616`) — a resumed seed and
-        // this session's startup hook rows included — so later asks still
-        // build on it. The permission context takes this ask's reset command
-        // bucket, as the query path does below.
-        let mut context = context_before_input;
-        context.tool_permission_context = command_permission_context;
+        // CC `QueryEngine.ts:556-606` (`!shouldQuery`): the input's local
+        // output reaches the caller.
+        if output_sink.is_some() {
+            for value in messages_from_user_input
+                .iter()
+                .filter_map(local_command_output_value)
+            {
+                emit_output(output_sink, value);
+            }
+        }
+        // `:608-616`: the history stays with the engine and is recorded — a
+        // resumed seed and this session's startup hook rows included — so
+        // later asks still build on it. Awaited even under `--bare`.
         *context_slot = Some(context);
         record_transcript(messages.iter())?;
         flush_if_eager().await?;
-        // `:618-638`. The submitted rows do not join the history yet, and
-        // the command's `resultText` and its local output messages (`:561-
-        // 606`) are QE-3: `num_turns` counts the rows as `messages` would hold
-        // them, and `result` is empty.
+        // `:618-638`.
         let frame = ResultFrame {
             started,
-            num_turns: (messages.len() + submitted.messages.len()) as i64 - 1,
+            num_turns: messages.len() as i64 - 1,
             stop_reason: None,
             usage: &total_usage,
             permission_denials: &permission_denials,
             fast_mode,
         };
-        emit_output(output_sink, frame.success(false, String::new(), None));
+        emit_output(
+            output_sink,
+            frame.success(false, submitted.result_text.unwrap_or_default(), None),
+        );
         return Ok(());
     };
     base.tool_use_context.tool_permission_context = command_permission_context;
-    // CC `this.mutableMessages.push(...messagesFromUserInput)` and `const
-    // messages = [...this.mutableMessages]` (`QueryEngine.ts:431-435`), right
-    // after `processUserInput`. C3c-3: submitted rows carry their whole
-    // `UserMessage`; history extends with those directly. A rows-empty submit
-    // still seeds from `input` inside the query actor's legacy-parameter shim.
-    messages.extend(crate::query::user_model_messages_from_rows(&base.messages));
-    // CC's local `messages` is a copy taken here; the system messages the
-    // loop below appends to `mutableMessages` only (`:897-916`) never reach
-    // it. [`transcript_view`] reads it out of `messages` from this mark.
-    let mut turn_start = messages.len();
-    // CC `QueryEngine.ts:436-463`: the user's message(s) go to the transcript
-    // before the query loop, so a process killed before any API response
-    // still leaves a resumable transcript. The write is awaited, so a
-    // failure ends the ask; `--bare` neither waits for it (`void
-    // transcriptPromise`, so a failure goes unobserved) nor flushes.
-    if !base.messages.is_empty() {
-        let recorded = if crate::utils::env_utils::is_bare_mode() {
-            log_void_record(record_transcript(messages.iter()));
-            Ok(())
-        } else {
-            match record_transcript(messages.iter()) {
-                Ok(()) => flush_if_eager().await,
-                Err(error) => Err(error),
-            }
-        };
-        if let Err(error) = recorded {
-            base.tool_use_context.messages = Vec::new();
-            *context_slot = Some(base.tool_use_context);
-            return Err(error);
-        }
-    }
+    base.tool_use_context.main_loop_model = Some(main_loop_model.clone());
     emit_init(&base.tool_use_context);
     if let Some(active_abort) = active_abort {
         let controller = base.tool_use_context.abort_controller.clone();
@@ -2174,6 +2201,94 @@ fn model_usage_value() -> serde_json::Value {
         .into()
 }
 
+/// CC `messagesFromUserInput` (`QueryEngine.ts:410-431`), the typed messages
+/// `processUserInput` returns, read off the port's rows: users (a tool result
+/// without an id stays a row, as wherever a row becomes history), assistants,
+/// system rows of every subtype (the row's identity is the message's) and
+/// attachments.
+fn messages_from_user_input(rows: &[crate::types::message::RenderableMessage]) -> Vec<Message> {
+    use crate::types::message::{RenderableMessageKind, UserContent};
+    rows.iter()
+        .filter_map(|row| match &row.kind {
+            RenderableMessageKind::User { message } => {
+                let replayable = !message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        UserContent::ToolResult(tool_result)
+                            if tool_result.tool_use_id.0.is_empty()
+                    )
+                });
+                replayable.then(|| Message::User(message.clone()))
+            }
+            RenderableMessageKind::Assistant { message } => {
+                Some(Message::Assistant(message.clone()))
+            }
+            RenderableMessageKind::System(system) => {
+                let mut system = system.clone();
+                system.base_mut().uuid = row.uuid.clone();
+                Some(Message::System(system))
+            }
+            RenderableMessageKind::Attachment(attachment) => Some(Message::Attachment(
+                crate::types::message::AttachmentMessage {
+                    uuid: row.uuid.clone(),
+                    timestamp: chrono::Utc::now(),
+                    attachment: attachment.clone(),
+                    wire_payload: None,
+                },
+            )),
+            RenderableMessageKind::Progress { .. }
+            | RenderableMessageKind::GroupedToolUse(_)
+            | RenderableMessageKind::CollapsedReadSearch(_) => None,
+        })
+        .collect()
+}
+
+/// CC `QueryEngine.ts:560-606`: what a non-querying input shows the caller.
+/// A user message whose content is a string (one text block here) carrying
+/// local command output or a compact summary is replayed with its ANSI
+/// stripped; a `local_command` system row's output becomes an assistant
+/// message; a compact boundary is announced. Nothing else is.
+fn local_command_output_value(message: &Message) -> Option<serde_json::Value> {
+    use crate::constants::xml::{LOCAL_COMMAND_STDERR_TAG, LOCAL_COMMAND_STDOUT_TAG};
+    use crate::types::message::{SystemMessage, UserContent};
+    match message {
+        Message::User(user) => {
+            let [UserContent::Text(content) | UserContent::MetaText(content)] =
+                user.content.as_slice()
+            else {
+                return None;
+            };
+            let has_output = content.contains(&format!("<{LOCAL_COMMAND_STDOUT_TAG}>"))
+                || content.contains(&format!("<{LOCAL_COMMAND_STDERR_TAG}>"));
+            if !has_output && !user.is_compact_summary {
+                return None;
+            }
+            let is_meta = matches!(user.content.as_slice(), [UserContent::MetaText(_)]);
+            let mut value = serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": crate::utils::strip_ansi::strip_ansi(content),
+                },
+                "session_id": crate::bootstrap::state::get_session_id(),
+                "parent_tool_use_id": null,
+                "uuid": user.uuid,
+                "timestamp": user.timestamp,
+                "isReplay": !user.is_compact_summary,
+            });
+            // `isMeta || isVisibleInTranscriptOnly`: undefined drops out.
+            if is_meta || user.is_visible_in_transcript_only {
+                value["isSynthetic"] = serde_json::json!(true);
+            }
+            Some(value)
+        }
+        Message::System(
+            SystemMessage::LocalCommand { .. } | SystemMessage::CompactBoundary { .. },
+        ) => stream_message_value(message),
+        _ => None,
+    }
+}
+
 pub(crate) fn stream_message_value(message: &Message) -> Option<serde_json::Value> {
     let session_id = crate::bootstrap::state::get_session_id();
     match message {
@@ -2791,6 +2906,108 @@ mod tests {
             );
             assert_eq!(emitted.last().unwrap()["subtype"], "success", "{selection}");
         }
+    }
+
+    /// Runs one non-querying input through a fresh engine and returns what it
+    /// emitted and the history it kept.
+    async fn submit_local_input(input: &str) -> (Vec<serde_json::Value>, Vec<Message>) {
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_emitted = emitted.clone();
+        let mut engine = QueryEngine::new(QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: Some(QueryEngine::output_sink(move |message| {
+                sink_emitted.lock().unwrap().push(message);
+            })),
+            permission_resolver: None,
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+        });
+        engine.session_start_completed = true;
+        let result = engine.submit_message(input.to_string(), None).await;
+        assert_eq!(result, Ok(()), "{input}");
+        let emitted = emitted.lock().unwrap().clone();
+        (emitted, engine.get_messages().to_vec())
+    }
+
+    /// CC `QueryEngine.ts:556-639` for a `local` text command (oracle: `-p
+    /// /cost` under Node and Bun): init, the output as an assistant message
+    /// carrying the `local_command` row's uuid, then the result — its text
+    /// the command's, `num_turns` the history's length less one. The rows
+    /// (caveat, command, output) join the history.
+    #[tokio::test]
+    async fn a_local_text_command_answers_with_its_output_like_official() {
+        // Logged out: `/cost` answers with `formatTotalCost()`, all dimmed
+        // (a subscriber gets a plain sentence).
+        let (_logged_out, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        let _settings = IsolatedProjectSettings::pin();
+        // Colored output, so the assistant's copy shows the ANSI stripped
+        // while the result keeps the command's raw value
+        // (`processSlashCommand.tsx:933`).
+        let previous_level = chalk::stdout_level();
+        chalk::set_stdout_level(3);
+
+        let (emitted, history) = submit_local_input("/cost").await;
+        chalk::set_stdout_level(previous_level);
+
+        assert_eq!(history.len(), 3);
+        let Message::System(crate::types::message::SystemMessage::LocalCommand { base, content }) =
+            &history[2]
+        else {
+            panic!(
+                "expected the local_command output row, got {:?}",
+                history[2]
+            );
+        };
+        let output = content
+            .strip_prefix("<local-command-stdout>")
+            .and_then(|rest| rest.strip_suffix("</local-command-stdout>"))
+            .expect("stdout-wrapped output");
+        let kinds = emitted
+            .iter()
+            .map(|value| {
+                value["subtype"]
+                    .as_str()
+                    .unwrap_or(value["type"].as_str().unwrap_or_default())
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["init", "assistant", "success"]);
+        assert_eq!(emitted[1]["uuid"], serde_json::json!(base.uuid));
+        assert!(output.contains('\u{1b}'), "{output:?}");
+        assert_eq!(
+            emitted[1]["message"]["content"][0]["text"],
+            serde_json::json!(crate::utils::strip_ansi::strip_ansi(output).trim())
+        );
+        assert_eq!(emitted[2]["result"], serde_json::json!(output));
+        assert_eq!(emitted[2]["num_turns"], 2);
+    }
+
+    /// CC `processSlashCommand.tsx:443-470` + `QueryEngine.ts:556-639`
+    /// (oracle: `/nosuch arg`): only init and the result reach the caller;
+    /// the caveat, the answer and the args warning all join the history.
+    #[tokio::test]
+    async fn an_unknown_skill_answers_in_the_result_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+
+        let (emitted, history) = submit_local_input("/nosuch arg").await;
+
+        let kinds = emitted
+            .iter()
+            .map(|value| value["subtype"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["init", "success"]);
+        assert_eq!(emitted[1]["result"], "Unknown skill: nosuch");
+        assert_eq!(emitted[1]["num_turns"], 2);
+        assert_eq!(history.len(), 3);
+        assert!(matches!(
+            &history[2],
+            Message::System(crate::types::message::SystemMessage::Informational { content, .. })
+                if content == "Args from unknown skill: arg"
+        ));
     }
 
     #[tokio::test]

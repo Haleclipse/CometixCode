@@ -188,18 +188,13 @@ pub(crate) fn local_command_output_to_sdk_assistant_message(
     raw_content: &str,
     uuid: &str,
 ) -> Value {
-    // Carrier for strip-ansi: CSI, OSC (BEL/ST terminated), and two-byte ESC
-    // control sequences. Unlike a color-only regex this also removes OSC links.
-    static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:\x1b\]|\x{009d})[^\x07\x1b\x{009c}]*(?:\x07|\x1b\\|\x{009c})|(?:\x1b\[|\x{009b})[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-Z\\-_]").unwrap()
-    });
     static STDOUT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"<local-command-stdout>([\s\S]*?)</local-command-stdout>").unwrap()
     });
     static STDERR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"<local-command-stderr>([\s\S]*?)</local-command-stderr>").unwrap()
     });
-    let clean_content = ANSI.replace_all(raw_content, "");
+    let clean_content = crate::utils::strip_ansi::strip_ansi(raw_content);
     let clean_content = STDOUT.replace(&clean_content, "$1");
     let clean_content = STDERR.replace(&clean_content, "$1");
     let synthetic = super::create_assistant_message_value(clean_content.js_trim().to_string());

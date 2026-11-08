@@ -102,6 +102,8 @@ pub fn call(
                 ),
         }),
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 

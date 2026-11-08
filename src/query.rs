@@ -769,32 +769,40 @@ where
     // Maps to CC `processAtMentionedFiles(...)`: explicit @file/@dir
     // attachments are resolved before the initial model request, not after the
     // first tool batch. Read state updates flow back into the loop context.
-    if matches!(params.query_source, QuerySource::Prompt) {
-        // Prompt slash commands (including inline skills) run attachment
-        // extraction over their expanded prompt body, not the visible `/name`
-        // command. Ordinary prompts continue to use the submitted input.
-        let attachment_input = model_messages
+    // Prompt slash commands (including inline skills) run attachment
+    // extraction over their expanded prompt body, not the visible `/name`
+    // command (`processSlashCommand.tsx:1215-1244`). Any other slash input
+    // extracts none (`processUserInput.ts:496-499`: no attachments for prompt
+    // input starting with `/`), so a path-like input that fell back to a
+    // prompt (`processSlashCommand.tsx:479-489`) goes out without them.
+    // Ordinary prompts use the submitted input.
+    let attachment_input = if params.input.starts_with('/') {
+        // The submitted prompt is the last user message; a prompt command's
+        // expanded body travels as `MetaText`, which CC reads even when
+        // pasted images precede it in the meta envelope (`:1223-1226`).
+        model_messages
             .iter()
             .rev()
             .find_map(|message| match message {
-                // The old `Prompt { is_meta: true }` read — the expanded
-                // slash-command prompt body travels as a `MetaText` block.
-                Message::User(message) if params.input.trim_start().starts_with('/') => {
-                    // CC processSlashCommand.tsx:1223-1226 reads prompt text
-                    // even when pasted images precede it in the meta envelope.
-                    let text = message
-                        .content
-                        .iter()
-                        .filter_map(|block| match block {
-                            UserContent::MetaText(text) => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    (!text.is_empty()).then(|| text.join(" "))
-                }
+                Message::User(message) => Some(message),
                 _ => None,
             })
-            .unwrap_or_else(|| params.input.clone());
+            .and_then(|message| {
+                let text = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        UserContent::MetaText(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (!text.is_empty()).then(|| text.join(" "))
+            })
+    } else {
+        Some(params.input.clone())
+    };
+    if let (QuerySource::Prompt, Some(attachment_input)) = (&params.query_source, attachment_input)
+    {
         for attachment in crate::utils::attachments::process_user_input_attachments(
             &attachment_input,
             &mut params.tool_use_context,
@@ -1212,7 +1220,12 @@ where
             // context still exceeds the manual-compact safety margin, return a
             // terminal API-error row instead of making a doomed model request.
             if should_preempt_context_blocking_limit(&params.query_source, autocompact_compacted) {
-                let model_for_token_warning = crate::utils::model::model::get_main_loop_model();
+                // CC `query.ts:637-640`: `toolUseContext.options.mainLoopModel`.
+                let model_for_token_warning = params
+                    .tool_use_context
+                    .main_loop_model
+                    .clone()
+                    .unwrap_or_else(crate::utils::model::model::get_main_loop_model);
                 let token_usage =
                     crate::utils::tokens::token_count_with_estimation(&messages_for_query)
                         .saturating_sub(snip_tokens_freed);

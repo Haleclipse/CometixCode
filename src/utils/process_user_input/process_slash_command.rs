@@ -235,6 +235,45 @@ fn next_id(uuid: Option<String>) -> String {
     uuid.unwrap_or_else(|| Uuid::new_v4().to_string())
 }
 
+/// Maps to: CC `processSlashCommand.tsx:383-387` `looksLikeCommand`: only
+/// `[a-zA-Z0-9:_-]`.
+pub(crate) fn looks_like_command(command_name: &str) -> bool {
+    command_name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+}
+
+/// CC `processSlashCommand.tsx:404-417`, `:443-470`: slash input answered
+/// without a query — the caveat (added on the way out, as
+/// [`prepend_local_command_caveat`] does for CC's unconditional exits), the
+/// answer as a user row of its own, an optional UI-only warning, and the
+/// answer as the headless result.
+fn unanswered_slash_input_result(
+    answer: String,
+    warning: Option<String>,
+) -> ProcessUserInputBaseResult {
+    let mut messages = vec![RenderableMessage::user(
+        Uuid::new_v4().to_string(),
+        answer.clone(),
+    )];
+    if let Some(warning) = warning {
+        messages.push(RenderableMessage::system_notice(
+            Uuid::new_v4().to_string(),
+            warning,
+            SystemMessageLevel::Warning,
+        ));
+    }
+    ProcessUserInputBaseResult {
+        messages,
+        should_query: false,
+        allowed_tools: None,
+        local_action: None,
+        query_source: QuerySource::Prompt,
+        model: None,
+        result_text: Some(answer),
+    }
+}
+
 fn warning_result(uuid: Option<String>, text: impl Into<String>) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: vec![RenderableMessage::system_notice(
@@ -246,6 +285,8 @@ fn warning_result(uuid: Option<String>, text: impl Into<String>) -> ProcessUserI
         allowed_tools: None,
         local_action: None,
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -301,6 +342,8 @@ pub fn mcp_prompt_slash_command_result(
         allowed_tools: None,
         local_action: None,
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -335,6 +378,8 @@ pub fn mcp_prompt_slash_command_error_result(
         allowed_tools: None,
         local_action: None,
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     };
     prepend_local_command_caveat(&mut result);
     result
@@ -476,6 +521,10 @@ fn get_messages_for_prompt_slash_command(
     // from expanded prompt blocks via getAttachmentMessages(skipSkillDiscovery)
     // before command_permissions. That extraction is not wired here yet;
     // sharing this owner with Skill does not supply @file/MCP/agent attachments.
+    let model = command
+        .prompt_command
+        .as_ref()
+        .and_then(|prompt| prompt.model.clone());
     Ok(ProcessUserInputBaseResult {
         messages: vec![
             RenderableMessage::user(
@@ -488,10 +537,7 @@ fn get_messages_for_prompt_slash_command(
                 kind: RenderableMessageKind::Attachment(
                     crate::utils::attachments::Attachment::CommandPermissions {
                         allowed_tools: allowed_tools.clone(),
-                        model: command
-                            .prompt_command
-                            .as_ref()
-                            .and_then(|prompt| prompt.model.clone()),
+                        model: model.clone(),
                     },
                 ),
             },
@@ -500,6 +546,9 @@ fn get_messages_for_prompt_slash_command(
         allowed_tools: Some(allowed_tools),
         local_action: None,
         query_source: QuerySource::Prompt,
+        // CC `:1254-1260`: `model: command.model`.
+        model,
+        result_text: None,
     })
 }
 
@@ -544,6 +593,8 @@ pub(crate) fn system_display_local_command_result(
             allowed_tools: None,
             local_action: None,
             query_source: QuerySource::Prompt,
+            model: None,
+            result_text: None,
         };
     }
 
@@ -567,6 +618,8 @@ pub(crate) fn system_display_local_command_result(
         allowed_tools: None,
         local_action: None,
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -587,6 +640,8 @@ fn local_command_result(
         allowed_tools: None,
         local_action,
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -610,6 +665,8 @@ pub(crate) fn model_visible_local_command_result(
         allowed_tools: None,
         local_action,
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -635,6 +692,9 @@ pub(crate) fn local_text_command_messages(
     user_message: crate::types::message::UserMessage,
     output: Result<String, String>,
 ) -> ProcessUserInputBaseResult {
+    // `resultText: result.value` on the text result only; the catch leaves
+    // it unset.
+    let result_text = output.as_ref().ok().cloned();
     let (tag, output) = match output {
         Ok(output) => (crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG, output),
         Err(error) => (crate::constants::xml::LOCAL_COMMAND_STDERR_TAG, error),
@@ -658,6 +718,8 @@ pub(crate) fn local_text_command_messages(
         allowed_tools: None,
         local_action: None,
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text,
     }
 }
 
@@ -774,6 +836,8 @@ fn local_command_ui_done_rows(
             allowed_tools: None,
             local_action: None,
             query_source: QuerySource::Prompt,
+            model: None,
+            result_text: None,
         };
     }
     let mut result = if display == Some(CommandResultDisplay::System) {
@@ -816,6 +880,8 @@ pub(crate) fn open_local_command_ui(
             invocation,
         }),
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -904,6 +970,8 @@ pub(crate) fn call_export(
         should_query: false,
         allowed_tools: None,
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 define_local_ui_call!(call_permissions, LocalCommandUi::Permissions);
@@ -932,6 +1000,8 @@ pub(crate) fn call_resume(
                 invocation,
             }),
             query_source: QuerySource::Prompt,
+            model: None,
+            result_text: None,
         }
     }
 }
@@ -973,6 +1043,8 @@ pub(crate) fn call_compact(
             user_message: local_command_input_row(command, args, uuid),
         }),
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -992,6 +1064,8 @@ pub(crate) fn call_clear(
             user_message: local_command_input_row(command, args, uuid),
         }),
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -1025,6 +1099,8 @@ pub(crate) fn call_context(
             invocation,
         }),
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -1071,6 +1147,8 @@ pub(crate) fn call_plan(
                 invocation: invocation(command, args),
             }),
             query_source: QuerySource::Prompt,
+            model: None,
+            result_text: None,
         },
     }
 }
@@ -1189,6 +1267,8 @@ pub(crate) fn call_terminal_setup(
         should_query: false,
         allowed_tools: None,
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -1234,6 +1314,8 @@ pub(crate) fn call_copy(
                 invocation: invocation(command, args),
             }),
             query_source: QuerySource::Prompt,
+            model: None,
+            result_text: None,
         },
         crate::commands::copy::copy::CopyCall::Picker(data) => {
             open_local_command_ui(LocalCommandUi::Copy { data }, invocation(command, args))
@@ -1276,6 +1358,8 @@ pub(crate) fn call_rename(
                 allowed_tools: None,
                 local_action: None,
                 query_source: QuerySource::Prompt,
+                model: None,
+                result_text: None,
             }
         }
         crate::commands::rename::RenameCall::Generate(request) => ProcessUserInputBaseResult {
@@ -1287,6 +1371,8 @@ pub(crate) fn call_rename(
                 invocation: invocation(command, args),
             }),
             query_source: QuerySource::Prompt,
+            model: None,
+            result_text: None,
         },
     }
 }
@@ -1303,6 +1389,8 @@ pub(crate) fn call_rewind(
         allowed_tools: None,
         local_action: Some(SlashCommandAction::OpenMessageSelector),
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -1318,6 +1406,8 @@ pub(crate) fn call_exit(
         allowed_tools: None,
         local_action: Some(SlashCommandAction::Exit),
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 
@@ -1427,28 +1517,69 @@ fn process_slash_command_inner(
     context: &crate::tool::ToolUseContext,
     image_content_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
+    // CC `processSlashCommand.tsx:401-418`: input that does not parse as a
+    // command is answered in place, without a query.
     let Some(parsed) = crate::utils::slash_command_parsing::parse_slash_command(input) else {
-        return warning_result(uuid, "Commands are in the form `/command [args]`");
-    };
-
-    if parsed.name.is_empty() {
-        return warning_result(uuid, "Commands are in the form `/command [args]`");
-    }
-
-    // CC processSlashCommand.tsx:420-426 passes the exact parsed name to hasCommand.
-    let registry_name = parsed.name.as_str();
-    let Some(command) = commands::find_command(registry_name, registry) else {
-        return warning_result(uuid, format!("Unknown command: /{}", parsed.name));
-    };
-
-    if !commands::is_command_enabled(command) {
-        return warning_result(
-            uuid,
-            format!(
-                "Command /{} is currently disabled.",
-                commands::get_command_name(command)
-            ),
+        return unanswered_slash_input_result(
+            "Commands are in the form `/command [args]`".to_string(),
+            None,
         );
+    };
+
+    // CC processSlashCommand.tsx:429 passes the exact parsed name to
+    // hasCommand over a list that holds enabled commands only
+    // (`getCommands`, `commands.ts:483-485`), so the lookup runs over the
+    // enabled ones.
+    let registry_name = parsed.name.as_str();
+    let Some(command) = registry.iter().find(|command| {
+        commands::is_command_enabled(command)
+            && commands::find_command(registry_name, std::slice::from_ref(*command)).is_some()
+    }) else {
+        // `:427-490`: a name that looks like a command and is not a path
+        // under `/` is an unknown skill; anything else is a prompt.
+        let is_file_path = crate::utils::fs_operations::get_fs_implementation()
+            .stat_sync(std::path::Path::new(&format!("/{}", parsed.name)))
+            .is_ok();
+        if looks_like_command(&parsed.name) && !is_file_path {
+            return unanswered_slash_input_result(
+                format!("Unknown skill: {}", parsed.name),
+                // gh-32591: the args survive as a UI-only warning.
+                (!parsed.args.is_empty())
+                    .then(|| format!("Args from unknown skill: {}", parsed.args)),
+            );
+        }
+        return ProcessUserInputBaseResult {
+            messages: vec![RenderableMessage::user(next_id(uuid), input.to_string())],
+            should_query: true,
+            allowed_tools: None,
+            local_action: None,
+            query_source: QuerySource::Prompt,
+            model: None,
+            result_text: None,
+        };
+    };
+
+    // CC `:710-728`: a skill only the model may invoke is refused, without
+    // a query.
+    if !command.user_invocable {
+        return ProcessUserInputBaseResult {
+            messages: vec![
+                RenderableMessage::user(Uuid::new_v4().to_string(), format!("/{}", parsed.name)),
+                RenderableMessage::user(
+                    Uuid::new_v4().to_string(),
+                    format!(
+                        "This skill can only be invoked by Claude, not directly by users. Ask Claude to use the \"{}\" skill for you.",
+                        parsed.name
+                    ),
+                ),
+            ],
+            should_query: false,
+            allowed_tools: None,
+            local_action: None,
+            query_source: QuerySource::Prompt,
+            model: None,
+            result_text: None,
+        };
     }
 
     // CC :507-510 forwards parsedArgs without a second trim.
@@ -1531,13 +1662,6 @@ mod tests {
             &result.messages[1..]
         } else {
             &result.messages
-        }
-    }
-
-    fn warning_text(result: &ProcessUserInputBaseResult) -> &str {
-        match &rows_after_caveat(result)[0].kind {
-            RenderableMessageKind::System(SystemMessage::Informational { content, .. }) => content,
-            other => panic!("expected system warning, got {other:?}"),
         }
     }
 
@@ -2046,8 +2170,11 @@ mod tests {
         );
     }
 
+    /// CC `processSlashCommand.tsx:443-470`: the caveat, the answer as a
+    /// user row of its own (not the submitted uuid), the args as a UI-only
+    /// warning, and the answer as the result text.
     #[test]
-    fn process_slash_command_unknown_is_warning_and_non_querying() {
+    fn process_slash_command_unknown_is_an_unknown_skill_like_official() {
         let result = process_slash_command(
             "/does-not-exist abc",
             Some("u1".to_string()),
@@ -2056,8 +2183,69 @@ mod tests {
 
         assert!(!result.should_query);
         assert!(result.local_action.is_none());
-        assert_eq!(rows_after_caveat(&result)[0].uuid, "u1");
-        assert!(warning_text(&result).contains("Unknown command: /does-not-exist"));
+        let rows = rows_after_caveat(&result);
+        assert_ne!(rows[0].uuid, "u1");
+        assert_eq!(user_text(&rows[0]), "Unknown skill: does-not-exist");
+        assert!(matches!(
+            &rows[1].kind,
+            RenderableMessageKind::System(SystemMessage::Informational { content, .. })
+                if content == "Args from unknown skill: abc"
+        ));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            result.result_text.as_deref(),
+            Some("Unknown skill: does-not-exist")
+        );
+    }
+
+    /// CC `processSlashCommand.tsx:710-728`: a skill only the model may invoke
+    /// is refused without a query and without a result text.
+    #[test]
+    fn process_slash_command_refuses_a_model_only_skill_like_official() {
+        let mut hidden = get_commands()[0].clone();
+        hidden.name = std::borrow::Cow::Borrowed("hidden");
+        hidden.aliases.clear();
+        hidden.user_invocable = false;
+
+        let result = process_slash_command("/hidden arg", Some("u1".to_string()), &[hidden]);
+
+        assert!(!result.should_query);
+        assert_eq!(result.result_text, None);
+        let rows = rows_after_caveat(&result);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(user_text(&rows[0]), "/hidden");
+        assert_eq!(
+            user_text(&rows[1]),
+            "This skill can only be invoked by Claude, not directly by users. Ask Claude to use the \"hidden\" skill for you."
+        );
+    }
+
+    /// `:443-490`: without args there is no warning; a name that is not
+    /// command-shaped, or that names a path under `/`, is a prompt.
+    #[test]
+    fn process_slash_command_routes_unknown_names_like_official() {
+        let bare = process_slash_command("/does-not-exist", None, get_commands());
+        assert_eq!(rows_after_caveat(&bare).len(), 1);
+
+        let mut inputs = vec!["/a.b explain"];
+        if cfg!(unix) {
+            inputs.push("/tmp explain this");
+        }
+        for input in inputs {
+            let result = process_slash_command(input, Some("u2".to_string()), get_commands());
+            assert!(result.should_query, "{input}");
+            assert_eq!(result.messages.len(), 1, "{input}");
+            assert_eq!(result.messages[0].uuid, "u2");
+            assert_eq!(user_text(&result.messages[0]), input);
+            assert_eq!(result.result_text, None);
+        }
+
+        let unparsed = process_slash_command("/", None, get_commands());
+        assert!(!unparsed.should_query);
+        assert_eq!(
+            unparsed.result_text.as_deref(),
+            Some("Commands are in the form `/command [args]`")
+        );
     }
 
     fn disabled() -> bool {
@@ -2065,7 +2253,9 @@ mod tests {
     }
 
     #[test]
-    fn process_slash_command_disabled_is_warning_and_non_querying() {
+    /// CC's command list holds enabled commands only (`getCommands`), so a
+    /// disabled command is an unknown skill.
+    fn process_slash_command_disabled_is_an_unknown_skill_like_official() {
         let mut blocked = get_commands()[0].clone();
         blocked.name = std::borrow::Cow::Borrowed("blocked");
         blocked.aliases.clear();
@@ -2076,7 +2266,10 @@ mod tests {
 
         assert!(!result.should_query);
         assert!(result.local_action.is_none());
-        assert!(warning_text(&result).contains("currently disabled"));
+        assert_eq!(
+            result.result_text.as_deref(),
+            Some("Unknown skill: blocked")
+        );
     }
 
     /// `/clear` carries its command row out (CC builds it before `call`,

@@ -60,6 +60,12 @@ pub struct ProcessUserInputBaseResult {
     pub allowed_tools: Option<Vec<String>>,
     pub local_action: Option<SlashCommandAction>,
     pub query_source: QuerySource,
+    /// Maps to CC `ProcessUserInputBaseResult.model`: a prompt command's own
+    /// model, for this ask only (`QueryEngine.ts:488`).
+    pub model: Option<String>,
+    /// Maps to CC `ProcessUserInputBaseResult.resultText`: the text a
+    /// non-querying input leaves as the headless result (`QueryEngine.ts:625`).
+    pub result_text: Option<String>,
 }
 
 /// Maps to: CC `processUserInput.ts:275` `MAX_HOOK_OUTPUT_LENGTH`.
@@ -106,12 +112,18 @@ pub fn apply_user_prompt_submit_hook_results(
                 crate::services::hooks::prompt::get_user_prompt_submit_hook_blocking_message(
                     blocking,
                 );
+            // CC `processUserInput.ts:194-208` returns a new result holding
+            // only the warning, `shouldQuery: false` and the allowed tools:
+            // a prompt command's model, text and action go with it.
             result.messages = vec![RenderableMessage::system_notice(
                 uuid::Uuid::new_v4().to_string(),
                 format!("{message}\n\nOriginal prompt: {original_prompt}"),
                 crate::types::message::SystemMessageLevel::Warning,
             )];
             result.should_query = false;
+            result.model = None;
+            result.result_text = None;
+            result.local_action = None;
             return;
         }
 
@@ -145,9 +157,34 @@ pub fn apply_user_prompt_submit_hook_results(
             });
         }
 
-        // CC's `hook_success` case skips an empty payload outright (`:249-252`)
-        // and truncates the rest; `system_message` is the Rust carrier for the
-        // hook's own textual output.
+        // CC `:238-261`: the hook's message — a `hook_success` attachment is
+        // skipped when empty and truncated otherwise; any other is kept.
+        if let Some(message) = &hook_result.message {
+            match &message.attachment {
+                crate::utils::attachments::Attachment::HookSuccess { content, .. }
+                    if content.is_empty() => {}
+                crate::utils::attachments::Attachment::HookSuccess { .. } => {
+                    let mut attachment = message.attachment.clone();
+                    if let crate::utils::attachments::Attachment::HookSuccess { content, .. } =
+                        &mut attachment
+                    {
+                        *content = apply_truncation(content);
+                    }
+                    result.messages.push(RenderableMessage {
+                        uuid: message.uuid.clone(),
+                        kind: crate::types::message::RenderableMessageKind::Attachment(attachment),
+                    });
+                }
+                attachment => result.messages.push(RenderableMessage {
+                    uuid: message.uuid.clone(),
+                    kind: crate::types::message::RenderableMessageKind::Attachment(
+                        attachment.clone(),
+                    ),
+                }),
+            }
+        }
+
+        // A JSON hook's `systemMessage` (the port's own carrier for it).
         if let Some(system_message) = &hook_result.system_message {
             if !system_message.is_empty() {
                 result.messages.push(RenderableMessage::system_notice(
@@ -238,8 +275,10 @@ pub(crate) async fn continue_processed_user_input(
 /// behalf want [`process_user_input`] instead.
 pub fn process_user_input_base(params: ProcessUserInputParams) -> ProcessUserInputBaseResult {
     match params.mode {
+        // CC `processUserInput.ts:536` tests the input as given; the REPL
+        // trims it before it is queued (`handlePromptSubmit.ts:337`).
         ProcessInputMode::Prompt
-            if !params.skip_slash_commands && params.input.trim_start().starts_with('/') =>
+            if !params.skip_slash_commands && params.input.starts_with('/') =>
         {
             process_slash_command::process_slash_command_with_context(
                 &params.input,
@@ -277,6 +316,8 @@ mod tests {
             allowed_tools: None,
             local_action: None,
             query_source: QuerySource::Prompt,
+            model: None,
+            result_text: None,
         }
     }
 
@@ -363,6 +404,78 @@ mod tests {
         ));
     }
 
+    /// CC `processUserInput.ts:194-208`: the blocked result is a new object —
+    /// a prompt command's model and text do not survive it.
+    #[test]
+    fn a_blocked_prompt_command_keeps_no_model_like_official() {
+        let mut result = queried_result();
+        result.model = Some("claude-haiku-test".to_string());
+        result.result_text = Some("text".to_string());
+        apply_user_prompt_submit_hook_results(
+            &mut result,
+            "the prompt",
+            &hook(|hook| {
+                hook.blocking_error = Some(crate::services::hooks::HookBlockingError {
+                    blocking_error: "no".to_string(),
+                    command: "guard.sh".to_string(),
+                });
+            }),
+        );
+
+        assert_eq!((result.model, result.result_text), (None, None));
+    }
+
+    /// CC `processUserInput.ts:238-261`: the hook's message joins the input —
+    /// a `hook_success` attachment truncated, or skipped when empty.
+    #[test]
+    fn a_hook_message_joins_the_input_like_official() {
+        let success = |content: &str| {
+            crate::types::message::AttachmentMessage::new(
+                crate::utils::attachments::Attachment::HookSuccess {
+                    content: content.to_string(),
+                    hook_name: "UserPromptSubmit".to_string(),
+                    tool_use_id: "t".to_string(),
+                    hook_event: "UserPromptSubmit".to_string(),
+                    stdout: None,
+                    stderr: None,
+                    exit_code: Some(0),
+                    command: None,
+                    duration_ms: None,
+                },
+            )
+        };
+        let mut result = queried_result();
+        apply_user_prompt_submit_hook_results(
+            &mut result,
+            "the prompt",
+            &hook(|hook| hook.message = Some(success("said hi"))),
+        );
+        assert!(result.should_query);
+        assert!(matches!(
+            &result.messages[1].kind,
+            RenderableMessageKind::Attachment(
+                crate::utils::attachments::Attachment::HookSuccess { content, .. }
+            ) if content == "said hi"
+        ));
+
+        let mut empty = queried_result();
+        apply_user_prompt_submit_hook_results(
+            &mut empty,
+            "the prompt",
+            &hook(|hook| hook.message = Some(success(""))),
+        );
+        assert_eq!(empty.messages.len(), 1);
+    }
+
+    /// CC `processUserInput.ts:536`: only input that starts with `/` is a
+    /// slash command; a leading space makes it a prompt.
+    #[test]
+    fn slash_input_is_tested_as_given_like_official() {
+        let result = process_user_input_base(params(" /cost"));
+        assert!(result.should_query);
+        assert_eq!(result.result_text, None);
+    }
+
     /// Maps to: CC `processUserInput.ts:274-280` `applyTruncation`.
     #[test]
     fn hook_output_over_the_limit_is_truncated() {
@@ -387,8 +500,10 @@ mod tests {
 
     #[test]
     fn process_user_input_uses_launch_command_snapshot_instead_of_global_registry() {
+        // A registered command whose name is no path under `/` (which would
+        // make it a prompt, `processSlashCommand.tsx:430-436`).
         let result = process_user_input_base(ProcessUserInputParams {
-            input: "/config".to_string(),
+            input: "/cost".to_string(),
             uuid: Some("command-snapshot".to_string()),
             mode: ProcessInputMode::Prompt,
             pre_expansion_input: None,
@@ -400,12 +515,12 @@ mod tests {
             image_paste_ids: Vec::new(),
         });
 
-        // [0] is CC's synthetic local-command caveat
-        // (processSlashCommand.tsx:675-681); the warning row follows it.
+        // Not in the launch snapshot, so an unknown skill
+        // (processSlashCommand.tsx:443-470) after the caveat.
+        assert_eq!(result.result_text.as_deref(), Some("Unknown skill: cost"));
         assert!(matches!(
             &result.messages[1].kind,
-            RenderableMessageKind::System(SystemMessage::Informational { content: text, .. })
-                if text == "Unknown command: /config"
+            RenderableMessageKind::User { .. }
         ));
     }
 
@@ -442,10 +557,10 @@ mod tests {
     /// come back byte-identical from the outer layer.
     #[tokio::test(flavor = "current_thread")]
     async fn outer_layer_returns_non_querying_dispatch_untouched_like_official() {
-        let base = process_user_input_base(params("/config"));
+        let base = process_user_input_base(params("/cost"));
         assert!(!base.should_query, "unknown command must not query");
 
-        let outer = process_user_input(params("/config")).await;
+        let outer = process_user_input(params("/cost")).await;
 
         assert_eq!(outer.should_query, base.should_query);
         assert_eq!(outer.messages.len(), base.messages.len());

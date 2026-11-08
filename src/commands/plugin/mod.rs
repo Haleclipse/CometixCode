@@ -40,6 +40,8 @@ fn dispatch(
             ),
         }),
         query_source: crate::constants::query_source::QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 

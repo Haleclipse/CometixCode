@@ -139,6 +139,11 @@ pub struct HandlePromptSubmitResult {
     pub allowed_tools: Vec<String>,
     pub query_params: Option<QueryParams>,
     pub local_action: Option<SlashCommandAction>,
+    /// `processUserInput`'s `model`, which `QueryEngine` reads
+    /// (`QueryEngine.ts:410-415`).
+    pub model: Option<String>,
+    /// `processUserInput`'s `resultText`, which `QueryEngine` reads.
+    pub result_text: Option<String>,
 }
 
 /// Rust holder for official `handlePromptSubmit(...)` dependencies.
@@ -208,6 +213,8 @@ impl HandlePromptSubmit {
             allowed_tools: processed.allowed_tools.unwrap_or_default(),
             query_params,
             local_action: processed.local_action,
+            model: processed.model,
+            result_text: processed.result_text,
         }
     }
 
@@ -251,6 +258,8 @@ impl HandlePromptSubmit {
             allowed_tools: processed.allowed_tools.unwrap_or_default(),
             query_params,
             local_action: processed.local_action,
+            model: processed.model,
+            result_text: processed.result_text,
         }
     }
 
@@ -391,6 +400,8 @@ impl HandlePromptSubmit {
             allowed_tools: Vec::new(),
             query_params: None,
             local_action: None,
+            model: None,
+            result_text: None,
         };
         let mut is_first_command = true;
         for command in commands {
@@ -508,6 +519,8 @@ impl HandlePromptSubmit {
             allowed_tools: processed.allowed_tools.unwrap_or_default(),
             query_params,
             local_action: processed.local_action,
+            model: processed.model,
+            result_text: processed.result_text,
         }
     }
 }
@@ -869,6 +882,8 @@ mod tests {
             allowed_tools: Some(vec!["Read(/repo/**)".to_string()]),
             local_action: None,
             query_source: crate::constants::query_source::QuerySource::Prompt,
+            model: None,
+            result_text: None,
         };
 
         let result = handler.submit_processed_prompt_deferred_query(
@@ -997,11 +1012,15 @@ mod tests {
         assert!(!result.should_query);
         assert!(result.pending.is_empty());
         assert!(result.local_action.is_none());
-        // [0] is CC's synthetic local-command caveat
-        // (processSlashCommand.tsx:675-681); the warning row follows it.
+        // CC `processSlashCommand.tsx:443-470`: the caveat, then the answer
+        // as a user row, which is also the result text.
         assert!(matches!(
             &result.messages[1].kind,
-            RenderableMessageKind::System(_)
+            RenderableMessageKind::User { .. }
         ));
+        assert_eq!(
+            result.result_text.as_deref(),
+            Some("Unknown skill: unknown-command")
+        );
     }
 }

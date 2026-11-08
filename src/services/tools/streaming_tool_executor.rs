@@ -1904,7 +1904,14 @@ mod tests {
             ),
             "the skill's allowed-tools must widen tools started after it in the turn"
         );
-        assert_eq!(updated.main_loop_model.as_deref(), Some("opus"));
+        // The skill's model was resolved when it loaded
+        // (`loadSkillsDir.ts:220-225`).
+        assert_eq!(
+            updated.main_loop_model,
+            Some(crate::utils::model::model::parse_user_specified_model(
+                "opus"
+            ))
+        );
     }
 
     #[test]

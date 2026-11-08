@@ -430,6 +430,8 @@ pub fn call(
             invocation: SlashCommandInvocation::new(command.name.as_ref(), args),
         }),
         query_source: QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 

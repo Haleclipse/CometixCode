@@ -31,6 +31,8 @@ pub fn dispatch(
             invocation: SlashCommandInvocation::new(command.name.as_ref(), args),
         }),
         query_source: crate::constants::query_source::QuerySource::Prompt,
+        model: None,
+        result_text: None,
     }
 }
 

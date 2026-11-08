@@ -181,6 +181,7 @@ pub mod status;
 pub mod status_notice_definitions;
 pub mod status_notice_helpers;
 pub mod string_utils;
+pub mod strip_ansi;
 pub mod subprocess_env;
 pub mod suggestions;
 pub mod swarm;

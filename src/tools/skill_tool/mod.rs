@@ -1020,7 +1020,13 @@ mod tests {
             allowed_tools.as_deref(),
             Some(&["Bash".to_string(), "Read".to_string()][..])
         );
-        assert_eq!(model.as_deref(), Some("opus"));
+        // The skill's model was resolved when it loaded.
+        assert_eq!(
+            model,
+            Some(crate::utils::model::model::parse_user_specified_model(
+                "opus"
+            ))
+        );
         // The inline main shape carries no status (SkillTool.ts:768-773).
         assert_eq!(status, None);
         assert_eq!(result.new_messages.len(), 2);
@@ -1036,7 +1042,8 @@ mod tests {
         assert!(
             matches!(&result.new_messages[1], crate::types::message::Message::Attachment(attachment)
             if matches!(&attachment.attachment, crate::utils::attachments::Attachment::CommandPermissions { allowed_tools, model }
-                if allowed_tools == &vec!["Bash".to_string(), "Read".to_string()] && model.as_deref() == Some("opus")))
+                if allowed_tools == &vec!["Bash".to_string(), "Read".to_string()]
+                    && model == &Some(crate::utils::model::model::parse_user_specified_model("opus"))))
         );
     }
 
@@ -1472,7 +1479,13 @@ mod tests {
             modifier.allowed_tools,
             vec!["Bash(printf *)".to_string(), "Read".to_string()]
         );
-        assert_eq!(modifier.model.as_deref(), Some("opus"));
+        // The skill's model was resolved when it loaded.
+        assert_eq!(
+            modifier.model,
+            Some(crate::utils::model::model::parse_user_specified_model(
+                "opus"
+            ))
+        );
         assert_eq!(
             modifier.effort,
             Some(crate::utils::effort::EffortValue::Named("high".to_string()))

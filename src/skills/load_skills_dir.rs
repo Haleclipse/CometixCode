@@ -815,12 +815,19 @@ pub fn load_skills_from_skills_dir(base_path: &Path, source: SkillSource) -> Vec
             }
         };
         let parsed = parse_frontmatter(&raw);
-        let mut fields = parse_skill_frontmatter_fields(
+        // CC `:471-474`: a skill whose fields throw is logged and skipped.
+        let mut fields = match parse_skill_frontmatter_fields(
             &parsed.frontmatter,
             &parsed.content,
             &skill_name,
             "Skill",
-        );
+        ) {
+            Ok(fields) => fields,
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error));
+                continue;
+            }
+        };
         let paths = parse_skill_paths(&parsed.frontmatter);
         let Some(skill) = create_skill_command(CreateSkillCommandInput {
             display_name: fields.display_name.take(),
@@ -866,12 +873,19 @@ fn load_skills_from_commands_dir(cwd: &Path) -> Vec<SkillWithPath> {
             MarkdownConfigSource::UserSettings => SkillSource::UserSettings,
             MarkdownConfigSource::ProjectSettings => SkillSource::ProjectSettings,
         };
-        let parsed = parse_skill_frontmatter_fields(
+        // CC `:612-615`: a command whose fields throw is logged and skipped.
+        let parsed = match parse_skill_frontmatter_fields(
             &file.frontmatter,
             &file.content,
             &cmd_name,
             "Custom command",
-        );
+        ) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error));
+                continue;
+            }
+        };
         let Some(skill) = create_skill_command(CreateSkillCommandInput {
             parsed,
             skill_name: cmd_name,
@@ -1004,16 +1018,26 @@ fn parse_skill_frontmatter_fields(
     markdown_content: &str,
     resolved_name: &str,
     description_fallback_label: &str,
-) -> ParsedSkillFrontmatterFields {
+) -> Result<ParsedSkillFrontmatterFields, String> {
     let validated_description = coerce_description_to_string(frontmatter.get("description"));
     let description = validated_description.clone().unwrap_or_else(|| {
         extract_description_from_markdown(markdown_content, description_fallback_label)
     });
 
-    let model = string_field(frontmatter, "model").and_then(|model| {
-        let trimmed = model.trim();
-        (!trimmed.is_empty() && trimmed != "inherit").then(|| trimmed.to_string())
-    });
+    // CC `loadSkillsDir.ts:220-225`: exactly `'inherit'` is none, as is any
+    // falsy value; anything else goes through `parseUserSpecifiedModel` here,
+    // at load. Its `.trim()` throws on a truthy non-string, and the caller's
+    // catch skips the whole skill (`:472`, `:613`).
+    let model = match frontmatter.get("model") {
+        Some(Value::String(model)) if model == "inherit" || model.is_empty() => None,
+        Some(Value::String(model)) => Some(crate::utils::model::model::parse_user_specified_model(
+            model,
+        )),
+        Some(value) if crate::utils::zod::js_to_boolean(value) => {
+            return Err("modelInput.trim is not a function".to_string());
+        }
+        _ => None,
+    };
     let effort_raw = string_field(frontmatter, "effort");
     let effort = effort_raw
         .as_deref()
@@ -1026,7 +1050,7 @@ fn parse_skill_frontmatter_fields(
         );
     }
 
-    ParsedSkillFrontmatterFields {
+    Ok(ParsedSkillFrontmatterFields {
         display_name: string_field(frontmatter, "name"),
         description,
         has_user_specified_description: validated_description.is_some(),
@@ -1050,7 +1074,7 @@ fn parse_skill_frontmatter_fields(
         agent: string_field(frontmatter, "agent"),
         shell: parse_shell_frontmatter(frontmatter.get("shell"), resolved_name),
         hooks: parse_hooks_from_frontmatter(frontmatter, resolved_name),
-    }
+    })
 }
 
 fn string_field(frontmatter: &BTreeMap<String, Value>, key: &str) -> Option<String> {
@@ -1511,7 +1535,8 @@ mod tests {
             Value::String("Bash(echo one, echo two), Read".to_string()),
         )]);
 
-        let parsed = parse_skill_frontmatter_fields(&frontmatter, "body", "review", "Skill");
+        let parsed =
+            parse_skill_frontmatter_fields(&frontmatter, "body", "review", "Skill").unwrap();
 
         assert_eq!(
             parsed.allowed_tools,
@@ -1540,7 +1565,13 @@ mod tests {
             skill.paths.as_deref(),
             Some(&["src".to_string(), "tests".to_string()][..])
         );
-        assert_eq!(skill.model.as_deref(), Some("opus"));
+        // `parseUserSpecifiedModel` at load (`loadSkillsDir.ts:220-225`).
+        assert_eq!(
+            skill.model,
+            Some(crate::utils::model::model::parse_user_specified_model(
+                "opus"
+            ))
+        );
         let prompt = skill
             .get_prompt_for_command_without_shell(Some("core quick"), "session-1")
             .unwrap();
@@ -1554,6 +1585,42 @@ mod tests {
             .get_prompt_for_command_without_shell(Some("core quick"), "s[$&]")
             .unwrap();
         assert!(prompt.contains("Session=s[${CLAUDE_SESSION_ID}]"));
+    }
+
+    /// CC `loadSkillsDir.ts:220-225`: `inherit` and falsy values are no
+    /// model; a truthy non-string throws in `parseUserSpecifiedModel`, and
+    /// the loader's catch drops that skill (`:471-474`).
+    #[test]
+    fn a_skill_model_reads_like_official() {
+        let root = temp_dir("skills-model");
+        let skills = root.join("skills");
+        for (name, model) in [
+            ("inherit", "inherit"),
+            ("falsy", "false"),
+            ("zero", "0"),
+            ("truthy", "true"),
+            ("number", "4"),
+        ] {
+            write_file(
+                &skills.join(name).join("SKILL.md"),
+                &format!("---\ndescription: d\nmodel: {model}\n---\nBody"),
+            );
+        }
+
+        let loaded = load_skills_from_skills_dir(&skills, SkillSource::ProjectSettings);
+        let mut models = loaded
+            .iter()
+            .map(|loaded| (loaded.skill.name.to_string(), loaded.skill.model.clone()))
+            .collect::<Vec<_>>();
+        models.sort();
+        assert_eq!(
+            models,
+            [
+                ("falsy".to_string(), None),
+                ("inherit".to_string(), None),
+                ("zero".to_string(), None),
+            ]
+        );
     }
 
     /// CC `:435` reads SKILL.md with `readFile(…, { encoding: 'utf-8' })`: a
