@@ -1142,6 +1142,8 @@ pub fn filter_unresolved_tool_uses(
 /// has_only_whitespace_text_content. Identity is an envelope carrier, not content.
 pub(crate) trait AssistantTextBlock {
     fn text(&self) -> Option<&str>;
+    /// CC's `block.type === 'thinking' || block.type === 'redacted_thinking'`.
+    fn is_thinking(&self) -> bool;
     fn is_envelope(&self) -> bool {
         false
     }
@@ -1154,12 +1156,21 @@ impl AssistantTextBlock for crate::types::message::AssistantContent {
             _ => None,
         }
     }
+    fn is_thinking(&self) -> bool {
+        matches!(self, Self::Thinking { .. } | Self::RedactedThinking { .. })
+    }
     fn is_envelope(&self) -> bool {
         matches!(self, Self::MessageIdentity(_))
     }
 }
 
 impl AssistantTextBlock for Value {
+    fn is_thinking(&self) -> bool {
+        matches!(
+            self.get("type").and_then(Value::as_str),
+            Some("thinking" | "redacted_thinking")
+        )
+    }
     fn text(&self) -> Option<&str> {
         if self.get("type").and_then(Value::as_str) != Some("text") {
             return None;
@@ -1178,6 +1189,8 @@ pub(crate) trait TranscriptMessageCarrier: Sized {
     type AssistantBlock: AssistantTextBlock;
     type User: UserMessageCarrier + Clone;
     fn assistant_content(&self) -> Option<&[Self::AssistantBlock]>;
+    /// An assistant row's API `message.id`.
+    fn assistant_message_id(&self) -> Option<&str>;
     fn uuid_value(&self) -> Option<Value>;
     fn user_mut(&mut self) -> Option<&mut Self::User>;
     fn into_user(self) -> Result<Self::User, Self>;
@@ -1190,6 +1203,12 @@ impl TranscriptMessageCarrier for Message {
     fn assistant_content(&self) -> Option<&[Self::AssistantBlock]> {
         match self {
             Self::Assistant(assistant) => Some(&assistant.content),
+            _ => None,
+        }
+    }
+    fn assistant_message_id(&self) -> Option<&str> {
+        match self {
+            Self::Assistant(assistant) => assistant.api_message_id(),
             _ => None,
         }
     }
@@ -1223,6 +1242,12 @@ impl TranscriptMessageCarrier for Value {
         self.pointer("/message/content")
             .and_then(Value::as_array)
             .map(Vec::as_slice)
+    }
+    fn assistant_message_id(&self) -> Option<&str> {
+        if self.get("type").and_then(Value::as_str) != Some("assistant") {
+            return None;
+        }
+        self.pointer("/message/id").and_then(Value::as_str)
     }
     fn uuid_value(&self) -> Option<Value> {
         self.get("uuid").cloned()
@@ -1302,41 +1327,70 @@ pub(crate) fn filter_whitespace_only_assistant_messages<M: TranscriptMessageCarr
 /// "thinking blocks cannot be modified".
 ///
 /// Declared here for the same reason as the function above — CC exports it from
-/// this file and `resumeAgent.ts:13-18` imports it.
+/// this file, and its three callers (`messages.ts:2311`, `resumeAgent.ts:71`,
+/// `conversationRecovery.ts:194`) share this one owner over the typed and the
+/// raw carrier.
 ///
-/// SEAM (`:5000-5015` first pass, `:5039-5045` second): CC keeps a thinking-only
-/// row when ANOTHER row carries the same `message.id` and has non-thinking
-/// content, because `normalizeMessagesForAPI()` will merge them. This port drops
-/// every thinking-only row instead, and cannot yet do otherwise: the BetaMessage
-/// id is not on `AssistantMessage` — it is out-of-band in
-/// `types/message.rs#AssistantMessageIdentity::api_message_id`, which the
-/// transcript loader does not thread into the typed row. Closing it is that
-/// carrier's batch, not a change local to this function. The port is strictly
-/// more aggressive, so it can only drop a row CC would have merged; it never
-/// keeps one CC removes.
-pub fn filter_orphaned_thinking_only_messages(
-    messages: Vec<crate::types::message::Message>,
-) -> Vec<crate::types::message::Message> {
-    use crate::types::message::{AssistantContent, Message};
+/// A thinking-only row is kept when ANOTHER row with the same `message.id`
+/// has non-thinking content (`:5000-5015`, `:5039-5045`): the per-block rows a
+/// stream yields carry one id, and `normalizeMessagesForAPI` merges them.
+/// Every check skips Rust's `MessageIdentity` envelope, which CC's content
+/// never holds: a streamed thinking row is `[Thinking, MessageIdentity]`, and
+/// counting the envelope as content kept every such row.
+pub(crate) fn filter_orphaned_thinking_only_messages<M: TranscriptMessageCarrier>(
+    messages: Vec<M>,
+) -> Vec<M> {
+    // First pass: collect message.ids that have non-thinking content.
+    let mut message_ids_with_non_thinking_content = std::collections::HashSet::new();
+    for message in &messages {
+        let Some(content) = message.assistant_content() else {
+            continue;
+        };
+        let has_non_thinking = content
+            .iter()
+            .any(|block| !block.is_envelope() && !block.is_thinking());
+        // CC tests `msg.message.id` for truthiness: an empty id is no id.
+        if has_non_thinking {
+            if let Some(id) = message.assistant_message_id().filter(|id| !id.is_empty()) {
+                message_ids_with_non_thinking_content.insert(id.to_owned());
+            }
+        }
+    }
 
+    // Second pass: filter out thinking-only messages that are truly orphaned.
     messages
         .into_iter()
         .filter(|message| {
-            let Message::Assistant(assistant) = message else {
+            let Some(content) = message.assistant_content() else {
                 return true;
             };
-            // CC `:5024-5026` — an empty content array is kept ("handled
-            // elsewhere"), and `every` over an empty array is `true`, so the
-            // explicit guard is what keeps such a row alive.
-            if assistant.content.is_empty() {
+            let block_count = content.iter().filter(|block| !block.is_envelope()).count();
+            // CC `:5024-5026`: an empty content array is kept.
+            if block_count == 0 {
                 return true;
             }
-            !assistant.content.iter().all(|block| {
-                matches!(
-                    block,
-                    AssistantContent::Thinking { .. } | AssistantContent::RedactedThinking { .. }
-                )
+            let all_thinking = content
+                .iter()
+                .filter(|block| !block.is_envelope())
+                .all(AssistantTextBlock::is_thinking);
+            if !all_thinking {
+                return true;
+            }
+            if message.assistant_message_id().is_some_and(|id| {
+                !id.is_empty() && message_ids_with_non_thinking_content.contains(id)
             })
+            {
+                return true;
+            }
+            crate::services::analytics::log_event(
+                "tengu_filtered_orphaned_thinking_message",
+                serde_json::json!({
+                    "messageUUID": message.uuid_value(),
+                    "messageId": message.assistant_message_id(),
+                    "blockCount": block_count,
+                }),
+            );
+            false
         })
         .collect()
 }
@@ -2272,12 +2326,121 @@ pub fn reorder_attachments_for_api(messages: Vec<Message>) -> Vec<Message> {
     result
 }
 
+/// Maps to: CC `utils/messages.ts:2402-2410` `isToolResultMessage`.
+fn is_tool_result_message(message: &Message) -> bool {
+    matches!(message, Message::User(user)
+        if user.content.iter().any(|block| matches!(block, UserContent::ToolResult(_))))
+}
+
+/// Maps to: CC `utils/messages.ts:2245-2263`: an assistant joins the previous
+/// one with its `message.id`, found walking back past tool results and
+/// assistants of other ids — concurrent agents interleave the per-block rows
+/// of different responses — and stopping at anything else; with none, it is
+/// a message of its own. The join is `mergeAssistantMessages` (`:2389-2400`):
+/// the earlier message with the later one's blocks appended.
+///
+/// The ids compare with `===`, so two rows without one join, as CC's two
+/// `undefined`s do. Messages made by the port carry an id the way CC's do: the
+/// stream's from `message_start`, the synthetic factory's a random one
+/// (`baseCreateAssistantMessage`); rows without one come from outside, such as
+/// bridge history replayed without `message.id` (`print.ts:4042`).
+fn merge_assistant_into_same_message_id(
+    result: &mut Vec<Message>,
+    mut current: crate::types::message::AssistantMessage,
+) {
+    let id = current.api_message_id().map(str::to_owned);
+    for message in result.iter_mut().rev() {
+        match message {
+            Message::Assistant(previous) => {
+                if previous.api_message_id() == id.as_deref() {
+                    previous.content.append(&mut current.content);
+                    return;
+                }
+            }
+            other if is_tool_result_message(other) => {}
+            _ => break,
+        }
+    }
+    result.push(Message::Assistant(current));
+}
+
+/// Maps to: CC `utils/messages.ts:4781-4831`
+/// `filterTrailingThinkingFromLastAssistant`: the API refuses a final
+/// assistant ending in thinking, so its trailing thinking blocks go, and one
+/// left with nothing gets `[No message content]`. The identity envelope is
+/// not a block here either.
+fn filter_trailing_thinking_from_last_assistant(mut messages: Vec<Message>) -> Vec<Message> {
+    use crate::types::message::AssistantContent;
+    let Some(Message::Assistant(last)) = messages.last_mut() else {
+        return messages;
+    };
+    let blocks = || last.content.iter().filter(|block| !block.is_envelope());
+    if !blocks().last().is_some_and(AssistantTextBlock::is_thinking) {
+        return messages;
+    }
+    let block_count = blocks().count();
+    let remaining = blocks()
+        .collect::<Vec<_>>()
+        .iter()
+        .rposition(|block| !block.is_thinking())
+        .map_or(0, |index| index + 1);
+    crate::services::analytics::log_event(
+        "tengu_filtered_trailing_thinking_block",
+        serde_json::json!({
+            "messageUUID": last.uuid,
+            "blocksRemoved": block_count - remaining,
+            "remainingBlocks": remaining,
+        }),
+    );
+    let mut kept = 0;
+    last.content.retain(|block| {
+        if block.is_envelope() {
+            return true;
+        }
+        kept += 1;
+        kept <= remaining
+    });
+    if remaining == 0 {
+        last.content.insert(
+            0,
+            AssistantContent::Text("[No message content]".to_string()),
+        );
+    }
+    messages
+}
+
+/// Maps to: CC `utils/messages.ts:4921-4972` `ensureNonEmptyAssistantContent`:
+/// "all messages must have non-empty content except for the optional final
+/// assistant message", so a non-final assistant with no blocks gets
+/// [`NO_CONTENT_MESSAGE`]. A row that is only the identity envelope (as a
+/// stripped signature block leaves) is such a message.
+fn ensure_non_empty_assistant_content(mut messages: Vec<Message>) -> Vec<Message> {
+    let last_index = messages.len().saturating_sub(1);
+    for (index, message) in messages.iter_mut().enumerate() {
+        let Message::Assistant(assistant) = message else {
+            continue;
+        };
+        if index == last_index || assistant.content.iter().any(|block| !block.is_envelope()) {
+            continue;
+        }
+        crate::services::analytics::log_event(
+            "tengu_fixed_empty_assistant_content",
+            serde_json::json!({"messageUUID": assistant.uuid, "messageIndex": index}),
+        );
+        assistant.content.insert(
+            0,
+            crate::types::message::AssistantContent::Text(NO_CONTENT_MESSAGE.to_string()),
+        );
+    }
+    messages
+}
+
 /// Maps to: CC `utils/messages.ts:1989-2370#normalizeMessagesForAPI`.
 ///
-/// Official normalization merges adjacent user/assistant messages before
-/// pairing repair and API serialization. The Rust typed-history path can
-/// produce split assistant blocks from streaming projection; merge them here so
-/// the SDK request keeps role alternation and tool_use/tool_result adjacency.
+/// Official normalization merges adjacent user messages, and assistant rows
+/// sharing a `message.id` (the per-block rows of one streamed response),
+/// before pairing repair and API serialization. Assistants of different ids
+/// stay apart, so the request can hold consecutive assistants, as CC's can.
 pub fn normalize_messages_for_api(
     messages: Vec<crate::types::message::Message>,
 ) -> Vec<crate::types::message::Message> {
@@ -2431,21 +2594,16 @@ pub fn normalize_messages_for_api_with_model(
             }
             message => message,
         };
+        let message = match message {
+            Message::Assistant(current) => {
+                merge_assistant_into_same_message_id(&mut result, current);
+                continue;
+            }
+            other => other,
+        };
         match (result.last_mut(), message) {
             (Some(Message::User(previous)), Message::User(current)) => {
                 *previous = merge_user_messages(previous.clone(), current);
-            }
-            (Some(Message::Assistant(previous)), Message::Assistant(mut current)) => {
-                previous.content.append(&mut current.content);
-                if current.model.is_some() {
-                    previous.model = current.model;
-                }
-                if current.stop_reason.is_some() {
-                    previous.stop_reason = current.stop_reason;
-                }
-                if current.usage.is_some() {
-                    previous.usage = current.usage;
-                }
             }
             // CC `normalizeMessagesForAPI` filter (utils/messages.ts:2059-2075):
             // progress and the remaining non-local_command system messages
@@ -2476,14 +2634,17 @@ pub fn normalize_messages_for_api_with_model(
             (_, other) => result.push(other),
         }
     }
-    // CC messages.ts:2307-2324: orphaned thinking-only assistants go (once a
-    // synthetic error is dropped, a stream that failed after its thinking
-    // block leaves one standing alone), then whitespace-only ones. Not ported
-    // yet: `filterTrailingThinkingFromLastAssistant` between the two,
-    // `ensureNonEmptyAssistantContent` after, and the gated
-    // `relocateToolReferenceSiblings` before.
-    let result =
-        filter_whitespace_only_assistant_messages(filter_orphaned_thinking_only_messages(result));
+    // CC messages.ts:2307-2324, in its order: orphaned thinking-only
+    // assistants go (once a synthetic error is dropped, a stream that failed
+    // after its thinking block leaves one standing alone), then the last
+    // assistant's trailing thinking, then whitespace-only assistants, then
+    // empty ones get a placeholder. Not ported: the gated
+    // `relocateToolReferenceSiblings` before them.
+    let result = ensure_non_empty_assistant_content(filter_whitespace_only_assistant_messages(
+        filter_trailing_thinking_from_last_assistant(filter_orphaned_thinking_only_messages(
+            result,
+        )),
+    ));
     // Maps to CC messages.ts:2330-2343. Existing virtual/tool-reference
     // normalization seams are unchanged; this pass only folds reminder siblings.
     let result = if chair_sermon {
@@ -4079,9 +4240,7 @@ mod tests {
 
     /// Maps to: CC `utils/messages.ts:5029-5036` — `allThinking` is an `every`
     /// over the blocks, so a row mixing thinking with real content is kept and
-    /// only an all-thinking row is a removal candidate. The `message.id`
-    /// re-pairing half of `:5039-5045` is the recorded carrier seam on the
-    /// function; this pins the half that IS ported.
+    /// only an all-thinking row is a removal candidate.
     #[test]
     fn orphaned_thinking_filter_keeps_rows_that_mix_in_real_content() {
         use crate::types::message::AssistantContent;
@@ -4100,6 +4259,114 @@ mod tests {
         assert_eq!(
             filter_orphaned_thinking_only_messages(vec![mixed.clone(), redacted_only]),
             vec![mixed]
+        );
+    }
+
+    /// Maps to: CC `utils/messages.ts:5000-5056`. A stream yields one row per
+    /// block, all with the response's `message.id` (`claude.ts:2171-2211`),
+    /// and the transcript keeps them apart. A thinking-only row stays when a
+    /// row with its id has other content (the merge joins them later), and
+    /// goes when none does; a row whose only block is the identity envelope
+    /// is CC's empty-content row and stays. The envelope never counts as
+    /// content. The typed rows come from the stream's own producer, and the
+    /// raw ones are the transcript's shape: one owner reads both.
+    #[test]
+    fn orphaned_thinking_rows_are_read_by_message_id_like_official() {
+        use crate::types::message::AssistantContent;
+        let streamed = |block: AssistantContent, id: &str| {
+            Message::Assistant(
+                crate::services::api::claude::assistant_message_for_completed_block(
+                    block,
+                    Some("claude-test".to_string()),
+                    Some("req_1".to_string()),
+                    Some(id.to_string()),
+                    None,
+                    None,
+                ),
+            )
+        };
+        let thinking = || AssistantContent::Thinking {
+            text: "reasoning".to_string(),
+            signature: "sig".to_string(),
+        };
+        let redacted = || AssistantContent::RedactedThinking {
+            data: "opaque".to_string(),
+        };
+        let tool_use = || {
+            AssistantContent::ToolUse(crate::types::message::ToolUseBlock {
+                id: crate::types::ids::ToolUseId("toolu_1".to_string()),
+                name: "Read".to_string(),
+                input: serde_json::json!({"file_path": "a"}),
+            })
+        };
+
+        for hidden in [thinking(), redacted()] {
+            // Alone: an orphan, though the envelope sits beside it.
+            assert_eq!(
+                filter_orphaned_thinking_only_messages(vec![streamed(hidden.clone(), "msg_1")]),
+                Vec::<Message>::new()
+            );
+            // Its id has a tool_use row: kept for the merge.
+            let paired = vec![
+                streamed(hidden.clone(), "msg_1"),
+                streamed(tool_use(), "msg_1"),
+                user_row("tool output"),
+            ];
+            assert_eq!(
+                filter_orphaned_thinking_only_messages(paired.clone()),
+                paired
+            );
+            // Another id's content does not adopt it.
+            let other = streamed(AssistantContent::Text("answer".to_string()), "msg_2");
+            assert_eq!(
+                filter_orphaned_thinking_only_messages(vec![
+                    streamed(hidden.clone(), "msg_1"),
+                    other.clone()
+                ]),
+                vec![other]
+            );
+        }
+
+        // Only the envelope: CC's empty content array, kept.
+        let envelope_only = assistant_row(vec![AssistantContent::MessageIdentity(
+            crate::types::message::AssistantMessageIdentity::new(None, Some("msg_3".to_string())),
+        )]);
+        assert_eq!(
+            filter_orphaned_thinking_only_messages(vec![envelope_only.clone()]),
+            vec![envelope_only]
+        );
+
+        // The transcript's raw rows, through the same owner.
+        let raw = |content: serde_json::Value, id: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": uuid::Uuid::new_v4().to_string(),
+                "message": {"id": id, "role": "assistant", "content": content},
+            })
+        };
+        let raw_thinking =
+            serde_json::json!([{"type": "thinking", "thinking": "r", "signature": "s"}]);
+        let raw_paired = vec![
+            raw(raw_thinking.clone(), "msg_1"),
+            raw(
+                serde_json::json!([{"type": "text", "text": "answer"}]),
+                "msg_1",
+            ),
+        ];
+        assert_eq!(
+            filter_orphaned_thinking_only_messages(raw_paired.clone()),
+            raw_paired
+        );
+        let raw_other = raw(
+            serde_json::json!([{"type": "text", "text": "answer"}]),
+            "msg_2",
+        );
+        assert_eq!(
+            filter_orphaned_thinking_only_messages(vec![
+                raw(raw_thinking, "msg_1"),
+                raw_other.clone()
+            ]),
+            vec![raw_other]
         );
     }
 
@@ -4508,26 +4775,28 @@ mod tests {
                 summarize_metadata: None,
             }),
             typed_compact_boundary(),
-            crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::AssistantContent::Text(
-                    "a".to_string(),
-                )],
-                model: None,
-                stop_reason: None,
-                usage: None,
-            }),
-            crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::AssistantContent::Text(
-                    "b".to_string(),
-                )],
-                model: Some("model-b".to_string()),
-                stop_reason: Some(crate::types::message::StopReason::EndTurn),
-                usage: None,
-            }),
+            // Two blocks of one streamed response, as `content_block_stop`
+            // yields them: one `message.id`.
+            crate::types::message::Message::Assistant(
+                crate::services::api::claude::assistant_message_for_completed_block(
+                    crate::types::message::AssistantContent::Text("a".to_string()),
+                    Some("model-a".to_string()),
+                    None,
+                    Some("msg_1".to_string()),
+                    None,
+                    None,
+                ),
+            ),
+            crate::types::message::Message::Assistant(
+                crate::services::api::claude::assistant_message_for_completed_block(
+                    crate::types::message::AssistantContent::Text("b".to_string()),
+                    Some("model-b".to_string()),
+                    None,
+                    Some("msg_1".to_string()),
+                    Some(crate::types::message::StopReason::EndTurn),
+                    Some(crate::types::message::TokenUsage::default()),
+                ),
+            ),
         ];
 
         let normalized = normalize_messages_for_api(messages);
@@ -4542,15 +4811,197 @@ mod tests {
                         crate::types::message::UserContent::Text("two".to_string())
                     ]
         ));
-        assert!(matches!(
-            &normalized[1],
-            crate::types::message::Message::Assistant(assistant)
-                if assistant.model.as_deref() == Some("model-b")
-                    && assistant.content == vec![
-                        crate::types::message::AssistantContent::Text("a".to_string()),
-                        crate::types::message::AssistantContent::Text("b".to_string())
-                    ]
-        ));
+        // `mergeAssistantMessages` (`messages.ts:2389-2400`): the earlier
+        // message, with the later one's blocks appended.
+        let crate::types::message::Message::Assistant(merged) = &normalized[1] else {
+            panic!("{normalized:#?}");
+        };
+        assert_eq!(merged.model.as_deref(), Some("model-a"));
+        assert_eq!(merged.stop_reason, None);
+        assert_eq!(merged.usage, None);
+        assert_eq!(
+            merged
+                .content
+                .iter()
+                .filter(|block| !block.is_envelope())
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![
+                crate::types::message::AssistantContent::Text("a".to_string()),
+                crate::types::message::AssistantContent::Text("b".to_string())
+            ]
+        );
+    }
+
+    /// Maps to: CC `utils/messages.ts:2245-2263`: an assistant joins only the
+    /// earlier one with its `message.id`, walking back past tool results and
+    /// other ids' assistants (concurrent agents interleave their rows), and
+    /// stops at anything else. Ids compare with `===`: synthetic messages'
+    /// random ids keep them apart, and two missing ids are equal.
+    #[test]
+    fn assistants_merge_by_message_id_like_official() {
+        use crate::types::message::AssistantContent;
+        let streamed = |text: &str, id: &str| {
+            Message::Assistant(
+                crate::services::api::claude::assistant_message_for_completed_block(
+                    AssistantContent::Text(text.to_string()),
+                    None,
+                    None,
+                    Some(id.to_string()),
+                    None,
+                    None,
+                ),
+            )
+        };
+        let texts = |message: &Message| match message {
+            Message::Assistant(assistant) => assistant
+                .content
+                .iter()
+                .filter_map(|block| block.text().map(str::to_string))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        let tool_result = Message::User(crate::types::message::UserMessage {
+            content: vec![UserContent::ToolResult(crate::types::message::ToolResult {
+                tool_use_id: crate::types::ids::ToolUseId("toolu_1".to_string()),
+                content: "ok".to_string(),
+                is_error: false,
+                content_blocks: Vec::new(),
+                tool_use_result: None,
+            })],
+            ..match user_row("x") {
+                Message::User(user) => user,
+                _ => unreachable!(),
+            }
+        });
+
+        // Other ids side by side stay apart.
+        let apart = normalize_messages_for_api(vec![
+            user_row("q"),
+            streamed("one", "msg_1"),
+            streamed("two", "msg_2"),
+        ]);
+        assert_eq!(apart.len(), 3, "{apart:#?}");
+
+        // A row of msg_1 after a tool result and msg_2 joins msg_1.
+        let joined = normalize_messages_for_api(vec![
+            user_row("q"),
+            streamed("one", "msg_1"),
+            streamed("two", "msg_2"),
+            tool_result,
+            streamed("three", "msg_1"),
+        ]);
+        assert_eq!(texts(&joined[1]), ["one", "three"], "{joined:#?}");
+        assert_eq!(texts(&joined[2]), ["two"]);
+
+        // The walk stops at a user row that is not a tool result.
+        let stopped = normalize_messages_for_api(vec![
+            user_row("q"),
+            streamed("one", "msg_1"),
+            user_row("next"),
+            streamed("two", "msg_1"),
+        ]);
+        assert_eq!(stopped.len(), 4, "{stopped:#?}");
+        assert_eq!(texts(&stopped[1]), ["one"]);
+        assert_eq!(texts(&stopped[3]), ["two"]);
+
+        // The synthetic factory's random ids keep its messages apart.
+        let made = normalize_messages_for_api(vec![
+            user_row("q"),
+            Message::Assistant(create_assistant_message("first".to_string())),
+            Message::Assistant(create_assistant_message("second".to_string())),
+        ]);
+        assert_eq!(made.len(), 3, "{made:#?}");
+
+        // Rows without an id share CC's `undefined` one and join.
+        let unnamed = normalize_messages_for_api(vec![
+            user_row("q"),
+            assistant_row(vec![AssistantContent::Text("first".to_string())]),
+            assistant_row(vec![AssistantContent::Text("second".to_string())]),
+        ]);
+        assert_eq!(unnamed.len(), 2, "{unnamed:#?}");
+        assert_eq!(texts(&unnamed[1]), ["first", "second"]);
+    }
+
+    /// Maps to: CC `utils/messages.ts:4781-4831` and `:4921-4972`: a final
+    /// assistant loses its trailing thinking (all-thinking becomes
+    /// `[No message content]`), and a non-final assistant with no blocks — a
+    /// row that is only the identity envelope — gets `(no content)`; a final
+    /// empty one is left for prefill.
+    #[test]
+    fn the_request_trims_trailing_thinking_and_fills_empty_assistants_like_official() {
+        use crate::types::message::AssistantContent;
+        let thinking = || AssistantContent::Thinking {
+            text: "r".to_string(),
+            signature: "s".to_string(),
+        };
+        let envelope = || {
+            AssistantContent::MessageIdentity(crate::types::message::AssistantMessageIdentity::new(
+                None,
+                Some("msg_e".to_string()),
+            ))
+        };
+        let blocks = |message: &Message| match message {
+            Message::Assistant(assistant) => assistant
+                .content
+                .iter()
+                .filter(|block| !block.is_envelope())
+                .cloned()
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+
+        let trailing = normalize_messages_for_api(vec![
+            user_row("q"),
+            assistant_row(vec![
+                AssistantContent::Text("answer".to_string()),
+                thinking(),
+                envelope(),
+            ]),
+        ]);
+        assert_eq!(
+            blocks(trailing.last().unwrap()),
+            [AssistantContent::Text("answer".to_string())]
+        );
+
+        // A final thinking row that outlives the orphan filter — its id has
+        // text in a row a user message keeps it from merging into — is left
+        // with nothing and takes the placeholder.
+        let streamed = |block: AssistantContent| {
+            Message::Assistant(
+                crate::services::api::claude::assistant_message_for_completed_block(
+                    block,
+                    None,
+                    None,
+                    Some("msg_x".to_string()),
+                    None,
+                    None,
+                ),
+            )
+        };
+        let all_thinking = normalize_messages_for_api(vec![
+            user_row("q"),
+            streamed(AssistantContent::Text("answer".to_string())),
+            user_row("next"),
+            streamed(thinking()),
+        ]);
+        assert_eq!(all_thinking.len(), 4, "{all_thinking:#?}");
+        assert_eq!(
+            blocks(all_thinking.last().unwrap()),
+            [AssistantContent::Text("[No message content]".to_string())]
+        );
+
+        let empty = normalize_messages_for_api(vec![
+            user_row("q"),
+            assistant_row(vec![envelope()]),
+            user_row("next"),
+            assistant_row(vec![envelope()]),
+        ]);
+        assert_eq!(
+            blocks(&empty[1]),
+            [AssistantContent::Text(NO_CONTENT_MESSAGE.to_string())]
+        );
+        assert!(blocks(empty.last().unwrap()).is_empty(), "{empty:#?}");
     }
 
     #[test]
@@ -6226,20 +6677,24 @@ mod attachment_completion_tests {
     /// one too (whose filter then merges the users around it).
     #[test]
     fn the_request_drops_orphaned_thinking_and_whitespace_only_assistants_like_official() {
-        let streamed = |content| {
-            Message::Assistant(crate::types::message::AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content,
-                model: Some("claude-sonnet-4-6".to_string()),
-                stop_reason: None,
-                usage: None,
-            })
+        // The stream's own producer, so each row carries the identity
+        // envelope a real streamed row has.
+        let streamed = |block| {
+            Message::Assistant(
+                crate::services::api::claude::assistant_message_for_completed_block(
+                    block,
+                    Some("claude-sonnet-4-6".to_string()),
+                    None,
+                    Some("msg_stream".to_string()),
+                    None,
+                    None,
+                ),
+            )
         };
-        let thinking = streamed(vec![crate::types::message::AssistantContent::Thinking {
+        let thinking = streamed(crate::types::message::AssistantContent::Thinking {
             text: "pondering".to_string(),
             signature: "sig".to_string(),
-        }]);
+        });
         let normalized = normalize_messages_for_api(vec![
             user_with("u0", vec![UserContent::Text("first".into())]),
             thinking,
@@ -6253,9 +6708,9 @@ mod attachment_completion_tests {
             "{normalized:?}"
         );
 
-        let whitespace = streamed(vec![crate::types::message::AssistantContent::Text(
+        let whitespace = streamed(crate::types::message::AssistantContent::Text(
             "\n\n".to_string(),
-        )]);
+        ));
         let normalized = normalize_messages_for_api(vec![
             user_with("u0", vec![UserContent::Text("first".into())]),
             whitespace,

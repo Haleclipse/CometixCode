@@ -28,7 +28,7 @@
 //! - [x] `mergeUserMessages` — basic content merge + tool_result hoist
 //! - [x] `normalizeMessages` — split multi-block messages + stable derived UUIDs
 //! - [x] `progressBridge` — handled at `session_storage::load_session_structured_from_path`
-//! - [ ] `normalizeMessagesForAPI` same message.id assistant merge (API path, not main-screen)
+//! - [x] `normalizeMessagesForAPI` same message.id assistant merge → `utils/messages::normalize_messages_for_api`
 //! - [x] `loadConversationForResume` outer in-memory restore → `utils/session_restore.rs`
 //! - [ ] session-file adoption / worktree chdir side effects (disabled with session writes)
 
@@ -107,7 +107,8 @@ pub fn deserialize_messages_with_interrupt_detection(
     let filtered_tools = filter_unresolved_tool_uses(validated);
 
     // 4. filterOrphanedThinkingOnlyMessages
-    let filtered_thinking = filter_orphaned_thinking_only(filtered_tools);
+    let filtered_thinking =
+        crate::utils::messages::filter_orphaned_thinking_only_messages(filtered_tools);
 
     // 5. filterWhitespaceOnlyAssistantMessages
     let filtered_whitespace =
@@ -339,70 +340,6 @@ pub fn filter_unresolved_tool_uses(messages: Vec<serde_json::Value>) -> Vec<serd
         .into_iter()
         .enumerate()
         .filter_map(|(index, message)| (!filtered_indexes.contains(&index)).then_some(message))
-        .collect()
-}
-
-pub fn filter_orphaned_thinking_only(messages: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
-    let mut ids_with_non_thinking: HashSet<String> = HashSet::new();
-    for msg in &messages {
-        if msg.get("type").and_then(|v| v.as_str()) != Some("assistant") {
-            continue;
-        }
-        let content = msg
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_array());
-        let Some(content) = content else { continue };
-
-        let has_non_thinking = content.iter().any(|b| {
-            let t = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            t != "thinking" && t != "redacted_thinking"
-        });
-        if has_non_thinking {
-            if let Some(id) = msg
-                .get("message")
-                .and_then(|m| m.get("id"))
-                .and_then(|v| v.as_str())
-            {
-                ids_with_non_thinking.insert(id.to_string());
-            }
-        }
-    }
-
-    messages
-        .into_iter()
-        .filter(|msg| {
-            if msg.get("type").and_then(|v| v.as_str()) != Some("assistant") {
-                return true;
-            }
-            let content = msg
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_array());
-            let Some(content) = content else { return true };
-            if content.is_empty() {
-                return true;
-            }
-
-            let all_thinking = content.iter().all(|b| {
-                let t = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                t == "thinking" || t == "redacted_thinking"
-            });
-            if !all_thinking {
-                return true;
-            }
-
-            let msg_id = msg
-                .get("message")
-                .and_then(|m| m.get("id"))
-                .and_then(|v| v.as_str());
-            if let Some(id) = msg_id {
-                if ids_with_non_thinking.contains(id) {
-                    return true;
-                }
-            }
-            false
-        })
         .collect()
 }
 

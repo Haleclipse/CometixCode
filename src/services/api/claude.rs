@@ -4051,7 +4051,10 @@ fn stream_event_type_label(
 }
 
 /// Maps to CC `services/api/claude.ts:2171-2208` `content_block_stop`.
-fn assistant_message_for_completed_block(
+///
+/// Tests that need a streamed row build it here, so the fixture carries the
+/// `MessageIdentity` envelope every real one does.
+pub(crate) fn assistant_message_for_completed_block(
     assistant_content: crate::types::message::AssistantContent,
     model: Option<String>,
     request_id: Option<String>,
@@ -6107,20 +6110,22 @@ mod tests {
                 origin: None,
                 summarize_metadata: None,
             }),
-            Message::Assistant(AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::AssistantContent::ToolUse(
+            // Two responses, each with its own `message.id`: rows sharing
+            // one (or both lacking one) merge across the tool result.
+            Message::Assistant(assistant_message_for_completed_block(
+                crate::types::message::AssistantContent::ToolUse(
                     crate::types::message::ToolUseBlock {
                         id: crate::types::ids::ToolUseId("tool-1".to_string()),
                         name: "Example".to_string(),
                         input: serde_json::json!({}),
                     },
-                )],
-                model: None,
-                stop_reason: Some(crate::types::message::StopReason::ToolUse),
-                usage: None,
-            }),
+                ),
+                None,
+                None,
+                Some("msg_tool".to_string()),
+                Some(crate::types::message::StopReason::ToolUse),
+                None,
+            )),
             Message::User(UserMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
@@ -6143,16 +6148,14 @@ mod tests {
                 origin: None,
                 summarize_metadata: None,
             }),
-            Message::Assistant(AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::AssistantContent::Text(
-                    "continue".to_string(),
-                )],
-                model: None,
-                stop_reason: None,
-                usage: None,
-            }),
+            Message::Assistant(assistant_message_for_completed_block(
+                crate::types::message::AssistantContent::Text("continue".to_string()),
+                None,
+                None,
+                Some("msg_continue".to_string()),
+                None,
+                None,
+            )),
         ];
         let mut options = Options::new(
             "claude-sonnet-4-20250514".to_string(),

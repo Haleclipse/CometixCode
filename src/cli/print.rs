@@ -3671,13 +3671,26 @@ mod tests {
         /// the callback runs, and the connection stays open until the
         /// client drops it.
         StallInTextBlock(String, std::sync::Arc<dyn Fn() + Send + Sync>),
+        /// A stream that completes one thinking block (`thinking_delta`,
+        /// `signature_delta`, `content_block_stop`) and stops before any
+        /// other: the same stall as [`Self::StallInTextBlock`] after it.
+        StallAfterThinking(String, std::sync::Arc<dyn Fn() + Send + Sync>),
+    }
+
+    /// A fresh `message.id` for each scripted response, as the API gives one:
+    /// assistants sharing an id merge in the next request, even across a tool
+    /// result (`messages.ts:2245-2263`).
+    fn scripted_message_id(prefix: &str) -> String {
+        static RESPONSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let count = RESPONSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{prefix}_{count}")
     }
 
     /// The SSE body of a streamed reply made of `blocks`: 10 input tokens at
     /// `message_start`, 2 output tokens at `message_delta`.
     fn streamed_reply(blocks: &[serde_json::Value]) -> String {
         let mut events = vec![
-            serde_json::json!({"type":"message_start","message":{"id":"msg_record","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+            serde_json::json!({"type":"message_start","message":{"id":scripted_message_id("msg_record"),"type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
         ];
         for (index, block) in blocks.iter().enumerate() {
             if block["type"] == "tool_use" {
@@ -3784,21 +3797,44 @@ mod tests {
                     &request[header_end..header_end + length],
                 )
                 .unwrap_or_default();
-                let reply = reply(&body);
-                if let ApiReply::StallInTextBlock(text, then) = reply {
-                    let body = [
-                        serde_json::json!({"type":"message_start","message":{"id":"msg_stall","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
-                        serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-                        serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
-                    ]
-                    .iter()
-                    .map(|event| {
-                        format!(
-                            "event: {}\ndata: {event}\n\n",
-                            event["type"].as_str().unwrap()
-                        )
-                    })
-                    .collect::<String>();
+                let message_start = serde_json::json!({"type":"message_start","message":{"id":scripted_message_id("msg_stall"),"type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}});
+                let (reply, stall) = match reply(&body) {
+                    ApiReply::StallInTextBlock(text, then) => (
+                        None,
+                        Some((
+                            vec![
+                                message_start,
+                                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                            ],
+                            then,
+                        )),
+                    ),
+                    ApiReply::StallAfterThinking(thinking, then) => (
+                        None,
+                        Some((
+                            vec![
+                                message_start,
+                                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+                                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":thinking}}),
+                                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_stall"}}),
+                                serde_json::json!({"type":"content_block_stop","index":0}),
+                            ],
+                            then,
+                        )),
+                    ),
+                    other => (Some(other), None),
+                };
+                if let Some((events, then)) = stall {
+                    let body = events
+                        .iter()
+                        .map(|event| {
+                            format!(
+                                "event: {}\ndata: {event}\n\n",
+                                event["type"].as_str().unwrap()
+                            )
+                        })
+                        .collect::<String>();
                     let _ = stream
                         .write_all(
                             format!(
@@ -3817,14 +3853,16 @@ mod tests {
                     });
                     continue;
                 }
-                let response = match reply {
+                let response = match reply.expect("a stall answered above") {
                     reply @ (ApiReply::Text(_) | ApiReply::Blocks(_)) => {
                         let blocks = match reply {
                             ApiReply::Text(text) => {
                                 vec![serde_json::json!({"type": "text", "text": text})]
                             }
                             ApiReply::Blocks(blocks) => blocks,
-                            ApiReply::Status(_) | ApiReply::StallInTextBlock(..) => unreachable!(),
+                            ApiReply::Status(_)
+                            | ApiReply::StallInTextBlock(..)
+                            | ApiReply::StallAfterThinking(..) => unreachable!(),
                         };
                         let body = streamed_reply(&blocks);
                         // The API's response header, which CC puts on each
@@ -3841,7 +3879,9 @@ mod tests {
                             body.len()
                         )
                     }
-                    ApiReply::StallInTextBlock(..) => unreachable!(),
+                    ApiReply::StallInTextBlock(..) | ApiReply::StallAfterThinking(..) => {
+                        unreachable!()
+                    }
                 };
                 let _ = stream.write_all(response.as_bytes()).await;
             }
@@ -5016,6 +5056,103 @@ mod tests {
         );
         let transcript = std::fs::read_to_string(&path).unwrap();
         assert!(!transcript.contains("partial words"), "{transcript}");
+    }
+
+    /// An interrupt after a thinking block completed and before any other did
+    /// leaves that block's assistant standing alone in the history. CC's
+    /// oracle (Node and Bun) sends the next request without it:
+    /// `filterOrphanedThinkingOnlyMessages` drops a thinking-only row no other
+    /// row with its `message.id` gives content to (`messages.ts:4991-5057`,
+    /// applied at `:2311`). The streamed row carries Rust's `MessageIdentity`
+    /// envelope, which the filter must not count as content.
+    #[test]
+    fn an_interrupt_after_a_thinking_block_sends_no_orphaned_thinking_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("interrupt-after-thinking");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let control_slot = std::sync::Arc::new(std::sync::OnceLock::<
+            crate::query_engine::QueryEngineControl,
+        >::new());
+        let sink = emitted.clone();
+        let sink_control = control_slot.clone();
+        let interrupted = std::sync::atomic::AtomicBool::new(false);
+        let mut engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: Some(QueryEngine::output_sink(move |message| {
+                // Once the thinking block's assistant is out, the query holds
+                // it: the stream stalls with no further block.
+                if message["type"] == "assistant"
+                    && message["message"]["content"][0]["type"] == "thinking"
+                    && !interrupted.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    && let Some(control) = sink_control.get()
+                {
+                    control.interrupt();
+                }
+                sink.lock().unwrap().push(message);
+            })),
+            permission_resolver: None,
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: crate::query_engine::headless_commands_for_tests(),
+        });
+        let _ = control_slot.set(engine.control_handle());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if last_user_text(request) == "next" {
+                ApiReply::Text("Next answer.".to_string())
+            } else {
+                ApiReply::StallAfterThinking("pondering".to_string(), std::sync::Arc::new(|| {}))
+            }
+        });
+        let first = runtime.block_on(engine.submit_message("hello".to_string(), None));
+        let first_emitted = std::mem::take(&mut *emitted.lock().unwrap());
+        let next = runtime.block_on(engine.submit_message("next".to_string(), None));
+        server.abort();
+        first.expect("the interrupted turn ends");
+        next.expect("the next turn");
+
+        assert!(
+            first_emitted
+                .iter()
+                .any(|value| value["type"] == "assistant"
+                    && value["message"]["content"][0]["thinking"] == "pondering"),
+            "the thinking block reached the history: {first_emitted:#?}"
+        );
+        let next_request = requests.lock().unwrap().last().cloned().unwrap();
+        let thinking_only = next_request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "assistant")
+            .filter(|message| {
+                message["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().all(|block| {
+                        matches!(
+                            block["type"].as_str(),
+                            Some("thinking" | "redacted_thinking")
+                        )
+                    })
+                })
+            })
+            .count();
+        assert_eq!(thinking_only, 0, "{next_request:#}");
+        assert!(
+            !next_request.to_string().contains("pondering"),
+            "{next_request:#}"
+        );
     }
 
     /// One ask against the scripted API on a fresh engine for `config`; what
