@@ -4200,7 +4200,7 @@ pub struct SessionStamp {
     pub version: String,
     pub git_branch: Option<String>,
     pub user_type: String,
-    pub entrypoint: String,
+    pub entrypoint: Option<String>,
     pub slug: Option<String>,
     /// CC `TranscriptMessage.teamName` / `.agentName`
     /// (sessionStorage.ts:1043-1044), sourced from the logging effect's
@@ -4219,9 +4219,9 @@ impl SessionStamp {
     /// `getCwd()`. The caller passes `cwd` because the sidechain writer stamps
     /// the `getCwd()` read in the agent's scope.
     ///
-    /// `entrypoint`: CC writes `process.env.CLAUDE_CODE_ENTRYPOINT`, which
-    /// `initializeEntrypoint` (`main.tsx:804-829`) sets to `cli` or `sdk-cli`.
-    /// That is not ported yet, so the interactive value stands in.
+    /// `entrypoint` is `getEntrypoint()` (`:423-425`), the raw
+    /// `process.env.CLAUDE_CODE_ENTRYPOINT` that `initializeEntrypoint`
+    /// (`main.tsx:804-829`, `main.rs#initialize_entrypoint`) sets at startup.
     pub fn new(session_id: &str, cwd: &Path, team_info: Option<&TeamInfo>) -> Self {
         Self {
             session_id: session_id.to_string(),
@@ -4231,7 +4231,7 @@ impl SessionStamp {
             user_type: crate::utils::build_profile::build_audience()
                 .as_str()
                 .to_string(),
-            entrypoint: "cli".to_string(),
+            entrypoint: crate::utils::process_env::var("CLAUDE_CODE_ENTRYPOINT"),
             slug: crate::utils::plans::get_plan_slug_cache()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5330,10 +5330,19 @@ fn insert_message_chain(
                 "userType".to_string(),
                 serde_json::Value::String(stamp.user_type.clone()),
             );
-            obj.insert(
-                "entrypoint".to_string(),
-                serde_json::Value::String(stamp.entrypoint.clone()),
-            );
+            // After the spread, so an unset entrypoint (`undefined`) drops a
+            // carried one too.
+            match &stamp.entrypoint {
+                Some(entrypoint) => {
+                    obj.insert(
+                        "entrypoint".to_string(),
+                        serde_json::Value::String(entrypoint.clone()),
+                    );
+                }
+                None => {
+                    obj.shift_remove("entrypoint");
+                }
+            }
             if let Some(ref team_name) = stamp.team_name {
                 obj.insert(
                     "teamName".to_string(),
@@ -6458,7 +6467,7 @@ mod tests {
             version: "test".to_string(),
             git_branch: None,
             user_type: "external".to_string(),
-            entrypoint: "test".to_string(),
+            entrypoint: Some("test".to_string()),
             slug: None,
             team_name: Some("squad".to_string()),
             agent_name: Some("explorer".to_string()),
@@ -8389,6 +8398,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        let _entrypoint = EnvVarGuard::set("CLAUDE_CODE_ENTRYPOINT", "sdk-cli");
         crate::bootstrap::state::set_session_persistence_disabled(false);
         assert!(is_session_write_enabled());
 
@@ -8433,11 +8443,11 @@ mod tests {
 
         // The rest of `insertMessageChain`'s stamp (`sessionStorage.ts:1012-1023`,
         // `:1056-1064`): the cached plan slug, `getBranch()` (`'HEAD'` outside
-        // a repository) and the entrypoint.
+        // a repository) and the entrypoint as the environment has it.
         for row in &rows {
             assert_eq!(row["slug"], "sidechain-plan");
             assert_eq!(row["gitBranch"], "HEAD");
-            assert_eq!(row["entrypoint"], "cli");
+            assert_eq!(row["entrypoint"], "sdk-cli");
         }
         let (first, second) = (first.display().to_string(), second.display().to_string());
         assert_eq!(
@@ -8468,6 +8478,7 @@ mod tests {
         let _plan_lock = crate::utils::plans::test_plan_state_lock();
         let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        let _entrypoint = EnvVarGuard::unset("CLAUDE_CODE_ENTRYPOINT");
         crate::bootstrap::state::set_session_persistence_disabled(false);
 
         let root = std::env::temp_dir().join(format!("cometix-main-stamp-{}", Uuid::new_v4()));
@@ -8504,7 +8515,9 @@ mod tests {
             .expect("the entry lands under the original cwd's project dir");
         assert_eq!(row["cwd"], moved.display().to_string());
         assert_eq!(row["slug"], "stamped-plan");
-        assert_eq!(row["entrypoint"], "cli");
+        // `getEntrypoint()` is `undefined` with the variable unset, and
+        // `JSON.stringify` drops the key.
+        assert!(row.get("entrypoint").is_none(), "{row}");
     }
 
     /// Runs `body` against a fresh main-session transcript with writes on, and
@@ -9310,7 +9323,7 @@ mod tests {
             version: "test".to_string(),
             git_branch: None,
             user_type: "external".to_string(),
-            entrypoint: "test".to_string(),
+            entrypoint: Some("test".to_string()),
             slug: None,
             team_name: None,
             agent_name: None,

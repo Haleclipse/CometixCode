@@ -1479,16 +1479,16 @@ pub fn compute_is_non_interactive(cli_args: &[String], stdout_is_tty: bool) -> b
 /// CC's `stopCapturingEarlyInput()` (`:1114-1116`) has no counterpart: the port
 /// has no `utils/earlyInput.ts` (no `seedEarlyInput`/capture buffer exists to
 /// stop), so only the `setIsInteractive` line ports. `initializeEntrypoint`
-/// (`:1123`) is likewise unported — nothing in the port writes
-/// `CLAUDE_CODE_ENTRYPOINT`.
+/// (`:1122-1123`) follows it in [`initialize_is_interactive`].
 pub(crate) fn apply_is_interactive(cli_args: &[String], stdout_is_tty: bool) {
     let is_non_interactive = compute_is_non_interactive(cli_args, stdout_is_tty);
     let is_interactive = !is_non_interactive;
     crate::bootstrap::state::set_is_interactive(is_interactive);
 }
 
-/// Production entry for [`apply_is_interactive`], supplying the real stdout
-/// handle for CC's `!process.stdout.isTTY` leg.
+/// Production entry for [`apply_is_interactive`] and the
+/// `initializeEntrypoint(isNonInteractive)` call after it (`main.tsx:1122-1123`),
+/// supplying the real stdout handle for CC's `!process.stdout.isTTY` leg.
 ///
 /// Called from `entrypoints/cli.rs#run` before [`crate::cli::parse_cli_config`]:
 /// `cli/dispatch.rs#dispatch` routes `--print` into `cli/print.rs` and never
@@ -1496,7 +1496,47 @@ pub(crate) fn apply_is_interactive(cli_args: &[String], stdout_is_tty: bool) {
 /// headless session this flag exists to describe.
 pub fn initialize_is_interactive(cli_args: &[String]) {
     use std::io::IsTerminal;
-    apply_is_interactive(cli_args, std::io::stdout().is_terminal());
+    let stdout_is_tty = std::io::stdout().is_terminal();
+    apply_is_interactive(cli_args, stdout_is_tty);
+    // Initialize entrypoint based on mode - needs to be set before any event is logged
+    initialize_entrypoint(
+        cli_args,
+        compute_is_non_interactive(cli_args, stdout_is_tty),
+    );
+}
+
+/// Maps to: CC `main.tsx:804-829` `initializeEntrypoint(isNonInteractive)`.
+/// `cli_args` is the same `process.argv.slice(2)` as above. The value reaches
+/// child processes through the carrier, as `process.env` does.
+fn initialize_entrypoint(cli_args: &[String], is_non_interactive: bool) {
+    use crate::utils::process_env::JsTruthy;
+    // Skip if already set (e.g., by SDK or other entrypoints)
+    if crate::utils::process_env::var("CLAUDE_CODE_ENTRYPOINT")
+        .truthy()
+        .is_some()
+    {
+        return;
+    }
+
+    // Check for MCP serve command (handle flags before mcp serve, e.g., --debug mcp serve)
+    let mcp_index = cli_args.iter().position(|arg| arg == "mcp");
+    if mcp_index.is_some_and(|index| cli_args.get(index + 1).is_some_and(|arg| arg == "serve")) {
+        crate::utils::process_env::set("CLAUDE_CODE_ENTRYPOINT", "mcp");
+        return;
+    }
+
+    if crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_ACTION").as_deref(),
+    ) {
+        crate::utils::process_env::set("CLAUDE_CODE_ENTRYPOINT", "claude-code-github-action");
+        return;
+    }
+
+    // Set based on interactive status
+    crate::utils::process_env::set(
+        "CLAUDE_CODE_ENTRYPOINT",
+        if is_non_interactive { "sdk-cli" } else { "cli" },
+    );
 }
 
 /// Maps to: CC `main.tsx:2755-2785` — the print action's `tools` value, i.e.
@@ -3645,6 +3685,75 @@ mod tests {
         apply_is_interactive(&[], false);
         assert!(!crate::bootstrap::state::get_is_interactive());
         assert!(crate::bootstrap::state::get_is_non_interactive_session());
+    }
+
+    /// `main.tsx:804-829`: a set entrypoint is kept, `mcp serve` (the first
+    /// `mcp` only) and `CLAUDE_CODE_ACTION` name theirs, and otherwise the
+    /// mode decides — so `-p` is `sdk-cli`, which `getBuiltInAgents` reads.
+    #[test]
+    fn initialize_entrypoint_names_the_mode_like_official() {
+        use crate::utils::test_env::EnvVarGuard;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _action = EnvVarGuard::unset("CLAUDE_CODE_ACTION");
+        let entrypoint_after = |preset: Option<&str>, args: &[&str], is_non_interactive| {
+            let _entrypoint = match preset {
+                Some(value) => EnvVarGuard::set("CLAUDE_CODE_ENTRYPOINT", value),
+                None => EnvVarGuard::unset("CLAUDE_CODE_ENTRYPOINT"),
+            };
+            initialize_entrypoint(&cli_args(args), is_non_interactive);
+            crate::utils::process_env::var("CLAUDE_CODE_ENTRYPOINT")
+        };
+
+        assert_eq!(
+            entrypoint_after(None, &["-p", "hi"], true).as_deref(),
+            Some("sdk-cli")
+        );
+        assert_eq!(entrypoint_after(None, &[], false).as_deref(), Some("cli"));
+        assert_eq!(
+            entrypoint_after(Some("sdk-ts"), &["-p"], true).as_deref(),
+            Some("sdk-ts")
+        );
+        // An empty value is unset to the truthiness check.
+        assert_eq!(
+            entrypoint_after(Some(""), &[], false).as_deref(),
+            Some("cli")
+        );
+        assert_eq!(
+            entrypoint_after(None, &["--debug", "mcp", "serve"], true).as_deref(),
+            Some("mcp")
+        );
+        assert_eq!(
+            entrypoint_after(None, &["mcp", "list", "mcp", "serve"], true).as_deref(),
+            Some("sdk-cli")
+        );
+
+        let _action = EnvVarGuard::set("CLAUDE_CODE_ACTION", "1");
+        assert_eq!(
+            entrypoint_after(None, &["-p"], true).as_deref(),
+            Some("claude-code-github-action")
+        );
+        let built_in = crate::tools::agent_tool::built_in_agents::get_built_in_agents;
+        let _action = EnvVarGuard::unset("CLAUDE_CODE_ACTION");
+        // The SDK blank-slate switch would empty the list for any reason.
+        let _blank = EnvVarGuard::unset("CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS");
+        let _entrypoint = EnvVarGuard::unset("CLAUDE_CODE_ENTRYPOINT");
+        let listed = |agents: Vec<crate::tools::agent_tool::load_agents_dir::AgentDefinition>| {
+            agents
+                .into_iter()
+                .map(|agent| agent.agent_type)
+                .collect::<Vec<_>>()
+        };
+        assert!(listed(built_in()).contains(&"claude-code-guide".to_string()));
+        initialize_entrypoint(&cli_args(&["-p"]), true);
+        let headless = listed(built_in());
+        assert!(
+            headless.contains(&"general-purpose".to_string()),
+            "{headless:?}"
+        );
+        assert!(
+            !headless.contains(&"claude-code-guide".to_string()),
+            "{headless:?}"
+        );
     }
 
     /// `entrypoints/cli.rs#run` feeds `argv[1..]`; CC feeds

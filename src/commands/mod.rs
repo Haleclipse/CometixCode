@@ -1061,6 +1061,10 @@ pub fn clear_command_memoization_caches() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
+    SLASH_COMMAND_TOOL_SKILLS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
 }
 
 /// Maps to CC `clearCommandsCache()` (`commands.ts:534-539`). Plugin-specific
@@ -1195,11 +1199,32 @@ pub fn get_mcp_skill_commands(commands: &[Command]) -> Vec<Command> {
         .collect()
 }
 
-/// Maps to CC `getSlashCommandToolSkills(cwd)`.
+/// Maps to CC's cwd-keyed `memoize` around `getSlashCommandToolSkills`
+/// (`commands.ts:586`), cleared with the other command memos (`:526`); keyed
+/// on the dynamic-skills generation as [`LOAD_ALL_COMMANDS_CACHE`] is.
+static SLASH_COMMAND_TOOL_SKILLS_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u64), Vec<Command>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Maps to CC `getSlashCommandToolSkills(cwd)` (`commands.ts:586-608`).
+/// `get_commands` returns no error; the catch-all `[]` (`:600-606`) sits with
+/// the caller, which runs this on a blocking thread and sees a panic as the
+/// join error (`query_engine.rs#run_query`).
 pub fn get_slash_command_tool_skills(cwd: &Path) -> Vec<Command> {
     use crate::skills::load_skills_dir::SkillLoadedFrom;
 
-    get_commands(cwd)
+    let generation = crate::skills::load_skills_dir::dynamic_skills_generation();
+    let cache_key = (cwd.to_path_buf(), generation);
+    {
+        let mut cache = SLASH_COMMAND_TOOL_SKILLS_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.retain(|(_, cached_generation), _| *cached_generation == generation);
+        if let Some(cached) = cache.get(&cache_key) {
+            return cached.clone();
+        }
+    }
+
+    let skills = get_commands(cwd)
         .into_iter()
         .filter(|command| command.kind == CommandKind::Prompt)
         .filter(|command| command.source != CommandSource::Builtin)
@@ -1216,7 +1241,12 @@ pub fn get_slash_command_tool_skills(cwd: &Path) -> Vec<Command> {
                 Some(SkillLoadedFrom::Skills | SkillLoadedFrom::Plugin | SkillLoadedFrom::Bundled)
             ) || command.disable_model_invocation
         })
-        .collect()
+        .collect::<Vec<_>>();
+    SLASH_COMMAND_TOOL_SKILLS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(cache_key, skills.clone());
+    skills
 }
 
 pub fn find_command<'a>(name: &str, commands: &'a [Command]) -> Option<&'a Command> {
@@ -2051,6 +2081,62 @@ mod tests {
                 "plugin-when-to-use",
             ]
         );
+    }
+
+    /// CC `commands.ts:586` memoizes `getSlashCommandToolSkills` by cwd until
+    /// `clearCommandMemoizationCaches` (`:526`); a new dynamic-skills
+    /// generation drops it too, as it drops the `loadAllCommands` memo.
+    #[test]
+    fn slash_command_tool_skills_stay_memoized_until_cleared_like_official() {
+        use crate::skills::load_skills_dir::SkillLoadedFrom;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _dynamic = crate::skills::load_skills_dir::DynamicSkillsTestSnapshot::capture();
+        crate::skills::load_skills_dir::clear_dynamic_skills();
+        let root =
+            std::env::temp_dir().join(format!("cometix-skill-memo-{}", uuid::Uuid::new_v4()));
+        let skill = |name: &str| {
+            let mut skill = Command::prompt("placeholder", "Described");
+            skill.name = name.to_string().into();
+            skill.source = CommandSource::Bundled;
+            skill.loaded_from = Some(SkillLoadedFrom::Skills);
+            skill.has_user_specified_description = true;
+            skill
+        };
+        let load = |generation_key: &(PathBuf, u64), name: &str| {
+            LOAD_ALL_COMMANDS_CACHE
+                .lock()
+                .unwrap()
+                .insert(generation_key.clone(), Arc::new(vec![skill(name)]));
+        };
+        let names = |root: &Path| {
+            get_slash_command_tool_skills(root)
+                .iter()
+                .map(|command| command.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let key = (
+            root.clone(),
+            crate::skills::load_skills_dir::dynamic_skills_generation(),
+        );
+
+        load(&key, "first-skill");
+        assert_eq!(names(&root), ["first-skill"]);
+        // The command table changes underneath; the memo still answers.
+        load(&key, "second-skill");
+        assert_eq!(names(&root), ["first-skill"]);
+
+        clear_command_memoization_caches();
+        load(&key, "second-skill");
+        assert_eq!(names(&root), ["second-skill"]);
+
+        crate::skills::load_skills_dir::clear_dynamic_skills();
+        let next = (
+            root.clone(),
+            crate::skills::load_skills_dir::dynamic_skills_generation(),
+        );
+        load(&next, "third-skill");
+        assert_eq!(names(&root), ["third-skill"]);
+        clear_command_memoization_caches();
     }
 
     #[test]

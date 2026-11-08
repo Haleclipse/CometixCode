@@ -1273,13 +1273,61 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // Its permission mode is `initialAppState`'s (`:544-545`), the one the ask
     // started with, whatever the input's command did to the store since.
     let initial_permission_mode = initial_state.tool_permission_context.mode;
+    // `:529-538`: skills and cache-only plugins, loaded side by side, so
+    // headless startup does not block on the network. Command loading awaits
+    // the plugin readers on this executor (A4), hence `spawn_blocking`; a
+    // rejected plugin load fails the ask as `Promise.all` does, the context
+    // kept for the next one like the transcript failure above.
+    let init_skills_and_plugins = if output_sink.is_some() {
+        let cwd = crate::utils::cwd::get_cwd();
+        let (skills, plugins) = tokio::join!(
+            tokio::task::spawn_blocking(move || {
+                crate::commands::get_slash_command_tool_skills(&cwd)
+            }),
+            crate::utils::plugins::plugin_loader::load_all_plugins_cache_only(),
+        );
+        // `getSlashCommandToolSkills` catches its own failure
+        // (`commands.ts:600-606`): skills are non-critical.
+        let skills = skills.unwrap_or_else(|error| {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+            crate::utils::debug::log_for_debugging(
+                "Returning empty skills array due to load failure",
+            );
+            Vec::new()
+        });
+        let loaded = plugins
+            .map(|plugins| (skills, plugins.enabled))
+            .map_err(|error| error.to_string());
+        match loaded {
+            Ok(loaded) => Some(loaded),
+            Err(error) => {
+                *context_slot = Some(match submitted.query_params {
+                    Some(mut base) => {
+                        base.tool_use_context.messages = Vec::new();
+                        base.tool_use_context
+                    }
+                    None => context_before_input,
+                });
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let emit_init = |context: &crate::tool::ToolUseContext| {
-        if output_sink.is_some() {
-            let mut init = crate::utils::messages::system_init::build_system_init_message(context);
-            init["permissionMode"] = serde_json::json!(
-                crate::utils::permissions::permission_mode::to_external_permission_mode(
-                    initial_permission_mode
-                )
+        if let Some((skills, plugins)) = &init_skills_and_plugins {
+            let init = crate::utils::messages::system_init::build_system_init_message(
+                crate::utils::messages::system_init::SystemInitInputs {
+                    tools: &context.tools,
+                    mcp_clients: &context.mcp_state.clients,
+                    model: &main_loop_model,
+                    permission_mode: initial_permission_mode,
+                    commands: &context.commands,
+                    agents: &context.agent_definitions.active_agents,
+                    skills,
+                    plugins,
+                    fast_mode: initial_state.fast_mode,
+                },
             );
             emit_output(output_sink, init);
         }
@@ -3090,7 +3138,9 @@ mod tests {
         // outside the list; a name that matches no tool simply matches
         // nothing. `FileRead` is not a tool name (FileReadTool is `Read`),
         // and `Task` is the Agent tool's legacy name, which the init message
-        // shows again (`sdkCompatToolName`).
+        // shows again (`sdkCompatToolName`). The init message loads plugins
+        // on the process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
         // Simple mode would cut the pool to its own tools first.
@@ -3165,6 +3215,8 @@ mod tests {
     /// (caveat, command, output) join the history.
     #[tokio::test]
     async fn a_local_text_command_answers_with_its_output_like_official() {
+        // The init message loads plugins on the process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         // Logged out: `/cost` answers with `formatTotalCost()`, all dimmed
         // (a subscriber gets a plain sentence).
         let (_logged_out, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
@@ -3216,6 +3268,8 @@ mod tests {
     /// the caveat, the answer and the args warning all join the history.
     #[tokio::test]
     async fn an_unknown_skill_answers_in_the_result_like_official() {
+        // The init message loads plugins on the process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
 
@@ -3871,6 +3925,12 @@ mod sdk_mapper_tests {
                 .build()
                 .unwrap();
             crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
+            // With a sink, as print always has, the init message's skills and
+            // plugins load on this topology too (`QueryEngine.ts:534-537`):
+            // the engine awaits the cold plugin load while `spawn_blocking`'s
+            // command load waits on the same one.
+            let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_emitted = emitted.clone();
             let mut engine = QueryEngine::new(QueryEngineConfig {
                 cli_config: CliConfig {
                     print: true,
@@ -3880,7 +3940,9 @@ mod sdk_mapper_tests {
                 schema: None,
                 resume_seed: None,
                 mcp_state: None,
-                output_sink: None,
+                output_sink: Some(QueryEngine::output_sink(move |message| {
+                    sink_emitted.lock().unwrap().push(message);
+                })),
                 permission_resolver: None,
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
@@ -3906,6 +3968,12 @@ mod sdk_mapper_tests {
                     .iter()
                     .any(|agent| agent.agent_type == "first-query:reviewer")
             );
+            let emitted = emitted.lock().unwrap();
+            let init = emitted
+                .iter()
+                .find(|message| message["subtype"] == "init")
+                .expect("the ask yields its init message");
+            assert_eq!(init["plugins"][0]["name"], "first-query", "{init}");
             return;
         }
         let root =

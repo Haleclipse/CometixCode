@@ -5138,6 +5138,89 @@ mod tests {
         assert_eq!(result["result"], "   ");
     }
 
+    /// CC `QueryEngine.ts:529-551`: the init message lists the cwd's
+    /// user-invocable skills (`getSlashCommandToolSkills` — a legacy command
+    /// and a `user-invocable: false` skill stay out) and the session's enabled
+    /// plugins as `{name, path, source}`, omits `betas` with none given, and
+    /// ends in `fast_mode_state` (oracle: Node and Bun, a project skill and a
+    /// `--plugin-dir` plugin).
+    #[test]
+    fn the_init_message_lists_skills_and_plugins_like_official() {
+        struct InlinePlugins(Vec<std::path::PathBuf>);
+        impl Drop for InlinePlugins {
+            fn drop(&mut self) {
+                crate::bootstrap::state::set_inline_plugins(std::mem::take(&mut self.0));
+            }
+        }
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("init-skills");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let write = |path: std::path::PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let claude = fixture.original.join(".claude");
+        write(
+            claude.join("skills/probe-skill/SKILL.md"),
+            "---\nname: probe-skill\ndescription: probe skill\n---\nDo the probe.\n",
+        );
+        write(
+            claude.join("skills/hidden-skill/SKILL.md"),
+            "---\nname: hidden-skill\ndescription: hidden skill\nuser-invocable: false\n---\nHidden.\n",
+        );
+        write(
+            claude.join("commands/foo.md"),
+            "---\ndescription: probe foo\n---\nSay FOO\n",
+        );
+        let plugin = fixture.root.join("plug");
+        write(
+            plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"probe-plug","version":"0.0.1","description":"probe plugin"}"#,
+        );
+        write(
+            plugin.join("skills/plug-skill/SKILL.md"),
+            "---\nname: plug-skill\ndescription: plugin skill\n---\nPlugin skill.\n",
+        );
+        let _plugins = InlinePlugins(crate::bootstrap::state::get_inline_plugins());
+        crate::bootstrap::state::set_inline_plugins(vec![plugin.clone()]);
+        crate::bootstrap::state::set_sdk_betas(None);
+        // Each ask's `setCwd(cwd)` takes print's `cwd()`, the process's; the
+        // fixture puts it back.
+        std::env::set_current_dir(&fixture.original).unwrap();
+
+        let emitted = run_scripted_ask(CliConfig::default(), |_| ApiReply::Text("Hi.".to_string()));
+        let init = &emitted[0];
+        assert_eq!(init["subtype"], "init", "{emitted:#?}");
+        // CC's bundled skills (`update-config`, …) lead the list there; the
+        // project's and the plugin's follow in this order.
+        let skills = init["skills"].as_array().unwrap();
+        let listed = |name: &str| skills.iter().position(|skill| skill == name);
+        assert!(
+            matches!(
+                (listed("probe-skill"), listed("probe-plug:plug-skill")),
+                (Some(project), Some(plugin)) if project < plugin
+            ),
+            "{skills:?}"
+        );
+        assert_eq!(listed("hidden-skill"), None, "{skills:?}");
+        assert_eq!(listed("foo"), None, "{skills:?}");
+        assert_eq!(
+            init["plugins"],
+            serde_json::json!([{
+                "name": "probe-plug",
+                "path": plugin,
+                "source": "probe-plug@inline",
+            }])
+        );
+        let keys = keys(init);
+        assert!(!keys.contains(&"betas"), "{keys:?}");
+        assert_eq!(keys.last(), Some(&"fast_mode_state"));
+        assert_eq!(init["fast_mode_state"], "off");
+    }
+
     /// CC `QueryEngine.ts:1050-1155`: the ask ends with the result of its
     /// last assistant message — that message's last text block — carrying
     /// the stream's usage (a reply of two blocks counted once, from

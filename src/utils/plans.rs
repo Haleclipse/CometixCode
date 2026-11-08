@@ -949,7 +949,7 @@ mod tests {
             version: "test".into(),
             git_branch: None,
             user_type: "external".into(),
-            entrypoint: "cli".into(),
+            entrypoint: Some("cli".into()),
             slug: Some("snapshot-plan".into()),
             team_name: None,
             agent_name: None,
