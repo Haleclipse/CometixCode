@@ -3640,6 +3640,11 @@ mod tests {
         /// An API error with this status and `retry-after: 0`, so a
         /// retryable status is retried at once.
         Status(u16),
+        /// A stream that stops inside a text block (`message_start`,
+        /// `content_block_start`, one `text_delta`): once those are written
+        /// the callback runs, and the connection stays open until the
+        /// client drops it.
+        StallInTextBlock(String, std::sync::Arc<dyn Fn() + Send + Sync>),
     }
 
     /// The SSE body of a streamed reply made of `blocks`: 10 input tokens at
@@ -3749,14 +3754,47 @@ mod tests {
                     &request[header_end..header_end + length],
                 )
                 .unwrap_or_default();
-                let response = match reply(&body) {
+                let reply = reply(&body);
+                if let ApiReply::StallInTextBlock(text, then) = reply {
+                    let body = [
+                        serde_json::json!({"type":"message_start","message":{"id":"msg_stall","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                        serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                    ]
+                    .iter()
+                    .map(|event| {
+                        format!(
+                            "event: {}\ndata: {event}\n\n",
+                            event["type"].as_str().unwrap()
+                        )
+                    })
+                    .collect::<String>();
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let _ = stream.flush().await;
+                    then();
+                    // Held open until the client drops it; the next
+                    // request is accepted meanwhile.
+                    tokio::spawn(async move {
+                        let mut sink = [0; 256];
+                        while matches!(stream.read(&mut sink).await, Ok(count) if count > 0) {}
+                    });
+                    continue;
+                }
+                let response = match reply {
                     reply @ (ApiReply::Text(_) | ApiReply::Blocks(_)) => {
                         let blocks = match reply {
                             ApiReply::Text(text) => {
                                 vec![serde_json::json!({"type": "text", "text": text})]
                             }
                             ApiReply::Blocks(blocks) => blocks,
-                            ApiReply::Status(_) => unreachable!(),
+                            ApiReply::Status(_) | ApiReply::StallInTextBlock(..) => unreachable!(),
                         };
                         let body = streamed_reply(&blocks);
                         format!(
@@ -3771,6 +3809,7 @@ mod tests {
                             body.len()
                         )
                     }
+                    ApiReply::StallInTextBlock(..) => unreachable!(),
                 };
                 let _ = stream.write_all(response.as_bytes()).await;
             }
@@ -4737,6 +4776,117 @@ mod tests {
         let result = next_emitted.last().unwrap();
         assert_eq!(result["subtype"], "success", "{next_emitted:#?}");
         assert_eq!(result["result"], "Next answer.");
+    }
+
+    /// An interrupt half-way through the first block, as CC's oracle shows it
+    /// (Node and Bun): no assistant is yielded, the turn ends on
+    /// `[Request interrupted by user]` with an `error_during_execution`
+    /// result, and neither the transcript nor the next ask's request carries
+    /// the half-written text (`claude.ts:2434-2451`, `query.ts:1015-1052`).
+    /// The interrupt comes once the engine yields the block's `text_delta`
+    /// (partial messages on): the stream sends that event before the text
+    /// itself, and the query waits on its yield, so the text has reached the
+    /// query when the stream is cut.
+    #[test]
+    fn an_interrupt_mid_block_yields_no_partial_assistant_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("interrupt-mid-block");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let control_slot = std::sync::Arc::new(std::sync::OnceLock::<
+            crate::query_engine::QueryEngineControl,
+        >::new());
+        let sink = emitted.clone();
+        let sink_control = control_slot.clone();
+        let interrupted = std::sync::atomic::AtomicBool::new(false);
+        let mut engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
+            cli_config: CliConfig {
+                include_partial_messages: true,
+                ..CliConfig::default()
+            },
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: Some(QueryEngine::output_sink(move |message| {
+                if message["type"] == "stream_event"
+                    && message["event"]["delta"]["type"] == "text_delta"
+                    && !interrupted.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    && let Some(control) = sink_control.get()
+                {
+                    control.interrupt();
+                }
+                sink.lock().unwrap().push(message);
+            })),
+            permission_resolver: None,
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: crate::query_engine::headless_commands_for_tests(),
+        });
+        let _ = control_slot.set(engine.control_handle());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if last_user_text(request) == "next" {
+                ApiReply::Text("Next answer.".to_string())
+            } else {
+                ApiReply::StallInTextBlock("partial words".to_string(), std::sync::Arc::new(|| {}))
+            }
+        });
+        let first = runtime.block_on(engine.submit_message("hello".to_string(), None));
+        let first_emitted = std::mem::take(&mut *emitted.lock().unwrap());
+        let next = runtime.block_on(engine.submit_message("next".to_string(), None));
+        runtime
+            .block_on(crate::utils::session_storage::flush_session_storage())
+            .unwrap();
+        server.abort();
+        first.expect("the interrupted turn ends");
+        next.expect("the next turn");
+
+        assert!(
+            first_emitted
+                .iter()
+                .any(|value| value["type"] == "stream_event"
+                    && value["event"]["delta"]["text"] == "partial words"),
+            "the text reached the query: {first_emitted:#?}"
+        );
+        assert!(
+            !first_emitted
+                .iter()
+                .any(|value| value["type"] == "assistant"),
+            "{first_emitted:#?}"
+        );
+        assert!(
+            first_emitted.iter().any(|value| value["type"] == "user"
+                && value["message"]["content"]
+                    .to_string()
+                    .contains(crate::utils::messages::INTERRUPT_MESSAGE)),
+            "{first_emitted:#?}"
+        );
+        assert_eq!(
+            first_emitted.last().unwrap()["subtype"],
+            "error_during_execution",
+            "{first_emitted:#?}"
+        );
+        let next_request = requests.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            !next_request.to_string().contains("partial words"),
+            "{next_request:#}"
+        );
+        let path = crate::utils::session_storage::get_session_file_path(
+            &fixture.original.display().to_string(),
+            &crate::bootstrap::state::get_session_id(),
+        );
+        let transcript = std::fs::read_to_string(&path).unwrap();
+        assert!(!transcript.contains("partial words"), "{transcript}");
     }
 
     /// One ask against the scripted API on a fresh engine for `config`; what

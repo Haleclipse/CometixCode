@@ -323,11 +323,6 @@ pub enum QueryEvent {
         stop_reason: Option<crate::types::message::StopReason>,
         usage: Option<crate::types::message::TokenUsage>,
     },
-    /// Clears the REPL-owned streaming preview without mutating transcript
-    /// history. Maps to CC `utils/messages.ts` clearing `streamingText` when
-    /// a stream fallback/tombstone boundary invalidates partial deltas before a
-    /// formal assistant message is yielded.
-    ClearStreamingPreview,
     /// Maps to: CC `query.ts` yielding `{ type: 'tombstone', message }` for
     /// partial assistant rows orphaned by streaming-to-non-streaming fallback.
     Tombstone(TombstoneMessage),
@@ -337,12 +332,10 @@ pub enum QueryEvent {
     /// flows listed there (deferred tool results, stop-hook blocking
     /// messages). The post-compact history replay left this list (task #9),
     /// and the streamed-assistant flow left it with the per-block
-    /// [`Self::Message`] + [`Self::AssistantDelta`] convergence — the only
-    /// streamed remnant is the abort/API-error partial built from
-    /// never-completed block buffers, which stays history-only because its
-    /// render half is the REPL-owned streaming preview (CC has no such
-    /// history entry at all; claude.ts drops un-stopped buffers). Collapses
-    /// per-flow as each blocker lands, not as a carrier change.
+    /// [`Self::Message`] + [`Self::AssistantDelta`] convergence; nothing
+    /// streamed remains (a block that never reached `content_block_stop` is
+    /// dropped, as `claude.ts` drops it). Collapses per-flow as each blocker
+    /// lands, not as a carrier change.
     ModelMessage(Message),
     /// Typed API-error metadata retained alongside the renderable error row.
     /// Forked consumers use this instead of reparsing display text.
@@ -1378,21 +1371,22 @@ where
         let mut assistant_messages = Vec::new();
         // Maps to CC assistant content block update semantics. The SDK emits
         // text/thinking deltas, while REPL consumes a transient streaming
-        // preview; only completed text/thinking blocks are materialized as
-        // `RenderableMessage` rows. Keep a stable UUID for that completed row so fallback
-        // tombstones and partial-recovery paths can still target streamed rows.
+        // preview (from the `Stream` events); only completed text/thinking
+        // blocks are materialized. The ids below are read only by the legacy
+        // `CompletedContent` seam, which names its completed row with them;
+        // production envelopes carry their own.
         let mut streaming_text_message_uuid: Option<String> = None;
-        let mut streaming_text_buffer = String::new();
         let mut streaming_thinking_message_uuid: Option<String> = None;
-        let mut streaming_thinking_buffer = String::new();
         let mut emitted_assistant_content = false;
         // Maps to: CC `claude.ts:1761` `newMessages: AssistantMessage[]` as
         // seen by `query.ts:716-717` — the per-block assistants this attempt
-        // already yielded (QueryEvent::Message). Streaming-fallback and
-        // model-fallback tombstone exactly these (whole messages), and the
-        // abort/API-error flushes skip them (their entries are already in the
-        // one history).
+        // already yielded (QueryEvent::Message). The streaming fallback
+        // tombstones exactly these (whole messages), and the abort/API-error
+        // flushes skip them (their entries are already in the one history).
         let mut streamed_assistant_messages = Vec::<Message>::new();
+        // CC `query.ts:657,679` `streamingFallbackOccured`, set by
+        // `onStreamingFallback`; the next value the stream yields acts on it.
+        let mut streaming_fallback_occurred = false;
         let mut withheld_api_error: Option<crate::types::message::SystemApiErrorMessage> = None;
         let mut withheld_prompt_too_long_error: Option<
             crate::types::message::SystemApiErrorMessage,
@@ -1442,32 +1436,24 @@ where
                             command = command_rx.recv() => match command {
                                 Ok(QueryCommand::Abort) | Err(_) => {
                                     abort_controller.abort();
-                                    // The scan list covers EVERY streamed tool_use — the
-                                    // interrupt tool_results below must pair each one,
-                                    // including blocks whose assistant already entered
-                                    // history as a whole `QueryEvent::Message`.
-                                    let mut interrupted_assistants = assistant_messages.clone();
-                                    if let Some(partial_assistant) =
-                                        partial_assistant_message_from_streamed_content(
-                                            assistant_content.clone(),
-                                            &streaming_text_buffer,
-                                            &streaming_thinking_buffer,
-                                        )
-                                    {
-                                        interrupted_assistants.push(partial_assistant);
-                                    }
+                                    // The scan list is CC's `assistantMessages`
+                                    // (`query.ts:1015-1052`): the assistants this attempt
+                                    // yielded, so the interrupt tool_results below pair
+                                    // every streamed tool_use. A block whose
+                                    // `content_block_stop` never came was never yielded
+                                    // (CC `claude.ts:2434-2451` rethrows the abort), so
+                                    // it is in neither history nor transcript; the REPL's
+                                    // cancel path promotes its own `streamingText` copy
+                                    // (REPL.tsx:2839-2844).
+                                    let interrupted_assistants =
+                                        attempt_assistant_messages(&assistant_messages, &streamed_assistant_messages);
                                     if !interrupted_assistants.is_empty() {
                                         // History flush: streamed per-block assistants are
                                         // already in the one history (CC REPL.tsx:3496
-                                        // appended them at yield) — skip those. The
-                                        // un-block-stopped text/thinking buffers die here
-                                        // too (CC claude.ts throws APIUserAbortError
-                                        // before any buffer yield); the REPL's cancel
-                                        // path promotes its own streamingText copy
-                                        // (REPL.tsx:2839-2844), so flushing the buffers
-                                        // would double the partial text. Never-streamed
-                                        // accumulated blocks (legacy injected seam) still
-                                        // flush so history keeps their tool_use halves.
+                                        // appended them at yield) — skip those.
+                                        // Never-streamed envelopes (legacy injected seam)
+                                        // still flush so history keeps their tool_use
+                                        // halves.
                                         for interrupted_assistant in &assistant_messages {
                                             if assistant_message_already_streamed(
                                                 interrupted_assistant,
@@ -1478,26 +1464,6 @@ where
                                             if event_tx
                                                 .send(QueryEvent::ModelMessage(Message::Assistant(
                                                     interrupted_assistant.clone(),
-                                                )))
-                                                .await
-                                                .is_err()
-                                            {
-                                                return Ok(transitions::Terminal::new("aborted_streaming"));
-                                            }
-                                        }
-                                        if let Some(history_partial) =
-                                            partial_assistant_message_from_streamed_content(
-                                                unstreamed_assistant_content(
-                                                    &assistant_content,
-                                                    &streamed_assistant_messages,
-                                                ),
-                                                "",
-                                                "",
-                                            )
-                                        {
-                                            if event_tx
-                                                .send(QueryEvent::ModelMessage(Message::Assistant(
-                                                    history_partial,
                                                 )))
                                                 .await
                                                 .is_err()
@@ -1791,6 +1757,64 @@ where
                                 None => break,
                             },
                         };
+            // CC `query.ts:712-739`: after the streaming fallback, the next
+            // value the stream yields first tombstones what this attempt
+            // yielded ("partial messages … have invalid signatures"), and the
+            // attempt's assistants, tool results and executor start over. A
+            // model fallback is CC's throw, not a yield, so it does not; CC
+            // never lowers the flag, but nothing follows the fallback's one
+            // answer, so acting once is the same.
+            if streaming_fallback_occurred
+                && !matches!(
+                    item,
+                    crate::services::api::claude::QueryModelStreamItem::StreamingFallback
+                        | crate::services::api::claude::QueryModelStreamItem::ModelFallback { .. }
+                )
+            {
+                streaming_fallback_occurred = false;
+                if tombstone_streamed_assistant_messages(&event_tx, &streamed_assistant_messages)
+                    .await
+                    .is_err()
+                {
+                    return Ok(transitions::Terminal::new("aborted_streaming"));
+                }
+                streamed_assistant_messages.clear();
+                assistant_content.clear();
+                assistant_messages.clear();
+                tool_results.clear();
+                processed_tool_use_ids.clear();
+                streaming_executor_tool_use_ids.clear();
+                streaming_deferred_updates.clear();
+                streaming_deferred_model_messages.clear();
+                streaming_pending_permission_decisions.clear();
+                streaming_permission_requests_sent.clear();
+                streaming_text_message_uuid = None;
+                streaming_thinking_message_uuid = None;
+                emitted_assistant_content = false;
+                withheld_api_error = None;
+                withheld_prompt_too_long_error = None;
+                withheld_media_size_error = None;
+                if let Some(executor) = streaming_tool_executor.as_mut() {
+                    executor.discard();
+                    let mut streaming_context = loop_local_tool_use_context(
+                        &params,
+                        &permission_context,
+                        messages_for_query.clone(),
+                        Some(query_tracking.clone()),
+                        &resume_restore_stores,
+                        content_replacement_state.clone(),
+                        &abort_controller,
+                    );
+                    install_tool_progress_sink(&mut streaming_context, &event_tx);
+                    let replacement =
+                        crate::services::tools::streaming_tool_executor::StreamingToolExecutor::new(
+                            streaming_context.tools.clone(),
+                            streaming_context,
+                        );
+                    streaming_tool_wakeup_rx = Some(replacement.wakeup_receiver());
+                    streaming_tool_executor = Some(replacement);
+                }
+            }
             match item {
                 crate::services::api::claude::QueryModelStreamItem::Content(item) => match item {
                     crate::services::api::claude::ClaudeStreamItem::Text(text) => {
@@ -1799,12 +1823,11 @@ where
                         }
                         // Maps to CC `utils/messages.ts` text_delta handling:
                         // deltas update REPL-local `streamingText`, not the
-                        // formal transcript. Keep the buffer for partial-error
-                        // recovery, but do not emit `QueryEvent::Message` here.
+                        // formal transcript; nothing is kept for recovery
+                        // (CC yields only at `content_block_stop`).
                         if streaming_text_message_uuid.is_none() {
                             streaming_text_message_uuid = Some(deps.uuid());
                         }
-                        streaming_text_buffer.push_str(&text);
                         continue;
                     }
                     crate::services::api::claude::ClaudeStreamItem::Thinking { text, .. } => {
@@ -1818,7 +1841,6 @@ where
                         if streaming_thinking_message_uuid.is_none() {
                             streaming_thinking_message_uuid = Some(deps.uuid());
                         }
-                        streaming_thinking_buffer.push_str(&text);
                         continue;
                     }
                     other => {
@@ -1942,88 +1964,27 @@ where
                             }
                         }
                     }
-                    match &content {
-                        crate::types::message::AssistantContent::Text(_) => {
-                            streaming_text_buffer.clear();
-                        }
-                        crate::types::message::AssistantContent::Thinking { .. } => {
-                            streaming_thinking_buffer.clear();
-                        }
-                        _ => {}
-                    }
                     assistant_content.push(content);
                     continue;
                 }
                 crate::services::api::claude::QueryModelStreamItem::StreamingFallback => {
-                    // Maps to CC `query.ts` `options.onStreamingFallback()`:
-                    // tombstone/discard partial streamed assistant state before
-                    // accepting the non-streaming fallback assistant. This
-                    // removes invalid-signature partial thinking/tool-use rows
-                    // from the UI, then forces the fallback final assistant to
-                    // be projected to the transcript.
-                    if event_tx.send(QueryEvent::ClearStreamingPreview).await.is_err() {
-                        return Ok(transitions::Terminal::new("aborted_streaming"));
-                    }
-                    // CC query.ts:713-718: yield a tombstone per already-yielded
-                    // assistant message (whole values) so the REPL removes them
-                    // from the one history and the transcript.
-                    if tombstone_streamed_assistant_messages(
-                        &event_tx,
-                        &streamed_assistant_messages,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        return Ok(transitions::Terminal::new("aborted_streaming"));
-                    }
-                    streamed_assistant_messages.clear();
-                    assistant_content.clear();
-                    assistant_messages.clear();
-                    tool_results.clear();
-                    processed_tool_use_ids.clear();
-                    streaming_executor_tool_use_ids.clear();
-                    streaming_deferred_updates.clear();
-                    streaming_deferred_model_messages.clear();
-                    streaming_pending_permission_decisions.clear();
-                    streaming_permission_requests_sent.clear();
-                    streaming_text_message_uuid = None;
-                    streaming_text_buffer.clear();
-                    streaming_thinking_message_uuid = None;
-                    streaming_thinking_buffer.clear();
-                    emitted_assistant_content = false;
-                    withheld_api_error = None;
-                    withheld_prompt_too_long_error = None;
-                    withheld_media_size_error = None;
-
-                    if let Some(executor) = streaming_tool_executor.as_mut() {
-                        executor.discard();
-                        let mut streaming_context = loop_local_tool_use_context(
-                            &params,
-                            &permission_context,
-                            messages_for_query.clone(),
-                            Some(query_tracking.clone()),
-                            &resume_restore_stores,
-                            content_replacement_state.clone(),
-                            &abort_controller,
-                        );
-                        install_tool_progress_sink(&mut streaming_context, &event_tx);
-                        let replacement = crate::services::tools::streaming_tool_executor::StreamingToolExecutor::new(
-                            streaming_context.tools.clone(),
-                            streaming_context,
-                        );
-                        streaming_tool_wakeup_rx = Some(replacement.wakeup_receiver());
-                        streaming_tool_executor = Some(replacement);
-                    }
+                    // CC `query.ts:676-680` `onStreamingFallback`: only the
+                    // flag. What this attempt yielded stays — an interrupt
+                    // or a model fallback before the fallback's answer still
+                    // pairs its tool_uses — until the next yielded value.
+                    streaming_fallback_occurred = true;
                     continue;
                 }
                 crate::services::api::claude::QueryModelStreamItem::ModelFallback {
                     original_model,
                     fallback_model,
                 } => {
-                    // Maps to CC `query.ts` catch of `FallbackTriggeredError`
-                    // thrown by a streaming-to-non-streaming fallback: discard
-                    // partial stream state, switch to the fallback model, strip
-                    // model-bound thinking signatures, and retry this turn.
+                    // Maps to CC `query.ts:893-930`, the catch of
+                    // `FallbackTriggeredError`: switch to the fallback model,
+                    // strip model-bound thinking signatures, and retry this
+                    // turn.
+                    let attempt_assistants =
+                        attempt_assistant_messages(&assistant_messages, &streamed_assistant_messages);
                     if fallback_retry_used {
                         let error = anyhow::Error::new(
                             crate::services::api::with_retry::FallbackTriggeredError {
@@ -2031,26 +1992,36 @@ where
                                 fallback_model,
                             },
                         );
-                        return Ok(yield_query_model_error(&event_tx, &params, &error, &assistant_messages).await);
+                        return Ok(yield_query_model_error(&event_tx, &params, &error, &attempt_assistants).await);
                     }
                     fallback_retry_used = true;
-                    if event_tx.send(QueryEvent::ClearStreamingPreview).await.is_err() {
-                        return Ok(transitions::Terminal::new("aborted_streaming"));
-                    }
-                    // Same tombstone contract as the streaming fallback above
-                    // (CC query.ts:713-718): the model-switch retry re-streams
-                    // the whole turn, so already-appended per-block assistants
-                    // must leave the history and transcript.
-                    if tombstone_streamed_assistant_messages(
-                        &event_tx,
-                        &streamed_assistant_messages,
-                    )
-                    .await
-                    .is_err()
+                    // `:898-903`: what this attempt yielded stays in the
+                    // history; its tool_uses are answered "Model fallback
+                    // triggered" before the attempt's state is dropped.
+                    for missing in
+                        crate::services::tools::tool_execution::yield_missing_tool_result_blocks(
+                            &attempt_assistants,
+                            "Model fallback triggered",
+                        )
                     {
-                        return Ok(transitions::Terminal::new("aborted_streaming"));
+                        let Some(tool_use_id) = model_tool_result_tool_use_id(&missing.tool_result)
+                        else {
+                            continue;
+                        };
+                        if !processed_tool_use_ids.insert(tool_use_id) {
+                            continue;
+                        }
+                        if event_tx.send(QueryEvent::Row(missing.message)).await.is_err() {
+                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                        }
+                        if event_tx
+                            .send(QueryEvent::ModelMessage(Message::User(missing.tool_result)))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                        }
                     }
-                    streamed_assistant_messages.clear();
                     if let Some(executor) = streaming_tool_executor.as_mut() {
                         executor.discard();
                     }
@@ -2105,11 +2076,9 @@ where
                         match content {
                             crate::types::message::AssistantContent::Text(_) => {
                                 streaming_text_message_uuid = None;
-                                streaming_text_buffer.clear();
                             }
                             crate::types::message::AssistantContent::Thinking { .. } => {
                                 streaming_thinking_message_uuid = None;
-                                streaming_thinking_buffer.clear();
                             }
                             _ => {}
                         }
@@ -2286,25 +2255,20 @@ where
                     return Ok(transitions::Terminal::new("aborted_streaming"));
                 }
                 crate::services::api::claude::QueryModelStreamItem::SystemError(error) => {
-                    // Scan list: every streamed tool_use (whole-Message
-                    // emissions included) so the error tool_results below pair
-                    // each one.
-                    let mut partial_assistants = assistant_messages.clone();
-                    if let Some(partial_assistant) =
-                        partial_assistant_message_from_streamed_content(
-                            assistant_content.clone(),
-                            &streaming_text_buffer,
-                            &streaming_thinking_buffer,
-                        )
-                    {
-                        partial_assistants.push(partial_assistant);
-                    }
+                    // Scan list: the assistants this attempt yielded, so the
+                    // error tool_results below pair every streamed tool_use. A
+                    // block that never reached `content_block_stop` was never
+                    // yielded: CC's stream rethrows and the outer catch yields
+                    // only the API error assistant (`claude.ts:2476-2501`,
+                    // `:2801-2804`).
+                    let partial_assistants =
+                        attempt_assistant_messages(&assistant_messages, &streamed_assistant_messages);
                     if !partial_assistants.is_empty() {
                         // History flush: streamed per-block assistants already
                         // entered the one history as whole
-                        // `QueryEvent::Message` values; only never-yielded
-                        // content (accumulated blocks and the un-stopped
-                        // buffers) still needs the history-only flush.
+                        // `QueryEvent::Message` values; only never-streamed
+                        // envelopes (legacy injected seam) still need the
+                        // history-only flush.
                         for partial_assistant in &assistant_messages {
                             if assistant_message_already_streamed(
                                 partial_assistant,
@@ -2315,26 +2279,6 @@ where
                             if event_tx
                                 .send(QueryEvent::ModelMessage(Message::Assistant(
                                     partial_assistant.clone(),
-                                )))
-                                .await
-                                .is_err()
-                            {
-                                return Ok(transitions::Terminal::new("aborted_streaming"));
-                            }
-                        }
-                        if let Some(history_partial) =
-                            partial_assistant_message_from_streamed_content(
-                                unstreamed_assistant_content(
-                                    &assistant_content,
-                                    &streamed_assistant_messages,
-                                ),
-                                &streaming_text_buffer,
-                                &streaming_thinking_buffer,
-                            )
-                        {
-                            if event_tx
-                                .send(QueryEvent::ModelMessage(Message::Assistant(
-                                    history_partial,
                                 )))
                                 .await
                                 .is_err()
@@ -2422,19 +2366,11 @@ where
             }
         }
 
-        if !streaming_thinking_buffer.is_empty() {
-            // Recovery path when content_block_stop never arrived; match CC
-            // stream-start init (`signature: ''`).
-            assistant_content.push(crate::types::message::AssistantContent::Thinking {
-                text: streaming_thinking_buffer.clone(),
-                signature: String::new(),
-            });
-        }
-        if !streaming_text_buffer.is_empty() {
-            assistant_content.push(crate::types::message::AssistantContent::Text(
-                streaming_text_buffer.clone(),
-            ));
-        }
+        // A text/thinking block whose `content_block_stop` never came (the
+        // stream ended on an abort, or short) is not recovered: CC's stream
+        // yields an assistant only at `content_block_stop`
+        // (`claude.ts:2171-2211`) and never flushes the rest. What remains
+        // here are blocks the legacy injected seams delivered one by one.
         if !assistant_content.is_empty() {
             let stop_reason = if assistant_content.iter().any(|content| {
                 matches!(content, crate::types::message::AssistantContent::ToolUse(_))
@@ -2457,8 +2393,8 @@ where
             && (withheld_prompt_too_long_error.is_some() || withheld_media_size_error.is_some());
         let mut tool_use_blocks = Vec::new();
         if !suppress_empty_withheld_recoverable_error_assistant {
-            // Injected deps may provide only a synthetic recovered assistant
-            // (the post-loop buffer recovery above). Production per-block
+            // Injected deps may provide only the assistant assembled above
+            // from blocks the legacy seams delivered one by one. Production per-block
             // assistants were already yielded whole during the stream (CC
             // claude.ts:2210), so this emits only when nothing streamed: the
             // whole assistant enters the one history exactly like a streamed
@@ -4776,41 +4712,25 @@ fn partial_streaming_assistant_message(
     }
 }
 
-fn partial_assistant_message_from_streamed_content(
-    mut assistant_content: Vec<crate::types::message::AssistantContent>,
-    streaming_text_buffer: &str,
-    streaming_thinking_buffer: &str,
-) -> Option<crate::types::message::AssistantMessage> {
-    if !streaming_thinking_buffer.is_empty() {
-        assistant_content.push(crate::types::message::AssistantContent::Thinking {
-            text: streaming_thinking_buffer.to_string(),
-            signature: String::new(),
-        });
+/// CC `assistantMessages` for one attempt (`query.ts`): every assistant it
+/// yielded. In production the received envelopes are exactly that list. The
+/// legacy injected seams also yield single-block messages of their own; those
+/// are appended after the envelopes, once per message uuid (a mixed seam's
+/// envelope stays actor-internal yet comes first — the tool_result pairing
+/// dedupes by tool_use id, so order and repeats do not change what is paired).
+fn attempt_assistant_messages(
+    assistant_messages: &[crate::types::message::AssistantMessage],
+    streamed: &[Message],
+) -> Vec<crate::types::message::AssistantMessage> {
+    let mut all = assistant_messages.to_vec();
+    for message in streamed {
+        if let Message::Assistant(assistant) = message
+            && !all.iter().any(|known| known.uuid == assistant.uuid)
+        {
+            all.push(assistant.clone());
+        }
     }
-    if !streaming_text_buffer.is_empty() {
-        assistant_content.push(crate::types::message::AssistantContent::Text(
-            streaming_text_buffer.to_string(),
-        ));
-    }
-    if assistant_content.is_empty() {
-        return None;
-    }
-    let stop_reason = if assistant_content
-        .iter()
-        .any(|content| matches!(content, crate::types::message::AssistantContent::ToolUse(_)))
-    {
-        crate::types::message::StopReason::ToolUse
-    } else {
-        crate::types::message::StopReason::EndTurn
-    };
-    Some(crate::types::message::AssistantMessage {
-        uuid: uuid::Uuid::new_v4().to_string(),
-        timestamp: chrono::Utc::now(),
-        content: assistant_content,
-        model: None,
-        stop_reason: Some(stop_reason),
-        usage: None,
-    })
+    all
 }
 
 fn assistant_messages_with_unresolved_tool_uses(
@@ -4904,20 +4824,6 @@ fn assistant_message_already_streamed(
         return false;
     }
     blocks.all(|block| assistant_content_block_already_streamed(block, streamed))
-}
-
-/// The accumulated content blocks that never traveled as their own streamed
-/// per-block messages — the only content the abort/API-error partial flush may
-/// still put into model history.
-fn unstreamed_assistant_content(
-    assistant_content: &[crate::types::message::AssistantContent],
-    streamed: &[Message],
-) -> Vec<crate::types::message::AssistantContent> {
-    assistant_content
-        .iter()
-        .filter(|block| !assistant_content_block_already_streamed(block, streamed))
-        .cloned()
-        .collect()
 }
 
 fn assistant_tool_use_blocks(
@@ -7459,8 +7365,395 @@ mod tests {
         );
     }
 
+    /// Each model call sends what `script` sends for that call's index.
+    #[derive(Clone)]
+    struct ScriptedCallsDeps {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        script: std::sync::Arc<
+            dyn Fn(
+                    usize,
+                    tokio::sync::mpsc::Sender<crate::services::api::claude::QueryModelStreamItem>,
+                )
+                    -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                + Send
+                + Sync,
+        >,
+    }
+
+    impl std::fmt::Debug for ScriptedCallsDeps {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("ScriptedCallsDeps")
+        }
+    }
+
+    impl crate::query::deps::QueryDeps for ScriptedCallsDeps {
+        fn call_model(
+            &self,
+            _request: crate::query::deps::CallModelRequest,
+        ) -> crate::query::deps::CallModelStreamFuture {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let script = self.script.clone();
+            Box::pin(async move {
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                script(call, tx).await;
+                Ok(rx)
+            })
+        }
+    }
+
+    fn tool_use_envelope(uuid: &str, tool_use_id: &str) -> crate::types::message::AssistantMessage {
+        crate::types::message::AssistantMessage {
+            uuid: uuid.to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![crate::types::message::AssistantContent::ToolUse(
+                crate::types::message::ToolUseBlock {
+                    id: crate::types::ids::ToolUseId(tool_use_id.to_string()),
+                    name: "Read".to_string(),
+                    input: serde_json::json!({ "file_path": "README.md" }),
+                },
+            )],
+            model: Some("claude-primary".to_string()),
+            stop_reason: None,
+            usage: None,
+        }
+    }
+
+    /// The tool_results the events answer `tool_use_id` with.
+    fn tool_results_for(events: &[QueryEvent], tool_use_id: &str) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueryEvent::ModelMessage(crate::types::message::Message::User(user))
+                    if model_tool_result_tool_use_id(user).as_deref() == Some(tool_use_id) =>
+                {
+                    Some(format!("{:?}", user.content))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Runs one scripted call to its end under `abort`; what it sent.
+    fn run_scripted_call(
+        turn_id: &str,
+        abort: crate::tool::AbortController,
+        script: impl Fn(
+            tokio::sync::mpsc::Sender<crate::services::api::claude::QueryModelStreamItem>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> (transitions::Terminal, Vec<QueryEvent>) {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let script = std::sync::Arc::new(script);
+        let deps = ScriptedCallsDeps {
+            calls: Default::default(),
+            script: std::sync::Arc::new(move |_, tx| script(tx)),
+        };
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_query_actor_with_abort(
+                unstopped_text_params(turn_id),
+                deps,
+                event_tx,
+                command_rx,
+                abort,
+            ));
+        (
+            terminal,
+            std::iter::from_fn(|| event_rx.try_recv().ok()).collect(),
+        )
+    }
+
+    fn text_delta(text: &str) -> crate::services::api::claude::QueryModelStreamItem {
+        crate::services::api::claude::QueryModelStreamItem::Content(
+            crate::services::api::claude::ClaudeStreamItem::Text(text.to_string()),
+        )
+    }
+
+    /// CC's oracle for an interrupt in the second block (Node and Bun): the
+    /// finished first block, then the marker — the second block's text is
+    /// nowhere.
     #[test]
-    fn query_actor_resets_partial_stream_state_on_streaming_fallback() {
+    fn an_interrupt_in_the_second_block_keeps_only_the_first_like_official() {
+        let abort = crate::tool::AbortController::default();
+        let signal = abort.clone();
+        let (terminal, events) = run_scripted_call("turn-second-block", abort, move |tx| {
+            let signal = signal.clone();
+            Box::pin(async move {
+                tx.send(
+                    crate::services::api::claude::QueryModelStreamItem::Assistant(
+                        crate::types::message::AssistantMessage {
+                            uuid: "first-block".to_string(),
+                            timestamp: chrono::Utc::now(),
+                            content: vec![crate::types::message::AssistantContent::Text(
+                                "first block".to_string(),
+                            )],
+                            model: Some("claude-primary".to_string()),
+                            stop_reason: None,
+                            usage: None,
+                        },
+                    ),
+                )
+                .await
+                .ok();
+                tx.send(text_delta("second half")).await.ok();
+                signal.abort();
+            })
+        });
+        assert_eq!(terminal.reason, "aborted_streaming");
+        assert_eq!(assistant_texts(&events), vec!["first block".to_string()]);
+    }
+
+    /// A thinking block cut before `content_block_stop` is not kept either
+    /// (the old recovery made a `signature: ""` thinking block that the next
+    /// request would have carried).
+    #[test]
+    fn an_interrupted_unstopped_thinking_block_yields_nothing_like_official() {
+        let abort = crate::tool::AbortController::default();
+        let signal = abort.clone();
+        let (_, events) = run_scripted_call("turn-unstopped-thinking", abort, move |tx| {
+            let signal = signal.clone();
+            Box::pin(async move {
+                tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
+                    crate::services::api::claude::ClaudeStreamItem::Thinking {
+                        text: "half a thought".to_string(),
+                        signature: String::new(),
+                    },
+                ))
+                .await
+                .ok();
+                signal.abort();
+            })
+        });
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                QueryEvent::Message(crate::types::message::Message::Assistant(_))
+                    | QueryEvent::ModelMessage(crate::types::message::Message::Assistant(_))
+            )),
+            "{events:?}"
+        );
+    }
+
+    /// A finished tool_use and an unfinished text block, interrupted: the
+    /// tool_use is answered "Interrupted by user" once (`query.ts:1025`),
+    /// and the half-written text is nowhere.
+    #[test]
+    fn an_interrupt_after_a_tool_use_pairs_it_once_like_official() {
+        let abort = crate::tool::AbortController::default();
+        let signal = abort.clone();
+        let (_, events) = run_scripted_call("turn-tool-use-interrupt", abort, move |tx| {
+            let signal = signal.clone();
+            Box::pin(async move {
+                tx.send(
+                    crate::services::api::claude::QueryModelStreamItem::Assistant(
+                        tool_use_envelope("tool-use-envelope", "toolu_cut"),
+                    ),
+                )
+                .await
+                .ok();
+                tx.send(text_delta("half written")).await.ok();
+                signal.abort();
+            })
+        });
+        let results = tool_results_for(&events, "toolu_cut");
+        assert_eq!(results.len(), 1, "{events:?}");
+        assert!(results[0].contains("Interrupted by user"), "{results:?}");
+        assert!(
+            !assistant_texts(&events)
+                .iter()
+                .any(|text| text.contains("half written")),
+            "{events:?}"
+        );
+    }
+
+    /// A finished tool_use, then the stream fails: the tool_use is answered
+    /// with the error and the API error assistant follows; the unfinished
+    /// text is not kept.
+    #[test]
+    fn a_failure_after_a_tool_use_answers_it_with_the_error_like_official() {
+        let (terminal, events) = run_scripted_call(
+            "turn-tool-use-failure",
+            crate::tool::AbortController::default(),
+            |tx| {
+                Box::pin(async move {
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            tool_use_envelope("tool-use-envelope", "toolu_failed"),
+                        ),
+                    )
+                    .await
+                    .ok();
+                    tx.send(text_delta("half written")).await.ok();
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::SystemError(
+                            crate::types::message::SystemApiErrorMessage {
+                                content: "API Error: terminated".to_string(),
+                                api_error: "API Error: terminated".to_string(),
+                                error: "unknown".to_string(),
+                                error_details: None,
+                            },
+                        ),
+                    )
+                    .await
+                    .ok();
+                })
+            },
+        );
+        assert_eq!(terminal.reason, "model_error");
+        let results = tool_results_for(&events, "toolu_failed");
+        assert_eq!(results.len(), 1, "{events:?}");
+        assert!(results[0].contains("API Error: terminated"), "{results:?}");
+        assert_eq!(
+            assistant_texts(&events)
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>(),
+            vec!["API Error: terminated".to_string()],
+            "the tool_use, then only the API error"
+        );
+    }
+
+    /// An interrupt while the fallback request is in flight still pairs the
+    /// tool_use the attempt yielded before it (CC's oracle: assistant
+    /// tool_use, its "Interrupted by user" result, then the marker): nothing
+    /// was tombstoned, because no value came after the fallback
+    /// (`query.ts:712`, `:1015-1052`).
+    #[test]
+    fn an_interrupt_during_the_fallback_request_pairs_the_yielded_tool_use_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let abort = crate::tool::AbortController::default();
+        let signal = abort.clone();
+        let deps = ScriptedCallsDeps {
+            calls: Default::default(),
+            script: std::sync::Arc::new(move |_, tx| {
+                let signal = signal.clone();
+                Box::pin(async move {
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            tool_use_envelope("tool-use-envelope", "toolu_fb"),
+                        ),
+                    )
+                    .await
+                    .ok();
+                    tx.send(crate::services::api::claude::QueryModelStreamItem::StreamingFallback)
+                        .await
+                        .ok();
+                    signal.abort();
+                })
+            }),
+        };
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_query_actor_with_abort(
+                unstopped_text_params("turn-fallback-interrupt"),
+                deps,
+                event_tx,
+                command_rx,
+                abort,
+            ));
+
+        assert_eq!(terminal.reason, "aborted_streaming");
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, QueryEvent::Tombstone(_)))
+        );
+        let results = tool_results_for(&events, "toolu_fb");
+        assert_eq!(results.len(), 1, "{events:?}");
+        assert!(results[0].contains("Interrupted by user"), "{results:?}");
+    }
+
+    /// CC `query.ts:893-903`: a model fallback keeps what the attempt
+    /// yielded and answers its tool_uses "Model fallback triggered" before
+    /// retrying on the fallback model; it tombstones nothing.
+    #[test]
+    fn a_model_fallback_answers_the_yielded_tool_use_like_official() {
+        let deps = ScriptedCallsDeps {
+            calls: Default::default(),
+            script: std::sync::Arc::new(|call, tx| {
+                Box::pin(async move {
+                    if call == 0 {
+                        tx.send(
+                            crate::services::api::claude::QueryModelStreamItem::Assistant(
+                                tool_use_envelope("tool-use-envelope", "toolu_mf"),
+                            ),
+                        )
+                        .await
+                        .ok();
+                        tx.send(
+                            crate::services::api::claude::QueryModelStreamItem::ModelFallback {
+                                original_model: "claude-primary".to_string(),
+                                fallback_model: "claude-fallback".to_string(),
+                            },
+                        )
+                        .await
+                        .ok();
+                    } else {
+                        tx.send(
+                            crate::services::api::claude::QueryModelStreamItem::Assistant(
+                                crate::types::message::AssistantMessage {
+                                    uuid: uuid::Uuid::new_v4().to_string(),
+                                    timestamp: chrono::Utc::now(),
+                                    content: vec![crate::types::message::AssistantContent::Text(
+                                        "done".to_string(),
+                                    )],
+                                    model: Some("claude-fallback".to_string()),
+                                    stop_reason: Some(crate::types::message::StopReason::EndTurn),
+                                    usage: None,
+                                },
+                            ),
+                        )
+                        .await
+                        .ok();
+                    }
+                })
+            }),
+        };
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_query_actor(
+                unstopped_text_params("turn-model-fallback-pairing"),
+                deps,
+                event_tx,
+                command_rx,
+            ));
+
+        assert_eq!(terminal.reason, "completed");
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, QueryEvent::Tombstone(_)))
+        );
+        let results = tool_results_for(&events, "toolu_mf");
+        assert_eq!(results.len(), 1, "{events:?}");
+        assert!(
+            results[0].contains("Model fallback triggered"),
+            "{results:?}"
+        );
+    }
+
+    /// CC `query.ts:676-739`: the streaming fallback only raises a flag; the
+    /// next value the stream yields first tombstones what the attempt
+    /// already yielded, then the fallback's answer lands. An unfinished
+    /// block's deltas never become a message either way.
+    #[test]
+    fn the_streaming_fallback_tombstones_at_the_next_yield_like_official() {
         #[derive(Clone, Debug)]
         struct StreamingFallbackDeps;
 
@@ -7470,7 +7763,23 @@ mod tests {
                 _request: crate::query::deps::CallModelRequest,
             ) -> crate::query::deps::CallModelStreamFuture {
                 Box::pin(async move {
-                    let (tx, rx) = tokio::sync::mpsc::channel(4);
+                    let (tx, rx) = tokio::sync::mpsc::channel(8);
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            crate::types::message::AssistantMessage {
+                                uuid: "streamed-first".to_string(),
+                                timestamp: chrono::Utc::now(),
+                                content: vec![crate::types::message::AssistantContent::Text(
+                                    "streamed first".to_string(),
+                                )],
+                                model: Some("claude-primary".to_string()),
+                                stop_reason: None,
+                                usage: None,
+                            },
+                        ),
+                    )
+                    .await
+                    .ok();
                     tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
                         crate::services::api::claude::ClaudeStreamItem::Text("partial".to_string()),
                     ))
@@ -7550,15 +7859,27 @@ mod tests {
         while let Ok(event) = event_rx.try_recv() {
             events.push(event);
         }
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, QueryEvent::ClearStreamingPreview))
-        );
         assert!(!events.iter().any(|event| matches!(
             event,
             QueryEvent::Message(message) if model_assistant_text(message) == Some("partial")
         )));
+        let position = |wanted: &dyn Fn(&QueryEvent) -> bool| events.iter().position(wanted);
+        let streamed = position(&|event| {
+            matches!(event, QueryEvent::Message(message)
+                if model_assistant_text(message) == Some("streamed first"))
+        })
+        .expect("the first block was yielded");
+        let tombstone = position(&|event| {
+            matches!(event, QueryEvent::Tombstone(tombstone)
+                if tombstone.message.uuid() == "streamed-first")
+        })
+        .expect("the yielded block is tombstoned");
+        let fallback = position(&|event| {
+            matches!(event, QueryEvent::Message(message)
+                if model_assistant_text(message) == Some("fallback final"))
+        })
+        .expect("the fallback answer lands");
+        assert!(streamed < tombstone && tombstone < fallback, "{events:?}");
         // Streamed-assistant convergence: the fallback assistant is ONE whole
         // `Message` (CC claude.ts:2571-2594 yields the non-streaming result
         // whole); no Row/ModelMessage dual carrier remains.
@@ -9416,6 +9737,183 @@ mod tests {
                 second_turn.get("toolu_cd_0").cloned()
             ),
             (Some(sub.clone()), Some(sub))
+        );
+    }
+
+    /// Text deltas of a block that never reached `content_block_stop`, as the
+    /// production stream sends them, then whatever `tail` sends.
+    #[derive(Clone)]
+    struct UnstoppedTextDeps {
+        tail: std::sync::Arc<
+            dyn Fn(
+                    tokio::sync::mpsc::Sender<crate::services::api::claude::QueryModelStreamItem>,
+                )
+                    -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                + Send
+                + Sync,
+        >,
+    }
+
+    impl std::fmt::Debug for UnstoppedTextDeps {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("UnstoppedTextDeps")
+        }
+    }
+
+    impl crate::query::deps::QueryDeps for UnstoppedTextDeps {
+        fn call_model(
+            &self,
+            _request: crate::query::deps::CallModelRequest,
+        ) -> crate::query::deps::CallModelStreamFuture {
+            let tail = self.tail.clone();
+            Box::pin(async move {
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                for delta in ["partial words ", "more words"] {
+                    tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
+                        crate::services::api::claude::ClaudeStreamItem::Text(delta.to_string()),
+                    ))
+                    .await
+                    .ok();
+                }
+                tail(tx).await;
+                Ok(rx)
+            })
+        }
+    }
+
+    fn unstopped_text_params(turn_id: &str) -> QueryParams {
+        QueryParams {
+            turn_id: turn_id.to_string(),
+            input: "go".to_string(),
+            messages: vec![RenderableMessage::user("u1", "go")],
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: std::collections::BTreeMap::new(),
+            system_context: std::collections::BTreeMap::new(),
+            query_source: QuerySource::Prompt,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            tool_use_context: crate::tool::ToolUseContext::default(),
+        }
+    }
+
+    fn assistant_texts(events: &[QueryEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueryEvent::Message(crate::types::message::Message::Assistant(assistant))
+                | QueryEvent::ModelMessage(crate::types::message::Message::Assistant(assistant)) => {
+                    Some(
+                        assistant
+                            .content
+                            .iter()
+                            .filter_map(|content| match content {
+                                crate::types::message::AssistantContent::Text(text) => {
+                                    Some(text.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect::<String>(),
+                    )
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// CC's stream yields an assistant only at `content_block_stop`
+    /// (`claude.ts:2171-2211`) and rethrows an abort without yielding
+    /// (`:2434-2451`): a block interrupted half-way never becomes a message,
+    /// in history or transcript; the turn ends on the interruption marker.
+    #[test]
+    fn an_interrupted_unstopped_block_yields_no_assistant_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let abort = crate::tool::AbortController::default();
+        let signal = abort.clone();
+        let deps = UnstoppedTextDeps {
+            tail: std::sync::Arc::new(move |tx| {
+                let signal = signal.clone();
+                Box::pin(async move {
+                    // The abort signal ends the stream with nothing more
+                    // (`claude.rs` returns on `signal_aborted`).
+                    signal.abort();
+                    drop(tx);
+                })
+            }),
+        };
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_query_actor_with_abort(
+                unstopped_text_params("turn-unstopped-abort"),
+                deps,
+                event_tx,
+                command_rx,
+                abort,
+            ));
+        assert_eq!(terminal.reason, "aborted_streaming");
+
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(assistant_texts(&events).is_empty(), "{events:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                QueryEvent::Message(crate::types::message::Message::User(user))
+                    if user.content.iter().any(|content| matches!(
+                        content,
+                        crate::types::message::UserContent::Text(text)
+                            if text == crate::utils::messages::INTERRUPT_MESSAGE
+                    ))
+            )),
+            "{events:?}"
+        );
+    }
+
+    /// A stream that fails half-way through a block yields only the API
+    /// error assistant: CC rethrows and its outer catch yields that one
+    /// (`claude.ts:2476-2501`, `:2801-2804`); the unstopped text is not kept.
+    #[test]
+    fn a_failed_unstopped_block_yields_only_the_api_error_like_official() {
+        let deps = UnstoppedTextDeps {
+            tail: std::sync::Arc::new(|tx| {
+                Box::pin(async move {
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::SystemError(
+                            crate::types::message::SystemApiErrorMessage {
+                                content: "API Error: terminated".to_string(),
+                                api_error: "API Error: terminated".to_string(),
+                                error: "unknown".to_string(),
+                                error_details: None,
+                            },
+                        ),
+                    )
+                    .await
+                    .ok();
+                })
+            }),
+        };
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_query_actor(
+                unstopped_text_params("turn-unstopped-error"),
+                deps,
+                event_tx,
+                command_rx,
+            ));
+
+        assert_eq!(terminal.reason, "model_error");
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(
+            assistant_texts(&events),
+            vec!["API Error: terminated".to_string()]
         );
     }
 
@@ -12176,11 +12674,23 @@ mod tests {
                     };
                     let (tx, rx) = tokio::sync::mpsc::channel(4);
                     if attempt == 0 {
-                        tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
-                            crate::services::api::claude::ClaudeStreamItem::Text(
-                                "partial answer".to_string(),
+                        // Production shape: the finished block arrives whole
+                        // at its `content_block_stop`, then the withheld
+                        // max-output error.
+                        tx.send(
+                            crate::services::api::claude::QueryModelStreamItem::Assistant(
+                                crate::types::message::AssistantMessage {
+                                    uuid: uuid::Uuid::new_v4().to_string(),
+                                    timestamp: chrono::Utc::now(),
+                                    content: vec![crate::types::message::AssistantContent::Text(
+                                        "partial answer".to_string(),
+                                    )],
+                                    model: None,
+                                    stop_reason: None,
+                                    usage: None,
+                                },
                             ),
-                        ))
+                        )
                         .await
                         .ok();
                         tx.send(
@@ -12255,15 +12765,26 @@ mod tests {
         assert_eq!(*attempts.lock().unwrap(), 2);
         let seen = seen_messages.lock().unwrap();
         assert_eq!(seen.len(), 2);
-        assert!(seen[1].iter().any(|message| matches!(
-            message,
-            crate::types::message::Message::User(user)
-                if user.content.iter().any(|content| matches!(
-                    content,
-                    crate::types::message::UserContent::MetaText(text)
-                        if text == MAX_OUTPUT_TOKENS_RECOVERY_MESSAGE
-                ))
-        )));
+        // The recovery request carries the answer so far, then the nudge.
+        let answer = seen[1]
+            .iter()
+            .position(|message| model_assistant_text(message) == Some("partial answer"));
+        let nudge = seen[1].iter().position(|message| {
+            matches!(
+                message,
+                crate::types::message::Message::User(user)
+                    if user.content.iter().any(|content| matches!(
+                        content,
+                        crate::types::message::UserContent::MetaText(text)
+                            if text == MAX_OUTPUT_TOKENS_RECOVERY_MESSAGE
+                    ))
+            )
+        });
+        assert!(
+            matches!((answer, nudge), (Some(answer), Some(nudge)) if answer < nudge),
+            "{:?}",
+            seen[1]
+        );
     }
 
     #[test]

@@ -1372,12 +1372,13 @@ fn streaming_text_display_mode(
     }
 }
 
-/// Maps to: CC `REPL.tsx:1987` `showStreamingText = !reducedMotion && ...`.
-/// With reduce motion on, the preview is hidden and `onStreamingText`
-/// drops every delta without touching state (`:1990`), so streaming
-/// produces no frames at all. (`hasCursorUpViewportYankBug` is not ported.)
+/// Maps to: CC `REPL.tsx:1987` `showStreamingText = !reducedMotion &&
+/// !hasCursorUpViewportYankBug()` (`ink/terminal.ts:177`: Windows, or
+/// `WT_SESSION`). When it is off, the preview is hidden and `onStreamingText`
+/// drops every delta without touching state (`:1990`), so streaming produces
+/// no frames and Esc has no streaming text to keep (`:2839-2844`).
 fn show_streaming_text(settings: &crate::utils::settings::SettingsJson) -> bool {
-    !settings.prefers_reduced_motion.unwrap_or(false)
+    !settings.prefers_reduced_motion.unwrap_or(false) && !iocraft::has_cursor_up_viewport_yank_bug()
 }
 
 /// Maps to: CC 2.1.280 streaming-text coalescer `flushIntervalMs = 100`
@@ -1748,7 +1749,6 @@ struct QueryPumpBurstProfile {
     stop_hook_progress: usize,
     permission_requests: usize,
     terminal_events: usize,
-    clear_preview_events: usize,
     other_events: usize,
 }
 
@@ -1774,7 +1774,6 @@ impl QueryPumpBurstProfile {
             QueryEvent::StopHookProgress(_) => self.stop_hook_progress += 1,
             QueryEvent::PermissionRequest(_) => self.permission_requests += 1,
             QueryEvent::Terminal(_) => self.terminal_events += 1,
-            QueryEvent::ClearStreamingPreview => self.clear_preview_events += 1,
             _ => self.other_events += 1,
         }
     }
@@ -1791,7 +1790,7 @@ impl QueryPumpBurstProfile {
             return;
         }
         eprintln!(
-            "cometix-query-pump burst elapsed={:?} events={} stream={} text_delta={} text_bytes={} content_block_start={} renderable_message={} model_message={} tool_progress={} stop_hook_progress={} permission_request={} clear_preview={} terminal={} other={} queue_len={} complete={}",
+            "cometix-query-pump burst elapsed={:?} events={} stream={} text_delta={} text_bytes={} content_block_start={} renderable_message={} model_message={} tool_progress={} stop_hook_progress={} permission_request={} terminal={} other={} queue_len={} complete={}",
             elapsed,
             self.events,
             self.stream_events,
@@ -1803,7 +1802,6 @@ impl QueryPumpBurstProfile {
             self.tool_progress,
             self.stop_hook_progress,
             self.permission_requests,
-            self.clear_preview_events,
             self.terminal_events,
             self.other_events,
             queue_len,
@@ -5835,11 +5833,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 }
                             }
                         }
-                        Ok(QueryEvent::ClearStreamingPreview) => {
-                            streaming_text_preview.set(None);
-                            preview_coalescer.clear();
-                            preview_flush_timer = None;
-                        }
                         Ok(QueryEvent::ToolUseSummary(_summary)) => {}
                         Ok(QueryEvent::Message(message)) => {
                             // C3c-4: the seam yields a whole model `Message`
@@ -8376,13 +8369,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let query_guard_for_exit = Arc::clone(&query_guard);
     let on_exit = move |_: ()| {
         if let Some(handle) = active_query.read().clone() {
-            // Maps to CC `REPL.tsx` interrupt path preserving partial
-            // `streamingText` before clearing loading state.
-            append_partial_streaming_text_message(
-                &mut history_state,
-                streaming_text_preview.read().clone(),
-            );
-            streaming_text_preview.set(None);
+            // CC `handleExit` (`REPL.tsx:4860-4890`) keeps no streaming text
+            // — that is `onCancel`'s (`:2833-2844`) — and its exit ends the
+            // process with the query in it; the port's query lives on its
+            // own thread, so it is stopped here.
             let _ = handle.commands.try_send(QueryCommand::Abort);
             handle.abort_controller.abort();
         }
@@ -17483,8 +17473,12 @@ mod tests {
             streaming_text_display_mode(&settings),
             StreamingTextDisplayMode::Character
         );
-        // CC REPL.tsx:1987: reduce motion hides the preview in every mode.
-        assert!(show_streaming_text(&settings));
+        // CC REPL.tsx:1987: reduce motion hides the preview in every mode,
+        // and so does a terminal with the cursor-up viewport yank bug.
+        assert_eq!(
+            show_streaming_text(&settings),
+            !iocraft::has_cursor_up_viewport_yank_bug()
+        );
         settings.prefers_reduced_motion = Some(true);
         assert!(!show_streaming_text(&settings));
     }
@@ -19476,6 +19470,138 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// CC `REPL.tsx:2833-2844` `onCancel`: the text streaming when Esc comes
+    /// becomes an assistant message of its own, before the aborted query's
+    /// interrupt marker — the only way a half-written block enters the
+    /// history (the query drops it, `claude.ts:2434-2451`), and it enters
+    /// once.
+    #[tokio::test]
+    async fn cancel_keeps_the_streaming_text_once_before_the_marker_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (query_events, query_event_rx) = async_channel::unbounded();
+        let (query_commands, _query_command_rx) = async_channel::unbounded();
+        let probe = ReplActiveQueryProbe {
+            start_active: true,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: QueryHandle {
+                id: "held-streaming-query".to_string(),
+                events: Arc::new(query_event_rx),
+                commands: Arc::new(query_commands),
+                abort_controller: crate::tool::AbortController::default(),
+                resume: None,
+            },
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let snapshot = |read: &dyn Fn(&ReplActiveQuerySnapshot) -> bool| {
+            probe.snapshot.lock().unwrap().as_ref().is_some_and(read)
+        };
+
+        eprintln!("streaming cancel: waiting for the running query");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if snapshot(&|snapshot| snapshot.query_active && snapshot.show_spinner) {
+                break;
+            }
+        }
+        for event in [
+            serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial reply\n"}}),
+        ] {
+            query_events
+                .send(QueryEvent::Stream(
+                    crate::types::message::StreamEvent::ApiEvent {
+                        event,
+                        ttft_ms: None,
+                    },
+                ))
+                .await
+                .unwrap();
+        }
+        eprintln!("streaming cancel: waiting for the preview");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if snapshot(&|snapshot| {
+                snapshot
+                    .streaming_text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("partial reply"))
+            }) {
+                break;
+            }
+        }
+        keys.try_send(key(KeyCode::Esc)).unwrap();
+        eprintln!("streaming cancel: waiting for the guard to go idle");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if snapshot(&|snapshot| !snapshot.query_active) {
+                break;
+            }
+        }
+        query_events
+            .send(QueryEvent::Message(Message::User(
+                crate::utils::messages::create_user_interruption_message(false),
+            )))
+            .await
+            .unwrap();
+        drop(query_events);
+        eprintln!("streaming cancel: waiting for the marker");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if snapshot(&|snapshot| has_interrupt_marker(&snapshot.model_messages)) {
+                break;
+            }
+        }
+
+        let guard = probe.snapshot.lock().unwrap();
+        let messages = &guard.as_ref().unwrap().model_messages;
+        let assistants = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| match message {
+                Message::Assistant(assistant) => Some((
+                    index,
+                    assistant
+                        .content
+                        .iter()
+                        .filter_map(|content| match content {
+                            crate::types::message::AssistantContent::Text(text) => {
+                                Some(text.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(assistants.len(), 1, "{messages:?}");
+        assert_eq!(assistants[0].1.trim(), "partial reply");
+        let marker = messages
+            .iter()
+            .position(|message| has_interrupt_marker(std::slice::from_ref(message)))
+            .unwrap();
+        assert!(assistants[0].0 < marker, "{messages:?}");
     }
 
     fn has_interrupt_marker(messages: &[Message]) -> bool {

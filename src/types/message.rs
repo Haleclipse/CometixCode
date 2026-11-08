@@ -1929,9 +1929,10 @@ impl Message {
 ///   the /compact kept-messages legs left this list (task #9): compact flows
 ///   now reset the history to the whole-`Message` post-compact block (CC
 ///   REPL.tsx:3458-3463, query.ts:528-535). The streamed-assistant leg left
-///   too; the remaining streamed remnant is the abort/API-error partial
-///   built from never-completed block buffers (render half = the REPL
-///   streaming preview).
+///   too, and no streamed remnant remains: a block that never reached
+///   `content_block_stop` is not recovered (CC `claude.ts:2171-2211`); the
+///   REPL's cancel path promotes its own streaming preview instead
+///   (`REPL.tsx:2839-2844`).
 ///
 /// Both projections read the one vec in order, so a `Row` arriving between
 /// two `Message` entries renders between them and the API history keeps

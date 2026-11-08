@@ -132,7 +132,7 @@ mod tests {
         let control = Arc::new(QueryPullControl::new());
         let (tx, rx) = async_channel::unbounded();
         let sender = QueryEventSender::pull(tx, control.clone());
-        sender.try_send(QueryEvent::ClearStreamingPreview).unwrap();
+        sender.try_send(QueryEvent::StreamRequestStart).unwrap();
         let producer =
             tokio::spawn(async move { sender.send(QueryEvent::StreamRequestStart).await });
         rx.recv().await.unwrap();
