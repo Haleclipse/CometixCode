@@ -1115,6 +1115,121 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
     }
 }
 
+/// Maps to CC `toolExecution.ts:549-555`: a tool's `onProgress` payload
+/// becomes `createProgressMessage({ toolUseID: progress.toolUseID,
+/// parentToolUseID: toolUseID, data: progress.data })`. The port's tools send
+/// the payload up the query stream as [`ToolProgress`], and each consumer (the
+/// REPL, the headless engine) makes the message here.
+///
+/// Only Bash carries its own `toolUseID` (`bash-progress-N`, read by the SDK
+/// `tool_progress` event). WebSearch's `search-progress-N`, TaskOutput's
+/// `task-output-waiting-<ms>`, AgentTool's `agent_<message id>` and
+/// SkillTool's `skill_<message id>` are not carried, so those messages take
+/// the parent id, which nothing reads off them. `Completed` is not a CC
+/// payload and makes no message.
+pub(crate) fn tool_progress_message(
+    progress: crate::types::tools::ToolProgress,
+) -> Option<crate::types::message::ProgressMessage> {
+    use crate::types::message::ToolUseProgressMessage as Data;
+    use crate::types::tools::ToolProgress;
+    // `data.message` is one member of `normalizeMessages([message])`
+    // (`AgentTool.tsx:1493`): the identity re-wrap into the render carrier.
+    let normalized = |message: crate::types::message::Message| {
+        crate::utils::messages::normalize_messages(std::slice::from_ref(&message))
+            .into_iter()
+            .next()
+            .map(Box::new)
+    };
+    let (tool_use_id, parent_tool_use_id, data) = match progress {
+        ToolProgress::BashProgress {
+            parent_tool_use_id,
+            tool_use_id,
+            output,
+            full_output,
+            elapsed_time_seconds,
+            total_lines,
+            total_bytes,
+            task_id,
+            timeout_ms,
+        } => (
+            tool_use_id,
+            parent_tool_use_id.0,
+            Data::BashProgress {
+                output,
+                full_output,
+                elapsed_time_seconds,
+                total_lines,
+                total_bytes,
+                task_id,
+                timeout_ms,
+            },
+        ),
+        ToolProgress::WebSearchQueryUpdate { tool_use_id, query } => (
+            tool_use_id.0.clone(),
+            tool_use_id.0,
+            Data::QueryUpdate { query },
+        ),
+        ToolProgress::WebSearchResultsReceived {
+            tool_use_id,
+            query,
+            result_count,
+        } => (
+            tool_use_id.0.clone(),
+            tool_use_id.0,
+            Data::SearchResultsReceived {
+                query,
+                result_count,
+            },
+        ),
+        ToolProgress::AgentProgress {
+            parent_tool_use_id,
+            message,
+            prompt,
+            agent_id,
+        } => (
+            parent_tool_use_id.0.clone(),
+            parent_tool_use_id.0,
+            Data::AgentProgress {
+                message: normalized(*message)?,
+                prompt,
+                agent_id,
+            },
+        ),
+        ToolProgress::SkillProgress {
+            parent_tool_use_id,
+            message,
+            prompt,
+            agent_id,
+        } => (
+            parent_tool_use_id.0.clone(),
+            parent_tool_use_id.0,
+            Data::SkillProgress {
+                message: normalized(*message)?,
+                prompt,
+                agent_id,
+            },
+        ),
+        ToolProgress::TaskOutputWaiting {
+            tool_use_id,
+            task_description,
+            task_type,
+        } => (
+            tool_use_id.0.clone(),
+            tool_use_id.0,
+            Data::WaitingForTask {
+                task_description,
+                task_type,
+            },
+        ),
+        ToolProgress::Completed { .. } => return None,
+    };
+    Some(crate::utils::messages::create_progress_message(
+        tool_use_id,
+        parent_tool_use_id,
+        data,
+    ))
+}
+
 /// Maps to CC `toolExecution.ts:395-406`: the unknown-tool row carries the
 /// bare `Error: No such tool available: {name}` string as its `toolUseResult`.
 fn unknown_tool_result(tool_use: &ToolUsePermissionRequest) -> RenderableMessage {

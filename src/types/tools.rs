@@ -9,9 +9,15 @@ pub enum ToolProgress {
     // invented `ShellOutputTail` payload (CC's bash progress is the full
     // `bash_progress` object, BashTool.tsx:900-912 — there is no tail-only
     // shape).
-    /// Maps to CC `BashProgress` yielded by `runShellCommand`.
+    /// Maps to CC `BashProgress` yielded by `runShellCommand`, as BashTool's
+    /// `onProgress` payload (`BashTool.tsx:899-912`).
     BashProgress {
-        tool_use_id: ToolUseId,
+        /// The Bash call this progress belongs to — the `parentToolUseID`
+        /// `toolExecution.ts:551` stamps.
+        parent_tool_use_id: ToolUseId,
+        /// CC `toolUseID: \`bash-progress-${progressCounter++}\``, counted per
+        /// call (`BashTool.tsx:872`, `:901`).
+        tool_use_id: String,
         output: String,
         full_output: String,
         elapsed_time_seconds: u64,

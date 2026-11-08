@@ -1279,6 +1279,13 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                     usage,
                 );
             }
+            crate::query::QueryEvent::ToolProgress(progress) => {
+                forward_subagent_tool_progress(
+                    progress,
+                    input.parent_tool_use_id,
+                    input.on_progress,
+                );
+            }
             crate::query::QueryEvent::ContentReplacementStateUpdate(state) => {
                 agent_content_replacement_state = Some(state);
             }
@@ -1897,6 +1904,47 @@ fn apply_assistant_delta_to_agent_messages(
 /// usage in CC too, and Rust's owned `Box<Message>` clone reproduces that
 /// exactly. Pinned end to end by
 /// `agent_progress_usage_is_the_emission_time_snapshot_like_cc`.
+/// Maps to: CC `AgentTool.tsx:1455-1466` — the subagent's `bash_progress`
+/// (yielded by `runAgent`, `runAgent.ts:793-806`, as a recordable message)
+/// goes to the parent's `onProgress` with its own `toolUseID` and data, so
+/// the parent's tool execution files it under the Agent call and the SDK
+/// gets the subagent's `tool_progress` as it does the main agent's.
+/// `powershell_progress` has no producer in the port; other progress stays
+/// inside the subagent.
+fn forward_subagent_tool_progress(
+    progress: crate::types::tools::ToolProgress,
+    parent_tool_use_id: Option<&str>,
+    on_progress: Option<ToolCallProgressFn<'_>>,
+) {
+    let (Some(parent_tool_use_id), Some(on_progress)) = (parent_tool_use_id, on_progress) else {
+        return;
+    };
+    if let crate::types::tools::ToolProgress::BashProgress {
+        tool_use_id,
+        output,
+        full_output,
+        elapsed_time_seconds,
+        total_lines,
+        total_bytes,
+        task_id,
+        timeout_ms,
+        ..
+    } = progress
+    {
+        on_progress(crate::types::tools::ToolProgress::BashProgress {
+            parent_tool_use_id: crate::types::ids::ToolUseId(parent_tool_use_id.to_string()),
+            tool_use_id,
+            output,
+            full_output,
+            elapsed_time_seconds,
+            total_lines,
+            total_bytes,
+            task_id,
+            timeout_ms,
+        });
+    }
+}
+
 fn forward_subagent_progress_from_message(
     message: &Message,
     parent_tool_use_id: Option<&str>,
@@ -4145,6 +4193,56 @@ mod tests {
         }
     }
 
+    /// CC `AgentTool.tsx:1455-1466`: the subagent's Bash progress reaches the
+    /// parent with its own `toolUseID` and data, filed under the Agent call;
+    /// other progress, or no parent `onProgress`, forwards nothing.
+    #[test]
+    fn forwards_subagent_bash_progress_under_the_agent_call_like_official() {
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let emitted_for_callback = emitted.clone();
+        let callback = move |progress| {
+            emitted_for_callback.lock().unwrap().push(progress);
+        };
+        let bash = |tick: usize| crate::types::tools::ToolProgress::BashProgress {
+            parent_tool_use_id: crate::types::ids::ToolUseId("toolu_child_bash".to_string()),
+            tool_use_id: format!("bash-progress-{tick}"),
+            output: "line".to_string(),
+            full_output: "line".to_string(),
+            elapsed_time_seconds: 4,
+            total_lines: 1,
+            total_bytes: Some(4),
+            task_id: Some("task-1".to_string()),
+            timeout_ms: Some(120_000),
+        };
+
+        forward_subagent_tool_progress(bash(2), Some("toolu_parent_agent"), Some(&callback));
+        forward_subagent_tool_progress(
+            crate::types::tools::ToolProgress::WebSearchQueryUpdate {
+                tool_use_id: crate::types::ids::ToolUseId("toolu_child_search".to_string()),
+                query: "q".to_string(),
+            },
+            Some("toolu_parent_agent"),
+            Some(&callback),
+        );
+        forward_subagent_tool_progress(bash(3), Some("toolu_parent_agent"), None);
+
+        let emitted = emitted.lock().unwrap();
+        assert_eq!(
+            *emitted,
+            [crate::types::tools::ToolProgress::BashProgress {
+                parent_tool_use_id: crate::types::ids::ToolUseId("toolu_parent_agent".to_string()),
+                tool_use_id: "bash-progress-2".to_string(),
+                output: "line".to_string(),
+                full_output: "line".to_string(),
+                elapsed_time_seconds: 4,
+                total_lines: 1,
+                total_bytes: Some(4),
+                task_id: Some("task-1".to_string()),
+                timeout_ms: Some(120_000),
+            }]
+        );
+    }
+
     #[test]
     fn forwards_subagent_tool_use_and_result_progress_like_agent_tool_ui() {
         let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4403,31 +4501,25 @@ mod tests {
         assert_eq!(retained.usage.as_ref(), Some(&final_usage));
         assert_eq!(retained.stop_reason, Some(StopReason::EndTurn));
 
-        // Half two — the emitted rows, carried through the production REPL
-        // converter (`repl.rs` `subagent_progress_render_message`) exactly as
-        // the `QueryEvent::ToolProgress` arm does.
+        // Half two — the emitted rows, made into progress messages by the
+        // production converter (`tool_execution::tool_progress_message`)
+        // exactly as the REPL's and the engine's `QueryEvent::ToolProgress`
+        // arms do.
         let progress_messages: Vec<ToolUseProgressMessage> = emitted
             .lock()
             .unwrap()
             .iter()
             .map(|progress| {
-                let crate::types::tools::ToolProgress::AgentProgress {
-                    message,
-                    prompt,
-                    agent_id,
-                    ..
-                } = progress
-                else {
-                    panic!("agent forwarding emits AgentProgress only");
-                };
-                let rendered =
-                    crate::screens::repl::subagent_progress_render_message((**message).clone())
-                        .expect("a tool_use / tool_result row always projects");
-                ToolUseProgressMessage::AgentProgress {
-                    message: Box::new(rendered),
-                    prompt: prompt.clone(),
-                    agent_id: agent_id.clone(),
-                }
+                assert!(
+                    matches!(
+                        progress,
+                        crate::types::tools::ToolProgress::AgentProgress { .. }
+                    ),
+                    "agent forwarding emits AgentProgress only"
+                );
+                crate::services::tools::tool_execution::tool_progress_message(progress.clone())
+                    .expect("a tool_use / tool_result row always projects")
+                    .data
             })
             .collect();
         assert_eq!(progress_messages.len(), 2);

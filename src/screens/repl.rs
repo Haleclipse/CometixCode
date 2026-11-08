@@ -2215,24 +2215,6 @@ fn restore_message_sync(
     }
 }
 
-/// Maps to CC `runToolUse(...)` forwarding `ProgressMessage<AgentToolProgress>`
-/// to the matching in-flight AssistantToolUseMessage row: the actor carries the
-/// model `Message`, the render carrier CC's `NormalizedMessage`.
-///
-/// The producer already ran `normalizeMessages([message])` (AgentTool.tsx:1493),
-/// so this is the identity re-wrap through the one normalize owner rather than
-/// a second split. `None` only when the message projects to no row at all.
-///
-/// `pub(crate)` so the Agent tool's producer-side chain test can cross this
-/// seam with the production converter instead of re-deriving it.
-pub(crate) fn subagent_progress_render_message(
-    message: crate::types::message::Message,
-) -> Option<crate::types::message::RenderableMessage> {
-    crate::utils::messages::normalize_messages(std::slice::from_ref(&message))
-        .into_iter()
-        .next()
-}
-
 /// Maps to: CC `services/tools/toolExecution.ts:550`
 /// `stream.enqueue({ message: createProgressMessage({ toolUseID,
 /// parentToolUseID, data }) })` — progress is an independent message appended
@@ -2246,24 +2228,17 @@ pub(crate) fn subagent_progress_render_message(
 /// LAST history message is a progress entry for the same tool call with the
 /// same `data.type`; everything else appends and the consumer picks the
 /// newest (`BashTool/UI.tsx:140` `.at(-1)`).
+///
+/// The message is made by `tool_execution::tool_progress_message`, as
+/// `toolExecution.ts:549-555` makes it. Progress is a `Message` member of the
+/// one history (batch D3, matching CC types/message.ts:114): it feeds
+/// `buildMessageLookups`, the render list drops the row itself
+/// (Messages.tsx:590), and the API projection filters `progress` members
+/// (utils/messages.ts:2066-2068 → `normalize_messages_for_api`).
 fn update_tool_use_progress_message(
     history_state: &mut State<Arc<Vec<HistoryEntry>>>,
-    progress_tool_use_id: &str,
-    progress: crate::types::message::ToolUseProgressMessage,
+    new_message: crate::types::message::ProgressMessage,
 ) {
-    // CC `createProgressMessage` stamps `uuid: randomUUID()` (utils/messages.ts:617).
-    // Progress is a `Message` member of the one history (batch D3, matching
-    // CC types/message.ts:114): it feeds `buildMessageLookups`, the render
-    // list drops the row itself (Messages.tsx:590), and the API projection
-    // filters `progress` members (utils/messages.ts:2066-2068 →
-    // `normalize_messages_for_api`).
-    let new_message = crate::types::message::ProgressMessage {
-        uuid: uuid::Uuid::new_v4().to_string(),
-        timestamp: chrono::Utc::now(),
-        tool_use_id: progress_tool_use_id.to_string(),
-        parent_tool_use_id: progress_tool_use_id.to_string(),
-        data: progress,
-    };
     let mut entries = history_state.read().as_ref().clone();
     push_or_replace_progress_entry(&mut entries, new_message);
     history_state.set(Arc::new(entries));
@@ -5952,119 +5927,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 }
                             });
                         }
-                        Ok(QueryEvent::ToolProgress(
-                            crate::types::tools::ToolProgress::BashProgress {
-                                tool_use_id: progress_tool_use_id,
-                                output,
-                                full_output,
-                                elapsed_time_seconds,
-                                total_lines,
-                                total_bytes,
-                                task_id,
-                                timeout_ms,
-                            },
-                        )) => {
-                            update_tool_use_progress_message(
-                                &mut history_state,
-                                &progress_tool_use_id.0,
-                                crate::types::message::ToolUseProgressMessage::BashProgress {
-                                    output,
-                                    full_output,
-                                    elapsed_time_seconds,
-                                    total_lines,
-                                    total_bytes,
-                                    task_id,
-                                    timeout_ms,
-                                },
-                            );
-                        }
-                        Ok(QueryEvent::ToolProgress(
-                            crate::types::tools::ToolProgress::WebSearchQueryUpdate {
-                                tool_use_id: progress_tool_use_id,
-                                query,
-                            },
-                        )) => {
-                            update_tool_use_progress_message(
-                                &mut history_state,
-                                &progress_tool_use_id.0,
-                                crate::types::message::ToolUseProgressMessage::QueryUpdate {
-                                    query,
-                                },
-                            );
-                        }
-                        Ok(QueryEvent::ToolProgress(
-                            crate::types::tools::ToolProgress::WebSearchResultsReceived {
-                                tool_use_id: progress_tool_use_id,
-                                query,
-                                result_count,
-                            },
-                        )) => {
-                            update_tool_use_progress_message(
-                                &mut history_state,
-                                &progress_tool_use_id.0,
-                                crate::types::message::ToolUseProgressMessage::SearchResultsReceived {
-                                    query,
-                                    result_count,
-                                },
-                            );
-                        }
-                        Ok(QueryEvent::ToolProgress(
-                            crate::types::tools::ToolProgress::AgentProgress {
-                                parent_tool_use_id: progress_tool_use_id,
-                                message,
-                                prompt,
-                                agent_id,
-                            },
-                        )) => {
-                            if let Some(message) = subagent_progress_render_message(*message) {
-                                update_tool_use_progress_message(
-                                    &mut history_state,
-                                    &progress_tool_use_id.0,
-                                    crate::types::message::ToolUseProgressMessage::AgentProgress {
-                                        message: Box::new(message),
-                                        prompt,
-                                        agent_id,
-                                    },
-                                );
+                        Ok(QueryEvent::ToolProgress(progress)) => {
+                            if let Some(message) =
+                                crate::services::tools::tool_execution::tool_progress_message(
+                                    progress,
+                                )
+                            {
+                                update_tool_use_progress_message(&mut history_state, message);
                             }
                         }
-                        Ok(QueryEvent::ToolProgress(
-                            crate::types::tools::ToolProgress::SkillProgress {
-                                parent_tool_use_id: progress_tool_use_id,
-                                message,
-                                prompt,
-                                agent_id,
-                            },
-                        )) => {
-                            if let Some(message) = subagent_progress_render_message(*message) {
-                                update_tool_use_progress_message(
-                                    &mut history_state,
-                                    &progress_tool_use_id.0,
-                                    crate::types::message::ToolUseProgressMessage::SkillProgress {
-                                        message: Box::new(message),
-                                        prompt,
-                                        agent_id,
-                                    },
-                                );
-                            }
-                        }
-                        Ok(QueryEvent::ToolProgress(
-                            crate::types::tools::ToolProgress::TaskOutputWaiting {
-                                tool_use_id: progress_tool_use_id,
-                                task_description,
-                                task_type,
-                            },
-                        )) => {
-                            update_tool_use_progress_message(
-                                &mut history_state,
-                                &progress_tool_use_id.0,
-                                crate::types::message::ToolUseProgressMessage::WaitingForTask {
-                                    task_description,
-                                    task_type,
-                                },
-                            );
-                        }
-                        Ok(QueryEvent::ToolProgress(_)) => {}
                         Ok(QueryEvent::StopHookProgress(progress)) => {
                             let mut state = stop_hook_spinner_state.read().clone();
                             state.apply(progress);
@@ -11602,6 +11473,24 @@ mod tests {
                 _ => unreachable!("user_tool_result builds a user row"),
             }
         }
+        // The production converter the `QueryEvent::ToolProgress` arm uses,
+        // read back to the agent progress row it carries.
+        let subagent_progress_render_message = |message: crate::types::message::Message| {
+            let progress = crate::services::tools::tool_execution::tool_progress_message(
+                crate::types::tools::ToolProgress::AgentProgress {
+                    parent_tool_use_id: crate::types::ids::ToolUseId("toolu_agent".into()),
+                    message: Box::new(message),
+                    prompt: String::new(),
+                    agent_id: "agent".into(),
+                },
+            )?;
+            match progress.data {
+                crate::types::message::ToolUseProgressMessage::AgentProgress {
+                    message, ..
+                } => Some(*message),
+                _ => None,
+            }
+        };
 
         let rewrapped = subagent_progress_render_message(nested_result(
             "user-uuid",

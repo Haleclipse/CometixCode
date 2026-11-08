@@ -403,10 +403,13 @@ fn normalize_path_string(path: PathBuf) -> String {
 /// messages one message becomes. An assistant or user message is split one
 /// block per message (`normalizeMessages([message])`: a message of several
 /// blocks derives each block's uuid, `messages.ts:741-777`), and an
-/// assistant split that `isNotEmptyMessage` rejects is left out. Progress is
-/// QE-4e's; anything else yields nothing.
+/// assistant split that `isNotEmptyMessage` rejects is left out. Progress goes
+/// through [`normalize_progress_message`]; anything else yields nothing.
 pub(crate) fn normalize_message(message: &crate::types::message::Message) -> Vec<Value> {
     use crate::types::message::{Message, RenderableMessageKind};
+    if let Message::Progress(progress) = message {
+        return normalize_progress_message(progress);
+    }
     if !matches!(message, Message::Assistant(_) | Message::User(_)) {
         return Vec::new();
     }
@@ -431,6 +434,100 @@ pub(crate) fn normalize_message(message: &crate::types::message::Message) -> Vec
             _ => None,
         })
         .collect()
+}
+
+/// Maps to: CC `queryHelpers.ts:97-99`: the last time a `tool_progress` went
+/// out per parent tool call, at most 100 entries, the earliest inserted
+/// dropped first (`Map` order; `set` on a present key keeps its place).
+const MAX_TOOL_PROGRESS_TRACKING_ENTRIES: usize = 100;
+const TOOL_PROGRESS_THROTTLE_MS: u128 = 30_000;
+static TOOL_PROGRESS_LAST_SENT_TIME: std::sync::LazyLock<
+    std::sync::Mutex<indexmap::IndexMap<String, u128>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(indexmap::IndexMap::new()));
+
+/// CC `normalizeMessage`'s progress case (`queryHelpers.ts:118-200`).
+///
+/// Agent and skill progress go out as the subagent's own messages under the
+/// Agent call (`parent_tool_use_id`). `data.message` is already one block, so
+/// `normalizeMessages([data.message])` leaves it as it is. Bash progress goes
+/// out as `tool_progress`, only for Claude Code Remote or a container, and
+/// at most once per 30 seconds per Bash call. Other progress yields nothing.
+/// PowerShell has no progress producer in the port.
+fn normalize_progress_message(progress: &crate::types::message::ProgressMessage) -> Vec<Value> {
+    use crate::types::message::{Message, RenderableMessageKind, ToolUseProgressMessage};
+    use crate::utils::process_env::JsTruthy;
+    let parent_tool_use_id = Some(progress.parent_tool_use_id.as_str());
+    match &progress.data {
+        ToolUseProgressMessage::AgentProgress { message, .. }
+        | ToolUseProgressMessage::SkillProgress { message, .. } => match &message.kind {
+            RenderableMessageKind::Assistant { message: assistant } => {
+                crate::utils::messages::is_not_empty_message(&Message::Assistant(assistant.clone()))
+                    .then(|| sdk_assistant_message(assistant, parent_tool_use_id))
+                    .into_iter()
+                    .collect()
+            }
+            RenderableMessageKind::User { message: user } => {
+                vec![sdk_user_message(user, user, parent_tool_use_id)]
+            }
+            _ => Vec::new(),
+        },
+        ToolUseProgressMessage::BashProgress {
+            elapsed_time_seconds,
+            task_id,
+            ..
+        } => {
+            if !crate::utils::env_utils::is_env_truthy(
+                crate::utils::process_env::var("CLAUDE_CODE_REMOTE").as_deref(),
+            ) && crate::utils::process_env::var("CLAUDE_CODE_CONTAINER_ID")
+                .truthy()
+                .is_none()
+            {
+                return Vec::new();
+            }
+            // Keyed by the parent call: `toolUseID` changes on every tick.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis());
+            {
+                let mut last_sent_time = TOOL_PROGRESS_LAST_SENT_TIME
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let last_sent = last_sent_time
+                    .get(&progress.parent_tool_use_id)
+                    .copied()
+                    .unwrap_or(0);
+                if now.saturating_sub(last_sent) < TOOL_PROGRESS_THROTTLE_MS {
+                    return Vec::new();
+                }
+                if last_sent_time.len() >= MAX_TOOL_PROGRESS_TRACKING_ENTRIES {
+                    last_sent_time.shift_remove_index(0);
+                }
+                last_sent_time.insert(progress.parent_tool_use_id.clone(), now);
+            }
+            let mut value = serde_json::Map::new();
+            value.insert("type".into(), "tool_progress".into());
+            value.insert("tool_use_id".into(), progress.tool_use_id.clone().into());
+            value.insert("tool_name".into(), BASH_TOOL_NAME.into());
+            value.insert(
+                "parent_tool_use_id".into(),
+                progress.parent_tool_use_id.clone().into(),
+            );
+            value.insert(
+                "elapsed_time_seconds".into(),
+                (*elapsed_time_seconds).into(),
+            );
+            if let Some(task_id) = task_id {
+                value.insert("task_id".into(), task_id.clone().into());
+            }
+            value.insert(
+                "session_id".into(),
+                crate::bootstrap::state::get_session_id().into(),
+            );
+            value.insert("uuid".into(), progress.uuid.clone().into());
+            vec![Value::Object(value)]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// CC `normalizeMessage`'s assistant yield (`queryHelpers.ts:109-116`):
@@ -701,6 +798,150 @@ mod tests {
         ));
         assert_eq!(single.len(), 1);
         assert_eq!(single[0]["uuid"], uuid);
+    }
+
+    fn agent_progress(parent: &str, message: crate::types::message::Message) -> Vec<Value> {
+        let progress = crate::services::tools::tool_execution::tool_progress_message(
+            crate::types::tools::ToolProgress::AgentProgress {
+                parent_tool_use_id: crate::types::ids::ToolUseId(parent.to_string()),
+                message: Box::new(message),
+                prompt: String::new(),
+                agent_id: "agent-1".to_string(),
+            },
+        )
+        .expect("a one-block message projects");
+        normalize_message(&crate::types::message::Message::Progress(progress))
+    }
+
+    /// CC `queryHelpers.ts:118-157`: agent progress goes out as the
+    /// subagent's own message under the Agent call — its uuid, its block,
+    /// `parent_tool_use_id` set — and an empty assistant goes nowhere.
+    #[test]
+    fn agent_progress_yields_the_subagents_message_under_its_call_like_official() {
+        use crate::types::message::AssistantContent;
+        let values = agent_progress(
+            "toolu_agent_1",
+            assistant(
+                "6f0e1a2b-0000-4000-8000-000000000001",
+                vec![AssistantContent::Text("Looking.".to_string())],
+            ),
+        );
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0]["type"], "assistant");
+        assert_eq!(values[0]["parent_tool_use_id"], "toolu_agent_1");
+        assert_eq!(values[0]["uuid"], "6f0e1a2b-0000-4000-8000-000000000001");
+        assert_eq!(
+            values[0]["message"]["content"],
+            json!([{"type": "text", "text": "Looking."}])
+        );
+
+        let result = crate::types::message::RenderableMessage::user_tool_result(
+            "6f0e1a2b-0000-4000-8000-000000000002",
+            "toolu_nested",
+            "Found 1 file",
+            false,
+        );
+        let crate::types::message::RenderableMessageKind::User { message: user } = result.kind
+        else {
+            unreachable!("user_tool_result builds a user row");
+        };
+        let values = agent_progress("toolu_agent_1", crate::types::message::Message::User(user));
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0]["type"], "user");
+        assert_eq!(values[0]["parent_tool_use_id"], "toolu_agent_1");
+        assert_eq!(
+            values[0]["message"]["content"][0]["tool_use_id"],
+            "toolu_nested"
+        );
+
+        let empty = agent_progress(
+            "toolu_agent_1",
+            assistant(
+                "6f0e1a2b-0000-4000-8000-000000000003",
+                vec![AssistantContent::Text("   ".to_string())],
+            ),
+        );
+        assert!(empty.is_empty(), "{empty:?}");
+    }
+
+    fn bash_progress(parent: &str, tick: usize, task_id: Option<&str>) -> Vec<Value> {
+        let progress = crate::services::tools::tool_execution::tool_progress_message(
+            crate::types::tools::ToolProgress::BashProgress {
+                parent_tool_use_id: crate::types::ids::ToolUseId(parent.to_string()),
+                tool_use_id: format!("bash-progress-{tick}"),
+                output: "out".to_string(),
+                full_output: "out".to_string(),
+                elapsed_time_seconds: 3,
+                total_lines: 1,
+                total_bytes: None,
+                task_id: task_id.map(str::to_string),
+                timeout_ms: None,
+            },
+        )
+        .unwrap();
+        let uuid = progress.uuid.clone();
+        let values = normalize_message(&crate::types::message::Message::Progress(progress));
+        if let Some(value) = values.first() {
+            assert_eq!(value["uuid"], uuid, "the progress message's own uuid");
+        }
+        values
+    }
+
+    /// CC `queryHelpers.ts:158-200`: Bash progress reaches the SDK only for
+    /// Claude Code Remote or a container, as `tool_progress` keyed by the
+    /// progress message's own `toolUseID` under its Bash call, at most once
+    /// per 30 seconds per call (an undefined `task_id` drops out); the
+    /// tracking map holds 100 calls and lets the earliest go first.
+    #[test]
+    fn bash_progress_reaches_remote_sessions_throttled_per_call_like_official() {
+        use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _remote = EnvVarGuard::unset("CLAUDE_CODE_REMOTE");
+        let _container = EnvVarGuard::set("CLAUDE_CODE_CONTAINER_ID", "");
+        TOOL_PROGRESS_LAST_SENT_TIME.lock().unwrap().clear();
+        assert!(bash_progress("toolu_bash_local", 0, None).is_empty());
+
+        let _remote = EnvVarGuard::set("CLAUDE_CODE_REMOTE", "1");
+        let first = bash_progress("toolu_bash_1", 0, None);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "type",
+                "tool_use_id",
+                "tool_name",
+                "parent_tool_use_id",
+                "elapsed_time_seconds",
+                "session_id",
+                "uuid",
+            ]
+        );
+        assert_eq!(first[0]["type"], "tool_progress");
+        assert_eq!(first[0]["tool_use_id"], "bash-progress-0");
+        assert_eq!(first[0]["tool_name"], "Bash");
+        assert_eq!(first[0]["parent_tool_use_id"], "toolu_bash_1");
+        assert_eq!(first[0]["elapsed_time_seconds"], 3);
+        // The next tick of the same call is inside the 30 seconds.
+        assert!(bash_progress("toolu_bash_1", 1, None).is_empty());
+        let with_task = bash_progress("toolu_bash_2", 0, Some("task-7"));
+        assert_eq!(with_task[0]["task_id"], "task-7");
+
+        // A full map lets its earliest call go to make room.
+        for call in 3..=100 {
+            assert_eq!(
+                bash_progress(&format!("toolu_bash_{call}"), 0, None).len(),
+                1
+            );
+        }
+        assert_eq!(TOOL_PROGRESS_LAST_SENT_TIME.lock().unwrap().len(), 100);
+        assert_eq!(bash_progress("toolu_bash_101", 0, None).len(), 1);
+        assert_eq!(bash_progress("toolu_bash_1", 2, None).len(), 1);
+        assert!(bash_progress("toolu_bash_101", 1, None).is_empty());
     }
 
     /// CC `normalizeMessage` skips what `isNotEmptyMessage` rejects

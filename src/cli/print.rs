@@ -5115,6 +5115,221 @@ mod tests {
         );
     }
 
+    /// CC `query.ts:1412-1479`, `:1054-1059` and `QueryEngine.ts:959-968`:
+    /// with `CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES`, a tool batch starts a
+    /// summary request whose label goes out once the next response has
+    /// streamed — `{type, summary, preceding_tool_use_ids, session_id, uuid}`
+    /// — before the result, and only then.
+    #[test]
+    fn a_tool_batch_yields_its_summary_after_the_next_response_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("tool-use-summary");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        // A Read inside the working directory needs no permission; each
+        // ask's `setCwd` takes the process's cwd, which the fixture restores.
+        std::fs::write(fixture.original.join("README.md"), "manifest\n").unwrap();
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let reply = |request: &serde_json::Value| {
+            let request = request.to_string();
+            if request.contains("Write a short summary label") {
+                ApiReply::Text("Read README".to_string())
+            } else if request.contains("tool_result") {
+                ApiReply::Text("Done.".to_string())
+            } else {
+                ApiReply::Blocks(vec![serde_json::json!({
+                    "type": "tool_use",
+                    "id": "toolu_read_1",
+                    "name": "Read",
+                    "input": {"file_path": "README.md"}
+                })])
+            }
+        };
+
+        let quiet = run_scripted_ask(CliConfig::default(), reply);
+        assert!(
+            !quiet
+                .iter()
+                .any(|value| value["type"] == "tool_use_summary"),
+            "the gate is off: {quiet:#?}"
+        );
+
+        let _gate = EnvVarGuard::set("CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES", "1");
+        let emitted = run_scripted_ask(CliConfig::default(), reply);
+        let summaries = emitted
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| value["type"] == "tool_use_summary")
+            .collect::<Vec<_>>();
+        assert_eq!(summaries.len(), 1, "{emitted:#?}");
+        let (at, summary) = summaries[0];
+        assert_eq!(
+            keys(summary),
+            [
+                "type",
+                "summary",
+                "preceding_tool_use_ids",
+                "session_id",
+                "uuid"
+            ]
+        );
+        assert_eq!(summary["summary"], "Read README");
+        assert_eq!(
+            summary["preceding_tool_use_ids"],
+            serde_json::json!(["toolu_read_1"])
+        );
+        let last_assistant = emitted
+            .iter()
+            .rposition(|value| value["type"] == "assistant")
+            .unwrap();
+        assert_eq!(
+            emitted[last_assistant]["message"]["content"][0]["text"],
+            "Done."
+        );
+        assert!(last_assistant < at, "{emitted:#?}");
+        assert_eq!(emitted[at + 1]["type"], "result", "{emitted:#?}");
+    }
+
+    /// CC's oracle (Node and Bun) with the summary gate on and a follow-up
+    /// that answers 400: an API error is a yielded message, not a throw
+    /// (`claude.ts:2738-2804`), so the loop still reaches the pending summary
+    /// (`query.ts:1054-1059`) — the error assistant, then the summary, then
+    /// the result.
+    #[test]
+    fn a_pending_summary_still_follows_an_api_error_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("tool-use-summary-api-error");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _gate = EnvVarGuard::set("CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES", "1");
+        std::fs::write(fixture.original.join("README.md"), "manifest\n").unwrap();
+        std::env::set_current_dir(&fixture.original).unwrap();
+
+        let emitted = run_scripted_ask(CliConfig::default(), |request| {
+            let request = request.to_string();
+            if request.contains("Write a short summary label") {
+                ApiReply::Text("Read README".to_string())
+            } else if request.contains("tool_result") {
+                ApiReply::Status(400)
+            } else {
+                ApiReply::Blocks(vec![serde_json::json!({
+                    "type": "tool_use",
+                    "id": "toolu_read_1",
+                    "name": "Read",
+                    "input": {"file_path": "README.md"}
+                })])
+            }
+        });
+        let summary = emitted
+            .iter()
+            .position(|value| value["type"] == "tool_use_summary")
+            .unwrap_or_else(|| panic!("the pending summary: {emitted:#?}"));
+        let error = emitted
+            .iter()
+            .rposition(|value| value["type"] == "assistant")
+            .unwrap();
+        assert!(
+            emitted[error]["message"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("API Error: 400")),
+            "{emitted:#?}"
+        );
+        assert_eq!(summary, error + 1, "{emitted:#?}");
+        assert_eq!(emitted[summary + 1]["type"], "result", "{emitted:#?}");
+    }
+
+    /// CC `QueryEngine.ts:874-890`: with replay on, a command the query
+    /// drained mid-turn as a `queued_command` attachment goes out as the
+    /// user message it queued, under the command's own uuid; with replay off
+    /// it does not.
+    #[test]
+    fn a_queued_command_replays_as_its_user_message_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        let fixture = PrintResumeFixture::new("queued-command-replay");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::fs::write(fixture.original.join("README.md"), "manifest\n").unwrap();
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let notification = "<task-notification>\n<task-id>t1</task-id>\n</task-notification>";
+        let enqueue = || {
+            let mut command = queue::QueuedCommand::new(notification, "task-notification");
+            command.uuid = Some("queued-command-uuid".to_string());
+            queue::reset_command_queue();
+            queue::enqueue(command);
+        };
+        let reply = |request: &serde_json::Value| {
+            if request.to_string().contains("tool_result") {
+                ApiReply::Text("Done.".to_string())
+            } else {
+                ApiReply::Blocks(vec![serde_json::json!({
+                    "type": "tool_use",
+                    "id": "toolu_read_1",
+                    "name": "Read",
+                    "input": {"file_path": "README.md"}
+                })])
+            }
+        };
+        let sdk_id = uuid::Uuid::new_v4().to_string();
+
+        enqueue();
+        let emitted = run_replayed_ask(
+            replay_config(),
+            "please SCEN_TEXT",
+            &sdk_id,
+            serde_json::json!("please SCEN_TEXT"),
+            reply,
+        );
+        let replays = emitted
+            .iter()
+            .filter(|value| value["isReplay"] == true && value["uuid"] == "queued-command-uuid")
+            .collect::<Vec<_>>();
+        assert_eq!(replays.len(), 1, "{emitted:#?}");
+        assert_eq!(
+            keys(replays[0]),
+            [
+                "type",
+                "message",
+                "session_id",
+                "parent_tool_use_id",
+                "uuid",
+                "timestamp",
+                "isReplay",
+            ]
+        );
+        assert_eq!(
+            replays[0]["message"],
+            serde_json::json!({"role": "user", "content": notification})
+        );
+        assert_eq!(replays[0]["parent_tool_use_id"], serde_json::Value::Null);
+
+        enqueue();
+        let quiet = run_replayed_ask(
+            CliConfig::default(),
+            "please SCEN_TEXT",
+            &sdk_id,
+            serde_json::json!("please SCEN_TEXT"),
+            reply,
+        );
+        // The query did drain it into its attachment, replay or not.
+        let left = queue::get_command_queue_length();
+        queue::reset_command_queue();
+        assert_eq!(left, 0, "{quiet:#?}");
+        assert!(
+            !quiet
+                .iter()
+                .any(|value| value["uuid"] == "queued-command-uuid"),
+            "{quiet:#?}"
+        );
+    }
+
     /// CC's oracle for a whitespace-only reply (Node and Bun): no assistant
     /// line — `normalizeMessage` skips what `isNotEmptyMessage` rejects
     /// (`queryHelpers.ts:105-108`) — while the result still reads that

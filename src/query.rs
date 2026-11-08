@@ -2335,6 +2335,15 @@ where
                     let terminal_reason = terminal_reason_for_system_api_error(&error);
                     let _ = event_tx.send(QueryEvent::ApiError(error.clone())).await;
                     let _ = send_assistant_api_error_message(&event_tx, &error).await;
+                    // CC `query.ts:1054-1059`: the API error is a yielded
+                    // message, not a throw (`claude.ts:2738-2804`), so the
+                    // loop still reaches the previous batch's pending summary
+                    // before it ends on that message.
+                    if let Some(summary_task) = pending_tool_use_summary.take() {
+                        if let Ok(Some(summary)) = summary_task.await {
+                            let _ = event_tx.send(QueryEvent::ToolUseSummary(summary)).await;
+                        }
+                    }
                     return Ok(transitions::Terminal::new(terminal_reason));
                 }
                 crate::services::api::claude::QueryModelStreamItem::Stream(event) => {
@@ -3634,7 +3643,6 @@ where
             &assistant_messages,
             &tool_results,
             &tool_use_context,
-            &params.query_source,
             deps.uuid(),
         );
 
@@ -3882,35 +3890,25 @@ fn should_start_tool_use_summary(
     query_config: &config::QueryConfig,
     tool_use_blocks: &[crate::types::message::ToolUseBlock],
     tool_use_context: &crate::tool::ToolUseContext,
-    query_source: &QuerySource,
 ) -> bool {
-    // Maps to CC `query.ts` `config.gates.emitToolUseSummaries &&
+    // Maps to CC `query.ts:1415-1419` `config.gates.emitToolUseSummaries &&
     // toolUseBlocks.length > 0 && !abortController.signal.aborted &&
-    // !toolUseContext.agentId`. Rust represents subagent turns by an agent
-    // query source (`QuerySource::is_agent`, CC's `startsWith('agent:')`), so
-    // those skip the mobile/SDK summary path.
+    // !toolUseContext.agentId` — subagents don't surface in mobile UI.
     query_config.gates.emit_tool_use_summaries
         && !tool_use_blocks.is_empty()
         && !tool_use_context.abort_controller.is_aborted()
-        && !query_source.is_agent()
+        && tool_use_context.agent_id.is_none()
 }
 
-#[cfg(not(test))]
 fn start_pending_tool_use_summary(
     query_config: &config::QueryConfig,
     tool_use_blocks: &[crate::types::message::ToolUseBlock],
     assistant_messages: &[crate::types::message::AssistantMessage],
     tool_results: &[crate::types::message::UserMessage],
     tool_use_context: &crate::tool::ToolUseContext,
-    query_source: &QuerySource,
     uuid: String,
 ) -> Option<tokio::task::JoinHandle<Option<crate::types::message::ToolUseSummaryMessage>>> {
-    if !should_start_tool_use_summary(
-        query_config,
-        tool_use_blocks,
-        tool_use_context,
-        query_source,
-    ) {
+    if !should_start_tool_use_summary(query_config, tool_use_blocks, tool_use_context) {
         return None;
     }
 
@@ -3920,6 +3918,7 @@ fn start_pending_tool_use_summary(
         .collect::<Vec<_>>();
     let params = crate::services::tool_use_summary::GenerateToolUseSummaryParams {
         tools: tool_info_for_summary(tool_use_blocks, tool_results),
+        signal: tool_use_context.abort_controller.signal(),
         // Maps to CC `query.ts` forwarding
         // `toolUseContext.options.isNonInteractiveSession` into
         // `generateToolUseSummary(...)`.
@@ -3936,38 +3935,13 @@ fn start_pending_tool_use_summary(
     }))
 }
 
-#[cfg(test)]
-fn start_pending_tool_use_summary(
-    query_config: &config::QueryConfig,
-    tool_use_blocks: &[crate::types::message::ToolUseBlock],
-    assistant_messages: &[crate::types::message::AssistantMessage],
-    tool_results: &[crate::types::message::UserMessage],
-    tool_use_context: &crate::tool::ToolUseContext,
-    query_source: &QuerySource,
-    uuid: String,
-) -> Option<tokio::task::JoinHandle<Option<crate::types::message::ToolUseSummaryMessage>>> {
-    // Unit tests must never perform incidental model I/O if a developer shell
-    // has the official summary gate enabled. Pure helper tests cover the
-    // control-flow predicates and prompt assembly; production uses the
-    // non-test implementation above.
-    let _ = (
-        query_config,
-        tool_use_blocks,
-        assistant_messages,
-        tool_results,
-        tool_use_context,
-        query_source,
-        uuid,
-    );
-    None
-}
-
 fn tool_info_for_summary(
     tool_use_blocks: &[crate::types::message::ToolUseBlock],
     tool_results: &[crate::types::message::UserMessage],
 ) -> Vec<crate::services::tool_use_summary::ToolInfo> {
-    // Maps to CC `query.ts` `toolInfoForSummary`: pair each tool_use block with
-    // the matching `tool_result` content when present.
+    // Maps to CC `query.ts:1437-1465` `toolInfoForSummary`: pair each tool_use
+    // block with the matching `tool_result`'s `content` — a string, or the
+    // block array a tool returned.
     tool_use_blocks
         .iter()
         .map(|block| {
@@ -3976,7 +3950,13 @@ fn tool_info_for_summary(
                     crate::types::message::UserContent::ToolResult(result)
                         if result.tool_use_id == block.id =>
                     {
-                        Some(serde_json::Value::String(result.content.clone()))
+                        Some(if result.content_blocks.is_empty() {
+                            serde_json::Value::String(result.content.clone())
+                        } else {
+                            serde_json::to_value(&result.content_blocks).unwrap_or_else(|_| {
+                                serde_json::Value::String(result.content.clone())
+                            })
+                        })
                     }
                     _ => None,
                 })
@@ -6338,20 +6318,20 @@ mod tests {
             &config,
             std::slice::from_ref(&block),
             &context,
-            &QuerySource::Prompt,
         ));
+        assert!(!should_start_tool_use_summary(&config, &[], &context));
+        // `!toolUseContext.agentId`: a subagent's context, whatever its
+        // query source.
+        let mut subagent = crate::tool::ToolUseContext::default();
+        subagent.agent_id = Some("agent-1".to_string());
         assert!(!should_start_tool_use_summary(
             &config,
-            &[],
-            &context,
-            &QuerySource::Prompt,
+            std::slice::from_ref(&block),
+            &subagent,
         ));
-        assert!(!should_start_tool_use_summary(
-            &config,
-            &[block],
-            &context,
-            &QuerySource::Agent,
-        ));
+        let aborted = crate::tool::ToolUseContext::default();
+        aborted.abort_controller.abort();
+        assert!(!should_start_tool_use_summary(&config, &[block], &aborted));
     }
 
     #[test]
@@ -6395,13 +6375,27 @@ mod tests {
             usage: None,
         };
 
-        let info = tool_info_for_summary(std::slice::from_ref(&block), &[user]);
+        let info = tool_info_for_summary(std::slice::from_ref(&block), std::slice::from_ref(&user));
         assert_eq!(info.len(), 1);
         assert_eq!(info[0].name, "Read");
         assert_eq!(info[0].output, Some(serde_json::json!("manifest")));
         assert_eq!(
             last_assistant_text_for_tool_summary(&[assistant]),
             Some("last".to_string())
+        );
+
+        // A tool that returned blocks: `resultContent.content` is that array
+        // (`query.ts:1452-1463`), not its flattened text.
+        let mut blocks = user;
+        if let crate::types::message::UserContent::ToolResult(result) = &mut blocks.content[0] {
+            result.content_blocks = vec![crate::types::message::ToolResultContentBlock::Text {
+                text: "Sub done.".to_string(),
+            }];
+        }
+        let info = tool_info_for_summary(&[block], &[blocks]);
+        assert_eq!(
+            info[0].output,
+            Some(serde_json::json!([{"type": "text", "text": "Sub done."}]))
         );
     }
 

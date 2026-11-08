@@ -6,6 +6,7 @@
 //! main Query Agent Turn continues unchanged, matching Claude Code.
 
 use crate::services::api::claude::{self, Options, SystemPrompt};
+use crate::utils::string_utils::JsTrim;
 use serde_json::Value;
 
 const TOOL_USE_SUMMARY_SYSTEM_PROMPT: &str = "Write a short summary label describing what these tool calls accomplished. It appears as a single-line row in a mobile app and truncates around 30 characters, so think git-commit-subject, not sentence.\n\nKeep the verb in past tense and the most distinctive noun. Drop articles, connectors, and long location context first.\n\nExamples:\n- Searched in auth/\n- Fixed NPE in UserService\n- Created signup endpoint\n- Read config.json\n- Ran failing tests";
@@ -17,9 +18,12 @@ pub struct ToolInfo {
     pub output: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct GenerateToolUseSummaryParams {
     pub tools: Vec<ToolInfo>,
+    /// CC `signal`: the turn's abort signal, handed to `queryHaiku` so an
+    /// abort cancels the request.
+    pub signal: anthropic_sdk::AbortSignal,
     pub is_non_interactive_session: bool,
     pub last_assistant_text: Option<String>,
 }
@@ -47,10 +51,17 @@ pub async fn generate_tool_use_summary(params: GenerateToolUseSummaryParams) -> 
     options.is_non_interactive_session = params.is_non_interactive_session;
     options.has_append_system_prompt = false;
     options.mcp_tools = Vec::new();
+    options.abort_signal = Some(params.signal);
 
-    let response = claude::query_haiku(&system_prompt, &user_prompt, None, &options)
-        .await
-        .ok()?;
+    let response = match claude::query_haiku(&system_prompt, &user_prompt, None, &options).await {
+        Ok(response) => response,
+        Err(error) => {
+            // Log but don't fail - summaries are non-critical
+            // (`toolUseSummaryGenerator.ts:93-98`).
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+            return None;
+        }
+    };
     let summary = response
         .content
         .into_iter()
@@ -59,7 +70,7 @@ pub async fn generate_tool_use_summary(params: GenerateToolUseSummaryParams) -> 
             _ => None,
         })
         .collect::<String>()
-        .trim()
+        .js_trim()
         .to_string();
 
     if summary.is_empty() {
@@ -93,7 +104,8 @@ fn build_tool_use_summary_user_prompt(
     let context_prefix = last_assistant_text
         .filter(|text| !text.is_empty())
         .map(|text| {
-            let truncated = text.chars().take(200).collect::<String>();
+            // `lastAssistantText.slice(0, 200)`: UTF-16 code units.
+            let truncated = utf16_prefix(text, 200);
             format!("User's intent (from assistant's last message): {truncated}\n\n")
         })
         .unwrap_or_default();
@@ -101,16 +113,22 @@ fn build_tool_use_summary_user_prompt(
     format!("{context_prefix}Tools completed:\n\n{tool_summaries}\n\nLabel:")
 }
 
+/// JS `str.slice(0, length)`: the first `length` UTF-16 code units.
+fn utf16_prefix(text: &str, length: usize) -> String {
+    String::from_utf16_lossy(&text.encode_utf16().take(length).collect::<Vec<_>>())
+}
+
 fn truncate_json(value: &Value, max_length: usize) -> String {
-    // Maps to CC local `truncateJson(...)`.
-    let Ok(serialized) = serde_json::to_string(value) else {
-        return "[unable to serialize]".to_string();
-    };
-    if serialized.chars().count() <= max_length {
+    // Maps to CC local `truncateJson(...)` (`toolUseSummaryGenerator.ts:105-115`):
+    // `jsonStringify(value)`, measured and cut in UTF-16 code units.
+    let serialized = crate::utils::slow_operations::json_stringify(value, 0);
+    if serialized.encode_utf16().count() <= max_length {
         return serialized;
     }
-    let take = max_length.saturating_sub(3);
-    format!("{}...", serialized.chars().take(take).collect::<String>())
+    format!(
+        "{}...",
+        utf16_prefix(&serialized, max_length.saturating_sub(3))
+    )
 }
 
 #[cfg(test)]
@@ -141,5 +159,27 @@ mod tests {
     fn truncate_json_keeps_official_ellipsis_budget() {
         let value = serde_json::json!("abcdefghijklmnopqrstuvwxyz");
         assert_eq!(truncate_json(&value, 10), "\"abcdef...");
+    }
+
+    /// JS `length` and `slice` count UTF-16 code units: an astral character
+    /// is two, so `"😀😀😀😀"` is 10 units with its quotes, and a budget of 8
+    /// keeps 5 of them.
+    #[test]
+    fn truncation_counts_utf16_code_units_like_official() {
+        let value = serde_json::json!("😀😀😀😀");
+        assert_eq!(truncate_json(&value, 10), "\"😀😀😀😀\"");
+        assert_eq!(truncate_json(&value, 8), "\"😀😀...");
+        let prompt = build_tool_use_summary_user_prompt(
+            &[ToolInfo {
+                name: "Read".to_string(),
+                input: serde_json::json!({}),
+                output: None,
+            }],
+            Some(&"😀".repeat(150)),
+        );
+        assert!(prompt.starts_with(&format!(
+            "User's intent (from assistant's last message): {}\n\n",
+            "😀".repeat(100)
+        )));
     }
 }

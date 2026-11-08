@@ -1934,8 +1934,12 @@ mod tests {
 
         assert!(updates.iter().any(|update| matches!(
             update.progress,
-            Some(crate::types::tools::ToolProgress::BashProgress { ref tool_use_id, .. })
-                if tool_use_id.0 == "toolu_stream_bash_progress"
+            Some(crate::types::tools::ToolProgress::BashProgress {
+                ref parent_tool_use_id,
+                ref tool_use_id,
+                ..
+            }) if parent_tool_use_id.0 == "toolu_stream_bash_progress"
+                && tool_use_id == "bash-progress-0"
         )));
         assert!(updates.iter().any(|update| update.tool_result.is_some()));
     }

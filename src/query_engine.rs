@@ -1629,6 +1629,14 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                     } else {
                         Vec::new()
                     };
+                    let queued_command_replay = match &message {
+                        Message::Attachment(attachment)
+                            if output_sink.is_some() && config.replay_user_messages =>
+                        {
+                            queued_command_replay_value(attachment)
+                        }
+                        _ => None,
+                    };
                     let recordable = is_recordable_query_message(&message);
                     if let Err(error) = push_query_message(messages, &mut turn_start, message) {
                         ended = Some(Err(error));
@@ -1642,6 +1650,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                     }
                     for value in values {
                         emit_output(output_sink, value);
+                    }
+                    if let Some(replay) = queued_command_replay {
+                        emit_output(output_sink, replay);
                     }
                     match attachment {
                         // `:836-840`: the last StructuredOutput call wins.
@@ -1755,6 +1766,43 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                             })
                             .await;
                     }
+                }
+                // `:771-783`: a tool's progress message joins the history,
+                // recorded inline (the writer drops progress), and goes out
+                // through `normalizeMessage`. The port's tools send the
+                // payload; the message is made as `toolExecution.ts:549-555`
+                // makes it.
+                QueryEvent::ToolProgress(progress) => {
+                    if let Some(progress) =
+                        crate::services::tools::tool_execution::tool_progress_message(progress)
+                    {
+                        let message = Message::Progress(progress);
+                        let values = if output_sink.is_some() {
+                            query_message_sdk_values(&message)
+                        } else {
+                            Vec::new()
+                        };
+                        if let Err(error) = push_query_message(messages, &mut turn_start, message) {
+                            ended = Some(Err(error));
+                            break;
+                        }
+                        for value in values {
+                            emit_output(output_sink, value);
+                        }
+                    }
+                }
+                // `:959-968`: yielded as it is, neither kept nor recorded.
+                QueryEvent::ToolUseSummary(summary) => {
+                    emit_output(
+                        output_sink,
+                        serde_json::json!({
+                            "type": "tool_use_summary",
+                            "summary": summary.summary,
+                            "preceding_tool_use_ids": summary.preceding_tool_use_ids,
+                            "session_id": crate::bootstrap::state::get_session_id(),
+                            "uuid": summary.uuid,
+                        }),
+                    );
                 }
                 // The API error's category travels on the assistant error
                 // message the query also yields (`normalize_message`); the
@@ -2023,6 +2071,36 @@ fn replayable_user_message(message: &Message) -> bool {
     });
     !has_tool_use_result
         && crate::components::message_selector::selectable_user_messages_filter(message)
+}
+
+/// CC `QueryEngine.ts:874-890`: with replay on, a `queued_command` attachment
+/// goes out as the user message it queued — `{role: 'user', content:
+/// attachment.prompt}` under the queued command's uuid (`source_uuid ||
+/// message.uuid`) and the attachment's timestamp.
+fn queued_command_replay_value(
+    attachment: &crate::types::message::AttachmentMessage,
+) -> Option<serde_json::Value> {
+    let crate::types::message::Attachment::QueuedCommand {
+        prompt,
+        source_uuid,
+        ..
+    } = &attachment.attachment
+    else {
+        return None;
+    };
+    let uuid = source_uuid
+        .as_deref()
+        .filter(|uuid| !uuid.is_empty())
+        .unwrap_or(&attachment.uuid);
+    Some(serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": prompt},
+        "session_id": crate::bootstrap::state::get_session_id(),
+        "parent_tool_use_id": null,
+        "uuid": uuid,
+        "timestamp": serde_json::to_value(attachment.timestamp).unwrap_or_default(),
+        "isReplay": true,
+    }))
 }
 
 /// CC `QueryEngine.ts:739-748`: `{type: 'user', message: msgToAck.message,
@@ -2582,11 +2660,12 @@ fn local_command_output_value(message: &Message) -> Option<serde_json::Value> {
 /// message through its own mapper; the rest yield nothing here.
 pub(crate) fn query_message_sdk_values(message: &Message) -> Vec<serde_json::Value> {
     match message {
-        Message::Assistant(_) | Message::User(_) => {
+        // `:761-787`.
+        Message::Assistant(_) | Message::User(_) | Message::Progress(_) => {
             crate::utils::query_helpers::normalize_message(message)
         }
         Message::System(_) => system_message_value(message).into_iter().collect(),
-        _ => Vec::new(),
+        Message::Attachment(_) => Vec::new(),
     }
 }
 

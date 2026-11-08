@@ -785,6 +785,22 @@ pub(crate) fn create_user_message_value(content: &str, is_meta: bool) -> serde_j
     message
 }
 
+/// Maps to: CC `utils/messages.ts:603-620` `createProgressMessage({
+/// toolUseID, parentToolUseID, data })`.
+pub fn create_progress_message(
+    tool_use_id: String,
+    parent_tool_use_id: String,
+    data: crate::types::message::ToolUseProgressMessage,
+) -> crate::types::message::ProgressMessage {
+    crate::types::message::ProgressMessage {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        timestamp: chrono::Utc::now(),
+        tool_use_id,
+        parent_tool_use_id,
+        data,
+    }
+}
+
 /// Maps to: CC `utils/messages.ts:460-524#createUserMessage({content})`.
 /// String-only typed projection, with all optional source arguments absent.
 pub fn create_user_message(content: String) -> UserMessage {

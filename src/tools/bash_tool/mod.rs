@@ -1252,10 +1252,17 @@ impl crate::tool::ToolCall for BashTool {
                 };
             }
 
+            // `BashTool.tsx:872`: `let progressCounter = 0`, per call.
+            let mut progress_counter = 0usize;
             let mut forward = on_progress.map(|progress| {
                 move |update: BashProgressData| {
+                    let tool_use_id = format!("bash-progress-{progress_counter}");
+                    progress_counter += 1;
                     progress(crate::types::tools::ToolProgress::BashProgress {
-                        tool_use_id: crate::types::ids::ToolUseId(request.tool_use_id.clone()),
+                        parent_tool_use_id: crate::types::ids::ToolUseId(
+                            request.tool_use_id.clone(),
+                        ),
+                        tool_use_id,
                         output: update.output,
                         full_output: update.full_output,
                         elapsed_time_seconds: update.elapsed_time_seconds,
