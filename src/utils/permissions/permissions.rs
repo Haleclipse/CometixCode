@@ -747,7 +747,7 @@ enum PreClassifierOutcome<'a> {
     },
 }
 
-/// Maps to CC `permissions.ts:1071-1157#checkRuleBasedPermissions`.
+/// Maps to CC `permissions.ts:1071-1156#checkRuleBasedPermissions`.
 /// This deliberately has no mode override, classifier, or AppState mutation:
 /// a PreToolUse allow is still subject to explicit deny/ask and safety rules.
 pub async fn check_rule_based_permissions(
@@ -760,7 +760,8 @@ pub async fn check_rule_based_permissions(
         .as_ref()
         .map(|s| s.tool_permission_context.as_ref())
         .unwrap_or(&context.tool_permission_context);
-    let requested_rule = PermissionRuleValue::new(permission_rule_tool_name(&tool.name), None);
+    // CC `toolMatchesRule` (`:238-269`): a tool-wide rule names the tool itself.
+    let requested_rule = PermissionRuleValue::new(tool.name.as_str(), None);
     if let Some(rule) = get_deny_rule_for_tool(permissions, &requested_rule, tool.mcp_info.as_ref())
     {
         return Some(crate::types::permissions::PermissionDecision::Deny {
@@ -883,7 +884,9 @@ fn has_permissions_to_use_tool_inner<'a>(
         params.input.clone(),
         params.context.mode,
     );
-    request.rule.tool_name = permission_rule_tool_name(params.tool_name).to_string();
+    // `request.rule` names the tool itself: the tool-wide deny, ask and allow
+    // checks below match it the way CC `toolMatchesRule` matches the tool
+    // (`:238-269`), so an `Edit` rule never decides a Write.
     request.mcp_info = params.mcp_info.cloned();
     // Maps to: CC `permissions.ts:1210-1213` — the passthrough seed
     // `{ behavior: 'passthrough', message: createPermissionRequestMessage(tool.name) }`
@@ -2481,9 +2484,18 @@ fn permission_request_from_tool_result(
     request
 }
 
+/// The tool name the fallback "always allow" rule is written under
+/// ([`permission_request_from_tool_result`]). CC's file tools read content
+/// rules under `Edit` (`filesystem.ts` `matchingRuleForInput(path, context,
+/// 'edit', ...)`), so a Write's path rule can only be `Edit(path)`.
+///
+/// Tool-wide matching never reads this: it names the tool itself, so a file
+/// tool's ask from the tool-wide ask rule carries `Write(...)` while one from
+/// the tool's own check carries this `Edit(...)`. CC has no such fallback; the
+/// file dialogs send explicit updates and never persist it.
 fn permission_rule_tool_name(tool_name: &str) -> &str {
     match tool_name {
-        "Write" | "FileWrite" | "Edit" | "FileEdit" | "NotebookEdit" => "Edit",
+        "Write" | "Edit" | "NotebookEdit" => "Edit",
         _ => tool_name,
     }
 }
@@ -7643,30 +7655,151 @@ mod tests {
         );
     }
 
+    /// CC `toolMatchesRule` (`permissions.ts:238-269`) matches a tool-wide
+    /// rule against the tool's own name, so `Write` rules decide a Write and
+    /// `Edit` rules do not; the same holds for NotebookEdit and for the Edit
+    /// tool itself. Content rules are another matter: file tools read them
+    /// under `Edit` (`filesystem.ts` `matchingRuleForInput(..., 'edit', ...)`),
+    /// so `Edit(<path>)` still allows a Write. Each case is one the oracle ran
+    /// (docs/research/rule-name-census-2026-11-09.md and its reviews);
+    /// `--allowedTools`/`--disallowedTools` land as `cliArg` rules (N7, N8).
     #[test]
-    fn write_uses_edit_permission_identity_for_tool_wide_deny_rules() {
-        let mut context = ToolPermissionContext::default();
-        context.always_deny_rules.insert(
-            PermissionRuleSource::Session,
-            vec![PermissionRuleValue::new("Edit", None)],
+    fn tool_wide_rules_match_the_tool_s_own_name_like_official() {
+        let cwd = crate::utils::cwd::get_cwd();
+        let write_path = cwd.join("rule-name-write.txt");
+        let notebook_path = cwd.join("rule-name.ipynb");
+        let write = (
+            "Write",
+            serde_json::json!({"file_path": write_path.display().to_string(), "content": "x"}),
         );
-        let input = serde_json::json!({"file_path": "new-write.txt", "content": "hello"});
-        let result = has_permissions_to_use_tool(HasPermissionsToUseToolParams {
-            tool_use_id: "toolu-write-deny",
-            tool_name: "Write",
-            mcp_info: None,
-            input_summary: "new-write.txt",
-            input: &input,
-            context: &context,
-            messages: &[],
-            app_store: None,
-            local_denial_tracking: None,
-            abort_signal: None,
-        });
-        let HasPermissionsToUseToolResult::Deny(request) = result else {
-            panic!("tool-wide Edit deny must block Write")
+        let notebook = (
+            "NotebookEdit",
+            serde_json::json!({
+                "notebook_path": notebook_path.display().to_string(),
+                "cell_id": "c1",
+                "new_source": "x=2"
+            }),
+        );
+        let edit = (
+            "Edit",
+            serde_json::json!({
+                "file_path": write_path.display().to_string(),
+                "old_string": "a",
+                "new_string": "b"
+            }),
+        );
+        let decide = |(tool_name, input): &(&str, serde_json::Value),
+                      mode: PermissionMode,
+                      rules: &[(PermissionRuleSource, PermissionBehavior, &str)]| {
+            let mut context = ToolPermissionContext {
+                mode,
+                ..ToolPermissionContext::default()
+            };
+            for (source, behavior, rule) in rules {
+                let rule = crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string(rule);
+                let lists = match behavior {
+                    PermissionBehavior::Allow => &mut context.always_allow_rules,
+                    PermissionBehavior::Deny => &mut context.always_deny_rules,
+                    PermissionBehavior::Ask => &mut context.always_ask_rules,
+                };
+                lists.entry(*source).or_default().push(rule);
+            }
+            let summary = input
+                .get("file_path")
+                .or_else(|| input.get("notebook_path"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            has_permissions_to_use_tool(HasPermissionsToUseToolParams {
+                tool_use_id: "toolu-rule-name",
+                tool_name,
+                mcp_info: None,
+                input_summary: &summary,
+                input,
+                context: &context,
+                messages: &[],
+                app_store: None,
+                local_denial_tracking: None,
+                abort_signal: None,
+            })
         };
-        assert_eq!(request.rule.tool_name, "Edit");
+        let kind = |result: &HasPermissionsToUseToolResult| match result {
+            HasPermissionsToUseToolResult::Allow { .. } => "allow",
+            HasPermissionsToUseToolResult::Ask(_) => "ask",
+            HasPermissionsToUseToolResult::Deny(_) => "deny",
+            HasPermissionsToUseToolResult::Aborted(_) => "aborted",
+        };
+        let content_rule = format!("Edit(/{})", write_path.display());
+        let session = PermissionRuleSource::Session;
+        let cli = PermissionRuleSource::CliArg;
+        let (allow, deny, ask) = (
+            PermissionBehavior::Allow,
+            PermissionBehavior::Deny,
+            PermissionBehavior::Ask,
+        );
+        let default = PermissionMode::Default;
+        let accept_edits = PermissionMode::AcceptEdits;
+
+        for (case, tool, mode, rules, expected) in [
+            ("N1", &write, default, vec![(session, allow, "Write")], "allow"),
+            ("N2", &write, default, vec![(session, allow, "Edit")], "ask"),
+            ("N3", &write, default, vec![(session, deny, "Edit")], "ask"),
+            ("Write deny", &write, default, vec![(session, deny, "Write")], "deny"),
+            ("N6", &write, accept_edits, vec![(session, ask, "Edit")], "allow"),
+            ("N7", &write, default, vec![(cli, allow, "Edit")], "ask"),
+            ("N8", &write, default, vec![(cli, deny, "Edit")], "ask"),
+            ("N11", &write, default, vec![(session, allow, content_rule.as_str())], "allow"),
+            ("NotebookEdit allow", &notebook, default, vec![(session, allow, "NotebookEdit")], "allow"),
+            ("NotebookEdit under Edit allow", &notebook, default, vec![(session, allow, "Edit")], "ask"),
+            ("NotebookEdit under Edit deny", &notebook, default, vec![(session, deny, "Edit")], "ask"),
+            ("Edit under Write allow", &edit, default, vec![(session, allow, "Write")], "ask"),
+            ("Edit allow", &edit, default, vec![(session, allow, "Edit")], "allow"),
+        ] {
+            assert_eq!(kind(&decide(tool, mode, &rules)), expected, "{case}");
+        }
+
+        // N5: a Write ask rule asks even where acceptEdits would allow, with
+        // the rule as the reason and `createPermissionRequestMessage(tool.name)`.
+        let HasPermissionsToUseToolResult::Ask(request) =
+            decide(&write, accept_edits, &[(session, ask, "Write")])
+        else {
+            panic!("N5: a tool-wide Write ask rule must ask")
+        };
+        assert_eq!(
+            request.message,
+            "Claude requested permissions to use Write, but you haven't granted it yet."
+        );
+        assert!(matches!(
+            request.decision_reason,
+            Some(PermissionDecisionReason::Rule { ref rule }) if rule.rule_value.tool_name == "Write"
+        ));
+    }
+
+    /// CC `checkRuleBasedPermissions` (`permissions.ts:1071-1156`), the
+    /// rule-only check a hook allow goes through (`toolHooks.ts:372-405`),
+    /// looks up tool-wide rules with the same `toolMatchesRule`: an `Edit` deny
+    /// leaves a Write alone, and a `Write` deny stops it.
+    #[tokio::test]
+    async fn rule_based_recheck_names_the_tool_itself() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let input = serde_json::json!({"file_path": "rule-recheck.txt", "content": "x"});
+        let tool = crate::tools::file_write_tool::file_write_tool_schema();
+        let recheck = |rule: &str| {
+            let mut context = crate::tool::ToolUseContext::default();
+            context.tool_permission_context.always_deny_rules.insert(
+                PermissionRuleSource::Session,
+                vec![PermissionRuleValue::new(rule, None)],
+            );
+            context
+        };
+
+        let edit_denied = recheck("Edit");
+        assert!(check_rule_based_permissions(&tool, &input, &edit_denied).await.is_none());
+        let write_denied = recheck("Write");
+        assert!(matches!(
+            check_rule_based_permissions(&tool, &input, &write_denied).await,
+            Some(crate::types::permissions::PermissionDecision::Deny { .. })
+        ));
     }
 
     #[test]

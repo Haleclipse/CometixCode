@@ -9082,7 +9082,7 @@ mod tests {
     /// tool (AskUserQuestion) IS the user interaction; CC skips the duplicate
     /// `canUseTool` call and only re-checks deny/ask rules
     /// (`checkRuleBasedPermissions`, which has no interactive re-ask step —
-    /// `permissions.ts:1071-1157` returns null here), so the hook allow
+    /// `permissions.ts:1071-1156` returns null here), so the hook allow
     /// stands (`toolHooks.ts:378-385`).
     ///
     /// Without `updatedInput` the hook allow does not satisfy the interaction,

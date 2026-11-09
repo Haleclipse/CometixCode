@@ -244,6 +244,12 @@ pub struct PermissionRequest {
     /// `getDenyRuleForTool`/`getAskRuleForTool`/`toolAlwaysAllowedRule` match
     /// against it, and "always allow" turns it into an `addRules` update.
     ///
+    /// The matching owner reads only the tool name, which is the tool's own
+    /// (CC `toolMatchesRule`). A file tool's ask that comes back from its own
+    /// check carries the fallback `Edit(...)` rule instead
+    /// (`permissions.rs#permission_rule_tool_name`); the file dialogs always
+    /// send explicit updates, so that fallback is never what they persist.
+    ///
     /// It is deliberately NOT the rule a permission explanation may quote —
     /// that one is the *matched* rule inside [`Self::decision_reason`]. The two
     /// were the same field until the #124 fix, which made every dialog claim
