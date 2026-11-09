@@ -337,6 +337,7 @@ pub fn run(config: &CliConfig) -> i32 {
     let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(move |event| {
         write_output(&listener_output, event);
     }));
+    register_permission_mode_status(&output);
     // An invalid `--mcp-config` is a launch error (`main.tsx:2270-2279`):
     // stderr and exit 1, before `run()` and its catch.
     let mcp_state = match runtime.block_on(resolve_headless_mcp(config)) {
@@ -447,6 +448,45 @@ struct HeadlessOutput {
 /// The one output queue of a session: the engine's sink and everything
 /// written beside it (`output.enqueue`).
 type SharedHeadlessOutput = std::sync::Arc<std::sync::Mutex<HeadlessOutput>>;
+
+/// Maps to: CC `print.ts:1052-1082`: the store's onChange mode diff
+/// (`onChangeAppState.ts:65-92`) reaches the output as a status line, for
+/// every path that changes the mode — Shift+Tab, ExitPlanMode, `/plan`,
+/// rewind, `set_permission_mode`, the query loop — and only for the modes
+/// the SDK exposes.
+fn register_permission_mode_status(output: &SharedHeadlessOutput) {
+    let output = output.clone();
+    crate::utils::session_state::set_permission_mode_changed_listener(Some(std::sync::Arc::new(
+        move |mode| {
+            use crate::types::permissions::PermissionMode;
+            let exposed = match mode {
+                PermissionMode::Default
+                | PermissionMode::AcceptEdits
+                | PermissionMode::BypassPermissions
+                | PermissionMode::Plan
+                | PermissionMode::DontAsk => true,
+                PermissionMode::Auto => crate::utils::feature_flags::feature_enabled(
+                    crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+                ),
+                _ => false,
+            };
+            if exposed {
+                write_output(
+                    &output,
+                    serde_json::json!({
+                        "type": "system",
+                        "subtype": "status",
+                        "status": null,
+                        "permissionMode":
+                            crate::utils::permissions::permission_mode::permission_mode_internal_name(mode),
+                        "uuid": uuid::Uuid::new_v4().to_string(),
+                        "session_id": crate::bootstrap::state::get_session_id(),
+                    }),
+                );
+            }
+        },
+    )));
+}
 
 fn write_output(output: &SharedHeadlessOutput, message: serde_json::Value) {
     output
@@ -1068,6 +1108,7 @@ async fn run_stream_json(
     let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(move |event| {
         write_output(&listener_output, event);
     }));
+    register_permission_mode_status(&output);
     let engine_output = output.clone();
     let commands = match headless_launch_commands(config, &initial_mcp).await {
         Ok(commands) => commands,
@@ -1305,7 +1346,6 @@ async fn run_stream_json(
                     &mut initialized,
                     &mut engine,
                     &sdk_control,
-                    &output,
                 )
                 .await
                 {
@@ -1344,7 +1384,6 @@ async fn handle_control_request(
     initialized: &mut bool,
     engine: &mut QueryEngine,
     sdk_control: &SdkControlBridge,
-    output: &SharedHeadlessOutput,
 ) -> bool {
     let subtype = control
         .request
@@ -1386,6 +1425,7 @@ async fn handle_control_request(
                     .unwrap_or_default();
                 merged.extend(agents.clone());
                 crate::bootstrap::state::set_cli_agents_json(Some(merged.into()));
+                engine.refresh_agent_definitions();
             }
             // CC `print.ts:4385-4396`: `--agent` may name an agent only the SDK
             // defines, which the launch lookup missed. An agent the launch
@@ -1507,29 +1547,35 @@ async fn handle_control_request(
             control_success(&control.request_id, None);
         }
         "set_permission_mode" => {
-            let Some(mode) = control
+            let requested = control
                 .request
                 .get("mode")
-                .and_then(serde_json::Value::as_str)
-                .and_then(crate::utils::permissions::permission_mode::external_permission_mode_from_string)
-            else {
-                control_error(&control.request_id, "Invalid permission mode");
-                return false;
-            };
-            engine.set_permission_mode(mode);
-            control_success(&control.request_id, None);
-            // `print.ts:1062-1080`, through the output queue.
-            write_output(
-                output,
-                serde_json::json!({
-                    "type": "system",
-                    "subtype": "status",
-                    "status": null,
-                    "permissionMode": crate::utils::permissions::permission_mode::to_external_permission_mode(mode),
-                    "uuid": uuid::Uuid::new_v4().to_string(),
-                    "session_id": crate::bootstrap::state::get_session_id(),
-                }),
+                .and_then(serde_json::Value::as_str);
+            // CC validates nothing here (`structuredIO.ts:333-456`): any mode
+            // string becomes the mode and is echoed back. One the port's
+            // `PermissionMode` cannot hold is refused instead (the engine
+            // still takes the ultraplan flag) — a Rust-only deviation.
+            let mode = requested.and_then(
+                crate::utils::permissions::permission_mode::internal_permission_mode_from_string,
             );
+            let ultraplan = control
+                .request
+                .get("ultraplan")
+                .and_then(serde_json::Value::as_bool);
+            // `print.ts:2918-2932`: the handler sends the response
+            // (`handleSetPermissionMode`, `:4568-4642`, `{mode}` echoing the
+            // request); the status line comes from the mode listener the
+            // store's onChange calls (`:1059-1078`).
+            let requested = requested.unwrap_or_default().to_string();
+            let _ = engine
+                .set_permission_mode(mode, ultraplan, |outcome| match outcome {
+                    Ok(()) => control_success(
+                        &control.request_id,
+                        Some(serde_json::json!({"mode": requested})),
+                    ),
+                    Err(error) => control_error(&control.request_id, error),
+                })
+                .await;
         }
         "mcp_status" => {
             let servers = engine
@@ -3252,14 +3298,6 @@ mod tests {
             serde_json::json!({"type": "result", "subtype": "success"}),
             serde_json::json!({"type": "keep_alive"}),
         ]
-    }
-
-    /// An SDK session's output queue (stream-json requires `--verbose`).
-    fn sdk_output() -> SharedHeadlessOutput {
-        std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new(
-            "stream-json",
-            true,
-        )))
     }
 
     /// CC `print.ts:847-928`: json prints the last message that is not
@@ -6518,7 +6556,6 @@ mod tests {
                 &mut initialized,
                 &mut engine,
                 &SdkControlBridge::default(),
-                &sdk_output(),
             )
             .await;
             assert_eq!(
@@ -7124,7 +7161,6 @@ mod tests {
                 &mut initialized,
                 &mut budget,
                 &bridge,
-                &sdk_output(),
             )
             .await;
             seen.push(budget.initial_thinking_config_for_test(&thinking_on));
@@ -7138,7 +7174,6 @@ mod tests {
             &mut initialized,
             &mut disabled,
             &bridge,
-            &sdk_output(),
         )
         .await;
         seen.push(disabled.initial_thinking_config_for_test(&thinking_on));
@@ -7158,6 +7193,215 @@ mod tests {
                 ThinkingConfig::Disabled,
                 ThinkingConfig::Adaptive,
             ]
+        );
+    }
+
+    /// CC `print.ts:1052-1082`: a mode change reaches the output as a status
+    /// line only for the modes the SDK exposes; an internal mode (`bubble`)
+    /// writes nothing.
+    #[test]
+    fn mode_changes_reach_the_output_for_sdk_modes_like_official() {
+        use crate::types::permissions::PermissionMode;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let output: SharedHeadlessOutput =
+            std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new("json", true)));
+        register_permission_mode_status(&output);
+        for mode in [
+            PermissionMode::AcceptEdits,
+            PermissionMode::Bubble,
+            PermissionMode::Plan,
+        ] {
+            crate::utils::session_state::notify_permission_mode_changed(mode);
+        }
+        crate::utils::session_state::set_permission_mode_changed_listener(None);
+
+        let messages = output.lock().unwrap().messages.clone();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message["permissionMode"].clone())
+                .collect::<Vec<_>>(),
+            [serde_json::json!("acceptEdits"), serde_json::json!("plan")]
+        );
+        assert_eq!(
+            keys(&messages[0]),
+            ["type", "subtype", "status", "permissionMode", "uuid", "session_id"]
+        );
+        assert_eq!(messages[0]["subtype"], "status");
+        assert_eq!(messages[0]["status"], serde_json::Value::Null);
+    }
+
+    /// CC `print.ts:2918-2932` with `handleSetPermissionMode`
+    /// (`:4568-4642`): the response goes out before the status line the
+    /// store's onChange reports the change with; a bypass the launch did not
+    /// make available is an error that leaves the mode while `ultraplan`
+    /// still lands; and the next ask's init reports the mode the store holds.
+    #[test]
+    fn set_permission_mode_answers_then_writes_the_store_like_official() {
+        use crate::types::permissions::PermissionMode;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("set-permission-mode");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = events.clone();
+        crate::utils::session_state::set_permission_mode_changed_listener(Some(
+            std::sync::Arc::new(move |mode| {
+                seen.lock().unwrap().push(format!(
+                    "status {}",
+                    crate::utils::permissions::permission_mode::permission_mode_internal_name(mode)
+                ));
+            }),
+        ));
+        let respond = |events: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+            let events = events.clone();
+            move |outcome: &Result<(), String>| {
+                events.lock().unwrap().push(format!("respond {outcome:?}"));
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) =
+            spawn_scripted_messages_api(&runtime, |_| ApiReply::Text("ok".to_string()));
+        let (mut engine, emitted) = collecting_engine(CliConfig::default());
+
+        let accepted = runtime.block_on(engine.set_permission_mode(
+            Some(PermissionMode::AcceptEdits),
+            None,
+            respond(&events),
+        ));
+        let refused = runtime.block_on(engine.set_permission_mode(
+            Some(PermissionMode::BypassPermissions),
+            Some(true),
+            respond(&events),
+        ));
+        // A managed setting on the host can disable bypass outright, which
+        // CC checks first.
+        let message =
+            if crate::utils::permissions::permission_setup::is_bypass_permissions_mode_disabled() {
+                "Cannot set permission mode to bypassPermissions because it is disabled by settings or configuration"
+            } else {
+                "Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions"
+            };
+        assert_eq!(accepted, Ok(()));
+        assert_eq!(refused, Err(message.to_string()));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "respond Ok(())".to_string(),
+                "status acceptEdits".to_string(),
+                format!("respond Err({message:?})"),
+            ]
+        );
+        let state = engine.app_state_for_test().unwrap();
+        assert_eq!(state.tool_permission_context.mode, PermissionMode::AcceptEdits);
+        assert_eq!(state.is_ultraplan_mode, Some(true));
+
+        let outcome = runtime.block_on(engine.submit_message("Q".to_string(), None));
+        server.abort();
+        crate::utils::session_state::set_permission_mode_changed_listener(None);
+        outcome.expect("the ask");
+        let init = emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|value| value["type"] == "system" && value["subtype"] == "init")
+            .cloned()
+            .unwrap();
+        assert_eq!(init["permissionMode"], "acceptEdits");
+    }
+
+    /// The `set_permission_mode` control through `handle_control_request`:
+    /// the request's mode and `ultraplan` reach the engine's store, `auto`
+    /// and `bubble` parse; a mode the port cannot hold is refused while
+    /// `ultraplan` still lands (Rust-only); and an `initialize` after it
+    /// still brings the SDK's agents to the store the control made
+    /// (`print.ts:4378-4382`).
+    #[tokio::test]
+    async fn set_permission_mode_control_reaches_the_store_like_official() {
+        use crate::types::permissions::PermissionMode;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("set-permission-mode-control");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let original_agents = crate::bootstrap::state::get_cli_agents_json();
+        let (mut engine, _emitted) = collecting_engine(CliConfig::default());
+        let bridge = SdkControlBridge::default();
+        let mut initialized = false;
+        let control = |request| ControlInput {
+            request_id: "r".to_string(),
+            request,
+        };
+
+        handle_control_request(
+            control(serde_json::json!(
+                {"subtype": "set_permission_mode", "mode": "plan", "ultraplan": true}
+            )),
+            &mut initialized,
+            &mut engine,
+            &bridge,
+        )
+        .await;
+        let state = engine.app_state_for_test().unwrap();
+        assert_eq!(state.tool_permission_context.mode, PermissionMode::Plan);
+        assert_eq!(state.is_ultraplan_mode, Some(true));
+
+        handle_control_request(
+            control(serde_json::json!(
+                {"subtype": "set_permission_mode", "mode": "bogus", "ultraplan": false}
+            )),
+            &mut initialized,
+            &mut engine,
+            &bridge,
+        )
+        .await;
+        let state = engine.app_state_for_test().unwrap();
+        assert_eq!(state.tool_permission_context.mode, PermissionMode::Plan);
+        assert_eq!(state.is_ultraplan_mode, Some(false));
+
+        handle_control_request(
+            control(serde_json::json!({"subtype": "set_permission_mode", "mode": "bubble"})),
+            &mut initialized,
+            &mut engine,
+            &bridge,
+        )
+        .await;
+        let state = engine.app_state_for_test().unwrap();
+        assert_eq!(state.tool_permission_context.mode, PermissionMode::Bubble);
+
+        handle_control_request(
+            control(serde_json::json!({
+                "subtype": "initialize",
+                "agents": {"sdk-probe": {"description": "Probes", "prompt": "Probe."}}
+            })),
+            &mut initialized,
+            &mut engine,
+            &bridge,
+        )
+        .await;
+        let state = engine.app_state_for_test().unwrap();
+        crate::bootstrap::state::set_cli_agents_json(original_agents);
+        assert!(
+            state
+                .agent_definitions
+                .active_agents
+                .iter()
+                .any(|agent| agent.agent_type == "sdk-probe"),
+            "{:?}",
+            state
+                .agent_definitions
+                .active_agents
+                .iter()
+                .map(|agent| &agent.agent_type)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -7215,7 +7459,6 @@ mod tests {
             &mut initialized,
             &mut engine,
             &bridge,
-            &sdk_output(),
         )
         .await;
         assert_eq!(engine.user_specified_model_for_test(), Some("opus"));
@@ -7226,7 +7469,6 @@ mod tests {
             &mut initialized,
             &mut engine,
             &bridge,
-            &sdk_output(),
         )
         .await;
         assert_eq!(get_main_loop_model(), "custom-sonnet");
@@ -7242,7 +7484,6 @@ mod tests {
             &mut initialized,
             &mut engine,
             &bridge,
-            &sdk_output(),
         )
         .await;
         assert_eq!(engine.user_specified_model_for_test(), Some("kept"));
@@ -7256,7 +7497,6 @@ mod tests {
             &mut initialized,
             &mut engine,
             &bridge,
-            &sdk_output(),
         )
         .await;
         assert_eq!(

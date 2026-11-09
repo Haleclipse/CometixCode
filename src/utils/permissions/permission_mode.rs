@@ -92,6 +92,17 @@ pub fn permission_mode_from_string(value: &str) -> PermissionMode {
     }
 }
 
+/// Strict parser for CC's `InternalPermissionMode` union: the external modes,
+/// `auto` and `bubble`, each to its own value (unlike
+/// [`permission_mode_from_string`], which folds unknowns into `default`).
+pub fn internal_permission_mode_from_string(value: &str) -> Option<PermissionMode> {
+    match value {
+        "auto" => Some(PermissionMode::Auto),
+        "bubble" => Some(PermissionMode::Bubble),
+        external => external_permission_mode_from_string(external),
+    }
+}
+
 /// Strict external parser for schema/update call sites.
 /// Maps to CC `externalPermissionModeSchema` (no auto).
 pub fn external_permission_mode_from_string(value: &str) -> Option<PermissionMode> {

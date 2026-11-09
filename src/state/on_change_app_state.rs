@@ -56,16 +56,29 @@ pub fn on_change_app_state(new: &AppState, old: &AppState) {
     let prev_mode = old.tool_permission_context.mode;
     let new_mode = new.tool_permission_context.mode;
     if prev_mode != new_mode {
-        // CC: externalize mode, notifySessionMetadataChanged (CCR) +
-        // notifyPermissionModeChanged (SDK status stream). Those transport
-        // channels (CCR client / SDK control stream) do not exist yet in
-        // Cometix; this seam is where they attach. The diff-driven trigger
-        // is in place so no mutation path needs revisiting later.
-        tracing::debug!(
-            from = ?prev_mode,
-            to = ?new_mode,
-            "permission mode changed (external notify seam)"
-        );
+        use crate::utils::permissions::permission_mode::to_external_permission_mode;
+        // CC `:72-90`: the external metadata never sees internal-only mode
+        // names, and a change that externalizes to the same mode is noise to
+        // it. Ultraplan is the first plan cycle only: the flag's transition
+        // gates it, and null (RFC 7396) removes the key otherwise.
+        let prev_external = to_external_permission_mode(prev_mode);
+        let new_external = to_external_permission_mode(new_mode);
+        if prev_external != new_external {
+            let is_ultraplan = (new_external == "plan"
+                && new.is_ultraplan_mode == Some(true)
+                && old.is_ultraplan_mode != Some(true))
+            .then_some(true);
+            crate::utils::session_state::notify_session_metadata_changed(
+                &crate::utils::session_state::SessionExternalMetadata {
+                    permission_mode: Some(Some(new_external.to_string())),
+                    is_ultraplan_mode: Some(is_ultraplan),
+                    ..Default::default()
+                },
+            );
+        }
+        // CC `:91`: the raw mode; the SDK status listener (`print.ts`)
+        // applies its own filter.
+        crate::utils::session_state::notify_permission_mode_changed(new_mode);
     }
 
     // mainLoopModel — persist to userSettings and update the bootstrap override.
@@ -186,6 +199,81 @@ mod tests {
         let mut state = AppState::default();
         external_metadata_to_app_state(metadata)(&mut state);
         state
+    }
+
+    /// Maps to: CC `:65-92` — every mode change reaches the SDK listener with
+    /// the raw mode; the external metadata only when the externalized mode
+    /// changes, with `is_ultraplan_mode` true on the first plan cycle and
+    /// null otherwise.
+    #[test]
+    fn mode_changes_notify_the_metadata_and_the_sdk_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let metadata = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let modes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_metadata = metadata.clone();
+        let seen_modes = modes.clone();
+        crate::utils::session_state::set_session_metadata_changed_listener(Some(Arc::new(
+            move |value: &SessionExternalMetadata| seen_metadata.lock().unwrap().push(value.clone()),
+        )));
+        crate::utils::session_state::set_permission_mode_changed_listener(Some(Arc::new(
+            move |mode| seen_modes.lock().unwrap().push(mode),
+        )));
+        let with_mode = |mode: PermissionMode, ultraplan: Option<bool>| {
+            let mut state = AppState::default();
+            state.set_tool_permission_context(ToolPermissionContext {
+                mode,
+                ..ToolPermissionContext::default()
+            });
+            state.is_ultraplan_mode = ultraplan;
+            state
+        };
+
+        // `auto` externalizes to `default`: the metadata does not hear it.
+        on_change_app_state(
+            &with_mode(PermissionMode::Auto, None),
+            &with_mode(PermissionMode::Default, None),
+        );
+        on_change_app_state(
+            &with_mode(PermissionMode::Plan, Some(true)),
+            &with_mode(PermissionMode::Default, None),
+        );
+        on_change_app_state(
+            &with_mode(PermissionMode::AcceptEdits, Some(true)),
+            &with_mode(PermissionMode::Plan, Some(true)),
+        );
+        // No change, no notice.
+        on_change_app_state(
+            &with_mode(PermissionMode::AcceptEdits, None),
+            &with_mode(PermissionMode::AcceptEdits, None),
+        );
+        crate::utils::session_state::set_session_metadata_changed_listener(None);
+        crate::utils::session_state::set_permission_mode_changed_listener(None);
+
+        assert_eq!(
+            *modes.lock().unwrap(),
+            [
+                PermissionMode::Auto,
+                PermissionMode::Plan,
+                PermissionMode::AcceptEdits
+            ]
+        );
+        assert_eq!(
+            *metadata.lock().unwrap(),
+            [
+                SessionExternalMetadata {
+                    permission_mode: Some(Some("plan".to_string())),
+                    is_ultraplan_mode: Some(Some(true)),
+                    ..SessionExternalMetadata::default()
+                },
+                SessionExternalMetadata {
+                    permission_mode: Some(Some("acceptEdits".to_string())),
+                    is_ultraplan_mode: Some(None),
+                    ..SessionExternalMetadata::default()
+                },
+            ]
+        );
     }
 
     /// Maps to: CC `:29-39` — a present string/boolean is applied.

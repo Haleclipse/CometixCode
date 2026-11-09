@@ -54,7 +54,6 @@ struct QueryEngineOverrides {
     /// `Some(value)`: what a `set_max_thinking_tokens` control request left
     /// (`print.ts:2945-2955`), `Some(None)` being its `null` → `undefined`.
     thinking: Option<Option<crate::utils::thinking::ThinkingConfig>>,
-    permission_mode: Option<crate::types::permissions::PermissionMode>,
     mcp_state: Option<crate::state::app_state_store::McpState>,
     read_state_seeds: Vec<crate::utils::query_helpers::ReadFileStateEntry>,
     /// CC print's `currentCommands` (`print.ts:1750`): the launch's headless
@@ -434,6 +433,14 @@ impl QueryEngine {
         self.overrides.model.as_deref()
     }
 
+    /// The engine's AppState, once its store is made.
+    #[cfg(test)]
+    pub(crate) fn app_state_for_test(
+        &self,
+    ) -> Option<Arc<crate::state::app_state_store::AppState>> {
+        self.app_store.as_ref().map(|store| store.get())
+    }
+
     /// The thinking config the next submit would run with.
     #[cfg(test)]
     pub(crate) fn initial_thinking_config_for_test(
@@ -452,8 +459,108 @@ impl QueryEngine {
         self.overrides.thinking = Some(thinking);
     }
 
-    pub(crate) fn set_permission_mode(&mut self, mode: crate::types::permissions::PermissionMode) {
-        self.overrides.permission_mode = Some(mode);
+    /// CC hands every ask print's `currentAgents` (`print.ts:1751`, `:2199`),
+    /// which `initialize` extends with the SDK's agents (`:4378-4382`). The
+    /// port keeps them in the store's agent definitions, read from the
+    /// bootstrap when the store is made; a store made before `initialize`
+    /// (by a `set_permission_mode` sent first) reads them again here.
+    pub(crate) fn refresh_agent_definitions(&mut self) {
+        if let Some(store) = &self.app_store {
+            let definitions =
+                crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides(
+                    &crate::bootstrap::state::get_original_cwd(),
+                );
+            store.replace_with(|state| state.agent_definitions = Arc::new(definitions));
+        }
+    }
+
+    /// Maps to: CC `print.ts:2918-2932` with `handleSetPermissionMode`
+    /// (`:4568-4642`). The store's permission context takes the mode through
+    /// `transitionPermissionMode`; a bypass the settings disable or the launch
+    /// did not make available, or an auto mode its gate refuses, is the
+    /// returned error and leaves the context as it was. `isUltraplanMode`
+    /// takes the request's flag either way (`m.ultraplan ??
+    /// prev.isUltraplanMode`). `respond` gets the outcome before the store is
+    /// written — CC's handler enqueues the control response inside the
+    /// `setAppState` updater — so the response precedes the status line the
+    /// store's onChange reports a mode change with.
+    ///
+    /// `None` is a requested mode `PermissionMode` cannot hold, which CC
+    /// would take as it is; the port refuses it (Rust-only).
+    pub(crate) async fn set_permission_mode(
+        &mut self,
+        mode: Option<crate::types::permissions::PermissionMode>,
+        ultraplan: Option<bool>,
+        respond: impl FnOnce(&Result<(), String>),
+    ) -> Result<(), String> {
+        use crate::types::permissions::PermissionMode;
+        use crate::utils::permissions::permission_setup;
+        let store = match ensure_engine_app_store(
+            &mut self.app_store,
+            &self.config,
+            self.resume.as_ref(),
+            self.overrides.mcp_state.as_ref(),
+        )
+        .await
+        {
+            Ok(store) => store,
+            Err(error) => {
+                let outcome = Err(error);
+                respond(&outcome);
+                return outcome;
+            }
+        };
+        // CC runs the handler inside the `setAppState` updater: the check
+        // reads `prev`, the response is enqueued, then the new state
+        // installs and its onChange runs.
+        store.replace_with(|state| {
+            let context = &*state.tool_permission_context;
+            let next = match mode {
+                None => Err("Invalid permission mode".to_string()),
+                Some(PermissionMode::BypassPermissions)
+                    if permission_setup::is_bypass_permissions_mode_disabled() =>
+                {
+                    Err("Cannot set permission mode to bypassPermissions because it is disabled by settings or configuration".to_string())
+                }
+                Some(PermissionMode::BypassPermissions)
+                    if !context.is_bypass_permissions_mode_available =>
+                {
+                    Err("Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions".to_string())
+                }
+                Some(PermissionMode::Auto)
+                    if crate::utils::feature_flags::feature_enabled(
+                        crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+                    ) && !permission_setup::is_auto_mode_gate_enabled() =>
+                {
+                    Err(match permission_setup::get_auto_mode_unavailable_reason() {
+                        Some(reason) => format!(
+                            "Cannot set permission mode to auto: {}",
+                            permission_setup::get_auto_mode_unavailable_notification(reason)
+                        ),
+                        None => "Cannot set permission mode to auto".to_string(),
+                    })
+                }
+                Some(mode) => {
+                    use crate::utils::permissions::permission_mode::permission_mode_internal_name;
+                    let mut next = permission_setup::transition_permission_mode(
+                        permission_mode_internal_name(context.mode),
+                        permission_mode_internal_name(mode),
+                        context,
+                    );
+                    next.mode = mode;
+                    Ok(next)
+                }
+            };
+            let outcome = next.as_ref().map(|_| ()).map_err(Clone::clone);
+            respond(&outcome);
+            if let Ok(next) = next {
+                state.set_tool_permission_context(next);
+            }
+            if let Some(ultraplan) = ultraplan {
+                state.is_ultraplan_mode = Some(ultraplan);
+            }
+            outcome
+        })
     }
 
     pub(crate) fn seed_read_state(
@@ -651,6 +758,51 @@ fn apply_read_state_seed(
     }
 }
 
+/// The engine's AppState store, made the first time something needs it — a
+/// submit, or a control request that writes it (`set_permission_mode`) —
+/// from the headless initial state. CC makes it before the first ask
+/// (`main.tsx:3728-3731` `createStore(headlessInitialState,
+/// onChangeAppState)`), and every later read and write goes through it; the
+/// store shares the canonical onChange choke point (mode externalization,
+/// model/verbose/expandedView persistence, settings-driven auth-cache reset).
+async fn ensure_engine_app_store(
+    app_store: &mut Option<crate::state::store::AppStore>,
+    config: &CliConfig,
+    resume: Option<&crate::utils::session_restore::ProcessedResume>,
+    mcp_state: Option<&crate::state::app_state_store::McpState>,
+) -> Result<crate::state::store::AppStore, String> {
+    if let Some(store) = app_store.as_ref() {
+        return Ok(store.clone());
+    }
+    let settings = crate::utils::settings::get_settings_with_errors();
+    let workspace_trusted = crate::utils::config::check_has_trust_dialog_accepted();
+    let startup_settings = settings.settings.clone();
+    let startup_errors = settings.errors.clone();
+    let startup_config = config.clone();
+    let mut initial_state = tokio::task::spawn_blocking(move || {
+        crate::main::build_headless_initial_app_state(
+            &startup_settings,
+            &startup_errors,
+            workspace_trusted,
+            &startup_config,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    if let Some(processed) = resume {
+        processed.apply_to_app_state(&mut initial_state);
+    }
+    crate::main::initialize_lsp_if_trusted(workspace_trusted);
+    initial_state.mcp = Arc::new(mcp_state.cloned().unwrap_or_default());
+    let store = crate::state::store::AppStore::new(
+        initial_state,
+        Some(crate::state::on_change_app_state::default_on_change()),
+    );
+    *app_store = Some(store.clone());
+    Ok(store)
+}
+
 struct QueryRunInput<'a> {
     config: &'a CliConfig,
     prompt: String,
@@ -740,49 +892,27 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     if settings.settings.cleanup_period_days == Some(0) {
         crate::bootstrap::state::set_session_persistence_disabled(true);
     }
-    let workspace_trusted = crate::utils::config::check_has_trust_dialog_accepted();
     // CC main.tsx:2596-2634 initializes permissions once; QueryEngine.ts:273
     // reads the existing getAppState store on later turns.
     // Re-running startup here would re-stat directories and repeat warnings.
-    let mut initial_state = if let Some(store) = app_store.as_ref() {
-        store.get().as_ref().clone()
-    } else {
-        let startup_settings = settings.settings.clone();
-        let startup_errors = settings.errors.clone();
-        let startup_config = config.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::main::build_headless_initial_app_state(
-                &startup_settings,
-                &startup_errors,
-                workspace_trusted,
-                &startup_config,
-            )
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?
-    };
-    if let Some(processed) = resume_slot.as_ref() {
-        processed.apply_to_app_state(&mut initial_state);
-    }
-    if app_store.is_none() {
-        crate::main::initialize_lsp_if_trusted(workspace_trusted);
-        initial_state.mcp = Arc::new(overrides.mcp_state.clone().unwrap_or_default());
+    let store_existed = app_store.is_some();
+    let app_store = ensure_engine_app_store(
+        app_store,
+        config,
+        resume_slot.as_ref(),
+        overrides.mcp_state.as_ref(),
+    )
+    .await?;
+    let mut initial_state = app_store.get().as_ref().clone();
+    // A store this ask made holds the resume already. One made before it —
+    // by an earlier ask, or by a control request (which applied it too) —
+    // gets it in this ask's copy; `apply_to_app_state` is idempotent.
+    if store_existed {
+        if let Some(processed) = resume_slot.as_ref() {
+            processed.apply_to_app_state(&mut initial_state);
+        }
     }
     let permission = (*initial_state.tool_permission_context).clone();
-    // CC main.tsx:3728-3731: `createStore(headlessInitialState, onChangeAppState)`
-    // — the headless store shares the canonical onChange choke point (mode
-    // externalization, model/verbose/expandedView persistence, settings-driven
-    // auth-cache reset). (2026-08-02 2nd addendum: was `None`, which silently
-    // bypassed all of it.)
-    let app_store = app_store
-        .get_or_insert_with(|| {
-            crate::state::store::AppStore::new(
-                initial_state.clone(),
-                Some(crate::state::on_change_app_state::default_on_change()),
-            )
-        })
-        .clone();
     // This existing constructor also builds the eager tool registry; keep
     // that read off the single-thread process executor as well.
     let context_permission = permission.clone();
@@ -859,6 +989,11 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             .as_ref()
             .map(|_| crate::tool::SharedOrderedTriggerSet::fresh());
         carried.structured_output = None;
+        // CC reads `getAppState().toolPermissionContext` on every ask
+        // (`QueryEngine.ts:273`): a mode set between asks (`set_permission_mode`
+        // writes the store) applies. The context's own writes go through to
+        // the store (`update_permission_context`), so none is lost.
+        carried.tool_permission_context = permission.clone();
         // CC `print.ts:2004` calls `buildAllTools(appState)` on EVERY `ask()`,
         // so a carried-over context gets the pool rebuilt from the current
         // launch tools / permission context / MCP set rather than patched.
@@ -958,11 +1093,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         &settings.settings,
         config,
     ));
-    if let Some(mode) = overrides.permission_mode {
-        let mut permission = context.tool_permission_context.clone();
-        permission.mode = mode;
-        context.update_permission_context(permission);
-    }
     // CC `getReadFileCache` (`print.ts:2168-2171`): the pending seeds merge
     // into the cache this ask starts from; the engine clears them once they
     // are in the context it keeps (`QueryEngine::submit_message`).
