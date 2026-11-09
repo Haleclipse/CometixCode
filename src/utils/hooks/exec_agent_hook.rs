@@ -124,6 +124,10 @@ where
     context.interruptible_tool_use_ids.clear();
     context.can_use_tool =
         crate::utils::permissions::permissions::has_permissions_to_use_tool_callback();
+    // CC `execAgentHook.ts:172` runs the hook agent on the bare
+    // `hasPermissionsToUseTool`, not on the engine's wrapped `canUseTool`, so
+    // its denials are not the ask's (`QueryEngine.ts:243-270`).
+    context.permission_denials = crate::tool::PermissionDenials::default();
     let parent_state = parent.clone();
     let read_rule =
         crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string(

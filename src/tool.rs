@@ -657,6 +657,15 @@ pub struct InteractivePermissionAsk {
     /// See [`crate::types::permissions::ToolUseConfirm::asking_tool_permission_context`]
     /// for why the permission-context slice is the complete carrier.
     pub asking_tool_permission_context: Option<ToolPermissionContext>,
+    /// Maps to: what the print/SDK `canUseTool` reads off the asking
+    /// `toolUseContext` (`structuredIO.ts:533-657`): its `agentId`, sent as
+    /// the `can_use_tool` request's `agent_id` (`:601`), its abort signal,
+    /// which cancels the request (`:570-573`), and the context the
+    /// PermissionRequest hooks run against (`:577-583`). The REPL dialog leg
+    /// reads none of them.
+    pub agent_id: Option<String>,
+    pub abort_controller: AbortController,
+    pub app_store: AppStoreRef,
 }
 
 impl InteractivePermissionAsk {
@@ -665,7 +674,17 @@ impl InteractivePermissionAsk {
             request,
             worker_badge: None,
             asking_tool_permission_context: None,
+            agent_id: None,
+            abort_controller: AbortController::default(),
+            app_store: AppStoreRef::default(),
         }
+    }
+
+    pub fn with_asking_tool_use_context(mut self, context: &ToolUseContext) -> Self {
+        self.agent_id = context.agent_id.clone();
+        self.abort_controller = context.abort_controller.clone();
+        self.app_store = context.app_store.clone();
+        self
     }
 
     pub fn with_worker_badge(
@@ -703,9 +722,12 @@ impl InteractivePermissionAsk {
 /// carries its own `onAllow`/`onReject` so the answer returns to the asking
 /// query rather than to `active_query`.
 ///
-/// `None` means no dialog leg is attached: tests, and print/SDK, where CC's
-/// `canUseTool` is `hasPermissionsToUseTool` with nothing behind it
-/// (`cli/print.ts:4276-4293`, and `:4654-4655` "print.ts never calls
+/// Print installs one only for `--permission-prompt-tool stdio`, where it asks
+/// the SDK (`query_engine.rs#run_query`, CC `structuredIO.createCanUseTool`).
+///
+/// `None` means no dialog leg is attached: tests, and print without a prompt
+/// tool, where CC's `canUseTool` is `hasPermissionsToUseTool` with nothing
+/// behind it (`cli/print.ts:4276-4293`, and `:4654-4655` "print.ts never calls
 /// handleInteractivePermission"). Callers must fall back to CC's no-prompt
 /// behaviour, not block.
 #[derive(Clone, Default)]
@@ -765,6 +787,80 @@ impl std::fmt::Debug for InteractivePermissionSink {
 
 impl PartialEq for InteractivePermissionSink {
     // Contexts compare on sink presence; the closure itself is identity-free.
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
+    }
+}
+
+/// Maps to: CC `QueryEngine.permissionDenials` (`QueryEngine.ts:188`) and the
+/// `wrappedCanUseTool` that fills it (`:243-270`).
+///
+/// CC records by wrapping the function. `query()` runs on the wrapped
+/// `canUseTool` (`:680`), and so does every subagent, because a subagent runs
+/// on its parent's `canUseTool` (`toolExecution.ts` hands it to `tool.call`,
+/// `runAgent.ts:753` to `query()`). A query built with a `canUseTool` of its
+/// own records nothing: forks (`forkedAgent.ts`), agent hooks
+/// (`execAgentHook.ts:172`), in-process teammates
+/// (`inProcessRunner.ts:1179-1192`).
+///
+/// This port splits `canUseTool` between the permission check in the query
+/// actor and the prompt leg behind it, so the record travels on the context.
+/// The engine installs a fresh one for each ask, as CC builds a new engine
+/// per ask (`QueryEngine.ts:1249`). Children inherit it through the context clone,
+/// and the sites that build their own `canUseTool` clear it. `default()`
+/// records nothing.
+#[derive(Clone, Default)]
+pub struct PermissionDenials(
+    Option<std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>>,
+);
+
+impl PermissionDenials {
+    pub fn new() -> Self {
+        Self(Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))))
+    }
+
+    /// `QueryEngine.ts:261-268`: a `canUseTool` result other than `allow`
+    /// records `{ tool_name: sdkCompatToolName(tool.name), tool_use_id,
+    /// tool_input: input }`.
+    pub fn push(&self, request: &crate::types::permissions::PermissionRequest) {
+        if let Some(denials) = &self.0 {
+            denials
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(serde_json::json!({
+                    "tool_name": crate::utils::messages::system_init::sdk_compat_tool_name(
+                        &request.tool_name,
+                    ),
+                    "tool_use_id": request.tool_use_id,
+                    "tool_input": request.input,
+                }));
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<serde_json::Value> {
+        self.0
+            .as_ref()
+            .map(|denials| {
+                denials
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for PermissionDenials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "PermissionDenials(set)"
+        } else {
+            "PermissionDenials(unset)"
+        })
+    }
+}
+
+impl PartialEq for PermissionDenials {
     fn eq(&self, other: &Self) -> bool {
         self.0.is_some() == other.0.is_some()
     }
@@ -1399,6 +1495,9 @@ pub struct ToolUseContext {
     /// carrying it on the cloned Rust context keeps it available to both the
     /// normal and streaming orchestration paths.
     pub can_use_tool: CanUseToolCallback,
+    /// Rust carrier for the denials CC's engine records around `canUseTool`
+    /// — see [`PermissionDenials`].
+    pub permission_denials: PermissionDenials,
     /// Maps to: CC `ToolUseContext.handleElicitation` — see
     /// [`HandleElicitationCallback`].
     pub handle_elicitation: HandleElicitationCallback,
@@ -1575,6 +1674,7 @@ impl ToolUseContext {
             interactive_permission_sink: InteractivePermissionSink::default(),
             channel_permission_callbacks: None,
             can_use_tool: CanUseToolCallback::default(),
+            permission_denials: PermissionDenials::default(),
             handle_elicitation: HandleElicitationCallback::default(),
             skip_cache_write: false,
             max_output_tokens_override: None,
@@ -2624,6 +2724,47 @@ mod tests {
         TerminalNotificationChannel, TerminalNotificationMethod, TerminalNotificationOptions,
         TerminalNotificationRequest,
     };
+
+    /// CC `QueryEngine.ts:263-267`: the entry names the tool as SDK consumers
+    /// know it (`sdkCompatToolName`, Agent → Task), and clones of the context
+    /// write into the same list, as every subagent writes into its engine's.
+    /// A context without one records nothing.
+    #[test]
+    fn permission_denials_record_the_sdk_tool_name_into_one_shared_list() {
+        let request = |tool_name: &str, tool_use_id: &str| {
+            crate::utils::permissions::permissions::mock_permission_request_with_input(
+                format!("perm-{tool_use_id}"),
+                tool_use_id,
+                tool_name,
+                "",
+                serde_json::json!({"prompt": "p"}),
+                crate::types::permissions::PermissionMode::Default,
+            )
+        };
+        let mut context = ToolUseContext::default();
+        context.permission_denials.push(&request("Agent", "toolu_untracked"));
+        assert_eq!(context.permission_denials.snapshot(), Vec::<serde_json::Value>::new());
+
+        context.permission_denials = PermissionDenials::new();
+        let child = context.clone();
+        context.permission_denials.push(&request("Agent", "toolu_agent"));
+        child.permission_denials.push(&request("Bash", "toolu_bash"));
+        assert_eq!(
+            context.permission_denials.snapshot(),
+            [
+                serde_json::json!({
+                    "tool_name": "Task",
+                    "tool_use_id": "toolu_agent",
+                    "tool_input": {"prompt": "p"},
+                }),
+                serde_json::json!({
+                    "tool_name": "Bash",
+                    "tool_use_id": "toolu_bash",
+                    "tool_input": {"prompt": "p"},
+                }),
+            ]
+        );
+    }
 
     #[test]
     fn source_keyed_permission_context_serde_round_trips_all_eight_sources() {

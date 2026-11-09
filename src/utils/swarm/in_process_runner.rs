@@ -1288,7 +1288,23 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
     // leader's dialog leg as this port carries it. Captured ONCE, before the
     // loop wraps it per turn, so iteration N+1 wraps the leader's sink and not
     // iteration N's wrapper (which closes over a dead turn controller).
-    let leader_permission_sink = tool_use_context.interactive_permission_sink.clone();
+    //
+    // CC's guard is the queue the REPL registers (`:195`), not the spawner's
+    // `canUseTool`. In print with `--permission-prompt-tool stdio` the
+    // inherited sink asks the SDK and no queue is registered, so the teammate
+    // takes the mailbox fallback, as CC's does.
+    let leader_permission_sink =
+        if crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
+            .is_some()
+        {
+            tool_use_context.interactive_permission_sink.clone()
+        } else {
+            crate::tool::InteractivePermissionSink::default()
+        };
+    // The teammate runs on its own `canUseTool` (`:1179-1192`), not on the
+    // engine's wrapped one, so its denials are not the ask's
+    // (`QueryEngine.ts:243-270`).
+    tool_use_context.permission_denials = crate::tool::PermissionDenials::default();
 
     let _ = try_claim_next_task(&identity.parent_session_id, &identity.agent_name);
 
@@ -1353,14 +1369,17 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         // must still reach the mailbox fallback, and
         // `run_agent.rs#ask_parent_for_agent_permission` selects that leg by
         // `interactive_permission_sink.is_some()` — installing a wrapper over an
-        // absent leader sink would report a dialog leg that cannot answer.
-        if leader_permission_sink.is_some() {
-            tool_use_context.interactive_permission_sink = teammate_leader_dialog_sink(
+        // absent leader sink would report a dialog leg that cannot answer, and
+        // keeping an inherited non-leader sink would skip the mailbox.
+        tool_use_context.interactive_permission_sink = if leader_permission_sink.is_some() {
+            teammate_leader_dialog_sink(
                 leader_permission_sink.clone(),
                 task_id.clone(),
                 tool_use_context.abort_controller.clone(),
-            );
-        }
+            )
+        } else {
+            crate::tool::InteractivePermissionSink::default()
+        };
         let progress_tracker = Arc::new(Mutex::new(
             crate::tasks::local_agent_task::create_progress_tracker(),
         ));

@@ -5432,6 +5432,381 @@ mod tests {
         assert_eq!(result["stop_reason"], "compaction", "{result:#}");
     }
 
+    /// A Write the default mode asks about, for a file in the fixture's cwd.
+    fn asking_write(fixture: &PrintResumeFixture, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "tool_use",
+            "id": id,
+            "name": "Write",
+            "input": {
+                "file_path": fixture.original.join(format!("{id}.txt")).display().to_string(),
+                "content": "x"
+            }
+        })
+    }
+
+    /// The `tool_result` blocks of the user messages in `emitted`.
+    fn emitted_tool_results(emitted: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        emitted
+            .iter()
+            .filter(|message| message["type"] == "user")
+            .filter_map(|message| message["message"]["content"].as_array())
+            .flatten()
+            .filter(|block| block["type"] == "tool_result")
+            .cloned()
+            .collect()
+    }
+
+    /// The scripted turns of a main thread that starts a general-purpose
+    /// subagent whose first call is `sub_call`: the subagent ends after its
+    /// tool result, the main thread after the Agent result.
+    fn subagent_script(
+        sub_call: serde_json::Value,
+    ) -> impl Fn(&serde_json::Value) -> ApiReply + Send + Sync + 'static {
+        move |request| {
+            let text = request.to_string();
+            if request["stream"] != true {
+                ApiReply::Text("ok".to_string())
+            } else if text.contains(r#""tool_use_id":"toolu_agent""#) {
+                ApiReply::Text("Done.".to_string())
+            } else if text.contains(r#""tool_use_id":"toolu_sub_write""#) {
+                ApiReply::Text("sub done".to_string())
+            } else if last_user_text(request) == "probe the file" {
+                ApiReply::Blocks(vec![sub_call.clone()])
+            } else {
+                ApiReply::Blocks(vec![serde_json::json!({
+                    "type": "tool_use",
+                    "id": "toolu_agent",
+                    "name": "Agent",
+                    "input": {
+                        "description": "probe",
+                        "prompt": "probe the file",
+                        "subagent_type": "general-purpose"
+                    }
+                })])
+            }
+        }
+    }
+
+    /// One ask on an engine whose prompt leg is `resolver`, as print builds
+    /// it for `--permission-prompt-tool stdio`.
+    fn run_scripted_ask_with_resolver(
+        resolver: QueryEnginePermissionResolver,
+        reply: impl Fn(&serde_json::Value) -> ApiReply + Send + Sync + 'static,
+    ) -> Vec<serde_json::Value> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, reply);
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = emitted.clone();
+        let mut engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: Some(QueryEngine::output_sink(move |message| {
+                sink.lock().unwrap().push(message);
+            })),
+            permission_resolver: Some(resolver),
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: crate::query_engine::headless_commands_for_tests(),
+        });
+        let outcome = runtime.block_on(engine.submit_message("Q".to_string(), None));
+        server.abort();
+        if let Err(error) = outcome {
+            panic!("the ask threw: {error}");
+        }
+        emitted.lock().unwrap().clone()
+    }
+
+    /// A resolver that denies every ask with `message`, recording what it
+    /// was asked and under which agent id.
+    fn denying_resolver(
+        message: &'static str,
+    ) -> (
+        QueryEnginePermissionResolver,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+    ) {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let resolver: QueryEnginePermissionResolver = std::sync::Arc::new(
+            move |request: crate::types::permissions::PermissionRequest,
+                  _abort,
+                  agent_id: Option<String>,
+                  _app_store| {
+                seen.lock()
+                    .unwrap()
+                    .push((request.tool_use_id.clone(), agent_id));
+                Box::pin(async move {
+                    crate::types::permissions::PermissionPromptResponse::new(
+                        crate::types::permissions::PermissionPromptChoice::Deny,
+                    )
+                    .with_decision_message(message)
+                })
+                    as std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = crate::types::permissions::PermissionPromptResponse,
+                                > + Send,
+                        >,
+                    >
+            },
+        );
+        (resolver, asked)
+    }
+
+    /// CC `print.ts:4276-4293`: with no `--permission-prompt-tool`,
+    /// `canUseTool` is the bare `hasPermissionsToUseTool`, whose ask is the
+    /// decision. `toolExecution.ts:995-1035` turns it into an error
+    /// tool_result carrying the ask's message, the query goes on, and the
+    /// engine records the denial (`QueryEngine.ts:261-268`).
+    #[test]
+    fn an_ask_without_a_prompt_tool_is_an_error_tool_result_and_a_denial_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("ask-without-prompt-tool");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let write = asking_write(&fixture, "toolu_write");
+        let target = fixture.original.join("toolu_write.txt");
+
+        let call = write.clone();
+        let emitted = run_scripted_ask(CliConfig::default(), move |request| {
+            if request.to_string().contains("tool_result") {
+                ApiReply::Text("Done.".to_string())
+            } else {
+                ApiReply::Blocks(vec![call.clone()])
+            }
+        });
+
+        let result = emitted.last().unwrap();
+        assert_eq!(
+            (&result["subtype"], &result["result"]),
+            (&serde_json::json!("success"), &serde_json::json!("Done.")),
+            "{emitted:#?}"
+        );
+        assert_eq!(
+            result["permission_denials"],
+            serde_json::json!([{
+                "tool_name": "Write",
+                "tool_use_id": "toolu_write",
+                "tool_input": write["input"],
+            }]),
+            "{result:#}"
+        );
+        let tool_results = emitted_tool_results(&emitted);
+        assert_eq!(tool_results.len(), 1, "{emitted:#?}");
+        assert_eq!(tool_results[0]["is_error"], true, "{tool_results:#?}");
+        assert_eq!(
+            tool_results[0]["content"],
+            format!(
+                "Claude requested permissions to write to {}, but you haven't granted it yet.",
+                target.display()
+            ),
+            "{tool_results:#?}"
+        );
+        assert!(!target.exists());
+    }
+
+    /// CC `toolHooks.ts:356-365`: a PreToolUse allow without `updatedInput`
+    /// for a tool that needs the user (AskUserQuestion) goes back through
+    /// `canUseTool`. With no prompt tool that is the bare
+    /// `hasPermissionsToUseTool`, which asks: the ask's message becomes the
+    /// error tool_result, the query goes on, and the ask is a denial.
+    #[test]
+    fn a_hook_allow_for_an_interactive_tool_still_asks_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("hook-allow-interactive-tool");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let allow = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#;
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson {
+                hooks: Some(serde_json::json!({
+                    "PreToolUse": [{
+                        "matcher": "AskUserQuestion",
+                        "hooks": [{"type": "command", "command": format!("printf '%s' '{allow}'")}],
+                    }],
+                })),
+                ..Default::default()
+            },
+            None,
+            false,
+        );
+        let input = serde_json::json!({
+            "questions": [{
+                "question": "Proceed?",
+                "header": "Proceed",
+                "options": [
+                    {"label": "Yes", "description": "Continue"},
+                    {"label": "No", "description": "Stop"}
+                ],
+                "multiSelect": false
+            }]
+        });
+
+        let call = serde_json::json!({
+            "type": "tool_use", "id": "toolu_ask", "name": "AskUserQuestion", "input": input
+        });
+        let emitted = run_scripted_ask(CliConfig::default(), move |request| {
+            if request.to_string().contains("tool_result") {
+                ApiReply::Text("Done.".to_string())
+            } else {
+                ApiReply::Blocks(vec![call.clone()])
+            }
+        });
+
+        let result = emitted.last().unwrap();
+        assert_eq!(
+            (&result["subtype"], &result["result"]),
+            (&serde_json::json!("success"), &serde_json::json!("Done.")),
+            "{emitted:#?}"
+        );
+        assert_eq!(
+            result["permission_denials"],
+            serde_json::json!([{
+                "tool_name": "AskUserQuestion",
+                "tool_use_id": "toolu_ask",
+                "tool_input": input,
+            }]),
+            "{result:#}"
+        );
+        let tool_results = emitted_tool_results(&emitted);
+        assert_eq!(
+            (&tool_results[0]["is_error"], &tool_results[0]["content"]),
+            (&serde_json::json!(true), &serde_json::json!("Answer questions?")),
+            "{tool_results:#?}"
+        );
+    }
+
+    /// A subagent runs on its parent's `canUseTool` (`runAgent.ts:753`), so
+    /// its ask ends the same way and lands in the ask's `permission_denials`.
+    #[test]
+    fn a_subagent_ask_without_a_prompt_tool_is_a_denial_of_the_ask_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("subagent-ask-without-prompt-tool");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let write = asking_write(&fixture, "toolu_sub_write");
+
+        let emitted = run_scripted_ask(CliConfig::default(), subagent_script(write.clone()));
+
+        let result = emitted.last().unwrap();
+        assert_eq!(
+            (&result["subtype"], &result["result"]),
+            (&serde_json::json!("success"), &serde_json::json!("Done.")),
+            "{emitted:#?}"
+        );
+        assert_eq!(
+            result["permission_denials"],
+            serde_json::json!([{
+                "tool_name": "Write",
+                "tool_use_id": "toolu_sub_write",
+                "tool_input": write["input"],
+            }]),
+            "{result:#}"
+        );
+        assert!(!fixture.original.join("toolu_sub_write.txt").exists());
+    }
+
+    /// With `--permission-prompt-tool stdio` the main thread's ask goes to
+    /// the SDK, and a deny is recorded exactly once: the query records it, so
+    /// the engine that answers the ask must not record it as well.
+    #[test]
+    fn a_main_thread_ask_denied_through_the_prompt_tool_is_recorded_once() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("main-ask-prompt-tool");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let write = asking_write(&fixture, "toolu_write");
+
+        let (resolver, asked) = denying_resolver("no from the SDK");
+
+        let call = write.clone();
+        let emitted = run_scripted_ask_with_resolver(resolver, move |request| {
+            if request.to_string().contains("tool_result") {
+                ApiReply::Text("Done.".to_string())
+            } else {
+                ApiReply::Blocks(vec![call.clone()])
+            }
+        });
+
+        assert_eq!(*asked.lock().unwrap(), [("toolu_write".to_string(), None)]);
+        let result = emitted.last().unwrap();
+        assert_eq!(result["subtype"], "success", "{emitted:#?}");
+        assert_eq!(
+            result["permission_denials"],
+            serde_json::json!([{
+                "tool_name": "Write",
+                "tool_use_id": "toolu_write",
+                "tool_input": write["input"],
+            }]),
+            "{result:#}"
+        );
+        let tool_results = emitted_tool_results(&emitted);
+        assert_eq!(
+            (&tool_results[0]["is_error"], &tool_results[0]["content"]),
+            (&serde_json::json!(true), &serde_json::json!("no from the SDK")),
+            "{tool_results:#?}"
+        );
+    }
+
+    /// CC `runAgent.ts:753`: a subagent runs on its parent's `canUseTool`,
+    /// which with `--permission-prompt-tool stdio` is
+    /// `structuredIO.createCanUseTool`. Its ask reaches the SDK under its own
+    /// `agent_id` (`structuredIO.ts:601`), and the deny is recorded once.
+    #[test]
+    fn a_subagent_ask_goes_to_the_prompt_tool_under_its_agent_id_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("subagent-ask-prompt-tool");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let write = asking_write(&fixture, "toolu_sub_write");
+        let (resolver, asked) = denying_resolver("no from the SDK");
+
+        let emitted = run_scripted_ask_with_resolver(resolver, subagent_script(write.clone()));
+
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].0, "toolu_sub_write");
+        assert!(
+            asked[0].1.as_deref().is_some_and(|id| !id.is_empty()),
+            "the subagent asks under its own agent id: {asked:?}"
+        );
+        let result = emitted.last().unwrap();
+        assert_eq!(
+            (&result["subtype"], &result["result"]),
+            (&serde_json::json!("success"), &serde_json::json!("Done.")),
+            "{emitted:#?}"
+        );
+        assert_eq!(
+            result["permission_denials"],
+            serde_json::json!([{
+                "tool_name": "Write",
+                "tool_use_id": "toolu_sub_write",
+                "tool_input": write["input"],
+            }]),
+            "{result:#}"
+        );
+    }
+
     /// One ask against the scripted API on a fresh engine for `config`; what
     /// it yielded.
     fn run_scripted_ask(

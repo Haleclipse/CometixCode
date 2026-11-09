@@ -1433,6 +1433,22 @@ where
                             command = command_rx.recv() => match command {
                                 Ok(QueryCommand::Abort) | Err(_) => {
                                     abort_controller.abort();
+                                    // CC `structuredIO.ts:639-649`: the interrupt rejects
+                                    // every pending SDK request, and each catch settles
+                                    // its `canUseTool` as a deny, which the engine records
+                                    // (`QueryEngine.ts:261-268`). A streamed ask still
+                                    // pending is one sent and not yet answered.
+                                    for update in &streaming_deferred_updates {
+                                        if let Some(request) = update.permission_request.as_ref() {
+                                            if streaming_permission_requests_sent
+                                                .contains(&request.tool_use_id)
+                                                && !streaming_pending_permission_decisions
+                                                    .contains_key(&request.tool_use_id)
+                                            {
+                                                params.tool_use_context.permission_denials.push(request);
+                                            }
+                                        }
+                                    }
                                     // The scan list is CC's `assistantMessages`
                                     // (`query.ts:1015-1052`): the assistants this attempt
                                     // yielded, so the interrupt tool_results below pair
@@ -3295,6 +3311,13 @@ where
                         {
                             PermissionWaitResult::Response(response) => response,
                             PermissionWaitResult::Abort => {
+                                // CC `structuredIO.ts:639-649`: the interrupt
+                                // rejects the pending SDK request, and the
+                                // catch settles `canUseTool` as a deny, which
+                                // the engine records (`QueryEngine.ts:261-268`).
+                                tool_use_context
+                                    .permission_denials
+                                    .push(&permission_request);
                                 // Same ruling as the streaming-abort branch
                                 // above: interrupting a tool that is still
                                 // waiting for its permission answer fires no
@@ -3384,6 +3407,18 @@ where
                     )
                     .with_decision_message(permission_request.message.clone())
                 };
+                // `QueryEngine.ts:261-268`: the ask went to the prompt leg of
+                // `canUseTool`, so its answer is what `canUseTool` returned. A
+                // streamed tool's answer is recorded where the executor resumes
+                // it (`StreamingToolExecutor::continue_after_permission`).
+                if should_ask
+                    && !using_streaming_tool_execution
+                    && response.choice == PermissionPromptChoice::Deny
+                {
+                    current_tool_use_context
+                        .permission_denials
+                        .push(&permission_request);
+                }
                 // Preserve the model/hook-final request here. The execution
                 // owner applies `response.updated_input` after comparing it to
                 // this request to derive FileEditOutput.userModified. Applying
@@ -11888,6 +11923,264 @@ mod tests {
                     _ => false,
                 }));
             });
+    }
+
+    /// CC's engine records what the prompt leg of `canUseTool` answers
+    /// (`QueryEngine.ts:261-268`). The actor records a denied answer once,
+    /// whether the tool runs after the stream or on the streaming executor,
+    /// and an allowed one not at all.
+    #[test]
+    fn query_actor_records_a_denied_prompt_answer_once_on_both_tool_paths() {
+        #[derive(Clone, Debug)]
+        struct AskingWriteDeps {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            tool_use: crate::types::message::ToolUseBlock,
+        }
+
+        impl crate::query::deps::QueryDeps for AskingWriteDeps {
+            fn call_model(
+                &self,
+                _request: crate::query::deps::CallModelRequest,
+            ) -> crate::query::deps::CallModelStreamFuture {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let tool_use = self.tool_use.clone();
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(16);
+                    let content = if call == 0 {
+                        tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
+                            crate::services::api::claude::ClaudeStreamItem::ToolUse {
+                                id: tool_use.id.0.clone(),
+                                name: tool_use.name.clone(),
+                                input: tool_use.input.clone(),
+                                is_server: false,
+                            },
+                        ))
+                        .await
+                        .ok();
+                        crate::types::message::AssistantContent::ToolUse(tool_use)
+                    } else {
+                        crate::types::message::AssistantContent::Text("done".to_string())
+                    };
+                    let stop_reason = if call == 0 {
+                        crate::types::message::StopReason::ToolUse
+                    } else {
+                        crate::types::message::StopReason::EndTurn
+                    };
+                    tx.send(crate::services::api::claude::QueryModelStreamItem::Assistant(
+                        crate::types::message::AssistantMessage {
+                            uuid: uuid::Uuid::new_v4().to_string(),
+                            timestamp: chrono::Utc::now(),
+                            content: vec![content],
+                            model: None,
+                            stop_reason: Some(stop_reason),
+                            usage: None,
+                        },
+                    ))
+                    .await
+                    .ok();
+                    Ok(rx)
+                })
+            }
+        }
+
+        let root = std::env::temp_dir()
+            .join(format!("cometix-denial-record-{}", uuid::Uuid::new_v4().simple()));
+        for streaming in [false, true] {
+            for choice in [PermissionPromptChoice::Deny, PermissionPromptChoice::AllowOnce] {
+                // A fresh file each time: an allowed Write may land, and a
+                // Write over an existing unread file fails validation before
+                // it asks.
+                let target = root.join(format!("{streaming}-{choice:?}.txt"));
+                let input = serde_json::json!({
+                    "file_path": target.display().to_string(),
+                    "content": "x"
+                });
+                let _streaming_gate =
+                    crate::query::config::set_streaming_tool_execution_for_test(streaming);
+                let mut tool_use_context = crate::tool::ToolUseContext::default();
+                tool_use_context.permission_denials = crate::tool::PermissionDenials::new();
+                let denials = tool_use_context.permission_denials.clone();
+                let params = QueryParams {
+                    turn_id: "turn-denial-record".to_string(),
+                    input: "write it".to_string(),
+                    messages: vec![RenderableMessage::user("u1", "write it")],
+                    model_messages: Vec::new(),
+                    system_prompt: Vec::new(),
+                    user_context: std::collections::BTreeMap::new(),
+                    system_context: std::collections::BTreeMap::new(),
+                    query_source: QuerySource::Prompt,
+                    token_budget: None,
+                    task_budget: None,
+                    max_turns: None,
+                    tool_use_context,
+                };
+                let deps = AskingWriteDeps {
+                    calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    tool_use: crate::types::message::ToolUseBlock {
+                        id: crate::types::ids::ToolUseId("toolu_denial_write".to_string()),
+                        name: "Write".to_string(),
+                        input: input.clone(),
+                    },
+                };
+                let (event_tx, event_rx) = async_channel::unbounded();
+                let (command_tx, command_rx) = async_channel::unbounded();
+
+                let (terminal, asked) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        let actor = run_query_actor(params, deps, event_tx, command_rx);
+                        tokio::pin!(actor);
+                        let mut asked = 0;
+                        let terminal = loop {
+                            tokio::select! {
+                                terminal = &mut actor => break terminal,
+                                event = event_rx.recv() => {
+                                    if let Ok(QueryEvent::PermissionRequest(request)) = event {
+                                        asked += 1;
+                                        let response = PermissionPromptResponse::new(choice)
+                                            .with_decision_message("answered");
+                                        command_tx
+                                            .send(QueryCommand::PermissionResponse {
+                                                tool_use_id: request.tool_use_id,
+                                                response,
+                                            })
+                                            .await
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                        };
+                        (terminal, asked)
+                    });
+
+                assert_eq!(terminal.reason, "completed", "streaming {streaming}");
+                assert_eq!(asked, 1, "streaming {streaming}");
+                let expected = if choice == PermissionPromptChoice::Deny {
+                    vec![serde_json::json!({
+                        "tool_name": "Write",
+                        "tool_use_id": "toolu_denial_write",
+                        "tool_input": input,
+                    })]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    denials.snapshot(),
+                    expected,
+                    "streaming {streaming}, {choice:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `structuredIO.ts:639-649`: an interrupt rejects the pending SDK
+    /// request, and `canUseTool` settles as a deny the engine records
+    /// (`QueryEngine.ts:261-268`). A streamed tool's ask can still be pending
+    /// while the model stream is open; the interrupt there records it once.
+    #[test]
+    fn query_actor_records_a_streamed_ask_pending_at_an_interrupt() {
+        #[derive(Clone, Debug)]
+        struct OpenStreamDeps {
+            tool_use: crate::types::message::ToolUseBlock,
+            hold: std::sync::Arc<tokio::sync::Notify>,
+        }
+
+        impl crate::query::deps::QueryDeps for OpenStreamDeps {
+            fn call_model(
+                &self,
+                _request: crate::query::deps::CallModelRequest,
+            ) -> crate::query::deps::CallModelStreamFuture {
+                let tool_use = self.tool_use.clone();
+                let hold = self.hold.clone();
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(16);
+                    tokio::spawn(async move {
+                        tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
+                            crate::services::api::claude::ClaudeStreamItem::ToolUse {
+                                id: tool_use.id.0.clone(),
+                                name: tool_use.name.clone(),
+                                input: tool_use.input.clone(),
+                                is_server: false,
+                            },
+                        ))
+                        .await
+                        .ok();
+                        // The stream stays open until the interrupt drops it.
+                        hold.notified().await;
+                        drop(tx);
+                    });
+                    Ok(rx)
+                })
+            }
+        }
+
+        let _streaming_gate = crate::query::config::set_streaming_tool_execution_for_test(true);
+        let target = std::env::temp_dir()
+            .join(format!("cometix-denial-interrupt-{}", uuid::Uuid::new_v4().simple()))
+            .join("out.txt");
+        let input = serde_json::json!({
+            "file_path": target.display().to_string(),
+            "content": "x"
+        });
+        let mut tool_use_context = crate::tool::ToolUseContext::default();
+        tool_use_context.permission_denials = crate::tool::PermissionDenials::new();
+        let denials = tool_use_context.permission_denials.clone();
+        let params = QueryParams {
+            turn_id: "turn-denial-interrupt".to_string(),
+            input: "write it".to_string(),
+            messages: vec![RenderableMessage::user("u1", "write it")],
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: std::collections::BTreeMap::new(),
+            system_context: std::collections::BTreeMap::new(),
+            query_source: QuerySource::Prompt,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            tool_use_context,
+        };
+        let deps = OpenStreamDeps {
+            tool_use: crate::types::message::ToolUseBlock {
+                id: crate::types::ids::ToolUseId("toolu_interrupted_write".to_string()),
+                name: "Write".to_string(),
+                input: input.clone(),
+            },
+            hold: std::sync::Arc::new(tokio::sync::Notify::new()),
+        };
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (command_tx, command_rx) = async_channel::unbounded();
+
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let actor = run_query_actor(params, deps, event_tx, command_rx);
+                tokio::pin!(actor);
+                loop {
+                    tokio::select! {
+                        terminal = &mut actor => break terminal,
+                        event = event_rx.recv() => {
+                            if let Ok(QueryEvent::PermissionRequest(_)) = event {
+                                command_tx.send(QueryCommand::Abort).await.unwrap();
+                            }
+                        }
+                    }
+                }
+            });
+
+        assert_eq!(terminal.reason, "aborted_streaming");
+        assert_eq!(
+            denials.snapshot(),
+            [serde_json::json!({
+                "tool_name": "Write",
+                "tool_use_id": "toolu_interrupted_write",
+                "tool_input": input,
+            })]
+        );
     }
 
     #[test]

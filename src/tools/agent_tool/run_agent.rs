@@ -1687,7 +1687,9 @@ async fn resolve_agent_permission_request(
 
 /// The `case 'ask'` arm of the parent's `canUseTool`
 /// (CC `hooks/useCanUseTool.tsx:189-327`): raise the parent terminal's dialog
-/// and leave the subagent's call pending until the user answers.
+/// and leave the subagent's call pending until the user answers. In print with
+/// `--permission-prompt-tool stdio` the inherited sink is the engine's, and the
+/// ask goes to the SDK instead (`structuredIO.createCanUseTool`).
 ///
 /// `None` means CC would not have shown a dialog either:
 ///
@@ -1697,8 +1699,8 @@ async fn resolve_agent_permission_request(
 ///   `{ behavior: 'deny', decisionReason: { type: 'asyncAgent' } }` *before*
 ///   `useCanUseTool` ever reaches its switch. Nobody is watching the terminal
 ///   for a background agent, and CC does not park on one.
-/// - no sink installed — the context has no dialog leg (print/SDK headless,
-///   direct test callers). CC's equivalent is `getCanUseToolFn`'s no-prompt-tool
+/// - no sink installed — the context has no dialog leg (print without a
+///   prompt tool, direct test callers). CC's equivalent is `getCanUseToolFn`'s no-prompt-tool
 ///   arm (`cli/print.ts:4276-4293`), a bare `hasPermissionsToUseTool` whose
 ///   `ask` is rejected by `toolExecution.ts:995` (`behavior !== 'allow'`);
 ///   `:4654-4655` states the rule outright — "print.ts never calls
@@ -1777,7 +1779,10 @@ async fn ask_parent_for_agent_permission(
                 // re-evaluate a `plan` agent's row against a `default` leader,
                 // or a scoped agent's row against allow rules `:469-478` had
                 // deliberately dropped.
-                .with_asking_tool_permission_context(Some(agent_permission_context.clone())),
+                .with_asking_tool_permission_context(Some(agent_permission_context.clone()))
+                // The print/SDK leg asks under the subagent's own id and abort
+                // signal (`structuredIO.ts:570-601`).
+                .with_asking_tool_use_context(context),
         )
         .await
 }

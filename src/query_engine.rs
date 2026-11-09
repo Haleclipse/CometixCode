@@ -865,7 +865,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     let started = std::time::Instant::now();
     // CC's engine fields (`QueryEngine.ts:188-189`), fresh for every ask since
     // print builds a new engine per ask (`:1249`).
-    let mut permission_denials = Vec::new();
+    let permission_denials = crate::tool::PermissionDenials::new();
     let mut total_usage = crate::services::api::logging::EMPTY_USAGE;
     // CC `print.ts:2148-2151`: `uniqBy([...currentCommands,
     // ...appState.mcp.commands], 'name')` — the launch's table and the MCP
@@ -1071,6 +1071,30 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             })
         }
         None => crate::tool::SetSdkStatus::default(),
+    };
+    // `QueryEngine.ts:680`: this ask's query runs on the wrapped `canUseTool`,
+    // and so does every subagent it starts.
+    context.permission_denials = permission_denials.clone();
+    // A subagent runs on its parent's `canUseTool` (`runAgent.ts:753`). With
+    // `--permission-prompt-tool stdio` that is `structuredIO.createCanUseTool`
+    // (`print.ts:4273-4275`), so a subagent's ask reaches the SDK as the main
+    // thread's does, under the subagent's own `agent_id` (`structuredIO.ts:601`)
+    // and abort signal.
+    // The main thread's asks still come out as `QueryEvent::PermissionRequest`.
+    context.interactive_permission_sink = match permission_resolver {
+        Some(permission_resolver) => {
+            let permission_resolver = permission_resolver.clone();
+            crate::tool::InteractivePermissionSink::new(move |ask| {
+                let response = permission_resolver(
+                    ask.request,
+                    ask.abort_controller,
+                    ask.agent_id,
+                    ask.app_store,
+                );
+                Box::pin(async move { Some(response.await) })
+            })
+        }
+        None => crate::tool::InteractivePermissionSink::default(),
     };
     context.fast_mode = Some(initial_state.fast_mode);
     // `--max-budget-usd` is `Number(value)` (`main.tsx:1450-1460`).
@@ -1881,39 +1905,37 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 QueryEvent::PermissionContextUpdate(next) => {
                     context.update_permission_context(next);
                 }
+                // The prompt leg of the main thread's `canUseTool`. The query
+                // actor records the answer (`QueryEngine.ts:261-268`).
                 QueryEvent::PermissionRequest(request) => {
-                    if let Some(permission_resolver) = permission_resolver {
-                        let tool_use_id = request.tool_use_id.clone();
-                        let response = permission_resolver(
-                            request.clone(),
-                            context.abort_controller.clone(),
-                            context.agent_id.clone(),
-                            context.app_store.clone(),
-                        )
-                        .await;
-                        if matches!(
-                            response.choice,
-                            crate::types::permissions::PermissionPromptChoice::Deny
-                        ) {
-                            permission_denials.push(permission_denial_value(&request));
+                    let tool_use_id = request.tool_use_id.clone();
+                    let response = match permission_resolver {
+                        Some(permission_resolver) => {
+                            permission_resolver(
+                                request,
+                                context.abort_controller.clone(),
+                                context.agent_id.clone(),
+                                context.app_store.clone(),
+                            )
+                            .await
                         }
-                        let _ = handle
-                            .commands
-                            .send(QueryCommand::PermissionResponse {
-                                tool_use_id,
-                                response,
-                            })
-                            .await;
-                    } else {
-                        permission_denials.push(permission_denial_value(&request));
-                        let _ = handle
-                            .commands
-                            .send(QueryCommand::PermissionDecision {
-                                tool_use_id: request.tool_use_id,
-                                choice: crate::types::permissions::PermissionPromptChoice::Deny,
-                            })
-                            .await;
-                    }
+                        // No prompt tool: `canUseTool` is the bare
+                        // `hasPermissionsToUseTool` (`print.ts:4276-4293`),
+                        // whose ask is the decision. `toolExecution.ts:995-1035`
+                        // turns it into an error tool_result carrying the
+                        // ask's own message, and the query goes on.
+                        None => crate::types::permissions::PermissionPromptResponse::new(
+                            crate::types::permissions::PermissionPromptChoice::Deny,
+                        )
+                        .with_decision_message(request.message),
+                    };
+                    let _ = handle
+                        .commands
+                        .send(QueryCommand::PermissionResponse {
+                            tool_use_id,
+                            response,
+                        })
+                        .await;
                 }
                 // `:771-783`: a tool's progress message joins the history,
                 // recorded inline (the writer drops progress), and goes out
@@ -2303,18 +2325,6 @@ fn is_recordable_query_message(message: &Message) -> bool {
     )
 }
 
-/// Maps to: CC `QueryEngine.ts:261-268`: one `permissionDenials` entry, the
-/// tool named the way SDK consumers know it (`sdkCompatToolName`).
-fn permission_denial_value(
-    request: &crate::types::permissions::PermissionRequest,
-) -> serde_json::Value {
-    serde_json::json!({
-        "tool_name": crate::utils::messages::system_init::sdk_compat_tool_name(&request.tool_name),
-        "tool_use_id": request.tool_use_id,
-        "tool_input": request.input,
-    })
-}
-
 /// Maps to: CC `QueryEngine.ts:274-276` `initialMainLoopModel`:
 /// `userSpecifiedModel ? parseUserSpecifiedModel(userSpecifiedModel) :
 /// getMainLoopModel()`. `userSpecifiedModel` is print's
@@ -2542,7 +2552,7 @@ struct ResultFrame<'a> {
     num_turns: i64,
     stop_reason: Option<&'a str>,
     usage: &'a crate::services::api::logging::NonNullableUsage,
-    permission_denials: &'a [serde_json::Value],
+    permission_denials: &'a crate::tool::PermissionDenials,
     /// `getFastModeState`'s arguments; the state is read as the result is
     /// built.
     fast_mode: (&'a str, bool),
@@ -2622,7 +2632,7 @@ impl ResultFrame<'_> {
         value.insert("modelUsage".into(), model_usage_value());
         value.insert(
             "permission_denials".into(),
-            self.permission_denials.to_vec().into(),
+            self.permission_denials.snapshot().into(),
         );
     }
 }

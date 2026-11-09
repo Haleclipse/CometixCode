@@ -569,6 +569,9 @@ where
         )
     });
     isolated.can_use_tool = can_use_tool;
+    // The fork runs on the caller's `canUseTool`, not on the engine's wrapped
+    // one, so its denials are not the ask's (`QueryEngine.ts:243-270`).
+    isolated.permission_denials = crate::tool::PermissionDenials::default();
     isolated.skip_cache_write = skip_cache_write;
     isolated.max_output_tokens_override = max_output_tokens;
 

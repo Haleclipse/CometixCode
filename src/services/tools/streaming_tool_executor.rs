@@ -305,12 +305,21 @@ impl StreamingToolExecutor {
 
     /// Maps to the continuation half of CC `runToolUse(...)` while the
     /// `StreamingToolExecutor` promise remains alive awaiting `useCanUseTool`.
+    ///
+    /// `response` is what that `canUseTool` resolved to, so a deny is one the
+    /// engine records (`QueryEngine.ts:261-268`). The query actor answers
+    /// every blocked streamed tool through here.
     pub async fn continue_after_permission(
         &mut self,
         permission_request: PermissionRequest,
         response: PermissionPromptResponse,
         mut tool_use_context: ToolUseContext,
     ) -> Vec<MessageUpdate> {
+        if response.choice == PermissionPromptChoice::Deny {
+            tool_use_context
+                .permission_denials
+                .push(&permission_request);
+        }
         self.drain_completed_workers();
         let Some(index) = self
             .tools

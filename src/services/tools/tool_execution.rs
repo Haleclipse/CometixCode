@@ -402,6 +402,13 @@ pub struct RequiredCanUseToolResult {
 /// (`toolHooks.ts:353-354`): a hook allow that carries `updatedInput` for an
 /// interactive tool IS the user interaction (`interactionSatisfied`), so the
 /// duplicate `canUseTool` re-prompt is skipped and only deny/ask rules re-check.
+///
+/// The denials CC's engine records around `canUseTool` (`QueryEngine.ts:243-270`)
+/// are recorded here when `canUseTool` denies without a prompt. Hook decisions
+/// are not recorded, because CC's `resolveHookPermissionDecision`
+/// (`toolHooks.ts:332-433`) never calls `canUseTool` for them: a hook deny, a
+/// hook allow with no rule in the way, and a hook allow that a deny rule
+/// overrides.
 pub async fn apply_required_can_use_tool_after_hooks(
     mut request: PermissionRequest,
     context: &ToolUseContext,
@@ -433,9 +440,15 @@ pub async fn apply_required_can_use_tool_after_hooks(
     let requires_interaction = find_tool_call(&request.tool_name)
         .is_some_and(crate::tool::ToolCall::requires_user_interaction);
     let interaction_satisfied = requires_interaction && hook_supplied_updated_input;
-    let required_callback = context.require_can_use_tool
+    // CC toolHooks.ts:356-365: these hook allows go back through `canUseTool`.
+    let can_use_tool_required = context.require_can_use_tool
         || (hook_allowed && requires_interaction && !interaction_satisfied);
-    if hook_allowed && !required_callback {
+    // A caller-owned `canUseTool` (a fork's, an agent hook's) decides alone.
+    // Without one, `canUseTool` is the session's own, the REPL's or print's
+    // (`useCanUseTool.tsx`, `print.ts:4267-4330`): the permission check below
+    // and the prompt leg behind it, called without a forceDecision.
+    let required_callback = can_use_tool_required && context.can_use_tool.is_some();
+    if hook_allowed && !can_use_tool_required {
         // CC toolHooks.ts:372-405: null/deny finish here; an ask re-enters
         // canUseTool without forceDecision, after the read-only rule check.
         let decision = crate::utils::permissions::permissions::check_rule_based_permissions(
@@ -501,6 +514,7 @@ pub async fn apply_required_can_use_tool_after_hooks(
     } else {
         None
     };
+    // An installed callback with no assistant message to call it with.
     if required_callback && callback_decision.is_none() {
         return Ok(RequiredCanUseToolResult {
             request,
@@ -570,6 +584,11 @@ pub async fn apply_required_can_use_tool_after_hooks(
         };
         request.permission_result = Some(decision);
         pin_user_approved_edit_destination(&mut request);
+        // `QueryEngine.ts:261-268`: `canUseTool` decided without a prompt. An
+        // ask goes on to the prompt leg, which records its own answer.
+        if forced_choice == Some(PermissionPromptChoice::Deny) {
+            context.permission_denials.push(&request);
+        }
         return Ok(RequiredCanUseToolResult {
             request,
             forced_choice,
@@ -625,6 +644,10 @@ pub async fn apply_required_can_use_tool_after_hooks(
         }
     };
     pin_user_approved_edit_destination(&mut request);
+    // `QueryEngine.ts:261-268`, as on the required-callback path above.
+    if forced_choice == Some(PermissionPromptChoice::Deny) {
+        context.permission_denials.push(&request);
+    }
     Ok(RequiredCanUseToolResult {
         request,
         forced_choice,
@@ -9062,13 +9085,18 @@ mod tests {
     /// `permissions.ts:1071-1157` returns null here), so the hook allow
     /// stands (`toolHooks.ts:378-385`).
     ///
-    /// Old shape (gate was `hook_allowed && requires_user_interaction` with no
-    /// `interactionSatisfied` conjunct): the required-callback leg re-invoked
-    /// `canUseTool`, and a plain context with no callback resolved `None` →
-    /// Deny. This is asserted below as the `hook_supplied_updated_input=false`
-    /// leg, which still re-prompts (force_ask) per CC's unsatisfied branch.
+    /// Without `updatedInput` the hook allow does not satisfy the interaction,
+    /// and CC calls `canUseTool` again (`toolHooks.ts:356-365`). A plain
+    /// context has no callback of its own, so that `canUseTool` is the
+    /// session's: the permission check asks and the ask goes on to the prompt
+    /// leg (`force_ask`). This port used to deny there with no message, which
+    /// aborted the turn. The ask's copy is checked end to end in
+    /// `cli::print::tests::a_hook_allow_for_an_interactive_tool_still_asks_like_official`.
     #[tokio::test]
     async fn hook_updated_input_satisfies_interaction_and_skips_duplicate_can_use_tool() {
+        // The unsatisfied leg runs the full permission check, which loads
+        // plugins on the process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let input = serde_json::json!({
             "questions": [{
                 "question": "Proceed?",
@@ -9125,7 +9153,7 @@ mod tests {
 
         // Unsatisfied (allow without updatedInput): CC's
         // `(requiresInteraction && !interactionSatisfied)` branch re-enters
-        // canUseTool; with none present the port denies (fail-closed).
+        // the session's canUseTool, which asks.
         let unsatisfied = apply_required_can_use_tool_after_hooks(
             make_request(),
             &context,
@@ -9135,10 +9163,8 @@ mod tests {
         )
         .await
         .expect("permission check should not abort");
-        assert_eq!(
-            unsatisfied.forced_choice,
-            Some(PermissionPromptChoice::Deny)
-        );
+        assert_eq!(unsatisfied.forced_choice, None);
+        assert!(unsatisfied.force_ask);
     }
 
     #[tokio::test]
@@ -9300,6 +9326,72 @@ mod tests {
         .expect("permission check should not abort");
         assert_eq!(denied.forced_choice, Some(PermissionPromptChoice::Deny));
         assert!(!denied.force_ask);
+    }
+
+    /// CC's engine records what `canUseTool` returns (`QueryEngine.ts:243-270`),
+    /// and `resolveHookPermissionDecision` (`toolHooks.ts:332-433`) does not
+    /// call `canUseTool` for a hook deny, or for a hook allow that a deny rule
+    /// overrides. Neither is recorded. Without a hook, the same deny rule is
+    /// `canUseTool`'s own decision and is recorded. An ask goes on to the
+    /// prompt leg, which records the answer, so it is not recorded here.
+    ///
+    /// A Bash rule, because a file tool's path deny rule stops the call in
+    /// `validateInput`, before any permission check.
+    #[tokio::test]
+    async fn only_can_use_tool_denials_are_recorded_like_official() {
+        let input = serde_json::json!({"command": "cargo build"});
+        let make_request = || {
+            mock_permission_request_with_input(
+                "perm-denial-record",
+                "toolu-denial-record",
+                "Bash",
+                "cargo build",
+                input.clone(),
+                PermissionMode::Default,
+            )
+        };
+        let mut asking = ToolUseContext::default();
+        asking.tools = vec![crate::tools::bash_tool::bash_tool_schema()];
+        asking.permission_denials = crate::tool::PermissionDenials::new();
+        let mut denying = asking.clone();
+        denying.permission_denials = crate::tool::PermissionDenials::new();
+        denying
+            .tool_permission_context
+            .always_deny_rules
+            .insert(
+                crate::types::permissions::PermissionRuleSource::Session,
+                vec![PermissionRuleValue::new("Bash", Some("cargo build".to_string()))],
+            );
+        let resolve = |context: &ToolUseContext, hook_choice| {
+            let context = context.clone();
+            let request = make_request();
+            async move {
+                apply_required_can_use_tool_after_hooks(request, &context, None, hook_choice, false)
+                    .await
+                    .expect("permission check should not abort")
+            }
+        };
+
+        let hook_denied = resolve(&denying, Some(PermissionPromptChoice::Deny)).await;
+        let overridden = resolve(&denying, Some(PermissionPromptChoice::AllowOnce)).await;
+        assert_eq!(hook_denied.forced_choice, Some(PermissionPromptChoice::Deny));
+        assert_eq!(overridden.forced_choice, Some(PermissionPromptChoice::Deny));
+        assert_eq!(denying.permission_denials.snapshot(), Vec::<serde_json::Value>::new());
+
+        let rule_denied = resolve(&denying, None).await;
+        assert_eq!(rule_denied.forced_choice, Some(PermissionPromptChoice::Deny));
+        assert_eq!(
+            denying.permission_denials.snapshot(),
+            [serde_json::json!({
+                "tool_name": "Bash",
+                "tool_use_id": "toolu-denial-record",
+                "tool_input": input,
+            })]
+        );
+
+        let asked = resolve(&asking, None).await;
+        assert!(asked.force_ask);
+        assert_eq!(asking.permission_denials.snapshot(), Vec::<serde_json::Value>::new());
     }
 
     #[tokio::test]
