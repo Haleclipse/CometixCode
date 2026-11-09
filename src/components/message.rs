@@ -353,6 +353,13 @@ fn render_assistant_block(
             )
         }
         .into_any(),
+        // CC `Message.tsx:444-447`: the placeholder shows only in transcript
+        // mode or verbose. The authorized deviation that shows thinking on the
+        // main screen (expanded by default, a collapsed hint when turned off)
+        // is about thinking text, which this block has none of.
+        AssistantContent::RedactedThinking { .. } if !is_transcript_mode && !verbose => {
+            element! { View }.into_any()
+        }
         AssistantContent::RedactedThinking { .. } => element! {
             AssistantRedactedThinkingMessage(add_margin: add_margin)
         }
@@ -614,6 +621,41 @@ mod tests {
             .expect("message frame")
             .to_string()
         })
+    }
+
+    /// CC `Message.tsx:444-447`: a `redacted_thinking` block renders its
+    /// `✻ Thinking…` placeholder only in transcript mode or verbose; on the
+    /// main screen it renders nothing, not even its margin (CC puts margins on
+    /// children so a null row leaves no blank line, `MessageRow.tsx:226-229`).
+    /// Every row in the list renders with `add_margin`, as here.
+    #[test]
+    fn redacted_thinking_shows_only_in_transcript_or_verbose_like_official() {
+        let row = RenderableMessage::assistant_block(
+            "redacted",
+            crate::types::message::AssistantContent::RedactedThinking {
+                data: "opaque".to_string(),
+            },
+        );
+        let render = |verbose: bool, is_transcript_mode: bool| {
+            element! {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    Message(
+                        message: row.clone(),
+                        add_margin: true,
+                        verbose: verbose,
+                        is_transcript_mode: is_transcript_mode,
+                    )
+                }
+            }
+            .render(Some(80))
+        };
+
+        assert_eq!(render(false, false).height(), 0);
+        for (verbose, is_transcript_mode) in [(true, false), (false, true)] {
+            let canvas = render(verbose, is_transcript_mode);
+            assert_eq!(canvas.height(), 2, "the margin line and the placeholder");
+            assert!(canvas.to_string().contains("✻ Thinking…"));
+        }
     }
 
     #[test]
