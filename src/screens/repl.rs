@@ -6571,6 +6571,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         #[cfg(test)]
         let query_probe = active_query_probe.clone();
         let mut active_prompt_shell_command = active_prompt_shell_command;
+        let mut restored_input_for_submit = restored_input;
         let app_store_for_submit = app_store.clone();
         let prompt_submit_for_submit = prompt_submit.clone();
         let channel_permission_callbacks_for_submit = channel_permission_callbacks.clone();
@@ -6712,9 +6713,28 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             crate::utils::message_queue_manager::enqueue(queued);
                         }
                     }
+                    // CC `:345-347`: what was typed while the submit waited is
+                    // cleared — text, cursor, pastes — through the controlled
+                    // input, which leaves the input mode as CC does. The
+                    // history cursor and undo buffer resets (`:348-349`) have
+                    // no REPL-side handle.
+                    let revision = restored_input_for_submit
+                        .read()
+                        .as_ref()
+                        .map_or(1, |update| update.revision.wrapping_add(1));
+                    restored_input_for_submit.set(Some(
+                        crate::components::prompt_input::PromptInputTextUpdate {
+                            revision,
+                            text: String::new(),
+                            mode: None,
+                            pasted_contents: Some(std::collections::BTreeMap::new()),
+                            cursor_offset: Some(0),
+                        },
+                    ));
                     // The processing input stays, as CC's queue branch leaves
-                    // it; whoever holds the guard clears it.
-                    active_prompt_shell_command.set(None);
+                    // it; whoever holds the guard clears it. A running `!`
+                    // command's progress is that holder's too: only its own
+                    // `finally` clears it (`processBashCommand.tsx:203`).
                     return;
                 }
                 // CC `executeUserInput`'s finally (`handlePromptSubmit.ts:
@@ -6745,6 +6765,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // `executeUserInput` (`processUserInput.ts:516-528`); the
                 // command runs on its own thread and this body awaits it.
                 if first_command.mode == "bash" {
+                    // The command's progress (`processBashCommand.tsx:58`),
+                    // until its `finally` (`:202-203`) below.
                     active_prompt_shell_command.set(Some(first_command.value.clone()));
                     #[cfg(test)]
                     tests::PROMPT_SHELL_COMMANDS_STARTED
@@ -7612,7 +7634,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let app_store_for_submit = app_store.clone();
     let mut prompt_input_generation_for_submit = prompt_input_generation;
     let mut restored_input_for_submit = restored_input;
-    let mut active_prompt_shell_for_submit = active_prompt_shell_command;
     let speculation_acceptance_tx_for_submit = speculation_acceptance_tx.clone();
     let commands_for_submit = commands.clone();
     let mut user_input_on_processing_for_submit = user_input_on_processing;
@@ -7714,9 +7735,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             .filter(|command| !command.is_empty())
         {
             // Bash-mode submissions process now (CC `submitsNow` → REPL.tsx:4525).
+            // Nothing shows yet: the command's progress appears once it runs,
+            // after the SessionStart hooks and with the guard reserved
+            // (`processBashCommand.tsx:58`).
             clear_ide_selection_for_submit();
             let command = command.to_string();
-            active_prompt_shell_for_submit.set(Some(command.clone()));
             // CC `handlePromptSubmit.ts:359-366`: the typed input as one
             // queued-command shape for `executeUserInput`.
             let mut bash_command =
@@ -12579,9 +12602,19 @@ mod tests {
         ));
     }
 
+    /// Types `text` without submitting it.
+    fn typed_chars(text: &str) -> Vec<TerminalEvent> {
+        text.chars().map(|ch| key(KeyCode::Char(ch))).collect()
+    }
+
+    /// The prompt-mode input's prompt; bash mode shows `!` instead, and a
+    /// running command's progress row has neither.
+    const PROMPT_MODE_CHAR: char = '❯';
+
     /// CC runs `!` commands through `handlePromptSubmit`, after
     /// `awaitPendingHooks()` (`REPL.tsx:4664-4665`): a command submitted
-    /// while the startup hooks run does not start until they finish.
+    /// while the startup hooks run does not start until they finish, and
+    /// shows no progress meanwhile (`processBashCommand.tsx:58` runs later).
     #[cfg(not(windows))]
     #[test]
     fn a_bash_command_waits_for_the_session_start_hooks_like_official() {
@@ -12593,13 +12626,21 @@ mod tests {
         let (probe, hooks_done, hook_context, mut app, _query_channels) =
             repl_with_pending_startup_hooks();
         let mut hooks_done = Some(hooks_done);
-        let started_before_hooks = futures::executor::block_on(async {
+        let shown_shell = || {
+            probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|snapshot| snapshot.prompt_shell_command.clone())
+        };
+        let (started_before_hooks, shown_before_hooks) = futures::executor::block_on(async {
             let (keys, events) = async_channel::unbounded();
             let mut frames = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(160, 40),
             ));
             let mut stage = 0;
-            let mut started_before_hooks = 0;
+            let mut before_hooks = (0, None);
             while let Some(frame) = frames.next().await {
                 let text = canvas_lines(&frame).join("\n");
                 // The typed command runs itself; it is never queued and then
@@ -12611,39 +12652,41 @@ mod tests {
                 );
                 match stage {
                     0 => {
-                        for event in text_input_events("!echo $((20+3))-bash") {
+                        for event in typed_chars("!echo $((20+3))-bash") {
                             keys.try_send(event).unwrap();
                         }
                         stage = 1;
                     }
-                    // Submitted; one more input event lets the submit's
-                    // handler run before the check.
-                    1 if probe
-                        .snapshot
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.prompt_shell_command.is_some()) =>
-                    {
-                        for ch in "zq".chars() {
-                            keys.try_send(key(KeyCode::Char(ch))).unwrap();
-                        }
+                    // Typed (in bash mode, whose prompt is `!`); the submit
+                    // goes alone, so nothing typed after it lands in the
+                    // input the submit clears.
+                    1 if text.contains("20+3") && !text.contains(PROMPT_MODE_CHAR) => {
+                        keys.try_send(key(KeyCode::Enter)).unwrap();
                         stage = 2;
                     }
-                    2 if text.contains("zq") => {
-                        started_before_hooks = PROMPT_SHELL_COMMANDS_STARTED.load(Ordering::SeqCst);
+                    // Submitted: the input is back in prompt mode. A key
+                    // echoed after it puts the check on a later render.
+                    2 if text.contains(PROMPT_MODE_CHAR) => {
+                        for event in typed_chars("zq") {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 3;
+                    }
+                    3 if text.contains("zq") => {
+                        before_hooks =
+                            (PROMPT_SHELL_COMMANDS_STARTED.load(Ordering::SeqCst), shown_shell());
                         hooks_done
                             .take()
                             .unwrap()
                             .send(vec![hook_context.clone()])
                             .unwrap();
-                        stage = 3;
+                        stage = 4;
                     }
-                    3 if text.contains("23-bash") => break,
+                    4 if text.contains("23-bash") => break,
                     _ => {}
                 }
             }
-            started_before_hooks
+            before_hooks
         });
 
         assert_eq!(
@@ -12654,11 +12697,233 @@ mod tests {
             (0, 1),
             "the command must start only once the hooks finished"
         );
+        assert_eq!(
+            shown_before_hooks, None,
+            "no progress shows while the command waits for the hooks"
+        );
         let snapshot = probe.snapshot.lock().unwrap();
         assert!(opens_with_one_hook_message(
             &snapshot.as_ref().unwrap().model_messages,
             &hook_context
         ));
+    }
+
+    /// What [`run_two_submits_while_hooks_wait`] saw.
+    #[derive(Debug)]
+    struct TwoSubmitsWhileHooksWait {
+        /// The `!` progress while both submits waited for the hooks.
+        progress_while_waiting: Option<String>,
+        /// The commands queued once the hooks finished.
+        queued: Vec<(String, String)>,
+        /// Whether what was typed during the wait was still in the input
+        /// after the second submit was queued.
+        typed_while_waiting_kept: bool,
+        /// The `!` progress after the second submit was queued.
+        progress_behind_queued: Option<String>,
+        /// The `!` progress once everything had run.
+        progress_after: Option<String>,
+        /// Queries started while the first command still ran, and by the end.
+        queries_while_running: usize,
+        queries_after: usize,
+        /// `!` commands started by the end.
+        commands_started: usize,
+    }
+
+    /// Submits `!echo $((40+2))-held` (its worker held) and then `second`
+    /// while the startup hooks run, types a little during the wait, then
+    /// lets the hooks finish and, once `second` is queued, the worker.
+    /// `second_waits` is the frame check that `second` was submitted;
+    /// `finished` the one that everything after the worker has run.
+    fn run_two_submits_while_hooks_wait(
+        second: &str,
+        second_waits: impl Fn(&ReplActiveQueryProbe, &str) -> bool,
+        finished: impl Fn(&ReplActiveQueryProbe, &str) -> bool,
+    ) -> TwoSubmitsWhileHooksWait {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        crate::utils::message_queue_manager::clear_command_queue();
+        PROMPT_SHELL_COMMANDS_STARTED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        *BASH_WORKER_GATE.lock().unwrap() = Some(gate_rx);
+        let mut gate_tx = Some(gate_tx);
+        let (probe, hooks_done, hook_context, mut app, _query_channels) =
+            repl_with_pending_startup_hooks();
+        let mut hooks_done = Some(hooks_done);
+        let shown_shell = || {
+            probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|snapshot| snapshot.prompt_shell_command.clone())
+        };
+        let queries = || probe.started_queries.lock().unwrap().len();
+        let mut seen = TwoSubmitsWhileHooksWait {
+            progress_while_waiting: None,
+            queued: Vec::new(),
+            typed_while_waiting_kept: false,
+            progress_behind_queued: None,
+            progress_after: None,
+            queries_while_running: 0,
+            queries_after: 0,
+            commands_started: 0,
+        };
+        futures::executor::block_on(async {
+            let (keys, events) = async_channel::unbounded();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(160, 40),
+            ));
+            let mut stage = 0;
+            while let Some(frame) = frames.next().await {
+                let text = canvas_lines(&frame).join("\n");
+                match stage {
+                    0 => {
+                        for event in typed_chars("!echo $((40+2))-held") {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 1;
+                    }
+                    1 if text.contains("40+2") && !text.contains(PROMPT_MODE_CHAR) => {
+                        keys.try_send(key(KeyCode::Enter)).unwrap();
+                        stage = 2;
+                    }
+                    2 if text.contains(PROMPT_MODE_CHAR) => {
+                        for event in typed_chars(second) {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 3;
+                    }
+                    3 if text.contains(&second[second.len() - 4..]) => {
+                        keys.try_send(key(KeyCode::Enter)).unwrap();
+                        stage = 4;
+                    }
+                    // Both wait for the hooks; a key echoed after the second
+                    // submit puts the check on a later render.
+                    4 if second_waits(&probe, &text) => {
+                        for event in typed_chars("781") {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 5;
+                    }
+                    5 if text.contains("781") => {
+                        seen.progress_while_waiting = shown_shell();
+                        hooks_done
+                            .take()
+                            .unwrap()
+                            .send(vec![hook_context.clone()])
+                            .unwrap();
+                        stage = 6;
+                    }
+                    6 if crate::utils::message_queue_manager::get_command_queue_length() == 1 => {
+                        seen.queued = crate::utils::message_queue_manager::get_command_queue()
+                            .into_iter()
+                            .map(|command| (command.mode, command.value))
+                            .collect();
+                        for event in typed_chars("782") {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 7;
+                    }
+                    7 if text.contains("782") => {
+                        seen.typed_while_waiting_kept = text.contains("781");
+                        seen.progress_behind_queued = shown_shell();
+                        seen.queries_while_running = queries();
+                        gate_tx.take().unwrap().send(()).unwrap();
+                        stage = 8;
+                    }
+                    8 if finished(&probe, &text) => {
+                        for event in typed_chars("783") {
+                            keys.try_send(event).unwrap();
+                        }
+                        stage = 9;
+                    }
+                    9 if text.contains("783") => {
+                        seen.progress_after = shown_shell();
+                        seen.queries_after = queries();
+                        seen.commands_started =
+                            PROMPT_SHELL_COMMANDS_STARTED.load(std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let snapshot = probe.snapshot.lock().unwrap();
+        assert!(opens_with_one_hook_message(
+            &snapshot.as_ref().unwrap().model_messages,
+            &hook_context
+        ));
+        seen
+    }
+
+    /// A `!` command and a prompt both submitted while the startup hooks
+    /// run resume in order: the command reserves the guard and runs, the
+    /// prompt finds it taken and is queued (`handlePromptSubmit.ts:313`),
+    /// which clears what was typed meanwhile (`:345-349`) and leaves the
+    /// command's progress alone. Only the command's own `finally` clears it
+    /// (`processBashCommand.tsx:202-203`).
+    #[cfg(not(windows))]
+    #[test]
+    fn a_prompt_queued_behind_a_running_bash_command_keeps_its_progress_like_official() {
+        // The prompt shows as the input being processed (`REPL.tsx:
+        // 4529-4544`) while it waits.
+        // Done once the command's output is in and the prompt's turn began.
+        let seen = run_two_submits_while_hooks_wait(
+            "queued prompt",
+            |probe, _| probe_input_processing(probe).as_deref() == Some("queued prompt"),
+            |probe, text| {
+                text.contains("42-held") && !probe.started_queries.lock().unwrap().is_empty()
+            },
+        );
+        assert_eq!(seen.progress_while_waiting, None, "{seen:?}");
+        assert_eq!(
+            seen.queued,
+            [("prompt".to_string(), "queued prompt".to_string())]
+        );
+        assert!(!seen.typed_while_waiting_kept, "{seen:?}");
+        assert_eq!(
+            seen.progress_behind_queued.as_deref(),
+            Some("echo $((40+2))-held"),
+            "the queued prompt must not clear the running command's progress"
+        );
+        assert_eq!(
+            (seen.queries_while_running, seen.queries_after),
+            (0, 1),
+            "the prompt runs once the command's output is in"
+        );
+        assert_eq!(seen.progress_after, None, "the command's end clears its progress");
+        assert_eq!(seen.commands_started, 1);
+    }
+
+    /// The same with a second `!` command: it is queued in bash mode, the
+    /// first one's progress stays until that one ends, and the second shows
+    /// and clears its own once dequeued.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_bash_command_queued_behind_a_running_one_keeps_its_progress_like_official() {
+        // Bash mode shows nothing while it waits; the input is back in
+        // prompt mode once it is submitted.
+        let seen = run_two_submits_while_hooks_wait(
+            "!echo $((40+3))-next",
+            |_, text| !text.contains("40+3") && text.contains(PROMPT_MODE_CHAR),
+            |_, text| text.contains("43-next"),
+        );
+        assert_eq!(seen.progress_while_waiting, None, "{seen:?}");
+        assert_eq!(
+            seen.queued,
+            [("bash".to_string(), "echo $((40+3))-next".to_string())]
+        );
+        assert!(!seen.typed_while_waiting_kept, "{seen:?}");
+        assert_eq!(
+            seen.progress_behind_queued.as_deref(),
+            Some("echo $((40+2))-held"),
+            "the queued command must not take over the running one's progress"
+        );
+        // The second ran as a command of its own, and cleared its progress.
+        assert_eq!(seen.commands_started, 2, "{seen:?}");
+        assert_eq!(seen.progress_after, None, "{seen:?}");
+        assert_eq!(seen.queries_after, 0, "{seen:?}");
     }
 
     /// CC `onSubmit` shows a submit as the input being processed only when it
@@ -19829,7 +20094,7 @@ mod tests {
     /// Returns the frames and the inputs of the queries started.
     async fn run_gated_bash_then_prompt(
         release: impl FnOnce(std::sync::mpsc::Sender<()>),
-    ) -> (Vec<String>, Vec<String>, Vec<Message>) {
+    ) -> (Vec<String>, Vec<String>, Vec<Message>, bool) {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _guard = env_lock().lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
@@ -19938,7 +20203,7 @@ mod tests {
             .as_ref()
             .map(|snapshot| snapshot.model_messages.clone())
             .unwrap_or_default();
-        (rendered, started(), model_messages)
+        (rendered, started(), model_messages, shell_running())
     }
 
     /// CC `executeUserInput` awaits `processBashCommand` (`processUserInput.ts:
@@ -19947,8 +20212,9 @@ mod tests {
     /// command's output is in.
     #[tokio::test]
     async fn bash_command_holds_the_guard_until_its_output_like_official() {
-        let (_rendered, started, model_messages) =
+        let (_rendered, started, model_messages, shell_still_running) =
             run_gated_bash_then_prompt(|gate| gate.send(()).unwrap()).await;
+        assert!(!shell_still_running, "the command's end clears its progress");
         assert_eq!(started, ["after bash"]);
         let output_at = model_messages
             .iter()
@@ -19975,7 +20241,10 @@ mod tests {
     /// queued behind it still runs.
     #[tokio::test]
     async fn bash_worker_that_dies_still_releases_the_guard_like_official() {
-        let (_rendered, started, model_messages) = run_gated_bash_then_prompt(drop).await;
+        let (_rendered, started, model_messages, shell_still_running) =
+            run_gated_bash_then_prompt(drop).await;
+        // The finally clears the progress after a dead worker too.
+        assert!(!shell_still_running, "the command's end clears its progress");
         assert_eq!(started, ["after bash"]);
         assert!(
             !model_messages
