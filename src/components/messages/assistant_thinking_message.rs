@@ -37,14 +37,20 @@ pub fn AssistantThinkingMessage(
     hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
+    // CC `:30-32`: a block with no thinking text (a signature alone) renders
+    // nothing.
+    if props.content.is_empty() {
+        return element! { View }.into_any();
+    }
     // Single-source rule (user-authorized L2, v3 2026-08-01): `expand_by_default`
     // REPLACES CC's `verbose` disjunct (`isTranscriptMode || verbose`,
     // AssistantThinkingMessage.tsx:38) — verbose is deliberately excluded;
     // transcript mode stays. Both AUTHORIZED deviations: this single-source
     // replacement, and the visibility gate — CC renders thinking as null when
     // neither verbose nor transcript (Message.tsx:449-451) while Cometix always
-    // mounts this leaf and shows the collapsed hint (no Cometix visibility gate
-    // reads verbose for thinking blocks; verified message.rs/messages_list.rs).
+    // mounts this leaf and shows the collapsed hint for a block with text (no
+    // Cometix visibility gate reads verbose for thinking blocks; verified
+    // message.rs/messages_list.rs).
     // `expanded` is the dormant per-message seam (see props doc).
     let should_show_full = props.expanded || props.is_transcript_mode || props.expand_by_default;
 
@@ -111,6 +117,25 @@ mod tests {
         assert!(rendered.contains("∴ Thinking"));
         assert!(rendered.contains("ctrl+o to expand") || rendered.contains("to expand"));
         assert!(!rendered.contains("hidden reasoning"));
+    }
+
+    /// CC `:30-32`: no thinking text, nothing rendered, expanded or not.
+    #[test]
+    fn a_thinking_block_without_text_renders_nothing_like_official() {
+        for expand_by_default in [false, true] {
+            let canvas = element! {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    AssistantThinkingMessage(
+                        content: String::new(),
+                        add_margin: true,
+                        expand_by_default: expand_by_default,
+                    )
+                }
+            }
+            .render(None);
+            // No row at all, not even a blank one.
+            assert_eq!(canvas.height(), 0, "{canvas}");
+        }
     }
 
     #[test]

@@ -3660,10 +3660,11 @@ mod tests {
         Text(String),
         /// A streamed reply of these content blocks, each a `text` block
         /// (`{"type":"text","text":…}`), a `tool_use` block (`{"type":
-        /// "tool_use","id":…,"name":…,"input":…}`) or a block that comes
-        /// whole at its `content_block_start` with no delta after (such as
-        /// `compaction`); a `thinking` block sent so would start empty and
-        /// stay so. It stops with `tool_use` when it has one.
+        /// "tool_use","id":…,"name":…,"input":…}`), a `thinking` block
+        /// (`{"type":"thinking","thinking":…,"signature":…}`, streamed in
+        /// deltas) or a block that comes whole at its `content_block_start`
+        /// with no delta after (such as `compaction`). It stops with
+        /// `tool_use` when it has one.
         Blocks(Vec<serde_json::Value>),
         /// [`Self::Blocks`] stopping with this `stop_reason`.
         Stopped(Vec<serde_json::Value>, &'static str),
@@ -3704,6 +3705,15 @@ mod tests {
             } else if block["type"] == "text" {
                 events.push(serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}));
                 events.push(serde_json::json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":block["text"]}}));
+            } else if block["type"] == "thinking" {
+                // As the API streams it: empty at the start, the text (when
+                // there is any) in deltas, then the signature.
+                events.push(serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":"","signature":""}}));
+                if block["thinking"].as_str().is_some_and(|text| !text.is_empty()) {
+                    events.push(serde_json::json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":block["thinking"]}}));
+                }
+                let signature = block["signature"].as_str().unwrap_or_default();
+                events.push(serde_json::json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":signature}}));
             } else {
                 events.push(serde_json::json!({"type":"content_block_start","index":index,"content_block":block}));
             }
@@ -5240,6 +5250,120 @@ mod tests {
             "API Error: The model has reached its context window limit.",
             "{emitted:#?}"
         );
+    }
+
+    /// CC `claude.ts:2171-2211` yields every stopped block: a thinking block
+    /// that streamed a signature and no text is an assistant of its own,
+    /// and the next request carries it back with that signature, ahead of
+    /// the text of its response.
+    #[test]
+    fn a_thinking_block_with_only_a_signature_is_kept_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("signature-only-thinking");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if last_user_text(request) == "next" {
+                ApiReply::Text("Next answer.".to_string())
+            } else {
+                ApiReply::Blocks(vec![
+                    serde_json::json!({"type": "thinking", "thinking": "", "signature": "sig_only"}),
+                    serde_json::json!({"type": "text", "text": "answer"}),
+                ])
+            }
+        });
+        let (mut engine, emitted) = collecting_engine(CliConfig::default());
+        let first = runtime.block_on(engine.submit_message("hello".to_string(), None));
+        let next = runtime.block_on(engine.submit_message("next".to_string(), None));
+        server.abort();
+        first.expect("the first turn");
+        next.expect("the next turn");
+
+        let emitted = emitted.lock().unwrap();
+        assert!(
+            emitted.iter().any(|value| value["type"] == "assistant"
+                && value["message"]["content"]
+                    == serde_json::json!([{"type": "thinking", "thinking": "", "signature": "sig_only"}])),
+            "{emitted:#?}"
+        );
+        let next_request = requests.lock().unwrap().last().cloned().unwrap();
+        let answered = next_request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .unwrap_or_else(|| panic!("{next_request:#}"));
+        assert_eq!(
+            answered["content"][0],
+            serde_json::json!({"type": "thinking", "thinking": "", "signature": "sig_only"}),
+            "{next_request:#}"
+        );
+        assert_eq!(answered["content"][1]["text"], "answer", "{next_request:#}");
+    }
+
+    /// The same block ahead of a tool call goes back with it in the tool
+    /// result's round; a response of that block alone still succeeds, with
+    /// an empty result (`queryHelpers.ts:56-68` counts a final thinking
+    /// block as an answer).
+    #[test]
+    fn a_signature_only_thinking_block_goes_back_with_its_tool_call_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("signature-only-thinking-tool");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::fs::write(fixture.original.join("README.md"), "manifest\n").unwrap();
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let thinking =
+            serde_json::json!({"type": "thinking", "thinking": "", "signature": "sig_tool"});
+
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let reply_thinking = thinking.clone();
+        let emitted = run_scripted_ask(CliConfig::default(), move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if request.to_string().contains("tool_result") {
+                ApiReply::Text("Read it.".to_string())
+            } else {
+                ApiReply::Blocks(vec![
+                    reply_thinking.clone(),
+                    serde_json::json!({
+                        "type": "tool_use",
+                        "id": "toolu_read_sig",
+                        "name": "Read",
+                        "input": {"file_path": "README.md"}
+                    }),
+                ])
+            }
+        });
+        let result = emitted.last().unwrap();
+        assert_eq!(result["result"], "Read it.", "{emitted:#?}");
+        let tool_round = requests.lock().unwrap().last().cloned().unwrap();
+        let called = tool_round["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .unwrap_or_else(|| panic!("{tool_round:#}"));
+        assert_eq!(called["content"][0], thinking, "{tool_round:#}");
+        assert_eq!(called["content"][1]["id"], "toolu_read_sig", "{tool_round:#}");
+
+        let alone = run_scripted_ask(CliConfig::default(), move |_| {
+            ApiReply::Blocks(vec![thinking.clone()])
+        });
+        let result = alone.last().unwrap();
+        assert_eq!(result["subtype"], "success", "{alone:#?}");
+        assert_eq!(result["result"], "", "{result:#}");
     }
 
     /// A beta block with no Rust assistant content (`compaction`) no longer

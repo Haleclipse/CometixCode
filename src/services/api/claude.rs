@@ -3036,10 +3036,12 @@ impl ActiveClaudeStreamBlock {
     fn into_item(self) -> Option<ClaudeStreamItem> {
         match self {
             Self::Text(text) => Some(ClaudeStreamItem::Text(text)),
+            // CC yields every stopped block (`claude.ts:2171-2211`): a thinking
+            // block with a signature and no text goes back to the API too.
             Self::Thinking {
                 thinking,
                 signature,
-            } if !thinking.is_empty() => Some(ClaudeStreamItem::Thinking {
+            } => Some(ClaudeStreamItem::Thinking {
                 text: thinking,
                 signature,
             }),
@@ -11058,6 +11060,47 @@ mod tests {
         )));
         assert!(matches!(&raw, ActiveClaudeStreamBlock::Raw(value) if value["file_id"] == "file_1"));
         assert!(raw.into_item().is_none());
+    }
+
+    /// CC `claude.ts:2171-2211`: a stopped thinking block is yielded with
+    /// whatever it holds — a signature and no text included.
+    #[test]
+    fn a_thinking_block_with_only_a_signature_is_yielded_like_official() {
+        let mut block = ActiveClaudeStreamBlock::started(
+            serde_json::from_value(serde_json::json!(
+                {"type": "thinking", "thinking": "", "signature": ""}
+            ))
+            .unwrap(),
+        );
+        block.push_delta(
+            serde_json::from_value(serde_json::json!(
+                {"type": "signature_delta", "signature": "sig_only"}
+            ))
+            .unwrap(),
+        );
+        assert!(matches!(
+            block.into_item(),
+            Some(ClaudeStreamItem::Thinking { text, signature })
+                if text.is_empty() && signature == "sig_only"
+        ));
+        // The fallback's whole block too.
+        let response = serde_json::json!({
+            "id": "msg_sig",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-fallback",
+            "content": [{ "type": "thinking", "thinking": "", "signature": "sig_only" }],
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        });
+        let assistant =
+            sdk_message_response_to_assistant_message(response, &[], None, None).unwrap();
+        assert!(matches!(
+            &assistant.content[0],
+            crate::types::message::AssistantContent::Thinking { text, signature }
+                if text.is_empty() && signature == "sig_only"
+        ));
     }
 
     #[test]

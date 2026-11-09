@@ -7007,6 +7007,51 @@ mod tests {
         ));
     }
 
+    /// A thinking block with a signature and no text (CC yields it,
+    /// `claude.ts:2171-2211`) is written as it is and read back the same by
+    /// both transcript readers: an empty `thinking` does not fall through
+    /// to `text`.
+    #[test]
+    fn a_signature_only_thinking_block_round_trips_through_the_transcript() {
+        let thinking = crate::types::message::AssistantContent::Thinking {
+            text: String::new(),
+            signature: "sig_only".to_string(),
+        };
+        let message =
+            crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
+                uuid: "assistant-signature-only".to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![
+                    thinking.clone(),
+                    crate::types::message::AssistantContent::MessageIdentity(
+                        crate::types::message::AssistantMessageIdentity::new(
+                            None,
+                            Some("msg-signature-only".to_string()),
+                        ),
+                    ),
+                ],
+                model: Some("claude-test".to_string()),
+                stop_reason: None,
+                usage: None,
+            });
+        let (entry, _) = typed_message_entry(&message).unwrap();
+        assert_eq!(
+            entry["message"]["content"],
+            serde_json::json!([{"type": "thinking", "thinking": "", "signature": "sig_only"}])
+        );
+
+        assert_eq!(
+            transcript_assistant_content_blocks(&entry["message"]["content"]),
+            vec![thinking.clone()]
+        );
+        let restored = crate::utils::conversation::into_typed_messages(vec![entry]);
+        assert!(matches!(
+            restored.as_slice(),
+            [crate::types::message::Message::Assistant(assistant)]
+                if assistant.content.first() == Some(&thinking)
+        ));
+    }
+
     fn temp_jsonl_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("cometix-{label}-{}.jsonl", Uuid::new_v4()))
     }
