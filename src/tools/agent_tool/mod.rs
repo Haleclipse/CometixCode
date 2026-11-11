@@ -4518,6 +4518,60 @@ mod tests {
         assert_eq!(crate::bootstrap::state::get_cwd_state(), fixture.project);
     }
 
+    /// Maps to: CC `runAgent.ts:700-707` `getAppState: agentGetAppState` — an
+    /// agent's tools run on the agent's own read of the session's state, its
+    /// `permissionMode` laid over the session's (`:421-434`), and the
+    /// session's state never holds the agent's mode.
+    ///
+    /// The run used to put the mode on the context's copy only. With the
+    /// session's state in a store, as it is in every real session, the
+    /// agent's query read the store and its tools ran in the SESSION's mode.
+    #[tokio::test]
+    async fn a_sync_agents_tools_run_in_the_agents_permission_mode_and_the_session_keeps_its_own()
+    {
+        use crate::tool::ToolCall;
+        use crate::types::permissions::PermissionMode;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // The sync branch, with no foreground registration racing it.
+        let _no_background = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+        let fixture = AgentCwdFixture::start(false).await;
+        let request = fixture.agent_request(serde_json::json!({}));
+
+        // The parent the other runs use, with its state in a store, and the
+        // `general-purpose` definition given a mode of its own.
+        let seed = fixture.context();
+        let mut planner =
+            crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent();
+        planner.permission_mode = Some(PermissionMode::Plan);
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.set_tool_permission_context(seed.tool_permission_context.clone());
+        state.mcp = std::sync::Arc::new(seed.mcp_state.clone());
+        state.agent_definitions = context_with_agent_definitions(vec![planner])
+            .agent_definitions
+            .clone();
+        let store = crate::state::store::AppStore::new(state, None);
+        let context = seed.with_app_store(store.clone());
+        assert_eq!(context.tool_permission_context.mode, PermissionMode::Default);
+
+        let result = AgentTool
+            .call(&request.input, &request, &context, None, None, None)
+            .await;
+
+        match &result.data {
+            crate::tool::ToolOutput::Agent(output) if output.status == "completed" => {}
+            crate::tool::ToolOutput::Agent(output) => panic!("unexpected status {}", output.status),
+            crate::tool::ToolOutput::Composed { content, .. } => panic!("agent failed: {content}"),
+            _ => panic!("unexpected AgentTool output"),
+        }
+        let calls = fixture.probe_calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].permission_mode, PermissionMode::Plan);
+        assert_eq!(
+            store.tool_permission_context().mode,
+            PermissionMode::Default
+        );
+    }
+
     /// A rootless deny rule through the real agent pipeline. CC checks a
     /// subagent's Bash inside `runWithCwdOverride` (`AgentTool.tsx:913-917`),
     /// so `cat config/secrets/key.pem` resolves against the agent's directory

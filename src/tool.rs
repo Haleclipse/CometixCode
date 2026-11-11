@@ -221,6 +221,8 @@ impl PartialEq for AppStoreRef {
     }
 }
 
+impl Eq for AppStoreRef {}
+
 impl std::fmt::Debug for AppStoreRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(if self.store.is_some() {

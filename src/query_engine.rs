@@ -1611,9 +1611,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     };
     let mut acknowledged = replay_acks.is_empty();
     let mut context = base.tool_use_context;
-    // The engine's own `getAppState` (`QueryEngine.ts:335-395`), kept apart
-    // from whatever the running query does to its context.
+    // The engine's own `getAppState` and this ask's model and effort
+    // (`QueryEngine.ts:335-395`), kept apart from whatever the running query
+    // does to its context.
     let engine_app_store = context.app_store.clone();
+    let engine_main_loop_model = context.main_loop_model.clone();
+    let engine_effort_value = context.effort_value.clone();
     // Maps to CC `QueryEngine.ts:641-654`: every selectable user message from
     // the input is snapshotted under its own id. SDK checkpointing is opt-in
     // through `file_history_enabled()` and only runs for persisted sessions.
@@ -1909,11 +1912,16 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 }
                 QueryEvent::ToolContextUpdate(next) => {
                     context = next.as_ref().clone();
-                    // The query's context can hold a `getAppState` one of its
-                    // tools wrapped for the rest of that query
-                    // (`SkillTool.ts:779-799`). What the engine reads between
-                    // asks (`get_context_usage`) goes through its own.
+                    // The query's context can hold what one of its tools
+                    // changed for the rest of that query: a wrapped
+                    // `getAppState`, a model, an effort (`SkillTool.ts:775-838`).
+                    // What the engine reads between asks (`get_context_usage`,
+                    // `print.ts:2961-2975`: `getMainLoopModel()`,
+                    // `getAppState()`) is its own.
                     context.app_store = engine_app_store.clone();
+                    context.main_loop_model = engine_main_loop_model.clone();
+                    context.effort_value = engine_effort_value.clone();
+                    context.sync_permission_context_from_app_state();
                 }
                 // The prompt leg of the main thread's `canUseTool`. The query
                 // actor records the answer (`QueryEngine.ts:261-268`).

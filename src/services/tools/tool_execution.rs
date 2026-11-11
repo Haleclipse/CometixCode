@@ -10167,6 +10167,9 @@ pub(crate) struct CwdProbeRow {
     /// The agent cwd registry's entry for the tool context's `agent_id` at
     /// that moment (`utils::cwd::registered_agent_cwd`).
     pub(crate) registered: Option<std::path::PathBuf>,
+    /// The permission mode the tool's context carries at that moment — what
+    /// its own permission checks and hooks read.
+    pub(crate) permission_mode: crate::types::permissions::PermissionMode,
 }
 
 #[cfg(test)]
@@ -10196,6 +10199,7 @@ fn record_cwd_probe(
             .agent_id
             .as_deref()
             .and_then(crate::utils::cwd::registered_agent_cwd),
+        permission_mode: context.tool_permission_context.mode,
     };
     CWD_PROBE_SEEN
         .lock()

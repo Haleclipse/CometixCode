@@ -3451,12 +3451,10 @@ fn claim_permission_answer(
 /// `toolUseContext.getAppState()`, and that is deliberate.** For a teammate's
 /// row CC's `getAppState` is `agentGetAppState` (`runAgent.ts:416-497`), a
 /// closure that re-reads the parent store on EVERY call and re-applies the
-/// transform; this port's carrier for the asker's context is a per-run SNAPSHOT
-/// (`ToolUseConfirm::asking_tool_permission_context`, the deviation already
-/// booked at `interactive_handler.rs#recheck_permission`). Substituting the
-/// snapshot here would not be closer to CC — it would drop every leader-side
-/// grant made after the row was raised, which CC's live read never does. What
-/// the live leader context differs from CC's live TRANSFORMED context in is
+/// transform. The row carries that closure
+/// (`ToolUseConfirm::asking_app_store`), and a recheck reads it; a WRITE must
+/// not start from it. What the live leader context differs from CC's live
+/// TRANSFORMED context in is
 /// exactly the four fields `agentGetAppState` rewrites: `mode` (`:421-434`),
 /// `shouldAvoidPermissionPrompts` (`:440-451`),
 /// `awaitAutomatedChecksBeforeDialog` (`:458-463`) and `alwaysAllowRules` when

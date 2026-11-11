@@ -130,14 +130,12 @@ pub fn create_subagent_context(
     child.abort_controller = abort_controller;
     child.app_store.writable = share_set_app_state;
     child.app_store.avoid_permission_prompts_overlay = avoid_prompts;
-    // Same CC line (`forkedAgent.ts:362-374`), on the object the permission
-    // engine actually reads. CC's wrapper is `getAppState`, and everything
-    // downstream of `hasPermissionsToUseTool` reads
-    // `context.getAppState().toolPermissionContext`; this port passes
-    // `ToolUseContext.tool_permission_context` into the gate instead, so the
-    // overlay above only covers `get_app_state()` callers. CC only ever raises
-    // the flag (`if (state...shouldAvoidPermissionPrompts) return state`), never
-    // clears it, so this is `|=`.
+    // Same CC line (`forkedAgent.ts:362-374`), on the context's permission
+    // copy. The copy is brought up to the wrapped read wherever a store is
+    // attached (`ToolUseContext::sync_permission_context_from_app_state`); a
+    // parent with no store has only the copy, and that is what this covers.
+    // CC only ever raises the flag (`if (state...shouldAvoidPermissionPrompts)
+    // return state`), never clears it, so this is `|=`.
     //
     // Assigned on the child's copy only: CC's wrapper is a read-side
     // projection over the parent's state (`return { ...state, ... }`) which the

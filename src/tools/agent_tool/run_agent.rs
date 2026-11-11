@@ -596,6 +596,85 @@ fn agent_permission_context_for_run(
     context
 }
 
+/// Maps to: CC `runAgent.ts:416-497` `agentGetAppState` — the
+/// `toolPermissionContext` half: the mode override (`:421-434`) and the
+/// `allowedTools` rule map (`:469-479`), which are
+/// [`agent_permission_context_for_run`], and the two prompt flags between
+/// them.
+fn agent_tool_permission_context(
+    parent: &crate::tool::ToolPermissionContext,
+    agent_permission_mode: Option<PermissionMode>,
+    allowed_tools: Option<&[String]>,
+    should_avoid_prompts: bool,
+    is_async: bool,
+) -> crate::tool::ToolPermissionContext {
+    let mut context =
+        agent_permission_context_for_run(parent, agent_permission_mode, allowed_tools);
+    // `:446-451` — what makes `hasPermissionsToUseTool` turn a would-be dialog
+    // into a deny (`utils/permissions/permissions.ts:932-952`). CC only ever
+    // sets the flag, so a foreground agent nested in a background one keeps
+    // the parent's `true`.
+    if should_avoid_prompts {
+        context.should_avoid_permission_prompts = true;
+    }
+    // `:458-463` — a background agent that can still show prompts waits for
+    // the automated checks before the dialog opens.
+    if is_async && !should_avoid_prompts {
+        context.await_automated_checks_before_dialog = true;
+    }
+    context
+}
+
+/// Maps to: CC `runAgent.ts:416-497` `agentGetAppState`.
+///
+/// A wrapper over the parent's `getAppState`, computed on every read: the
+/// agent sees the parent's state as it is at that moment, with the agent's
+/// own permission mode, prompt flags, scoped allow rules and effort laid over
+/// it. Nothing it adds exists outside the read.
+fn agent_get_app_state(
+    parent: crate::tool::AppStoreRef,
+    agent_permission_mode: Option<PermissionMode>,
+    allowed_tools: Option<Vec<String>>,
+    should_avoid_prompts: bool,
+    is_async: bool,
+    agent_effort: Option<crate::utils::effort::EffortValue>,
+) -> crate::tool::GetAppStateCallback {
+    // An agent with no mode, no tool scope and neither prompt flag leaves the
+    // permission context alone on every read; that is the common foreground
+    // agent, and CC's read for it allocates nothing (`:487-492`).
+    let overlays_permission_context = agent_permission_mode.is_some()
+        || allowed_tools.is_some()
+        || should_avoid_prompts
+        || is_async;
+    crate::tool::GetAppStateCallback::new(move || {
+        let state = parent.get_app_state()?;
+        let tool_permission_context = overlays_permission_context
+            .then(|| {
+                agent_tool_permission_context(
+                    &state.tool_permission_context,
+                    agent_permission_mode,
+                    allowed_tools.as_deref(),
+                    should_avoid_prompts,
+                    is_async,
+                )
+            })
+            .filter(|overlaid| *overlaid != *state.tool_permission_context);
+        // `:481-485` — `agentDefinition.effort !== undefined ?
+        // agentDefinition.effort : state.effortValue`.
+        let effort_value = agent_effort.clone().or_else(|| state.effort_value.clone());
+        // `:487-492` — nothing changed, so the parent's own object.
+        if tool_permission_context.is_none() && effort_value == state.effort_value {
+            return Some(state);
+        }
+        let mut next = (*state).clone();
+        if let Some(tool_permission_context) = tool_permission_context {
+            next.tool_permission_context = std::sync::Arc::new(tool_permission_context);
+        }
+        next.effort_value = effort_value;
+        Some(std::sync::Arc::new(next))
+    })
+}
+
 /// Maps to: CC `runAgent.ts#filterIncompleteToolCalls(...)`.
 pub fn filter_incomplete_tool_calls(messages: &[Message]) -> Vec<Message> {
     let tool_use_ids_with_results = messages
@@ -813,12 +892,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         resolved_system_context.remove("gitStatus");
     }
 
-    let mut permission_context = agent_permission_context_for_run(
-        &input.context.tool_permission_context,
-        input.agent_definition.permission_mode,
-        input.allowed_tools,
-    );
-
     // Maps to CC `runAgent.ts:275` — `isAsync` is the caller's explicit flag,
     // never derived from background bookkeeping fields.
     let is_async = input.is_async;
@@ -827,21 +900,17 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         input.agent_definition.permission_mode,
         is_async,
     );
-    // Maps to: CC `runAgent.ts:446-451` — `agentGetAppState` stamps
-    // `shouldAvoidPermissionPrompts: true` onto the permission context the
-    // agent's tools are evaluated against, which is what makes
-    // `hasPermissionsToUseTool` turn a would-be dialog into a deny
-    // (`utils/permissions/permissions.ts:932-952`). CC only ever sets the flag,
-    // never clears it, so a nested foreground agent inside a background one
-    // keeps the parent's true (the context is cloned from the parent at
-    // `agent_permission_context_for_run`).
-    permission_context.should_avoid_permission_prompts =
-        permission_context.should_avoid_permission_prompts || should_avoid_permission_prompts;
-    // Maps to: CC `runAgent.ts:458-463` — a background agent that can still
-    // show prompts waits for the automated checks before the dialog opens.
-    if is_async && !should_avoid_permission_prompts {
-        permission_context.await_automated_checks_before_dialog = true;
-    }
+    // What `agentGetAppState` yields over the parent's permission context as
+    // it is now. The agent itself reads through the wrapper installed below;
+    // this value is for a parent with no `getAppState` at all, whose agent
+    // has only the context's copy.
+    let permission_context = agent_tool_permission_context(
+        &input.context.tool_permission_context,
+        input.agent_definition.permission_mode,
+        input.allowed_tools,
+        should_avoid_permission_prompts,
+        is_async,
+    );
     // Maps to CC `runAgent.ts:292-296` `availableTools` — the caller-computed
     // pool when provided. `None` runs the same workerTools computation CC's
     // AgentTool.tsx performs at 838-845 (`assembleToolPool` under a pool
@@ -1068,11 +1137,29 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                 .agent_definition
                 .critical_system_reminder_experimental
                 .clone(),
-            avoid_permission_prompts_overlay: Some(should_avoid_permission_prompts),
+            // Maps to CC `runAgent.ts:706` `getAppState: agentGetAppState`,
+            // over whatever the parent reads through — its store, or a
+            // wrapper a caller put on it (`SkillTool.ts:223-234`). A parent
+            // with neither has no `getAppState` to wrap.
+            get_app_state: input.context.app_store.is_some().then(|| {
+                agent_get_app_state(
+                    input.context.app_store.clone(),
+                    input.agent_definition.permission_mode,
+                    input.allowed_tools.map(<[String]>::to_vec),
+                    should_avoid_permission_prompts,
+                    is_async,
+                    input.agent_definition.effort.clone(),
+                )
+            }),
+            avoid_permission_prompts_overlay: (!input.context.app_store.is_some())
+                .then_some(should_avoid_permission_prompts),
             ..Default::default()
         },
     );
-    agent_tool_use_context.tool_permission_context = permission_context.clone();
+    // The context's permission copy follows the agent's own read.
+    if !agent_tool_use_context.sync_permission_context_from_app_state() {
+        agent_tool_use_context.tool_permission_context = permission_context.clone();
+    }
     agent_tool_use_context.resume_restore_stores = input.context.resume_restore_stores.clone();
     agent_tool_use_context.content_replacement_state = agent_content_replacement_state.clone();
     agent_tool_use_context.critical_system_reminder_experimental = input
@@ -1308,10 +1395,22 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                 // (`create_subagent_context` is `parent.clone()`, and the sink
                 // is `Option<Arc<dyn Fn>>`), so the dialog still raises on the
                 // parent terminal.
+                //
+                // The agent's permission context as its `getAppState` reads
+                // it now: whether it may prompt at all
+                // (`permissions.ts:932-952`), and the value the row records
+                // for an asker with no store. The row itself carries the
+                // agent's `getAppState` (`interactiveHandler.ts:97`
+                // `toolUseContext: ctx.toolUseContext`), which is what a
+                // recheck reads.
+                let asking_permission_context = agent_tool_use_context
+                    .get_app_state()
+                    .map(|state| (*state.tool_permission_context).clone())
+                    .unwrap_or_else(|| permission_context.clone());
                 let response = resolve_agent_permission_request(
                     &request,
                     &agent_tool_use_context,
-                    &permission_context,
+                    &asking_permission_context,
                 )
                 .await;
                 let _ = handle
@@ -1771,17 +1870,19 @@ async fn ask_parent_for_agent_permission(
             crate::tool::InteractivePermissionAsk::new(request)
                 .with_worker_badge(worker_badge)
                 // Maps to: CC `interactiveHandler.ts:97` / `inProcessRunner.ts:230`
-                // `toolUseContext` on the queued row — for an agent that is the
-                // context `agentGetAppState` produces (`runAgent.ts:416-497`),
-                // which is this run's `permission_context`
-                // (`agent_tool_use_context.tool_permission_context`), NOT the
-                // parent's. Without it the leader's recheck sweep would
-                // re-evaluate a `plan` agent's row against a `default` leader,
-                // or a scoped agent's row against allow rules `:469-478` had
-                // deliberately dropped.
+                // `toolUseContext` on the queued row — for an agent, the
+                // context whose `getAppState` is `agentGetAppState`
+                // (`runAgent.ts:416-497`), NOT the parent's. Without it the
+                // leader's recheck sweep would re-evaluate a `plan` agent's
+                // row against a `default` leader, or a scoped agent's row
+                // against allow rules `:469-478` had deliberately dropped.
+                //
+                // `with_asking_tool_use_context` hands over the agent's
+                // `getAppState` handles, which a recheck reads live; the value
+                // below is what it falls back to for an asker with no store.
                 .with_asking_tool_permission_context(Some(agent_permission_context.clone()))
-                // The print/SDK leg asks under the subagent's own id and abort
-                // signal (`structuredIO.ts:570-601`).
+                // The print/SDK leg also asks under the subagent's own id and
+                // abort signal (`structuredIO.ts:570-601`).
                 .with_asking_tool_use_context(context),
         )
         .await
@@ -3874,6 +3975,146 @@ mod tests {
                 Some("git status".to_string())
             )]
         );
+    }
+
+    /// Maps to: CC `runAgent.ts:416-497` — `agentGetAppState` is a function
+    /// over the parent's `getAppState`, so every read is the parent's state as
+    /// it is then with the agent's overlay on top, and the parent's state
+    /// never holds any of it.
+    ///
+    /// The run used to compute the overlay once into the context's copy. With
+    /// a store attached the query loop read the store instead, so an agent's
+    /// `permissionMode`, its `allowedTools` scope and
+    /// `awaitAutomatedChecksBeforeDialog` were not in effect at all.
+    #[test]
+    fn agent_get_app_state_lays_the_agents_overlay_over_every_read_of_the_parent() {
+        use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
+
+        let mut initial = crate::state::app_state_store::AppState::default();
+        let mut parent_permission = crate::tool::ToolPermissionContext::default();
+        parent_permission.always_allow_rules.insert(
+            PermissionRuleSource::UserSettings,
+            vec![PermissionRuleValue::new("Edit", None)],
+        );
+        parent_permission.always_allow_rules.insert(
+            PermissionRuleSource::CliArg,
+            vec![PermissionRuleValue::new("Read", None)],
+        );
+        initial.set_tool_permission_context(parent_permission.clone());
+        initial.effort_value = Some(crate::utils::effort::EffortValue::Named("high".into()));
+        let store = crate::state::store::AppStore::new(initial, None);
+        let parent = ToolUseContext::default().with_app_store(store.clone());
+
+        // A background agent that can show prompts, with a mode, a tool scope
+        // and an effort of its own.
+        let get_app_state = agent_get_app_state(
+            parent.app_store.clone(),
+            Some(PermissionMode::Plan),
+            Some(vec!["Bash(git status)".to_string()]),
+            false,
+            true,
+            Some(crate::utils::effort::EffortValue::Named("low".into())),
+        );
+        let child = crate::utils::forked_agent::create_subagent_context(
+            &parent,
+            crate::utils::forked_agent::SubagentContextOverrides {
+                get_app_state: Some(get_app_state),
+                ..Default::default()
+            },
+        );
+
+        let read = child.get_app_state().expect("the parent has a store");
+        let permission = &read.tool_permission_context;
+        assert_eq!(permission.mode, PermissionMode::Plan);
+        assert!(!permission.should_avoid_permission_prompts);
+        assert!(permission.await_automated_checks_before_dialog);
+        assert_eq!(permission.always_allow_rules.len(), 2);
+        assert_eq!(
+            permission.always_allow_rules[&PermissionRuleSource::CliArg],
+            vec![PermissionRuleValue::new("Read", None)]
+        );
+        assert_eq!(
+            permission.always_allow_rules[&PermissionRuleSource::Session],
+            vec![PermissionRuleValue::new(
+                "Bash",
+                Some("git status".to_string())
+            )]
+        );
+        assert_eq!(
+            read.effort_value,
+            Some(crate::utils::effort::EffortValue::Named("low".into()))
+        );
+        // None of it is in the parent's state.
+        assert_eq!(store.tool_permission_context(), parent_permission);
+        assert_eq!(
+            store.get().effort_value,
+            Some(crate::utils::effort::EffortValue::Named("high".into()))
+        );
+
+        // The parent moves to acceptEdits and gains a CLI rule: the next read
+        // has the parent's mode (`:421-434` — acceptEdits takes precedence)
+        // and the new rule, still under the agent's scope.
+        store.replace_with(|state| {
+            let mut permission = (*state.tool_permission_context).clone();
+            permission.mode = PermissionMode::AcceptEdits;
+            permission
+                .always_allow_rules
+                .get_mut(&PermissionRuleSource::CliArg)
+                .unwrap()
+                .push(PermissionRuleValue::new("Glob", None));
+            state.set_tool_permission_context(permission);
+        });
+        let read = child.get_app_state().unwrap();
+        assert_eq!(
+            read.tool_permission_context.mode,
+            PermissionMode::AcceptEdits
+        );
+        assert_eq!(
+            read.tool_permission_context.always_allow_rules[&PermissionRuleSource::CliArg],
+            vec![
+                PermissionRuleValue::new("Read", None),
+                PermissionRuleValue::new("Glob", None)
+            ]
+        );
+        assert!(
+            !read
+                .tool_permission_context
+                .always_allow_rules
+                .contains_key(&PermissionRuleSource::UserSettings)
+        );
+    }
+
+    /// CC `runAgent.ts:436-451` and `:487-492`: an async agent's read carries
+    /// `shouldAvoidPermissionPrompts`; an agent that changes nothing gets the
+    /// parent's own state object back.
+    #[test]
+    fn agent_get_app_state_marks_async_agents_and_passes_an_unchanged_state_through() {
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let parent = ToolUseContext::default().with_app_store(store.clone());
+
+        let background =
+            agent_get_app_state(parent.app_store.clone(), None, None, true, true, None);
+        let read = background.0.as_ref().unwrap()().unwrap();
+        assert!(
+            read.tool_permission_context
+                .should_avoid_permission_prompts
+        );
+        // Avoiding prompts and waiting for automated checks exclude each other
+        // (`:458` `isAsync && !shouldAvoidPrompts`).
+        assert!(!read.tool_permission_context.await_automated_checks_before_dialog);
+        assert!(
+            !store
+                .tool_permission_context()
+                .should_avoid_permission_prompts
+        );
+
+        let foreground =
+            agent_get_app_state(parent.app_store.clone(), None, None, false, false, None);
+        let read = foreground.0.as_ref().unwrap()().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&read, &store.get()));
     }
 
     #[test]

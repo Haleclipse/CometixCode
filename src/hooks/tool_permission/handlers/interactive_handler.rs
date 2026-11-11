@@ -122,7 +122,9 @@ pub fn create_repl_interactive_permission_sink(
                     // the caller that is parked on the promise, so
                     // `recheckPermission` re-evaluates against THAT context.
                     ask.asking_tool_permission_context,
-                );
+                )
+                // The same row field's live half: the asker's `getAppState`.
+                .with_asking_app_store(ask.app_store);
                 // Maps to: CC `inProcessRunner.ts:229-232` — the in-process
                 // teammate's queue entry carries `workerBadge` so the leader
                 // dialog shows who is asking.
@@ -238,17 +240,15 @@ pub fn create_repl_interactive_permission_sink(
 ///   (`the_scripted_runtimes_rows_carry_no_resolver`), which no sweep can
 ///   settle and which is never withdrawn either — withdrawing without resolving
 ///   would strand the caller, strictly worse than a prompt the user answers.
-/// - **An agent row's carried context is a SNAPSHOT where CC's is a live
-///   closure.** `agentGetAppState` re-reads the parent store and re-applies the
+/// - **An agent row is re-evaluated against the agent's live read.**
+///   `agentGetAppState` re-reads the parent store and re-applies the
 ///   transform on every call, so CC's recheck for an agent row sees a leader
-///   grant made after the agent started. This port computes the agent context
-///   once, at run start (`run_agent.rs:749-849`), and hands that same value to
-///   the child query — so re-evaluating the row against it reproduces exactly
-///   what the ASKING query itself would now decide, which is the property the
-///   sweep needs. The cost is the conservative direction only: a leader's "don't
-///   ask again" does not auto-approve an in-flight agent row. Closing it means
-///   making the agent's whole permission context live, which is a different
-///   (and larger) divergence than this one.
+///   grant made after the row was raised. The row carries the asker's
+///   `getAppState` handles (`ToolUseConfirm::asking_app_store`,
+///   `run_agent.rs#agent_get_app_state`), and that is what is read here — the
+///   same read the asking query itself makes for its next tool use. A row
+///   whose asker has no store to read falls back to the value recorded when
+///   it was raised (`asking_tool_permission_context`).
 /// - Rows relayed to an out-of-process worker's leader
 ///   (`mailbox_response_target`) carry no context: the asker is in another
 ///   process. They also carry no `responder`, so they never reach the
@@ -278,9 +278,16 @@ pub async fn recheck_permission(
     // off it (`permissions.ts:1167,1171,1184`). A row that recorded its asker's
     // context is re-evaluated against that; a row with none was raised by the
     // REPL for its own query, whose context IS the live one.
-    let asking_context = entry
-        .asking_tool_permission_context
+    let asking_state = entry
+        .asking_app_store
+        .store
+        .is_some()
+        .then(|| entry.asking_app_store.get_app_state())
+        .flatten();
+    let asking_context = asking_state
         .as_ref()
+        .map(|state| state.tool_permission_context.as_ref())
+        .or(entry.asking_tool_permission_context.as_ref())
         .unwrap_or_else(|| state.tool_permission_context.as_ref());
     let fresh = crate::utils::permissions::permissions::has_permissions_to_use_tool_async(
         crate::utils::permissions::permissions::HasPermissionsToUseToolParams {
@@ -910,6 +917,75 @@ mod tests {
             Some(agent_context),
         );
         leader.setter.push_to_queue(entry.clone());
+
+        assert!(recheck_permission(&entry, &store, Some(leader.setter.clone())).await);
+        assert_eq!(
+            response_rx.try_recv().expect("resolved").choice,
+            PermissionPromptChoice::AllowOnce
+        );
+        assert!(leader.queue.lock().unwrap().is_empty());
+    }
+
+    /// Maps to: CC `interactiveHandler.ts:204-212` calling
+    /// `ctx.toolUseContext.getAppState()` at EACH recheck. For an agent's row
+    /// that is `agentGetAppState` (`runAgent.ts:416-497`), a function over the
+    /// leader's state: what the leader's state holds now, under the agent's
+    /// overlay.
+    ///
+    /// The agent here is scoped by `allowedTools`, so its read keeps only the
+    /// leader's `cliArg` allow rules (`:469-479`). The leader allows all Bash
+    /// through a session rule, which the agent's read drops, so the row asks.
+    /// Then the leader's state gains a `cliArg` rule; the agent's read has it,
+    /// and the next recheck resolves the row.
+    ///
+    /// OLD SHAPE: the row carried only the value read when it was raised. It
+    /// kept asking, while the agent's own next call of the same tool — which
+    /// reads the store — was allowed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recheck_reads_the_asking_agents_state_as_it_is_now() {
+        use crate::types::permissions::PermissionRuleSource;
+
+        let store = leader_store_allowing_bash();
+        let mut asker = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        asker.wrap_get_app_state(|state| {
+            let mut permission = (*state.tool_permission_context).clone();
+            let cli_rules = permission
+                .always_allow_rules
+                .get(&PermissionRuleSource::CliArg)
+                .cloned()
+                .unwrap_or_default();
+            permission.always_allow_rules = std::collections::HashMap::from([
+                (PermissionRuleSource::CliArg, cli_rules),
+                (PermissionRuleSource::Session, Vec::new()),
+            ]);
+            state.tool_permission_context = std::sync::Arc::new(permission);
+        });
+        let raised_with = (*asker.get_app_state().unwrap().tool_permission_context).clone();
+
+        let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
+        let (response_tx, response_rx) = async_channel::bounded(1);
+        let entry = tool_use_confirm_for_request(
+            asking_bash_request("toolu_agent_live"),
+            crate::types::permissions::PermissionPromptResponder::new(response_tx),
+            Some(raised_with),
+        )
+        .with_asking_app_store(asker.app_store.clone());
+        leader.setter.push_to_queue(entry.clone());
+
+        assert!(
+            !recheck_permission(&entry, &store, Some(leader.setter.clone())).await,
+            "the leader's session rule is not in the agent's read"
+        );
+        assert!(response_rx.try_recv().is_err());
+
+        store.replace_with(|state| {
+            let mut permission = (*state.tool_permission_context).clone();
+            permission.always_allow_rules.insert(
+                PermissionRuleSource::CliArg,
+                vec![PermissionRuleValue::new("Bash", None)],
+            );
+            state.set_tool_permission_context(permission);
+        });
 
         assert!(recheck_permission(&entry, &store, Some(leader.setter.clone())).await);
         assert_eq!(
