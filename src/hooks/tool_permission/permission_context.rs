@@ -69,6 +69,36 @@ pub fn update_queue_item(
     }
 }
 
+/// The context half of CC `persistPermissions`
+/// (`PermissionContext.ts:142-145`): `setToolPermissionContext(
+/// applyPermissionUpdates(appState.toolPermissionContext, updates))`.
+///
+/// CC's two statements run back to back on its one thread, so the value it
+/// reads is the value it replaces. Here the query that asked runs on another
+/// thread and can write the same context (a hook's `updatedPermissions`, a
+/// tool's `setAppState`), so the read and the write are one store updater: the
+/// updates land on whatever the context is at that moment.
+///
+/// The queued-permission recheck follows, as it does after every permission
+/// context change (`state/store.rs` `set_tool_permission_context`, CC
+/// `REPL.tsx:3114-3126`).
+pub fn apply_permission_updates_to_store(
+    app_store: &crate::state::store::AppStore,
+    updates: &[PermissionUpdate],
+) {
+    if updates.is_empty() {
+        return;
+    }
+    app_store.replace_with(|state| {
+        let next = crate::utils::permissions::permission_update::apply_permission_updates(
+            &state.tool_permission_context,
+            updates,
+        );
+        state.set_tool_permission_context(next);
+    });
+    crate::utils::swarm::leader_permission_bridge::recheck_queued_permissions(app_store);
+}
+
 /// Maps to CC `PermissionContext.ts#createPermissionContext(...).persistPermissions`.
 /// Persist editable destinations before projecting every update into the live
 /// permission context. CC ignores ordinary settings-writer failures, so those
@@ -82,11 +112,7 @@ pub fn persist_permissions(
         return Ok(false);
     }
     crate::utils::permissions::permission_update::persist_permission_updates(updates)?;
-    let next = crate::utils::permissions::permission_update::apply_permission_updates(
-        &app_store.tool_permission_context(),
-        updates,
-    );
-    app_store.set_tool_permission_context(next);
+    apply_permission_updates_to_store(app_store, updates);
     Ok(updates.iter().any(|update| {
         let destination = match update {
             PermissionUpdate::SetMode { destination, .. }

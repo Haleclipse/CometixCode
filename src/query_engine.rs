@@ -989,10 +989,15 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             .as_ref()
             .map(|_| crate::tool::SharedOrderedTriggerSet::fresh());
         carried.structured_output = None;
+        // CC `QueryEngine.ts:335-395` hands every ask the engine's own
+        // `getAppState`. The previous ask's context may hold a wrapped one: a
+        // skill's `contextModifier` (`SkillTool.ts:779-799`) lasts for the
+        // query that ran it, not for the session.
+        carried.app_store = context.app_store.clone();
         // CC reads `getAppState().toolPermissionContext` on every ask
         // (`QueryEngine.ts:273`): a mode set between asks (`set_permission_mode`
-        // writes the store) applies. The context's own writes go through to
-        // the store (`update_permission_context`), so none is lost.
+        // writes the store) applies. Whatever the previous ask changed was
+        // written to the store as well, so none is lost.
         carried.tool_permission_context = permission.clone();
         // CC `print.ts:2004` calls `buildAllTools(appState)` on EVERY `ask()`,
         // so a carried-over context gets the pool rebuilt from the current
@@ -1606,6 +1611,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     };
     let mut acknowledged = replay_acks.is_empty();
     let mut context = base.tool_use_context;
+    // The engine's own `getAppState` (`QueryEngine.ts:335-395`), kept apart
+    // from whatever the running query does to its context.
+    let engine_app_store = context.app_store.clone();
     // Maps to CC `QueryEngine.ts:641-654`: every selectable user message from
     // the input is snapshotted under its own id. SDK checkpointing is opt-in
     // through `file_history_enabled()` and only runs for persisted sessions.
@@ -1901,9 +1909,11 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 }
                 QueryEvent::ToolContextUpdate(next) => {
                     context = next.as_ref().clone();
-                }
-                QueryEvent::PermissionContextUpdate(next) => {
-                    context.update_permission_context(next);
+                    // The query's context can hold a `getAppState` one of its
+                    // tools wrapped for the rest of that query
+                    // (`SkillTool.ts:779-799`). What the engine reads between
+                    // asks (`get_context_usage`) goes through its own.
+                    context.app_store = engine_app_store.clone();
                 }
                 // The prompt leg of the main thread's `canUseTool`. The query
                 // actor records the answer (`QueryEngine.ts:261-268`).
@@ -3653,7 +3663,9 @@ mod tests {
 
     /// CC print builds the tool-use context afresh on every ask from the
     /// current app state (QueryEngine.ts:335-395): a carried context must not
-    /// keep the previous ask's effort, fast mode or commands.
+    /// keep the previous ask's effort, fast mode or commands — nor its
+    /// `getAppState`, which a skill of that ask may have wrapped to allow its
+    /// own tools (`SkillTool.ts:779-799`).
     #[tokio::test]
     async fn a_carried_context_takes_this_asks_app_state_like_official() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
@@ -3665,6 +3677,24 @@ mod tests {
         let mut stale = crate::tool::ToolUseContext::default().with_app_store(store.clone());
         stale.effort_value = None;
         stale.fast_mode = Some(false);
+        stale.wrap_get_app_state(|state| {
+            let mut permission = (*state.tool_permission_context).clone();
+            permission.always_allow_rules.insert(
+                crate::types::permissions::PermissionRuleSource::Command,
+                vec![crate::types::permissions::PermissionRuleValue::new(
+                    "Write", None,
+                )],
+            );
+            state.tool_permission_context = std::sync::Arc::new(permission);
+        });
+        assert!(
+            stale
+                .get_app_state()
+                .unwrap()
+                .tool_permission_context
+                .always_allow_rules
+                .contains_key(&crate::types::permissions::PermissionRuleSource::Command)
+        );
         let mut engine = QueryEngine::new(QueryEngineConfig {
             cli_config: CliConfig::default(),
             schema: None,
@@ -3692,6 +3722,19 @@ mod tests {
             )
         );
         assert!(!context.commands.is_empty());
+        let rules = context
+            .get_app_state()
+            .unwrap()
+            .tool_permission_context
+            .always_allow_rules
+            .clone();
+        assert!(
+            rules
+                .values()
+                .flatten()
+                .all(|rule| rule.tool_name != "Write"),
+            "{rules:?}"
+        );
     }
 
     fn read_state_entry(

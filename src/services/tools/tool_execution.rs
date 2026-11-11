@@ -27,11 +27,11 @@ use crate::types::message::{
 };
 use crate::types::message::{RenderableMessage, RenderableMessageKind, ToolResultStatus};
 use crate::types::permissions::{
-    PermissionDecision, PermissionMode, PermissionPromptChoice, PermissionPromptResponse,
-    PermissionRequest, PermissionRuleValue, PermissionUpdate, PromptDecision, ToolUseConfirm,
+    PermissionDecision, PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
+    PermissionRuleValue, PermissionUpdate, PromptDecision, ToolUseConfirm,
 };
 use crate::utils::permissions::permissions::{
-    apply_prompt_response, has_in_memory_allow_rule, mock_permission_request_with_input,
+    decision_for_response, has_in_memory_allow_rule, mock_permission_request_with_input,
 };
 
 /// Minimum total hook duration (ms) to show inline timing summary.
@@ -53,9 +53,11 @@ pub struct ToolContextModifier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolContextModifierOperation {
     MarkComplete,
-    /// Commutative permission-rule merge for concurrent batches: hook-issued
-    /// `updatedPermissions` must survive out-of-order sibling completion
-    /// instead of being lost when a later worker's snapshot context wins.
+    /// Hook-issued `updatedPermissions`, for the contexts of a concurrent
+    /// batch other than the worker's own: the worker that ran the hook applied
+    /// them through the store, and a sibling context follows
+    /// ([`follow_permission_decision_updates`]) instead of being left on what
+    /// it read before.
     ApplyPermissionUpdates(Vec<crate::types::permissions::PermissionUpdate>),
     /// Maps to: CC `tools/SkillTool/SkillTool.ts:775-839` — the only
     /// `ToolResult.contextModifier` producer in the tree.
@@ -99,17 +101,41 @@ impl ToolContextModifier {
                 context.mark_complete(&self.tool_use_id);
             }
             ToolContextModifierOperation::ApplyPermissionUpdates(updates) => {
-                let next = crate::utils::permissions::permission_update::apply_permission_updates(
-                    &context.tool_permission_context,
-                    updates,
-                );
-                context.update_permission_context(next);
+                follow_permission_decision_updates(&mut context, updates);
             }
             ToolContextModifierOperation::Skill(skill) => {
                 skill.modify_context(&mut context);
             }
         }
         context
+    }
+}
+
+/// Permission updates that their producer has already applied, as a context
+/// that did not produce them sees them.
+///
+/// CC's `checkPermissionsAndCallTool` applies none. Whoever resolved
+/// `canUseTool` ran the write — `persistPermissions`
+/// (`hooks/toolPermission/PermissionContext.ts:139-146`) for a dialog or a
+/// PermissionRequest hook, `PermissionPromptToolResultSchema.ts:98-105` for the
+/// SDK prompt tool — and the tool reads `getAppState()` afterwards. With a
+/// store handle the same holds here: the dialog's owner
+/// (`screens/repl.rs` `on_permission_response`), the SDK normalizer
+/// (`cli/structured_io.rs`) and the hook tails have written the store, so the
+/// context re-reads it and applies nothing a second time.
+///
+/// A context with no store handle has only its own copy, and nobody else can
+/// have written it, so the updates are applied there.
+fn follow_permission_decision_updates(
+    context: &mut ToolUseContext,
+    updates: &[crate::types::permissions::PermissionUpdate],
+) {
+    if !context.sync_permission_context_from_app_state() {
+        context.tool_permission_context =
+            crate::utils::permissions::permission_update::apply_permission_updates(
+                &context.tool_permission_context,
+                updates,
+            );
     }
 }
 
@@ -152,8 +178,12 @@ pub struct PreToolUsePrepareResult {
     /// variables in CC `checkPermissionsAndCallTool(...)`.
     pub prevent_continuation: bool,
     pub stop_reason: Option<String>,
-    /// Maps to CC `PermissionContext.handleHookAllow(...)` applying
-    /// `updatedPermissions` to the in-session ToolPermissionContext.
+    /// A PermissionRequest hook allow's `updatedPermissions` (CC
+    /// `PermissionContext.ts:319-335` `handleHookAllow`), already persisted
+    /// to disk by the function that built this result. The caller that ran
+    /// the hook applies them to the live context
+    /// (`ToolUseContext::apply_permission_updates`). A PreToolUse result
+    /// carries none.
     pub permission_updates: Vec<PermissionUpdate>,
     /// Maps to CC `hookPermissionResult.updatedInput !== undefined` on a hook
     /// ALLOW decision (`toolHooks.ts:520-527` attaches `updatedInput` to the
@@ -190,7 +220,7 @@ pub struct ToolExecutionResult {
     /// tool has executed and after `ToolResult.newMessages`.
     pub continuation_messages: Vec<Message>,
     pub new_context: ToolUseContext,
-    /// The APPLIED dialog choice (`apply_prompt_response` /
+    /// The APPLIED dialog choice (`decision_for_response` /
     /// `decision_for_choice`), not CC's `PermissionDecision` — that union now
     /// travels the `CanUseToolCallback` pipe (#156). This transport keeps the
     /// choice + updates the queue owner applied; see
@@ -389,7 +419,6 @@ pub struct RequiredCanUseToolResult {
     pub request: PermissionRequest,
     pub forced_choice: Option<PermissionPromptChoice>,
     pub force_ask: bool,
-    pub permission_updates: Vec<crate::types::permissions::PermissionUpdate>,
 }
 
 /// Maps to CC `resolveHookPermissionDecision(...)`: PreToolUse hooks run first,
@@ -422,7 +451,6 @@ pub async fn apply_required_can_use_tool_after_hooks(
             request,
             forced_choice: Some(PermissionPromptChoice::Deny),
             force_ask: false,
-            permission_updates: Vec::new(),
         });
     };
     if hook_choice == Some(PermissionPromptChoice::Deny) {
@@ -430,7 +458,6 @@ pub async fn apply_required_can_use_tool_after_hooks(
             request,
             forced_choice: hook_choice,
             force_ask: false,
-            permission_updates: Vec::new(),
         });
     }
     let hook_allowed = matches!(
@@ -464,7 +491,6 @@ pub async fn apply_required_can_use_tool_after_hooks(
                     request,
                     forced_choice: hook_choice,
                     force_ask: false,
-                    permission_updates: Vec::new(),
                 });
             }
             Some(decision @ PermissionDecision::Deny { .. }) => {
@@ -482,7 +508,6 @@ pub async fn apply_required_can_use_tool_after_hooks(
                     request,
                     forced_choice: Some(PermissionPromptChoice::Deny),
                     force_ask: false,
-                    permission_updates: Vec::new(),
                 });
             }
             Some(PermissionDecision::Ask { .. }) => {}
@@ -520,7 +545,6 @@ pub async fn apply_required_can_use_tool_after_hooks(
             request,
             forced_choice: Some(PermissionPromptChoice::Deny),
             force_ask: false,
-            permission_updates: Vec::new(),
         });
     }
     if let Some(decision) = callback_decision.as_ref() {
@@ -593,7 +617,6 @@ pub async fn apply_required_can_use_tool_after_hooks(
             request,
             forced_choice,
             force_ask,
-            permission_updates: Vec::new(),
         });
     }
     let tool_use = ToolUsePermissionRequest {
@@ -652,7 +675,6 @@ pub async fn apply_required_can_use_tool_after_hooks(
         request,
         forced_choice,
         force_ask,
-        permission_updates: Vec::new(),
     })
 }
 
@@ -3199,11 +3221,7 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     }
 
     let choice = effective_response.choice;
-    let (next_permission_context, permission_decision) = apply_prompt_response(
-        &context.tool_permission_context,
-        &effective_request,
-        &effective_response,
-    );
+    let permission_decision = decision_for_response(&effective_request, &effective_response);
     // CC `toolExecution.ts:979-993`, at its own position: after the permission
     // decision is final and before the `behavior !== 'allow'` branch, so the
     // row precedes both the deny result (`:1064`) and the allow one (`:1456`).
@@ -3219,13 +3237,12 @@ pub async fn check_permissions_and_call_tool_with_response_async(
         );
     }
     let mut new_context = context.clone();
-    new_context.update_permission_context(next_permission_context);
+    follow_permission_decision_updates(&mut new_context, &permission_decision.updates);
     // Maps to CC `toolExecution.ts:1207-1213`: `tool.call(input,
     // {...toolUseContext, toolUseId: toolUseID, userModified})` — the per-call
     // context carries the executing tool_use block's id alongside userModified.
     new_context.user_modified = Some(user_modified);
     new_context.tool_use_id = Some(effective_request.tool_use_id.clone());
-    apply_tool_context_effects_after_execution(&mut new_context, &effective_request, choice);
 
     let execution_result = LocalToolExecutor
         .check_permissions_and_call_tool(
@@ -3236,6 +3253,11 @@ pub async fn check_permissions_and_call_tool_with_response_async(
             None,
         )
         .await;
+    // CC's PostToolUse and PostToolUseFailure hooks read
+    // `toolUseContext.getAppState().toolPermissionContext.mode` when they run
+    // (`toolHooks.ts:52-53`, `:209-210`), which is after the tool's own
+    // `setAppState` (`EnterPlanModeTool.ts:88-94`).
+    new_context.sync_permission_context_from_app_state();
     let message = execution_result.message;
     let mut new_messages = execution_result.new_messages;
     let _hook_tool_response = execution_result.hook_tool_response.clone();
@@ -3321,14 +3343,20 @@ pub async fn check_permissions_and_call_tool_with_response_async(
 /// It runs AFTER PostToolUse hooks so the hook payload still observes the
 /// unmodified context, matching CC — where the modifier only lands once the
 /// orchestration loop consumes the yielded update.
+///
+/// The permission copy is brought up to the live read last. A tool changes the
+/// permission context through `setAppState` (`EnterPlanModeTool.ts:88-94`,
+/// `ExitPlanModeV2Tool.ts`), and a modifier may have wrapped `getAppState`
+/// (`SkillTool.ts:779-799`); either way the next tool use has to see it, as
+/// CC's does by calling `getAppState()` again.
 fn apply_tool_context_modifier(
     new_context: &mut ToolUseContext,
     context_modifier: Option<&ToolContextModifier>,
 ) {
-    let Some(modifier) = context_modifier else {
-        return;
-    };
-    *new_context = modifier.modify_context(new_context.clone());
+    if let Some(modifier) = context_modifier {
+        *new_context = modifier.modify_context(new_context.clone());
+    }
+    new_context.sync_permission_context_from_app_state();
 }
 
 pub async fn check_permissions_and_call_tool_with_config(
@@ -3463,11 +3491,7 @@ async fn check_permissions_and_call_tool_with_config_inner(
         response.permission_updates.clear();
     }
     let effective_choice = response.choice;
-    let (next_permission_context, permission_decision) = apply_prompt_response(
-        &context.tool_permission_context,
-        &effective_request,
-        &response,
-    );
+    let permission_decision = decision_for_response(&effective_request, &response);
     // CC `toolExecution.ts:979-993`, at its own position: after the permission
     // decision is final and before the `behavior !== 'allow'` branch, so the
     // row precedes both the deny result (`:1064`) and the allow one (`:1456`).
@@ -3483,16 +3507,11 @@ async fn check_permissions_and_call_tool_with_config_inner(
         );
     }
     let mut new_context = context.clone();
-    new_context.update_permission_context(next_permission_context);
+    follow_permission_decision_updates(&mut new_context, &permission_decision.updates);
     // Maps to CC `toolExecution.ts:1207-1213`: the per-call context carries
     // `toolUseId` alongside `userModified` (same spread in CC).
     new_context.user_modified = Some(user_modified);
     new_context.tool_use_id = Some(effective_request.tool_use_id.clone());
-    apply_tool_context_effects_after_execution(
-        &mut new_context,
-        &effective_request,
-        effective_choice,
-    );
 
     let execution_result = LocalToolExecutor
         .check_permissions_and_call_tool(
@@ -3503,6 +3522,11 @@ async fn check_permissions_and_call_tool_with_config_inner(
             None,
         )
         .await;
+    // CC's PostToolUse and PostToolUseFailure hooks read
+    // `toolUseContext.getAppState().toolPermissionContext.mode` when they run
+    // (`toolHooks.ts:52-53`, `:209-210`), which is after the tool's own
+    // `setAppState` (`EnterPlanModeTool.ts:88-94`).
+    new_context.sync_permission_context_from_app_state();
     let message = execution_result.message;
     let mut new_messages = execution_result.new_messages;
     let hook_tool_response = execution_result.hook_tool_response.clone();
@@ -3708,28 +3732,6 @@ fn permission_denied_hook_is_applicable(
             ..
         }) if classifier == "auto-mode"
     )
-}
-
-fn apply_tool_context_effects_after_execution(
-    context: &mut ToolUseContext,
-    request: &PermissionRequest,
-    choice: PermissionPromptChoice,
-) {
-    if !matches!(
-        choice,
-        PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
-    ) {
-        return;
-    }
-    match request.tool_name.as_str() {
-        "EnterPlanMode" => {
-            context.tool_permission_context.mode = PermissionMode::Plan;
-        }
-        "ExitPlanMode" if context.tool_permission_context.mode == PermissionMode::Plan => {
-            context.tool_permission_context.mode = PermissionMode::Default;
-        }
-        _ => {}
-    }
 }
 
 /// One block per row (normalize-guaranteed): the row's block is the first
@@ -4200,7 +4202,7 @@ mod tests {
     use super::*;
     use crate::tool::ToolPermissionContext;
     use crate::types::message::{RenderableMessage, RenderableMessageKind, SystemMessage};
-    use crate::types::permissions::PermissionRuleValue;
+    use crate::types::permissions::{PermissionMode, PermissionRuleValue};
     use crate::utils::permissions::permissions::mock_permission_request;
     use crate::utils::test_env::{
         EnvVarGuard, IsolatedProjectSettings, PinnedProjectDir, TEST_ENV_LOCK,
@@ -9721,7 +9723,6 @@ mod tests {
         // CC's allow variant has no `message` (`types/permissions.ts:174-184`),
         // so nothing off the decision may write one onto the request.
         assert!(required.request.message.is_empty());
-        assert!(required.permission_updates.is_empty());
 
         // The response `query.rs` builds when no dialog ran, and the append
         // chain CC's `addToolResult` maps to.
@@ -14785,7 +14786,7 @@ mod pre_tool_hook_decision_tests {
     //! CC toolHooks.ts:481-557 and toolExecution.ts:831-837,1023-1068.
     use super::*;
     use crate::services::hooks::{HookCallback, RegisteredHook, RegisteredHookMatcher};
-    use crate::types::permissions::PermissionDecisionReason;
+    use crate::types::permissions::{PermissionDecisionReason, PermissionMode};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use serde_json::{Value, json};
     use std::sync::Arc;

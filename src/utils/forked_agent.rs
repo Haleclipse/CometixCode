@@ -139,8 +139,7 @@ pub fn create_subagent_context(
     // the flag (`if (state...shouldAvoidPermissionPrompts) return state`), never
     // clears it, so this is `|=`.
     //
-    // Assigned directly, NOT through `update_permission_context`: that helper
-    // also writes the value back to the store, and CC's wrapper is a read-side
+    // Assigned on the child's copy only: CC's wrapper is a read-side
     // projection over the parent's state (`return { ...state, ... }`) which the
     // parent must never observe.
     if avoid_prompts {

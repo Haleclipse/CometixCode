@@ -383,12 +383,6 @@ pub enum QueryEvent {
     /// Maps to CC `query.ts` yielding a pending `ToolUseSummaryMessage` from
     /// the previous completed tool batch after the next model stream resolves.
     ToolUseSummary(crate::types::message::ToolUseSummaryMessage),
-    /// Maps to CC `query.ts` consumption of `runTools(...)` `MessageUpdate.newContext`
-    /// crossing the Rust actor boundary. Official REPL/App state is mutated
-    /// in-process by permission/tool handlers; Cometix sends the updated
-    /// `ToolPermissionContext` back to REPL so future top-level turns inherit
-    /// hook grants, plan-mode transitions, and `AlwaysAllow` session rules.
-    PermissionContextUpdate(ToolPermissionContext),
     /// Full out-of-band tool context for non-interactive multi-turn owners
     /// (cwd/read cache/structured output). Interactive REPL may ignore it.
     ToolContextUpdate(std::sync::Arc<crate::tool::ToolUseContext>),
@@ -924,6 +918,11 @@ where
     let mut resume_restore_stores = params.tool_use_context.resume_restore_stores.clone();
 
     'query_loop: loop {
+        // CC never carries the permission context across iterations: every
+        // user of it calls `toolUseContext.getAppState()`. What the iteration
+        // does before its request (tool-result budgeting, compaction) starts
+        // from what is live now; the request re-reads below.
+        refresh_permission_context(&params.tool_use_context, &mut permission_context);
         let retrying_model_fallback = model_fallback_retry_messages.is_some();
         // Maps to CC `query.ts` `queryTracking`: every non-fallback outer
         // query iteration gets one chain id and a monotonically increasing
@@ -1281,6 +1280,10 @@ where
             });
             let cached_mc_pinned_edits =
                 crate::services::compact::micro_compact::get_pinned_cache_edits();
+            // CC `query.ts:570` `const appState = toolUseContext.getAppState()`
+            // sits here, after compaction and ahead of the request, and
+            // `:667` reads it again for `getToolPermissionContext`.
+            refresh_permission_context(&params.tool_use_context, &mut permission_context);
             let mut request = build_call_model_request(
                 messages_for_model,
                 permission_context.clone(),
@@ -1501,17 +1504,7 @@ where
                                                 }
                                             }
                                             for update in executor.get_remaining_results() {
-                                                permission_context = update.new_context.tool_permission_context.clone();
                                                 if emit_structured_output_update(&event_tx, &update.new_context)
-                                                    .await
-                                                    .is_err()
-                                                {
-                                                    return Ok(transitions::Terminal::new("aborted_streaming"));
-                                                }
-                                                if event_tx
-                                                    .send(QueryEvent::PermissionContextUpdate(
-                                                        permission_context.clone(),
-                                                    ))
                                                     .await
                                                     .is_err()
                                                 {
@@ -1620,7 +1613,7 @@ where
                                                     .as_ref()
                                                     .map(|executor| executor.get_updated_context())
                                                     .unwrap_or_else(|| update.new_context.clone());
-                                                current_tool_use_context.update_permission_context(permission_context.clone());
+                                                sync_loop_permission_context(&mut current_tool_use_context, &mut permission_context);
                                                 current_tool_use_context.messages = messages_for_query.clone();
                                                 install_tool_progress_sink(&mut current_tool_use_context, &event_tx);
 
@@ -1633,21 +1626,7 @@ where
                                                             current_tool_use_context,
                                                         )
                                                         .await;
-                                                    permission_context = executor
-                                                        .get_updated_context()
-                                                        .tool_permission_context
-                                                        .clone();
-                                                    if event_tx
-                                                        .send(QueryEvent::PermissionContextUpdate(
-                                                            permission_context.clone(),
-                                                        ))
-                                                        .await
-                                                        .is_err()
-                                                    {
-                                                        return Ok(transitions::Terminal::new(
-                                                            "aborted_streaming",
-                                                        ));
-                                                    }
+                                                    permission_context = live_permission_context(&executor.get_updated_context());
                                                     for continuation_update in continuation_updates {
                                                         if let Some(terminal) = process_streaming_completed_tool_update(
                                                             continuation_update,
@@ -1684,7 +1663,7 @@ where
                                                     .as_ref()
                                                     .map(|executor| executor.get_updated_context())
                                                     .unwrap_or_else(|| update.new_context.clone());
-                                                current_tool_use_context.update_permission_context(permission_context.clone());
+                                                sync_loop_permission_context(&mut current_tool_use_context, &mut permission_context);
                                                 current_tool_use_context.messages = messages_for_query.clone();
                                                 install_tool_progress_sink(&mut current_tool_use_context, &event_tx);
 
@@ -1697,21 +1676,7 @@ where
                                                             current_tool_use_context,
                                                         )
                                                         .await;
-                                                    permission_context = executor
-                                                        .get_updated_context()
-                                                        .tool_permission_context
-                                                        .clone();
-                                                    if event_tx
-                                                        .send(QueryEvent::PermissionContextUpdate(
-                                                            permission_context.clone(),
-                                                        ))
-                                                        .await
-                                                        .is_err()
-                                                    {
-                                                        return Ok(transitions::Terminal::new(
-                                                            "aborted_streaming",
-                                                        ));
-                                                    }
+                                                    permission_context = live_permission_context(&executor.get_updated_context());
                                                     for continuation_update in continuation_updates {
                                                         if let Some(terminal) = process_streaming_completed_tool_update(
                                                             continuation_update,
@@ -2526,17 +2491,7 @@ where
         if abort_controller.is_aborted() {
             if let Some(executor) = streaming_tool_executor.as_mut() {
                 for update in executor.get_remaining_results() {
-                    permission_context = update.new_context.tool_permission_context.clone();
                     if emit_structured_output_update(&event_tx, &update.new_context)
-                        .await
-                        .is_err()
-                    {
-                        return Ok(transitions::Terminal::new("aborted_streaming"));
-                    }
-                    if event_tx
-                        .send(QueryEvent::PermissionContextUpdate(
-                            permission_context.clone(),
-                        ))
                         .await
                         .is_err()
                     {
@@ -2952,7 +2907,7 @@ where
             }
             let processed_before = processed_tool_use_ids.len();
             let mut queued_permissions = Vec::new();
-            tool_use_context.update_permission_context(permission_context.clone());
+            sync_loop_permission_context(&mut tool_use_context, &mut permission_context);
             tool_use_context.messages = messages_for_query.clone();
             install_tool_progress_sink(&mut tool_use_context, &event_tx);
             let using_streaming_tool_execution = query_config.gates.streaming_tool_execution;
@@ -2961,8 +2916,9 @@ where
                 // `streamingToolExecutor.getRemainingResults()` instead of
                 // `runTools(...)` once `tengu_streaming_tool_execution2` is
                 // enabled. The executor was populated as tool_use blocks
-                // arrived during model streaming; sync actor-owned permission
-                // state before draining queued work after any pause/resume.
+                // arrived during model streaming; hand it the context with the
+                // live permission read before draining queued work after any
+                // pause/resume.
                 let mut updates = Vec::new();
                 updates.append(&mut streaming_deferred_updates);
                 if !updates.iter().any(|update| update.blocked_on_permission) {
@@ -2984,13 +2940,6 @@ where
             };
 
             for update in updates {
-                // Do not reset `permission_context` from precomputed
-                // non-streaming MessageUpdate values here. In the Rust actor
-                // the interactive decision happens after `run_tools(...)`
-                // yields its permission request, so the authoritative context
-                // changes come from `check_permissions_and_call_tool(...)`
-                // below. StreamingToolExecutor updates already include real
-                // tool execution effects for preapproved tools, so mirror them.
                 // Streaming updates have executed and own a fresh context.
                 // Non-streaming `run_tools(...)` updates are precomputed gate
                 // snapshots; adopting a later snapshot here would erase live
@@ -3008,16 +2957,7 @@ where
                     return Ok(transitions::Terminal::new("aborted_tools"));
                 }
                 if using_streaming_tool_execution {
-                    permission_context = tool_use_context.tool_permission_context.clone();
-                    if event_tx
-                        .send(QueryEvent::PermissionContextUpdate(
-                            permission_context.clone(),
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        return Ok(transitions::Terminal::new("aborted_tools"));
-                    }
+                    permission_context = live_permission_context(&tool_use_context);
                 }
                 if let Some(progress) = update.progress {
                     if event_tx
@@ -3074,7 +3014,7 @@ where
                 };
 
                 let mut current_tool_use_context = tool_use_context.clone();
-                current_tool_use_context.update_permission_context(permission_context.clone());
+                sync_loop_permission_context(&mut current_tool_use_context, &mut permission_context);
                 current_tool_use_context.messages = messages_for_query.clone();
                 let mut pre_tool_prevent_continuation = false;
                 let mut pre_tool_stop_reason = None;
@@ -3117,24 +3057,14 @@ where
                         append_tool_update_to_tool_results(model_message, &mut tool_results);
                     }
                     permission_request = pre_tool_prepare.request;
-                    if !pre_tool_prepare.permission_updates.is_empty() {
-                        permission_context =
-                            crate::utils::permissions::permission_update::apply_permission_updates(
-                                &permission_context,
-                                &pre_tool_prepare.permission_updates,
-                            );
-                        current_tool_use_context
-                            .update_permission_context(permission_context.clone());
-                        if event_tx
-                            .send(QueryEvent::PermissionContextUpdate(
-                                permission_context.clone(),
-                            ))
-                            .await
-                            .is_err()
-                        {
-                            return Ok(transitions::Terminal::new("aborted_tools"));
-                        }
-                    }
+                    // The hooks above ran for as long as the user's commands
+                    // took. CC's permission check reads `getAppState()` when it
+                    // runs (`utils/permissions/permissions.ts:1167-1171`), which
+                    // is after them.
+                    sync_loop_permission_context(
+                        &mut current_tool_use_context,
+                        &mut permission_context,
+                    );
                     let hook_choice =
                         crate::services::tools::tool_execution::merge_forced_permission_choices(
                             pre_tool_prepare.forced_choice,
@@ -3192,24 +3122,6 @@ where
                         }
                     };
                     permission_request = required.request;
-                    if !required.permission_updates.is_empty() {
-                        permission_context =
-                            crate::utils::permissions::permission_update::apply_permission_updates(
-                                &permission_context,
-                                &required.permission_updates,
-                            );
-                        current_tool_use_context
-                            .update_permission_context(permission_context.clone());
-                        if event_tx
-                            .send(QueryEvent::PermissionContextUpdate(
-                                permission_context.clone(),
-                            ))
-                            .await
-                            .is_err()
-                        {
-                            return Ok(transitions::Terminal::new("aborted_tools"));
-                        }
-                    }
                     let mut forced_choice = required.forced_choice;
                     let mut should_ask = required.force_ask
                         || (update.blocked_on_permission
@@ -3245,21 +3157,14 @@ where
                         }
                         permission_request = prompt_prepare.request;
                         if !prompt_prepare.permission_updates.is_empty() {
-                            permission_context = crate::utils::permissions::permission_update::apply_permission_updates(
-                                &permission_context,
-                                &prompt_prepare.permission_updates,
-                            );
+                            // CC `PermissionContext.ts:319-335` `handleHookAllow`
+                            // → `persistPermissions`: the hook's
+                            // `updatedPermissions` are applied here, by the
+                            // caller that ran the hook.
                             current_tool_use_context
-                                .update_permission_context(permission_context.clone());
-                            if event_tx
-                                .send(QueryEvent::PermissionContextUpdate(
-                                    permission_context.clone(),
-                                ))
-                                .await
-                                .is_err()
-                            {
-                                return Ok(transitions::Terminal::new("aborted_tools"));
-                            }
+                                .apply_permission_updates(&prompt_prepare.permission_updates);
+                            permission_context =
+                                current_tool_use_context.tool_permission_context.clone();
                         }
                         // CC PermissionContext.ts:319-335 and
                         // interactiveHandler.ts:417-429 resolve this Ask with
@@ -3427,8 +3332,7 @@ where
 
                 if using_streaming_tool_execution {
                     if let Some(executor) = streaming_tool_executor.as_mut() {
-                        current_tool_use_context
-                            .update_permission_context(permission_context.clone());
+                        sync_loop_permission_context(&mut current_tool_use_context, &mut permission_context);
                         current_tool_use_context.messages = messages_for_query.clone();
                         install_tool_progress_sink(&mut current_tool_use_context, &event_tx);
                         executor.sync_tool_use_context(current_tool_use_context.clone());
@@ -3440,16 +3344,7 @@ where
                             )
                             .await;
                         tool_use_context = executor.get_updated_context();
-                        permission_context = tool_use_context.tool_permission_context.clone();
-                        if event_tx
-                            .send(QueryEvent::PermissionContextUpdate(
-                                permission_context.clone(),
-                            ))
-                            .await
-                            .is_err()
-                        {
-                            return Ok(transitions::Terminal::new("aborted_tools"));
-                        }
+                        permission_context = live_permission_context(&tool_use_context);
                         for continuation_update in continuation_updates {
                             if let Some(progress) = continuation_update.progress {
                                 if event_tx
@@ -3536,16 +3431,7 @@ where
                 {
                     return Ok(transitions::Terminal::new("aborted_tools"));
                 }
-                permission_context = tool_use_context.tool_permission_context.clone();
-                if event_tx
-                    .send(QueryEvent::PermissionContextUpdate(
-                        permission_context.clone(),
-                    ))
-                    .await
-                    .is_err()
-                {
-                    return Ok(transitions::Terminal::new("aborted_tools"));
-                }
+                permission_context = live_permission_context(&tool_use_context);
 
                 // Preserve CC toolExecution.ts message ordering: pre-tool hook
                 // messages before the primary tool_result; ToolResult.newMessages
@@ -3669,6 +3555,16 @@ where
             tool_use_context.nested_memory_attachment_triggers.clone();
         params.tool_use_context.dynamic_skill_dir_triggers =
             tool_use_context.dynamic_skill_dir_triggers.clone();
+        // Maps to CC `query.ts:1402-1406` `updatedToolUseContext = {
+        // ...update.newContext, queryTracking }`: the rest of the query runs
+        // on the context its tools handed back. A tool's `contextModifier`
+        // (`Tool.ts:329-330`; `SkillTool.ts:775-838` is the only producer)
+        // changes these three: the `getAppState` wrapper chain,
+        // `options.mainLoopModel`, and the effort the wrapper reports.
+        params.tool_use_context.app_store.get_state_override =
+            tool_use_context.app_store.get_state_override.clone();
+        params.tool_use_context.main_loop_model = tool_use_context.main_loop_model.clone();
+        params.tool_use_context.effort_value = tool_use_context.effort_value.clone();
         resume_restore_stores = tool_use_context.resume_restore_stores.clone();
         params.tool_use_context.resume_restore_stores = resume_restore_stores.clone();
         pending_tool_use_summary = start_pending_tool_use_summary(
@@ -4303,6 +4199,47 @@ fn adopt_tool_update_context(
     }
 }
 
+/// Bring the loop's permission context up to
+/// `toolUseContext.getAppState().toolPermissionContext`, the value CC reads
+/// wherever it needs one (`query.ts:570`, `:667`,
+/// `utils/permissions/permissions.ts:1167-1171`).
+///
+/// The loop never writes it back: whoever changes the permission context
+/// writes the store, and the loop re-reads. A context with no store handle has
+/// nothing live to read, so the value stays what the loop's own tool
+/// executions left.
+fn refresh_permission_context(
+    context: &crate::tool::ToolUseContext,
+    permission_context: &mut ToolPermissionContext,
+) {
+    if context.app_store.store.is_none() {
+        return;
+    }
+    if let Some(state) = context.get_app_state() {
+        *permission_context = (*state.tool_permission_context).clone();
+    }
+}
+
+/// The permission context after a tool execution handed `context` back: the
+/// live read where there is one ([`refresh_permission_context`]), otherwise
+/// what the execution left on the context.
+fn live_permission_context(context: &crate::tool::ToolUseContext) -> ToolPermissionContext {
+    let mut permission_context = context.tool_permission_context.clone();
+    refresh_permission_context(context, &mut permission_context);
+    permission_context
+}
+
+/// [`refresh_permission_context`], then put the result on `context`: the
+/// permission checks run on it read the context's own copy, so this is the
+/// point their value is taken.
+fn sync_loop_permission_context(
+    context: &mut crate::tool::ToolUseContext,
+    permission_context: &mut ToolPermissionContext,
+) {
+    refresh_permission_context(context, permission_context);
+    context.tool_permission_context = permission_context.clone();
+}
+
 fn loop_local_tool_use_context(
     params: &QueryParams,
     permission_context: &ToolPermissionContext,
@@ -4575,16 +4512,7 @@ async fn drain_streaming_executor_updates(
         // received before the stream ends are stored and applied when draining
         // the deferred update.
         if let Some(permission_request) = update.permission_request.clone() {
-            *permission_context = update.new_context.tool_permission_context.clone();
-            if event_tx
-                .send(QueryEvent::PermissionContextUpdate(
-                    permission_context.clone(),
-                ))
-                .await
-                .is_err()
-            {
-                return Some(transitions::Terminal::new("aborted_streaming"));
-            }
+            *permission_context = live_permission_context(&update.new_context);
             if let Some(message) = update.message.clone() {
                 if emit_tool_result_renderable_message(event_tx, message)
                     .await
@@ -4631,17 +4559,8 @@ async fn process_streaming_completed_tool_update(
     // Maps to CC `query.ts` streaming loop draining
     // `streamingToolExecutor.getCompletedResults()` and yielding completed
     // tool_result messages before `getRemainingResults()`.
-    *permission_context = update.new_context.tool_permission_context.clone();
+    *permission_context = live_permission_context(&update.new_context);
     if emit_structured_output_update(event_tx, &update.new_context)
-        .await
-        .is_err()
-    {
-        return Some(transitions::Terminal::new("aborted_streaming"));
-    }
-    if event_tx
-        .send(QueryEvent::PermissionContextUpdate(
-            permission_context.clone(),
-        ))
         .await
         .is_err()
     {
@@ -14556,8 +14475,19 @@ mod tests {
         );
     }
 
+    /// Maps to: CC `EnterPlanModeTool.ts:88-94` — the tool itself moves the
+    /// session into plan mode, inside one `setAppState` updater that first
+    /// runs `prepareContextForPlanMode(prev.toolPermissionContext)`
+    /// (`permissionSetup.ts:1462-1493`), which is what records `prePlanMode`.
+    ///
+    /// No dialog runs here, so nothing else may have written `plan` before the
+    /// call: a mode already at `plan` makes `prepareContextForPlanMode` return
+    /// its argument unchanged and the mode to restore on exit is lost. The
+    /// loop used to do exactly that — it put `plan` on its own copy ahead of
+    /// the call and wrote the copy to the store — which is why a session
+    /// started in `acceptEdits` left plan mode in `default`.
     #[test]
-    fn query_actor_emits_permission_context_update_for_plan_mode_tool_effect() {
+    fn enter_plan_mode_reaches_the_store_through_its_own_call_and_keeps_the_pre_plan_mode() {
         #[derive(Clone, Debug)]
         struct EnterPlanDeps {
             calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -14616,6 +14546,12 @@ mod tests {
             }
         }
 
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.set_tool_permission_context(ToolPermissionContext {
+            mode: crate::types::permissions::PermissionMode::AcceptEdits,
+            ..Default::default()
+        });
+        let store = crate::state::store::AppStore::new(initial, None);
         let params = QueryParams {
             turn_id: "turn-enter-plan-context".to_string(),
             input: "make a plan".to_string(),
@@ -14628,7 +14564,7 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default(),
+            tool_use_context: crate::tool::ToolUseContext::default().with_app_store(store.clone()),
         };
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
@@ -14656,10 +14592,18 @@ mod tests {
                 .iter()
                 .all(|event| !matches!(event, QueryEvent::PermissionRequest(_)))
         );
+        let after = store.tool_permission_context();
+        assert_eq!(after.mode, crate::types::permissions::PermissionMode::Plan);
+        assert_eq!(
+            after.pre_plan_mode,
+            Some(crate::types::permissions::PermissionMode::AcceptEdits)
+        );
+        // The loop's own context follows the store.
         assert!(events.iter().any(|event| matches!(
             event,
-            QueryEvent::PermissionContextUpdate(context)
-                if context.mode == crate::types::permissions::PermissionMode::Plan
+            QueryEvent::ToolContextUpdate(context)
+                if context.tool_permission_context.mode
+                    == crate::types::permissions::PermissionMode::Plan
         )));
     }
 
@@ -14971,8 +14915,8 @@ mod tests {
                                         }
                                     }
                                 }
-                                Ok(QueryEvent::PermissionContextUpdate(context)) => {
-                                    context_updates.push(context);
+                                Ok(QueryEvent::ToolContextUpdate(context)) => {
+                                    context_updates.push(context.tool_permission_context.clone());
                                 }
                                 Ok(_) => {}
                                 Err(_) => panic!("query event channel closed before terminal"),
@@ -14988,8 +14932,8 @@ mod tests {
                                     }
                                 }
                             }
-                            QueryEvent::PermissionContextUpdate(context) => {
-                                context_updates.push(context);
+                            QueryEvent::ToolContextUpdate(context) => {
+                                context_updates.push(context.tool_permission_context.clone());
                             }
                             _ => {}
                         }
@@ -15128,8 +15072,8 @@ mod tests {
                                         choice: prompt_choice,
                                     }).await.unwrap();
                                 }
-                                Ok(QueryEvent::PermissionContextUpdate(context)) => {
-                                    latest_context = context;
+                                Ok(QueryEvent::ToolContextUpdate(context)) => {
+                                    latest_context = context.tool_permission_context.clone();
                                 }
                                 Ok(_) => {}
                                 Err(_) => panic!("query event channel closed before terminal"),
@@ -15137,8 +15081,8 @@ mod tests {
                         }
                     };
                     while let Ok(event) = event_rx.try_recv() {
-                        if let QueryEvent::PermissionContextUpdate(context) = event {
-                            latest_context = context;
+                        if let QueryEvent::ToolContextUpdate(context) = event {
+                            latest_context = context.tool_permission_context.clone();
                         }
                     }
                     (terminal, permission_request_count, latest_context)
@@ -15620,6 +15564,565 @@ mod tests {
                 .iter()
                 .any(|(phase, _)| *phase == "call")
         );
+    }
+
+    /// One model turn that calls the given tools, then a closing text turn.
+    /// Records what each request was built from.
+    #[derive(Clone)]
+    struct ToolUsesThenDoneDeps {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tool_uses: Vec<crate::types::message::ToolUseBlock>,
+        /// Runs inside the first `call_model`: something that happens while
+        /// the model is still streaming the tool uses.
+        during_first_request: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<SeenRequest>>>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct SeenRequest {
+        model: String,
+        effort_value: Option<crate::utils::effort::EffortValue>,
+        permission_context: ToolPermissionContext,
+    }
+
+    impl ToolUsesThenDoneDeps {
+        fn new(tool_uses: Vec<(&str, &str, serde_json::Value)>) -> Self {
+            Self {
+                calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                tool_uses: tool_uses
+                    .into_iter()
+                    .map(|(id, name, input)| crate::types::message::ToolUseBlock {
+                        id: crate::types::ids::ToolUseId(id.to_string()),
+                        name: name.to_string(),
+                        input,
+                    })
+                    .collect(),
+                during_first_request: None,
+                requests: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl crate::query::deps::QueryDeps for ToolUsesThenDoneDeps {
+        fn call_model(
+            &self,
+            request: crate::query::deps::CallModelRequest,
+        ) -> crate::query::deps::CallModelStreamFuture {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.requests.lock().unwrap().push(SeenRequest {
+                model: request.options.model.clone(),
+                effort_value: request.options.effort_value.clone(),
+                permission_context: request.permission_context.clone(),
+            });
+            if call == 0 {
+                if let Some(during_first_request) = &self.during_first_request {
+                    during_first_request();
+                }
+            }
+            let (content, stop_reason) = if call == 0 {
+                (
+                    self.tool_uses
+                        .iter()
+                        .cloned()
+                        .map(crate::types::message::AssistantContent::ToolUse)
+                        .collect(),
+                    crate::types::message::StopReason::ToolUse,
+                )
+            } else {
+                (
+                    vec![crate::types::message::AssistantContent::Text(
+                        "done".to_string(),
+                    )],
+                    crate::types::message::StopReason::EndTurn,
+                )
+            };
+            Box::pin(async move {
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                tx.send(
+                    crate::services::api::claude::QueryModelStreamItem::Assistant(
+                        crate::types::message::AssistantMessage {
+                            uuid: uuid::Uuid::new_v4().to_string(),
+                            timestamp: chrono::Utc::now(),
+                            content,
+                            model: None,
+                            stop_reason: Some(stop_reason),
+                            usage: None,
+                        },
+                    ),
+                )
+                .await
+                .ok();
+                Ok(rx)
+            })
+        }
+    }
+
+    /// A store whose `on_change` records every permission-mode transition.
+    fn store_recording_mode_changes(
+        initial: ToolPermissionContext,
+    ) -> (
+        crate::state::store::AppStore,
+        std::sync::Arc<std::sync::Mutex<Vec<crate::types::permissions::PermissionMode>>>,
+    ) {
+        let modes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = modes.clone();
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.set_tool_permission_context(initial);
+        let store = crate::state::store::AppStore::new(
+            state,
+            Some(std::sync::Arc::new(
+                move |new: &crate::state::app_state_store::AppState,
+                      old: &crate::state::app_state_store::AppState| {
+                    if new.tool_permission_context.mode != old.tool_permission_context.mode {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(new.tool_permission_context.mode);
+                    }
+                },
+            )),
+        );
+        (store, modes)
+    }
+
+    fn scripted_params(
+        turn_id: &str,
+        query_source: QuerySource,
+        tool_use_context: crate::tool::ToolUseContext,
+    ) -> QueryParams {
+        QueryParams {
+            turn_id: turn_id.to_string(),
+            input: "go".to_string(),
+            messages: vec![RenderableMessage::user("u1", "go")],
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: std::collections::BTreeMap::new(),
+            system_context: std::collections::BTreeMap::new(),
+            query_source,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            tool_use_context,
+        }
+    }
+
+    /// What a scripted run saw: the terminal, how many permission prompts
+    /// were raised, and the permission mode on every context the loop
+    /// published.
+    struct ScriptedRun {
+        terminal: transitions::Terminal,
+        prompts: usize,
+        published_modes: Vec<crate::types::permissions::PermissionMode>,
+    }
+
+    /// Run the actor, answering every permission prompt with `answer`.
+    fn run_scripted(
+        params: QueryParams,
+        deps: ToolUsesThenDoneDeps,
+        mut answer: impl FnMut(&PermissionRequest) -> PermissionPromptResponse,
+    ) -> ScriptedRun {
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (command_tx, command_rx) = async_channel::unbounded();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let actor = run_query_actor(params, deps, event_tx, command_rx);
+                tokio::pin!(actor);
+                let mut prompts = 0usize;
+                let mut published_modes = Vec::new();
+                let mut observe = |event: QueryEvent| -> Option<(String, PermissionPromptResponse)> {
+                    match event {
+                        QueryEvent::PermissionRequest(request) => {
+                            prompts += 1;
+                            let response = answer(&request);
+                            Some((request.tool_use_id, response))
+                        }
+                        QueryEvent::ToolContextUpdate(context) => {
+                            published_modes.push(context.tool_permission_context.mode);
+                            None
+                        }
+                        _ => None,
+                    }
+                };
+                let terminal = loop {
+                    tokio::select! {
+                        terminal = &mut actor => break terminal,
+                        event = event_rx.recv() => {
+                            let event = event.expect("query event channel closed before terminal");
+                            if let Some((tool_use_id, response)) = observe(event) {
+                                command_tx
+                                    .send(QueryCommand::PermissionResponse { tool_use_id, response })
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                    }
+                };
+                while let Ok(event) = event_rx.try_recv() {
+                    observe(event);
+                }
+                ScriptedRun {
+                    terminal,
+                    prompts,
+                    published_modes,
+                }
+            })
+    }
+
+    /// Maps to: CC `forkedAgent.ts:359-375`, `runAgent.ts:416-497` and
+    /// `execAgentHook.ts:137-151` — a subagent's or a hook agent's
+    /// `getAppState` is a wrapper that returns `{ ...state, ... }`; what it
+    /// adds exists only on that read. `shouldAvoidPermissionPrompts` is what
+    /// every async agent adds, `mode: 'dontAsk'` what a hook agent adds.
+    ///
+    /// The loop used to seed its permission context from that read and write
+    /// it to the store before each tool batch, so one tool call by a
+    /// background agent left the session itself unable to show a permission
+    /// prompt, and one by a hook agent left it in `dontAsk`.
+    #[test]
+    fn a_subagents_read_side_overlay_never_reaches_the_session_store() {
+        use crate::services::tools::tool_execution::{CWD_PROBE_TOOL_NAME, cwd_probe_tool};
+        use crate::types::permissions::PermissionMode;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let (store, modes) = store_recording_mode_changes(ToolPermissionContext::default());
+        let parent = crate::tool::ToolUseContext::default()
+            .with_app_store(store.clone())
+            .with_tools(vec![cwd_probe_tool()]);
+        let mut child = crate::utils::forked_agent::create_subagent_context(
+            &parent,
+            crate::utils::forked_agent::SubagentContextOverrides {
+                share_set_app_state: false,
+                avoid_permission_prompts_overlay: Some(true),
+                ..Default::default()
+            },
+        );
+        child.wrap_get_app_state(|state| {
+            let mut permission = (*state.tool_permission_context).clone();
+            permission.mode = PermissionMode::DontAsk;
+            state.tool_permission_context = std::sync::Arc::new(permission);
+        });
+        let overlaid = child.get_app_state().unwrap();
+        assert!(
+            overlaid
+                .tool_permission_context
+                .should_avoid_permission_prompts
+        );
+        assert_eq!(overlaid.tool_permission_context.mode, PermissionMode::DontAsk);
+
+        let run = run_scripted(
+            scripted_params("turn-agent-overlay", QuerySource::AgentCustom, child),
+            ToolUsesThenDoneDeps::new(vec![(
+                "toolu_agent_overlay",
+                CWD_PROBE_TOOL_NAME,
+                serde_json::json!({ "probe": "agent-overlay" }),
+            )]),
+            |request| panic!("unexpected permission prompt: {request:?}"),
+        );
+
+        assert_eq!(run.terminal.reason, "completed");
+        // The agent's own loop ran on the overlay throughout.
+        assert!(!run.published_modes.is_empty());
+        assert!(
+            run.published_modes
+                .iter()
+                .all(|mode| *mode == PermissionMode::DontAsk),
+            "{:?}",
+            run.published_modes
+        );
+        assert_eq!(
+            store.tool_permission_context(),
+            ToolPermissionContext::default()
+        );
+        assert!(modes.lock().unwrap().is_empty());
+    }
+
+    /// Maps to: CC `query.ts:570`/`:667` and
+    /// `utils/permissions/permissions.ts:1167-1171` — the loop and the
+    /// permission check read `getAppState()` when they need it, and the loop
+    /// never writes the permission context. Shift+Tab during a request, a mode
+    /// picked in a subagent's dialog, an SDK `set_permission_mode`: each is a
+    /// store write from outside the loop, and each is what the next permission
+    /// check uses and what the session keeps.
+    ///
+    /// The loop used to carry the context it read at the start of the query,
+    /// decide on it, and write it back before every tool batch and after
+    /// every tool. Here that meant a prompt for a Write `acceptEdits` allows,
+    /// and the mode put back to `default`.
+    #[test]
+    fn a_mode_set_while_the_query_runs_is_used_and_kept() {
+        use crate::types::permissions::PermissionMode;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let root = std::env::temp_dir().join(format!(
+            "cometix-live-mode-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let target = root.join("written.txt");
+        // The directory is one the session may edit in; only the mode decides
+        // whether a Write there asks.
+        let initial = crate::utils::permissions::permission_update::apply_permission_update(
+            &ToolPermissionContext::default(),
+            &crate::types::permissions::PermissionUpdate::AddDirectories {
+                destination: crate::types::permissions::PermissionUpdateDestination::Session,
+                directories: vec![root.display().to_string()],
+            },
+        );
+        let (store, modes) = store_recording_mode_changes(initial);
+        let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        let mut deps = ToolUsesThenDoneDeps::new(vec![(
+            "toolu_mode_change",
+            "Write",
+            serde_json::json!({ "file_path": target.display().to_string(), "content": "x" }),
+        )]);
+        let store_for_request = store.clone();
+        deps.during_first_request = Some(std::sync::Arc::new(move || {
+            store_for_request.replace_with(|state| {
+                let mut permission = (*state.tool_permission_context).clone();
+                permission.mode = PermissionMode::AcceptEdits;
+                state.set_tool_permission_context(permission);
+            });
+        }));
+
+        let run = run_scripted(
+            scripted_params("turn-mode-change", QuerySource::Prompt, context),
+            deps,
+            |_request| PermissionPromptResponse::new(PermissionPromptChoice::Deny),
+        );
+        let written = target.exists();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(run.terminal.reason, "completed");
+        assert_eq!(run.prompts, 0, "acceptEdits was live when the Write was checked");
+        assert!(written);
+        assert_eq!(
+            store.tool_permission_context().mode,
+            PermissionMode::AcceptEdits
+        );
+        assert_eq!(*modes.lock().unwrap(), vec![PermissionMode::AcceptEdits]);
+    }
+
+    /// Maps to: CC `ExitPlanModeV2Tool.ts:357-403` — the tool restores
+    /// `prePlanMode` inside its own `setAppState`, and that is the only write:
+    /// an SDK host that had switched `acceptEdits` → `plan` sees ONE status
+    /// change when the exit is approved, back to `acceptEdits`.
+    ///
+    /// The loop used to flip its own copy to `default` ahead of the call and
+    /// publish that copy afterwards; the headless engine wrote what was
+    /// published into the store, so the host saw `acceptEdits` and then
+    /// `default`, and the session ended in `default`.
+    #[test]
+    fn exit_plan_mode_restores_the_pre_plan_mode_and_nothing_overwrites_it() {
+        use crate::types::permissions::PermissionMode;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let (store, modes) = store_recording_mode_changes(ToolPermissionContext {
+            mode: PermissionMode::Plan,
+            pre_plan_mode: Some(PermissionMode::AcceptEdits),
+            ..Default::default()
+        });
+        let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        let input = serde_json::json!({ "plan": "do things" });
+        let deps =
+            ToolUsesThenDoneDeps::new(vec![("toolu_exit_plan", "ExitPlanMode", input.clone())]);
+
+        // The SDK host's allow: `updatedInput`, and an `updatedPermissions`
+        // that was passed and empty.
+        let run = run_scripted(
+            scripted_params("turn-exit-plan", QuerySource::Prompt, context),
+            deps,
+            |_request| {
+                PermissionPromptResponse::allow_once_with_input(input.clone())
+                    .with_permission_updates(Vec::new())
+            },
+        );
+
+        assert_eq!(run.terminal.reason, "completed");
+        assert_eq!(run.prompts, 1);
+        let after = store.tool_permission_context();
+        assert_eq!(after.mode, PermissionMode::AcceptEdits);
+        assert_eq!(after.pre_plan_mode, None);
+        assert_eq!(*modes.lock().unwrap(), vec![PermissionMode::AcceptEdits]);
+        // What the loop publishes after the tool is what the tool wrote.
+        assert_eq!(
+            run.published_modes.last(),
+            Some(&PermissionMode::AcceptEdits),
+            "{:?}",
+            run.published_modes
+        );
+    }
+
+    /// Maps to: CC `PermissionContext.ts:139-146` `persistPermissions` — the
+    /// party that resolves `canUseTool` writes the answer's updates, once, and
+    /// `checkPermissionsAndCallTool` applies none (`toolExecution.ts` has no
+    /// `applyPermissionUpdates`). The next tool use reads them through
+    /// `getAppState()`.
+    ///
+    /// The host here does what the REPL's dialog owner does: write the store,
+    /// then answer. "Allow all edits during this session" is the answer, so
+    /// the second Write of the batch is not asked about, and the mode changes
+    /// exactly once.
+    #[test]
+    fn an_answers_updates_are_written_once_by_whoever_answered_and_read_by_the_next_tool_use() {
+        use crate::types::permissions::{
+            PermissionMode, PermissionUpdate, PermissionUpdateDestination,
+        };
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let root = std::env::temp_dir().join(format!(
+            "cometix-answer-updates-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let first = root.join("first.txt");
+        let second = root.join("second.txt");
+        let initial = crate::utils::permissions::permission_update::apply_permission_update(
+            &ToolPermissionContext::default(),
+            &PermissionUpdate::AddDirectories {
+                destination: PermissionUpdateDestination::Session,
+                directories: vec![root.display().to_string()],
+            },
+        );
+        let (store, modes) = store_recording_mode_changes(initial);
+        let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        let deps = ToolUsesThenDoneDeps::new(vec![
+            (
+                "toolu_first_write",
+                "Write",
+                serde_json::json!({ "file_path": first.display().to_string(), "content": "x" }),
+            ),
+            (
+                "toolu_second_write",
+                "Write",
+                serde_json::json!({ "file_path": second.display().to_string(), "content": "x" }),
+            ),
+        ]);
+        let updates = vec![PermissionUpdate::SetMode {
+            destination: PermissionUpdateDestination::Session,
+            mode: PermissionMode::AcceptEdits,
+        }];
+
+        let answering_store = store.clone();
+        let run = run_scripted(
+            scripted_params("turn-answer-updates", QuerySource::Prompt, context),
+            deps,
+            |_request| {
+                crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
+                    &answering_store,
+                    &updates,
+                );
+                PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
+                    .with_permission_updates(updates.clone())
+            },
+        );
+        let written = (first.exists(), second.exists());
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(run.terminal.reason, "completed");
+        assert_eq!(run.prompts, 1);
+        assert_eq!(written, (true, true));
+        assert_eq!(
+            store.tool_permission_context().mode,
+            PermissionMode::AcceptEdits
+        );
+        assert_eq!(*modes.lock().unwrap(), vec![PermissionMode::AcceptEdits]);
+    }
+
+    /// Maps to: CC `query.ts:1402-1406` `updatedToolUseContext = {
+    /// ...update.newContext, queryTracking }` with `SkillTool.ts:775-838` as
+    /// the tool that produces a `contextModifier`: after an inline skill, the
+    /// rest of the query runs on a context whose `getAppState` unions the
+    /// skill's `allowed-tools` into `alwaysAllowRules.command` and reports its
+    /// `effort`, and whose `options.mainLoopModel` is its `model`. None of it
+    /// is in the store.
+    ///
+    /// The loop used to keep only the permission copy across model turns, so
+    /// the request after the skill still went out on the session's model and
+    /// effort.
+    #[test]
+    fn a_skills_context_modifier_lasts_for_the_rest_of_the_query_and_stays_out_of_the_store() {
+        use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
+        use std::io::Write as _;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-skill-adoption-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let skill_file = root
+            .join(".claude")
+            .join("skills")
+            .join("probe")
+            .join("SKILL.md");
+        std::fs::create_dir_all(skill_file.parent().unwrap()).unwrap();
+        std::fs::File::create(&skill_file)
+            .unwrap()
+            .write_all(
+                b"---\nname: probe\ndescription: Probe skill\nallowed-tools: Write\nmodel: haiku\neffort: low\n---\nWrite the marker file.\n",
+            )
+            .unwrap();
+        let project = crate::utils::test_env::PinnedProjectDir::at(&root);
+
+        // The session lets the Skill tool itself run, as `--allowedTools Skill`
+        // does.
+        let mut initial = ToolPermissionContext::default();
+        initial.always_allow_rules.insert(
+            PermissionRuleSource::CliArg,
+            vec![PermissionRuleValue::new("Skill", None)],
+        );
+        let (store, _modes) = store_recording_mode_changes(initial.clone());
+        let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        let deps = ToolUsesThenDoneDeps::new(vec![(
+            "toolu_skill",
+            "Skill",
+            serde_json::json!({ "skill": "probe" }),
+        )]);
+        let requests = deps.requests.clone();
+
+        let run = run_scripted(
+            scripted_params("turn-skill-adoption", QuerySource::Prompt, context),
+            deps,
+            |request| panic!("unexpected permission prompt: {request:?}"),
+        );
+        drop(project);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(run.terminal.reason, "completed");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let (before, after) = (&requests[0], &requests[1]);
+        assert!(!before.model.contains("haiku"), "{before:?}");
+        assert!(after.model.contains("haiku"), "{after:?}");
+        assert_eq!(
+            after.effort_value,
+            Some(crate::utils::effort::EffortValue::Named("low".to_string())),
+            "{after:?}"
+        );
+        assert_ne!(before.effort_value, after.effort_value);
+        let command_rules = |request: &SeenRequest| {
+            request
+                .permission_context
+                .always_allow_rules
+                .get(&PermissionRuleSource::Command)
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert!(command_rules(before).is_empty(), "{before:?}");
+        assert_eq!(
+            command_rules(after),
+            vec![PermissionRuleValue::new("Write", None)]
+        );
+        // Out of the store: the session's own state is what it was.
+        let state = store.get();
+        assert_eq!(*state.tool_permission_context, initial);
+        assert_eq!(state.effort_value, None);
     }
 
     #[test]

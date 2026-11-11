@@ -61,7 +61,6 @@ use crate::utils::classifier_approvals::{ClassifierApprovalsState, ClassifierChe
 use crate::utils::config::GlobalConfig;
 use crate::utils::handle_prompt_submit::{HandlePromptSubmit, HandlePromptSubmitResult};
 use crate::utils::messages::{history_model_messages, project_history_rows};
-use crate::utils::permissions::permissions::{apply_prompt_choice, apply_prompt_response};
 use crate::utils::process_user_input::process_slash_command::{
     LocalCommandUi, LocalSettingsTab, SlashCommandAction, SlashCommandInvocation,
 };
@@ -915,9 +914,8 @@ fn install_repl_interruptible_tool_sink(
 /// The port refreshes the returned context rather than rebuilding it, because
 /// the dispatch result carries edits the builder has no input for: `/plan`
 /// installs its prepared permission mode on the way out
-/// (`handle_prompt_submit.rs:240-244`; on the three builder-fed paths the
-/// context carries the app store, so `update_permission_context` writes through
-/// and the `command_permission_context` below reads it back), and the
+/// (`commands/plan/plan.rs#call` writes the store, and the
+/// `command_permission_context` below reads it back), and the
 /// content-replacement state is provisioned and written back here rather than
 /// recomputed by the builder.
 ///
@@ -3467,21 +3465,47 @@ fn claim_permission_answer(
 /// leak `preserveMode` exists to stop — CC guards only the first; this port
 /// declines to reproduce the other three rather than writing a worker's scoped
 /// rule map over the leader's.
+///
+/// **Each update is applied to the live context once.** For an ordinary row
+/// that carries its own updates, [`claim_permission_answer`] already ran both
+/// halves of `persistPermissions` (disk, then the context), so there is
+/// nothing left to do here. What remains is the teammate row's write, and the
+/// updates a bare choice stands for (`decision_for_choice`: the
+/// EnterPlanMode/ExitPlanMode `setMode`, the session rule of "don't ask
+/// again"), which CC's dialogs pass to `onAllow` themselves. The query that
+/// asked reads the store after the answer and applies nothing of its own.
+///
+/// The read and the write share one store turn: the asking query's thread can
+/// write the same context (a hook's `updatedPermissions`, a tool's
+/// `setAppState`), and a value read before such a write must not replace it.
 fn apply_permission_answer_to_leader_context(
     confirm: &ToolUseConfirm,
     app_store: &crate::state::store::AppStore,
     effective_request: &crate::types::permissions::PermissionRequest,
     response: &PermissionPromptResponse,
 ) {
-    let (next_context, _decision) = apply_prompt_response(
-        &app_store.tool_permission_context(),
+    let preserve_mode = confirm.preserves_leader_permission_mode();
+    let decision = crate::utils::permissions::permissions::decision_for_response(
         effective_request,
         response,
+    );
+    // CC `PermissionContext.ts:140` `if (updates.length === 0) return false`
+    // and `inProcessRunner.ts:265` `if (permissionUpdates.length > 0)`.
+    if decision.updates.is_empty() {
+        return;
+    }
+    if !preserve_mode && !response.permission_updates.is_empty() {
+        return;
+    }
+    let _turn = crate::state::store::enter_store_turn_segment();
+    let next_context = crate::utils::permissions::permission_update::apply_permission_updates(
+        &app_store.tool_permission_context(),
+        &decision.updates,
     );
     crate::utils::swarm::leader_permission_bridge::set_leader_tool_permission_context(
         app_store,
         next_context,
-        if confirm.preserves_leader_permission_mode() {
+        if preserve_mode {
             crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextOptions::preserve_mode()
         } else {
             crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextOptions::none()
@@ -5997,9 +6021,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 &mut queue, confirm,
                             );
                             permission_queue.set(queue);
-                        }
-                        Ok(QueryEvent::PermissionContextUpdate(context)) => {
-                            permission_store.set_tool_permission_context(context);
                         }
                         Ok(QueryEvent::ToolContextUpdate(context)) => {
                             // ToolUseContext carries mutable Read/Bash caches in
@@ -8517,25 +8538,23 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // resolver: the scripted `pending_responses` runtime's, which queues
         // rows through `run_tools_for_message` with no asking actor behind
         // them.
+        //
+        // The write happens here for every row, whichever transport carries
+        // the answer on: the query or tool execution that receives it reads
+        // the store and applies nothing itself.
+        apply_permission_answer_to_leader_context(
+            &confirm,
+            &permission_context_state,
+            &effective_request,
+            &response,
+        );
         if responder.is_some() {
-            apply_permission_answer_to_leader_context(
-                &confirm,
-                &permission_context_state,
-                &effective_request,
-                &response,
-            );
             responder.respond(response);
             let _ = mock_pump_tx_for_permission_select.try_send(());
             return;
         }
 
         if let Some(handle) = active_query_state.read().clone() {
-            let (next_context, _decision) = apply_prompt_response(
-                &permission_context_state.tool_permission_context(),
-                &effective_request,
-                &response,
-            );
-            permission_context_state.set_tool_permission_context(next_context);
             let _ = handle.commands.try_send(QueryCommand::PermissionResponse {
                 tool_use_id: request.tool_use_id.clone(),
                 response,
@@ -8564,8 +8583,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 &context,
                 None,
             );
-            permission_context_state
-                .set_tool_permission_context(result.new_context.tool_permission_context);
 
             // Model-visibility by type: the tool_result user row becomes
             // a `Message` entry (CC's single array holds tool results), while
@@ -8622,24 +8639,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         }
 
         if responder.is_some() {
-            let (next_context, _decision) = apply_prompt_choice(
-                &permission_context_state.tool_permission_context(),
-                &request,
-                PermissionPromptChoice::Deny,
-            );
-            permission_context_state.set_tool_permission_context(next_context);
+            // CC `onReject` → `cancelAndAbort` (`PermissionContext.ts:154-173`)
+            // never touches the permission context: a rejection has no updates.
             responder.respond(deny);
             let _ = mock_pump_tx_for_permission_cancel.try_send(());
             return;
         }
 
         if let Some(handle) = active_query_state.read().clone() {
-            let (next_context, _decision) = apply_prompt_choice(
-                &permission_context_state.tool_permission_context(),
-                &request,
-                PermissionPromptChoice::Deny,
-            );
-            permission_context_state.set_tool_permission_context(next_context);
             let _ = handle.commands.try_send(QueryCommand::PermissionResponse {
                 tool_use_id: request.tool_use_id.clone(),
                 response: deny,
@@ -8659,8 +8666,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             );
             let result =
                 check_permissions_and_call_tool_with_response(&request, &deny, &context, None);
-            permission_context_state
-                .set_tool_permission_context(result.new_context.tool_permission_context);
 
             // Model-visibility by type: the tool_result user row becomes
             // a `Message` entry (CC's single array holds tool results), while
@@ -11072,6 +11077,87 @@ mod tests {
             crate::types::permissions::PermissionMode::AcceptEdits,
             "`PermissionContext.ts:143-145` passes no options, so the incoming mode wins"
         );
+
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    /// Maps to: CC `PermissionContext.ts:139-146` — `persistPermissions` runs
+    /// once per answer, so "yes, and don't ask again" leaves ONE copy of its
+    /// rule in the live context. `applyPermissionUpdate`'s `addRules` appends
+    /// and does not dedupe (`PermissionUpdate.ts`), so a second application
+    /// shows up as a duplicate.
+    ///
+    /// The production pair runs in the production order. For a row that
+    /// carries its own updates, `claim_permission_answer` is the whole of
+    /// `persistPermissions`. A bare "don't ask again" gives it nothing to
+    /// persist, and `apply_permission_answer_to_leader_context` applies the
+    /// session rule that choice stands for.
+    ///
+    /// OLD SHAPE: both functions applied an explicit update. The asking query
+    /// then replaced the context with its own copy plus the update, which hid
+    /// the duplicate.
+    #[test]
+    fn a_dialog_answer_reaches_the_live_context_exactly_once() {
+        let _guard = env_lock().lock().expect("env lock should not be poisoned");
+        let fixture = racing_permission_fixture("applied-once");
+        let rules = |source: crate::types::permissions::PermissionRuleSource| {
+            fixture
+                .store
+                .tool_permission_context()
+                .always_allow_rules
+                .get(&source)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let answer = |tool_use_id: &str, response: PermissionPromptResponse| {
+            let (response_tx, waiter) = async_channel::bounded(1);
+            let row = ToolUseConfirm::new(racing_bash_request(tool_use_id)).with_responder(
+                crate::types::permissions::PermissionPromptResponder::new(response_tx),
+            );
+            let PermissionAnswerClaim::Won(response) =
+                claim_permission_answer(&row, response, &fixture.store)
+            else {
+                panic!("the only racer must win the claim");
+            };
+            let effective_request = response.apply_to_request(row.request.clone());
+            apply_permission_answer_to_leader_context(
+                &row,
+                &fixture.store,
+                &effective_request,
+                &response,
+            );
+            drop(waiter);
+            row
+        };
+
+        answer("toolu_explicit", always_allow_with_a_persisted_rule());
+        assert_eq!(
+            rules(crate::types::permissions::PermissionRuleSource::LocalSettings),
+            vec![crate::types::permissions::PermissionRuleValue::new(
+                "Bash",
+                Some("cargo build".to_string()),
+            )]
+        );
+
+        let session_before = rules(crate::types::permissions::PermissionRuleSource::Session);
+        let row = answer(
+            "toolu_bare",
+            PermissionPromptResponse::new(PermissionPromptChoice::AlwaysAllow),
+        );
+        let mut session_expected = session_before;
+        session_expected.push(row.request.rule.clone());
+        assert_eq!(
+            rules(crate::types::permissions::PermissionRuleSource::Session),
+            session_expected
+        );
+
+        // A rejection writes nothing (`PermissionContext.ts:154-173`).
+        let revision = fixture.store.revision();
+        answer(
+            "toolu_reject",
+            PermissionPromptResponse::new(PermissionPromptChoice::Deny),
+        );
+        assert_eq!(fixture.store.revision(), revision);
 
         let _ = std::fs::remove_dir_all(&fixture.root);
     }

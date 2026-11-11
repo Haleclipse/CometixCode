@@ -774,9 +774,11 @@ pub struct PermissionPromptResponse {
     pub updated_input: Option<serde_json::Value>,
     /// Maps to CC `ToolUseConfirm.onAllow(updatedInput, permissionUpdates, ...)`.
     /// These updates come from tool-specific permission dialogs (for example
-    /// Bash prefix rules, WebFetch domain rules, and file-session updates) and
-    /// must be applied to the in-session `ToolPermissionContext` before the
-    /// approved tool executes.
+    /// Bash prefix rules, WebFetch domain rules, and file-session updates).
+    /// Whoever produces the response applies them to the live permission
+    /// context before handing it on (CC `persistPermissions`,
+    /// `PermissionContext.ts:139-146`); the tool execution that receives the
+    /// response re-reads that context.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_updates: Vec<PermissionUpdate>,
     /// Maps to CC `ToolUseConfirm.onAllow(..., feedback)` and

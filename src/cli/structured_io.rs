@@ -797,10 +797,10 @@ async fn execute_permission_request_hooks_for_sdk(
                 return Some(
                     PermissionPromptResponse::allow_once_with_input(final_input)
                         // CC's decision has no updatedPermissions field
-                        // (`:834-842`); the response still carries them so the
-                        // query actor projects the in-session permission
-                        // context (this port bridges two containers — see
-                        // `normalized_sdk_permission_response`).
+                        // (`:834-842`). The response carries them as a record
+                        // of what this producer applied above; a context with
+                        // no store handle applies them to its own copy, any
+                        // other only re-reads the store.
                         .with_permission_updates(updated_permissions.clone())
                         .with_decision_reason(Some(PermissionDecisionReason::Hook {
                             hook_name: "PermissionRequest".to_string(),
@@ -944,9 +944,10 @@ fn normalized_sdk_permission_response(
     }
     // CC `:96-106` — an allow's `updatedPermissions` is projected into the
     // live AppState FIRST (`:98-104` `toolUseContext.setAppState`), then
-    // persisted (`:105`). The response still carries the updates so the query
-    // actor's `apply_prompt_response` projects them into its in-session
-    // permission context (CC has one container; this port bridges two).
+    // persisted (`:105`). This is the only place they are applied: the query
+    // that receives the response re-reads the store. The response still
+    // carries them for a context with no store handle, whose copy is its
+    // only state.
     if !normalization.updated_permissions.is_empty() {
         app_store.set_app_state(|state| {
             state.tool_permission_context = std::sync::Arc::new(
@@ -1351,8 +1352,8 @@ mod tests {
                 && rule.rule_content.as_deref() == Some("echo updated")),
             "the normalizer must project updatedPermissions into AppState (CC :98-104); got {session_rules:?}"
         );
-        // The response still carries the updates for the query actor's
-        // in-session projection (the port bridges two containers).
+        // The response still carries the updates, explicitly, so the choice's
+        // own defaults are not substituted for them.
         assert!(response.permission_updates_explicit);
         assert_eq!(response.permission_updates.len(), 1);
     }

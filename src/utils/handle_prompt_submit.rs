@@ -504,7 +504,12 @@ impl HandlePromptSubmit {
         if let Some(SlashCommandAction::ApplyPlanMode { next_context }) =
             processed.local_action.as_ref()
         {
-            tool_use_context.update_permission_context(next_context.clone());
+            // `/plan` wrote the store itself (`commands/plan/plan.rs#call`);
+            // the context this query starts on reads that back. A context
+            // with no store handle has only its copy, so it takes the value.
+            if !tool_use_context.sync_permission_context_from_app_state() {
+                tool_use_context.tool_permission_context = next_context.clone();
+            }
         }
         let query_params = processed.should_query.then(|| QueryParams {
             turn_id,

@@ -1940,8 +1940,7 @@ fn auto_mode_pre_classifier_fast_path(
             {
                 // CC `:607-619` spreads the context and overrides ONLY
                 // `getAppState`, so the overlay is local to this one call and is
-                // never written back. `update_permission_context` would commit
-                // to the live AppStore, so the field is set directly.
+                // never written back; the field is set on this call's copy.
                 let fallback_context;
                 let base_context = if let Some(context) = tool_use_context {
                     context
@@ -2669,14 +2668,17 @@ pub fn decision_for_choice(
     }
 }
 
+/// The decision half of [`apply_prompt_response`]: what the answer decides and
+/// which updates it carries, without applying them to any context.
+///
 /// Maps to CC `ToolUseConfirm.onAllow(updatedInput, permissionUpdates, ...)`
-/// resolving into a permission decision and mutating the live permission
-/// context before tool execution resumes.
-pub fn apply_prompt_response(
-    context: &ToolPermissionContext,
+/// resolving into a permission decision. An answer that passed
+/// `permissionUpdates` explicitly keeps exactly those; a bare choice takes the
+/// choice's own ([`decision_for_choice`]).
+pub fn decision_for_response(
     request: &PermissionRequest,
     response: &PermissionPromptResponse,
-) -> (ToolPermissionContext, PromptDecision) {
+) -> PromptDecision {
     let mut decision = decision_for_choice(request, response.choice);
     if matches!(decision.behavior, PermissionBehavior::Allow) {
         if response.permission_updates_explicit || !response.permission_updates.is_empty() {
@@ -2684,6 +2686,18 @@ pub fn apply_prompt_response(
         }
         decision.updated_input = response.updated_input.clone();
     }
+    decision
+}
+
+/// [`decision_for_response`], plus the context that results from applying the
+/// decision's updates to `context`. Pure: where the result goes is the
+/// caller's business.
+pub fn apply_prompt_response(
+    context: &ToolPermissionContext,
+    request: &PermissionRequest,
+    response: &PermissionPromptResponse,
+) -> (ToolPermissionContext, PromptDecision) {
+    let decision = decision_for_response(request, response);
     let next_context = apply_permission_updates(context, &decision.updates);
     (next_context, decision)
 }

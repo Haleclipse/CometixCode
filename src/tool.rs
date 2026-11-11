@@ -174,6 +174,32 @@ impl AppStoreRef {
         self.store.is_some() || self.get_state_override.0.is_some()
     }
 
+    /// Maps to: CC `ToolUseContext.getAppState()` — the handle-only body of
+    /// [`ToolUseContext::get_app_state`]. A `getAppState` wrapper holds "the
+    /// previous getAppState" (`SkillTool.ts:781` `const previousGetAppState =
+    /// modifiedContext.getAppState`); a clone of these handles is that value,
+    /// without the context around it.
+    ///
+    /// When `avoid_permission_prompts_overlay` is set, returns a cloned view
+    /// with `shouldAvoidPermissionPrompts` forced on (no store write).
+    pub fn get_app_state(&self) -> Option<std::sync::Arc<crate::state::app_state_store::AppState>> {
+        let snap = if self.get_state_override.0.is_some() {
+            self.get_state_override.get()?
+        } else {
+            self.store.as_ref()?.get()
+        };
+        if self.avoid_permission_prompts_overlay
+            && !snap.tool_permission_context.should_avoid_permission_prompts
+        {
+            let mut state = (*snap).clone();
+            let mut permission = (*state.tool_permission_context).clone();
+            permission.should_avoid_permission_prompts = true;
+            state.tool_permission_context = std::sync::Arc::new(permission);
+            return Some(std::sync::Arc::new(state));
+        }
+        Some(snap)
+    }
+
     /// Maps to: CC `ToolUseContext.setAppState(f)` — the handle-only body of
     /// [`ToolUseContext::set_app_state`], for the seams that hold the store
     /// handles without the surrounding context (the headless permission tail
@@ -1767,21 +1793,36 @@ impl ToolUseContext {
     /// When `app_store.avoid_permission_prompts_overlay` is set, returns a
     /// cloned view with `shouldAvoidPermissionPrompts` forced on (no store write).
     pub fn get_app_state(&self) -> Option<std::sync::Arc<crate::state::app_state_store::AppState>> {
-        let snap = if self.app_store.get_state_override.0.is_some() {
-            self.app_store.get_state_override.get()?
-        } else {
-            self.app_store.store.as_ref()?.get()
-        };
-        if self.app_store.avoid_permission_prompts_overlay
-            && !snap.tool_permission_context.should_avoid_permission_prompts
-        {
-            let mut state = (*snap).clone();
-            let mut permission = (*state.tool_permission_context).clone();
-            permission.should_avoid_permission_prompts = true;
-            state.tool_permission_context = std::sync::Arc::new(permission);
-            return Some(std::sync::Arc::new(state));
-        }
-        Some(snap)
+        self.app_store.get_app_state()
+    }
+
+    /// Maps to: CC wrapping `getAppState` on a context copy —
+    ///
+    /// ```ts
+    /// const previousGetAppState = modifiedContext.getAppState
+    /// modifiedContext = {
+    ///   ...modifiedContext,
+    ///   getAppState() {
+    ///     const appState = previousGetAppState()
+    ///     return { ...appState, /* the projection */ }
+    ///   },
+    /// }
+    /// ```
+    ///
+    /// (`tools/SkillTool/SkillTool.ts:779-799`, `:824-836`). The projection
+    /// runs on every read, over whatever the previous getter returns at that
+    /// moment, so nothing it adds reaches the store.
+    pub fn wrap_get_app_state(
+        &mut self,
+        project: impl Fn(&mut crate::state::app_state_store::AppState) + Send + Sync + 'static,
+    ) {
+        let previous = self.app_store.clone();
+        self.app_store.get_state_override = GetAppStateCallback::new(move || {
+            let state = previous.get_app_state()?;
+            let mut projected = (*state).clone();
+            project(&mut projected);
+            Some(std::sync::Arc::new(projected))
+        });
     }
 
     /// Maps to: CC `ToolUseContext.setAppState(f)`.
@@ -1832,33 +1873,66 @@ impl ToolUseContext {
         }
     }
 
-    /// Maps to: CC `setAppState` for `toolPermissionContext` — updates the
-    /// local snapshot and commits to the live store when attached.
-    pub fn update_permission_context(&mut self, context: ToolPermissionContext) {
-        self.tool_permission_context = context.clone();
-        if let Some(store) = &self.app_store.store {
-            store.set_tool_permission_context(context);
+    /// The context half of CC `persistPermissions`
+    /// (`hooks/toolPermission/PermissionContext.ts:142-145`) for a caller that
+    /// holds a tool-use context rather than the REPL's setter: an interactive
+    /// PermissionRequest hook allow (`:319-335` `handleHookAllow`), which this
+    /// port resolves on the asking query's own thread.
+    ///
+    /// CC reads `toolUseContext.getAppState()` there and hands the result to
+    /// the REPL's `setToolPermissionContext`. For a subagent that read is the
+    /// agent's transformed view (`runAgent.ts:416-497`), and after a skill ran
+    /// it is the skill's wrapped view (`SkillTool.ts:779-799`), so CC writes
+    /// the agent's mode and rule map, or the skill's command rules, into the
+    /// session's state. This applies the updates to the store's own value
+    /// (`permission_context::apply_permission_updates_to_store`) and does not
+    /// reproduce that. Like the REPL's setter, the write is not behind
+    /// `writable`.
+    ///
+    /// A context with no store handle has only its own copy, so the updates
+    /// are applied there.
+    pub fn apply_permission_updates(
+        &mut self,
+        updates: &[crate::types::permissions::PermissionUpdate],
+    ) {
+        if updates.is_empty() {
+            return;
         }
-    }
-
-    /// Push the local permission snapshot to the store (after external mutation).
-    pub fn commit_permission_context_to_store(&self) {
-        if let Some(store) = &self.app_store.store {
-            store.set_tool_permission_context(self.tool_permission_context.clone());
-        }
-    }
-
-    /// Refresh local permission/mcp snapshots from the live store.
-    pub fn refresh_from_app_store(&mut self) {
         let Some(store) = &self.app_store.store else {
+            self.tool_permission_context =
+                crate::utils::permissions::permission_update::apply_permission_updates(
+                    &self.tool_permission_context,
+                    updates,
+                );
             return;
         };
-        let snap = store.get();
-        self.tool_permission_context = (*snap.tool_permission_context).clone();
-        self.mcp_state = (*snap.mcp).clone();
-        self.channel_permission_callbacks = snap.channel_permission_callbacks.clone();
-        self.verbose = snap.verbose;
-        self.agent_definitions = snap.agent_definitions.clone();
+        crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
+            store, updates,
+        );
+        self.sync_permission_context_from_app_state();
+    }
+
+    /// Bring the context's permission copy up to the live
+    /// `getAppState().toolPermissionContext`, which is what CC reads at every
+    /// use (`utils/permissions/permissions.ts:1167-1171`). Returns `false`
+    /// when the context has no store handle, leaving the copy as it is: there
+    /// the copy is the only state.
+    ///
+    /// The copy never flows the other way. Whoever changes the permission
+    /// context writes the store (`set_app_state`, [`Self::apply_permission_updates`],
+    /// the REPL's setter); this is how a context that was cloned earlier sees
+    /// that write.
+    pub fn sync_permission_context_from_app_state(&mut self) -> bool {
+        if self.app_store.store.is_none() {
+            return false;
+        }
+        match self.get_app_state() {
+            Some(state) => {
+                self.tool_permission_context = (*state.tool_permission_context).clone();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Maps to CC reading/writing `ToolUseContext.options` as one object in
@@ -3325,5 +3399,149 @@ mod tests {
         assert_eq!(observed.lock().unwrap().last().copied(), Some(true));
         context.mark_complete("cancel");
         assert_eq!(observed.lock().unwrap().last().copied(), Some(false));
+    }
+
+    fn session_allow_rule(tool_name: &str) -> crate::types::permissions::PermissionUpdate {
+        crate::types::permissions::PermissionUpdate::AddRules {
+            destination: crate::types::permissions::PermissionUpdateDestination::Session,
+            behavior: crate::types::permissions::PermissionBehavior::Allow,
+            rules: vec![crate::types::permissions::PermissionRuleValue::new(
+                tool_name, None,
+            )],
+        }
+    }
+
+    fn session_allow_rules(
+        context: &ToolPermissionContext,
+    ) -> Vec<crate::types::permissions::PermissionRuleValue> {
+        context
+            .always_allow_rules
+            .get(&crate::types::permissions::PermissionRuleSource::Session)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// CC `PermissionContext.ts:142-145`, run where another thread can write
+    /// the same context: the updates land on what the store holds when they
+    /// are applied, not on what this context read when it was cloned, and the
+    /// context then reads the result back.
+    #[test]
+    fn apply_permission_updates_lands_on_the_stores_current_value() {
+        use crate::types::permissions::PermissionMode;
+
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let mut context = ToolUseContext::default().with_app_store(store.clone());
+        // Someone else changes the mode after this context took its copy.
+        store.replace_with(|state| {
+            let mut permission = (*state.tool_permission_context).clone();
+            permission.mode = PermissionMode::AcceptEdits;
+            state.set_tool_permission_context(permission);
+        });
+        assert_eq!(context.tool_permission_context.mode, PermissionMode::Default);
+
+        context.apply_permission_updates(&[session_allow_rule("Bash")]);
+
+        let stored = store.tool_permission_context();
+        assert_eq!(stored.mode, PermissionMode::AcceptEdits);
+        assert_eq!(
+            session_allow_rules(&stored),
+            vec![crate::types::permissions::PermissionRuleValue::new(
+                "Bash", None
+            )]
+        );
+        assert_eq!(context.tool_permission_context, stored);
+
+        // No updates is no write (`PermissionContext.ts:140`).
+        let revision = store.revision();
+        context.apply_permission_updates(&[]);
+        assert_eq!(store.revision(), revision);
+    }
+
+    /// A context with no store handle has only its copy: the updates go
+    /// there, and there is nothing to read back.
+    #[test]
+    fn a_context_without_a_store_keeps_permission_state_on_its_copy() {
+        let mut context = ToolUseContext::default();
+        assert!(!context.sync_permission_context_from_app_state());
+
+        context.apply_permission_updates(&[session_allow_rule("Bash")]);
+
+        assert_eq!(
+            session_allow_rules(&context.tool_permission_context),
+            vec![crate::types::permissions::PermissionRuleValue::new(
+                "Bash", None
+            )]
+        );
+        assert!(!context.sync_permission_context_from_app_state());
+        assert_eq!(session_allow_rules(&context.tool_permission_context).len(), 1);
+    }
+
+    /// CC `SkillTool.ts:779-799`, `:824-836`: each wrapper calls the
+    /// `getAppState` it replaced, so wrappers chain, every read is computed
+    /// from what the store holds at that moment, and nothing reaches the
+    /// store.
+    #[test]
+    fn wrap_get_app_state_projects_every_read_and_chains() {
+        use crate::types::permissions::{PermissionMode, PermissionRuleSource, PermissionRuleValue};
+
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let mut context = ToolUseContext::default().with_app_store(store.clone());
+        context.wrap_get_app_state(|state| {
+            let mut permission = (*state.tool_permission_context).clone();
+            permission
+                .always_allow_rules
+                .entry(PermissionRuleSource::Command)
+                .or_default()
+                .push(PermissionRuleValue::new("Write", None));
+            state.tool_permission_context = std::sync::Arc::new(permission);
+        });
+        context.wrap_get_app_state(|state| {
+            state.effort_value = Some(crate::utils::effort::EffortValue::Named("low".into()));
+        });
+
+        let command_rules = |state: &crate::state::app_state_store::AppState| {
+            state
+                .tool_permission_context
+                .always_allow_rules
+                .get(&PermissionRuleSource::Command)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let read = context.get_app_state().unwrap();
+        assert_eq!(
+            command_rules(&read),
+            vec![PermissionRuleValue::new("Write", None)]
+        );
+        assert_eq!(
+            read.effort_value,
+            Some(crate::utils::effort::EffortValue::Named("low".into()))
+        );
+        assert_eq!(read.tool_permission_context.mode, PermissionMode::Default);
+
+        // The store is untouched, and a later store write shows through.
+        let stored = store.get();
+        assert!(command_rules(&stored).is_empty());
+        assert_eq!(stored.effort_value, None);
+        store.replace_with(|state| {
+            let mut permission = (*state.tool_permission_context).clone();
+            permission.mode = PermissionMode::Plan;
+            state.set_tool_permission_context(permission);
+        });
+        let read = context.get_app_state().unwrap();
+        assert_eq!(read.tool_permission_context.mode, PermissionMode::Plan);
+        assert_eq!(
+            command_rules(&read),
+            vec![PermissionRuleValue::new("Write", None)]
+        );
+
+        // The copy follows the wrapped read, not the bare store.
+        assert!(context.sync_permission_context_from_app_state());
+        assert_eq!(context.tool_permission_context, *read.tool_permission_context);
     }
 }

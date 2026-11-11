@@ -129,22 +129,21 @@ impl SkillContextModifier {
 
     /// Maps to: CC `SkillTool.ts:776-838` — the closure body, in order.
     ///
-    /// CC chains `getAppState` wrappers and spreads `options`; this port's
-    /// `ToolUseContext` carries `tool_permission_context`, `main_loop_model`
-    /// and `effort_value` as snapshot fields on the context itself, and the
-    /// permission engine reads `context.tool_permission_context`
-    /// (`hooks/use_can_use_tool.rs:372`) the way CC's reads
-    /// `context.getAppState().toolPermissionContext`
-    /// (`utils/permissions/permissions.ts:1167-1171`). So the wrapper chain
-    /// becomes a direct write to those fields.
+    /// CC chains `getAppState` wrappers and spreads `options`, and so does
+    /// this: the allowed tools and the effort are projections on the read
+    /// (`ToolUseContext::wrap_get_app_state`), the model is a write to the
+    /// context's own `main_loop_model`. Nothing goes to the `AppStore` — CC's
+    /// modifier never calls `setAppState`, and `REPL.tsx:3688-3696` states the
+    /// rule for the sibling effort override ("wrapping getAppState keeps the
+    /// override out of the global store so background agents and UI
+    /// subscribers never see it").
     ///
-    /// The write deliberately does NOT go through
-    /// `ToolUseContext::update_permission_context`: that also pushes the
-    /// snapshot into the `AppStore`, and CC's modifier never calls
-    /// `setAppState` — `REPL.tsx:3688-3696` states the rule for the sibling
-    /// effort override ("wrapping getAppState keeps the override out of the
-    /// global store so background agents and UI subscribers never see it").
+    /// The context still carries `tool_permission_context` and `effort_value`
+    /// as fields its readers use, so each is brought up to what the wrapped
+    /// read now returns. A context with no store handle has no read to wrap;
+    /// there those fields are the only state and take the change directly.
     pub fn modify_context(&self, context: &mut crate::tool::ToolUseContext) {
+        let has_store = context.app_store.store.is_some();
         // `if (allowedTools.length > 0)` — union into `alwaysAllowRules.command`.
         // CC dedupes with `new Set([...existing, ...allowedTools])` over rule
         // STRINGS; this port stores parsed `PermissionRuleValue`s, so the same
@@ -159,17 +158,28 @@ impl SkillContextModifier {
                     )
                 })
                 .collect::<Vec<_>>();
-            let mut permission = context.tool_permission_context.clone();
-            let entry = permission
-                .always_allow_rules
-                .entry(crate::types::permissions::PermissionRuleSource::Command)
-                .or_default();
-            for rule in rules {
-                if !entry.contains(&rule) {
-                    entry.push(rule);
-                }
+            let union_into_command_rules =
+                move |permission: &mut crate::tool::ToolPermissionContext| {
+                    let entry = permission
+                        .always_allow_rules
+                        .entry(crate::types::permissions::PermissionRuleSource::Command)
+                        .or_default();
+                    for rule in &rules {
+                        if !entry.contains(rule) {
+                            entry.push(rule.clone());
+                        }
+                    }
+                };
+            if has_store {
+                context.wrap_get_app_state(move |state| {
+                    let mut permission = (*state.tool_permission_context).clone();
+                    union_into_command_rules(&mut permission);
+                    state.tool_permission_context = std::sync::Arc::new(permission);
+                });
+                context.sync_permission_context_from_app_state();
+            } else {
+                union_into_command_rules(&mut context.tool_permission_context);
             }
-            context.tool_permission_context = permission;
         }
 
         // `if (model)` — JS truthiness, so an empty `model:` is falsy and does
@@ -186,6 +196,12 @@ impl SkillContextModifier {
 
         // `if (effort !== undefined)` — presence, not truthiness.
         if let Some(effort) = self.effort.clone() {
+            if has_store {
+                let reported = effort.clone();
+                context.wrap_get_app_state(move |state| {
+                    state.effort_value = Some(reported.clone());
+                });
+            }
             context.effort_value = Some(effort);
         }
     }
