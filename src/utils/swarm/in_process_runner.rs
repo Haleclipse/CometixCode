@@ -10,7 +10,7 @@
 //! the `runAgent` message-yield seam, and the prompt loop mirrors the official
 //! in-process autocompaction/reset branch. Teammate permission asks (#156)
 //! resolve on the path the child query actually reaches
-//! (`run_agent.rs#ask_parent_for_agent_permission`): the leader's dialog with
+//! (`use_can_use_tool.rs#resolve_permission_ask`): the leader's dialog with
 //! a worker badge through the inherited `interactive_permission_sink` — wrapped
 //! per turn by [`teammate_leader_dialog_sink`], which carries CC's abort race
 //! and permission-wait report (CC `createInProcessCanUseTool`'s standard leg) —
@@ -176,9 +176,10 @@ fn teammate_user_message(content: String) -> Message {
 /// and in `recheckPermission` (`:321-323`), but NOT in the entry's own
 /// `onAbort` (`:240-249`) — there the dialog is already removing itself.
 ///
-/// `None` (abort, or a leader that dropped the entry) leaves the caller's deny
-/// in place, which is CC's `{ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE }`
-/// after `toolExecution.ts` turns it into the subagent reject copy.
+/// `None` (abort, or a leader that dropped the entry) is settled by the asker
+/// as the dialog's reject (`use_can_use_tool.rs#resolve_permission_ask`), which
+/// for a teammate is CC's `{ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE }`
+/// once `cancel_and_abort` picks the subagent copy.
 fn teammate_leader_dialog_sink(
     leader_sink: crate::tool::InteractivePermissionSink,
     task_id: String,
@@ -244,7 +245,7 @@ fn teammate_leader_dialog_sink(
 /// #156 re-homed this from the deleted `create_in_process_can_use_tool`
 /// callback: that callback fed `RunAgentInput.can_use_tool`, which #141
 /// deliberately never read, so none of it ever ran. The live caller is
-/// `run_agent.rs#ask_parent_for_agent_permission` (the path a teammate's ask
+/// `use_can_use_tool.rs#resolve_permission_ask` (the path a teammate's ask
 /// actually reaches). The evaluation half of the deleted callback
 /// (`hasPermissionsToUseTool` + non-ask passthrough) is NOT re-homed — the
 /// child query's own permission gate already runs it, which is the single
@@ -278,9 +279,12 @@ fn teammate_leader_dialog_sink(
 /// never writes `pendingWorkerRequest` (zero hits in `inProcessRunner.ts`; that
 /// state belongs to the out-of-process `swarmWorkerHandler.ts`).
 ///
-/// `None` means unresolved (send failed / aborted); the caller keeps its
-/// existing deny, which lands on the SUBAGENT reject copy the same way CC
-/// resolves `SUBAGENT_REJECT_MESSAGE`.
+/// `None` means unresolved (send failed / aborted); the asker settles it as
+/// the dialog's reject (`use_can_use_tool.rs#resolve_permission_ask`), which
+/// `cancel_and_abort` turns into the SUBAGENT reject copy — CC's
+/// `resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })` at
+/// `:388-391` / `:435-438`. A failed send differs: CC fires it with `void`
+/// and keeps waiting (`:383`), this port rejects at once.
 pub(crate) async fn resolve_teammate_ask_via_mailbox(
     identity: &TeammateContext,
     request: &crate::types::permissions::PermissionRequest,
@@ -1367,7 +1371,7 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         // per iteration around THIS turn's controller. The guard is CC's own
         // `if (setToolUseConfirmQueue)` (`:198`): with no leader queue the ask
         // must still reach the mailbox fallback, and
-        // `run_agent.rs#ask_parent_for_agent_permission` selects that leg by
+        // `use_can_use_tool.rs#resolve_permission_ask` selects that leg by
         // `interactive_permission_sink.is_some()` — installing a wrapper over an
         // absent leader sink would report a dialog leg that cannot answer, and
         // keeping an inherited non-leader sink would skip the mailbox.
@@ -1465,7 +1469,7 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
                         // `query()` threads it to the child's tool execution; this
                         // port's teammate permission behaviors live on the ask
                         // path the child actually reaches
-                        // (`run_agent.rs#ask_parent_for_agent_permission`: the
+                        // (`use_can_use_tool.rs#resolve_permission_ask`: the
                         // `teammate_leader_dialog_sink` wrapper installed above,
                         // which `create_subagent_context`'s clone carries to the
                         // child, or `resolve_teammate_ask_via_mailbox` when no
@@ -2603,10 +2607,12 @@ mod tests {
     }
 
     /// The withdrawal's null branch: CC's `:214-216` runs
-    /// `setToolUseConfirmQueue(...)` on the setter captured at `:195`, which is
-    /// only reached inside `if (setToolUseConfirmQueue)`. With no registered
-    /// leader queue there is nothing to withdraw from, and the abort must still
-    /// stop the teammate waiting.
+    /// `setToolUseConfirmQueue(...)` on the setter captured at `:195`, the
+    /// same one that pushed the row. With no registered leader queue the
+    /// wrapper's own withdrawal has nothing to go through, so the row leaves
+    /// through the dialog leg that pushed it, whose dropped ask withdraws it
+    /// (`interactive_handler.rs#create_repl_interactive_permission_sink`), and
+    /// the abort still stops the teammate waiting.
     #[test]
     fn teammate_dialog_abort_without_a_registered_bridge_still_stops_waiting() {
         let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
@@ -2642,7 +2648,7 @@ mod tests {
         aborter.join().expect("aborter panicked");
 
         assert!(response.is_none());
-        assert_eq!(leader.queue.lock().unwrap().len(), 1);
+        assert!(leader.queue.lock().unwrap().is_empty());
     }
 
     /// Maps to: CC `inProcessRunner.ts:179-181` / `:191-193` — the two

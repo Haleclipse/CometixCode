@@ -192,7 +192,7 @@ pub async fn resume_agent_background(
     // by `create_subagent_context` (`ToolUseContext` clone) and read at the
     // `tool_execution.rs` decide sites, while the `ask` dialog leg is the
     // inherited `interactive_permission_sink`
-    // (`run_agent.rs#resolve_agent_permission_request`). The former
+    // (`use_can_use_tool.rs#resolve_permission_ask`). The former
     // re-borrowing closure here fed `RunAgentInput.can_use_tool`, which #141
     // deliberately never read — it was dead on arrival and is deleted, not
     // re-wired.

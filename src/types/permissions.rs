@@ -319,34 +319,17 @@ pub struct MailboxPermissionResponseTarget {
 }
 
 /// How a settled row hands its decision back to the pending `canUseTool`
-/// promise. CC has one form — the `resolve` of the promise the asking
-/// `canUseTool` returned, closed over by the queued entry
-/// (`interactiveHandler.ts:57-60`, `inProcessRunner.ts:199`) — because CC's
-/// asker and the queue live in one process on one event loop. This port
-/// evaluates permissions on query-actor threads, so the same `resolve` takes
-/// two transports depending on which actor is parked on the promise.
+/// promise: the `resolve` of the promise the asking `canUseTool` returned,
+/// closed over by the queued entry (`interactiveHandler.ts:57-60`,
+/// `inProcessRunner.ts:199`). The asker parks on the `bounded(1)` hand-off
+/// `interactive_handler.rs#create_repl_interactive_permission_sink` awaits,
+/// whichever query asked — the REPL's own or a nested one.
 #[derive(Clone)]
-enum PermissionResponseDelivery {
-    /// The asking query is NOT the one the REPL drives (a subagent's or
-    /// teammate's nested query): the promise is the `bounded(1)` hand-off
-    /// `interactive_handler.rs#create_repl_interactive_permission_sink` awaits.
-    Channel(async_channel::Sender<PermissionPromptResponse>),
-    /// The asking query IS the one the REPL drives: the promise lives inside
-    /// that actor and is settled by `QueryCommand::PermissionResponse` on the
-    /// command channel of the handle that raised THIS row — not on whichever
-    /// query the REPL happens to consider active when the answer arrives.
-    Command(
-        #[allow(clippy::type_complexity)]
-        Arc<dyn Fn(PermissionPromptResponse) -> bool + Send + Sync>,
-    ),
-}
+struct PermissionResponseDelivery(async_channel::Sender<PermissionPromptResponse>);
 
 impl PermissionResponseDelivery {
     fn deliver(&self, response: PermissionPromptResponse) -> bool {
-        match self {
-            Self::Channel(sender) => sender.try_send(response).is_ok(),
-            Self::Command(send) => send(response),
-        }
+        self.0.try_send(response).is_ok()
     }
 }
 
@@ -403,31 +386,17 @@ struct PermissionResolveOnce {
 /// `createResolveOnce` guard those callbacks share
 /// ([`PermissionResolveOnce`]).
 ///
-/// Cometix only needed the per-entry form once a subagent's query could raise a
-/// dialog: `QueryCommand::PermissionDecision` addresses the REPL's own
-/// `active_query` actor, which is not the actor that asked when the request came
-/// from a subagent (`tools/AgentTool/runAgent.ts:753` hands the parent's
-/// `canUseTool` to the subagent's `query(...)`). The entry itself is unchanged —
-/// CC has one `ToolUseConfirm` type and one queue for every asking caller.
+/// CC has one `ToolUseConfirm` type and one queue for every asking caller, and
+/// the entry is the same here for the REPL's own query and a subagent's
+/// (`tools/AgentTool/runAgent.ts:753` hands the parent's `canUseTool` to the
+/// subagent's `query(...)`).
 #[derive(Clone, Default)]
 pub struct PermissionPromptResponder(Option<Arc<PermissionResolveOnce>>);
 
 impl PermissionPromptResponder {
-    /// The nested-query transport: CC's `resolve` for a promise another actor
-    /// is parked on.
+    /// CC's `resolve` for the promise the asking actor is parked on.
     pub fn new(sender: async_channel::Sender<PermissionPromptResponse>) -> Self {
-        Self::with_delivery(PermissionResponseDelivery::Channel(sender))
-    }
-
-    /// The REPL's own query transport: CC's `resolve` for a promise the REPL's
-    /// `active_query` actor is parked on, settled with
-    /// `QueryCommand::PermissionResponse`. `send` returns whether the command
-    /// reached the actor, which is this transport's "a waiter got it".
-    pub fn from_command_sink<F>(send: F) -> Self
-    where
-        F: Fn(PermissionPromptResponse) -> bool + Send + Sync + 'static,
-    {
-        Self::with_delivery(PermissionResponseDelivery::Command(Arc::new(send)))
+        Self::with_delivery(PermissionResponseDelivery(sender))
     }
 
     fn with_delivery(delivery: PermissionResponseDelivery) -> Self {
@@ -510,10 +479,9 @@ impl PartialEq for PermissionPromptResponder {
 impl Eq for PermissionPromptResponder {}
 
 /// This currently stores the UI request projection and official queue metadata.
-/// `onAllow`/`onReject` are `responder` when the asking query owns the pending
-/// promise (a subagent's query), `QueryCommand::PermissionDecision` for the
-/// REPL's own active query, and `mailbox_response_target` for out-of-process
-/// teammate prompts.
+/// `onAllow`/`onReject` are `responder` for every query's ask — the asking
+/// query owns the pending promise, the REPL's own as much as a subagent's —
+/// and `mailbox_response_target` for out-of-process teammate prompts.
 ///
 /// `onAbort` / `recheckPermission` (CC `PermissionRequest.tsx:158-165`) are not
 /// fields here — they are BEHAVIORS, and the carrier they were waiting on
@@ -545,15 +513,10 @@ impl Eq for PermissionPromptResponder {}
 ///   teammate's abort — takes the same atomic `claim()` before it persists,
 ///   writes the live context, or resolves.
 ///
-/// The REPL's own prompts used to carry no resolver at all, which left the
-/// sweep unable to settle them (`interactiveHandler.ts:204-231` had nothing to
-/// resolve) and left the answer addressed at whichever query was active when
-/// the key was pressed. They now carry
-/// `PermissionResponseDelivery::Command`: the same per-entry resolver, whose
-/// transport is `QueryCommand::PermissionResponse` on the command channel of
-/// the handle that RAISED the row (`screens/repl.rs`, `QueryEvent::
-/// PermissionRequest`). Rows with no resolver are now only the scripted
-/// `pending_responses` runtime's, which has no second racer.
+/// Every query's ask rows carry their asker's resolver, the REPL's own
+/// included (they come through the same dialog leg as a subagent's). Rows with
+/// no resolver are only the scripted `pending_responses` runtime's, which has
+/// no second racer.
 /// Maps to: CC `components/permissions/PermissionRequest.tsx` / `ToolUseConfirm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolUseConfirm {
@@ -577,9 +540,11 @@ pub struct ToolUseConfirm {
     /// state holds NOW under the agent's overlay — a "don't ask again"
     /// answered on another row included.
     ///
-    /// `None` means "the leader's live context IS the asking context", which is
-    /// the REPL's own rows: CC gives them the REPL's `toolUseContext`, whose
-    /// `getAppState` is the untransformed store read.
+    /// `None` is the scripted `pending_responses` runtime's row, which has no
+    /// asker; it is re-evaluated against the leader's live context. Every
+    /// query's row — the REPL's own included — carries the asking context's
+    /// handles, which after an inline Skill is no longer the untransformed
+    /// store read.
     ///
     /// Why it must ride the row rather than be re-derived: `agentGetAppState`
     /// both NARROWS (`runAgent.ts:421-434`, a `plan` agent under a `default`

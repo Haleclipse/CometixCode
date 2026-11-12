@@ -5,7 +5,7 @@
 //! CLI structured-I/O parsing and control dispatch remain in `cli/print.rs`.
 
 use crate::cli::CliConfig;
-use crate::query::{QueryCommand, QueryEvent};
+use crate::query::QueryEvent;
 use crate::types::message::{AssistantContent, Message};
 use crate::utils::process_env::JsTruthy;
 use crate::utils::process_user_input::process_slash_command::{self, SlashCommandAction};
@@ -1085,12 +1085,14 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // `QueryEngine.ts:680`: this ask's query runs on the wrapped `canUseTool`,
     // and so does every subagent it starts.
     context.permission_denials = permission_denials.clone();
-    // A subagent runs on its parent's `canUseTool` (`runAgent.ts:753`). With
-    // `--permission-prompt-tool stdio` that is `structuredIO.createCanUseTool`
-    // (`print.ts:4273-4275`), so a subagent's ask reaches the SDK as the main
-    // thread's does, under the subagent's own `agent_id` (`structuredIO.ts:601`)
-    // and abort signal.
-    // The main thread's asks still come out as `QueryEvent::PermissionRequest`.
+    // The `ask` arm of print's `canUseTool`. With `--permission-prompt-tool
+    // stdio` it is `structuredIO.createCanUseTool` (`print.ts:4273-4275`); a
+    // subagent runs on its parent's `canUseTool` (`runAgent.ts:753`), so its
+    // ask reaches the SDK as the main thread's does, under the asker's own
+    // `agent_id` (`structuredIO.ts:601`) and abort signal. Without a prompt
+    // tool there is no ask leg: `canUseTool` is the bare
+    // `hasPermissionsToUseTool` (`print.ts:4276-4293`), whose ask is the
+    // decision ([`crate::hooks::use_can_use_tool::resolve_permission_ask`]).
     context.interactive_permission_sink = match permission_resolver {
         Some(permission_resolver) => {
             let permission_resolver = permission_resolver.clone();
@@ -1912,38 +1914,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                     // `getMainLoopModel()`, `getAppState()`) is its own.
                     context.app_store = engine_app_store.clone();
                     context.main_loop_model = engine_main_loop_model.clone();
-                }
-                // The prompt leg of the main thread's `canUseTool`. The query
-                // actor records the answer (`QueryEngine.ts:261-268`).
-                QueryEvent::PermissionRequest(request) => {
-                    let tool_use_id = request.tool_use_id.clone();
-                    let response = match permission_resolver {
-                        Some(permission_resolver) => {
-                            permission_resolver(
-                                request,
-                                context.abort_controller.clone(),
-                                context.agent_id.clone(),
-                                context.app_store.clone(),
-                            )
-                            .await
-                        }
-                        // No prompt tool: `canUseTool` is the bare
-                        // `hasPermissionsToUseTool` (`print.ts:4276-4293`),
-                        // whose ask is the decision. `toolExecution.ts:995-1035`
-                        // turns it into an error tool_result carrying the
-                        // ask's own message, and the query goes on.
-                        None => crate::types::permissions::PermissionPromptResponse::new(
-                            crate::types::permissions::PermissionPromptChoice::Deny,
-                        )
-                        .with_decision_message(request.message),
-                    };
-                    let _ = handle
-                        .commands
-                        .send(QueryCommand::PermissionResponse {
-                            tool_use_id,
-                            response,
-                        })
-                        .await;
                 }
                 // `:771-783`: a tool's progress message joins the history,
                 // recorded inline (the writer drops progress), and goes out

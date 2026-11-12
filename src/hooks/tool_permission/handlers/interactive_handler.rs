@@ -37,7 +37,8 @@ pub fn handle_interactive_permission(queue: &mut Vec<ToolUseConfirm>, request: P
 /// becomes the entry's `onAllow`/`onReject` (`:158-164`), and
 /// `asking_app_store` is the `getAppState` of CC's `toolUseContext:
 /// ctx.toolUseContext` (`:97`), supplied by the asker because only the asker
-/// has it. `None` is the REPL's own row.
+/// has it. `None` is the scripted `pending_responses` runtime's row, which has
+/// no asker.
 ///
 /// Split out from the push so a producer that is not the component owning the
 /// queue can build the same entry and hand it over; the entry is identical
@@ -72,7 +73,7 @@ pub fn tool_use_confirm_for_request(
     // (`interactiveHandler.ts:92-232`). The condition under which CC is inside
     // the former is "an in-process teammate is asking", which this port reads
     // off the teammate task scope (CC's `teammateContext.ts` ALS) — the same
-    // test `run_agent.rs#ask_parent_for_agent_permission` uses one frame up to
+    // test `use_can_use_tool.rs#resolve_permission_ask` uses one frame up to
     // pick the worker badge. Both behaviours that differ between the two
     // builders hang off this one fact; see [`PermissionRowSource`].
     confirm.source = if is_in_process_teammate {
@@ -100,10 +101,19 @@ pub fn tool_use_confirm_for_request(
 /// ordinary `ToolUseConfirm`, in the ordinary queue, appended by the ordinary
 /// updater — the same setter `inProcessRunner.ts:223` pushes through.
 ///
-/// `None` from the returned future means the REPL is gone (the applier dropped
-/// the entry, or it was dropped without an answer) — callers fall back to their
-/// no-prompt behaviour rather than parking, the same rule
-/// `repl_sandbox_ask_flow` applies.
+/// `None` from the returned future means no answer will come: the asker was
+/// already aborted (CC `resolveIfAborted`, `useCanUseTool.tsx:145`), or the
+/// entry went away unanswered (the REPL cleared its queue, the applier dropped
+/// the entry, the REPL is gone). The asker settles it as the dialog's reject
+/// rather than parking (`use_can_use_tool.rs#resolve_permission_ask`).
+///
+/// For the head entry that is CC's `onCancel` → `onAbort` → `cancelAndAbort`
+/// (`REPL.tsx:2854-2857`, `interactiveHandler.ts:137-152`), with one
+/// difference: CC passes `isAbort = true`, which also aborts a subagent's own
+/// controller, while the reject here goes through `cancel_and_abort` without
+/// it. Only an agent with a controller of its own (a `bubble` fork) can tell.
+/// The other entries CC's `onCancel` clears are never settled there — their
+/// askers wait on — and get the same reject here instead of a hang.
 pub fn create_repl_interactive_permission_sink(
     set_tool_use_confirm_queue: impl Into<
         crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
@@ -114,6 +124,14 @@ pub fn create_repl_interactive_permission_sink(
         move |ask: crate::tool::InteractivePermissionAsk| {
             let set_tool_use_confirm_queue = set_tool_use_confirm_queue.clone();
             Box::pin(async move {
+                // Maps to: CC `useCanUseTool.tsx:145`
+                // `if (ctx.resolveIfAborted(resolve)) return` — an asker
+                // already aborted gets `cancelAndAbort(undefined, true)` and
+                // no dialog. `None` is settled as that reject by the asker.
+                if ask.abort_controller.is_aborted() {
+                    return None;
+                }
+                let tool_use_id = ask.request.tool_use_id.clone();
                 let (response_tx, response_rx) = async_channel::bounded(1);
                 let mut confirm = tool_use_confirm_for_request(
                     ask.request,
@@ -131,10 +149,41 @@ pub fn create_repl_interactive_permission_sink(
                     confirm = confirm.with_worker_badge(worker_badge);
                 }
                 set_tool_use_confirm_queue.push_to_queue(confirm);
-                response_rx.recv().await.ok()
+                let mut withdrawal = WithdrawUnansweredRow {
+                    set_tool_use_confirm_queue,
+                    tool_use_id: Some(tool_use_id),
+                };
+                let answer = response_rx.recv().await.ok();
+                if answer.is_some() {
+                    withdrawal.tool_use_id = None;
+                }
+                answer
             })
         },
     )
+}
+
+/// The row an ask pushed, withdrawn when the ask ends without its answer.
+///
+/// The asker stops waiting by dropping the ask — an interrupt won the race in
+/// `query.rs#wait_for_permission_decision`, `run_agent` backgrounded the agent,
+/// the query's runtime shut down. CC's pending promise has no such end, but
+/// a row nobody is waiting on is CC's own rule for withdrawal
+/// (`leader_permission_bridge.rs#claim_and_remove_from_queue`,
+/// `inProcessRunner.ts:210-216`): left in the queue it would hold the REPL's
+/// event pump and take an answer that goes nowhere.
+struct WithdrawUnansweredRow {
+    set_tool_use_confirm_queue: crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
+    tool_use_id: Option<String>,
+}
+
+impl Drop for WithdrawUnansweredRow {
+    fn drop(&mut self) {
+        if let Some(tool_use_id) = self.tool_use_id.take() {
+            self.set_tool_use_confirm_queue
+                .claim_and_remove_from_queue(&tool_use_id);
+        }
+    }
 }
 
 /// Maps to: CC `interactiveHandler.ts:204-231` `async recheckPermission()`, the
@@ -208,8 +257,9 @@ pub fn create_repl_interactive_permission_sink(
 /// `ctx.toolUseContext` is the ASKER's context, and the entry carries it
 /// (`ToolUseConfirm.asking_app_store`, the `getAppState` of CC's `toolUseContext`
 /// field at `PermissionRequest.tsx:142`, installed at the push by
-/// `interactiveHandler.ts:97` / `inProcessRunner.ts:230`). `None` means the
-/// asker is the REPL itself, whose context is the leader's live one.
+/// `interactiveHandler.ts:97` / `inProcessRunner.ts:230`). `None` is the
+/// scripted `pending_responses` runtime's row, re-evaluated against the
+/// leader's live state.
 ///
 /// That distinction is load-bearing, not decorative. #179 claimed the
 /// difference was conservative — "the transform only ever widens the mode, so
@@ -232,10 +282,10 @@ pub fn create_repl_interactive_permission_sink(
 /// Deliberate narrowings, both stated rather than hidden:
 ///
 /// - **Only entries that carry a resolver can be resolved.** Every production
-///   row now carries one — a nested query's over the sink's channel, the REPL's
-///   own over `QueryCommand::PermissionResponse` to the handle that raised it
-///   (`screens/repl.rs`, `QueryEvent::PermissionRequest`). What is left without
-///   one is the scripted `pending_responses` runtime's row
+///   row now carries one — every query's ask, the REPL's own as much as a
+///   nested one's, reaches the queue through the dialog leg
+///   ([`create_repl_interactive_permission_sink`]) with the asker's channel on
+///   it. What is left without one is the scripted `pending_responses` runtime's row
 ///   (`the_scripted_runtimes_rows_carry_no_resolver`), which no sweep can
 ///   settle and which is never withdrawn either — withdrawing without resolving
 ///   would strand the caller, strictly worse than a prompt the user answers.
@@ -577,10 +627,9 @@ mod tests {
     /// no second racer, which is why [`PermissionPromptResponder::claim`]
     /// reports a win for them.
     ///
-    /// The REPL's OWN query rows are no longer built here: `screens/repl.rs`
-    /// attaches a `PermissionResponseDelivery::Command` resolver at
-    /// `QueryEvent::PermissionRequest`, which is CC's per-entry `resolve`
-    /// (`useCanUseTool.tsx:70`) with the actor round trip as its transport.
+    /// The REPL's OWN query rows are no longer built here: they come through
+    /// the dialog leg ([`create_repl_interactive_permission_sink`]) with the
+    /// asker's channel as CC's per-entry `resolve` (`useCanUseTool.tsx:70`).
     #[test]
     fn the_scripted_runtimes_rows_carry_no_resolver() {
         let mut queue = Vec::new();

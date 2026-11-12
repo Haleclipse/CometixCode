@@ -142,15 +142,21 @@ pub(super) struct SdkControlBridge {
     /// is call order.
     ///
     /// That is why the queue is not ported rather than merely missing. The two
-    /// writers a queue would have to serialize — this `emit` and
-    /// `QueryEngine::output_sink` — are both driven by the single
+    /// writers a queue would have to serialize are this `emit` and
+    /// `QueryEngine::output_sink`. The second runs in the
     /// `while let Ok(event) = handle.events.recv().await` loop in
-    /// `query_engine::run_query`, as sibling arms of one `match`
-    /// (`QueryEvent::Message`/`Stream` → `emit_output`,
-    /// `QueryEvent::PermissionRequest` → `request_sdk_tool_permission`). One
-    /// `async_channel` drained in the actor's emission order already gives
-    /// them CC's property, so a FIFO in front of `json_line` would add a
-    /// flush-on-exit hazard and no ordering. Genuinely unreproduced, and
+    /// `query_engine::run_query`; the first, for a permission ask, runs in the
+    /// query's own `canUseTool` (the engine's dialog leg calls
+    /// `request_sdk_tool_permission`). That query is a pull generator
+    /// (`query::spawn_query_generator`): a yield returns only once the loop
+    /// has written it and advanced, so on the serial tool path the query
+    /// reaches a tool's ask only after everything it yielded before is out —
+    /// CC's `for await` property, which is what keeps `:160-162`'s
+    /// control_request behind the stream events. (The streaming tool path,
+    /// switched off, starts an ask from a task of its own and has no such
+    /// order; neither does CC's `StreamingToolExecutor`.) A FIFO in front of
+    /// `json_line` would add a flush-on-exit hazard and no ordering.
+    /// Genuinely unreproduced, and
     /// out of this file: the queue as a shutdown-ordered buffer, and the
     /// `runHeadless` accounting that rides the same drain
     /// (`lastMessage`/`messages`, `cli/print.ts:892-914`).
@@ -580,7 +586,7 @@ pub(super) async fn request_sdk_tool_permission(
         // `executeHooks` reads `toolUseContext?.agentId ?? getSessionId()`
         // (`hooks.ts:2003`).
         let agent_id = agent_id.map(str::to_string);
-        tokio::spawn(async move {
+        let hooks = async move {
             execute_permission_request_hooks_for_sdk(
                 &request,
                 &abort,
@@ -588,7 +594,17 @@ pub(super) async fn request_sdk_tool_permission(
                 &app_store,
             )
             .await
-        })
+        };
+        // The caller may be a query actor on its own per-query runtime, which
+        // cancels whatever it still holds when the query ends; the hook must
+        // outlive this request, so it goes on the process runtime with the
+        // asker's async context (PORTING A3/A5).
+        match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+            Some(handle) => handle.spawn(
+                crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(hooks),
+            ),
+            None => tokio::spawn(hooks),
+        }
     };
     let mut hook_task = Some(hook_future);
 
@@ -605,6 +621,28 @@ pub(super) async fn request_sdk_tool_permission(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(request_id);
     };
+    // An asker that stops waiting drops this future: CC's abort listener
+    // (`:490-504`) is how that ends there, so the request is cancelled the
+    // same way rather than left open on the host.
+    struct CancelOnDrop<'a, F: Fn(&SdkControlBridge, &str)> {
+        bridge: &'a SdkControlBridge,
+        request_id: &'a str,
+        cancel: &'a F,
+        armed: bool,
+    }
+    impl<F: Fn(&SdkControlBridge, &str)> Drop for CancelOnDrop<'_, F> {
+        fn drop(&mut self) {
+            if self.armed {
+                (self.cancel)(self.bridge, self.request_id);
+            }
+        }
+    }
+    let mut cancel_on_drop = CancelOnDrop {
+        bridge,
+        request_id: &request_id,
+        cancel: &cancel_sdk_request,
+        armed: true,
+    };
 
     let response = loop {
         if abort.is_aborted() {
@@ -616,6 +654,7 @@ pub(super) async fn request_sdk_tool_permission(
             // into a deny through the canonical normalizer. This used to
             // return `PermissionPromptChoice::Cancel`, a variant CC's answer
             // space does not have — and used to skip the cancel message.
+            cancel_on_drop.armed = false;
             cancel_sdk_request(bridge, &request_id);
             return normalized_sdk_permission_response(
                 sdk_permission_request_failed(request, "AbortError"),
@@ -635,6 +674,7 @@ pub(super) async fn request_sdk_tool_permission(
                     Some(decision) => {
                         // CC `:613-619` — hook decided: suppress and abort the
                         // pending SDK request, return the hook decision.
+                        cancel_on_drop.armed = false;
                         cancel_sdk_request(bridge, &request_id);
                         return decision;
                     }
@@ -649,6 +689,7 @@ pub(super) async fn request_sdk_tool_permission(
             _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
         }
     };
+    cancel_on_drop.armed = false;
     let Some(response) = response else {
         // CC `structuredIO.ts:254-260` — closing the input stream rejects every
         // pending request with `Tool permission stream closed before response

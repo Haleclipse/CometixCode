@@ -343,7 +343,6 @@ pub enum QueryEvent {
     /// inside `applyToolResultBudget(...)`; REPL stores this for the next
     /// top-level query call.
     ContentReplacementStateUpdate(crate::utils::tool_result_storage::ContentReplacementState),
-    PermissionRequest(PermissionRequest),
     /// Live tool execution progress crossing the actor boundary.
     /// Maps to: CC `runToolUse` `onToolProgress` forwarding
     /// (toolExecution.ts:1216-1221) surfaced to the REPL for the in-flight
@@ -390,21 +389,12 @@ pub enum QueryEvent {
     Terminal(transitions::Terminal),
 }
 
-/// Commands sent back into the query actor when it pauses on tool permission.
-/// Maps to: CC interactive permission handler continuation callbacks.
+/// Commands sent into a running query actor.
+/// Maps to: CC aborting the query's `abortController` from outside — the
+/// REPL's `onCancel` (`REPL.tsx:2832-2870`), an agent being backgrounded or
+/// its parent aborted (`run_agent.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueryCommand {
-    PermissionDecision {
-        tool_use_id: String,
-        choice: PermissionPromptChoice,
-    },
-    /// Maps to CC `ToolUseConfirm.onAllow(updatedInput, ...)` continuation
-    /// payload. The legacy `PermissionDecision` variant is retained for tests
-    /// and non-interactive choices that do not update tool input.
-    PermissionResponse {
-        tool_use_id: String,
-        response: PermissionPromptResponse,
-    },
     Abort,
 }
 
@@ -1436,6 +1426,9 @@ where
         let mut streaming_pending_permission_decisions =
             std::collections::HashMap::<String, PermissionPromptResponse>::new();
         let mut streaming_permission_requests_sent = std::collections::HashSet::<String>::new();
+        // Answers to the asks this iteration starts ahead of their tool's turn
+        // (`start_permission_ask`).
+        let (ask_tx, ask_rx) = async_channel::unbounded::<(String, PermissionPromptResponse)>();
 
         loop {
             let item = tokio::select! {
@@ -1596,111 +1589,59 @@ where
                                     }
                                     return Ok(transitions::Terminal::new("aborted_streaming"));
                                 }
-                                Ok(QueryCommand::PermissionDecision { tool_use_id, choice }) => {
-                                    let response = PermissionPromptResponse::new(choice);
-                                    // Maps to CC `StreamingToolExecutor` permission promise
-                                    // wakeup: if the prompt was surfaced while the model
-                                    // stream is still open, resume that executor-owned tool
-                                    // immediately instead of waiting for final stream drain.
-                                    if streaming_tool_executor.is_some() {
-                                        let deferred_index = streaming_deferred_updates.iter().position(|update| {
-                                            update.permission_request.as_ref().map(|request| request.tool_use_id.as_str())
-                                                == Some(tool_use_id.as_str())
-                                        });
-                                        if let Some(index) = deferred_index {
-                                            let update = streaming_deferred_updates.remove(index);
-                                            if let Some(permission_request) = update.permission_request.clone() {
-            // CC keeps one live ToolUseContext. A deferred
-                                                // permission update carries the worker's old
-                                                // snapshot, so resume from the executor's
-                                                // authoritative context to retain sibling Read
-                                                // state and prior permission/tool effects.
-                                                let mut current_tool_use_context = streaming_tool_executor
-                                                    .as_ref()
-                                                    .map(|executor| executor.get_updated_context())
-                                                    .unwrap_or_else(|| update.new_context.clone());
-                                                current_tool_use_context.messages = messages_for_query.clone();
-                                                install_tool_progress_sink(&mut current_tool_use_context, &event_tx);
-
-                                                if let Some(executor) = streaming_tool_executor.as_mut() {
-                                                    executor.sync_tool_use_context(current_tool_use_context.clone());
-                                                    let continuation_updates = executor
-                                                        .continue_after_permission(
-                                                            permission_request,
-                                                            response.clone(),
-                                                            current_tool_use_context,
-                                                        )
-                                                        .await;
-                                                    for continuation_update in continuation_updates {
-                                                        if let Some(terminal) = process_streaming_completed_tool_update(
-                                                            continuation_update,
-                                                            &event_tx,
-                                                            &mut tool_results,
-                                                            &mut processed_tool_use_ids,
-                                                            &mut streaming_deferred_model_messages,
-                                                        )
-                                                        .await
-                                                        {
-                                                            return Ok(terminal);
-                                                        }
-                                                    }
-                                                    continue;
-                                                }
-                                            }
-                                            streaming_deferred_updates.insert(index, update);
-                                        }
-                                    }
-                                    streaming_pending_permission_decisions.insert(tool_use_id, response);
-                                    continue;
-                                }
-                                Ok(QueryCommand::PermissionResponse { tool_use_id, response }) => {
-                                    if streaming_tool_executor.is_some() {
-                                        let deferred_index = streaming_deferred_updates.iter().position(|update| {
-                                            update.permission_request.as_ref().map(|request| request.tool_use_id.as_str())
-                                                == Some(tool_use_id.as_str())
-                                        });
-                                        if let Some(index) = deferred_index {
-                                            let update = streaming_deferred_updates.remove(index);
-                                            if let Some(permission_request) = update.permission_request.clone() {
-            let mut current_tool_use_context = streaming_tool_executor
-                                                    .as_ref()
-                                                    .map(|executor| executor.get_updated_context())
-                                                    .unwrap_or_else(|| update.new_context.clone());
-                                                current_tool_use_context.messages = messages_for_query.clone();
-                                                install_tool_progress_sink(&mut current_tool_use_context, &event_tx);
-
-                                                if let Some(executor) = streaming_tool_executor.as_mut() {
-                                                    executor.sync_tool_use_context(current_tool_use_context.clone());
-                                                    let continuation_updates = executor
-                                                        .continue_after_permission(
-                                                            permission_request,
-                                                            response.clone(),
-                                                            current_tool_use_context,
-                                                        )
-                                                        .await;
-                                                    for continuation_update in continuation_updates {
-                                                        if let Some(terminal) = process_streaming_completed_tool_update(
-                                                            continuation_update,
-                                                            &event_tx,
-                                                            &mut tool_results,
-                                                            &mut processed_tool_use_ids,
-                                                            &mut streaming_deferred_model_messages,
-                                                        )
-                                                        .await
-                                                        {
-                                                            return Ok(terminal);
-                                                        }
-                                                    }
-                                                    continue;
-                                                }
-                                            }
-                                            streaming_deferred_updates.insert(index, update);
-                                        }
-                                    }
-                                    streaming_pending_permission_decisions.insert(tool_use_id, response);
-                                    continue;
-                                }
                             },
+                            asked = ask_rx.recv() => {
+                                // A streamed tool's ask, started by
+                                // `drain_streaming_executor_updates`, has an answer.
+                                let Ok((tool_use_id, response)) = asked else {
+                                    continue;
+                                };
+                                if streaming_tool_executor.is_some() {
+                                    let deferred_index = streaming_deferred_updates.iter().position(|update| {
+                                        update.permission_request.as_ref().map(|request| request.tool_use_id.as_str())
+                                            == Some(tool_use_id.as_str())
+                                    });
+                                    if let Some(index) = deferred_index {
+                                        let update = streaming_deferred_updates.remove(index);
+                                        if let Some(permission_request) = update.permission_request.clone() {
+            let mut current_tool_use_context = streaming_tool_executor
+                                                .as_ref()
+                                                .map(|executor| executor.get_updated_context())
+                                                .unwrap_or_else(|| update.new_context.clone());
+                                            current_tool_use_context.messages = messages_for_query.clone();
+                                            install_tool_progress_sink(&mut current_tool_use_context, &event_tx);
+
+                                            if let Some(executor) = streaming_tool_executor.as_mut() {
+                                                executor.sync_tool_use_context(current_tool_use_context.clone());
+                                                let continuation_updates = executor
+                                                    .continue_after_permission(
+                                                        permission_request,
+                                                        response.clone(),
+                                                        current_tool_use_context,
+                                                    )
+                                                    .await;
+                                                for continuation_update in continuation_updates {
+                                                    if let Some(terminal) = process_streaming_completed_tool_update(
+                                                        continuation_update,
+                                                        &event_tx,
+                                                        &mut tool_results,
+                                                        &mut processed_tool_use_ids,
+                                                        &mut streaming_deferred_model_messages,
+                                                    )
+                                                    .await
+                                                    {
+                                                        return Ok(terminal);
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                        streaming_deferred_updates.insert(index, update);
+                                    }
+                                }
+                                streaming_pending_permission_decisions.insert(tool_use_id, response);
+                                continue;
+                            }
                             _ = async {
                                 if let Some(rx) = &streaming_tool_wakeup_rx {
                                     let _ = rx.recv().await;
@@ -1716,6 +1657,7 @@ where
                                         executor,
                                         &abort_controller,
                                         &event_tx,
+                                        &ask_tx,
                                         &mut streaming_permission_requests_sent,
                                         &mut streaming_deferred_updates,
                                         &mut tool_results,
@@ -2338,6 +2280,7 @@ where
                     executor,
                     &abort_controller,
                     &event_tx,
+                    &ask_tx,
                     &mut streaming_permission_requests_sent,
                     &mut streaming_deferred_updates,
                     &mut tool_results,
@@ -3170,16 +3113,6 @@ where
                     None
                 };
 
-                if should_ask
-                    && !prompt_already_sent
-                    && event_tx
-                        .send(QueryEvent::PermissionRequest(permission_request.clone()))
-                        .await
-                        .is_err()
-                {
-                    return Ok(transitions::Terminal::new("aborted_tools"));
-                }
-
                 let response = if should_ask {
                     if let Some(response) = if using_streaming_tool_execution {
                         streaming_pending_permission_decisions
@@ -3189,9 +3122,39 @@ where
                     } {
                         response
                     } else {
+                        // The `ask` arm of `canUseTool` — the session's dialog
+                        // leg, the SDK, or a deny — answers this tool use. A
+                        // streamed tool's ask started when the executor
+                        // reached it, and its answer arrives on `ask_rx`.
+                        let answer = async {
+                            if prompt_already_sent {
+                                loop {
+                                    match ask_rx.recv().await {
+                                        Ok((tool_use_id, response))
+                                            if tool_use_id == permission_request.tool_use_id =>
+                                        {
+                                            return Some(response);
+                                        }
+                                        Ok((tool_use_id, response)) => {
+                                            streaming_pending_permission_decisions
+                                                .insert(tool_use_id, response);
+                                        }
+                                        Err(_) => return None,
+                                    }
+                                }
+                            } else {
+                                Some(
+                                    crate::hooks::use_can_use_tool::resolve_permission_ask(
+                                        &permission_request,
+                                        &current_tool_use_context,
+                                    )
+                                    .await,
+                                )
+                            }
+                        };
                         match wait_for_permission_decision(
                             &command_rx,
-                            &permission_request.tool_use_id,
+                            answer,
                             channel_permission_relay.as_ref(),
                         )
                         .await
@@ -4436,10 +4399,35 @@ async fn emit_structured_output_update(
     Ok(())
 }
 
+/// Where an ask started ahead of its tool's turn reports its answer: the tool
+/// use id and the response.
+type PermissionAskSender = async_channel::Sender<(String, PermissionPromptResponse)>;
+
+/// Start the `ask` arm of `canUseTool`
+/// ([`crate::hooks::use_can_use_tool::resolve_permission_ask`]) for a tool the
+/// streaming executor reached while the model stream is still open, so the
+/// dialog shows now; the answer comes back on `ask_tx`. The ask runs with the
+/// caller's async-context stores (a teammate's identity, an agent's), which a
+/// spawned task does not inherit on its own.
+fn start_permission_ask(
+    context: crate::tool::ToolUseContext,
+    request: PermissionRequest,
+    ask_tx: PermissionAskSender,
+) {
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    tokio::spawn(async_context.scope(async move {
+        let tool_use_id = request.tool_use_id.clone();
+        let response =
+            crate::hooks::use_can_use_tool::resolve_permission_ask(&request, &context).await;
+        let _ = ask_tx.send((tool_use_id, response)).await;
+    }));
+}
+
 async fn drain_streaming_executor_updates(
     executor: &mut crate::services::tools::streaming_tool_executor::StreamingToolExecutor,
     abort_controller: &crate::tool::AbortController,
     event_tx: &QueryEventSender,
+    ask_tx: &PermissionAskSender,
     streaming_permission_requests_sent: &mut std::collections::HashSet<String>,
     streaming_deferred_updates: &mut Vec<crate::services::tools::tool_orchestration::MessageUpdate>,
     tool_results: &mut Vec<crate::types::message::UserMessage>,
@@ -4451,10 +4439,11 @@ async fn drain_streaming_executor_updates(
     }
     for update in executor.get_completed_results() {
         // Interactive permission resumes through the Rust query actor after
-        // model streaming completes, but the prompt itself can be surfaced as
-        // soon as StreamingToolExecutor reaches it. QueryCommand decisions
-        // received before the stream ends are stored and applied when draining
-        // the deferred update.
+        // model streaming completes, but the ask itself starts as soon as
+        // StreamingToolExecutor reaches it (CC `StreamingToolExecutor.ts:320-323`
+        // runs `runToolUse` with `canUseTool` right away). Answers that arrive
+        // before the stream ends are stored and applied when draining the
+        // deferred update.
         if let Some(permission_request) = update.permission_request.clone() {
             if let Some(message) = update.message.clone() {
                 if emit_tool_result_renderable_message(event_tx, message)
@@ -4464,13 +4453,12 @@ async fn drain_streaming_executor_updates(
                     return Some(transitions::Terminal::new("aborted_streaming"));
                 }
             }
-            if streaming_permission_requests_sent.insert(permission_request.tool_use_id.clone())
-                && event_tx
-                    .send(QueryEvent::PermissionRequest(permission_request))
-                    .await
-                    .is_err()
-            {
-                return Some(transitions::Terminal::new("aborted_streaming"));
+            if streaming_permission_requests_sent.insert(permission_request.tool_use_id.clone()) {
+                start_permission_ask(
+                    executor.get_updated_context(),
+                    permission_request,
+                    ask_tx.clone(),
+                );
             }
             streaming_deferred_updates.push(update);
             continue;
@@ -4978,54 +4966,52 @@ enum PermissionWaitResult {
     Abort,
 }
 
+/// Wait for the answer to an ask, the channel relay's, or an interrupt,
+/// whichever comes first. An answer of `None` (the ask's own channel closed)
+/// is an interrupt too.
+///
+/// An answer that has already arrived wins over an interrupt seen in the same
+/// poll: CC's ask settles once (`resolveOnce`), and nothing after that changes
+/// the decision. The REPL's `onCancel` drops its queue before it sends `Abort`
+/// (`screens/repl.rs`), so the asker's dialog leg has usually answered `None`
+/// by the time the interrupt is seen, and
+/// [`crate::hooks::use_can_use_tool::resolve_permission_ask`] settles that as
+/// the dialog's reject — what CC's `onAbort` gives the head entry
+/// (`REPL.tsx:2854-2857`). While something else still holds the row (a
+/// recheck in flight) the answer is pending and the interrupt wins.
 async fn wait_for_permission_decision(
     command_rx: &async_channel::Receiver<QueryCommand>,
-    expected_tool_use_id: &str,
+    answer: impl std::future::Future<Output = Option<PermissionPromptResponse>>,
     channel_permission_relay: Option<
         &crate::hooks::tool_permission::handlers::interactive_handler::ChannelPermissionRelayRegistration,
     >,
 ) -> PermissionWaitResult {
-    let mut channel_rx = channel_permission_relay.map(|relay| &relay.receiver);
-    loop {
-        let command = if let Some(receiver) = channel_rx {
-            enum WaitEvent {
-                Command(Result<QueryCommand, async_channel::RecvError>),
-                Channel(Result<PermissionPromptResponse, async_channel::RecvError>),
-            }
-            match crate::utils::race(
-                async { WaitEvent::Command(command_rx.recv().await) },
-                async { WaitEvent::Channel(receiver.recv().await) },
-            )
-            .await
-            {
-                WaitEvent::Channel(Ok(response)) => {
-                    return PermissionWaitResult::Response(response);
-                }
-                WaitEvent::Channel(Err(_)) => {
-                    channel_rx = None;
-                    continue;
-                }
-                WaitEvent::Command(command) => command,
-            }
-        } else {
-            command_rx.recv().await
-        };
-        match command {
-            Ok(QueryCommand::PermissionDecision {
-                tool_use_id,
-                choice,
-            }) if tool_use_id == expected_tool_use_id => {
-                return PermissionWaitResult::Response(PermissionPromptResponse::new(choice));
-            }
-            Ok(QueryCommand::PermissionResponse {
-                tool_use_id,
-                response,
-            }) if tool_use_id == expected_tool_use_id => {
-                return PermissionWaitResult::Response(response);
-            }
-            Ok(QueryCommand::Abort) | Err(_) => return PermissionWaitResult::Abort,
-            Ok(_) => {}
+    let answer = std::pin::pin!(answer);
+    let relay = async {
+        match channel_permission_relay {
+            Some(relay) => match relay.receiver.recv().await {
+                Ok(response) => response,
+                // A relay that goes away without an answer leaves the ask.
+                Err(_) => std::future::pending().await,
+            },
+            None => std::future::pending().await,
         }
+    };
+    let interrupt = async {
+        loop {
+            match command_rx.recv().await {
+                Ok(QueryCommand::Abort) | Err(_) => return,
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        answer = answer => match answer {
+            Some(response) => PermissionWaitResult::Response(response),
+            None => PermissionWaitResult::Abort,
+        },
+        response = relay => PermissionWaitResult::Response(response),
+        () = interrupt => PermissionWaitResult::Abort,
     }
 }
 
@@ -5570,6 +5556,48 @@ where
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// An ask the test answers through `answer` (or never, to leave it
+    /// pending).
+    type PendingAsk = (PermissionRequest, async_channel::Sender<PermissionPromptResponse>);
+
+    /// Test support: the dialog leg of `canUseTool`, handing every ask to the
+    /// test. It is what the REPL installs, with the queue replaced by a
+    /// channel the test reads.
+    fn ask_channel_sink() -> (
+        crate::tool::InteractivePermissionSink,
+        async_channel::Receiver<PendingAsk>,
+    ) {
+        let (asks_tx, asks_rx) = async_channel::unbounded::<PendingAsk>();
+        let sink = crate::tool::InteractivePermissionSink::new(move |ask| {
+            let asks_tx = asks_tx.clone();
+            Box::pin(async move {
+                let (answer_tx, answer_rx) = async_channel::bounded(1);
+                asks_tx.send((ask.request, answer_tx)).await.ok()?;
+                answer_rx.recv().await.ok()
+            })
+        });
+        (sink, asks_rx)
+    }
+
+    /// Test support: a dialog leg that answers every ask at once with
+    /// `answer`, and the count of asks it saw.
+    pub(super) fn answering_sink(
+        answer: impl Fn(&PermissionRequest) -> PermissionPromptResponse + Send + Sync + 'static,
+    ) -> (
+        crate::tool::InteractivePermissionSink,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asks.clone();
+        let answer = std::sync::Arc::new(answer);
+        let sink = crate::tool::InteractivePermissionSink::new(move |ask| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let response = answer(&ask.request);
+            Box::pin(async move { Some(response) })
+        });
+        (sink, asks)
+    }
 
     /// Wall-clock ceiling for "the actor must terminate", not a latency
     /// assertion.
@@ -9289,7 +9317,7 @@ mod tests {
             }
         }
 
-        let params = QueryParams {
+        let mut params = QueryParams {
             turn_id: "turn-permission-abort".to_string(),
             input: "run two then abort".to_string(),
             messages: vec![RenderableMessage::user("u1", "run two then abort")],
@@ -9303,6 +9331,8 @@ mod tests {
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
+        let (sink, asks) = ask_channel_sink();
+        params.tool_use_context.interactive_permission_sink = sink;
         let (event_tx, event_rx) = async_channel::unbounded();
         let (command_tx, command_rx) = async_channel::unbounded();
         let actor = tokio::spawn(run_query_actor(
@@ -9327,16 +9357,11 @@ mod tests {
             }
         }
         let mut in_progress = std::collections::HashSet::new();
-        loop {
-            let event = event_rx.recv().await.unwrap();
+        // The ask stays pending: its answerer is held, never used.
+        let (request, _pending_answer) = asks.recv().await.unwrap();
+        assert_eq!(request.tool_use_id, "toolu_abort_permission_1");
+        while let Ok(event) = event_rx.try_recv() {
             track_in_progress(&mut in_progress, &event);
-            match event {
-                QueryEvent::PermissionRequest(request) => {
-                    assert_eq!(request.tool_use_id, "toolu_abort_permission_1");
-                    break;
-                }
-                _ => {}
-            }
         }
         let waiting_tool_was_in_progress = in_progress.contains("toolu_abort_permission_1");
         command_tx.send(QueryCommand::Abort).await.unwrap();
@@ -9368,6 +9393,99 @@ mod tests {
             in_progress.is_empty(),
             "tools left in progress after the abort: {in_progress:?}"
         );
+    }
+
+    /// Maps to: CC `REPL.tsx:2854-2857` `toolUseConfirmQueue[0]?.onAbort()`
+    /// and `interactiveHandler.ts:137-152` — an ask whose dialog entry goes
+    /// away unanswered settles as the dialog's reject (`cancelAndAbort`): the
+    /// model gets the REJECT copy and the main thread's turn is aborted. It is
+    /// not the system deny a context with no dialog gets, which would hand the
+    /// model the ask's own message and keep the turn going.
+    #[tokio::test]
+    async fn query_actor_settles_an_ask_the_dialog_dropped_as_the_dialogs_reject() {
+        #[derive(Clone, Debug)]
+        struct OneToolUseDeps;
+
+        impl crate::query::deps::QueryDeps for OneToolUseDeps {
+            fn call_model(
+                &self,
+                _request: crate::query::deps::CallModelRequest,
+            ) -> crate::query::deps::CallModelStreamFuture {
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(8);
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            crate::types::message::AssistantMessage {
+                                uuid: uuid::Uuid::new_v4().to_string(),
+                                timestamp: chrono::Utc::now(),
+                                content: vec![crate::types::message::AssistantContent::ToolUse(
+                                    crate::types::message::ToolUseBlock {
+                                        id: crate::types::ids::ToolUseId(
+                                            "toolu_dropped_ask".to_string(),
+                                        ),
+                                        name: "Bash".to_string(),
+                                        input: serde_json::json!({"command": "printf one"}),
+                                    },
+                                )],
+                                model: None,
+                                stop_reason: Some(crate::types::message::StopReason::ToolUse),
+                                usage: None,
+                            },
+                        ),
+                    )
+                    .await
+                    .ok();
+                    Ok(rx)
+                })
+            }
+        }
+
+        let mut params = QueryParams {
+            turn_id: "turn-dropped-ask".to_string(),
+            input: "run it".to_string(),
+            messages: vec![RenderableMessage::user("u1", "run it")],
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: std::collections::BTreeMap::new(),
+            system_context: std::collections::BTreeMap::new(),
+            query_source: QuerySource::Prompt,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            tool_use_context: crate::tool::ToolUseContext::default(),
+        };
+        let (sink, asks) = ask_channel_sink();
+        params.tool_use_context.interactive_permission_sink = sink;
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        let actor = tokio::spawn(run_query_actor(
+            params,
+            OneToolUseDeps,
+            event_tx,
+            command_rx,
+        ));
+
+        // The entry goes away with no answer: its answerer is dropped.
+        let (request, answer) = asks.recv().await.unwrap();
+        assert_eq!(request.tool_use_id, "toolu_dropped_ask");
+        drop(answer);
+        let terminal = actor.await.unwrap();
+
+        assert_eq!(terminal.reason, "aborted_tools");
+        let reject = crate::hooks::tool_permission::permission_context::cancel_and_abort_message(
+            false, None,
+        );
+        let mut results = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let QueryEvent::ModelMessage(crate::types::message::Message::User(user)) = event {
+                for content in user.content {
+                    if let crate::types::message::UserContent::ToolResult(result) = content {
+                        results.push((result.tool_use_id.0, result.content, result.is_error));
+                    }
+                }
+            }
+        }
+        assert_eq!(results, vec![("toolu_dropped_ask".to_string(), reject, true)]);
     }
 
     #[tokio::test]
@@ -9409,7 +9527,7 @@ mod tests {
             }
         }
 
-        let params = QueryParams {
+        let mut params = QueryParams {
             turn_id: "turn-abort-max-turns".to_string(),
             input: "run then abort at max turns".to_string(),
             messages: vec![RenderableMessage::user("u1", "run then abort at max turns")],
@@ -9423,6 +9541,8 @@ mod tests {
             max_turns: Some(1),
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
+        let (sink, asks) = ask_channel_sink();
+        params.tool_use_context.interactive_permission_sink = sink;
         let (event_tx, event_rx) = async_channel::unbounded();
         let (command_tx, command_rx) = async_channel::unbounded();
         let actor = tokio::spawn(run_query_actor(
@@ -9432,15 +9552,8 @@ mod tests {
             command_rx,
         ));
 
-        loop {
-            match event_rx.recv().await.unwrap() {
-                QueryEvent::PermissionRequest(request) => {
-                    assert_eq!(request.tool_use_id, "toolu_abort_max_turns");
-                    break;
-                }
-                _ => {}
-            }
-        }
+        let (request, _pending_answer) = asks.recv().await.unwrap();
+        assert_eq!(request.tool_use_id, "toolu_abort_max_turns");
         command_tx.send(QueryCommand::Abort).await.unwrap();
         let terminal = actor.await.unwrap();
 
@@ -9540,11 +9653,17 @@ mod tests {
                 token_budget: None,
                 task_budget: None,
                 max_turns: None,
-                tool_use_context: crate::tool::ToolUseContext::default(),
+                tool_use_context: crate::tool::ToolUseContext {
+                    interactive_permission_sink: answering_sink(|_| {
+                        PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
+                    })
+                    .0,
+                    ..crate::tool::ToolUseContext::default()
+                },
             };
-            let (event_tx, event_rx) = async_channel::unbounded();
-            let (command_tx, command_rx) = async_channel::unbounded();
-            let mut actor = tokio::spawn(run_query_actor(
+            let (event_tx, _event_rx) = async_channel::unbounded();
+            let (_command_tx, command_rx) = async_channel::unbounded();
+            let actor = tokio::spawn(run_query_actor(
                 params,
                 BashScriptDeps {
                     commands,
@@ -9554,22 +9673,7 @@ mod tests {
                 event_tx,
                 command_rx,
             ));
-            let terminal = loop {
-                tokio::select! {
-                    terminal = &mut actor => break terminal.unwrap(),
-                    Ok(event) = event_rx.recv() => {
-                        if let QueryEvent::PermissionRequest(request) = event {
-                            command_tx
-                                .send(QueryCommand::PermissionDecision {
-                                    tool_use_id: request.tool_use_id,
-                                    choice: PermissionPromptChoice::AllowOnce,
-                                })
-                                .await
-                                .unwrap();
-                        }
-                    }
-                }
-            };
+            let terminal = actor.await.unwrap();
             assert_eq!(terminal.reason, "completed");
             let seen = seen_messages.lock().unwrap();
             seen.last()
@@ -11686,7 +11790,7 @@ mod tests {
         let finish_first_stream = std::sync::Arc::new(tokio::sync::Notify::new());
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let params = QueryParams {
+        let mut params = QueryParams {
             turn_id: "turn-streaming-permission-resume".to_string(),
             input: "read missing file".to_string(),
             messages: vec![RenderableMessage::user("u1", "read missing file")],
@@ -11700,8 +11804,10 @@ mod tests {
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
+        let (sink, asks) = ask_channel_sink();
+        params.tool_use_context.interactive_permission_sink = sink;
         let (event_tx, event_rx) = async_channel::unbounded();
-        let (command_tx, command_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
         // Snapshot creation is a one-time provider cost of the first Bash
         // call (a login shell sourcing the host rc files) and is outside the
         // permission-before-drain ordering measured here.
@@ -11727,24 +11833,39 @@ mod tests {
 
                 let mut saw_permission = false;
                 let mut saw_tool_result_before_final_assistant = false;
+                enum Next {
+                    Ask(PendingAsk),
+                    Event(QueryEvent),
+                }
                 while !saw_tool_result_before_final_assistant {
-                    let event = tokio::time::timeout(EVENT_BUDGET, event_rx.recv())
-                        .await
-                        .expect("timed out waiting for streaming permission event")
-                        .expect("event channel closed before streaming permission completed");
+                    let next = tokio::time::timeout(EVENT_BUDGET, async {
+                        tokio::select! {
+                            ask = asks.recv() => Next::Ask(
+                                ask.expect("ask channel closed before streaming permission completed"),
+                            ),
+                            event = event_rx.recv() => Next::Event(
+                                event.expect("event channel closed before streaming permission completed"),
+                            ),
+                        }
+                    })
+                    .await
+                    .expect("timed out waiting for streaming permission event");
 
-                    match event {
-                        QueryEvent::PermissionRequest(request) => {
+                    let event = match next {
+                        Next::Ask((request, answer)) => {
                             assert_eq!(request.tool_use_id, "toolu_stream_perm");
                             saw_permission = true;
-                            command_tx
-                                .send(QueryCommand::PermissionDecision {
-                                    tool_use_id: request.tool_use_id,
-                                    choice: PermissionPromptChoice::AllowOnce,
-                                })
+                            answer
+                                .send(PermissionPromptResponse::new(
+                                    PermissionPromptChoice::AllowOnce,
+                                ))
                                 .await
                                 .unwrap();
+                            continue;
                         }
+                        Next::Event(event) => event,
+                    };
+                    match event {
                         QueryEvent::Row(message)
                             if saw_permission
                                 && row_user_tool_result(&message).is_some_and(|result| {
@@ -11861,6 +11982,10 @@ mod tests {
                     crate::query::config::set_streaming_tool_execution_for_test(streaming);
                 let mut tool_use_context = crate::tool::ToolUseContext::default();
                 tool_use_context.permission_denials = crate::tool::PermissionDenials::new();
+                let (sink, asks) = answering_sink(move |_| {
+                    PermissionPromptResponse::new(choice).with_decision_message("answered")
+                });
+                tool_use_context.interactive_permission_sink = sink;
                 let denials = tool_use_context.permission_denials.clone();
                 let params = QueryParams {
                     turn_id: "turn-denial-record".to_string(),
@@ -11884,38 +12009,15 @@ mod tests {
                         input: input.clone(),
                     },
                 };
-                let (event_tx, event_rx) = async_channel::unbounded();
-                let (command_tx, command_rx) = async_channel::unbounded();
+                let (event_tx, _event_rx) = async_channel::unbounded();
+                let (_command_tx, command_rx) = async_channel::unbounded();
 
-                let (terminal, asked) = tokio::runtime::Builder::new_current_thread()
+                let terminal = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(async move {
-                        let actor = run_query_actor(params, deps, event_tx, command_rx);
-                        tokio::pin!(actor);
-                        let mut asked = 0;
-                        let terminal = loop {
-                            tokio::select! {
-                                terminal = &mut actor => break terminal,
-                                event = event_rx.recv() => {
-                                    if let Ok(QueryEvent::PermissionRequest(request)) = event {
-                                        asked += 1;
-                                        let response = PermissionPromptResponse::new(choice)
-                                            .with_decision_message("answered");
-                                        command_tx
-                                            .send(QueryCommand::PermissionResponse {
-                                                tool_use_id: request.tool_use_id,
-                                                response,
-                                            })
-                                            .await
-                                            .unwrap();
-                                    }
-                                }
-                            }
-                        };
-                        (terminal, asked)
-                    });
+                    .block_on(run_query_actor(params, deps, event_tx, command_rx));
+                let asked = asks.load(std::sync::atomic::Ordering::SeqCst);
 
                 assert_eq!(terminal.reason, "completed", "streaming {streaming}");
                 assert_eq!(asked, 1, "streaming {streaming}");
@@ -11990,6 +12092,8 @@ mod tests {
         let mut tool_use_context = crate::tool::ToolUseContext::default();
         tool_use_context.permission_denials = crate::tool::PermissionDenials::new();
         let denials = tool_use_context.permission_denials.clone();
+        let (sink, asks) = ask_channel_sink();
+        tool_use_context.interactive_permission_sink = sink;
         let params = QueryParams {
             turn_id: "turn-denial-interrupt".to_string(),
             input: "write it".to_string(),
@@ -12012,7 +12116,7 @@ mod tests {
             },
             hold: std::sync::Arc::new(tokio::sync::Notify::new()),
         };
-        let (event_tx, event_rx) = async_channel::unbounded();
+        let (event_tx, _event_rx) = async_channel::unbounded();
         let (command_tx, command_rx) = async_channel::unbounded();
 
         let terminal = tokio::runtime::Builder::new_current_thread()
@@ -12022,11 +12126,14 @@ mod tests {
             .block_on(async move {
                 let actor = run_query_actor(params, deps, event_tx, command_rx);
                 tokio::pin!(actor);
+                // The ask stays pending: its answerer is held, never used.
+                let mut pending_answers = Vec::new();
                 loop {
                     tokio::select! {
                         terminal = &mut actor => break terminal,
-                        event = event_rx.recv() => {
-                            if let Ok(QueryEvent::PermissionRequest(_)) = event {
+                        ask = asks.recv() => {
+                            if let Ok((_, answer)) = ask {
+                                pending_answers.push(answer);
                                 command_tx.send(QueryCommand::Abort).await.unwrap();
                             }
                         }
@@ -12588,6 +12695,8 @@ mod tests {
             }
         }
 
+        let (prompt_sink, prompts) =
+            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-server-tool-use".to_string(),
             input: "search".to_string(),
@@ -12600,7 +12709,10 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default(),
+            tool_use_context: crate::tool::ToolUseContext {
+                interactive_permission_sink: prompt_sink,
+                ..crate::tool::ToolUseContext::default()
+            },
         };
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
@@ -12621,11 +12733,7 @@ mod tests {
         while let Ok(event) = event_rx.try_recv() {
             events.push(event);
         }
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, QueryEvent::PermissionRequest(_)))
-        );
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(events.iter().all(|event| match event {
             QueryEvent::Row(message) => row_user_tool_result(message).is_none(),
             _ => true,
@@ -13521,6 +13629,8 @@ mod tests {
         );
         permission_context.always_allow_rules = rules;
 
+        let (prompt_sink, prompts) =
+            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-preallowed".to_string(),
             input: "please run it".to_string(),
@@ -13533,9 +13643,10 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::with_permission_context(
-                permission_context,
-            ),
+            tool_use_context: crate::tool::ToolUseContext {
+                interactive_permission_sink: prompt_sink,
+                ..crate::tool::ToolUseContext::with_permission_context(permission_context)
+            },
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let deps = PreallowedToolDeps {
@@ -13563,11 +13674,7 @@ mod tests {
         while let Ok(event) = event_rx.try_recv() {
             events.push(event);
         }
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, QueryEvent::PermissionRequest(_)))
-        );
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(events.iter().any(|event| {
             match event {
                 QueryEvent::Row(message) => row_user_tool_result(message)
@@ -13661,6 +13768,10 @@ mod tests {
             }
         }
 
+        let (prompt_sink, prompts) = answering_sink(|request| {
+            assert_eq!(request.tool_use_id, "toolu_permission");
+            PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
+        });
         let params = QueryParams {
             turn_id: "turn-permission".to_string(),
             input: "please run it".to_string(),
@@ -13673,7 +13784,10 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default(),
+            tool_use_context: crate::tool::ToolUseContext {
+                interactive_permission_sink: prompt_sink,
+                ..crate::tool::ToolUseContext::default()
+            },
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -13681,39 +13795,17 @@ mod tests {
             calls,
             seen_messages: seen_messages.clone(),
         };
-        let (event_tx, event_rx) = async_channel::unbounded();
-        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
 
-        let (terminal, saw_permission) = tokio::runtime::Builder::new_current_thread()
+        let terminal = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(async {
-                let actor = run_query_actor(params, deps, event_tx, command_rx);
-                tokio::pin!(actor);
-                let mut saw_permission = false;
-                let terminal = loop {
-                    tokio::select! {
-                        terminal = &mut actor => break terminal,
-                        event = event_rx.recv() => match event {
-                            Ok(QueryEvent::PermissionRequest(request)) => {
-                                saw_permission = true;
-                                assert_eq!(request.tool_use_id, "toolu_permission");
-                                command_tx.send(QueryCommand::PermissionDecision {
-                                    tool_use_id: request.tool_use_id,
-                                    choice: PermissionPromptChoice::AllowOnce,
-                                }).await.unwrap();
-                            }
-                            Ok(_) => {}
-                            Err(_) => panic!("query event channel closed before terminal"),
-                        }
-                    }
-                };
-                (terminal, saw_permission)
-            });
+            .block_on(run_query_actor(params, deps, event_tx, command_rx));
 
         assert_eq!(terminal.reason, "completed");
-        assert!(saw_permission);
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 1);
         let seen = seen_messages.lock().unwrap();
         assert!(
             seen.len() >= 2,
@@ -13828,6 +13920,25 @@ mod tests {
                 is_partial_view: false,
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
             });
+        let path = file.display().to_string();
+        let answer_path = path.clone();
+        // The ask runs in a task of its own on the streaming path, where a
+        // panic would be swallowed; what it saw is checked afterwards.
+        let asked_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked_ids_for_answer = asked_ids.clone();
+        let (prompt_sink, prompts) = answering_sink(move |request| {
+            asked_ids_for_answer
+                .lock()
+                .unwrap()
+                .push(request.tool_use_id.clone());
+            PermissionPromptResponse::allow_once_with_input(serde_json::json!({
+                "file_path": answer_path,
+                "old_string": "old",
+                "new_string": "user-new",
+                "replace_all": false
+            }))
+        });
+        tool_context.interactive_permission_sink = prompt_sink;
         let params = QueryParams {
             turn_id: "turn-edit-user-modified".to_string(),
             input: "edit it".to_string(),
@@ -13843,8 +13954,7 @@ mod tests {
             tool_use_context: tool_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
-        let (command_tx, command_rx) = async_channel::unbounded();
-        let path = file.display().to_string();
+        let (_command_tx, command_rx) = async_channel::unbounded();
         let deps = EditPermissionDeps {
             calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             path: path.clone(),
@@ -13868,20 +13978,6 @@ mod tests {
                     tokio::select! {
                         terminal = &mut actor => break terminal,
                         event = event_rx.recv() => match event {
-                            Ok(QueryEvent::PermissionRequest(request)) => {
-                                assert_eq!(request.tool_use_id, "toolu_edit_user_modified_query");
-                                command_tx.send(QueryCommand::PermissionResponse {
-                                    tool_use_id: request.tool_use_id,
-                                    response: PermissionPromptResponse::allow_once_with_input(
-                                        serde_json::json!({
-                                            "file_path": path,
-                                            "old_string": "old",
-                                            "new_string": "user-new",
-                                            "replace_all": false
-                                        }),
-                                    ),
-                                }).await.unwrap();
-                            }
                             Ok(QueryEvent::Row(message)) => {
                                 // The row carries the raw `toolUseResult`;
                                 // user_modified/newString ride the wire shape.
@@ -13934,6 +14030,11 @@ mod tests {
             });
 
         assert_eq!(terminal.reason, "completed");
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            *asked_ids.lock().unwrap(),
+            vec!["toolu_edit_user_modified_query".to_string()]
+        );
         assert!(saw_user_modified, "observed={observed:?}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "user-new");
         let _ = std::fs::remove_dir_all(root);
@@ -14226,6 +14327,8 @@ mod tests {
         }
 
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (prompt_sink, prompts) =
+            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-todos".to_string(),
             input: "track work".to_string(),
@@ -14238,7 +14341,10 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default(),
+            tool_use_context: crate::tool::ToolUseContext {
+                interactive_permission_sink: prompt_sink,
+                ..crate::tool::ToolUseContext::default()
+            },
         };
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
@@ -14262,11 +14368,7 @@ mod tests {
         while let Ok(event) = event_rx.try_recv() {
             events.push(event);
         }
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, QueryEvent::PermissionRequest(_)))
-        );
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
         let seen_messages = seen_messages.lock().unwrap();
         assert!(seen_messages.len() >= 2, "seen_messages={seen_messages:#?}");
         assert!(
@@ -14360,6 +14462,8 @@ mod tests {
         );
         permission_context.always_deny_rules = deny_rules;
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (prompt_sink, prompts) =
+            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-deny-rule".to_string(),
             input: "please run it".to_string(),
@@ -14372,9 +14476,10 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::with_permission_context(
-                permission_context,
-            ),
+            tool_use_context: crate::tool::ToolUseContext {
+                interactive_permission_sink: prompt_sink,
+                ..crate::tool::ToolUseContext::with_permission_context(permission_context)
+            },
         };
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
@@ -14398,11 +14503,7 @@ mod tests {
         while let Ok(event) = event_rx.try_recv() {
             events.push(event);
         }
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, QueryEvent::PermissionRequest(_)))
-        );
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(
             seen_messages.lock().unwrap()[1]
                 .iter()
@@ -14495,6 +14596,8 @@ mod tests {
             ..Default::default()
         });
         let store = crate::state::store::AppStore::new(initial, None);
+        let (prompt_sink, prompts) =
+            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-enter-plan-context".to_string(),
             input: "make a plan".to_string(),
@@ -14507,7 +14610,10 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default().with_app_store(store.clone()),
+            tool_use_context: crate::tool::ToolUseContext {
+                interactive_permission_sink: prompt_sink,
+                ..crate::tool::ToolUseContext::default().with_app_store(store.clone())
+            },
         };
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
@@ -14530,11 +14636,7 @@ mod tests {
         while let Ok(event) = event_rx.try_recv() {
             events.push(event);
         }
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, QueryEvent::PermissionRequest(_)))
-        );
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
         let after = store.tool_permission_context();
         assert_eq!(after.mode, crate::types::permissions::PermissionMode::Plan);
         assert_eq!(
@@ -14633,6 +14735,8 @@ mod tests {
             Vec<Vec<crate::types::message::Message>>,
             Vec<ToolResultStatus>,
         ) {
+            let (prompt_sink, _prompts) =
+                answering_sink(move |_| PermissionPromptResponse::new(choice));
             let params = QueryParams {
                 turn_id: format!("turn-{choice:?}"),
                 input: "please run it".to_string(),
@@ -14645,7 +14749,10 @@ mod tests {
                 token_budget: None,
                 task_budget: None,
                 max_turns: None,
-                tool_use_context: crate::tool::ToolUseContext::default(),
+                tool_use_context: crate::tool::ToolUseContext {
+                    interactive_permission_sink: prompt_sink,
+                    ..crate::tool::ToolUseContext::default()
+                },
             };
             let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let deps = DenyDeps {
@@ -14653,7 +14760,7 @@ mod tests {
                 seen_messages: seen_messages.clone(),
             };
             let (event_tx, event_rx) = async_channel::unbounded();
-            let (command_tx, command_rx) = async_channel::unbounded();
+            let (_command_tx, command_rx) = async_channel::unbounded();
 
             let (terminal, statuses) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -14667,12 +14774,6 @@ mod tests {
                         tokio::select! {
                             terminal = &mut actor => break terminal,
                             event = event_rx.recv() => match event {
-                                Ok(QueryEvent::PermissionRequest(request)) => {
-                                    command_tx.send(QueryCommand::PermissionDecision {
-                                        tool_use_id: request.tool_use_id,
-                                        choice,
-                                    }).await.unwrap();
-                                }
                                 // Rows no longer store a status — derive
                                 // it the way the renderer does (content
                                 // sentinels + is_error).
@@ -14801,6 +14902,23 @@ mod tests {
             }
         }
 
+        let mut tool_use_context = crate::tool::ToolUseContext::default();
+        // Whoever answers the ask writes its updates (CC `onAllow` →
+        // `persistPermissions` → `setToolPermissionContext`); the loop only
+        // reads them back.
+        let answering_store = tool_use_context.app_store.store.clone();
+        let answer_store = answering_store.clone();
+        let (prompt_sink, prompts) = answering_sink(move |request| {
+            let response = PermissionPromptResponse::new(PermissionPromptChoice::AlwaysAllow);
+            let decision =
+                crate::utils::permissions::permissions::decision_for_response(request, &response);
+            crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
+                &answer_store,
+                &decision.updates,
+            );
+            response
+        });
+        tool_use_context.interactive_permission_sink = prompt_sink;
         let params = QueryParams {
             turn_id: "turn-always-allow-batch".to_string(),
             input: "please run both".to_string(),
@@ -14813,18 +14931,14 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default(),
+            tool_use_context,
         };
-        // Whoever answers the ask writes its updates (CC `onAllow` →
-        // `persistPermissions` → `setToolPermissionContext`); the loop only
-        // reads them back.
-        let answering_store = params.tool_use_context.app_store.store.clone();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let deps = RepeatedPermissionDeps { calls };
         let (event_tx, event_rx) = async_channel::unbounded();
-        let (command_tx, command_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
 
-        let (terminal, permission_request_count, tool_result_ids) =
+        let (terminal, tool_result_ids) =
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -14832,29 +14946,11 @@ mod tests {
                 .block_on(async {
                     let actor = run_query_actor(params, deps, event_tx, command_rx);
                     tokio::pin!(actor);
-                    let mut permission_request_count = 0usize;
                     let mut tool_result_ids = Vec::new();
                     let terminal = loop {
                         tokio::select! {
                             terminal = &mut actor => break terminal,
                             event = event_rx.recv() => match event {
-                                Ok(QueryEvent::PermissionRequest(request)) => {
-                                    permission_request_count += 1;
-                                    let decision = crate::utils::permissions::permissions::decision_for_response(
-                                        &request,
-                                        &crate::types::permissions::PermissionPromptResponse::new(
-                                            PermissionPromptChoice::AlwaysAllow,
-                                        ),
-                                    );
-                                    crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
-                                        &answering_store,
-                                        &decision.updates,
-                                    );
-                                    command_tx.send(QueryCommand::PermissionDecision {
-                                        tool_use_id: request.tool_use_id,
-                                        choice: PermissionPromptChoice::AlwaysAllow,
-                                    }).await.unwrap();
-                                }
                                 Ok(QueryEvent::Row(message)) => {
                                     // Old `tool_use_id: Some(..)` guard ⇔
                                     // non-empty id.
@@ -14878,13 +14974,13 @@ mod tests {
                             }
                         }
                     }
-                    (terminal, permission_request_count, tool_result_ids)
+                    (terminal, tool_result_ids)
                 });
 
         assert_eq!(terminal.reason, "completed");
         // The second, identical tool use was not asked about: the loop re-read
         // the store the answer wrote.
-        assert_eq!(permission_request_count, 1);
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
             tool_result_ids,
             vec!["toolu_repeat_1".to_string(), "toolu_repeat_2".to_string()]
@@ -14971,6 +15067,21 @@ mod tests {
             store: &crate::state::store::AppStore,
             prompt_choice: PermissionPromptChoice,
         ) -> (transitions::Terminal, usize) {
+            // Whoever answers the ask writes its updates (CC `onAllow` →
+            // `persistPermissions` → `setToolPermissionContext`); the next
+            // turn's context reads what the store holds.
+            let answering_store = store.clone();
+            let (prompt_sink, prompts) = answering_sink(move |request| {
+                let response = PermissionPromptResponse::new(prompt_choice);
+                let decision = crate::utils::permissions::permissions::decision_for_response(
+                    request, &response,
+                );
+                crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
+                    &answering_store,
+                    &decision.updates,
+                );
+                response
+            });
             let params = QueryParams {
                 turn_id: turn_id.to_string(),
                 input: "please run remembered".to_string(),
@@ -14983,56 +15094,24 @@ mod tests {
                 token_budget: None,
                 task_budget: None,
                 max_turns: None,
-                tool_use_context: crate::tool::ToolUseContext::default()
-                    .with_app_store(store.clone()),
+                tool_use_context: crate::tool::ToolUseContext {
+                    interactive_permission_sink: prompt_sink,
+                    ..crate::tool::ToolUseContext::default().with_app_store(store.clone())
+                },
             };
-            // Whoever answers the ask writes its updates (CC `onAllow` →
-            // `persistPermissions` → `setToolPermissionContext`); the next
-            // turn's context reads what the store holds.
-            let answering_store = store.clone();
-            let (event_tx, event_rx) = async_channel::unbounded();
-            let (command_tx, command_rx) = async_channel::unbounded();
+            let (event_tx, _event_rx) = async_channel::unbounded();
+            let (_command_tx, command_rx) = async_channel::unbounded();
             let deps = SingleBashDeps {
                 calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 tool_use_id,
             };
 
-            tokio::runtime::Builder::new_current_thread()
+            let terminal = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(async {
-                    let actor = run_query_actor(params, deps, event_tx, command_rx);
-                    tokio::pin!(actor);
-                    let mut permission_request_count = 0usize;
-                    let terminal = loop {
-                        tokio::select! {
-                            terminal = &mut actor => break terminal,
-                            event = event_rx.recv() => match event {
-                                Ok(QueryEvent::PermissionRequest(request)) => {
-                                    permission_request_count += 1;
-                                    let decision = crate::utils::permissions::permissions::decision_for_response(
-                                        &request,
-                                        &crate::types::permissions::PermissionPromptResponse::new(
-                                            prompt_choice,
-                                        ),
-                                    );
-                                    crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
-                                        &answering_store,
-                                        &decision.updates,
-                                    );
-                                    command_tx.send(QueryCommand::PermissionDecision {
-                                        tool_use_id: request.tool_use_id,
-                                        choice: prompt_choice,
-                                    }).await.unwrap();
-                                }
-                                Ok(_) => {}
-                                Err(_) => panic!("query event channel closed before terminal"),
-                            }
-                        }
-                    };
-                    (terminal, permission_request_count)
-                })
+                .block_on(run_query_actor(params, deps, event_tx, command_rx));
+            (terminal, prompts.load(std::sync::atomic::Ordering::SeqCst))
         }
 
         let store = crate::state::store::AppStore::new(
@@ -15281,6 +15360,8 @@ mod tests {
             }
         }
 
+        let (prompt_sink, prompts) =
+            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-brief-continuation".to_string(),
             input: "reply briefly".to_string(),
@@ -15293,12 +15374,15 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default(),
+            tool_use_context: crate::tool::ToolUseContext {
+                interactive_permission_sink: prompt_sink,
+                ..crate::tool::ToolUseContext::default()
+            },
         };
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_tools = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (event_tx, event_rx) = async_channel::unbounded();
+        let (event_tx, _event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
 
         let terminal = tokio::runtime::Builder::new_current_thread()
@@ -15347,9 +15431,7 @@ mod tests {
                         ))
                 ))
         );
-        while let Ok(event) = event_rx.try_recv() {
-            assert!(!matches!(event, QueryEvent::PermissionRequest(_)));
-        }
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// CC `runAgent` awaits `query()` inside `runWithCwdOverride`, so the
@@ -15431,6 +15513,8 @@ mod tests {
         // as `run_agent` would, so the consistency check runs on the tool.
         let _registration =
             crate::utils::cwd::register_agent_cwd("turn-cwd-override", Some(&worktree), None);
+        let (prompt_sink, prompts) =
+            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-cwd-override".to_string(),
             input: "probe the cwd".to_string(),
@@ -15443,8 +15527,10 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default()
-                .with_tools(vec![cwd_probe_tool()]),
+            tool_use_context: crate::tool::ToolUseContext {
+                interactive_permission_sink: prompt_sink,
+                ..crate::tool::ToolUseContext::default().with_tools(vec![cwd_probe_tool()])
+            },
         };
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let deps = CwdDeps {
@@ -15465,9 +15551,6 @@ mod tests {
                     loop {
                         match handle.events.recv().await {
                             Ok(QueryEvent::Terminal(terminal)) => break terminal,
-                            Ok(QueryEvent::PermissionRequest(request)) => {
-                                panic!("unexpected permission request: {request:?}")
-                            }
                             Ok(_) => {}
                             Err(_) => panic!("query event channel closed before terminal"),
                         }
@@ -15476,6 +15559,7 @@ mod tests {
             ));
 
         assert_eq!(terminal.reason, "completed");
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(
             *model_cwds.lock().unwrap(),
             vec![worktree.clone(), worktree.clone()]
@@ -15662,12 +15746,14 @@ mod tests {
 
     /// Run the actor, answering every permission prompt with `answer`.
     fn run_scripted(
-        params: QueryParams,
+        mut params: QueryParams,
         deps: ToolUsesThenDoneDeps,
-        mut answer: impl FnMut(&PermissionRequest) -> PermissionPromptResponse,
+        answer: impl Fn(&PermissionRequest) -> PermissionPromptResponse + Send + Sync + 'static,
     ) -> ScriptedRun {
+        let (prompt_sink, prompts) = answering_sink(answer);
+        params.tool_use_context.interactive_permission_sink = prompt_sink;
         let (event_tx, event_rx) = async_channel::unbounded();
-        let (command_tx, command_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -15675,33 +15761,17 @@ mod tests {
             .block_on(async {
                 let actor = run_query_actor(params, deps, event_tx, command_rx);
                 tokio::pin!(actor);
-                let mut prompts = 0usize;
                 let mut published_modes = Vec::new();
-                let mut observe = |event: QueryEvent| -> Option<(String, PermissionPromptResponse)> {
-                    match event {
-                        QueryEvent::PermissionRequest(request) => {
-                            prompts += 1;
-                            let response = answer(&request);
-                            Some((request.tool_use_id, response))
-                        }
-                        QueryEvent::ToolContextUpdate(context) => {
-                            published_modes.push(context.get_app_state().tool_permission_context.mode);
-                            None
-                        }
-                        _ => None,
+                let mut observe = |event: QueryEvent| {
+                    if let QueryEvent::ToolContextUpdate(context) = event {
+                        published_modes.push(context.get_app_state().tool_permission_context.mode);
                     }
                 };
                 let terminal = loop {
                     tokio::select! {
                         terminal = &mut actor => break terminal,
                         event = event_rx.recv() => {
-                            let event = event.expect("query event channel closed before terminal");
-                            if let Some((tool_use_id, response)) = observe(event) {
-                                command_tx
-                                    .send(QueryCommand::PermissionResponse { tool_use_id, response })
-                                    .await
-                                    .unwrap();
-                            }
+                            observe(event.expect("query event channel closed before terminal"));
                         }
                     }
                 };
@@ -15710,7 +15780,7 @@ mod tests {
                 }
                 ScriptedRun {
                     terminal,
-                    prompts,
+                    prompts: prompts.load(std::sync::atomic::Ordering::SeqCst),
                     published_modes,
                 }
             })
@@ -15940,7 +16010,7 @@ mod tests {
         let run = run_scripted(
             scripted_params("turn-exit-plan", QuerySource::Prompt, context),
             deps,
-            |_request| {
+            move |_request| {
                 PermissionPromptResponse::allow_once_with_input(input.clone())
                     .with_permission_updates(Vec::new())
             },
@@ -16010,7 +16080,7 @@ mod tests {
         let run = run_scripted(
             scripted_params("turn-answer-updates", QuerySource::Prompt, context),
             deps,
-            |_request| {
+            move |_request| {
                 crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
                     &answering_store,
                     &updates,
@@ -16205,6 +16275,9 @@ mod tests {
         context.tools = vec![
             crate::tools::synthetic_output_tool::create_synthetic_output_tool(schema).unwrap(),
         ];
+        let (prompt_sink, prompts) =
+            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+        context.interactive_permission_sink = prompt_sink;
         let params = QueryParams {
             turn_id: "turn-structured".to_string(),
             input: "return JSON".to_string(),
@@ -16248,11 +16321,7 @@ mod tests {
                 .await
                 .expect("structured output query should finish")
             });
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, QueryEvent::PermissionRequest(_)))
-        );
+        assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(
             events.iter().any(|event| matches!(
                 event,
@@ -16500,6 +16569,7 @@ mod prompt_context_contract_tests {
 
 #[cfg(test)]
 mod permission_request_resolution_tests {
+    use super::tests::answering_sink;
     use super::*;
     use crate::services::tools::streaming_tool_executor::streaming_hook_decision_tests::PermissionRequestFixture;
     use crate::types::message::{
@@ -16573,8 +16643,11 @@ mod permission_request_resolution_tests {
             block: fixture.block(),
             requests: requests.clone(),
         };
-        let context = fixture.context();
+        let mut context = fixture.context();
         let abort = context.abort_controller.clone();
+        let (prompt_sink, prompts) =
+            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+        context.interactive_permission_sink = prompt_sink;
         let params = QueryParams {
             turn_id: "turn-pr-serial-resolution".into(),
             input: "read the authorized file".into(),
@@ -16599,10 +16672,7 @@ mod permission_request_resolution_tests {
                 tokio::select! {
                     terminal = &mut actor => break terminal,
                     event = event_rx.recv() => {
-                        let event = event.expect("actor event");
-                        assert!(!matches!(&event, QueryEvent::PermissionRequest(_)),
-                            "PermissionRequest hook already resolved both pending Ask sources");
-                        events.push(event);
+                        events.push(event.expect("actor event"));
                     }
                 }
             }
@@ -16614,10 +16684,10 @@ mod permission_request_resolution_tests {
         }
         assert_eq!(terminal.reason, "completed");
         assert!(!abort.is_aborted());
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, QueryEvent::PermissionRequest(_)))
+        assert_eq!(
+            prompts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "PermissionRequest hook already resolved both pending Ask sources"
         );
         let requests = requests.lock().unwrap();
         let following = requests

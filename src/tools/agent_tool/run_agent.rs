@@ -18,9 +18,7 @@ use crate::constants::query_source::QuerySource;
 use crate::services::api::claude::SystemPrompt;
 use crate::tool::{ToolCallProgressFn, ToolUseContext};
 use crate::types::message::{AssistantContent, Message, TokenUsage, UserContent};
-use crate::types::permissions::{
-    PermissionMode, PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
-};
+use crate::types::permissions::PermissionMode;
 use crate::types::tools::Tool;
 use crate::utils::model::agent::get_agent_model;
 use crate::utils::thinking::ThinkingConfig;
@@ -179,7 +177,7 @@ pub struct RunAgentInput<'a> {
     // forced carrier (A2-derived) is the owned `ToolUseContext.can_use_tool`
     // field, which `create_subagent_context`'s clone brings to the SAME
     // decide sites, plus the inherited `interactive_permission_sink` dialog
-    // leg that `resolve_agent_permission_request` raises. The deleted field
+    // leg that `use_can_use_tool.rs#resolve_permission_ask` raises. The deleted field
     // was a redundant second pipe for the same callback, never read (#141:
     // reading it was the second evaluation) — the CC capability lives on, its
     // carrier moved. `AgentTool.call`/`SkillTool` keep `_`-prefixed params so
@@ -1314,35 +1312,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
             crate::query::QueryEvent::ContentReplacementStateUpdate(state) => {
                 agent_content_replacement_state = Some(state);
             }
-            crate::query::QueryEvent::PermissionRequest(request) => {
-                // CC `runAgent.ts:744-753` hands `query()` `canUseTool` and
-                // `agentToolUseContext` and never evaluates permission a second
-                // time. `query.rs` already ran the child's permission system
-                // (`:3160-3178`) and only emits this event when `should_ask`.
-                //
-                // This used to call `can_use_tool` again, first against the
-                // PARENT context (`input.context`) and then, after 2579377,
-                // against the child. Either way it was a second evaluation CC
-                // does not have: a parent allow-rule could rewrite the Ask,
-                // and classifier/denial counters could run twice. The two
-                // other consumers of this same event already do it right:
-                // `repl.rs:4051` only queues a dialog, `query_engine.rs:925`
-                // only asks the SDK resolver.
-                //
-                // The child inherits the parent's `interactive_permission_sink`
-                // (`create_subagent_context` is `parent.clone()`, and the sink
-                // is `Option<Arc<dyn Fn>>`), so the dialog still raises on the
-                // parent terminal.
-                let response =
-                    resolve_agent_permission_request(&request, &agent_tool_use_context).await;
-                let _ = handle
-                    .commands
-                    .send(crate::query::QueryCommand::PermissionResponse {
-                        tool_use_id: request.tool_use_id,
-                        response,
-                    })
-                    .await;
-            }
             crate::query::QueryEvent::Terminal(terminal) => {
                 terminal_reason = Some(terminal.reason);
                 break;
@@ -1689,141 +1658,6 @@ pub(crate) async fn assemble_worker_tools(
     .await?)
 }
 
-/// Maps to: the `ask` arm of the parent's `canUseTool`
-/// (`useCanUseTool.tsx:189-327`) — NOT a second `hasPermissionsToUseTool`.
-///
-/// `query.rs:3160-3178` already ran the child's permission system and only
-/// emits `QueryEvent::PermissionRequest` once `should_ask` is true. CC never
-/// evaluates that Ask again: `runAgent.ts:753` hands `canUseTool` INTO
-/// `query()`, so the parent's `ask` arm (`handleInteractivePermission`,
-/// `:307-324`) is what this function is. The two other consumers of the same
-/// event already match that: `repl.rs:4051` only queues a dialog,
-/// `query_engine.rs:925` only asks the SDK resolver.
-///
-/// The prompt is skipped in exactly the two cases CC skips it:
-/// `shouldAvoidPermissionPrompts` — set for async agents by
-/// `runAgent.ts:446-451` and consumed by `permissions.ts:932-952`, which denies
-/// with `decisionReason: { type: 'asyncAgent' }` rather than waiting for a
-/// terminal nobody is watching — and a context with no dialog leg at all
-/// (print/SDK, tests), where CC has no `setToolUseConfirmQueue` to close over.
-///
-/// A skipped prompt is a Deny carrying [`PermissionRequest::message`] — the
-/// SYSTEM decision `toolExecution.ts:1023` gives the model — not a hang.
-async fn resolve_agent_permission_request(
-    request: &PermissionRequest,
-    context: &ToolUseContext,
-) -> PermissionPromptResponse {
-    if let Some(response) = ask_parent_for_agent_permission(request, context).await {
-        return response;
-    }
-    PermissionPromptResponse::new(PermissionPromptChoice::Deny)
-        .with_decision_message(request.message.clone())
-}
-
-/// The `case 'ask'` arm of the parent's `canUseTool`
-/// (CC `hooks/useCanUseTool.tsx:189-327`): raise the parent terminal's dialog
-/// and leave the subagent's call pending until the user answers. In print with
-/// `--permission-prompt-tool stdio` the inherited sink is the engine's, and the
-/// ask goes to the SDK instead (`structuredIO.createCanUseTool`).
-///
-/// `None` means CC would not have shown a dialog either:
-///
-/// - `should_avoid_permission_prompts` — `runAgent.ts:446-451` sets it for
-///   every async agent (and `forkedAgent.ts:362-374` for isolated forks), and
-///   `permissions.ts:932-952` converts the ask into
-///   `{ behavior: 'deny', decisionReason: { type: 'asyncAgent' } }` *before*
-///   `useCanUseTool` ever reaches its switch. Nobody is watching the terminal
-///   for a background agent, and CC does not park on one.
-/// - no sink installed — the context has no dialog leg (print without a
-///   prompt tool, direct test callers). CC's equivalent is `getCanUseToolFn`'s no-prompt-tool
-///   arm (`cli/print.ts:4276-4293`), a bare `hasPermissionsToUseTool` whose
-///   `ask` is rejected by `toolExecution.ts:995` (`behavior !== 'allow'`);
-///   `:4654-4655` states the rule outright — "print.ts never calls
-///   handleInteractivePermission". Exception (#156): an IN-PROCESS TEAMMATE
-///   with no sink takes CC's mailbox fallback (`inProcessRunner.ts:337-447`)
-///   instead of the bare deny.
-///
-/// The caller keeps the existing deny in both cases, so this never converts a
-/// deny into a hang.
-async fn ask_parent_for_agent_permission(
-    request: &PermissionRequest,
-    context: &ToolUseContext,
-) -> Option<PermissionPromptResponse> {
-    if context
-        .get_app_state()
-        .tool_permission_context
-        .should_avoid_permission_prompts
-    {
-        return None;
-    }
-    // Maps to: CC `utils/swarm/inProcessRunner.ts#createInProcessCanUseTool` —
-    // an in-process teammate's ask resolves on the leader. The task-local
-    // teammate scope (`teammateContext.ts` ALS; entered by
-    // `run_in_process_teammate` around this whole run) identifies the asker.
-    let teammate = crate::utils::teammate_context::get_teammate_context()
-        .filter(|identity| identity.is_in_process);
-    if !context.interactive_permission_sink.is_some() {
-        // Maps to: CC `inProcessRunner.ts:337-447` — when the leader's
-        // ToolUseConfirm queue is unavailable (`getLeaderToolUseConfirmQueue()`
-        // null; Rust: no sink), the teammate falls back to the mailbox:
-        // forward the request to the leader's inbox and wait for the response.
-        // #156 re-homed this from the dead `create_in_process_can_use_tool`
-        // callback (whose destination param was never read) onto this path,
-        // which is the one that actually runs.
-        if let Some(identity) = teammate.as_ref() {
-            let mut request = request.clone();
-            crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
-                &mut request,
-            );
-            return crate::utils::swarm::in_process_runner::resolve_teammate_ask_via_mailbox(
-                identity,
-                &request,
-                &context.abort_controller,
-            )
-            .await;
-        }
-        return None;
-    }
-    // Maps to CC `useCanUseTool.tsx:138-143` computing `tool.description(...)`
-    // before the dialog; the interactive handler owns the same fill for the
-    // parent's own prompts.
-    let mut request = request.clone();
-    crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
-        &mut request,
-    );
-    // Maps to: CC `inProcessRunner.ts:229-232` `workerBadge: identity.color ?
-    // { name: identity.agentName, color: identity.color } : undefined` — the
-    // standard leader-dialog leg carries the asking teammate's badge.
-    let worker_badge = teammate.as_ref().and_then(|identity| {
-        identity
-            .color
-            .clone()
-            .map(|color| crate::types::permissions::PermissionWorkerBadge {
-                name: identity.agent_name.clone(),
-                color: Some(color),
-            })
-    });
-    context
-        .interactive_permission_sink
-        .ask(
-            crate::tool::InteractivePermissionAsk::new(request)
-                .with_worker_badge(worker_badge)
-                // Maps to: CC `interactiveHandler.ts:97` / `inProcessRunner.ts:230`
-                // `toolUseContext` on the queued row — for an agent, the
-                // context whose `getAppState` is `agentGetAppState`
-                // (`runAgent.ts:416-497`), NOT the parent's. Without it the
-                // leader's recheck sweep would re-evaluate a `plan` agent's
-                // row against a `default` leader, or a scoped agent's row
-                // against allow rules `:469-478` had deliberately dropped.
-                // What travels is the agent's `getAppState` handles, which a
-                // recheck reads live. The print/SDK leg also asks under the
-                // subagent's own id and abort signal
-                // (`structuredIO.ts:570-601`).
-                .with_asking_tool_use_context(context),
-        )
-        .await
-}
-
 /// Maps to: CC `runAgent.ts:793-803` (`isRecordableMessage` →
 /// `recordSidechainTranscript` → the cursor advance) plus the transcript half
 /// of `claude.ts:2244-2248` (`message_delta` reaching that queued entry).
@@ -2086,6 +1920,9 @@ pub fn get_agent_system_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::permissions::{
+        PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
+    };
     use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
     use crate::types::message::{
         AssistantContent, AssistantMessage, StopReason, ToolResult, ToolUseBlock, UserMessage,
@@ -2458,7 +2295,7 @@ mod tests {
             ]),
         );
 
-        let response = futures::executor::block_on(resolve_agent_permission_request(
+        let response = futures::executor::block_on(crate::hooks::use_can_use_tool::resolve_permission_ask(
             &request,
             &context,
         ));
@@ -2511,7 +2348,7 @@ mod tests {
             PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
         );
 
-        let _response = futures::executor::block_on(resolve_agent_permission_request(
+        let _response = futures::executor::block_on(crate::hooks::use_can_use_tool::resolve_permission_ask(
             &bash_permission_request(),
             &context,
         ));
@@ -2586,7 +2423,7 @@ mod tests {
             PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
         );
 
-        let response = futures::executor::block_on(resolve_agent_permission_request(
+        let response = futures::executor::block_on(crate::hooks::use_can_use_tool::resolve_permission_ask(
             &request,
             &context,
         ));
@@ -2620,7 +2457,7 @@ mod tests {
             PermissionPromptResponse::new(PermissionPromptChoice::Deny),
         );
 
-        let response = futures::executor::block_on(resolve_agent_permission_request(
+        let response = futures::executor::block_on(crate::hooks::use_can_use_tool::resolve_permission_ask(
             &request,
             &context,
         ));
@@ -2643,7 +2480,8 @@ mod tests {
             crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
                 confirm_tx,
             );
-        let request = bash_permission_request();
+        let mut request = bash_permission_request();
+        request.message = "Claude requested permissions to use Bash".to_string();
         // Answer anything that arrives, so dropping the guard fails the choice
         // assertion instead of hanging the suite.
         let answered = answer_first_queued_prompt(
@@ -2655,11 +2493,17 @@ mod tests {
             .tool_permission_context_mut()
             .should_avoid_permission_prompts = true;
 
-        let response = futures::executor::block_on(resolve_agent_permission_request(
+        let response = futures::executor::block_on(crate::hooks::use_can_use_tool::resolve_permission_ask(
             &request, &context,
         ));
 
         assert_eq!(response.choice, PermissionPromptChoice::Deny);
+        // The system deny, carrying the ask's own message — not the dialog's
+        // reject, which would abort the turn through `cancel_and_abort`.
+        assert_eq!(
+            response.decision_message.as_deref(),
+            Some(request.message.as_str())
+        );
         // The answerer is parked on a queue that must stay empty; releasing the
         // sink's sender is what lets it observe the close and exit. If the guard
         // above is ever dropped, the answerer replies AllowOnce and BOTH
@@ -2683,14 +2527,86 @@ mod tests {
         // `:4654-4655` states it outright ("print.ts never calls
         // handleInteractivePermission").
         let context = context_with_bash_tool();
-        let request = bash_permission_request();
+        let mut request = bash_permission_request();
+        request.message = "Claude requested permissions to use Bash".to_string();
 
-        let response = futures::executor::block_on(resolve_agent_permission_request(
+        let response = futures::executor::block_on(crate::hooks::use_can_use_tool::resolve_permission_ask(
             &request,
             &context,
         ));
 
         assert_eq!(response.choice, PermissionPromptChoice::Deny);
+        assert_eq!(
+            response.decision_message.as_deref(),
+            Some(request.message.as_str())
+        );
+    }
+
+    /// Maps to: CC `useCanUseTool.tsx:145` `if (ctx.resolveIfAborted(resolve))
+    /// return` → `cancelAndAbort(undefined, true)` (`PermissionContext.ts:146-151`):
+    /// an asker already aborted raises no dialog and gets the dialog's reject.
+    #[test]
+    fn an_aborted_asker_raises_no_dialog_and_gets_the_dialogs_reject() {
+        let (confirm_tx, confirm_rx) = async_channel::unbounded();
+        let mut context = context_with_bash_tool();
+        context.interactive_permission_sink =
+            crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
+                confirm_tx,
+            );
+        context.abort_controller.abort();
+        let request = bash_permission_request();
+
+        let response = futures::executor::block_on(
+            crate::hooks::use_can_use_tool::resolve_permission_ask(&request, &context),
+        );
+
+        assert_eq!(response.choice, PermissionPromptChoice::Deny);
+        assert_eq!(response.decision_message, None);
+        assert!(confirm_rx.try_recv().is_err(), "no row is queued");
+    }
+
+    /// An ask whose asker stops waiting (an interrupt won the race, the agent
+    /// was backgrounded) withdraws the row it pushed, so no dialog is left
+    /// holding the REPL for an answer nobody receives.
+    #[test]
+    fn an_ask_dropped_unanswered_withdraws_its_row() {
+        use std::future::Future;
+        // The REPL's queue setter: updaters applied in publication order.
+        let (confirm_tx, confirm_rx) = async_channel::unbounded::<
+            crate::utils::swarm::leader_permission_bridge::ToolUseConfirmQueueUpdater,
+        >();
+        let sink =
+            crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
+                crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn::new(
+                    move |updater| {
+                        let _ = confirm_tx.try_send(updater);
+                    },
+                ),
+            );
+        let context = context_with_bash_tool();
+        let mut ask = Box::pin(
+            sink.ask(
+                crate::tool::InteractivePermissionAsk::new(bash_permission_request())
+                    .with_asking_tool_use_context(&context),
+            ),
+        );
+        let waker = futures::task::noop_waker();
+        assert!(
+            ask.as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        let mut queue = Vec::new();
+        while let Ok(updater) = confirm_rx.try_recv() {
+            queue = updater(queue);
+        }
+        assert_eq!(queue.len(), 1, "the ask pushed its row");
+
+        drop(ask);
+        while let Ok(updater) = confirm_rx.try_recv() {
+            queue = updater(queue);
+        }
+        assert!(queue.is_empty(), "the dropped ask withdrew its row");
     }
 
     #[test]

@@ -511,7 +511,7 @@ pub(crate) async fn run_forked_agent_with_deps<D>(
 where
     D: crate::query::deps::QueryDeps,
 {
-    use crate::query::{QueryCommand, QueryEvent, QueryParams};
+    use crate::query::{QueryEvent, QueryParams};
     use crate::services::api::claude::accumulate_usage;
     use crate::services::api::logging::EMPTY_USAGE;
     use crate::types::permissions::{PermissionPromptChoice, PermissionPromptResponse};
@@ -543,6 +543,18 @@ where
         )
     });
     isolated.can_use_tool = can_use_tool;
+    // The fork's `canUseTool` is the caller's own (compact's, a side
+    // question's, a suggestion's), and none of them has a dialog. An isolated
+    // fork carries the avoid-prompts overlay (CC `forkedAgent.ts:362-374`),
+    // so an ask it raises is the system deny before any dialog leg is
+    // consulted; this leg covers a fork whose caller lifted that overlay,
+    // which must still not open the parent REPL inherited from the context.
+    isolated.interactive_permission_sink =
+        crate::tool::InteractivePermissionSink::new(|_ask| {
+            Box::pin(async {
+                Some(PermissionPromptResponse::new(PermissionPromptChoice::Deny))
+            })
+        });
     // The fork runs on the caller's `canUseTool`, not on the engine's wrapped
     // one, so its denials are not the ask's (`QueryEngine.ts:243-270`).
     isolated.permission_denials = crate::tool::PermissionDenials::default();
@@ -652,18 +664,6 @@ where
                 if let Some(sidechain) = sidechain.as_mut() {
                     sidechain.apply_assistant_delta(&uuid, stop_reason, usage);
                 }
-            }
-            Ok(QueryEvent::PermissionRequest(request)) => {
-                // A caller-owned `canUseTool` callback should resolve to allow
-                // or deny before this actor boundary. Ask cannot open the
-                // parent REPL from an isolated fork, so fail closed.
-                let _ = handle
-                    .commands
-                    .send(QueryCommand::PermissionResponse {
-                        tool_use_id: request.tool_use_id,
-                        response: PermissionPromptResponse::new(PermissionPromptChoice::Deny),
-                    })
-                    .await;
             }
             Ok(QueryEvent::Terminal(_)) => break,
             Ok(_) => {}

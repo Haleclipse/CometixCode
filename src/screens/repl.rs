@@ -36,7 +36,6 @@ use crate::components::sandbox::SandboxSettings;
 use crate::components::settings::{Settings, SettingsTab};
 use crate::components::spinner::{SpinnerMode, SpinnerWithVerb};
 use crate::components::stats::Stats;
-use crate::hooks::tool_permission::handlers::interactive_handler::tool_use_confirm_for_request;
 use crate::hooks::use_api_key_verification::use_api_key_verification;
 use crate::hooks::use_ide_selection::IdeSelection;
 use crate::query::{
@@ -1763,7 +1762,6 @@ struct QueryPumpBurstProfile {
     model_messages: usize,
     tool_progress: usize,
     stop_hook_progress: usize,
-    permission_requests: usize,
     terminal_events: usize,
     other_events: usize,
 }
@@ -1788,7 +1786,6 @@ impl QueryPumpBurstProfile {
             QueryEvent::Message(_) | QueryEvent::ModelMessage(_) => self.model_messages += 1,
             QueryEvent::ToolProgress(_) => self.tool_progress += 1,
             QueryEvent::StopHookProgress(_) => self.stop_hook_progress += 1,
-            QueryEvent::PermissionRequest(_) => self.permission_requests += 1,
             QueryEvent::Terminal(_) => self.terminal_events += 1,
             _ => self.other_events += 1,
         }
@@ -1806,7 +1803,7 @@ impl QueryPumpBurstProfile {
             return;
         }
         eprintln!(
-            "cometix-query-pump burst elapsed={:?} events={} stream={} text_delta={} text_bytes={} content_block_start={} renderable_message={} model_message={} tool_progress={} stop_hook_progress={} permission_request={} terminal={} other={} queue_len={} complete={}",
+            "cometix-query-pump burst elapsed={:?} events={} stream={} text_delta={} text_bytes={} content_block_start={} renderable_message={} model_message={} tool_progress={} stop_hook_progress={} terminal={} other={} queue_len={} complete={}",
             elapsed,
             self.events,
             self.stream_events,
@@ -1817,7 +1814,6 @@ impl QueryPumpBurstProfile {
             self.model_messages,
             self.tool_progress,
             self.stop_hook_progress,
-            self.permission_requests,
             self.terminal_events,
             self.other_events,
             queue_len,
@@ -5690,7 +5686,18 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let mut preview_coalescer = StreamingPreviewCoalescer::default();
             let mut preview_flush_timer: Option<futures_timer::Delay> = None;
             loop {
-                if !permission_queue.read().is_empty() {
+                // A row reaches the queue from the asker's dialog leg, beside
+                // its event stream, so what the asker sent before asking can
+                // still be waiting here: CC's `for await` has handled every
+                // earlier yield before `canUseTool` runs (`REPL.tsx:3757-3767`).
+                // Those events go out first; the hold starts once no running
+                // query has one ready.
+                if !permission_queue.read().is_empty()
+                    && running_queries
+                        .read()
+                        .iter()
+                        .all(|query| query.handle.events.is_empty())
+                {
                     // Mirrors CC query/canUseTool gating: once a permission
                     // dialog is visible, no later mock query messages are
                     // rendered until REPL receives an approval/cancel signal.
@@ -5984,47 +5991,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                         Ok(QueryEvent::ContentReplacementStateUpdate(state)) => {
                             content_replacement_state.set(state);
-                        }
-                        Ok(QueryEvent::PermissionRequest(request)) => {
-                            // Maps to: CC `useCanUseTool.tsx:70,307-324` — the
-                            // queued entry closes over the `resolve` of the
-                            // promise `canUseTool` returned to ITS caller, and
-                            // `interactiveHandler.ts:204-231` gives that same
-                            // entry a `recheckPermission`. This row's promise
-                            // lives in the query actor below, so its resolver
-                            // is `QueryCommand::PermissionResponse` addressed
-                            // at THIS handle — not at whichever query
-                            // `active_query` names when the answer arrives, and
-                            // not nothing at all, which is what left the sweep
-                            // unable to settle the leader's own prompts.
-                            let commands = handle.commands.clone();
-                            let tool_use_id = request.tool_use_id.clone();
-                            let confirm = tool_use_confirm_for_request(
-                                request,
-                                crate::types::permissions::PermissionPromptResponder::from_command_sink(
-                                    move |response| {
-                                        commands
-                                            .try_send(QueryCommand::PermissionResponse {
-                                                tool_use_id: tool_use_id.clone(),
-                                                response,
-                                            })
-                                            .is_ok()
-                                    },
-                                ),
-                                // CC `interactiveHandler.ts:97` `toolUseContext:
-                                // ctx.toolUseContext`. For the REPL's OWN query
-                                // that context is the leader's, whose
-                                // `getAppState()` is the untransformed store
-                                // read — so the row records no override and the
-                                // recheck sweep re-evaluates it against the live
-                                // context, which IS its asking context.
-                                None,
-                            );
-                            let mut queue = permission_queue.read().clone();
-                            crate::hooks::tool_permission::permission_context::push_to_queue(
-                                &mut queue, confirm,
-                            );
-                            permission_queue.set(queue);
                         }
                         Ok(QueryEvent::ToolContextUpdate(context)) => {
                             // ToolUseContext carries mutable Read/Bash caches in
@@ -8494,11 +8460,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // (`PermissionRequest.tsx:158-164`) — always, for the leader's own
         // tools as much as for a nested query's — while
         // `ctx.setToolPermissionContext` applies the grant to the parent's
-        // context (`hooks/toolPermission/PermissionContext.ts:139-147`). Both
-        // resolver transports land here: a nested query's channel and the
-        // REPL's own `QueryCommand::PermissionResponse` sink, which is bound to
-        // the handle that RAISED the row rather than to whatever
-        // `active_query` names now.
+        // context (`hooks/toolPermission/PermissionContext.ts:139-147`). Every
+        // query's ask — the REPL's own and a nested one's alike — reaches the
+        // queue through the dialog leg of `canUseTool`, so its row carries
+        // the asker's own answerer, bound to the query that RAISED it rather
+        // than to whatever `active_query` names now.
         //
         // The one row whose write-back is NOT that plain
         // `PermissionContext.ts:139-147` call is an in-process teammate's: CC
@@ -8512,10 +8478,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         // and it must run AFTER `claim_permission_answer` has done the disk
         // write and BEFORE `respond` — see both functions' contracts.
         //
-        // The `active_query` arm below is what remains for a row with no
-        // resolver: the scripted `pending_responses` runtime's, which queues
-        // rows through `run_tools_for_message` with no asking actor behind
-        // them.
+        // A row with no answerer is the scripted `pending_responses`
+        // runtime's, which queues rows through `run_tools_for_message` with no
+        // asking actor behind them.
         //
         // The write happens here for every row, whichever transport carries
         // the answer on: the query or tool execution that receives it reads
@@ -8532,12 +8497,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             return;
         }
 
-        if let Some(handle) = active_query_state.read().clone() {
-            let _ = handle.commands.try_send(QueryCommand::PermissionResponse {
-                tool_use_id: request.tool_use_id.clone(),
-                response,
-            });
-        } else {
+        // A row with no answerer and a query running: no query is waiting on
+        // it — every query's ask rows carry their asker's answerer.
+        if active_query_state.read().is_none() {
             if !matches!(
                 choice,
                 PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
@@ -8617,12 +8579,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             return;
         }
 
-        if let Some(handle) = active_query_state.read().clone() {
-            let _ = handle.commands.try_send(QueryCommand::PermissionResponse {
-                tool_use_id: request.tool_use_id.clone(),
-                response: deny,
-            });
-        } else {
+        // A row with no answerer and a query running: no query is waiting on
+        // it — every query's ask rows carry their asker's answerer.
+        if active_query_state.read().is_none() {
             pending_responses_state.set(Vec::new());
 
             let context = ToolUseContext::with_permission_context(
@@ -11241,40 +11200,38 @@ mod tests {
     /// for its OWN query closes over that query's `resolve`, which is what lets
     /// `interactiveHandler.ts:204-231` `recheckPermission` settle it.
     ///
-    /// OLD SHAPE: rows raised by `QueryEvent::PermissionRequest` carried no
-    /// resolver at all, so the sweep skipped them (`recheck_permission`'s first
-    /// guard) and the answer was addressed at whatever `active_query` named at
-    /// keypress time. The assertions below both failed: no responder, and no
-    /// command delivered.
+    /// The REPL's own asks go through the same `ask` arm as a subagent's:
+    /// the dialog leg the REPL installs on its context
+    /// (`create_repl_interactive_permission_sink`). The row it queues carries
+    /// the asker's answerer, and the sweep settles the ask with it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_repls_own_query_row_carries_a_resolver_the_sweep_can_settle() {
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let fixture = racing_permission_fixture("repl-owned");
-        let (command_tx, command_rx) = async_channel::unbounded::<QueryCommand>();
-
-        // What `QueryEvent::PermissionRequest` builds: the row plus a resolver
-        // bound to the command channel of the handle that raised it.
-        let request = racing_bash_request("toolu_repl_owned");
-        let tool_use_id = request.tool_use_id.clone();
-        let row = tool_use_confirm_for_request(
-            request,
-            crate::types::permissions::PermissionPromptResponder::from_command_sink(
-                move |response| {
-                    command_tx
-                        .try_send(QueryCommand::PermissionResponse {
-                            tool_use_id: tool_use_id.clone(),
-                            response,
-                        })
-                        .is_ok()
-                },
-            ),
-            // CC `interactiveHandler.ts:97` for the REPL's own query: the
-            // asking context is the leader's live one, so no override rides
-            // the row.
-            None,
+        let sink = crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
+            fixture.leader.setter.clone(),
         );
+        let leader_context =
+            crate::tool::ToolUseContext::default().with_app_store(fixture.store.clone());
+        let ask = tokio::spawn(async move {
+            sink.ask(
+                crate::tool::InteractivePermissionAsk::new(racing_bash_request(
+                    "toolu_repl_owned",
+                ))
+                .with_asking_tool_use_context(&leader_context),
+            )
+            .await
+        });
+        let row = loop {
+            let queue = fixture.leader.versions.recv().await.expect("the ask queues a row");
+            if let Some(row) = queue
+                .into_iter()
+                .find(|entry| entry.tool_use_id() == "toolu_repl_owned")
+            {
+                break row;
+            }
+        };
         assert!(row.responder.is_some());
-        fixture.leader.setter.push_to_queue(row.clone());
 
         assert!(
             crate::hooks::tool_permission::handlers::interactive_handler::recheck_permission(
@@ -11284,14 +11241,10 @@ mod tests {
             )
             .await
         );
-        let QueryCommand::PermissionResponse {
-            tool_use_id,
-            response,
-        } = command_rx.try_recv().expect("the sweep settles the row")
-        else {
-            panic!("recheck resolves with a permission response");
-        };
-        assert_eq!(tool_use_id, "toolu_repl_owned");
+        let response = ask
+            .await
+            .expect("the ask task finishes")
+            .expect("the sweep settles the ask");
         assert_eq!(response.choice, PermissionPromptChoice::AllowOnce);
         assert!(
             !fixture
@@ -21265,7 +21218,7 @@ mod tests {
             None,
         );
         let (unused, _unused_events, _unused_commands) = held_query_handle("unused-query");
-        let (first, first_events, _first_commands) = held_query_handle("first-query");
+        let (first, _first_events, _first_commands) = held_query_handle("first-query");
         let probe = ReplActiveQueryProbe {
             start_active: false,
             started_queries: Arc::new(Mutex::new(Vec::new())),
@@ -21319,12 +21272,18 @@ mod tests {
                 break;
             }
         }
-        first_events
-            .send(QueryEvent::PermissionRequest(racing_bash_request(
-                "toolu_beside_hint",
-            )))
-            .await
-            .unwrap();
+        // The query asks through the dialog leg the REPL put on its context.
+        let _ask = tokio::spawn(async move {
+            context
+                .interactive_permission_sink
+                .ask(
+                    crate::tool::InteractivePermissionAsk::new(racing_bash_request(
+                        "toolu_beside_hint",
+                    ))
+                    .with_asking_tool_use_context(&context),
+                )
+                .await
+        });
         eprintln!("hint and dialog: waiting for the dialog");
         let frame = loop {
             let frame = frames.next().await.expect("the REPL ended");
@@ -21780,12 +21739,23 @@ mod tests {
             )
         };
 
-        query_events
-            .send(QueryEvent::PermissionRequest(racing_bash_request(
-                "toolu_asking",
-            )))
+        // The held query asks through the REPL's dialog leg: the same
+        // `create_repl_interactive_permission_sink` over the queue setter the
+        // mounted REPL registered.
+        frames.next().await.expect("the REPL ended");
+        let sink = crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
+            crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
+                .expect("the mounted REPL registers its queue setter"),
+        );
+        let asking_context =
+            crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        let _ask = tokio::spawn(async move {
+            sink.ask(
+                crate::tool::InteractivePermissionAsk::new(racing_bash_request("toolu_asking"))
+                    .with_asking_tool_use_context(&asking_context),
+            )
             .await
-            .unwrap();
+        });
         eprintln!("permission cancel: waiting for the dialog");
         loop {
             let frame = frames.next().await.expect("the REPL ended");

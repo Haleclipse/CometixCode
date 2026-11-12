@@ -750,11 +750,10 @@ impl InteractivePermissionAsk {
 ///
 /// CC needs no carrier: `canUseTool` is literally the parent REPL's closure,
 /// handed to a subagent as a call parameter (`AgentTool.tsx:399` → `:879` →
-/// `runAgent.ts:753`). This port evaluates permissions inside each query actor
-/// and raises the dialog by emitting `QueryEvent::PermissionRequest` on that
-/// actor's own event stream, which the REPL drains only for the query it is
-/// driving — a subagent's actor has no route there. This sink is that route:
-/// the REPL installs it on the context it hands to `query(...)`
+/// `runAgent.ts:753`). This port evaluates permissions inside each query actor,
+/// and every actor's ask — the REPL's own and a subagent's alike — goes through
+/// this sink ([`crate::hooks::use_can_use_tool::resolve_permission_ask`]): the
+/// REPL installs it on the context it hands to `query(...)`
 /// (`screens/repl.rs#apply_repl_tool_use_context_options`), and the entry
 /// carries its own `onAllow`/`onReject` so the answer returns to the asking
 /// query rather than to `active_query`.
@@ -766,7 +765,8 @@ impl InteractivePermissionAsk {
 /// tool, where CC's `canUseTool` is `hasPermissionsToUseTool` with nothing
 /// behind it (`cli/print.ts:4276-4293`, and `:4654-4655` "print.ts never calls
 /// handleInteractivePermission"). Callers must fall back to CC's no-prompt
-/// behaviour, not block.
+/// behaviour, not block. A leg that answers `None` let the ask go unanswered;
+/// the asker settles it as the dialog's reject.
 #[derive(Clone, Default)]
 pub struct InteractivePermissionSink(
     #[allow(clippy::type_complexity)]

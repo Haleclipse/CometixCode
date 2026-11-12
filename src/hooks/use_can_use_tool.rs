@@ -934,6 +934,166 @@ pub fn can_use_tool_or_queue_permission_for_params_with_store(
     result
 }
 
+/// Maps to: the `ask` arm of `canUseTool` (`useCanUseTool.tsx:189-327`) —
+/// NOT a second `hasPermissionsToUseTool`.
+///
+/// The query loop (`query.rs`) has already run the permission system and
+/// calls this once `should_ask` is true, for every query alike: the REPL's
+/// main thread, the headless engine's, a subagent's, a fork's. CC never
+/// evaluates that Ask again: `runAgent.ts:753` hands the parent's
+/// `canUseTool` INTO the subagent's `query()`, so for every asker this is the
+/// session's `ask` arm — the REPL's `handleInteractivePermission`
+/// (`:307-324`) or print's SDK request (`structuredIO.createCanUseTool`),
+/// whichever dialog leg the context carries.
+///
+/// The prompt is skipped in exactly the two cases CC skips it:
+/// `shouldAvoidPermissionPrompts` — set for async agents by
+/// `runAgent.ts:446-451` and consumed by `permissions.ts:932-952`, which denies
+/// with `decisionReason: { type: 'asyncAgent' }` rather than waiting for a
+/// terminal nobody is watching — and a context with no dialog leg at all
+/// (print/SDK, tests), where CC has no `setToolUseConfirmQueue` to close over.
+///
+/// A skipped prompt is a Deny carrying [`PermissionRequest::message`] — the
+/// SYSTEM decision `toolExecution.ts:1023` gives the model — not a hang.
+///
+/// A prompt the dialog leg took and then let go of unanswered (the asker was
+/// already aborted, the REPL cleared its queue, an in-process teammate's ask
+/// was aborted on the leader dialog or the mailbox, the REPL is gone) is the
+/// dialog's own reject instead: a Deny with no decision message, which
+/// `tool_execution.rs` settles through `cancel_and_abort` — the REJECT copy
+/// for the main thread, `SUBAGENT_REJECT_MESSAGE` for an agent. That is CC's
+/// `onAbort` (`interactiveHandler.ts:137-152`, short of its `isAbort`; see
+/// `interactive_handler.rs#create_repl_interactive_permission_sink`) and the
+/// teammate's abort listeners (`inProcessRunner.ts:209-217`, `:388-391`,
+/// `:435-438`).
+pub(crate) async fn resolve_permission_ask(
+    request: &crate::types::permissions::PermissionRequest,
+    context: &crate::tool::ToolUseContext,
+) -> crate::types::permissions::PermissionPromptResponse {
+    if let Some(response) = ask_through_dialog_leg(request, context).await {
+        return response;
+    }
+    crate::types::permissions::PermissionPromptResponse::new(
+        crate::types::permissions::PermissionPromptChoice::Deny,
+    )
+    .with_decision_message(request.message.clone())
+}
+
+/// The `case 'ask'` arm of the session's `canUseTool`
+/// (CC `hooks/useCanUseTool.tsx:189-327`): raise the parent terminal's dialog
+/// and leave the subagent's call pending until the user answers. In print with
+/// `--permission-prompt-tool stdio` the inherited sink is the engine's, and the
+/// ask goes to the SDK instead (`structuredIO.createCanUseTool`).
+///
+/// `None` means CC would not have shown a dialog either:
+///
+/// - `should_avoid_permission_prompts` — `runAgent.ts:446-451` sets it for
+///   every async agent (and `forkedAgent.ts:362-374` for isolated forks), and
+///   `permissions.ts:932-952` converts the ask into
+///   `{ behavior: 'deny', decisionReason: { type: 'asyncAgent' } }` *before*
+///   `useCanUseTool` ever reaches its switch. Nobody is watching the terminal
+///   for a background agent, and CC does not park on one.
+/// - no sink installed — the context has no dialog leg (print without a
+///   prompt tool, direct test callers). CC's equivalent is `getCanUseToolFn`'s no-prompt-tool
+///   arm (`cli/print.ts:4276-4293`), a bare `hasPermissionsToUseTool` whose
+///   `ask` is rejected by `toolExecution.ts:995` (`behavior !== 'allow'`);
+///   `:4654-4655` states the rule outright — "print.ts never calls
+///   handleInteractivePermission". Exception (#156): an IN-PROCESS TEAMMATE
+///   with no sink takes CC's mailbox fallback (`inProcessRunner.ts:337-447`)
+///   instead of the bare deny.
+///
+/// The caller keeps the existing deny in both cases, so this never converts a
+/// deny into a hang. An ask the dialog leg or the mailbox leaves unanswered
+/// comes back as the dialog's reject, not `None`.
+async fn ask_through_dialog_leg(
+    request: &crate::types::permissions::PermissionRequest,
+    context: &crate::tool::ToolUseContext,
+) -> Option<crate::types::permissions::PermissionPromptResponse> {
+    if context
+        .get_app_state()
+        .tool_permission_context
+        .should_avoid_permission_prompts
+    {
+        return None;
+    }
+    // Maps to: CC `utils/swarm/inProcessRunner.ts#createInProcessCanUseTool` —
+    // an in-process teammate's ask resolves on the leader. The task-local
+    // teammate scope (`teammateContext.ts` ALS; entered by
+    // `run_in_process_teammate` around this whole run) identifies the asker.
+    let teammate = crate::utils::teammate_context::get_teammate_context()
+        .filter(|identity| identity.is_in_process);
+    if !context.interactive_permission_sink.is_some() {
+        // Maps to: CC `inProcessRunner.ts:337-447` — when the leader's
+        // ToolUseConfirm queue is unavailable (`getLeaderToolUseConfirmQueue()`
+        // null; Rust: no sink), the teammate falls back to the mailbox:
+        // forward the request to the leader's inbox and wait for the response.
+        // #156 re-homed this from the dead `create_in_process_can_use_tool`
+        // callback (whose destination param was never read) onto this path,
+        // which is the one that actually runs.
+        if let Some(identity) = teammate.as_ref() {
+            let mut request = request.clone();
+            crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
+                &mut request,
+            );
+            return crate::utils::swarm::in_process_runner::resolve_teammate_ask_via_mailbox(
+                identity,
+                &request,
+                &context.abort_controller,
+            )
+            .await
+            .or_else(|| {
+                Some(crate::types::permissions::PermissionPromptResponse::new(
+                    crate::types::permissions::PermissionPromptChoice::Deny,
+                ))
+            });
+        }
+        return None;
+    }
+    // Maps to CC `useCanUseTool.tsx:138-143` computing `tool.description(...)`
+    // before the dialog; the interactive handler owns the same fill for the
+    // parent's own prompts.
+    let mut request = request.clone();
+    crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
+        &mut request,
+    );
+    // Maps to: CC `inProcessRunner.ts:229-232` `workerBadge: identity.color ?
+    // { name: identity.agentName, color: identity.color } : undefined` — the
+    // standard leader-dialog leg carries the asking teammate's badge.
+    let worker_badge = teammate.as_ref().and_then(|identity| {
+        identity
+            .color
+            .clone()
+            .map(|color| crate::types::permissions::PermissionWorkerBadge {
+                name: identity.agent_name.clone(),
+                color: Some(color),
+            })
+    });
+    context
+        .interactive_permission_sink
+        .ask(
+            crate::tool::InteractivePermissionAsk::new(request)
+                .with_worker_badge(worker_badge)
+                // Maps to: CC `interactiveHandler.ts:97` / `inProcessRunner.ts:230`
+                // `toolUseContext` on the queued row — for an agent, the
+                // context whose `getAppState` is `agentGetAppState`
+                // (`runAgent.ts:416-497`), NOT the parent's. Without it the
+                // leader's recheck sweep would re-evaluate a `plan` agent's
+                // row against a `default` leader, or a scoped agent's row
+                // against allow rules `:469-478` had deliberately dropped.
+                // What travels is the agent's `getAppState` handles, which a
+                // recheck reads live. The print/SDK leg also asks under the
+                // subagent's own id and abort signal
+                // (`structuredIO.ts:570-601`).
+                .with_asking_tool_use_context(context),
+        )
+        .await
+        .or_else(|| {
+            Some(crate::types::permissions::PermissionPromptResponse::new(
+                crate::types::permissions::PermissionPromptChoice::Deny,
+            ))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     /// The private fields make it a compile error for a cross-module caller to
