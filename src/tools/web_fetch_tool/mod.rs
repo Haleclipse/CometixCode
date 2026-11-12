@@ -256,7 +256,7 @@ impl crate::tool::ToolCall for WebFetchTool {
             PermissionDecisionReason, PermissionResult,
         };
 
-        let permission_context = &context.tool_permission_context;
+        let permission_context = &context.get_app_state().tool_permission_context;
 
         // `new URL(url)`; a throw falls through to the rule checks.
         if let Some(parsed_url) = args
@@ -675,8 +675,8 @@ mod tests {
         use crate::tool::ToolCall;
         use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
 
-        let mut context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context.always_deny_rules.insert(
+        let context = crate::tool::ToolUseContext::default();
+        context.tool_permission_context_mut().always_deny_rules.insert(
             PermissionRuleSource::Session,
             vec![PermissionRuleValue::new(
                 "WebFetch",
@@ -707,12 +707,12 @@ mod tests {
             "url": "https://evil.com\\@docs.python.org/",
             "prompt": "p"
         });
-        let mut context = crate::tool::ToolUseContext::default();
+        let context = crate::tool::ToolUseContext::default();
         assert!(!matches!(
             WebFetchTool.check_permissions(&input, &context),
             PermissionResult::Allow { .. }
         ));
-        context.tool_permission_context.always_deny_rules.insert(
+        context.tool_permission_context_mut().always_deny_rules.insert(
             PermissionRuleSource::Session,
             vec![PermissionRuleValue::new(
                 "WebFetch",

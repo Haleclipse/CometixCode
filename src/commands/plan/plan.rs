@@ -1,6 +1,5 @@
 //! Maps to: CC `commands/plan/plan.tsx`.
 
-use crate::tool::ToolPermissionContext;
 use crate::tool::ToolUseContext;
 use crate::types::permissions::{PermissionMode, PermissionUpdate, PermissionUpdateDestination};
 use iocraft::prelude::*;
@@ -11,7 +10,6 @@ pub enum PlanCall {
     Enabled {
         output: String,
         should_query: bool,
-        next_context: ToolPermissionContext,
     },
     Inspect(PlanInspectionRequest),
 }
@@ -55,48 +53,42 @@ fn PlanDisplay(props: &PlanDisplayProps) -> impl Into<AnyElement<'static>> {
     }
 }
 
-/// Maps to CC `call(...)`'s plan-mode entry branch. AppState mutation remains
-/// synchronous and in-memory; no plan/config I/O occurs on this branch.
+/// Maps to CC `call(...)`'s plan-mode entry branch (`plan.tsx:69-90`): the mode
+/// is read through `getAppState()` and the transition is one `setAppState`
+/// updater over whatever the context holds when it runs. AppState mutation
+/// remains synchronous and in-memory; no plan/config I/O occurs on this branch.
 pub fn call(args: &str, context: &ToolUseContext) -> PlanCall {
-    let current_context = context
-        .app_store
-        .store
-        .as_ref()
-        .map(|store| (*store.get().tool_permission_context).clone())
-        .unwrap_or_else(|| context.tool_permission_context.clone());
+    let current_mode = context.get_app_state().tool_permission_context.mode;
 
-    if current_context.mode == PermissionMode::Plan {
+    if current_mode == PermissionMode::Plan {
         return PlanCall::Inspect(PlanInspectionRequest {
             args: args.to_string(),
         });
     }
 
     crate::bootstrap::state::handle_plan_mode_transition(
-        crate::utils::permissions::permission_mode::permission_mode_internal_name(
-            current_context.mode,
-        ),
+        crate::utils::permissions::permission_mode::permission_mode_internal_name(current_mode),
         "plan",
     );
-    let prepared = crate::utils::permissions::permission_setup::prepare_context_for_plan_mode(
-        &current_context,
-    );
-    let next_context = crate::utils::permissions::permission_update::apply_permission_update(
-        &prepared,
-        &PermissionUpdate::SetMode {
-            destination: PermissionUpdateDestination::Session,
-            mode: PermissionMode::Plan,
-        },
-    );
-    if let Some(store) = context.app_store.store.as_ref() {
-        let next_context_for_store = next_context.clone();
-        store.replace_with(|state| state.set_tool_permission_context(next_context_for_store));
-    }
+    context.set_app_state(|state| {
+        let prepared = crate::utils::permissions::permission_setup::prepare_context_for_plan_mode(
+            &state.tool_permission_context,
+        );
+        state.set_tool_permission_context(
+            crate::utils::permissions::permission_update::apply_permission_update(
+                &prepared,
+                &PermissionUpdate::SetMode {
+                    destination: PermissionUpdateDestination::Session,
+                    mode: PermissionMode::Plan,
+                },
+            ),
+        );
+    });
 
     let description = args.trim();
     PlanCall::Enabled {
         output: "Enabled plan mode".to_string(),
         should_query: !description.is_empty() && description != "open",
-        next_context,
     }
 }
 
@@ -178,15 +170,11 @@ mod tests {
             PlanCall::Enabled {
                 output,
                 should_query: true,
-                next_context,
             } if output == "Enabled plan mode"
-                && next_context.mode == PermissionMode::Plan
-                && next_context.pre_plan_mode == Some(PermissionMode::Default)
         ));
-        assert_eq!(
-            store.get().tool_permission_context.mode,
-            PermissionMode::Plan
-        );
+        let stored = store.tool_permission_context();
+        assert_eq!(stored.mode, PermissionMode::Plan);
+        assert_eq!(stored.pre_plan_mode, Some(PermissionMode::Default));
     }
 
     #[test]

@@ -870,7 +870,7 @@ impl crate::tool::ToolCall for GrepTool {
         crate::utils::permissions::filesystem::check_read_permission_for_tool(
             &path,
             &parsed,
-            &context.tool_permission_context,
+            &context.get_app_state().tool_permission_context,
             &cwd,
         )
     }
@@ -886,7 +886,7 @@ impl crate::tool::ToolCall for GrepTool {
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         let args = args.clone();
         let abort = context.abort_controller.clone();
-        let permission_context = context.tool_permission_context.clone();
+        let permission_context = (*context.get_app_state().tool_permission_context).clone();
         Box::pin(async move {
             // CC `GrepTool.ts:329` `path ? expandPath(path) : getCwd()` and
             // `:415` `getCwd()`, read in the tool call; the worker gets the
@@ -1360,7 +1360,7 @@ mod tests {
         // CC filesystem.ts:667-674 authorizes original cwd; the symlink target
         // stays outside. The main thread's cwd is the pinned project directory.
         let _project = PinnedProjectDir::at(&root);
-        let mut context = crate::tool::ToolUseContext::default();
+        let context = crate::tool::ToolUseContext::default();
         assert!(matches!(
             GrepTool.check_permissions(&serde_json::json!({"pattern": "x"}), &context),
             PermissionResult::Allow { .. }
@@ -1392,7 +1392,7 @@ mod tests {
             PermissionResult::Ask { .. }
         ));
 
-        context.tool_permission_context.always_deny_rules.insert(
+        context.tool_permission_context_mut().always_deny_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![crate::types::permissions::PermissionRuleValue::new(
                 "Read",
@@ -1407,8 +1407,8 @@ mod tests {
             PermissionResult::Deny { .. }
         ));
 
-        let mut bypass = context.clone();
-        bypass.tool_permission_context.mode =
+        let bypass = context.clone();
+        bypass.tool_permission_context_mut().mode =
             crate::types::permissions::PermissionMode::BypassPermissions;
         // `checkReadPermissionForTool` itself still reports Ask; the generic
         // permission orchestrator applies bypass mode after this tool decision.

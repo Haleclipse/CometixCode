@@ -31,8 +31,7 @@ pub async fn call(context: &ToolUseContext, args: &str) -> anyhow::Result<String
         let full_path = get_transcript_path(None);
         let app_store = context
             .app_store
-            .store
-            .as_ref()
+            .session_store()
             .ok_or_else(|| anyhow::anyhow!("Cannot set color: app state is unavailable."))?;
 
         // CC :51 awaits saveAgentColor. The existing synchronous transcript
@@ -65,8 +64,7 @@ pub async fn call(context: &ToolUseContext, args: &str) -> anyhow::Result<String
     let full_path = get_transcript_path(None);
     let app_store = context
         .app_store
-        .store
-        .as_ref()
+        .session_store()
         .ok_or_else(|| anyhow::anyhow!("Cannot set color: app state is unavailable."))?;
     let saved_color = color_arg.clone();
     tokio::task::spawn_blocking(move || {

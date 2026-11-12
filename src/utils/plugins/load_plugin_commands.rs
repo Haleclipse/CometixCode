@@ -432,7 +432,7 @@ pub fn get_prompt_for_command(
         &SESSION_ID_VARIABLE,
         &crate::bootstrap::state::get_session_id(),
     );
-    let parent = context.clone();
+    let parent = context.app_store.clone();
     let rules = crate::utils::permissions::permission_setup::parse_tool_list_from_cli(
         &skill.allowed_tools,
     )
@@ -442,19 +442,14 @@ pub fn get_prompt_for_command(
     })
     .collect::<Vec<_>>();
     let get_app_state = crate::tool::GetAppStateCallback::new(move || {
-        let state = parent.get_app_state().unwrap_or_else(|| {
-            let mut state = crate::state::app_state_store::AppState::default();
-            state.tool_permission_context = Arc::new(parent.tool_permission_context.clone());
-            Arc::new(state)
-        });
-        let mut state = (*state).clone();
+        let mut state = (*parent.get_app_state()).clone();
         let mut permissions = (*state.tool_permission_context).clone();
         permissions.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Command,
             rules.clone(),
         );
         state.tool_permission_context = Arc::new(permissions);
-        Some(Arc::new(state))
+        Arc::new(state)
     });
     content = crate::utils::prompt_shell_execution::execute_shell_commands_in_prompt(
         &content,

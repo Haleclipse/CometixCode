@@ -190,11 +190,6 @@ pub enum SlashCommandAction {
         request: crate::commands::context::ContextCommandRequest,
         invocation: SlashCommandInvocation,
     },
-    /// Carries the in-memory context prepared by `/plan` into QueryParams when
-    /// the command description requests an immediate model turn.
-    ApplyPlanMode {
-        next_context: crate::tool::ToolPermissionContext,
-    },
     /// Reads/renders the current plan (and optionally opens its editor) outside
     /// the retained submit callback.
     InspectPlan {
@@ -1022,7 +1017,7 @@ pub(crate) fn call_fast(
     let arg = args.js_trim().to_lowercase();
     // A headless session never reaches this: its command table holds no
     // local-jsx command (`main.tsx:3691-3699`, `main::headless_commands`).
-    if let (Some(store), "on" | "off") = (context.app_store.store.as_ref(), arg.as_str()) {
+    if let (Some(store), "on" | "off") = (context.app_store.session_store(), arg.as_str()) {
         let result = commands::fast::handle_fast_mode_shortcut(arg == "on", store);
         return local_command_ui_done_messages(
             uuid,
@@ -1207,17 +1202,18 @@ pub(crate) fn call_plan(
     context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
     match commands::plan::plan::call(args, context) {
+        // CC `plan.tsx:83-87`: `onDone('Enabled plan mode', { shouldQuery })`
+        // and nothing else; the mode is already in the state.
         commands::plan::plan::PlanCall::Enabled {
             output,
             should_query,
-            next_context,
         } => model_visible_local_command_result(
             uuid,
             commands::get_command_name(command),
             args,
             &output,
             should_query,
-            should_query.then_some(SlashCommandAction::ApplyPlanMode { next_context }),
+            None,
         ),
         commands::plan::plan::PlanCall::Inspect(request) => ProcessUserInputBaseResult {
             messages: Vec::new(),
@@ -1241,7 +1237,7 @@ pub(crate) fn call_model(
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
-    let state = context.get_app_state();
+    let state = context.session_app_state();
     match commands::model::call(args, state.as_deref()) {
         commands::model::ModelCall::Done(done) => {
             local_command_ui_done_messages(uuid, invocation(command, args), done)
@@ -2715,11 +2711,7 @@ mod tests {
         );
 
         assert!(enabled.should_query);
-        assert!(matches!(
-            enabled.local_action,
-            Some(SlashCommandAction::ApplyPlanMode { ref next_context })
-                if next_context.mode == crate::types::permissions::PermissionMode::Plan
-        ));
+        assert!(enabled.local_action.is_none());
         // Both onDone branches send the formatCommandInputTags breadcrumb
         // (NOT a bare `/command`) followed by the wrapped stdout result
         // (CC processSlashCommand.tsx:779-806).

@@ -327,16 +327,13 @@ where
                 let is_write = WRITE_TOOLS.contains(&tool_name.as_str());
                 let is_safe_read = SAFE_READ_ONLY_TOOLS.contains(&tool_name.as_str());
                 if is_write {
-                    let permission = context
-                        .get_app_state()
-                        .map(|state| state.tool_permission_context.clone());
-                    let can_auto_accept = permission.as_ref().is_some_and(|permission| {
-                        matches!(
-                            permission.mode,
-                            PermissionMode::AcceptEdits | PermissionMode::BypassPermissions
-                        ) || (permission.mode == PermissionMode::Plan
-                            && permission.is_bypass_permissions_mode_available)
-                    });
+                    let app_state = context.get_app_state();
+                    let permission = &app_state.tool_permission_context;
+                    let can_auto_accept = matches!(
+                        permission.mode,
+                        PermissionMode::AcceptEdits | PermissionMode::BypassPermissions
+                    ) || (permission.mode == PermissionMode::Plan
+                        && permission.is_bypass_permissions_mode_available);
                     if !can_auto_accept {
                         let file_path = input
                             .get("file_path")
@@ -569,7 +566,7 @@ where
     let pipeline_messages = messages.clone();
     let pipeline_cache = cache_safe_params.clone();
     tokio::spawn(async move {
-        if pipeline_context.get_app_state().is_some_and(|state| {
+        if pipeline_context.session_app_state().is_some_and(|state| {
             crate::services::prompt_suggestion::prompt_suggestion::get_suggestion_suppress_reason(
                 &state,
             )
@@ -661,7 +658,7 @@ pub async fn accept_speculation(
     context: &ToolUseContext,
     clean_message_count: usize,
 ) -> Option<SpeculationResult> {
-    let state = context.get_app_state()?.speculation.clone();
+    let state = context.session_app_state()?.speculation.clone();
     let SpeculationState::Active(active) = state else {
         return None;
     };
@@ -695,7 +692,7 @@ pub async fn accept_active_speculation(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let boundary = context
-        .get_app_state()
+        .session_app_state()
         .and_then(|state| match &state.speculation {
             SpeculationState::Active(latest) if latest.id == active.id => latest.boundary.clone(),
             _ => active.boundary.clone(),
@@ -845,8 +842,7 @@ pub fn abort_speculation_for_store(store: &crate::state::store::AppStore) -> boo
 pub async fn abort_speculation(context: &ToolUseContext) {
     if let Some(store) = context
         .app_store
-        .store
-        .as_ref()
+        .session_store()
         .or(context.app_store.tasks_store.as_ref())
     {
         if let Some(active) = take_active_speculation_from_store(store) {
@@ -857,7 +853,7 @@ pub async fn abort_speculation(context: &ToolUseContext) {
     }
 
     let active = context
-        .get_app_state()
+        .session_app_state()
         .and_then(|state| match &state.speculation {
             SpeculationState::Active(active) => Some(active.clone()),
             SpeculationState::Idle => None,

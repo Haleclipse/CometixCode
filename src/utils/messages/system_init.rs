@@ -158,7 +158,7 @@ mod tests {
             tools: &context.tools,
             mcp_clients: &context.mcp_state.clients,
             model: "claude-sonnet-4-5",
-            permission_mode: context.tool_permission_context.mode,
+            permission_mode: context.get_app_state().tool_permission_context.mode,
             commands: &context.commands,
             agents: &context.agent_definitions.active_agents,
             skills,
@@ -195,8 +195,8 @@ mod tests {
     fn the_init_message_carries_official_keys_and_values() {
         let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
         let previous_betas = crate::bootstrap::state::get_sdk_betas();
-        let mut context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context.mode = crate::types::permissions::PermissionMode::Auto;
+        let context = crate::tool::ToolUseContext::default();
+        context.tool_permission_context_mut().mode = crate::types::permissions::PermissionMode::Auto;
         let skill = |name: &str, user_invocable| {
             let mut command =
                 crate::services::mcp::client::mcp_command_for_test("s", name, None, &[]);

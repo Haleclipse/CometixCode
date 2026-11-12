@@ -994,17 +994,13 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // skill's `contextModifier` (`SkillTool.ts:779-799`) lasts for the
         // query that ran it, not for the session.
         carried.app_store = context.app_store.clone();
-        // CC reads `getAppState().toolPermissionContext` on every ask
-        // (`QueryEngine.ts:273`): a mode set between asks (`set_permission_mode`
-        // writes the store) applies. Whatever the previous ask changed was
-        // written to the store as well, so none is lost.
-        carried.tool_permission_context = permission.clone();
         // CC `print.ts:2004` calls `buildAllTools(appState)` on EVERY `ask()`,
         // so a carried-over context gets the pool rebuilt from the current
         // launch tools / permission context / MCP set rather than patched.
+        // `appState` is the one read the ask started from (`print.ts:1988`).
         match build_all_tools_off_executor(
             launch_tools.clone(),
-            carried.tool_permission_context.clone(),
+            permission.clone(),
             carried.mcp_state.tools.clone(),
             init_schema_tool.clone(),
         )
@@ -1026,7 +1022,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // replacement set is deny-filtered and re-sorted with the rest.
         match build_all_tools_off_executor(
             launch_tools.clone(),
-            context.tool_permission_context.clone(),
+            permission.clone(),
             context.mcp_state.tools.clone(),
             init_schema_tool.clone(),
         )
@@ -1094,7 +1090,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                     ask.request,
                     ask.abort_controller,
                     ask.agent_id,
-                    ask.app_store,
+                    ask.app_store.unwrap_or_default(),
                 );
                 Box::pin(async move { Some(response.await) })
             })
@@ -1160,8 +1156,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // started from, so a failure here leaves the input unprocessed. This
     // subtree also reads the skill catalog, including after settings/cache
     // invalidation.
-    let additional_working_directories: Vec<String> = context
-        .tool_permission_context
+    let additional_working_directories: Vec<String> = permission
         .additional_working_directories
         .keys()
         .cloned()
@@ -1245,6 +1240,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         .and_then(|input| input.uuid.clone())
         .filter(|uuid| !uuid.is_empty());
     let submitted = if let Some((mcp_command, args)) = mcp_prompt {
+        // CC `processUserInput.ts:151` reads `appState` ahead of the awaited
+        // dispatch (`:153`) and hands that read's mode to the hooks (`:184`).
+        let permission_mode = context.get_app_state().tool_permission_context.mode;
         let processed =
             crate::utils::process_user_input::process_slash_command::process_mcp_prompt_slash_command(
                 Some(
@@ -1261,6 +1259,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 prompt,
                 processed,
                 context,
+                permission_mode,
                 &crate::bootstrap::state::get_session_id(),
             )
             .await
@@ -1417,23 +1416,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             )
         })
         .collect::<Vec<_>>();
-    let mut command_permission_context = command_permission_store
-        .as_ref()
-        .map(crate::state::store::AppStore::tool_permission_context)
-        .or_else(|| {
-            submitted
-                .query_params
-                .as_ref()
-                .map(|params| params.tool_use_context.tool_permission_context.clone())
-        })
-        .unwrap_or_default();
+    let mut command_permission_context = command_permission_store.tool_permission_context();
     command_permission_context.always_allow_rules.insert(
         crate::types::permissions::PermissionRuleSource::Command,
         command_rules,
     );
-    if let Some(store) = &command_permission_store {
-        store.set_tool_permission_context(command_permission_context.clone());
-    }
+    command_permission_store.set_tool_permission_context(command_permission_context);
     // CC `QueryEngine.ts:488`: a prompt command's own model runs this ask
     // (the system prompt was built with the initial one).
     let main_loop_model = submitted
@@ -1510,10 +1498,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         }
     };
     let Some(mut base) = submitted.query_params else {
-        // The permission context takes this ask's reset command bucket, as
-        // the query path does below, and the ask's model.
+        // The kept context takes the ask's model, as the query path does
+        // below.
         let mut context = context_before_input;
-        context.tool_permission_context = command_permission_context;
         context.main_loop_model = Some(main_loop_model.clone());
         emit_init(&context);
         if let Some(active_abort) = active_abort {
@@ -1555,7 +1542,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         );
         return Ok(());
     };
-    base.tool_use_context.tool_permission_context = command_permission_context;
     base.tool_use_context.main_loop_model = Some(main_loop_model.clone());
     emit_init(&base.tool_use_context);
     if let Some(active_abort) = active_abort {
@@ -1624,7 +1610,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         && crate::utils::file_history::file_history_enabled()
         && crate::utils::session_storage::is_session_write_enabled()
     {
-        if let Some(store) = context.app_store.store.as_ref() {
+        if let Some(store) = context.app_store.session_store() {
             for row in &base.messages {
                 let crate::types::message::RenderableMessageKind::User { message } = &row.kind
                 else {
@@ -1921,7 +1907,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                     context.app_store = engine_app_store.clone();
                     context.main_loop_model = engine_main_loop_model.clone();
                     context.effort_value = engine_effort_value.clone();
-                    context.sync_permission_context_from_app_state();
                 }
                 // The prompt leg of the main thread's `canUseTool`. The query
                 // actor records the answer (`QueryEngine.ts:261-268`).
@@ -3698,7 +3683,6 @@ mod tests {
         assert!(
             stale
                 .get_app_state()
-                .unwrap()
                 .tool_permission_context
                 .always_allow_rules
                 .contains_key(&crate::types::permissions::PermissionRuleSource::Command)
@@ -3732,7 +3716,6 @@ mod tests {
         assert!(!context.commands.is_empty());
         let rules = context
             .get_app_state()
-            .unwrap()
             .tool_permission_context
             .always_allow_rules
             .clone();

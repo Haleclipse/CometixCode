@@ -963,7 +963,7 @@ impl crate::tool::ToolCall for NotebookEditTool {
         crate::utils::permissions::filesystem::check_write_permission_for_tool(
             &full_path.display().to_string(),
             args,
-            &context.tool_permission_context,
+            &context.get_app_state().tool_permission_context,
             &cwd,
         )
     }
@@ -1022,7 +1022,7 @@ impl crate::tool::ToolCall for NotebookEditTool {
             }
 
             if crate::utils::file_history::file_history_enabled() {
-                if let Some(store) = context.app_store.store.as_ref() {
+                if let Some(store) = context.app_store.session_store() {
                     crate::utils::file_history::file_history_track_edit(
                         store,
                         &full_path.display().to_string(),
@@ -1807,8 +1807,8 @@ mod tests {
             "cometix-notebook-permission-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let mut context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context.always_deny_rules.insert(
+        let context = crate::tool::ToolUseContext::default();
+        context.tool_permission_context_mut().always_deny_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![crate::types::permissions::PermissionRuleValue::new(
                 "Edit",

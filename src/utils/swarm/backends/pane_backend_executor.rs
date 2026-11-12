@@ -381,7 +381,7 @@ fn build_pane_spawn_command(
     let teammate_args = build_teammate_identity_cli_args(config, agent_id, color);
     let mut inherited_flags = build_inherited_cli_flags(
         config.plan_mode_required,
-        Some(context.tool_permission_context.mode),
+        Some(context.get_app_state().tool_permission_context.mode),
     );
     if let Some(model) = config.model.as_ref().filter(|value| !value.is_empty()) {
         inherited_flags = without_model_flags(&inherited_flags);

@@ -128,21 +128,13 @@ where
     // `hasPermissionsToUseTool`, not on the engine's wrapped `canUseTool`, so
     // its denials are not the ask's (`QueryEngine.ts:243-270`).
     context.permission_denials = crate::tool::PermissionDenials::default();
-    let parent_state = parent.clone();
+    let parent_state = parent.app_store.clone();
     let read_rule =
         crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string(
             &format!("Read(/{})", transcript_path.display()),
         );
     context = context.with_get_app_state_override(GetAppStateCallback::new(move || {
-        let mut state = parent_state
-            .get_app_state()
-            .map(|s| (*s).clone())
-            .unwrap_or_else(|| {
-                let mut state = crate::state::app_state_store::AppState::default();
-                state.tool_permission_context =
-                    Arc::new(parent_state.tool_permission_context.clone());
-                state
-            });
+        let mut state = (*parent_state.get_app_state()).clone();
         let mut permissions = (*state.tool_permission_context).clone();
         permissions.mode = PermissionMode::DontAsk;
         permissions
@@ -151,7 +143,7 @@ where
             .or_default()
             .push(read_rule.clone());
         state.tool_permission_context = Arc::new(permissions);
-        Some(Arc::new(state))
+        Arc::new(state)
     }));
     let system_prompt = vec![format!(
         "You are verifying a stop condition in Claude Code. Your task is to verify that the agent completed the given plan. The conversation transcript is available at: {}\nYou can read this file to analyze the conversation history if needed.\n\nUse the available tools to inspect the codebase and verify the condition.\nUse as few steps as possible - be efficient and direct.\n\nWhen done, return your result using the StructuredOutput tool with:\n- ok: true if the condition is met\n- ok: false with reason if the condition is not met",
@@ -475,15 +467,15 @@ mod tests {
                 assert!(id.starts_with("hook-agent-"));
                 *seen.lock().unwrap() = id.clone();
                 assert!(!super::super::session_hooks::get_session_function_hooks(id, None).is_empty());
-                let state = context.get_app_state().unwrap();
+                let state = context.get_app_state();
                 assert_eq!(state.tool_permission_context.mode, PermissionMode::DontAsk);
                 let path = crate::utils::session_storage::get_agent_transcript_path("parent-agent");
                 assert!(params.system_prompt[0].contains(&path.display().to_string()));
                 assert_eq!(state.tool_permission_context.always_allow_rules[&PermissionRuleSource::Session],
                     vec![crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string(&format!("Read(/{})", path.display()))]);
                 parent.set_app_state(|state| state.verbose = true);
-                assert!(context.get_app_state().unwrap().verbose);
-                assert_ne!(parent.get_app_state().unwrap().tool_permission_context.mode, PermissionMode::DontAsk);
+                assert!(context.get_app_state().verbose);
+                assert_ne!(parent.get_app_state().tool_permission_context.mode, PermissionMode::DontAsk);
                 scripted(params, vec![output(json!({"ok":true}))])
             }).await;
         assert!(

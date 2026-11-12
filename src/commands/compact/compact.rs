@@ -134,26 +134,14 @@ fn get_cache_sharing_params(
         .clone()
         .unwrap_or_else(crate::utils::model::model::get_main_loop_model);
     // `context.getAppState().toolPermissionContext
-    // .additionalWorkingDirectories`; without a live store the context's
-    // snapshot is the same map.
+    // .additionalWorkingDirectories`.
     let additional_working_directories: Vec<String> = context
         .get_app_state()
-        .map(|state| {
-            state
-                .tool_permission_context
-                .additional_working_directories
-                .keys()
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_else(|| {
-            context
-                .tool_permission_context
-                .additional_working_directories
-                .keys()
-                .cloned()
-                .collect()
-        });
+        .tool_permission_context
+        .additional_working_directories
+        .keys()
+        .cloned()
+        .collect();
     let default_system_prompt = crate::constants::prompts::get_system_prompt(
         &context.tools,
         &main_loop_model,

@@ -59,8 +59,7 @@ impl TodoWriteOutput {
             .unwrap_or_else(crate::bootstrap::state::get_session_id);
         let old_todos = context
             .app_store
-            .store
-            .as_ref()
+            .session_store()
             .map(|store| {
                 store
                     .get()
@@ -88,7 +87,7 @@ impl TodoWriteOutput {
         let all_done = todos
             .iter()
             .all(|item| item.get("status").and_then(|v| v.as_str()) == Some("completed"));
-        if let Some(store) = context.app_store.store.as_ref() {
+        if let Some(store) = context.app_store.session_store() {
             // Maps to: CC TodoWriteTool `setAppState` writing `todos[todoKey]`.
             // All-done → store `[]` (CC keeps the key with empty array).
             // P4 identity: make_mut = CC's `{...prev.todos}` map spread.

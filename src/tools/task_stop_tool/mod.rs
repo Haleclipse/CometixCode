@@ -168,7 +168,7 @@ impl crate::tool::ToolCall for TaskStopTool {
             .app_store
             .tasks_store
             .as_ref()
-            .or(context.app_store.store.as_ref());
+            .or(context.app_store.session_store());
         let Some(task) = crate::tasks::stop_task::lookup_task(task_id, app_store) else {
             return crate::tool::ValidationResult::error(
                 format!("No task found with ID: {task_id}"),
@@ -198,7 +198,7 @@ impl crate::tool::ToolCall for TaskStopTool {
                 .app_store
                 .tasks_store
                 .clone()
-                .or_else(|| context.app_store.store.clone());
+                .or_else(|| context.app_store.session_store().cloned());
             match task_stop_output(args, app_store.as_ref()).await {
                 Ok(output) => crate::tool::ToolResult {
                     data: crate::tool::ToolOutput::TaskStop(output),

@@ -177,7 +177,7 @@ pub(crate) fn validate_edit_input(
 
     if crate::utils::permissions::filesystem::matching_rule_for_input(
         &full_path_string,
-        &context.tool_permission_context,
+        &context.get_app_state().tool_permission_context,
         crate::utils::permissions::filesystem::FilePermissionType::Edit,
         crate::types::permissions::PermissionBehavior::Deny,
         &crate::utils::cwd::get_cwd(),
@@ -561,7 +561,7 @@ impl crate::tool::ToolCall for FileEditTool {
         crate::utils::permissions::filesystem::check_write_permission_for_tool(
             &path,
             args,
-            &context.tool_permission_context,
+            &context.get_app_state().tool_permission_context,
             &crate::utils::cwd::get_cwd(),
         )
     }
@@ -675,7 +675,7 @@ impl crate::tool::ToolCall for FileEditTool {
             }
 
             if crate::utils::file_history::file_history_enabled() {
-                if let Some(store) = context.app_store.store.as_ref() {
+                if let Some(store) = context.app_store.session_store() {
                     crate::utils::file_history::file_history_track_edit(
                         store,
                         &full_path.display().to_string(),
@@ -1171,8 +1171,8 @@ mod tests {
     #[test]
     fn relative_permission_rules_use_the_agents_cwd_override() {
         let root = temp_root("permission-cwd");
-        let mut context = ToolUseContext::default();
-        context.tool_permission_context.always_deny_rules.insert(
+        let context = ToolUseContext::default();
+        context.tool_permission_context_mut().always_deny_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![crate::types::permissions::PermissionRuleValue::new(
                 "Edit",

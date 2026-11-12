@@ -321,6 +321,9 @@ impl crate::tool::ToolCall for GlobTool {
         args: &serde_json::Value,
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
+        // CC `GlobTool.ts:136` `const appState = context.getAppState()` — one
+        // read for the whole check.
+        let app_state = context.get_app_state();
         // CC `GlobTool.ts:89` `getPath`: `path ? expandPath(path) : getCwd()`.
         let cwd = crate::utils::cwd::get_cwd();
         let requested_root = requested_glob_root(args, &cwd).unwrap_or_else(|_| cwd.clone());
@@ -332,7 +335,7 @@ impl crate::tool::ToolCall for GlobTool {
             crate::utils::permissions::filesystem::check_read_permission_for_tool(
                 &requested_root.display().to_string(),
                 args,
-                &context.tool_permission_context,
+                &app_state.tool_permission_context,
                 &cwd,
             );
         // DEVIATION(SAFETY): CC getPath() ignores an absolute pattern even
@@ -349,7 +352,7 @@ impl crate::tool::ToolCall for GlobTool {
             crate::utils::permissions::filesystem::check_read_permission_for_tool(
                 &permission_root.display().to_string(),
                 args,
-                &context.tool_permission_context,
+                &app_state.tool_permission_context,
                 &cwd,
             );
         use crate::utils::permissions::permission_result::PermissionResult;
@@ -376,7 +379,7 @@ impl crate::tool::ToolCall for GlobTool {
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         let args = args.clone();
         let worker_abort = context.abort_controller.clone();
-        let permission_context = context.tool_permission_context.clone();
+        let permission_context = (*context.get_app_state().tool_permission_context).clone();
         let max_results = context
             .glob_limits
             .as_ref()
@@ -702,8 +705,8 @@ mod tests {
         ));
 
         std::fs::create_dir_all(root.join("blocked")).unwrap();
-        let mut denied = context.clone();
-        denied.tool_permission_context.always_deny_rules.insert(
+        let denied = context.clone();
+        denied.tool_permission_context_mut().always_deny_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![crate::types::permissions::PermissionRuleValue::new(
                 "Read",
@@ -718,7 +721,7 @@ mod tests {
             PermissionResult::Deny { .. }
         ));
         denied
-            .tool_permission_context
+            .tool_permission_context_mut()
             .always_deny_rules
             .get_mut(&crate::types::permissions::PermissionRuleSource::Session)
             .unwrap()

@@ -145,10 +145,7 @@ pub(crate) fn validate_exit_plan_mode_input(
     if crate::utils::teammate::is_teammate() {
         return crate::tool::ValidationResult::Ok;
     }
-    let mode = context
-        .get_app_state()
-        .map(|state| state.tool_permission_context.mode)
-        .unwrap_or(context.tool_permission_context.mode);
+    let mode = context.get_app_state().tool_permission_context.mode;
     if mode != crate::types::permissions::PermissionMode::Plan {
         return crate::tool::ValidationResult::error(
             "You are not in plan mode. This tool is only for exiting plan mode after writing a plan. If your plan was already approved, continue with implementation.",
@@ -274,62 +271,55 @@ pub(crate) fn exit_plan_mode_call(
     // setHasExitedPlanMode, setNeedsPlanModeExitAttachment, setAutoModeActive,
     // stripDangerousPermissionsForAutoMode / restoreDangerousPermissions,
     // mode = restoreMode, prePlanMode = undefined.
-    if let Some(_store) = context.app_store.store.as_ref() {
-        // B3 flip-audit: CC ExitPlanModeV2Tool.ts:358 — `if (mode !== 'plan')
-        // return prev`; the side effects below stay after the guard, exactly
-        // as CC's :359+ run after the early return.
-        // SEAM (pre-existing gap): CC :327-355 computes a
-        // gateFallbackNotification + logForDebugging + addNotification
-        // ('auto-mode-gate-plan-exit-fallback') BEFORE this setAppState (it
-        // runs even on the Same path); that notification block is unported.
-        context.set_app_state_decided(|prev| {
-            if prev.tool_permission_context.mode != PermissionMode::Plan {
-                return crate::state::store::UpdateDecision::Same(());
-            }
-            crate::bootstrap::state::set_has_exited_plan_mode(true);
-            crate::bootstrap::state::set_needs_plan_mode_exit_attachment(true);
-            let mut restore_mode = prev
-                .tool_permission_context
-                .pre_plan_mode
-                .unwrap_or(PermissionMode::Default);
-            // Circuit-breaker defense (CC): never restore Auto if gate is off.
-            if restore_mode == PermissionMode::Auto
-                && !crate::utils::permissions::permission_setup::is_auto_mode_gate_enabled()
-            {
-                restore_mode = PermissionMode::Default;
-            }
-            let final_restoring_auto = restore_mode == PermissionMode::Auto;
-            let auto_was_used_during_plan =
-                crate::utils::permissions::auto_mode_state::is_auto_mode_active();
-            crate::utils::permissions::auto_mode_state::set_auto_mode_active(final_restoring_auto);
-            if auto_was_used_during_plan && !final_restoring_auto {
-                crate::bootstrap::state::set_needs_auto_mode_exit_attachment(true);
-            }
-            let mut base = (*prev.tool_permission_context).clone();
-            if final_restoring_auto {
-                base = crate::utils::permissions::permission_setup::strip_dangerous_permissions_for_auto_mode(
-                    &base,
-                );
-            } else if base.stripped_dangerous_rules.is_some() {
-                base = crate::utils::permissions::permission_setup::restore_dangerous_permissions(
-                    &base,
-                );
-            }
-            base.mode = restore_mode;
-            base.pre_plan_mode = None;
-            let mut next = (**prev).clone();
-            next.set_tool_permission_context(base);
-            crate::state::store::UpdateDecision::Replace {
-                next: std::sync::Arc::new(next),
-                result: (),
-            }
-        });
-    } else {
-        // No AppStore — still flip session flags for attachment plumbing.
+    // B3 flip-audit: CC ExitPlanModeV2Tool.ts:358 — `if (mode !== 'plan')
+    // return prev`; the side effects below stay after the guard, exactly
+    // as CC's :359+ run after the early return.
+    // SEAM (pre-existing gap): CC :327-355 computes a
+    // gateFallbackNotification + logForDebugging + addNotification
+    // ('auto-mode-gate-plan-exit-fallback') BEFORE this setAppState (it
+    // runs even on the Same path); that notification block is unported.
+    context.set_app_state_decided(|prev| {
+        if prev.tool_permission_context.mode != PermissionMode::Plan {
+            return crate::state::store::UpdateDecision::Same(());
+        }
         crate::bootstrap::state::set_has_exited_plan_mode(true);
         crate::bootstrap::state::set_needs_plan_mode_exit_attachment(true);
-        crate::utils::permissions::auto_mode_state::set_auto_mode_active(false);
-    }
+        let mut restore_mode = prev
+            .tool_permission_context
+            .pre_plan_mode
+            .unwrap_or(PermissionMode::Default);
+        // Circuit-breaker defense (CC): never restore Auto if gate is off.
+        if restore_mode == PermissionMode::Auto
+            && !crate::utils::permissions::permission_setup::is_auto_mode_gate_enabled()
+        {
+            restore_mode = PermissionMode::Default;
+        }
+        let final_restoring_auto = restore_mode == PermissionMode::Auto;
+        let auto_was_used_during_plan =
+            crate::utils::permissions::auto_mode_state::is_auto_mode_active();
+        crate::utils::permissions::auto_mode_state::set_auto_mode_active(final_restoring_auto);
+        if auto_was_used_during_plan && !final_restoring_auto {
+            crate::bootstrap::state::set_needs_auto_mode_exit_attachment(true);
+        }
+        let mut base = (*prev.tool_permission_context).clone();
+        if final_restoring_auto {
+            base = crate::utils::permissions::permission_setup::strip_dangerous_permissions_for_auto_mode(
+                &base,
+            );
+        } else if base.stripped_dangerous_rules.is_some() {
+            base = crate::utils::permissions::permission_setup::restore_dangerous_permissions(
+                &base,
+            );
+        }
+        base.mode = restore_mode;
+        base.pre_plan_mode = None;
+        let mut next = (**prev).clone();
+        next.set_tool_permission_context(base);
+        crate::state::store::UpdateDecision::Replace {
+            next: std::sync::Arc::new(next),
+            result: (),
+        }
+    });
 
     // CC :405-407: `toolMatchesName(t, AGENT_TOOL_NAME)` — name or alias
     // equals 'Agent' only (Tool.ts:348-353); 'Task' is the LEGACY constant
@@ -588,8 +578,8 @@ mod tests {
             args.clone(),
             PermissionMode::Plan,
         );
-        let mut context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context.mode = PermissionMode::Plan;
+        let context = crate::tool::ToolUseContext::default();
+        context.tool_permission_context_mut().mode = PermissionMode::Plan;
         let tool = ExitPlanModeTool;
         let result = tool.call(&args, &request, &context, None, None, None).await;
 

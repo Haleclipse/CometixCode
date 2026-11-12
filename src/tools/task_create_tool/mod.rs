@@ -250,7 +250,7 @@ impl crate::tool::ToolCall for TaskCreateTool {
                 .app_store
                 .tasks_store
                 .as_ref()
-                .or(context.app_store.store.as_ref())
+                .or(context.app_store.session_store())
             {
                 if store.get().expanded_view != crate::state::app_state_store::ExpandedView::Tasks {
                     store.replace_with(|state| {

@@ -419,10 +419,6 @@ impl StreamingToolExecutor {
         let assistant_message = self.tools[index].assistant_message.clone();
         let id = self.tools[index].id.clone();
         let mut context = self.tool_use_context.clone();
-        // The tool's permission check reads `getAppState()` when it runs
-        // (`utils/permissions/permissions.ts:1167-1171`), not when the
-        // executor was built.
-        context.sync_permission_context_from_app_state();
         context.abort_controller = AbortController::child_of(self.sibling_abort_controller.clone());
         let interrupt_behavior = find_tool_call(&block.name)
             .map(|tool| tool.interrupt_behavior())
@@ -656,11 +652,10 @@ impl StreamingToolExecutor {
             ToolStatus::Completed
         };
         // Apply modifiers unconditionally. Each is safe to apply out of order
-        // and more than once: mark-complete is idempotent, a permission update
-        // only makes this context re-read the store its worker wrote, and a
-        // skill's `getAppState` wrapper projects the same union and effort
-        // however many times it is layered (a non-concurrent tool's own
-        // context replaces this one when its results are yielded anyway). So
+        // and more than once: mark-complete is idempotent, and a skill's
+        // `getAppState` wrapper projects the same union and effort however
+        // many times it is layered (a non-concurrent tool's own context
+        // replaces this one when its results are yielded anyway). So
         // concurrent siblings may complete in any order — unlike taking a
         // worker's whole snapshot context, which would drop what other
         // siblings changed in the meantime.
@@ -778,10 +773,6 @@ async fn execute_tool_worker(
         });
     }
     let mut request = pre_tool_prepare.request;
-    // The hooks above ran for as long as the user's commands took; CC's
-    // permission check reads `getAppState()` when it runs
-    // (`utils/permissions/permissions.ts:1167-1171`), which is after them.
-    context.sync_permission_context_from_app_state();
     let hook_choice = crate::services::tools::tool_execution::merge_forced_permission_choices(
         pre_tool_prepare.forced_choice,
         gate.forced_choice,
@@ -868,13 +859,8 @@ async fn execute_tool_worker(
         if !prompt_prepare.permission_updates.is_empty() {
             // CC `PermissionContext.ts:319-335` `handleHookAllow` →
             // `persistPermissions`: this worker is the one that applies the
-            // hook's `updatedPermissions`. The modifier is how the executor's
-            // own context, which is not this worker's, comes to see them.
+            // hook's `updatedPermissions`.
             context.apply_permission_updates(&prompt_prepare.permission_updates);
-            context_modifiers.push(ToolContextModifier::apply_permission_updates(
-                id.clone(),
-                prompt_prepare.permission_updates,
-            ));
         }
         // CC PermissionContext.ts:319-335 / interactiveHandler.ts:417-429:
         // PermissionRequest resolves the existing Ask. Its allow is not a
@@ -1630,15 +1616,15 @@ mod tests {
         let mut context = ToolUseContext::default().with_agent_id(Some(agent_id));
         // CC filesystem.ts allWorkingDirectories: cwd override alone grants no access.
         // This concurrency fixture explicitly authorizes the temporary workspace.
-        context.tool_permission_context =
+        *context.tool_permission_context_mut() =
             crate::utils::permissions::permission_update::apply_permission_update(
-                &context.tool_permission_context,
+                &context.get_app_state().tool_permission_context,
                 &crate::types::permissions::PermissionUpdate::AddDirectories {
                     directories: vec![root.to_string_lossy().into_owned()],
                     destination: crate::types::permissions::PermissionUpdateDestination::Session,
                 },
             );
-        context.tools = crate::tools::get_tools(&context.tool_permission_context);
+        context.tools = crate::tools::get_tools(&context.get_app_state().tool_permission_context);
         let mut executor = StreamingToolExecutor::new(context.tools.clone(), context);
         // An agent's override (AgentTool's `wrapWithCwd`); the workers capture
         // the task-local when `add_tool` spawns them.
@@ -2209,7 +2195,7 @@ pub(crate) mod streaming_hook_decision_tests {
             assert!(!final_context.abort_controller.is_aborted());
             assert!(
                 final_context
-                    .tool_permission_context
+                    .get_app_state().tool_permission_context
                     .always_ask_rules
                     .get(&PermissionRuleSource::Session)
                     .is_some_and(|rules| rules.contains(&PermissionRuleValue::new("Read", None))),
@@ -2258,7 +2244,7 @@ pub(crate) mod streaming_hook_decision_tests {
                 assert!(!fixture.local_settings().exists());
                 assert!(
                     final_context
-                        .tool_permission_context
+                        .get_app_state().tool_permission_context
                         .always_allow_rules
                         .is_empty()
                 );
@@ -2286,7 +2272,7 @@ pub(crate) mod streaming_hook_decision_tests {
             )), "the final decision retains its PermissionRequest Hook reason");
             assert_eq!(
                 final_context
-                    .tool_permission_context
+                    .get_app_state().tool_permission_context
                     .always_allow_rules
                     .get(&PermissionRuleSource::LocalSettings),
                 Some(&vec![PermissionRuleValue::new("Read", None)])

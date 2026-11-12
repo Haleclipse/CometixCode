@@ -1692,7 +1692,7 @@ impl crate::tool::ToolCall for FileReadTool {
         let full_file_path_str = full_file_path.display().to_string();
         if matching_rule_for_input(
             &full_file_path_str,
-            &context.tool_permission_context,
+            &context.get_app_state().tool_permission_context,
             FilePermissionType::Read,
             PermissionBehavior::Deny,
             &crate::utils::cwd::get_cwd(),
@@ -1756,7 +1756,7 @@ impl crate::tool::ToolCall for FileReadTool {
         crate::utils::permissions::filesystem::check_read_permission_for_tool(
             &file_path,
             &parsed,
-            &context.tool_permission_context,
+            &context.get_app_state().tool_permission_context,
             &cwd,
         )
     }

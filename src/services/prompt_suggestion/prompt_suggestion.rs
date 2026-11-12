@@ -228,7 +228,7 @@ where
     if get_parent_cache_suppress_reason(last_assistant).is_some() {
         return Ok(None);
     }
-    let app_state = cache_safe_params.tool_use_context.get_app_state();
+    let app_state = cache_safe_params.tool_use_context.session_app_state();
     let Some(app_state) = app_state else {
         return Ok(None);
     };

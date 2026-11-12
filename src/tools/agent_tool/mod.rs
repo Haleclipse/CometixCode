@@ -348,7 +348,7 @@ fn get_auto_background_ms_for_agent_tool() -> Option<u64> {
 /// It is CC's `appState` parameter, and CC's second leg really is a state read:
 /// `input.team_name || appState.teamContext?.teamName` (`:1833`), where
 /// `AppState.teamContext` exists here too (`app_state_store.rs:652`) and would
-/// be reached as `context.get_app_state()?.team_context`. The port substitutes
+/// be reached as `context.get_app_state().team_context`. The port substitutes
 /// `team_helpers::current_team_name()` — the `TEAM_TOOL_STATE` global
 /// (`team_helpers.rs:644-650`), not the store — into the argument
 /// `teammate::get_team_name` itself documents as "official
@@ -724,9 +724,7 @@ async fn finish_async_agent_run(
             if let Some(warning) = agent_tool_utils::classify_handoff_if_needed(
                 &completed.messages,
                 &context.tools,
-                live_permission_context
-                    .as_deref()
-                    .unwrap_or(&context.tool_permission_context),
+                &live_permission_context,
                 // CC passes the live `abortSignal` (`agentToolUtils.ts:397`,
                 // forwarded to `classifyYoloAction` at `:419`) so Escape can
                 // cancel the review side-query. The parameter used to be a
@@ -870,9 +868,7 @@ async fn apply_foreground_handoff_classifier(
         // CC `:1646` `toolUseContext.options.tools`.
         &context.tools,
         // CC `:1647` `currentAppState.toolPermissionContext`.
-        live_permission_context
-            .as_deref()
-            .unwrap_or(&context.tool_permission_context),
+        &live_permission_context,
         // CC `:1648` `toolUseContext.abortController.signal`.
         Some(context.abort_controller.signal()),
         // CC `:1649` `selectedAgent.agentType` — the same value `runAgent`
@@ -1021,6 +1017,9 @@ fn continue_backgrounded_agent(
     context: &crate::tool::ToolUseContext,
     worktree_info: Option<crate::utils::worktree::AgentWorktreeInfo>,
     cwd_override_path: Option<std::path::PathBuf>,
+    // CC `:1240` `...runAgentParams`: the continuation runs on the pool the
+    // sync branch was started with.
+    available_tools: Option<Vec<crate::types::tools::Tool>>,
 ) -> crate::tool::ToolResult {
     let cleanup_metadata = WorktreeCleanupMetadata::new(
         &backgrounded.agent_id,
@@ -1117,15 +1116,16 @@ fn continue_backgrounded_agent(
             // background").
             is_async: true,
             can_show_permission_prompts: None,
-            // CC `:1240` spreads the original `runAgentParams`, so its
-            // fork members (`availableTools`, `forkContextMessages`,
-            // `useExactTools`, `override.systemPrompt`) would ride along.
-            // They are all the non-fork values here because this path is
-            // fork-UNREACHABLE by construction: it continues the SYNC
-            // branch's auto-background race, and a fork only exists when
-            // the gate is on, which makes `forceAsync` (`:812`) return
-            // through `launch_background_agent` before the sync branch runs.
-            available_tools: None,
+            // CC `:1240` spreads the original `runAgentParams`, so
+            // `availableTools` is the sync branch's and its fork members
+            // (`forkContextMessages`, `useExactTools`, `override
+            // .systemPrompt`) would ride along. Those are all the non-fork
+            // values here because this path is fork-UNREACHABLE by
+            // construction: it continues the SYNC branch's auto-background
+            // race, and a fork only exists when the gate is on, which makes
+            // `forceAsync` (`:812`) return through `launch_background_agent`
+            // before the sync branch runs.
+            available_tools,
             fork_context_messages: None,
             preserve_tool_use_results: false,
             transcript_subdir: None,
@@ -1199,16 +1199,16 @@ fn push_unique_mcp_server_name(servers: &mut Vec<String>, server_name: String) {
 /// (`AgentTool.tsx:407` `const appState = toolUseContext.getAppState()`) and
 /// re-taken on every poll iteration (`:580`).
 ///
-/// `None` when the context carries neither an `AppStore` nor a `getAppState`
-/// override — tests and the headless call sites that build a `ToolUseContext`
-/// directly. CC always has a store, so it has no such branch; callers here
-/// fall back to the query-start `context.mcp_state` snapshot and must not
-/// poll, since nothing can change what an immutable snapshot reports.
+/// `None` when no session store is attached to the context — tests and the
+/// call sites that build a `ToolUseContext` directly. CC always has a store,
+/// so it has no such branch; callers here fall back to the query-start
+/// `context.mcp_state` snapshot and must not poll, since nothing can change
+/// what an immutable snapshot reports.
 fn live_mcp_state(
     context: &crate::tool::ToolUseContext,
 ) -> Option<std::sync::Arc<crate::state::app_state_store::McpState>> {
     context
-        .get_app_state()
+        .session_app_state()
         .map(|state| std::sync::Arc::clone(&state.mcp))
 }
 
@@ -1220,17 +1220,10 @@ fn live_mcp_state(
 /// (`classifyHandoffIfNeeded`'s `mode !== 'auto'` gate,
 /// `agentToolUtils.ts:405`).
 ///
-/// `None` when the context carries neither an `AppStore` nor a `getAppState`
-/// override — tests and headless call sites that build a `ToolUseContext`
-/// directly. CC always has a store, so it has no such branch; callers here
-/// fall back to the query-start `context.tool_permission_context` snapshot,
-/// the same policy as [`live_mcp_state`].
 fn live_tool_permission_context(
     context: &crate::tool::ToolUseContext,
-) -> Option<std::sync::Arc<crate::tool::ToolPermissionContext>> {
-    context
-        .get_app_state()
-        .map(|state| std::sync::Arc::clone(&state.tool_permission_context))
+) -> std::sync::Arc<crate::tool::ToolPermissionContext> {
+    std::sync::Arc::clone(&context.get_app_state().tool_permission_context)
 }
 
 /// Maps to CC `AgentTool.tsx:604-615`:
@@ -1499,10 +1492,13 @@ fn selected_agent_definition(
         None => active_agents.clone(),
     };
     // Maps to CC `AgentTool.tsx:507-515` selected-agent filtering via
-    // `permissions.ts#filterDeniedAgents` and `getDenyRuleForAgent`.
+    // `permissions.ts#filterDeniedAgents` and `getDenyRuleForAgent`. Both
+    // lookups (`:512`, `:524`) read the call's one `appState` (`:407`);
+    // nothing awaits between the call's entry and here.
+    let permission_context = live_tool_permission_context(context);
     let agents = crate::utils::permissions::permissions::filter_denied_agents(
         &candidate_agents,
-        &context.tool_permission_context,
+        &permission_context,
         constants::AGENT_TOOL_NAME,
         |agent| agent.agent_type.as_str(),
     );
@@ -1519,7 +1515,7 @@ fn selected_agent_definition(
         .any(|agent| agent.agent_type == requested)
     {
         if let Some(rule) = crate::utils::permissions::permissions::get_deny_rule_for_agent(
-            &context.tool_permission_context,
+            &permission_context,
             constants::AGENT_TOOL_NAME,
             requested,
         ) {
@@ -1559,9 +1555,8 @@ struct AgentSpawnPlan {
     /// [`fork_parent_system_prompt_for_spawn`].
     system_prompt_override: Option<crate::utils::system_prompt::SystemPrompt>,
     /// CC `:904` `availableTools: isForkPath ? toolUseContext.options.tools :
-    /// workerTools`. `None` is this port's "compute workerTools inside
-    /// run_agent" carrier (see `RunAgentInput::available_tools`), which is what
-    /// CC's non-fork arm hoists into AgentTool only to break an import cycle.
+    /// workerTools` — the parent's exact pool on the fork arm, the pool the
+    /// call assembled from its entry state (`:838-845`) otherwise.
     available_tools: Option<Vec<crate::types::tools::Tool>>,
     /// CC `:907` `forkContextMessages: isForkPath ? toolUseContext.messages :
     /// undefined`.
@@ -1599,6 +1594,8 @@ fn build_agent_spawn_plan(
     assistant_message: Option<&crate::types::message::AssistantMessage>,
     worktree_path: Option<&str>,
     parent_cwd: &str,
+    // CC `:838-845` `workerTools`; the fork arm does not read it (`:904`).
+    worker_tools: Option<Vec<crate::types::tools::Tool>>,
 ) -> AgentSpawnPlan {
     if !is_fork_path {
         return AgentSpawnPlan {
@@ -1610,7 +1607,7 @@ fn build_agent_spawn_plan(
             // inside `run_agent` (`get_agent_system_prompt`), which is the
             // cwd-correct arm generalized — an existing seam, unchanged here.
             system_prompt_override: None,
-            available_tools: None,
+            available_tools: worker_tools,
             fork_context_messages: None,
             use_exact_tools: false,
             model_override: model_override.map(ToOwned::to_owned),
@@ -1722,7 +1719,7 @@ fn launch_background_agent(
             .app_store
             .tasks_store
             .clone()
-            .or_else(|| context.app_store.store.clone()),
+            .or_else(|| context.app_store.session_store().cloned()),
     );
 
     let mut background_context = context.clone();
@@ -1787,8 +1784,8 @@ fn launch_background_agent(
                     is_async: true,
                     can_show_permission_prompts: None,
                     // Maps to CC `AgentTool.tsx:904` — the fork arm hands over the
-                    // PARENT's exact tool array; the non-fork arm's `None` keeps
-                    // run_agent's own workerTools computation.
+                    // PARENT's exact tool array; the non-fork arm the
+                    // `workerTools` the call assembled.
                     available_tools,
                     // Maps to CC `AgentTool.tsx:907` — the parent conversation the
                     // fork child inherits.
@@ -1992,7 +1989,7 @@ impl crate::tool::ToolCall for AgentTool {
     ) -> crate::utils::permissions::permission_result::PermissionResult {
         if crate::utils::build_profile::has_internal_capability(
             crate::utils::build_profile::InternalCapability::Permissions,
-        ) && context.tool_permission_context.mode
+        ) && context.get_app_state().tool_permission_context.mode
             == crate::types::permissions::PermissionMode::Auto
         {
             return crate::utils::permissions::permission_result::PermissionResult::Passthrough {
@@ -2041,6 +2038,10 @@ impl crate::tool::ToolCall for AgentTool {
             let Some(prompt) = input_string(args, "prompt") else {
                 return agent_tool_error("Agent prompt is required");
             };
+            // Maps to CC `AgentTool.tsx:407` `const appState = toolUseContext
+            // .getAppState()` — the call's one entry read. The worker pool is
+            // assembled from it (`:838-845`) after the awaits in between.
+            let app_state = context.get_app_state();
             // Maps to: CC `AgentTool.tsx:404` — coordinator mode normalizes
             // the model param to undefined once at the top of call; every
             // downstream consumer uses the normalized value.
@@ -2214,6 +2215,26 @@ impl crate::tool::ToolCall for AgentTool {
                 ));
             }
 
+            // Maps to CC `AgentTool.tsx:833-845` `workerTools`: the pool
+            // `runAgent` receives as `availableTools` (`:904`), assembled from
+            // the entry `appState` under the worker's own permission mode. CC
+            // computes it on the fork arm too and then passes the parent's
+            // pool instead; the port skips the unused computation.
+            let worker_tools = if is_fork_path {
+                None
+            } else {
+                match run_agent::assemble_worker_tools(
+                    context,
+                    &app_state.tool_permission_context,
+                    &agent_definition,
+                )
+                .await
+                {
+                    Ok(tools) => Some(tools),
+                    Err(error) => return agent_tool_error(error.to_string()),
+                }
+            };
+
             // Maps to CC `AgentTool.tsx` `earlyAgentId` used for both task id
             // and worktree slug before sync/async branching.
             let early_agent_id = run_agent::create_agent_id(None);
@@ -2272,6 +2293,7 @@ impl crate::tool::ToolCall for AgentTool {
                     .as_ref()
                     .map(|info| info.worktree_path.as_str()),
                 &crate::utils::cwd::get_cwd().to_string_lossy(),
+                worker_tools,
             );
 
             // Maps to: CC `AgentTool.tsx` `shouldRunAsync` branch where
@@ -2412,7 +2434,7 @@ impl crate::tool::ToolCall for AgentTool {
                                 .app_store
                                 .tasks_store
                                 .clone()
-                                .or_else(|| context.app_store.store.clone()),
+                                .or_else(|| context.app_store.session_store().cloned()),
                         )
                     });
                     // Maps to CC `:1114` `foregroundTaskId = registration.taskId`, which
@@ -2486,7 +2508,7 @@ impl crate::tool::ToolCall for AgentTool {
                         // auto-background race, never the isAsync semantics.
                         is_async: false,
                         can_show_permission_prompts: None,
-                        available_tools,
+                        available_tools: available_tools.clone(),
                         fork_context_messages,
                         preserve_tool_use_results: false,
                         transcript_subdir: None,
@@ -2597,6 +2619,7 @@ impl crate::tool::ToolCall for AgentTool {
                                 context,
                                 worktree_info,
                                 continuation_cwd_override,
+                                available_tools,
                             )
                         }
                         Err(error) => {
@@ -3415,8 +3438,8 @@ mod tests {
         );
     }
 
-    /// A context with neither an `AppStore` nor a `getAppState` override has no
-    /// live channel, so there is nothing for the poll to observe. It must
+    /// A context with no session store attached has no live channel for the
+    /// MCP set, so there is nothing for the poll to observe. It must
     /// degrade to the pre-poll behaviour — report immediately against the
     /// query-start snapshot — rather than burn CC's 30s deadline re-reading an
     /// immutable value. CC has no counterpart branch because CC always has a
@@ -3431,7 +3454,7 @@ mod tests {
             McpServerConnectionType::Pending,
             &[],
         )]);
-        assert!(!context.app_store.is_some());
+        assert!(!context.app_store.attached);
 
         let started = std::time::Instant::now();
         let error = validate_required_mcp_servers_for_agent_with_poll(
@@ -3545,6 +3568,7 @@ mod tests {
             Some(&assistant_message),
             None,
             "/repo",
+            None,
         );
 
         assert_eq!(
@@ -3584,6 +3608,7 @@ mod tests {
             Some(&assistant_message),
             None,
             "/repo",
+            None,
         );
 
         assert_eq!(plan.system_prompt_override, Some(rendered));
@@ -3608,6 +3633,7 @@ mod tests {
             Some(&assistant_message),
             None,
             "/repo",
+            None,
         );
         assert_eq!(fork_plan.model_override, None);
 
@@ -3619,6 +3645,7 @@ mod tests {
             Some(&assistant_message),
             None,
             "/repo",
+            None,
         );
         assert_eq!(normal_plan.model_override.as_deref(), Some("opus"));
     }
@@ -3643,6 +3670,7 @@ mod tests {
             Some(&assistant_message),
             None,
             "/repo",
+            None,
         );
 
         assert_eq!(
@@ -3688,6 +3716,7 @@ mod tests {
             Some(&assistant_message),
             Some("/repo/.worktrees/agent-1234abcd"),
             "/repo",
+            None,
         );
 
         let Some(crate::types::message::Message::User(notice)) = plan.prompt_messages.last() else {
@@ -3709,19 +3738,23 @@ mod tests {
             Some(&assistant_message),
             None,
             "/repo",
+            None,
         );
         assert_eq!(no_worktree.prompt_messages.len(), 2);
     }
 
-    /// The non-fork arm must keep behaving exactly as before this batch: no
-    /// parent conversation, no exact-tools bypass, and `run_agent`'s own
-    /// workerTools computation (`available_tools: None`).
-    ///
-    /// Old shape: these were the only values the spawn path could produce, so
-    /// this test pins that widening the plan did not change them.
+    /// The non-fork arm: no parent conversation, no exact-tools bypass, and
+    /// the `workerTools` the call assembled (CC `:904` `availableTools:
+    /// isForkPath ? toolUseContext.options.tools : workerTools`) — not the
+    /// parent's own pool.
     #[test]
     fn normal_spawn_plan_keeps_the_pre_fork_carrier_values() {
         let (context, assistant_message) = fork_parent_context();
+        let worker_tools = vec![crate::types::tools::Tool {
+            name: "WorkerOnly".to_string(),
+            ..Default::default()
+        }];
+        assert_ne!(context.tools, worker_tools);
 
         let plan = build_agent_spawn_plan(
             false,
@@ -3731,9 +3764,10 @@ mod tests {
             Some(&assistant_message),
             Some("/repo/.worktrees/agent-1234abcd"),
             "/repo",
+            Some(worker_tools.clone()),
         );
 
-        assert_eq!(plan.available_tools, None);
+        assert_eq!(plan.available_tools, Some(worker_tools));
         assert_eq!(plan.fork_context_messages, None);
         assert!(!plan.use_exact_tools);
         assert_eq!(plan.system_prompt_override, None);
@@ -3752,10 +3786,10 @@ mod tests {
 
     #[test]
     fn selected_agent_definition_rejects_agent_denied_by_permission_rule() {
-        let mut context = context_with_agent_definitions(vec![
+        let context = context_with_agent_definitions(vec![
             crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent(),
         ]);
-        context.tool_permission_context.always_deny_rules.insert(
+        context.tool_permission_context_mut().always_deny_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![crate::types::permissions::PermissionRuleValue::new(
                 constants::AGENT_TOOL_NAME,
@@ -4173,7 +4207,7 @@ mod tests {
         /// agents whose pool holds the probe, with Bash `pwd` and the probe
         /// allowed so no prompt is needed.
         fn context(&self) -> crate::tool::ToolUseContext {
-            let mut context = context_with_agent_definitions(vec![
+            let context = context_with_agent_definitions(vec![
                 crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent(),
             ])
             .with_main_loop_model("claude-sonnet-4-6")
@@ -4181,7 +4215,7 @@ mod tests {
                 tools: vec![crate::services::tools::tool_execution::cwd_probe_agent_tool()],
                 ..Default::default()
             });
-            context.tool_permission_context.always_allow_rules.insert(
+            context.tool_permission_context_mut().always_allow_rules.insert(
                 crate::types::permissions::PermissionRuleSource::Session,
                 vec![
                     crate::types::permissions::PermissionRuleValue::new(
@@ -4411,7 +4445,7 @@ mod tests {
         let request = fixture.agent_request(serde_json::json!({}));
         let mut context = fixture.context();
         context
-            .tool_permission_context
+            .tool_permission_context_mut()
             .always_allow_rules
             .entry(crate::types::permissions::PermissionRuleSource::Session)
             .or_default()
@@ -4544,14 +4578,14 @@ mod tests {
             crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent();
         planner.permission_mode = Some(PermissionMode::Plan);
         let mut state = crate::state::app_state_store::AppState::default();
-        state.set_tool_permission_context(seed.tool_permission_context.clone());
+        state.set_tool_permission_context((*seed.get_app_state().tool_permission_context).clone());
         state.mcp = std::sync::Arc::new(seed.mcp_state.clone());
         state.agent_definitions = context_with_agent_definitions(vec![planner])
             .agent_definitions
             .clone();
         let store = crate::state::store::AppStore::new(state, None);
         let context = seed.with_app_store(store.clone());
-        assert_eq!(context.tool_permission_context.mode, PermissionMode::Default);
+        assert_eq!(context.get_app_state().tool_permission_context.mode, PermissionMode::Default);
 
         let result = AgentTool
             .call(&request.input, &request, &context, None, None, None)
@@ -4591,8 +4625,8 @@ mod tests {
         std::fs::create_dir_all(&agent_cwd).unwrap();
         let request =
             fixture.agent_request(serde_json::json!({"cwd": agent_cwd.display().to_string()}));
-        let mut context = fixture.context();
-        context.tool_permission_context.always_deny_rules.insert(
+        let context = fixture.context();
+        context.tool_permission_context_mut().always_deny_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![crate::types::permissions::PermissionRuleValue::new(
                 "Read",
@@ -5032,7 +5066,7 @@ mod tests {
             .with_agent_id(Some("aspawner000000001".to_string()));
         let _spawner_registration =
             crate::utils::cwd::register_agent_cwd("aspawner000000001", Some(&spawner_cwd), None);
-        spawner_context.tools = crate::tools::get_tools(&spawner_context.tool_permission_context);
+        spawner_context.tools = crate::tools::get_tools(&spawner_context.get_app_state().tool_permission_context);
         spawner_context
             .tools
             .push(crate::services::tools::tool_execution::cwd_probe_agent_tool());
@@ -6369,11 +6403,11 @@ mod tests {
     }
 
     /// Builds the completion-time state the handoff-classifier tests share: a
-    /// context whose query-start `tool_permission_context` snapshot carries
-    /// `snapshot_mode` while the LIVE store carries `store_mode` — the store
+    /// context built while the store said `query_start_mode`, over a store
+    /// that says `store_mode` by the time the agent completes — the store
     /// mutation happening "after query start, before completion".
     fn handoff_classifier_context(
-        snapshot_mode: crate::types::permissions::PermissionMode,
+        query_start_mode: crate::types::permissions::PermissionMode,
         store_mode: crate::types::permissions::PermissionMode,
     ) -> crate::tool::ToolUseContext {
         let store = crate::state::store::AppStore::new(
@@ -6381,15 +6415,14 @@ mod tests {
             None,
         );
         store.set_tool_permission_context(crate::tool::ToolPermissionContext {
+            mode: query_start_mode,
+            ..Default::default()
+        });
+        let mut context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        store.set_tool_permission_context(crate::tool::ToolPermissionContext {
             mode: store_mode,
             ..Default::default()
         });
-        let mut context = crate::tool::ToolUseContext::default();
-        context.app_store = crate::tool::AppStoreRef::new(store);
-        context.tool_permission_context = crate::tool::ToolPermissionContext {
-            mode: snapshot_mode,
-            ..Default::default()
-        };
         let (_, tools) = handoff_classifier_fixture();
         context.tools = tools;
         context

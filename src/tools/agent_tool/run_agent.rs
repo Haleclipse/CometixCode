@@ -96,12 +96,13 @@ pub struct RunAgentInput<'a> {
     pub can_show_permission_prompts: Option<bool>,
     /// Maps to CC `runAgent.ts:292-296` `availableTools: Tools` — in CC a
     /// REQUIRED caller-computed pool ("Always contains the full tool pool
-    /// assembled with the worker's own permission mode"; computed in
-    /// AgentTool.tsx to break a runAgent↔tools.ts import cycle). Rust has no
-    /// cycle, so `None` keeps the equivalent internal workerTools computation
-    /// for the AgentTool paths; callers whose CC counterpart passes a
-    /// DIFFERENT pool (inProcessRunner: leader's `toolUseContext.options.tools`;
-    /// SkillTool: parent `context.options.tools`) must pass `Some`.
+    /// assembled with the worker's own permission mode"). Every production
+    /// caller passes `Some`: AgentTool and the resume path pass
+    /// [`assemble_worker_tools`] of the state they read on entry (or the
+    /// parent's exact pool on the fork arm), inProcessRunner the leader's
+    /// `toolUseContext.options.tools`, SkillTool the parent's
+    /// `context.options.tools`. `None` runs the worker computation from this
+    /// function's own entry read, for callers with nothing earlier to read.
     pub available_tools: Option<Vec<Tool>>,
     /// Maps to CC `runAgent.ts:255`/`:279` `forkContextMessages?: Message[]` —
     /// the PARENT conversation a fork child inherits, produced only by the fork
@@ -513,10 +514,7 @@ fn select_agent_abort_controller(
 /// out before starting.
 fn release_agent_registrations(agent_id: &str, root_context: &ToolUseContext) {
     crate::utils::session_storage::clear_agent_transcript_subdir(agent_id);
-    if root_context
-        .get_app_state()
-        .is_some_and(|state| state.todos.contains_key(agent_id))
-    {
+    if root_context.get_app_state().todos.contains_key(agent_id) {
         root_context.set_app_state_for_tasks(|state| {
             std::sync::Arc::make_mut(&mut state.todos).remove(agent_id);
         });
@@ -647,7 +645,7 @@ fn agent_get_app_state(
         || should_avoid_prompts
         || is_async;
     crate::tool::GetAppStateCallback::new(move || {
-        let state = parent.get_app_state()?;
+        let state = parent.get_app_state();
         let tool_permission_context = overlays_permission_context
             .then(|| {
                 agent_tool_permission_context(
@@ -664,14 +662,14 @@ fn agent_get_app_state(
         let effort_value = agent_effort.clone().or_else(|| state.effort_value.clone());
         // `:487-492` — nothing changed, so the parent's own object.
         if tool_permission_context.is_none() && effort_value == state.effort_value {
-            return Some(state);
+            return state;
         }
         let mut next = (*state).clone();
         if let Some(tool_permission_context) = tool_permission_context {
             next.tool_permission_context = std::sync::Arc::new(tool_permission_context);
         }
         next.effort_value = effort_value;
-        Some(std::sync::Arc::new(next))
+        std::sync::Arc::new(next)
     })
 }
 
@@ -836,6 +834,9 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
             description: input.description.map(ToOwned::to_owned),
         },
     );
+    // Maps to CC `runAgent.ts:332` `const appState = toolUseContext
+    // .getAppState()` — one read on entry, used again at `:505`.
+    let app_state = input.context.get_app_state();
     let model = resolve_agent_model(input.agent_definition, input.model_override, input.context);
     let caller_prompt_messages = input.prompt_messages.clone().unwrap_or_else(|| {
         vec![Message::User(crate::types::message::UserMessage {
@@ -900,43 +901,18 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         input.agent_definition.permission_mode,
         is_async,
     );
-    // What `agentGetAppState` yields over the parent's permission context as
-    // it is now. The agent itself reads through the wrapper installed below;
-    // this value is for a parent with no `getAppState` at all, whose agent
-    // has only the context's copy.
-    let permission_context = agent_tool_permission_context(
-        &input.context.tool_permission_context,
-        input.agent_definition.permission_mode,
-        input.allowed_tools,
-        should_avoid_permission_prompts,
-        is_async,
-    );
     // Maps to CC `runAgent.ts:292-296` `availableTools` — the caller-computed
-    // pool when provided. `None` runs the same workerTools computation CC's
-    // AgentTool.tsx performs at 838-845 (`assembleToolPool` under a pool
-    // context whose mode is `permissionMode ?? 'acceptEdits'`, separate from
-    // the runtime context which keeps the parent mode when the agent defines
-    // none).
+    // pool. AgentTool and the resume path compute it from the state THEY read
+    // on entry ([`assemble_worker_tools`]). A caller that passes `None` gets
+    // the same computation from this function's entry read.
     let available_tools = match input.available_tools.clone() {
         Some(tools) => tools,
         None => {
-            let mut worker_pool_context = input.context.tool_permission_context.clone();
-            worker_pool_context.mode = input
-                .agent_definition
-                .permission_mode
-                .unwrap_or(PermissionMode::AcceptEdits);
-            // Maps to: CC AgentTool.tsx:838-845 synchronous assembleToolPool.
-            // A4: our eager Agent schema additionally reads plugin promises;
-            // source tool metadata is lazy. Keep that existing native catalog
-            // off the published process loop used by background-agent runs.
-            // A5: the blocking pool thread carries the agent's async-context
-            // stores (CC ALS reaches this awaited call).
-            let context = input.context.clone();
-            let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
-            tokio::task::spawn_blocking(move || {
-                async_context
-                    .sync_scope(|| available_tools_for_agent(&context, &worker_pool_context))
-            })
+            assemble_worker_tools(
+                input.context,
+                &app_state.tool_permission_context,
+                input.agent_definition,
+            )
             .await?
         }
     };
@@ -952,12 +928,10 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         resolve_agent_tools(input.agent_definition, &available_tools, is_async, false)
             .resolved_tools
     };
-    // Maps to: CC `runAgent.ts:504-506` appState permission-directory keys.
-    let app_state = input.context.get_app_state();
+    // Maps to: CC `runAgent.ts:504-506` — the directory keys of the `appState`
+    // read on entry (`:332`).
     let additional_working_directories: Vec<String> = app_state
-        .as_ref()
-        .map(|state| state.tool_permission_context.as_ref())
-        .unwrap_or(&input.context.tool_permission_context)
+        .tool_permission_context
         .additional_working_directories
         .keys()
         .cloned()
@@ -1137,29 +1111,20 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                 .agent_definition
                 .critical_system_reminder_experimental
                 .clone(),
-            // Maps to CC `runAgent.ts:706` `getAppState: agentGetAppState`,
+            // Maps to CC `runAgent.ts:707` `getAppState: agentGetAppState`,
             // over whatever the parent reads through — its store, or a
-            // wrapper a caller put on it (`SkillTool.ts:223-234`). A parent
-            // with neither has no `getAppState` to wrap.
-            get_app_state: input.context.app_store.is_some().then(|| {
-                agent_get_app_state(
-                    input.context.app_store.clone(),
-                    input.agent_definition.permission_mode,
-                    input.allowed_tools.map(<[String]>::to_vec),
-                    should_avoid_permission_prompts,
-                    is_async,
-                    input.agent_definition.effort.clone(),
-                )
-            }),
-            avoid_permission_prompts_overlay: (!input.context.app_store.is_some())
-                .then_some(should_avoid_permission_prompts),
+            // wrapper a caller put on it (`SkillTool.ts:223-234`).
+            get_app_state: Some(agent_get_app_state(
+                input.context.app_store.clone(),
+                input.agent_definition.permission_mode,
+                input.allowed_tools.map(<[String]>::to_vec),
+                should_avoid_permission_prompts,
+                is_async,
+                input.agent_definition.effort.clone(),
+            )),
             ..Default::default()
         },
     );
-    // The context's permission copy follows the agent's own read.
-    if !agent_tool_use_context.sync_permission_context_from_app_state() {
-        agent_tool_use_context.tool_permission_context = permission_context.clone();
-    }
     agent_tool_use_context.resume_restore_stores = input.context.resume_restore_stores.clone();
     agent_tool_use_context.content_replacement_state = agent_content_replacement_state.clone();
     agent_tool_use_context.critical_system_reminder_experimental = input
@@ -1395,24 +1360,8 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                 // (`create_subagent_context` is `parent.clone()`, and the sink
                 // is `Option<Arc<dyn Fn>>`), so the dialog still raises on the
                 // parent terminal.
-                //
-                // The agent's permission context as its `getAppState` reads
-                // it now: whether it may prompt at all
-                // (`permissions.ts:932-952`), and the value the row records
-                // for an asker with no store. The row itself carries the
-                // agent's `getAppState` (`interactiveHandler.ts:97`
-                // `toolUseContext: ctx.toolUseContext`), which is what a
-                // recheck reads.
-                let asking_permission_context = agent_tool_use_context
-                    .get_app_state()
-                    .map(|state| (*state.tool_permission_context).clone())
-                    .unwrap_or_else(|| permission_context.clone());
-                let response = resolve_agent_permission_request(
-                    &request,
-                    &agent_tool_use_context,
-                    &asking_permission_context,
-                )
-                .await;
+                let response =
+                    resolve_agent_permission_request(&request, &agent_tool_use_context).await;
                 let _ = handle
                     .commands
                     .send(crate::query::QueryCommand::PermissionResponse {
@@ -1744,10 +1693,48 @@ fn available_tools_for_agent(
     permission_context: &crate::tool::ToolPermissionContext,
 ) -> Vec<Tool> {
     let mcp_tools = context
-        .get_app_state()
+        .session_app_state()
         .map(|state| state.mcp.tools.clone())
         .unwrap_or_else(|| context.mcp_state.tools.clone());
     crate::tools::assemble_tool_pool(permission_context, &mcp_tools)
+}
+
+/// Maps to: CC `AgentTool.tsx:838-845` and `resumeAgent.ts:159-164`, the
+/// `workerTools` both callers of `runAgent` compute for it:
+///
+/// ```ts
+/// const workerPermissionContext = {
+///   ...appState.toolPermissionContext,
+///   mode: selectedAgent.permissionMode ?? 'acceptEdits',
+/// }
+/// const workerTools = assembleToolPool(workerPermissionContext, appState.mcp.tools)
+/// ```
+///
+/// `appState` there is the caller's ENTRY read (`AgentTool.tsx:407`,
+/// `resumeAgent.ts:56`), so `permission_context` is the value the caller took
+/// before its awaits (the required-MCP-server wait, the worktree), not a read
+/// made here. The MCP half is [`available_tools_for_agent`]'s.
+///
+/// A4: the eager Agent schema also reads plugin promises, so the assembly runs
+/// on the blocking pool, off the process loop background agents publish on.
+/// A5: that thread carries the caller's async-context stores (CC's ALS reaches
+/// this call).
+pub(crate) async fn assemble_worker_tools(
+    context: &ToolUseContext,
+    permission_context: &crate::tool::ToolPermissionContext,
+    agent_definition: &AgentDefinition,
+) -> anyhow::Result<Vec<Tool>> {
+    let mut worker_permission_context = permission_context.clone();
+    worker_permission_context.mode = agent_definition
+        .permission_mode
+        .unwrap_or(PermissionMode::AcceptEdits);
+    let context = context.clone();
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    Ok(tokio::task::spawn_blocking(move || {
+        async_context
+            .sync_scope(|| available_tools_for_agent(&context, &worker_permission_context))
+    })
+    .await?)
 }
 
 /// Maps to: the `ask` arm of the parent's `canUseTool`
@@ -1773,11 +1760,8 @@ fn available_tools_for_agent(
 async fn resolve_agent_permission_request(
     request: &PermissionRequest,
     context: &ToolUseContext,
-    agent_permission_context: &crate::tool::ToolPermissionContext,
 ) -> PermissionPromptResponse {
-    if let Some(response) =
-        ask_parent_for_agent_permission(request, context, agent_permission_context).await
-    {
+    if let Some(response) = ask_parent_for_agent_permission(request, context).await {
         return response;
     }
     PermissionPromptResponse::new(PermissionPromptChoice::Deny)
@@ -1812,9 +1796,12 @@ async fn resolve_agent_permission_request(
 async fn ask_parent_for_agent_permission(
     request: &PermissionRequest,
     context: &ToolUseContext,
-    agent_permission_context: &crate::tool::ToolPermissionContext,
 ) -> Option<PermissionPromptResponse> {
-    if agent_permission_context.should_avoid_permission_prompts {
+    if context
+        .get_app_state()
+        .tool_permission_context
+        .should_avoid_permission_prompts
+    {
         return None;
     }
     // Maps to: CC `utils/swarm/inProcessRunner.ts#createInProcessCanUseTool` —
@@ -1876,13 +1863,10 @@ async fn ask_parent_for_agent_permission(
                 // leader's recheck sweep would re-evaluate a `plan` agent's
                 // row against a `default` leader, or a scoped agent's row
                 // against allow rules `:469-478` had deliberately dropped.
-                //
-                // `with_asking_tool_use_context` hands over the agent's
-                // `getAppState` handles, which a recheck reads live; the value
-                // below is what it falls back to for an asker with no store.
-                .with_asking_tool_permission_context(Some(agent_permission_context.clone()))
-                // The print/SDK leg also asks under the subagent's own id and
-                // abort signal (`structuredIO.ts:570-601`).
+                // What travels is the agent's `getAppState` handles, which a
+                // recheck reads live. The print/SDK leg also asks under the
+                // subagent's own id and abort signal
+                // (`structuredIO.ts:570-601`).
                 .with_asking_tool_use_context(context),
         )
         .await
@@ -2117,7 +2101,7 @@ pub fn resolve_agent_model(
         agent_definition.model.as_deref(),
         &parent_model,
         model_override,
-        Some(context.tool_permission_context.mode),
+        Some(context.get_app_state().tool_permission_context.mode),
     )
 }
 
@@ -2547,7 +2531,6 @@ mod tests {
         let response = futures::executor::block_on(resolve_agent_permission_request(
             &request,
             &context,
-            &crate::tool::ToolPermissionContext::default(),
         ));
         drop(context);
 
@@ -2592,6 +2575,7 @@ mod tests {
             Some(PermissionMode::Plan),
             Some(&["Read".to_string()]),
         );
+        *context.tool_permission_context_mut() = agent_permission_context.clone();
         let answered = answer_first_queued_prompt(
             confirm_rx,
             PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
@@ -2600,7 +2584,6 @@ mod tests {
         let _response = futures::executor::block_on(resolve_agent_permission_request(
             &bash_permission_request(),
             &context,
-            &agent_permission_context,
         ));
         drop(context);
 
@@ -2608,18 +2591,13 @@ mod tests {
             .join()
             .expect("prompt answerer panicked")
             .expect("the ask queues one row");
-        assert_eq!(
-            queued.asking_tool_permission_context.as_ref(),
-            Some(&agent_permission_context),
-            "the row must carry the agent's context, not the parent's"
-        );
-        assert_eq!(
-            queued
-                .asking_tool_permission_context
-                .as_ref()
-                .map(|context| context.mode),
-            Some(PermissionMode::Plan)
-        );
+        let asking = queued
+            .asking_app_store
+            .as_ref()
+            .expect("the row must carry the agent's context, not the parent's")
+            .get_app_state();
+        assert_eq!(*asking.tool_permission_context, agent_permission_context);
+        assert_eq!(asking.tool_permission_context.mode, PermissionMode::Plan);
     }
 
     fn bash_permission_request() -> PermissionRequest {
@@ -2681,7 +2659,6 @@ mod tests {
         let response = futures::executor::block_on(resolve_agent_permission_request(
             &request,
             &context,
-            &crate::tool::ToolPermissionContext::default(),
         ));
         // The sink owns the only remaining sender; drop it so the answerer's
         // blocking recv can finish rather than parking the test process.
@@ -2716,7 +2693,6 @@ mod tests {
         let response = futures::executor::block_on(resolve_agent_permission_request(
             &request,
             &context,
-            &crate::tool::ToolPermissionContext::default(),
         ));
         drop(context);
 
@@ -2744,13 +2720,13 @@ mod tests {
             confirm_rx.clone(),
             PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
         );
-        let mut agent_permission_context = crate::tool::ToolPermissionContext::default();
-        agent_permission_context.should_avoid_permission_prompts = true;
+        // The agent's own read says so (`agentGetAppState`).
+        context
+            .tool_permission_context_mut()
+            .should_avoid_permission_prompts = true;
 
         let response = futures::executor::block_on(resolve_agent_permission_request(
-            &request,
-            &context,
-            &agent_permission_context,
+            &request, &context,
         ));
 
         assert_eq!(response.choice, PermissionPromptChoice::Deny);
@@ -2782,7 +2758,6 @@ mod tests {
         let response = futures::executor::block_on(resolve_agent_permission_request(
             &request,
             &context,
-            &crate::tool::ToolPermissionContext::default(),
         ));
 
         assert_eq!(response.choice, PermissionPromptChoice::Deny);
@@ -4023,7 +3998,7 @@ mod tests {
             },
         );
 
-        let read = child.get_app_state().expect("the parent has a store");
+        let read = child.get_app_state();
         let permission = &read.tool_permission_context;
         assert_eq!(permission.mode, PermissionMode::Plan);
         assert!(!permission.should_avoid_permission_prompts);
@@ -4064,7 +4039,7 @@ mod tests {
                 .push(PermissionRuleValue::new("Glob", None));
             state.set_tool_permission_context(permission);
         });
-        let read = child.get_app_state().unwrap();
+        let read = child.get_app_state();
         assert_eq!(
             read.tool_permission_context.mode,
             PermissionMode::AcceptEdits
@@ -4097,7 +4072,7 @@ mod tests {
 
         let background =
             agent_get_app_state(parent.app_store.clone(), None, None, true, true, None);
-        let read = background.0.as_ref().unwrap()().unwrap();
+        let read = background.0.as_ref().unwrap()();
         assert!(
             read.tool_permission_context
                 .should_avoid_permission_prompts
@@ -4113,7 +4088,7 @@ mod tests {
 
         let foreground =
             agent_get_app_state(parent.app_store.clone(), None, None, false, false, None);
-        let read = foreground.0.as_ref().unwrap()().unwrap();
+        let read = foreground.0.as_ref().unwrap()();
         assert!(std::sync::Arc::ptr_eq(&read, &store.get()));
     }
 
@@ -5533,25 +5508,12 @@ mod input_contract_tests {
                 tool_permission_context: std::sync::Arc::new(permission),
                 ..Default::default()
             };
-            let mut context = ToolUseContext::default()
+            let context = ToolUseContext::default()
                 .with_app_store(crate::state::store::AppStore::new(initial, None))
                 .with_main_loop_model("claude-sonnet-4-6");
-            // with_app_store initially synchronizes the snapshot; deliberately
-            // stale it so a fallback to the context copy would fail this oracle.
-            context
-                .tool_permission_context
-                .additional_working_directories
-                .clear();
-            assert!(
-                context
-                    .tool_permission_context
-                    .additional_working_directories
-                    .is_empty()
-            );
             assert_eq!(
                 context
                     .get_app_state()
-                    .unwrap()
                     .tool_permission_context
                     .additional_working_directories
                     .keys()

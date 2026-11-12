@@ -328,29 +328,23 @@ fn build_teammate_spawn_command(
     )
 }
 
-/// Maps to: CC `getAppState().toolPermissionContext.mode` as read by
-/// `handleSpawnSplitPane` (`:320`/`:420`) and `handleSpawnSeparateWindow`
-/// (`:560`/`:627`). The read is LIVE — a permission-mode switch between query
-/// start and the spawn decides which mode the teammate process inherits.
-///
-/// `None` when the context carries no store (tests, headless call sites that
-/// build a `ToolUseContext` directly); those fall back to the query-start
-/// snapshot, the same policy as `agent_tool::live_tool_permission_context`.
+/// Maps to: CC `appState.toolPermissionContext.mode`, off the `appState` that
+/// `handleSpawnSplitPane` (`:320`, used at `:420`) and
+/// `handleSpawnSeparateWindow` (`:560`, used at `:627`) read beside the team
+/// name. That read is ahead of their awaits, so the teammate process inherits
+/// the mode in effect when the spawn started.
 fn live_permission_mode(
     context: &crate::tool::ToolUseContext,
 ) -> crate::types::permissions::PermissionMode {
-    context
-        .get_app_state()
-        .map(|state| state.tool_permission_context.mode)
-        .unwrap_or(context.tool_permission_context.mode)
+    context.get_app_state().tool_permission_context.mode
 }
 
 /// Maps to: CC `getAppState().mainLoopModel` as read by all three handlers
-/// (`:313`/`:553`/`:848`) when resolving the teammate model. Same live-vs-
-/// snapshot rule as [`live_permission_mode`].
+/// (`:313`/`:553`/`:848`) when resolving the teammate model. The context's
+/// own value answers when no session store is attached.
 fn live_main_loop_model(context: &crate::tool::ToolUseContext) -> Option<String> {
     context
-        .get_app_state()
+        .session_app_state()
         .and_then(|state| state.main_loop_model.clone())
         .or_else(|| context.main_loop_model.clone())
 }
@@ -924,6 +918,9 @@ pub async fn handle_spawn_pane(
                 .to_string()
         })?;
 
+    // CC `:320` `const appState = getAppState()`, read here and used at `:420`.
+    let permission_mode = live_permission_mode(context);
+
     // CC spawnMultiAgent.ts:489 (handleSpawnSplitPane) `readTeamFileAsync` —
     // a pure disk read; this is a read-modify-WRITE chain, so a memory-first
     // read here would write a stale leader copy back over teammate on-disk
@@ -980,7 +977,7 @@ pub async fn handle_spawn_pane(
         plan_mode_required,
         input.agent_type.as_deref(),
         &model,
-        Some(live_permission_mode(context)),
+        Some(permission_mode),
     );
 
     // CC `:444` — swarm socket when running outside tmux.
@@ -1105,6 +1102,9 @@ pub async fn handle_spawn_separate_window(
                 .to_string()
         })?;
 
+    // CC `:560` `const appState = getAppState()`, read here and used at `:627`.
+    let permission_mode = live_permission_mode(context);
+
     // CC spawnMultiAgent.ts:703 (handleSpawnSeparateWindow)
     // `readTeamFileAsync` — a pure disk read; this is a read-modify-WRITE
     // chain, so a memory-first read here would write a stale leader copy back
@@ -1161,7 +1161,7 @@ pub async fn handle_spawn_separate_window(
         plan_mode_required,
         input.agent_type.as_deref(),
         &model,
-        Some(live_permission_mode(context)),
+        Some(permission_mode),
     );
 
     let send_keys_result = run_tmux(&send_window_command_args(

@@ -61,8 +61,7 @@ pub(crate) fn team_delete_output(
     // :73-74); the in-memory record store is the Rust carrier behind it.
     let store = context
         .app_store
-        .store
-        .as_ref()
+        .session_store()
         .or(context.app_store.tasks_store.as_ref());
     let team_name = store
         .and_then(|store| {

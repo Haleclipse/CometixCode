@@ -215,27 +215,19 @@ impl SkillCommand {
         use crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string;
         use crate::utils::permissions::permission_setup::parse_tool_list_from_cli;
 
-        let parent = parent.clone();
+        let parent = parent.app_store.clone();
         let rules = parse_tool_list_from_cli(&self.allowed_tools)
             .iter()
             .map(|spec| permission_rule_value_from_string(spec))
             .collect::<Vec<_>>();
         crate::tool::GetAppStateCallback::new(move || {
-            let state = parent.get_app_state().unwrap_or_else(|| {
-                // Rust headless/test contexts may carry only the local snapshot;
-                // project it through the canonical getAppState boundary too.
-                let mut state = crate::state::app_state_store::AppState::default();
-                state.tool_permission_context =
-                    std::sync::Arc::new(parent.tool_permission_context.clone());
-                std::sync::Arc::new(state)
-            });
-            let mut projected = (*state).clone();
+            let mut projected = (*parent.get_app_state()).clone();
             let mut permission = (*projected.tool_permission_context).clone();
             permission
                 .always_allow_rules
                 .insert(PermissionRuleSource::Command, rules.clone());
             projected.tool_permission_context = std::sync::Arc::new(permission);
-            Some(std::sync::Arc::new(projected))
+            std::sync::Arc::new(projected)
         })
     }
 
@@ -1934,8 +1926,8 @@ mod tests {
         use crate::types::permissions::PermissionRuleSource;
         use crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string;
 
-        let mut context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context.always_allow_rules.insert(
+        let context = crate::tool::ToolUseContext::default();
+        context.tool_permission_context_mut().always_allow_rules.insert(
             PermissionRuleSource::Command,
             vec![permission_rule_value_from_string("Bash(printf *)")],
         );

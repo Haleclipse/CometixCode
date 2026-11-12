@@ -562,21 +562,20 @@ pub struct ToolUseConfirm {
     /// (`components/permissions/PermissionRequest.tsx:142`) — the ASKER's
     /// `ToolUseContext`, installed by whoever pushed the row
     /// (`interactiveHandler.ts:97` `toolUseContext: ctx.toolUseContext`,
-    /// `inProcessRunner.ts:230` `toolUseContext`), narrowed here to the one
-    /// slice a re-evaluation reads.
+    /// `inProcessRunner.ts:230` `toolUseContext`), narrowed here to its
+    /// `getAppState`.
     ///
     /// CC's only consumer of the field that can CHANGE a decision is
     /// `recheckPermission` (`interactiveHandler.ts:204-212`,
     /// `inProcessRunner.ts:305-313`), which hands it to
-    /// `hasPermissionsToUseTool`. That function touches exactly two things on
-    /// `context.getAppState()`: `toolPermissionContext` and `denialTracking`
-    /// (ast-grep `appState.$FIELD` over
+    /// `hasPermissionsToUseTool`. That function reads `getAppState()` off it
+    /// and touches exactly two things there: `toolPermissionContext` and
+    /// `denialTracking` (ast-grep `appState.$FIELD` over
     /// `utils/permissions/permissions.ts` — every hit is one of those two).
-    /// `denialTracking` is the leader's live store on both sides, because an
-    /// agent's `agentGetAppState` returns `{...state, toolPermissionContext,
-    /// effortValue}` (`runAgent.ts:493-497`) — it replaces the permission
-    /// context and nothing else the permission system reads. So
-    /// `ToolPermissionContext` is the complete carrier, not an approximation.
+    /// For an agent's row the getter is `agentGetAppState`
+    /// (`runAgent.ts:416-497`), so each re-evaluation sees what the leader's
+    /// state holds NOW under the agent's overlay — a "don't ask again"
+    /// answered on another row included.
     ///
     /// `None` means "the leader's live context IS the asking context", which is
     /// the REPL's own rows: CC gives them the REPL's `toolUseContext`, whose
@@ -589,21 +588,8 @@ pub struct ToolUseConfirm {
     /// policy/command/session allows). Re-evaluating a subagent's or teammate's
     /// row against the leader's live context could therefore resolve to an
     /// `allow` the asking agent's own context would never have produced.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asking_tool_permission_context: Option<crate::tool::ToolPermissionContext>,
-    /// The asker's `getAppState` — the half of CC's
-    /// `ToolUseConfirm.toolUseContext` that `recheckPermission` actually calls
-    /// (`interactiveHandler.ts:204-212` hands `ctx.toolUseContext` to
-    /// `hasPermissionsToUseTool`, which reads `getAppState()` off it). For an
-    /// agent's row that is `agentGetAppState` (`runAgent.ts:416-497`), so a
-    /// re-evaluation sees what the leader's state holds NOW under the agent's
-    /// overlay — a "don't ask again" answered on another row included.
-    ///
-    /// When these handles can be read they are the asking context, and
-    /// `asking_tool_permission_context` above is not consulted; that value
-    /// remains for an asker whose context has no store to read.
     #[serde(skip)]
-    pub asking_app_store: crate::tool::AppStoreRef,
+    pub asking_app_store: Option<crate::tool::AppStoreRef>,
     /// Maps to CC `ToolUseConfirm.permissionPromptStartTimeMs`.
     pub permission_prompt_start_time_ms: Option<i64>,
     /// Maps to CC `ToolUseConfirm.classifierCheckInProgress`.
@@ -676,8 +662,7 @@ impl ToolUseConfirm {
     pub fn new(request: PermissionRequest) -> Self {
         Self {
             request,
-            asking_tool_permission_context: None,
-            asking_app_store: crate::tool::AppStoreRef::default(),
+            asking_app_store: None,
             permission_prompt_start_time_ms: None,
             classifier_check_in_progress: false,
             worker_badge: None,
@@ -696,17 +681,7 @@ impl ToolUseConfirm {
 
     /// Maps to: CC `interactiveHandler.ts:97` / `inProcessRunner.ts:230`
     /// `toolUseContext: <the asker's>` on the pushed `ToolUseConfirm`.
-    pub fn with_asking_tool_permission_context(
-        mut self,
-        context: Option<crate::tool::ToolPermissionContext>,
-    ) -> Self {
-        self.asking_tool_permission_context = context;
-        self
-    }
-
-    /// Maps to: CC `interactiveHandler.ts:97` / `inProcessRunner.ts:230`
-    /// `toolUseContext: <the asker's>` — its `getAppState`.
-    pub fn with_asking_app_store(mut self, app_store: crate::tool::AppStoreRef) -> Self {
+    pub fn with_asking_app_store(mut self, app_store: Option<crate::tool::AppStoreRef>) -> Self {
         self.asking_app_store = app_store;
         self
     }

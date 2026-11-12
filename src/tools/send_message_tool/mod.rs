@@ -530,13 +530,8 @@ fn send_message_output_for_context(
             // carries feedback and no permissionMode.
             let response = if approved {
                 let leader_mode = context
-                    .and_then(|context| context.get_app_state())
-                    .map(|state| state.tool_permission_context.mode)
-                    .unwrap_or_else(|| {
-                        context
-                            .map(|context| context.tool_permission_context.mode)
-                            .unwrap_or(crate::types::permissions::PermissionMode::Default)
-                    });
+                    .map(|context| context.get_app_state().tool_permission_context.mode)
+                    .unwrap_or(crate::types::permissions::PermissionMode::Default);
                 let mode_to_inherit =
                     if leader_mode == crate::types::permissions::PermissionMode::Plan {
                         crate::types::permissions::PermissionMode::Default

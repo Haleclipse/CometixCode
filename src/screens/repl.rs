@@ -280,7 +280,7 @@ fn apply_repl_tool_use_context_options(
     // Maps to CC REPL.tsx:3246 getToolUseContext.addNotification. This is
     // the REPL producer; an arbitrary AppStore elsewhere does not supply it.
     context.add_notification =
-        crate::tool::AddNotification(context.app_store.store.clone().map(|store| {
+        crate::tool::AddNotification(context.app_store.session_store().cloned().map(|store| {
             Arc::new(move |notification| {
                 crate::context::notifications::NotificationsWriter::new(store.clone())
                     .add_notification(notification);
@@ -467,7 +467,7 @@ mod repl_prompt_tools {
             allowed_agent_types,
         } = assemble_repl_prompt_tools(
             initial_tools,
-            &context.tool_permission_context,
+            &context.get_app_state().tool_permission_context,
             &context.mcp_state,
             main_thread_agent_definition,
         );
@@ -712,11 +712,9 @@ fn build_repl_process_user_input_context(
     // Maps to CC `REPL.tsx:3192` + `:3206-3208`. Runs AFTER `with_app_store`,
     // which is the `const s = store.getState()` half (`:3165`): the overlay is
     // the builder's LAST word on `agentDefinitions`, never the store read's.
-    // `tool_permission_context` and `mcp_state` are read back off the context
-    // rather than from the parameters — `with_app_store` refills the first from
-    // `store.getState()` (which is where every production caller got the
-    // argument: `AppStore::tool_permission_context`, `store.rs:343-345`) and
-    // `.with_mcp_state` above installs the second.
+    // The pool is assembled from the context's own reads rather than from the
+    // parameters: the permission context through `getAppState()`, and the
+    // `mcp_state` `.with_mcp_state` installed above.
     install_repl_prompt_tools(
         &mut context,
         &app_snapshot.agent_definitions,
@@ -914,10 +912,9 @@ fn install_repl_interruptible_tool_sink(
 /// The port refreshes the returned context rather than rebuilding it, because
 /// the dispatch result carries edits the builder has no input for: `/plan`
 /// installs its prepared permission mode on the way out
-/// (`commands/plan/plan.rs#call` writes the store, and the
-/// `command_permission_context` below reads it back), and the
-/// content-replacement state is provisioned and written back here rather than
-/// recomputed by the builder.
+/// (`commands/plan/plan.rs#call` writes the store, which is where the context
+/// reads it), and the content-replacement state is provisioned and written
+/// back here rather than recomputed by the builder.
 ///
 /// Refreshing instead of rebuilding means CC's second builder call has to be
 /// reassembled out of two pieces, and BOTH are mandatory: `attach_app_store` is
@@ -934,7 +931,6 @@ fn install_repl_interruptible_tool_sink(
 fn apply_repl_query_turn_context(
     params: &mut crate::query::QueryParams,
     app_store: &crate::state::store::AppStore,
-    command_permission_context: ToolPermissionContext,
     history_entries: &[HistoryEntry],
     content_replacement_state: crate::utils::tool_result_storage::ContentReplacementState,
     resume_restore_stores: &ResumeRestoreStores,
@@ -957,8 +953,6 @@ fn apply_repl_query_turn_context(
     on_compact_progress: crate::tool::CompactProgressCallback,
     set_local_ui: crate::tool::SetLocalUi,
 ) -> Option<crate::utils::tool_result_storage::ContentReplacementState> {
-    params.tool_use_context.tool_permission_context = command_permission_context;
-
     // C3c-4: the submitted user rows already entered the ONE history as
     // `Message` entries; both query views below are projections of that one
     // history, so the caller must append before calling in.
@@ -1006,11 +1000,12 @@ fn apply_repl_query_turn_context(
     // per-turn overlay on top (`:3206-3208`), and that overlay is the one thing
     // AppState deliberately never holds (`AppStateStore.ts:505` has no
     // `allowedAgentTypes`), so a store re-read cannot restore it. Everything
-    // else `with_app_store` overwrites IS store-backed in CC and correctly
-    // re-read: `tool_permission_context` (`:3175`, written to the store by
-    // `apply_repl_command_allowed_tools` before this call, exactly as CC writes
-    // `alwaysAllowRules.command` at `:3634-3653` before `:3674`), `mcp_state`
-    // (`:3200-3201`), `verbose` (`:3194`), `channel_permission_callbacks`.
+    // `with_app_store` overwrites IS store-backed in CC and correctly re-read:
+    // `mcp_state` (`:3200-3201`), `verbose` (`:3194`),
+    // `channel_permission_callbacks`. The permission context (`:3175`) needs
+    // no refill: it is read through the attached store, which
+    // `apply_repl_command_allowed_tools` wrote before this call, exactly as
+    // CC writes `alwaysAllowRules.command` at `:3634-3653` before `:3674`.
     // `agent_definitions` was the only overlay-bearing field being re-read
     // without being re-applied — this call is the re-apply.
     install_repl_prompt_tools(
@@ -1024,7 +1019,7 @@ fn apply_repl_query_turn_context(
     // .additionalWorkingDirectories.keys()), freshMcpClients)`.
     let additional_working_directories: Vec<String> = params
         .tool_use_context
-        .tool_permission_context
+        .get_app_state().tool_permission_context
         .additional_working_directories
         .keys()
         .cloned()
@@ -1858,6 +1853,10 @@ struct ExecuteUserInputParams {
 struct LocalCommandContinuation {
     input: String,
     context: ToolUseContext,
+    /// CC `processUserInput.ts:151` `const appState = context.getAppState()`:
+    /// the mode read when the command was dispatched, which is what its
+    /// `UserPromptSubmit` hooks are given after the dialog (`:184`).
+    permission_mode: crate::types::permissions::PermissionMode,
     hook_session_id: String,
 }
 
@@ -5485,7 +5484,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .stack_size(8 * 1024 * 1024).spawn(move || {
                         let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                             Ok(runtime) => runtime.block_on(async {
-                                let app_state = context.get_app_state().expect("REPL compact context has an AppStore");
+                                let app_state = context.get_app_state();
                                 let model = context.main_loop_model.clone().unwrap_or_else(crate::utils::model::model::get_main_loop_model);
                                 let directories = app_state.tool_permission_context.additional_working_directories.keys().cloned().collect::<Vec<_>>();
                                 let default_prompt = crate::constants::prompts::get_system_prompt(&context.tools, &model, &directories, &context.mcp_state.clients);
@@ -6939,6 +6938,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             .agent_id
                             .clone()
                             .unwrap_or_else(crate::bootstrap::state::get_session_id),
+                        permission_mode: command_context
+                            .get_app_state()
+                            .tool_permission_context
+                            .mode,
                         context: command_context.clone(),
                     }
                 });
@@ -7342,10 +7345,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             Ok(_) => drop(done),
                         }
                     }
-                    Some(SlashCommandAction::ApplyPlanMode { .. }) => {
-                        // The command callback already committed the AppStore update;
-                        // HandlePromptSubmit copied this context into QueryParams.
-                    }
                     Some(SlashCommandAction::InspectPlan {
                         request,
                         invocation,
@@ -7423,6 +7422,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     continuation.input,
                                     processed,
                                     continuation.context,
+                                    continuation.permission_mode,
                                     &continuation.hook_session_id,
                                 )
                                 .await;
@@ -7548,7 +7548,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             let next_content_replacement_state = apply_repl_query_turn_context(
                                 &mut params,
                                 &app_store_for_submit,
-                                command_permission_context,
                                 &entries_snapshot,
                                 content_replacement_state.read().clone(),
                                 &resume_restore_stores.read(),
@@ -8163,8 +8162,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // C3c-4: see the prompt-submit site — the one history feeds
                 // both query views by projection.
                 append_prompt_submit_result(&mut history_state, &mut pending_responses, result);
-                let command_permission_context =
-                    apply_repl_command_allowed_tools(&app_store_for_inbox, &allowed_tools);
+                apply_repl_command_allowed_tools(&app_store_for_inbox, &allowed_tools);
                 // CC's incoming prompt always queries; the port's dispatch
                 // can answer without one.
                 let Some(mut params) = query_params else {
@@ -8181,7 +8179,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 let next_content_replacement_state = apply_repl_query_turn_context(
                     &mut params,
                     &app_store_for_inbox,
-                    command_permission_context,
                     &entries_snapshot,
                     content_replacement_state.read().clone(),
                     &resume_restore_stores.read(),
@@ -13986,7 +13983,7 @@ mod tests {
         );
 
         assert_eq!(context.messages, messages);
-        assert!(context.app_store.is_some());
+        assert!(context.app_store.attached);
         assert_eq!(
             context.resume_restore_stores.session_id.as_deref(),
             Some("context-session")
@@ -14300,7 +14297,6 @@ mod tests {
         let builder_replacement_state = apply_repl_query_turn_context(
             &mut builder_params,
             &store,
-            ToolPermissionContext::default(),
             &[],
             crate::utils::tool_result_storage::ContentReplacementState::new(),
             &restore,
@@ -14331,7 +14327,6 @@ mod tests {
         let shell_replacement_state = apply_repl_query_turn_context(
             &mut shell_params,
             &store,
-            ToolPermissionContext::default(),
             &[],
             crate::utils::tool_result_storage::ContentReplacementState::new(),
             &restore,
@@ -14444,10 +14439,16 @@ mod tests {
             builder.loaded_nested_memory_paths
         );
         assert_eq!(shell.loaded_nested_memory_paths, loaded_nested_memory_paths);
-        // …and so must every other field the owner writes.
-        assert_eq!(
-            shell.tool_permission_context,
-            builder.tool_permission_context
+        // …and so must every other field the owner writes. The permission
+        // context is not a field: both shapes read it through the session's
+        // store, so what is pinned is that the shell seed was attached to the
+        // SAME store rather than left on the private one it was built with.
+        assert!(shell.app_store.attached);
+        assert!(
+            shell
+                .app_store
+                .store
+                .same_instance(&builder.app_store.store)
         );
         assert_eq!(
             shell.content_replacement_state,
@@ -14524,7 +14525,6 @@ mod tests {
                 let _ = apply_repl_query_turn_context(
                     &mut params,
                     &store,
-                    ToolPermissionContext::default(),
                     &[],
                     crate::utils::tool_result_storage::ContentReplacementState::new(),
                     &ResumeRestoreStores::default(),
@@ -14710,7 +14710,6 @@ mod tests {
             let _ = apply_repl_query_turn_context(
                 params,
                 &store,
-                ToolPermissionContext::default(),
                 &[],
                 crate::utils::tool_result_storage::ContentReplacementState::new(),
                 &restore,
@@ -14770,7 +14769,6 @@ mod tests {
             let _ = apply_repl_query_turn_context(
                 params,
                 &store,
-                ToolPermissionContext::default(),
                 &[],
                 crate::utils::tool_result_storage::ContentReplacementState::new(),
                 &restore,
@@ -22213,7 +22211,7 @@ mod tests {
                 );
                 assert!(params.tool_use_context.add_notification.0.is_some());
                 assert!(!params.tool_use_context.commands.is_empty());
-                assert!(params.tool_use_context.app_store.store.is_some());
+                assert!(params.tool_use_context.app_store.attached);
                 let api = crate::utils::messages::normalize_messages_for_api(
                     params.model_messages.clone(),
                 );

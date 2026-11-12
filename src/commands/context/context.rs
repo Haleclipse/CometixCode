@@ -23,8 +23,7 @@ pub fn collect_context_data(request: &ContextCommandRequest) -> ContextData {
     let app_state = request
         .context
         .app_store
-        .store
-        .as_ref()
+        .session_store()
         .map(crate::state::store::AppStore::get)
         .unwrap_or_else(|| std::sync::Arc::new(crate::state::app_state_store::AppState::default()));
     let model = request
@@ -38,7 +37,7 @@ pub fn collect_context_data(request: &ContextCommandRequest) -> ContextData {
     analyze_context_usage(AnalyzeContextUsageInput {
         messages: &compacted,
         model: &model,
-        tool_permission_context: &request.context.tool_permission_context,
+        tool_permission_context: &request.context.get_app_state().tool_permission_context,
         tools: &request.context.tools,
         agent_definitions: &app_state.agent_definitions,
         terminal_width: request.terminal_width,

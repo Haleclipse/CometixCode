@@ -89,9 +89,7 @@ impl Default for ToolPermissionContext {
 pub struct GetAppStateCallback(
     pub  Option<
         std::sync::Arc<
-            dyn Fn() -> Option<std::sync::Arc<crate::state::app_state_store::AppState>>
-                + Send
-                + Sync,
+            dyn Fn() -> std::sync::Arc<crate::state::app_state_store::AppState> + Send + Sync,
         >,
     >,
 );
@@ -99,7 +97,7 @@ pub struct GetAppStateCallback(
 impl GetAppStateCallback {
     pub fn new<F>(callback: F) -> Self
     where
-        F: Fn() -> Option<std::sync::Arc<crate::state::app_state_store::AppState>>
+        F: Fn() -> std::sync::Arc<crate::state::app_state_store::AppState>
             + Send
             + Sync
             + 'static,
@@ -108,7 +106,7 @@ impl GetAppStateCallback {
     }
 
     fn get(&self) -> Option<std::sync::Arc<crate::state::app_state_store::AppState>> {
-        self.0.as_ref().and_then(|callback| callback())
+        self.0.as_ref().map(|callback| callback())
     }
 }
 
@@ -130,13 +128,27 @@ impl PartialEq for GetAppStateCallback {
 
 /// Live `AppStore` handle for CC `getAppState` / `setAppState`.
 ///
+/// CC's `ToolUseContext` always has both (`Tool.ts:182-183`), so the store is
+/// not optional here either. A context nobody attached to a session's store
+/// (a test's, a one-off evaluation's) owns a private one — see
+/// [`AppStoreRef::default`].
+///
 /// Also carries subagent write-isolation flags so
 /// [`QueryParams::tool_use_context`] can rebuild loop-local contexts without
 /// losing `createSubagentContext` semantics.
 /// Excluded from `PartialEq` (handle identity is not part of tool-context equality).
 #[derive(Clone)]
 pub struct AppStoreRef {
-    pub store: Option<crate::state::store::AppStore>,
+    pub store: crate::state::store::AppStore,
+    /// Whether [`Self::store`] is a session's store (`true`) or the private one
+    /// a context starts with.
+    ///
+    /// Transitional. The context still carries copies of some state
+    /// (`mcp_state`, `effort_value`, `fast_mode`, `channel_permission_callbacks`)
+    /// that a caller with no session store sets on the context itself; their
+    /// readers go through [`ToolUseContext::session_app_state`] and fall back
+    /// to the copy. It goes away with the last of those copies.
+    pub attached: bool,
     /// Maps to: CC `shareSetAppState` (default true).
     pub writable: bool,
     /// Root store for `setAppStateForTasks`; `None` falls back to [`Self::store`].
@@ -148,9 +160,14 @@ pub struct AppStoreRef {
 }
 
 impl Default for AppStoreRef {
+    /// Handles onto a store of their own, holding the default state.
     fn default() -> Self {
         Self {
-            store: None,
+            store: crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            ),
+            attached: false,
             writable: true,
             tasks_store: None,
             avoid_permission_prompts_overlay: false,
@@ -162,7 +179,8 @@ impl Default for AppStoreRef {
 impl AppStoreRef {
     pub fn new(store: crate::state::store::AppStore) -> Self {
         Self {
-            store: Some(store.clone()),
+            store: store.clone(),
+            attached: true,
             writable: true,
             tasks_store: Some(store),
             avoid_permission_prompts_overlay: false,
@@ -170,8 +188,14 @@ impl AppStoreRef {
         }
     }
 
-    pub fn is_some(&self) -> bool {
-        self.store.is_some() || self.get_state_override.0.is_some()
+    /// [`Self::store`] when it is a session's store.
+    ///
+    /// Transitional, like [`Self::attached`]: the callers are the ones that
+    /// reach into the store directly for session bookkeeping (file history,
+    /// todos, task registration) instead of going through `setAppState`, and
+    /// that skipped it for a context with no session behind it.
+    pub fn session_store(&self) -> Option<&crate::state::store::AppStore> {
+        self.attached.then_some(&self.store)
     }
 
     /// Maps to: CC `ToolUseContext.getAppState()` — the handle-only body of
@@ -182,12 +206,11 @@ impl AppStoreRef {
     ///
     /// When `avoid_permission_prompts_overlay` is set, returns a cloned view
     /// with `shouldAvoidPermissionPrompts` forced on (no store write).
-    pub fn get_app_state(&self) -> Option<std::sync::Arc<crate::state::app_state_store::AppState>> {
-        let snap = if self.get_state_override.0.is_some() {
-            self.get_state_override.get()?
-        } else {
-            self.store.as_ref()?.get()
-        };
+    pub fn get_app_state(&self) -> std::sync::Arc<crate::state::app_state_store::AppState> {
+        let snap = self
+            .get_state_override
+            .get()
+            .unwrap_or_else(|| self.store.get());
         if self.avoid_permission_prompts_overlay
             && !snap.tool_permission_context.should_avoid_permission_prompts
         {
@@ -195,9 +218,9 @@ impl AppStoreRef {
             let mut permission = (*state.tool_permission_context).clone();
             permission.should_avoid_permission_prompts = true;
             state.tool_permission_context = std::sync::Arc::new(permission);
-            return Some(std::sync::Arc::new(state));
+            return std::sync::Arc::new(state);
         }
-        Some(snap)
+        snap
     }
 
     /// Maps to: CC `ToolUseContext.setAppState(f)` — the handle-only body of
@@ -209,9 +232,7 @@ impl AppStoreRef {
         if !self.writable {
             return;
         }
-        if let Some(store) = &self.store {
-            store.replace_with(f);
-        }
+        self.store.replace_with(f);
     }
 }
 
@@ -225,11 +246,7 @@ impl Eq for AppStoreRef {}
 
 impl std::fmt::Debug for AppStoreRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.store.is_some() {
-            "AppStoreRef(Some)"
-        } else {
-            "AppStoreRef(None)"
-        })
+        f.write_str("AppStoreRef")
     }
 }
 
@@ -681,19 +698,21 @@ pub struct InteractivePermissionAsk {
     pub request: crate::types::permissions::PermissionRequest,
     /// Maps to: CC `inProcessRunner.ts:234-236` `workerBadge`.
     pub worker_badge: Option<crate::types::permissions::PermissionWorkerBadge>,
-    /// Maps to: CC `toolUseContext: ctx.toolUseContext` on the pushed row.
-    /// See [`crate::types::permissions::ToolUseConfirm::asking_tool_permission_context`]
-    /// for why the permission-context slice is the complete carrier.
-    pub asking_tool_permission_context: Option<ToolPermissionContext>,
-    /// Maps to: what the print/SDK `canUseTool` reads off the asking
-    /// `toolUseContext` (`structuredIO.ts:533-657`): its `agentId`, sent as
+    /// Maps to: what CC reads off the asking `toolUseContext`. The print/SDK
+    /// `canUseTool` (`structuredIO.ts:533-657`) takes its `agentId`, sent as
     /// the `can_use_tool` request's `agent_id` (`:601`), its abort signal,
     /// which cancels the request (`:570-573`), and the context the
     /// PermissionRequest hooks run against (`:577-583`). The REPL dialog leg
-    /// reads none of them.
+    /// puts the context on the pushed row (`interactiveHandler.ts:97`
+    /// `toolUseContext: ctx.toolUseContext`), where `recheckPermission` calls
+    /// its `getAppState()` — these handles
+    /// ([`crate::types::permissions::ToolUseConfirm::asking_app_store`]).
+    /// `None` until the asker names its context
+    /// ([`Self::with_asking_tool_use_context`]); such a row is re-evaluated
+    /// against the leader's state.
     pub agent_id: Option<String>,
     pub abort_controller: AbortController,
-    pub app_store: AppStoreRef,
+    pub app_store: Option<AppStoreRef>,
 }
 
 impl InteractivePermissionAsk {
@@ -701,17 +720,16 @@ impl InteractivePermissionAsk {
         Self {
             request,
             worker_badge: None,
-            asking_tool_permission_context: None,
             agent_id: None,
             abort_controller: AbortController::default(),
-            app_store: AppStoreRef::default(),
+            app_store: None,
         }
     }
 
     pub fn with_asking_tool_use_context(mut self, context: &ToolUseContext) -> Self {
         self.agent_id = context.agent_id.clone();
         self.abort_controller = context.abort_controller.clone();
-        self.app_store = context.app_store.clone();
+        self.app_store = Some(context.app_store.clone());
         self
     }
 
@@ -720,14 +738,6 @@ impl InteractivePermissionAsk {
         worker_badge: Option<crate::types::permissions::PermissionWorkerBadge>,
     ) -> Self {
         self.worker_badge = worker_badge;
-        self
-    }
-
-    pub fn with_asking_tool_permission_context(
-        mut self,
-        context: Option<ToolPermissionContext>,
-    ) -> Self {
-        self.asking_tool_permission_context = context;
         self
     }
 }
@@ -1534,9 +1544,6 @@ pub struct ToolUseContext {
     pub skip_cache_write: bool,
     /// Maps to CC `QueryParams.maxOutputTokensOverride` for fork consumers.
     pub max_output_tokens_override: Option<u32>,
-    /// Maps to `getAppState().toolPermissionContext` / permission-related
-    /// fields consumed by official `useCanUseTool`.
-    pub tool_permission_context: ToolPermissionContext,
     /// Maps to official `ToolUseContext.messages`, updated by `query.ts` after
     /// compact/collapse and before `runTools(...)`.
     pub messages: Vec<Message>,
@@ -1687,9 +1694,19 @@ impl Default for ToolUseContext {
 }
 
 impl ToolUseContext {
+    /// A context over a store of its own whose state holds
+    /// `tool_permission_context` and is otherwise the default — what a caller
+    /// with no session store to attach starts from. The permission context is
+    /// state: it is read back through [`Self::get_app_state`].
     pub fn with_permission_context(tool_permission_context: ToolPermissionContext) -> Self {
+        let tools = crate::tools::get_tools(&tool_permission_context);
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.set_tool_permission_context(tool_permission_context);
         Self {
-            app_store: AppStoreRef::default(),
+            app_store: AppStoreRef {
+                store: crate::state::store::AppStore::new(state, None),
+                ..AppStoreRef::default()
+            },
             abort_controller: AbortController::default(),
             tool_progress_sink: ToolProgressSink::default(),
             add_notification: AddNotification::default(),
@@ -1718,7 +1735,7 @@ impl ToolUseContext {
             append_system_prompt: None,
             query_source_override: None,
             refresh_tools: RefreshToolsCallback::default(),
-            tools: crate::tools::get_tools(&tool_permission_context),
+            tools,
             main_loop_model: None,
             thinking_config: None,
             fast_mode: None,
@@ -1731,7 +1748,6 @@ impl ToolUseContext {
             preserve_tool_use_results: false,
             structured_output: None,
             query_tracking: None,
-            tool_permission_context,
             messages: Vec::new(),
             in_progress_tool_use_ids: HashSet::new(),
             set_in_progress_tool_use_ids: SetInProgressToolUseIds::default(),
@@ -1758,11 +1774,10 @@ impl ToolUseContext {
         }
     }
 
-    /// Attach the live AppStore (CC getAppState/setAppState) and hydrate
-    /// permission/mcp snapshots from it.
+    /// Attach the live AppStore (CC getAppState/setAppState) and hydrate the
+    /// mcp snapshot from it.
     pub fn with_app_store(mut self, store: crate::state::store::AppStore) -> Self {
         let snap = store.get();
-        self.tool_permission_context = (*snap.tool_permission_context).clone();
         self.mcp_state = (*snap.mcp).clone();
         self.channel_permission_callbacks = snap.channel_permission_callbacks.clone();
         self.verbose = snap.verbose;
@@ -1783,19 +1798,23 @@ impl ToolUseContext {
         self
     }
 
-    /// Attach store handles without overwriting local permission/mcp snapshots
-    /// already prepared for a subagent.
-    pub fn with_app_store_handles(mut self, handles: AppStoreRef) -> Self {
-        self.app_store = handles;
-        self
-    }
-
     /// Maps to: CC `ToolUseContext.getAppState()`.
     ///
     /// When `app_store.avoid_permission_prompts_overlay` is set, returns a
     /// cloned view with `shouldAvoidPermissionPrompts` forced on (no store write).
-    pub fn get_app_state(&self) -> Option<std::sync::Arc<crate::state::app_state_store::AppState>> {
+    pub fn get_app_state(&self) -> std::sync::Arc<crate::state::app_state_store::AppState> {
         self.app_store.get_app_state()
+    }
+
+    /// [`Self::get_app_state`], but only when a session's store is attached.
+    ///
+    /// Transitional, for the state this context still carries a copy of: a
+    /// reader takes the session's value when there is one and the context's
+    /// own copy otherwise. See [`AppStoreRef::attached`].
+    pub fn session_app_state(
+        &self,
+    ) -> Option<std::sync::Arc<crate::state::app_state_store::AppState>> {
+        self.app_store.attached.then(|| self.get_app_state())
     }
 
     /// Maps to: CC wrapping `getAppState` on a context copy —
@@ -1820,10 +1839,9 @@ impl ToolUseContext {
     ) {
         let previous = self.app_store.clone();
         self.app_store.get_state_override = GetAppStateCallback::new(move || {
-            let state = previous.get_app_state()?;
-            let mut projected = (*state).clone();
+            let mut projected = (*previous.get_app_state()).clone();
             project(&mut projected);
-            Some(std::sync::Arc::new(projected))
+            std::sync::Arc::new(projected)
         });
     }
 
@@ -1850,9 +1868,7 @@ impl ToolUseContext {
         if !self.app_store.writable {
             return;
         }
-        if let Some(store) = &self.app_store.store {
-            store.set_state(updater);
-        }
+        self.app_store.store.set_state(updater);
     }
 
     /// Maps to: CC `ToolUseContext.setAppStateForTasks`.
@@ -1863,16 +1879,13 @@ impl ToolUseContext {
         &self,
         f: impl FnOnce(&mut crate::state::app_state_store::AppState),
     ) {
-        let store = self
-            .app_store
+        // B2/B3: same deal as `set_app_state` — always-Replace until the
+        // per-caller Same audit at the flip.
+        self.app_store
             .tasks_store
             .as_ref()
-            .or(self.app_store.store.as_ref());
-        if let Some(store) = store {
-            // B2/B3: same deal as `set_app_state` — always-Replace until the
-            // per-caller Same audit at the flip.
-            store.replace_with(f);
-        }
+            .unwrap_or(&self.app_store.store)
+            .replace_with(f);
     }
 
     /// The context half of CC `persistPermissions`
@@ -1890,51 +1903,14 @@ impl ToolUseContext {
     /// (`permission_context::apply_permission_updates_to_store`) and does not
     /// reproduce that. Like the REPL's setter, the write is not behind
     /// `writable`.
-    ///
-    /// A context with no store handle has only its own copy, so the updates
-    /// are applied there.
     pub fn apply_permission_updates(
-        &mut self,
+        &self,
         updates: &[crate::types::permissions::PermissionUpdate],
     ) {
-        if updates.is_empty() {
-            return;
-        }
-        let Some(store) = &self.app_store.store else {
-            self.tool_permission_context =
-                crate::utils::permissions::permission_update::apply_permission_updates(
-                    &self.tool_permission_context,
-                    updates,
-                );
-            return;
-        };
         crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
-            store, updates,
+            &self.app_store.store,
+            updates,
         );
-        self.sync_permission_context_from_app_state();
-    }
-
-    /// Bring the context's permission copy up to the live
-    /// `getAppState().toolPermissionContext`, which is what CC reads at every
-    /// use (`utils/permissions/permissions.ts:1167-1171`). Returns `false`
-    /// when the context has no store handle, leaving the copy as it is: there
-    /// the copy is the only state.
-    ///
-    /// The copy never flows the other way. Whoever changes the permission
-    /// context writes the store (`set_app_state`, [`Self::apply_permission_updates`],
-    /// the REPL's setter); this is how a context that was cloned earlier sees
-    /// that write.
-    pub fn sync_permission_context_from_app_state(&mut self) -> bool {
-        if self.app_store.store.is_none() {
-            return false;
-        }
-        match self.get_app_state() {
-            Some(state) => {
-                self.tool_permission_context = (*state.tool_permission_context).clone();
-                true
-            }
-            None => false,
-        }
     }
 
     /// Maps to CC reading/writing `ToolUseContext.options` as one object in
@@ -2791,6 +2767,51 @@ fn output_variant_name(output: &ToolOutput) -> &'static str {
     }
 }
 
+/// Test support: a context's permission state, editable in place. The edit
+/// lands in the context's store when the guard goes out of scope.
+#[cfg(test)]
+pub(crate) struct ToolPermissionContextEdit<'a> {
+    store: &'a crate::state::store::AppStore,
+    value: ToolPermissionContext,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for ToolPermissionContextEdit<'_> {
+    type Target = ToolPermissionContext;
+
+    fn deref(&self) -> &ToolPermissionContext {
+        &self.value
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for ToolPermissionContextEdit<'_> {
+    fn deref_mut(&mut self) -> &mut ToolPermissionContext {
+        &mut self.value
+    }
+}
+
+#[cfg(test)]
+impl Drop for ToolPermissionContextEdit<'_> {
+    fn drop(&mut self) {
+        let value = std::mem::take(&mut self.value);
+        self.store
+            .replace_with(|state| state.set_tool_permission_context(value));
+    }
+}
+
+#[cfg(test)]
+impl ToolUseContext {
+    /// Test support: set up this context's permission state field by field,
+    /// e.g. `context.tool_permission_context_mut().mode = PermissionMode::Plan`.
+    pub(crate) fn tool_permission_context_mut(&self) -> ToolPermissionContextEdit<'_> {
+        ToolPermissionContextEdit {
+            store: &self.app_store.store,
+            value: (*self.app_store.store.get().tool_permission_context).clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2951,7 +2972,7 @@ mod tests {
 
         assert_eq!(context.messages, messages);
         assert!(crate::utils::permissions::permission_mode::is_default_mode(
-            context.tool_permission_context.mode
+            context.get_app_state().tool_permission_context.mode
         ));
         assert!(context.tools.iter().any(|tool| tool.name == "Bash"));
     }
@@ -2989,7 +3010,7 @@ mod tests {
             vec!["git".to_string()]
         );
         assert!(crate::utils::permissions::permission_mode::is_default_mode(
-            context.tool_permission_context.mode
+            context.get_app_state().tool_permission_context.mode
         ));
         assert!(context.terminal_notification_requests.is_empty());
         assert!(context.terminal_notification_service_plans.is_empty());
@@ -3352,12 +3373,12 @@ mod tests {
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
             .with_app_store(store.clone());
 
-        assert_eq!(context.get_app_state().map(|s| s.verbose), Some(false));
+        assert!(!context.get_app_state().verbose);
         context.set_app_state(|state| {
             state.verbose = true;
         });
         assert_eq!(store.get().verbose, true);
-        assert_eq!(context.get_app_state().map(|s| s.verbose), Some(true));
+        assert!(context.get_app_state().verbose);
 
         context.set_app_state_for_tasks(|state| {
             state.foregrounded_task_id = Some("task-1".into());
@@ -3425,8 +3446,7 @@ mod tests {
 
     /// CC `PermissionContext.ts:142-145`, run where another thread can write
     /// the same context: the updates land on what the store holds when they
-    /// are applied, not on what this context read when it was cloned, and the
-    /// context then reads the result back.
+    /// are applied, and the context reads the result back.
     #[test]
     fn apply_permission_updates_lands_on_the_stores_current_value() {
         use crate::types::permissions::PermissionMode;
@@ -3435,14 +3455,13 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let mut context = ToolUseContext::default().with_app_store(store.clone());
-        // Someone else changes the mode after this context took its copy.
+        let context = ToolUseContext::default().with_app_store(store.clone());
+        // Someone else changes the mode after this context was built.
         store.replace_with(|state| {
             let mut permission = (*state.tool_permission_context).clone();
             permission.mode = PermissionMode::AcceptEdits;
             state.set_tool_permission_context(permission);
         });
-        assert_eq!(context.tool_permission_context.mode, PermissionMode::Default);
 
         context.apply_permission_updates(&[session_allow_rule("Bash")]);
 
@@ -3454,7 +3473,7 @@ mod tests {
                 "Bash", None
             )]
         );
-        assert_eq!(context.tool_permission_context, stored);
+        assert_eq!(*context.get_app_state().tool_permission_context, stored);
 
         // No updates is no write (`PermissionContext.ts:140`).
         let revision = store.revision();
@@ -3462,23 +3481,37 @@ mod tests {
         assert_eq!(store.revision(), revision);
     }
 
-    /// A context with no store handle has only its copy: the updates go
-    /// there, and there is nothing to read back.
+    /// CC's `ToolUseContext` always has a `getAppState` (`Tool.ts:182`). A
+    /// context nobody attached to a session's store has a store of its own:
+    /// what it was built with is its state, writes land there, and a clone of
+    /// the context — CC's `{ ...toolUseContext }` — shares it.
     #[test]
-    fn a_context_without_a_store_keeps_permission_state_on_its_copy() {
-        let mut context = ToolUseContext::default();
-        assert!(!context.sync_permission_context_from_app_state());
+    fn a_context_nobody_attached_to_a_session_owns_its_state() {
+        use crate::types::permissions::PermissionMode;
 
-        context.apply_permission_updates(&[session_allow_rule("Bash")]);
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext {
+            mode: PermissionMode::Plan,
+            ..Default::default()
+        });
+        assert_eq!(
+            context.get_app_state().tool_permission_context.mode,
+            PermissionMode::Plan
+        );
+
+        let copy = context.clone();
+        copy.apply_permission_updates(&[session_allow_rule("Bash")]);
 
         assert_eq!(
-            session_allow_rules(&context.tool_permission_context),
+            session_allow_rules(&context.get_app_state().tool_permission_context),
             vec![crate::types::permissions::PermissionRuleValue::new(
                 "Bash", None
             )]
         );
-        assert!(!context.sync_permission_context_from_app_state());
-        assert_eq!(session_allow_rules(&context.tool_permission_context).len(), 1);
+        // Another context's state is another store.
+        assert!(
+            session_allow_rules(&ToolUseContext::default().get_app_state().tool_permission_context)
+                .is_empty()
+        );
     }
 
     /// CC `SkillTool.ts:779-799`, `:824-836`: each wrapper calls the
@@ -3515,7 +3548,7 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
         };
-        let read = context.get_app_state().unwrap();
+        let read = context.get_app_state();
         assert_eq!(
             command_rules(&read),
             vec![PermissionRuleValue::new("Write", None)]
@@ -3535,15 +3568,11 @@ mod tests {
             permission.mode = PermissionMode::Plan;
             state.set_tool_permission_context(permission);
         });
-        let read = context.get_app_state().unwrap();
+        let read = context.get_app_state();
         assert_eq!(read.tool_permission_context.mode, PermissionMode::Plan);
         assert_eq!(
             command_rules(&read),
             vec![PermissionRuleValue::new("Write", None)]
         );
-
-        // The copy follows the wrapped read, not the bare store.
-        assert!(context.sync_permission_context_from_app_state());
-        assert_eq!(context.tool_permission_context, *read.tool_permission_context);
     }
 }

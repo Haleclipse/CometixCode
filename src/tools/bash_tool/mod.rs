@@ -523,7 +523,7 @@ async fn apply_simulated_sed_edit(
         Err(error) => return Err(format!("Error running command: {error}")),
     };
 
-    if let (Some(parent), Some(store)) = (parent_message, context.app_store.store.as_ref()) {
+    if let (Some(parent), Some(store)) = (parent_message, context.app_store.session_store()) {
         if crate::utils::file_history::file_history_enabled() {
             crate::utils::file_history::file_history_track_edit(
                 store,
@@ -585,7 +585,7 @@ fn task_store(context: &crate::tool::ToolUseContext) -> Option<crate::state::sto
         .app_store
         .tasks_store
         .clone()
-        .or_else(|| context.app_store.store.clone())
+        .or_else(|| context.app_store.session_store().cloned())
 }
 
 enum BackgroundStart {
@@ -1003,12 +1003,9 @@ pub(crate) fn bash_output(
     // context, before `preSpawnError` is thrown.
     let mut cwd_was_reset = false;
     if context.agent_id.is_none() {
-        let app_state = context.get_app_state();
-        let tool_permission_context = app_state
-            .as_ref()
-            .map(|state| state.tool_permission_context.as_ref())
-            .unwrap_or(&context.tool_permission_context);
-        cwd_was_reset = utils::reset_cwd_if_outside_project(tool_permission_context)?;
+        cwd_was_reset = utils::reset_cwd_if_outside_project(
+            &context.get_app_state().tool_permission_context,
+        )?;
     }
     if let Some(error) = result.pre_spawn_error.as_deref() {
         return Err(error.to_string());
@@ -1212,7 +1209,7 @@ impl crate::tool::ToolCall for BashTool {
             args.get("dangerouslyDisableSandbox")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
-            &context.tool_permission_context,
+            &context.get_app_state().tool_permission_context,
             &crate::utils::cwd::get_cwd(),
         )
     }
@@ -1647,8 +1644,8 @@ mod tests {
             crate::utils::permissions::permission_result::PermissionResult::Ask { .. }
         ));
 
-        let mut denied = crate::tool::ToolUseContext::default();
-        denied.tool_permission_context.always_deny_rules.insert(
+        let denied = crate::tool::ToolUseContext::default();
+        denied.tool_permission_context_mut().always_deny_rules.insert(
             PermissionRuleSource::Session,
             vec![PermissionRuleValue::new("Bash", Some("eval:*".to_string()))],
         );
@@ -1696,15 +1693,15 @@ mod tests {
         )
         .unwrap();
 
-        let mut context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context.always_deny_rules.insert(
+        let context = crate::tool::ToolUseContext::default();
+        context.tool_permission_context_mut().always_deny_rules.insert(
             PermissionRuleSource::Session,
             vec![PermissionRuleValue::new(
                 "Bash",
                 Some("git push:*".to_string()),
             )],
         );
-        context.tool_permission_context.always_ask_rules.insert(
+        context.tool_permission_context_mut().always_ask_rules.insert(
             PermissionRuleSource::Session,
             vec![PermissionRuleValue::new("Bash", Some("rm:*".to_string()))],
         );
@@ -2716,10 +2713,10 @@ mod tests {
         let worktree = scratch.root.join(".claude/worktrees/agent");
         std::fs::create_dir_all(&worktree).unwrap();
         let rule = PermissionRuleValue::new("Read", Some("config/secrets/**".to_string()));
-        let mut context =
+        let context =
             crate::tool::ToolUseContext::default().with_agent_id(Some("agent-bash".to_string()));
         context
-            .tool_permission_context
+            .tool_permission_context_mut()
             .always_deny_rules
             .insert(PermissionRuleSource::Session, vec![rule.clone()]);
 

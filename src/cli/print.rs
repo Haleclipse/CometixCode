@@ -1812,7 +1812,7 @@ async fn handle_control_request(
                     .app_store
                     .tasks_store
                     .clone()
-                    .or_else(|| context.app_store.store.clone())
+                    .or_else(|| context.app_store.session_store().cloned())
             });
             match crate::tasks::stop_task::stop_task(task_id, app_store.as_ref()).await {
                 Ok(_) => control_success(

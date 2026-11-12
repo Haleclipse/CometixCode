@@ -746,7 +746,7 @@ pub(crate) async fn generate_file_attachment(
     // CC `getCwd()` for the deny check (`filesystem.ts:993`) and the
     // `relative(getCwd(), filename)` display paths (`attachments.ts:3011` et al).
     let cwd = crate::utils::cwd::get_cwd();
-    if is_file_read_denied(filename, &tool_use_context.tool_permission_context, &cwd) {
+    if is_file_read_denied(filename, &tool_use_context.get_app_state().tool_permission_context, &cwd) {
         return None;
     }
     let path = std::path::Path::new(filename);
@@ -1044,13 +1044,16 @@ async fn process_at_mentioned_files(
     // CC `attachments.ts:1906` `expandPath(filename)` and `:1937`
     // `relative(getCwd(), ...)`.
     let cwd = crate::utils::cwd::get_cwd();
+    // CC `:1901` `const appState = toolUseContext.getAppState()` — one read
+    // for every mentioned file.
+    let app_state = context.get_app_state();
     let mut attachments = Vec::new();
     for mention in extract_at_mentioned_files(input) {
         let parsed = parse_at_mentioned_file_lines(&mention);
         let path = crate::utils::path::expand_path(&parsed.filename, Some(&cwd))
             .unwrap_or_else(|_| cwd.join(&parsed.filename));
         let path_text = path.display().to_string();
-        if is_file_read_denied(&path_text, &context.tool_permission_context, &cwd) {
+        if is_file_read_denied(&path_text, &app_state.tool_permission_context, &cwd) {
             continue;
         }
         let display_path = attachment_display_path(&path, &cwd);
@@ -1419,10 +1422,7 @@ pub(crate) fn get_agent_listing_delta_attachment(
         &context.agent_definitions.active_agents,
         &mcp_servers,
     );
-    let live_permission = context
-        .get_app_state()
-        .map(|state| (*state.tool_permission_context).clone())
-        .unwrap_or_else(|| context.tool_permission_context.clone());
+    let live_permission = (*context.get_app_state().tool_permission_context).clone();
     let mut filtered = crate::utils::permissions::permissions::filter_denied_agents(
         &filtered,
         &live_permission,
@@ -1550,7 +1550,7 @@ pub(crate) async fn get_changed_files(context: &mut ToolUseContext) -> Vec<Attac
             }
             let path = crate::utils::path::expand_path(&file_path, Some(cwd)).ok()?;
             let normalized_path = path.to_string_lossy().into_owned();
-            if is_file_read_denied(&normalized_path, &context.tool_permission_context, cwd) {
+            if is_file_read_denied(&normalized_path, &context.get_app_state().tool_permission_context, cwd) {
                 return None;
             }
             let metadata = match crate::utils::fs_operations::get_fs_implementation()
@@ -1678,7 +1678,7 @@ fn get_plan_mode_attachments(
     messages: &[Message],
     tool_use_context: &ToolUseContext,
 ) -> Vec<AttachmentContinuation> {
-    if tool_use_context.tool_permission_context.mode
+    if tool_use_context.get_app_state().tool_permission_context.mode
         != crate::types::permissions::PermissionMode::Plan
     {
         return Vec::new();
@@ -1747,7 +1747,7 @@ fn get_plan_mode_exit_attachment(tool_use_context: &ToolUseContext) -> Vec<Attac
         return Vec::new();
     }
     crate::bootstrap::state::set_needs_plan_mode_exit_attachment(false);
-    if tool_use_context.tool_permission_context.mode
+    if tool_use_context.get_app_state().tool_permission_context.mode
         == crate::types::permissions::PermissionMode::Plan
     {
         return Vec::new();
@@ -2229,7 +2229,7 @@ async fn get_nested_memory_attachments(
     // appState.toolPermissionContext)` checks the working directories as they
     // are — the original cwd and the additional ones (`filesystem.ts:667-674`
     // `allWorkingDirectories`); the current cwd is not added.
-    let permission_context = tool_use_context.tool_permission_context.clone();
+    let permission_context = tool_use_context.get_app_state().tool_permission_context.clone();
     let mut attachments = Vec::new();
     let mut trigger_index = 0;
     // Each iterator step is its own source turn. Filesystem/memory processing
@@ -2419,7 +2419,7 @@ fn get_skill_listing_attachments(
     // is attached, but an attached AppState must win so list_changed updates
     // are visible to the next attachment.
     let mcp_commands = tool_use_context
-        .get_app_state()
+        .session_app_state()
         .map(|state| state.mcp.commands.clone())
         .unwrap_or_else(|| tool_use_context.mcp_state.commands.clone());
     for command in crate::commands::get_mcp_skill_commands(&mcp_commands) {
@@ -3830,8 +3830,8 @@ mod tests {
         crate::bootstrap::state::set_has_exited_plan_mode(false);
         crate::bootstrap::state::set_needs_plan_mode_exit_attachment(false);
 
-        let mut context = ToolUseContext::default();
-        context.tool_permission_context.mode = crate::types::permissions::PermissionMode::Plan;
+        let context = ToolUseContext::default();
+        context.tool_permission_context_mut().mode = crate::types::permissions::PermissionMode::Plan;
         let initial = get_plan_mode_attachments(&[], &context);
         assert_eq!(initial.len(), 1);
         let Message::Attachment(initial_payload) = &initial[0].model_message else {

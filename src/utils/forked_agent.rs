@@ -86,7 +86,7 @@ pub fn create_subagent_context(
         .app_store
         .tasks_store
         .clone()
-        .or_else(|| parent.app_store.store.clone());
+        .or_else(|| parent.app_store.session_store().cloned());
     let has_get_app_state_override = get_app_state.is_some();
     let avoid_prompts = avoid_permission_prompts_overlay
         .unwrap_or(!has_get_app_state_override && !share_abort_controller);
@@ -130,21 +130,6 @@ pub fn create_subagent_context(
     child.abort_controller = abort_controller;
     child.app_store.writable = share_set_app_state;
     child.app_store.avoid_permission_prompts_overlay = avoid_prompts;
-    // Same CC line (`forkedAgent.ts:362-374`), on the context's permission
-    // copy. The copy is brought up to the wrapped read wherever a store is
-    // attached (`ToolUseContext::sync_permission_context_from_app_state`); a
-    // parent with no store has only the copy, and that is what this covers.
-    // CC only ever raises the flag (`if (state...shouldAvoidPermissionPrompts)
-    // return state`), never clears it, so this is `|=`.
-    //
-    // Assigned on the child's copy only: CC's wrapper is a read-side
-    // projection over the parent's state (`return { ...state, ... }`) which the
-    // parent must never observe.
-    if avoid_prompts {
-        child
-            .tool_permission_context
-            .should_avoid_permission_prompts = true;
-    }
     child.app_store.tasks_store = root_store;
     if let Some(get_app_state) = get_app_state {
         child.app_store.get_state_override = get_app_state;
@@ -256,19 +241,12 @@ pub fn create_get_app_state_with_allowed_tools(
 ) -> crate::tool::GetAppStateCallback {
     use crate::types::permissions::PermissionRuleSource;
 
-    let parent = parent.clone();
+    let parent = parent.app_store.clone();
     let rules = parsed_allowed_tool_rules(allowed_tools);
     crate::tool::GetAppStateCallback::new(move || {
-        let state = parent.get_app_state().unwrap_or_else(|| {
-            // Rust headless/test contexts may carry only the local snapshot;
-            // project it through the canonical getAppState boundary too.
-            let mut state = crate::state::app_state_store::AppState::default();
-            state.tool_permission_context =
-                std::sync::Arc::new(parent.tool_permission_context.clone());
-            std::sync::Arc::new(state)
-        });
+        let state = parent.get_app_state();
         if rules.is_empty() {
-            return Some(state);
+            return state;
         }
         let mut projected = (*state).clone();
         let mut permission = (*projected.tool_permission_context).clone();
@@ -282,7 +260,7 @@ pub fn create_get_app_state_with_allowed_tools(
             }
         }
         projected.tool_permission_context = std::sync::Arc::new(permission);
-        Some(std::sync::Arc::new(projected))
+        std::sync::Arc::new(projected)
     })
 }
 
@@ -785,7 +763,7 @@ mod tests {
             "setAppStateForTasks must still reach root"
         );
 
-        let viewed = child.get_app_state().expect("store attached");
+        let viewed = child.get_app_state();
         assert!(
             viewed
                 .tool_permission_context
@@ -810,7 +788,7 @@ mod tests {
         // through an Agent call it makes.
         assert!(
             child
-                .tool_permission_context
+                .get_app_state().tool_permission_context
                 .should_avoid_permission_prompts
         );
     }
@@ -831,7 +809,7 @@ mod tests {
 
         assert!(
             !child
-                .tool_permission_context
+                .get_app_state().tool_permission_context
                 .should_avoid_permission_prompts
         );
     }
@@ -1094,7 +1072,7 @@ mod tests {
                 agent_type: Some("reviewer".into()),
                 messages: Some(override_messages.clone()),
                 get_app_state: Some(crate::tool::GetAppStateCallback::new(move || {
-                    Some(std::sync::Arc::clone(&projected_for_callback))
+                    std::sync::Arc::clone(&projected_for_callback)
                 })),
                 share_set_response_length: true,
                 require_can_use_tool: Some(true),
@@ -1110,7 +1088,7 @@ mod tests {
         assert!(child.require_can_use_tool);
         assert!(!child.app_store.avoid_permission_prompts_overlay);
         assert!(std::sync::Arc::ptr_eq(
-            &child.get_app_state().expect("custom state"),
+            &child.get_app_state(),
             &projected_state
         ));
         assert!(
@@ -1151,8 +1129,7 @@ mod tests {
                 &parent,
                 &["Read".to_string()],
             ))
-            .get_app_state()
-            .expect("projected app state");
+            .get_app_state();
         assert!(
             projected
                 .tool_permission_context

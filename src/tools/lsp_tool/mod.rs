@@ -404,7 +404,7 @@ impl crate::tool::ToolCall for LspTool {
         crate::utils::permissions::filesystem::check_read_permission_for_tool(
             &file_path,
             args,
-            &context.tool_permission_context,
+            &context.get_app_state().tool_permission_context,
             &cwd,
         )
     }

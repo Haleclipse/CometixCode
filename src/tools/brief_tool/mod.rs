@@ -184,9 +184,7 @@ async fn resolve_attachments(
     // does, at init). `CLAUDE_CODE_BRIEF_UPLOAD` lets a host that runs the CLI
     // as a subprocess opt in — e.g. the cowork desktop bridge, which already
     // passes `CLAUDE_CODE_OAUTH_TOKEN` for auth (attachments.ts:93-95).
-    let should_upload = context
-        .get_app_state()
-        .is_some_and(|state| state.repl_bridge_enabled)
+    let should_upload = context.get_app_state().repl_bridge_enabled
         || crate::utils::env_utils::is_env_truthy(
             crate::utils::process_env::var("CLAUDE_CODE_BRIEF_UPLOAD").as_deref(),
         );

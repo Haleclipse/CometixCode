@@ -267,15 +267,22 @@ impl HandlePromptSubmit {
     /// completion through `processUserInput.ts:174-262`. Native callback
     /// continuation retains the original full context and never redispatches
     /// the slash command or duplicates the canonical hook tail.
+    ///
+    /// `permission_mode` is the one read when the command was dispatched: CC
+    /// takes `const appState = context.getAppState()` at
+    /// `processUserInput.ts:151`, ahead of the await on the command's dialog,
+    /// and hands `appState.toolPermissionContext.mode` to the hooks at `:184`.
+    /// A mode the user picked while the dialog was up is not what they get.
     pub(crate) async fn complete_local_command_deferred_query(
         &self,
         input: String,
         processed: ProcessUserInputBaseResult,
         context: crate::tool::ToolUseContext,
+        permission_mode: crate::types::permissions::PermissionMode,
         hook_session_id: &str,
     ) -> HandlePromptSubmitResult {
         let mode = crate::utils::permissions::permission_mode::permission_mode_internal_name(
-            context.tool_permission_context.mode,
+            permission_mode,
         );
         let processed = super::process_user_input::continue_processed_user_input(
             processed,
@@ -498,19 +505,9 @@ impl HandlePromptSubmit {
         input: String,
         turn_id: String,
         processed: ProcessUserInputBaseResult,
-        mut tool_use_context: crate::tool::ToolUseContext,
+        tool_use_context: crate::tool::ToolUseContext,
     ) -> HandlePromptSubmitResult {
         let token_budget = parse_token_budget(&input);
-        if let Some(SlashCommandAction::ApplyPlanMode { next_context }) =
-            processed.local_action.as_ref()
-        {
-            // `/plan` wrote the store itself (`commands/plan/plan.rs#call`);
-            // the context this query starts on reads that back. A context
-            // with no store handle has only its copy, so it takes the value.
-            if !tool_use_context.sync_permission_context_from_app_state() {
-                tool_use_context.tool_permission_context = next_context.clone();
-            }
-        }
         let query_params = processed.should_query.then(|| QueryParams {
             turn_id,
             input,
@@ -657,6 +654,8 @@ mod tests {
         opening_permission.mode = crate::types::permissions::PermissionMode::Auto;
         store.set_tool_permission_context(opening_permission);
         context = context.with_app_store(store.clone());
+        // What `processUserInput.ts:151` reads at dispatch.
+        let dispatched_mode = context.get_app_state().tool_permission_context.mode;
         // Live state changes while the dialog is mounted; the hook must still
         // receive the source's captured appState permission mode.
         let mut live_permission = store.tool_permission_context();
@@ -671,6 +670,7 @@ mod tests {
                 "/allowed-tools".into(),
                 processed.clone(),
                 context.clone(),
+                dispatched_mode,
                 session,
             )
             .await;
@@ -691,6 +691,7 @@ mod tests {
                 "/allowed-tools".into(),
                 processed,
                 context,
+                dispatched_mode,
                 session,
             )
             .await;
@@ -876,7 +877,11 @@ mod tests {
             result
                 .query_params
                 .as_ref()
-                .map(|params| params.tool_use_context.tool_permission_context.clone()),
+                .map(|params| (*params
+                    .tool_use_context
+                    .get_app_state()
+                    .tool_permission_context)
+                    .clone()),
             Some(permission_context)
         );
         assert!(result.pending.is_empty());
@@ -917,7 +922,7 @@ mod tests {
         assert!(
             params
                 .tool_use_context
-                .tool_permission_context
+                .get_app_state().tool_permission_context
                 .always_allow_rules
                 .get(&crate::types::permissions::PermissionRuleSource::Command)
                 .is_none()
@@ -1010,7 +1015,7 @@ mod tests {
                 .as_ref()
                 .expect("plan query")
                 .tool_use_context
-                .tool_permission_context
+                .get_app_state().tool_permission_context
                 .mode,
             crate::types::permissions::PermissionMode::Plan
         );

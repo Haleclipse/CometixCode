@@ -371,7 +371,9 @@ pub struct CanUseToolParams<'a> {
     /// Exact invocation context passed by production orchestration. UI-only
     /// permission helpers may omit it and use the process-cwd fallback.
     pub(super) tool_use_context: Option<&'a crate::tool::ToolUseContext>,
-    pub(super) context: &'a ToolPermissionContext,
+    /// `getAppState().toolPermissionContext` as the context read it when
+    /// these params were built.
+    pub(super) context: std::sync::Arc<ToolPermissionContext>,
     pub assistant_message: Option<&'a AssistantMessage>,
     pub tool_use_id: &'a str,
     /// Maps to CC `useCanUseTool.tsx` `forceDecision` — a nested caller can
@@ -410,12 +412,12 @@ impl<'a> CanUseToolParams<'a> {
             tool,
             tool_use,
             tool_use_context: Some(context),
-            context: &context.tool_permission_context,
+            context: context.get_app_state().tool_permission_context.clone(),
             assistant_message,
             tool_use_id,
             force_decision,
             messages: &context.messages,
-            app_store: context.app_store.store.as_ref(),
+            app_store: context.app_store.session_store(),
             local_denial_tracking: context.local_denial_tracking.clone(),
             abort_signal: Some(context.abort_controller.signal()),
         }
@@ -432,16 +434,8 @@ pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
         params.tool_use_context.filter(|context| {
             !context
                 .get_app_state()
-                .map(|state| {
-                    state
-                        .tool_permission_context
-                        .should_avoid_permission_prompts
-                })
-                .unwrap_or(
-                    context
-                        .tool_permission_context
-                        .should_avoid_permission_prompts,
-                )
+                .tool_permission_context
+                .should_avoid_permission_prompts
         })
     };
     // Maps to: CC useCanUseTool.tsx:81,330-346 and PermissionContext.ts:148-176.
@@ -469,7 +463,7 @@ pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
             },
             tool_name,
             params.tool_use,
-            params.context,
+            &params.context,
         )
     };
     if let Some(context) =
@@ -478,14 +472,14 @@ pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
         return cancel(context);
     }
     let result = if let Some(decision) = params.force_decision {
-        forced_decision_to_can_use_tool_result(decision, tool_name, params.tool_use, params.context)
+        forced_decision_to_can_use_tool_result(decision, tool_name, params.tool_use, &params.context)
     } else if let Some(tool) = params.tool {
         let mut canonical_tool_use = params.tool_use.clone();
         canonical_tool_use.tool_name = tool.name.clone();
         check_can_use_tool(
             &canonical_tool_use,
             tool.mcp_info.as_ref(),
-            params.context,
+            &params.context,
             params.tool_use_context,
             params.messages,
             params.app_store,
@@ -496,7 +490,7 @@ pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
         check_can_use_tool(
             params.tool_use,
             None,
-            params.context,
+            &params.context,
             params.tool_use_context,
             params.messages,
             params.app_store,
@@ -597,7 +591,7 @@ pub async fn can_use_tool_async(params: CanUseToolParams<'_>) -> CanUseToolResul
             decision,
             tool_name,
             params.tool_use,
-            params.context,
+            &params.context,
         );
     }
     let tool_use = if let Some(tool) = params.tool {
@@ -614,7 +608,7 @@ pub async fn can_use_tool_async(params: CanUseToolParams<'_>) -> CanUseToolResul
             mcp_info: params.tool.and_then(|tool| tool.mcp_info.as_ref()),
             input_summary: &tool_use.input_summary,
             input: &tool_use.input,
-            context: params.context,
+            context: &params.context,
             messages: params.messages,
             app_store: params.app_store,
             local_denial_tracking: params.local_denial_tracking,
@@ -844,7 +838,7 @@ pub fn can_use_tool_or_queue_permission(
         CanUseToolParams {
             tool: None,
             tool_use,
-            context,
+            context: std::sync::Arc::new(context.clone()),
             tool_use_context: None,
             assistant_message: None,
             tool_use_id: &tool_use.tool_use_id,
@@ -965,7 +959,7 @@ mod tests {
             },
         );
         let mut context = crate::tool::ToolUseContext::default();
-        context.app_store.store = Some(store);
+        context = context.with_app_store(store);
         context.local_denial_tracking = Some(denials.clone());
         context.messages = vec![crate::types::message::Message::Assistant(
             crate::types::message::AssistantMessage {
@@ -979,7 +973,7 @@ mod tests {
                 usage: None,
             },
         )];
-        context.tool_permission_context.mode =
+        context.tool_permission_context_mut().mode =
             crate::types::permissions::PermissionMode::AcceptEdits;
 
         let tool_use = queued_bash();
@@ -1057,7 +1051,7 @@ mod tests {
         let result = can_use_tool(CanUseToolParams {
             tool: None,
             tool_use: &tool_use,
-            context: &ToolPermissionContext::default(),
+            context: std::sync::Arc::new(ToolPermissionContext::default()),
             tool_use_context: None,
             assistant_message: Some(&assistant_message),
             tool_use_id: &tool_use.tool_use_id,
@@ -1080,7 +1074,7 @@ mod tests {
         let result = can_use_tool(CanUseToolParams {
             tool: Some(&bash_tool),
             tool_use: &tool_use,
-            context: &ToolPermissionContext::default(),
+            context: std::sync::Arc::new(ToolPermissionContext::default()),
             tool_use_context: None,
             assistant_message: None,
             tool_use_id: &tool_use.tool_use_id,
@@ -1106,7 +1100,7 @@ mod tests {
         let result = can_use_tool(CanUseToolParams {
             tool: None,
             tool_use: &tool_use,
-            context: &context,
+            context: std::sync::Arc::new(context.clone()),
             tool_use_context: None,
             assistant_message: None,
             tool_use_id: &tool_use.tool_use_id,
@@ -1141,7 +1135,7 @@ mod tests {
         let result = can_use_tool(CanUseToolParams {
             tool: None,
             tool_use: &tool_use,
-            context: &ToolPermissionContext::default(),
+            context: std::sync::Arc::new(ToolPermissionContext::default()),
             tool_use_context: None,
             assistant_message: None,
             tool_use_id: &tool_use.tool_use_id,
@@ -1240,7 +1234,7 @@ mod tests {
         let result = can_use_tool(CanUseToolParams {
             tool: None,
             tool_use: &tool_use,
-            context: &ToolPermissionContext::default(),
+            context: std::sync::Arc::new(ToolPermissionContext::default()),
             tool_use_context: None,
             assistant_message: None,
             tool_use_id: &tool_use.tool_use_id,
@@ -1288,7 +1282,7 @@ mod tests {
         let result = can_use_tool(CanUseToolParams {
             tool: None,
             tool_use: &tool_use,
-            context: &ToolPermissionContext::default(),
+            context: std::sync::Arc::new(ToolPermissionContext::default()),
             tool_use_context: None,
             assistant_message: None,
             tool_use_id: &tool_use.tool_use_id,
@@ -1922,9 +1916,9 @@ mod tests {
             )
         );
         assert!(queue.is_empty());
-        let mut headless = context.clone();
+        let headless = context.clone();
         headless
-            .tool_permission_context
+            .tool_permission_context_mut()
             .should_avoid_permission_prompts = true;
         let result = can_use_tool(CanUseToolParams::from_tool_use_context(
             &headless,
@@ -1944,9 +1938,6 @@ mod tests {
                 .should_avoid_permission_prompts = !overlay;
             let store = crate::state::store::AppStore::new(state, None);
             let mut context = crate::tool::ToolUseContext::default().with_app_store(store);
-            context
-                .tool_permission_context
-                .should_avoid_permission_prompts = false;
             context.app_store.avoid_permission_prompts_overlay = overlay;
             context.abort_controller.abort();
             let tool_use = ToolUsePermissionRequest {

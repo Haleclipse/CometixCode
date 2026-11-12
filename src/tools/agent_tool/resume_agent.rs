@@ -58,6 +58,10 @@ pub async fn resume_agent_background(
     params: ResumeAgentBackgroundParams<'_>,
 ) -> anyhow::Result<ResumeAgentResult> {
     let _invoking_request_id = params.invoking_request_id;
+    // Maps to CC `resumeAgent.ts:56` `const appState = toolUseContext
+    // .getAppState()` — the one entry read the worker pool is assembled from
+    // (`:158-164`).
+    let app_state = params.tool_use_context.get_app_state();
     let transcript = crate::utils::session_storage::get_agent_transcript(params.agent_id)
         .ok_or_else(|| anyhow::anyhow!("No transcript found for agent ID: {}", params.agent_id))?;
     let metadata =
@@ -148,6 +152,22 @@ pub async fn resume_agent_background(
         ));
     };
 
+    // Maps to CC `resumeAgent.ts:158-164` `workerTools = isResumedFork ?
+    // toolUseContext.options.tools : assembleToolPool(workerPermissionContext,
+    // appState.mcp.tools)` — the fork arm reuses the PARENT's own tool pool so
+    // `useExactTools` can keep the request prefix byte-identical; the other
+    // assembles the worker's from the entry `appState`.
+    let worker_tools = if is_resumed_fork {
+        params.tool_use_context.tools.clone()
+    } else {
+        run_agent::assemble_worker_tools(
+            params.tool_use_context,
+            &app_state.tool_permission_context,
+            &selected_agent,
+        )
+        .await?
+    };
+
     let task = crate::tasks::local_agent_task::register_async_agent_with_store(
         crate::tasks::local_agent_task::RegisterAsyncAgentParams {
             agent_id: params.agent_id.to_string(),
@@ -164,7 +184,7 @@ pub async fn resume_agent_background(
             .app_store
             .tasks_store
             .clone()
-            .or_else(|| params.tool_use_context.app_store.store.clone()),
+            .or_else(|| params.tool_use_context.app_store.session_store().cloned()),
     );
 
     let mut background_context = params.tool_use_context.clone();
@@ -185,11 +205,6 @@ pub async fn resume_agent_background(
     let prompt_owned = params.prompt.to_string();
     let description_for_run = description.clone();
     let selected_agent_for_run = selected_agent.clone();
-    // Maps to CC `resumeAgent.ts:162-164` `workerTools = isResumedFork ?
-    // toolUseContext.options.tools : assembleToolPool(...)` — the fork arm
-    // reuses the PARENT's own tool pool so `useExactTools` can keep the
-    // request prefix byte-identical.
-    let worker_tools = is_resumed_fork.then(|| params.tool_use_context.tools.clone());
     let worktree_path_for_run = resumed_worktree_path.clone();
     let worktree_path_for_notification = resumed_worktree_path.clone();
     let agent_context = crate::utils::agent_context::subagent_resume_context(
@@ -234,15 +249,8 @@ pub async fn resume_agent_background(
                     // `runAsyncAgentLifecycle`.
                     is_async: true,
                     can_show_permission_prompts: None,
-                    // Maps to CC `resumeAgent.ts:162-164`/`:186`: the non-fork resume
-                    // passes `assembleToolPool(workerPermissionContext,
-                    // appState.mcp.tools)` where `workerPermissionContext` is the app
-                    // state's context with `mode: selectedAgent.permissionMode ??
-                    // 'acceptEdits'`. `None` selects exactly that computation inside
-                    // `run_agent` — CC only hoists it into its callers to break a
-                    // `runAgent`↔`tools.ts` import cycle Rust does not have. The
-                    // fork arm carries the PARENT's own pool (`worker_tools`).
-                    available_tools: worker_tools,
+                    // Maps to CC `resumeAgent.ts:186` `availableTools: workerTools`.
+                    available_tools: Some(worker_tools),
                     // Maps to CC `resumeAgent.ts:187-189` `forkContextMessages:
                     // undefined` — an EXPLICIT pin, not an omission: "Transcript
                     // already contains the parent context slice from the original
@@ -414,37 +422,26 @@ pub(super) fn recover_fork_parent_system_prompt(
     // Maps to CC `:121-125` `appState.agent ? appState.agentDefinitions
     // .activeAgents.find(a => a.agentType === appState.agent) : undefined`
     // (JS truthy: an empty agent type skips the lookup).
-    let main_thread_agent_definition = app_state.as_ref().and_then(|state| {
-        state
-            .agent
-            .as_deref()
-            .filter(|agent_type| !agent_type.is_empty())
-            .and_then(|agent_type| {
-                state
-                    .agent_definitions
-                    .active_agents
-                    .iter()
-                    .find(|agent| agent.agent_type == agent_type)
-                    .cloned()
-            })
-    });
+    let main_thread_agent_definition = app_state
+        .agent
+        .as_deref()
+        .filter(|agent_type| !agent_type.is_empty())
+        .and_then(|agent_type| {
+            app_state
+                .agent_definitions
+                .active_agents
+                .iter()
+                .find(|agent| agent.agent_type == agent_type)
+                .cloned()
+        });
     // Maps to CC `:126-128` `Array.from(appState.toolPermissionContext
-    // .additionalWorkingDirectories.keys())`. Without a live store (a
-    // condition CC cannot express) the context's own snapshot is the same map.
-    let additional_working_directories: Vec<String> = match app_state.as_ref() {
-        Some(state) => state
-            .tool_permission_context
-            .additional_working_directories
-            .keys()
-            .cloned()
-            .collect(),
-        None => tool_use_context
-            .tool_permission_context
-            .additional_working_directories
-            .keys()
-            .cloned()
-            .collect(),
-    };
+    // .additionalWorkingDirectories.keys())`.
+    let additional_working_directories: Vec<String> = app_state
+        .tool_permission_context
+        .additional_working_directories
+        .keys()
+        .cloned()
+        .collect();
     // Maps to CC `:129-134` — `toolUseContext.options.mainLoopModel` is
     // non-optional in CC; the Option here is the port's carrier, resolved the
     // same way `run_agent.rs#resolve_agent_model` resolves the parent model.
@@ -778,7 +775,7 @@ mod tests {
         assert!(context.rendered_system_prompt.is_none());
         context.main_loop_model = Some("claude-sonnet-4-6".to_string());
         context
-            .tool_permission_context
+            .tool_permission_context_mut()
             .additional_working_directories
             .insert(
                 "/workspace/fork-resume-extra".to_string(),

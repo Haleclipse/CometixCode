@@ -35,8 +35,9 @@ pub fn handle_interactive_permission(queue: &mut Vec<ToolUseConfirm>, request: P
 /// (`components/permissions/PermissionRequest.tsx:137-166`) — `description` and
 /// `permissionPromptStartTimeMs = Date.now()` are stamped here, `resolve`
 /// becomes the entry's `onAllow`/`onReject` (`:158-164`), and
-/// `asking_tool_permission_context` is CC's `toolUseContext: ctx.toolUseContext`
-/// (`:97`), supplied by the asker because only the asker knows it.
+/// `asking_app_store` is the `getAppState` of CC's `toolUseContext:
+/// ctx.toolUseContext` (`:97`), supplied by the asker because only the asker
+/// has it. `None` is the REPL's own row.
 ///
 /// Split out from the push so a producer that is not the component owning the
 /// queue can build the same entry and hand it over; the entry is identical
@@ -45,7 +46,7 @@ pub fn handle_interactive_permission(queue: &mut Vec<ToolUseConfirm>, request: P
 pub fn tool_use_confirm_for_request(
     mut request: PermissionRequest,
     responder: crate::types::permissions::PermissionPromptResponder,
-    asking_tool_permission_context: Option<crate::tool::ToolPermissionContext>,
+    asking_app_store: Option<crate::tool::AppStoreRef>,
 ) -> ToolUseConfirm {
     let is_in_process_teammate = crate::utils::teammate_context::get_teammate_context()
         .is_some_and(|identity| identity.is_in_process);
@@ -65,7 +66,7 @@ pub fn tool_use_confirm_for_request(
     let mut confirm = ToolUseConfirm::new(request)
         .with_permission_prompt_start_time_ms(now_ms())
         .with_responder(responder)
-        .with_asking_tool_permission_context(asking_tool_permission_context);
+        .with_asking_app_store(asking_app_store);
     // Maps to: CC's choice of BUILDER — `createInProcessCanUseTool`
     // (`inProcessRunner.ts:223-332`) rather than `handleInteractivePermission`
     // (`interactiveHandler.ts:92-232`). The condition under which CC is inside
@@ -121,10 +122,8 @@ pub fn create_repl_interactive_permission_sink(
                     // `inProcessRunner.ts:230` — the row records the context of
                     // the caller that is parked on the promise, so
                     // `recheckPermission` re-evaluates against THAT context.
-                    ask.asking_tool_permission_context,
-                )
-                // The same row field's live half: the asker's `getAppState`.
-                .with_asking_app_store(ask.app_store);
+                    ask.app_store,
+                );
                 // Maps to: CC `inProcessRunner.ts:229-232` — the in-process
                 // teammate's queue entry carries `workerBadge` so the leader
                 // dialog shows who is asking.
@@ -207,7 +206,7 @@ pub fn create_repl_interactive_permission_sink(
 ///   exact call. No decision rides on it.
 ///
 /// `ctx.toolUseContext` is the ASKER's context, and the entry carries it
-/// (`ToolUseConfirm.asking_tool_permission_context`, CC's `toolUseContext`
+/// (`ToolUseConfirm.asking_app_store`, the `getAppState` of CC's `toolUseContext`
 /// field at `PermissionRequest.tsx:142`, installed at the push by
 /// `interactiveHandler.ts:97` / `inProcessRunner.ts:230`). `None` means the
 /// asker is the REPL itself, whose context is the leader's live one.
@@ -246,9 +245,7 @@ pub fn create_repl_interactive_permission_sink(
 ///   grant made after the row was raised. The row carries the asker's
 ///   `getAppState` handles (`ToolUseConfirm::asking_app_store`,
 ///   `run_agent.rs#agent_get_app_state`), and that is what is read here — the
-///   same read the asking query itself makes for its next tool use. A row
-///   whose asker has no store to read falls back to the value recorded when
-///   it was raised (`asking_tool_permission_context`).
+///   same read the asking query itself makes for its next tool use.
 /// - Rows relayed to an out-of-process worker's leader
 ///   (`mailbox_response_target`) carry no context: the asker is in another
 ///   process. They also carry no `responder`, so they never reach the
@@ -275,20 +272,19 @@ pub async fn recheck_permission(
     let request = &entry.request;
     // CC `:206-212` passes `ctx.toolUseContext` — the ASKER's context — into
     // `hasPermissionsToUseTool`, which reads `getAppState().toolPermissionContext`
-    // off it (`permissions.ts:1167,1171,1184`). A row that recorded its asker's
-    // context is re-evaluated against that; a row with none was raised by the
-    // REPL for its own query, whose context IS the live one.
+    // off it (`permissions.ts:1167,1171,1184`). A row that carries its asker's
+    // `getAppState` is re-evaluated against what that reads now; a row with
+    // none was raised by the REPL for its own query, whose context IS the
+    // live one.
     let asking_state = entry
         .asking_app_store
-        .store
-        .is_some()
-        .then(|| entry.asking_app_store.get_app_state())
-        .flatten();
+        .as_ref()
+        .map(crate::tool::AppStoreRef::get_app_state);
     let asking_context = asking_state
         .as_ref()
-        .map(|state| state.tool_permission_context.as_ref())
-        .or(entry.asking_tool_permission_context.as_ref())
-        .unwrap_or_else(|| state.tool_permission_context.as_ref());
+        .unwrap_or(&state)
+        .tool_permission_context
+        .as_ref();
     let fresh = crate::utils::permissions::permissions::has_permissions_to_use_tool_async(
         crate::utils::permissions::permissions::HasPermissionsToUseToolParams {
             tool_use_id: &request.tool_use_id,
@@ -469,9 +465,7 @@ pub fn start_channel_permission_relay(
     let allowed_channels = crate::bootstrap::state::get_allowed_channels();
     let app_state = context.get_app_state();
     let channel_clients = channel_permissions::filter_permission_relay_clients(
-        app_state
-            .as_ref()
-            .map_or(&[][..], |state| &state.mcp.clients),
+        &app_state.mcp.clients,
         |name| {
             crate::services::mcp::channel_notification::find_channel_entry(name, &allowed_channels)
                 .is_some()
@@ -867,7 +861,12 @@ mod tests {
         let entry = tool_use_confirm_for_request(
             asking_bash_request("toolu_agent"),
             crate::types::permissions::PermissionPromptResponder::new(response_tx),
-            Some(agent_context_scoped_to_no_allow_rules()),
+            Some(
+                crate::tool::ToolUseContext::with_permission_context(
+                    agent_context_scoped_to_no_allow_rules(),
+                )
+                .app_store,
+            ),
         );
         leader.setter.push_to_queue(entry.clone());
 
@@ -914,7 +913,7 @@ mod tests {
         let entry = tool_use_confirm_for_request(
             asking_bash_request("toolu_agent_allowed"),
             crate::types::permissions::PermissionPromptResponder::new(response_tx),
-            Some(agent_context),
+            Some(crate::tool::ToolUseContext::with_permission_context(agent_context).app_store),
         );
         leader.setter.push_to_queue(entry.clone());
 
@@ -960,16 +959,13 @@ mod tests {
             ]);
             state.tool_permission_context = std::sync::Arc::new(permission);
         });
-        let raised_with = (*asker.get_app_state().unwrap().tool_permission_context).clone();
-
         let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
         let (response_tx, response_rx) = async_channel::bounded(1);
         let entry = tool_use_confirm_for_request(
             asking_bash_request("toolu_agent_live"),
             crate::types::permissions::PermissionPromptResponder::new(response_tx),
-            Some(raised_with),
-        )
-        .with_asking_app_store(asker.app_store.clone());
+            Some(asker.app_store.clone()),
+        );
         leader.setter.push_to_queue(entry.clone());
 
         assert!(

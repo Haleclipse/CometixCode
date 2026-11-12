@@ -76,7 +76,7 @@ pub fn call(context: &ToolUseContext, args: &str) -> RenameCall {
         });
     }
 
-    let Some(app_store) = context.app_store.store.as_ref() else {
+    let Some(app_store) = context.app_store.session_store() else {
         return RenameCall::Output {
             text: "Cannot rename: app state is unavailable.".to_string(),
             is_error: true,

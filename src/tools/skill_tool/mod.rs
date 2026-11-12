@@ -138,12 +138,9 @@ impl SkillContextModifier {
     /// override out of the global store so background agents and UI
     /// subscribers never see it").
     ///
-    /// The context still carries `tool_permission_context` and `effort_value`
-    /// as fields its readers use, so each is brought up to what the wrapped
-    /// read now returns. A context with no store handle has no read to wrap;
-    /// there those fields are the only state and take the change directly.
+    /// The context still carries `effort_value` as a field the request reads,
+    /// so that is set as well.
     pub fn modify_context(&self, context: &mut crate::tool::ToolUseContext) {
-        let has_store = context.app_store.store.is_some();
         // `if (allowedTools.length > 0)` — union into `alwaysAllowRules.command`.
         // CC dedupes with `new Set([...existing, ...allowedTools])` over rule
         // STRINGS; this port stores parsed `PermissionRuleValue`s, so the same
@@ -158,28 +155,19 @@ impl SkillContextModifier {
                     )
                 })
                 .collect::<Vec<_>>();
-            let union_into_command_rules =
-                move |permission: &mut crate::tool::ToolPermissionContext| {
-                    let entry = permission
-                        .always_allow_rules
-                        .entry(crate::types::permissions::PermissionRuleSource::Command)
-                        .or_default();
-                    for rule in &rules {
-                        if !entry.contains(rule) {
-                            entry.push(rule.clone());
-                        }
+            context.wrap_get_app_state(move |state| {
+                let mut permission = (*state.tool_permission_context).clone();
+                let entry = permission
+                    .always_allow_rules
+                    .entry(crate::types::permissions::PermissionRuleSource::Command)
+                    .or_default();
+                for rule in &rules {
+                    if !entry.contains(rule) {
+                        entry.push(rule.clone());
                     }
-                };
-            if has_store {
-                context.wrap_get_app_state(move |state| {
-                    let mut permission = (*state.tool_permission_context).clone();
-                    union_into_command_rules(&mut permission);
-                    state.tool_permission_context = std::sync::Arc::new(permission);
-                });
-                context.sync_permission_context_from_app_state();
-            } else {
-                union_into_command_rules(&mut context.tool_permission_context);
-            }
+                }
+                state.tool_permission_context = std::sync::Arc::new(permission);
+            });
         }
 
         // `if (model)` — JS truthiness, so an empty `model:` is falsy and does
@@ -196,12 +184,10 @@ impl SkillContextModifier {
 
         // `if (effort !== undefined)` — presence, not truthiness.
         if let Some(effort) = self.effort.clone() {
-            if has_store {
-                let reported = effort.clone();
-                context.wrap_get_app_state(move |state| {
-                    state.effort_value = Some(reported.clone());
-                });
-            }
+            let reported = effort.clone();
+            context.wrap_get_app_state(move |state| {
+                state.effort_value = Some(reported.clone());
+            });
             context.effort_value = Some(effort);
         }
     }
@@ -289,7 +275,7 @@ fn skill_has_only_safe_properties(command: &crate::commands::Command) -> bool {
 /// project the session started in, inside a worktree or an agent's cwd too.
 fn get_all_commands(context: &crate::tool::ToolUseContext) -> Vec<crate::commands::Command> {
     let mut commands = crate::commands::get_commands(&crate::bootstrap::state::get_project_root());
-    let state = context.get_app_state();
+    let state = context.session_app_state();
     let mcp_commands = state
         .as_ref()
         .map_or(&context.mcp_state.commands, |state| &state.mcp.commands);
@@ -345,17 +331,9 @@ async fn execute_forked_skill(
     let agent_definition = forked_skill_agent_definition(command, &prepared.base_agent);
     // Maps to: CC `tools/SkillTool/SkillTool.ts` passing `{ ...context, getAppState:
     // modifiedGetAppState }` into `runAgent`.
-    let mut forked_context = context
+    let forked_context = context
         .clone()
         .with_get_app_state_override(prepared.modified_get_app_state.clone());
-    if let Some(permission_context) = forked_context
-        .get_app_state()
-        .map(|state| (*state.tool_permission_context).clone())
-    {
-        // Rust runAgent reads its local permission carrier before constructing
-        // the subagent context, so hydrate it from the canonical projection.
-        forked_context.tool_permission_context = permission_context;
-    }
 
     let agent_id = run_agent::create_agent_id(None);
     crate::bootstrap::state::add_invoked_skill(
@@ -535,12 +513,16 @@ impl crate::tool::ToolCall for SkillTool {
 
         let command_name = normalize_skill_name(args.get("skill").and_then(|value| value.as_str()))
             .unwrap_or_default();
+        // CC `SkillTool.ts:442-443` reads `appState.toolPermissionContext`
+        // once, ahead of the command lookup; both rule passes use that value.
+        let permission_context =
+            std::sync::Arc::clone(&context.get_app_state().tool_permission_context);
         let commands = get_all_commands(context);
         let command = crate::commands::find_command(&command_name, &commands);
 
         for behavior in [PermissionBehavior::Deny, PermissionBehavior::Allow] {
             let rules = crate::utils::permissions::permissions::get_rule_by_contents_for_tool_name(
-                &context.tool_permission_context,
+                &permission_context,
                 constants::SKILL_TOOL_NAME,
                 behavior,
             );
@@ -1284,7 +1266,7 @@ mod tests {
         context: &crate::tool::ToolUseContext,
     ) -> Vec<crate::types::permissions::PermissionRuleValue> {
         context
-            .tool_permission_context
+            .get_app_state().tool_permission_context
             .always_allow_rules
             .get(&crate::types::permissions::PermissionRuleSource::Command)
             .cloned()
@@ -1331,7 +1313,7 @@ mod tests {
         // agent's own context, and the inline `!` block override
         // (`loadSkillsDir.ts:377-392`) unconditionally REPLACES `command`.
         let mut context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context.always_allow_rules.insert(
+        context.tool_permission_context_mut().always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Command,
             vec![crate::types::permissions::PermissionRuleValue::new(
                 "Read", None,
@@ -1616,7 +1598,6 @@ mod tests {
             !crate::tool::ToolUseContext::default()
                 .with_get_app_state_override(prepared.modified_get_app_state)
                 .get_app_state()
-                .expect("projected app state")
                 .tool_permission_context
                 .always_allow_rules
                 .is_empty()

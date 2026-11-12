@@ -798,9 +798,8 @@ async fn execute_permission_request_hooks_for_sdk(
                     PermissionPromptResponse::allow_once_with_input(final_input)
                         // CC's decision has no updatedPermissions field
                         // (`:834-842`). The response carries them as a record
-                        // of what this producer applied above; a context with
-                        // no store handle applies them to its own copy, any
-                        // other only re-reads the store.
+                        // of what this producer applied above; the query that
+                        // receives it only re-reads the store.
                         .with_permission_updates(updated_permissions.clone())
                         .with_decision_reason(Some(PermissionDecisionReason::Hook {
                             hook_name: "PermissionRequest".to_string(),
@@ -945,9 +944,7 @@ fn normalized_sdk_permission_response(
     // CC `:96-106` — an allow's `updatedPermissions` is projected into the
     // live AppState FIRST (`:98-104` `toolUseContext.setAppState`), then
     // persisted (`:105`). This is the only place they are applied: the query
-    // that receives the response re-reads the store. The response still
-    // carries them for a context with no store handle, whose copy is its
-    // only state.
+    // that receives the response re-reads the store.
     if !normalization.updated_permissions.is_empty() {
         app_store.set_app_state(|state| {
             state.tool_permission_context = std::sync::Arc::new(

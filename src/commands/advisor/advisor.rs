@@ -39,14 +39,13 @@ pub async fn call(args: &str, context: &ToolUseContext) -> Result<String, String
     let arg = args.trim().to_ascii_lowercase();
     let base_model = context
         .get_app_state()
-        .and_then(|state| state.main_loop_model.clone())
+        .main_loop_model
+        .clone()
         .unwrap_or_else(crate::utils::model::model::get_default_main_loop_model_setting);
     let base_model = crate::utils::model::model::parse_user_specified_model(&base_model);
 
     if arg.is_empty() {
-        let current = context
-            .get_app_state()
-            .and_then(|state| state.advisor_model.clone());
+        let current = context.get_app_state().advisor_model.clone();
         let Some(current) = current else {
             return Ok(
                 "Advisor: not set\nUse \"/advisor <model>\" to enable (e.g. \"/advisor opus\")."
@@ -64,9 +63,7 @@ pub async fn call(args: &str, context: &ToolUseContext) -> Result<String, String
     }
 
     if matches!(arg.as_str(), "unset" | "off") {
-        let previous = context
-            .get_app_state()
-            .and_then(|state| state.advisor_model.clone());
+        let previous = context.get_app_state().advisor_model.clone();
         context.set_app_state(|state| state.advisor_model = None);
         persist_advisor_setting(None);
         return Ok(previous

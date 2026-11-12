@@ -89,8 +89,7 @@ pub(crate) fn team_create_output(
     // resolution order as TeamDelete's team-name lookup.
     let existing_team_name = context
         .app_store
-        .store
-        .as_ref()
+        .session_store()
         .or(context.app_store.tasks_store.as_ref())
         .and_then(|store| {
             store
@@ -134,8 +133,7 @@ pub(crate) fn team_create_output(
     // appState.mainLoopModel ?? getDefaultMainLoopModel())` (:149-153).
     let app_state = context
         .app_store
-        .store
-        .as_ref()
+        .session_store()
         .or(context.app_store.tasks_store.as_ref())
         .map(|store| store.get());
     let lead_model_raw = app_state
@@ -173,8 +171,7 @@ pub(crate) fn team_create_output(
     // the team context with the lead registered as its first teammate entry.
     if let Some(store) = context
         .app_store
-        .store
-        .as_ref()
+        .session_store()
         .or(context.app_store.tasks_store.as_ref())
     {
         let spawned_at = std::time::SystemTime::now()

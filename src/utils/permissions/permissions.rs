@@ -478,10 +478,7 @@ pub fn has_permissions_to_use_tool_callback() -> crate::tool::CanUseToolCallback
         |tool, input, context, _assistant, id, _forced| {
             Box::pin(async move {
                 let state = context.get_app_state();
-                let permission = state
-                    .as_ref()
-                    .map(|s| s.tool_permission_context.as_ref())
-                    .unwrap_or(&context.tool_permission_context);
+                let permission = state.tool_permission_context.as_ref();
                 let result = has_permissions_to_use_tool_async_with_context(
                     HasPermissionsToUseToolParams {
                         tool_use_id: id,
@@ -491,7 +488,7 @@ pub fn has_permissions_to_use_tool_callback() -> crate::tool::CanUseToolCallback
                         input,
                         context: permission,
                         messages: &context.messages,
-                        app_store: context.app_store.store.as_ref(),
+                        app_store: context.app_store.session_store(),
                         local_denial_tracking: context.local_denial_tracking.clone(),
                         abort_signal: Some(context.abort_controller.signal()),
                     },
@@ -536,7 +533,7 @@ pub fn has_permissions_to_use_tool_with_context(
         return HasPermissionsToUseToolResult::Aborted(crate::utils::errors::AbortError::default());
     }
     // CC permissions.ts:1167 reads getAppState before whole-tool deny/ask.
-    let initial_state = tool_use_context.and_then(crate::tool::ToolUseContext::get_app_state);
+    let initial_state = tool_use_context.map(crate::tool::ToolUseContext::get_app_state);
     let params = HasPermissionsToUseToolParams {
         context: initial_state
             .as_ref()
@@ -546,7 +543,7 @@ pub fn has_permissions_to_use_tool_with_context(
     };
     let inner = has_permissions_to_use_tool_inner(params, tool_use_context);
     // CC permissions.ts:486,506: the outer decision reads after the tool check.
-    let current_state = tool_use_context.and_then(crate::tool::ToolUseContext::get_app_state);
+    let current_state = tool_use_context.map(crate::tool::ToolUseContext::get_app_state);
     let outcome = match inner {
         PreClassifierOutcome::Done { params, result } => {
             let params = HasPermissionsToUseToolParams {
@@ -602,7 +599,7 @@ pub async fn has_permissions_to_use_tool_async_with_context(
         return HasPermissionsToUseToolResult::Aborted(crate::utils::errors::AbortError::default());
     }
     // CC permissions.ts:1167 reads getAppState before whole-tool deny/ask.
-    let initial_state = tool_use_context.and_then(crate::tool::ToolUseContext::get_app_state);
+    let initial_state = tool_use_context.map(crate::tool::ToolUseContext::get_app_state);
     let params = HasPermissionsToUseToolParams {
         context: initial_state
             .as_ref()
@@ -612,7 +609,7 @@ pub async fn has_permissions_to_use_tool_async_with_context(
     };
     let inner = has_permissions_to_use_tool_inner(params, tool_use_context);
     // CC permissions.ts:486,506: the outer decision reads after the tool check.
-    let current_state = tool_use_context.and_then(crate::tool::ToolUseContext::get_app_state);
+    let current_state = tool_use_context.map(crate::tool::ToolUseContext::get_app_state);
     let outcome = match inner {
         PreClassifierOutcome::Done { params, result } => {
             let params = HasPermissionsToUseToolParams {
@@ -756,10 +753,7 @@ pub async fn check_rule_based_permissions(
     context: &crate::tool::ToolUseContext,
 ) -> Option<crate::types::permissions::PermissionDecision> {
     let state = context.get_app_state();
-    let permissions = state
-        .as_ref()
-        .map(|s| s.tool_permission_context.as_ref())
-        .unwrap_or(&context.tool_permission_context);
+    let permissions = state.tool_permission_context.as_ref();
     // CC `toolMatchesRule` (`:238-269`): a tool-wide rule names the tool itself.
     let requested_rule = PermissionRuleValue::new(tool.name.as_str(), None);
     if let Some(rule) = get_deny_rule_for_tool(permissions, &requested_rule, tool.mcp_info.as_ref())
@@ -907,7 +901,7 @@ fn has_permissions_to_use_tool_inner<'a>(
         // CC steps 2a/2b run after the early deny/immune-ask returns, including
         // when the tool itself allowed. Re-read the live state after its check.
         if !matches!(&result, PermissionResult::Deny { .. }) && !ask_is_bypass_immune {
-            let state = tool_use_context.and_then(crate::tool::ToolUseContext::get_app_state);
+            let state = tool_use_context.map(crate::tool::ToolUseContext::get_app_state);
             let permissions = state
                 .as_ref()
                 .map(|s| s.tool_permission_context.as_ref())
@@ -1940,7 +1934,7 @@ fn auto_mode_pre_classifier_fast_path(
             {
                 // CC `:607-619` spreads the context and overrides ONLY
                 // `getAppState`, so the overlay is local to this one call and is
-                // never written back; the field is set on this call's copy.
+                // never written back.
                 let fallback_context;
                 let base_context = if let Some(context) = tool_use_context {
                     context
@@ -1950,18 +1944,12 @@ fn auto_mode_pre_classifier_fast_path(
                     );
                     &fallback_context
                 };
-                let base_get_state = base_context.clone();
-                let mut overlay_context = base_context.clone().with_get_app_state_override(
-                    crate::tool::GetAppStateCallback::new(move || {
-                        let state = base_get_state.get_app_state()?;
-                        let mut state = (*state).clone();
-                        let mut permission = (*state.tool_permission_context).clone();
-                        permission.mode = PermissionMode::AcceptEdits;
-                        state.tool_permission_context = std::sync::Arc::new(permission);
-                        Some(std::sync::Arc::new(state))
-                    }),
-                );
-                overlay_context.tool_permission_context.mode = PermissionMode::AcceptEdits;
+                let mut overlay_context = base_context.clone();
+                overlay_context.wrap_get_app_state(|state| {
+                    let mut permission = (*state.tool_permission_context).clone();
+                    permission.mode = PermissionMode::AcceptEdits;
+                    state.tool_permission_context = std::sync::Arc::new(permission);
+                });
                 let accept_edits_result =
                     tool_call.check_permissions(&parsed_input, &overlay_context);
                 if let crate::utils::permissions::permission_result::PermissionResult::Allow {
@@ -3268,10 +3256,7 @@ mod tests {
             mode: PermissionMode::BypassPermissions,
             ..ToolPermissionContext::default()
         };
-        let context = crate::tool::ToolUseContext {
-            tool_permission_context: permissions.clone(),
-            ..crate::tool::ToolUseContext::default()
-        };
+        let context = crate::tool::ToolUseContext::with_permission_context(permissions.clone());
         let params = HasPermissionsToUseToolParams {
             tool_use_id: "toolu_read_bypass",
             tool_name: "Read",
@@ -3305,10 +3290,8 @@ mod tests {
                 "Read",
                 Some(format!("/{outside_text}")),
             ));
-        let explicit_context = crate::tool::ToolUseContext {
-            tool_permission_context: permissions.clone(),
-            ..context
-        };
+        let explicit_context =
+            crate::tool::ToolUseContext::with_permission_context(permissions.clone());
         assert!(matches!(
             crate::utils::cwd::CWD_OVERRIDE.sync_scope(root, || {
                 has_permissions_to_use_tool_with_context(
@@ -4250,7 +4233,7 @@ mod tests {
 
         let input = serde_json::json!({"file_path": "/tmp/hooked.txt", "content": "x"});
         let result = has_permissions_to_use_tool_async_with_context(
-            headless_write_params(&input, &tool_use_context.tool_permission_context),
+            headless_write_params(&input, &tool_use_context.get_app_state().tool_permission_context),
             Some(&tool_use_context),
         )
         .await;
@@ -4298,6 +4281,10 @@ mod tests {
             should_avoid_permission_prompts: true,
             ..ToolPermissionContext::default()
         };
+
+        // CC reads headlessness off `getAppState()` (`permissions.ts:506`, `:929`).
+
+        *tool_use_context.tool_permission_context_mut() = context.clone();
         let input = serde_json::json!({"file_path": "/tmp/hooked.txt", "content": "x"});
         let result = has_permissions_to_use_tool_async_with_context(
             headless_write_params(&input, &context),
@@ -4346,6 +4333,10 @@ mod tests {
             should_avoid_permission_prompts: true,
             ..ToolPermissionContext::default()
         };
+
+        // CC reads headlessness off `getAppState()` (`permissions.ts:506`, `:929`).
+
+        *tool_use_context.tool_permission_context_mut() = context.clone();
         let input = serde_json::json!({"file_path": "/tmp/hooked.txt", "content": "x"});
         let result = has_permissions_to_use_tool_async_with_context(
             headless_write_params(&input, &context),
@@ -4454,6 +4445,8 @@ mod tests {
             should_avoid_permission_prompts: true,
             ..ToolPermissionContext::default()
         };
+        // CC reads headlessness off `getAppState()` (`permissions.ts:506`, `:929`).
+        *tool_use_context.tool_permission_context_mut() = context.clone();
         let input = serde_json::json!({"file_path": "/tmp/hooked.txt", "content": "x"});
         let result = has_permissions_to_use_tool_async_with_context(
             headless_write_params(&input, &context),
@@ -4594,6 +4587,8 @@ mod tests {
             should_avoid_permission_prompts: true,
             ..ToolPermissionContext::default()
         };
+        // CC reads headlessness off `getAppState()` (`permissions.ts:506`, `:929`).
+        *tool_use_context.tool_permission_context_mut() = context.clone();
         let input = serde_json::json!({"file_path": "/tmp/hooked.txt", "content": "x"});
         let result = has_permissions_to_use_tool_async_with_context(
             headless_write_params(&input, &context),
@@ -4681,6 +4676,8 @@ mod tests {
             should_avoid_permission_prompts: true,
             ..ToolPermissionContext::default()
         };
+        // CC reads headlessness off `getAppState()` (`permissions.ts:506`, `:929`).
+        *tool_use_context.tool_permission_context_mut() = context.clone();
         let input = serde_json::json!({"file_path": "/tmp/hooked.txt", "content": "x"});
         let result = has_permissions_to_use_tool_async_with_context(
             headless_write_params(&input, &context),
@@ -4752,6 +4749,8 @@ mod tests {
             should_avoid_permission_prompts: true,
             ..ToolPermissionContext::default()
         };
+        // CC reads headlessness off `getAppState()` (`permissions.ts:506`, `:929`).
+        *tool_use_context.tool_permission_context_mut() = context.clone();
         let input = serde_json::json!({"file_path": "/tmp/hooked.txt", "content": "x"});
         let result = has_permissions_to_use_tool_with_context(
             headless_write_params(&input, &context),
@@ -7799,8 +7798,8 @@ mod tests {
         let input = serde_json::json!({"file_path": "rule-recheck.txt", "content": "x"});
         let tool = crate::tools::file_write_tool::file_write_tool_schema();
         let recheck = |rule: &str| {
-            let mut context = crate::tool::ToolUseContext::default();
-            context.tool_permission_context.always_deny_rules.insert(
+            let context = crate::tool::ToolUseContext::default();
+            context.tool_permission_context_mut().always_deny_rules.insert(
                 PermissionRuleSource::Session,
                 vec![PermissionRuleValue::new(rule, None)],
             );
@@ -7832,13 +7831,14 @@ mod tests {
             "file_path": invocation_cwd.join("src/new.rs"),
             "content": "hello"
         });
+        let state = tool_context.get_app_state();
         let params = || HasPermissionsToUseToolParams {
             tool_use_id: "toolu-write-cwd",
             tool_name: "Write",
             mcp_info: None,
             input_summary: input["file_path"].as_str().unwrap(),
             input: &input,
-            context: &tool_context.tool_permission_context,
+            context: &state.tool_permission_context,
             messages: &[],
             app_store: None,
             local_denial_tracking: None,
@@ -9087,9 +9087,9 @@ mod tests {
                 mcp_info: None,
                 input_summary: "1 item",
                 input: &input,
-                context: &child.tool_permission_context,
+                context: &child.get_app_state().tool_permission_context,
                 messages: &[],
-                app_store: child.app_store.store.as_ref(),
+                app_store: child.app_store.session_store(),
                 local_denial_tracking: child.local_denial_tracking.clone(),
                 abort_signal: None,
             },
@@ -9130,7 +9130,7 @@ mod tests {
             "CC shares the parent's handle, which is absent on a main-loop context"
         );
         persist_denial_tracking(
-            shared.app_store.store.as_ref(),
+            shared.app_store.session_store(),
             shared.local_denial_tracking.as_ref(),
             record_denial(parent_state),
         );
@@ -9281,7 +9281,7 @@ mod tests {
                 mcp_info: None,
                 input_summary: "",
                 input: &input,
-                context: &context.tool_permission_context,
+                context: &context.get_app_state().tool_permission_context,
                 messages: &[],
                 app_store: None,
                 local_denial_tracking: None,
@@ -9446,8 +9446,9 @@ mod tests {
             },
             None,
         );
-        let mut context = crate::tool::ToolUseContext::default().with_app_store(store);
-        context.tool_permission_context = ToolPermissionContext {
+        let context = crate::tool::ToolUseContext::default().with_app_store(store);
+        // What a caller read before the deny rule was added.
+        let stale = ToolPermissionContext {
             mode: PermissionMode::BypassPermissions,
             ..Default::default()
         };
@@ -9459,7 +9460,7 @@ mod tests {
                 mcp_info: None,
                 input_summary: "",
                 input: &input,
-                context: &context.tool_permission_context,
+                context: &stale,
                 messages: &[],
                 app_store: None,
                 local_denial_tracking: None,

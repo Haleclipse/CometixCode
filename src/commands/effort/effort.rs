@@ -324,7 +324,7 @@ fn current_model_fallback() -> String {
 }
 
 fn current_effort_and_model(context: &ToolUseContext) -> (Option<EffortValue>, String, bool) {
-    if let Some(state) = context.get_app_state() {
+    if let Some(state) = context.session_app_state() {
         let model = crate::hooks::use_main_loop_model::use_main_loop_model(
             state.main_loop_model.as_deref(),
             state.main_loop_model_for_session.as_deref(),
@@ -409,7 +409,7 @@ pub fn call(args: &str, context: &ToolUseContext) -> EffortCall {
     }
     let (effort, model, _) = current_effort_and_model(context);
     let acked = context
-        .get_app_state()
+        .session_app_state()
         .map_or(-1, |state| state.cache_miss_acked_at_output_tokens);
     if normalize_effort_picker_arg(args, &model).is_some_and(|value| {
         should_confirm_effort_cache_break(

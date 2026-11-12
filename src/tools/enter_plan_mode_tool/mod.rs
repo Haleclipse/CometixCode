@@ -69,33 +69,21 @@ pub(crate) fn enter_plan_mode_call(
         return Err("EnterPlanMode tool cannot be used in agent contexts".to_string());
     }
 
-    // Prefer live AppState; fall back to ToolUseContext.tool_permission_context.
-    let current_mode = context
-        .get_app_state()
-        .map(|state| state.tool_permission_context.mode)
-        .unwrap_or(context.tool_permission_context.mode);
+    let current_mode = context.get_app_state().tool_permission_context.mode;
     let from_mode = to_external_permission_mode(current_mode);
     crate::bootstrap::state::handle_plan_mode_transition(from_mode, "plan");
 
-    if let Some(_store) = context.app_store.store.as_ref() {
-        context.set_app_state(|state| {
-            let prepared = prepare_context_for_plan_mode(&state.tool_permission_context);
-            let updated = apply_permission_update(
-                &prepared,
-                &PermissionUpdate::SetMode {
-                    mode: PermissionMode::Plan,
-                    destination: PermissionUpdateDestination::Session,
-                },
-            );
-            state.set_tool_permission_context(updated);
-        });
-    } else {
-        // No live store (unit tests / headless call) — mutate context copy only.
-        // ToolUseContext is not interior-mutated here; permission mode change
-        // requires AppStore for session effect. Call still returns success
-        // message so model copy matches official.
-        tracing::debug!("[EnterPlanMode] no AppStore; mode transition skipped");
-    }
+    context.set_app_state(|state| {
+        let prepared = prepare_context_for_plan_mode(&state.tool_permission_context);
+        let updated = apply_permission_update(
+            &prepared,
+            &PermissionUpdate::SetMode {
+                mode: PermissionMode::Plan,
+                destination: PermissionUpdateDestination::Session,
+            },
+        );
+        state.set_tool_permission_context(updated);
+    });
 
     Ok(enter_plan_mode_output())
 }

@@ -181,7 +181,7 @@ impl McpAuthTool {
                     .await;
                     let tool_count = result.tools.len();
                     if background_app_store.writable {
-                        if let Some(store) = background_app_store.store.as_ref() {
+                        if let Some(store) = background_app_store.session_store() {
                             store.replace_with(|app| {
                                 let mut mcp = (*app.mcp).clone();
                                 // Maps to: CC McpAuthTool.ts:146-168, whose

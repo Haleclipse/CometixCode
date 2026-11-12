@@ -101,16 +101,7 @@ fn execute_prompt_shell_command(
         && crate::utils::shell::shell_tool_utils::is_powershell_tool_enabled();
     let tool_name = if use_powershell { "PowerShell" } else { "Bash" };
     let input = serde_json::json!({ "command": command });
-    let mut effective_context = context.clone();
-    if let Some(permission_context) = effective_context
-        .get_app_state()
-        .map(|state| (*state.tool_permission_context).clone())
-    {
-        // Rust tool execution also carries a local permission snapshot; hydrate
-        // it from the caller's canonical getAppState projection (which is where
-        // the command-scoped `allowed-tools` widening lives) at this boundary.
-        effective_context.tool_permission_context = permission_context;
-    }
+    let effective_context = context;
 
     let permission =
         crate::utils::permissions::permissions::has_permissions_to_use_tool_with_context(
@@ -120,7 +111,7 @@ fn execute_prompt_shell_command(
                 mcp_info: None,
                 input_summary: command,
                 input: &input,
-                context: &effective_context.tool_permission_context,
+                context: &effective_context.get_app_state().tool_permission_context,
                 // Maps to CC classifyYoloAction(context.messages, ...).
                 messages: &effective_context.messages,
                 app_store: None,
@@ -363,8 +354,8 @@ mod tests {
         use crate::types::permissions::PermissionRuleSource;
         use crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string;
 
-        let mut context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context.always_allow_rules.insert(
+        let context = crate::tool::ToolUseContext::default();
+        context.tool_permission_context_mut().always_allow_rules.insert(
             PermissionRuleSource::Command,
             specs
                 .iter()

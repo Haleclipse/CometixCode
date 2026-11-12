@@ -435,10 +435,7 @@ pub fn create_skill_attachment_if_needed(agent_id: Option<&str>) -> Option<Attac
 pub fn create_plan_mode_attachment_if_needed(
     context: &crate::tool::ToolUseContext,
 ) -> Option<AttachmentMessage> {
-    let mode = context
-        .get_app_state()
-        .map(|state| state.tool_permission_context.mode)
-        .unwrap_or(context.tool_permission_context.mode);
+    let mode = context.get_app_state().tool_permission_context.mode;
     (mode == crate::types::permissions::PermissionMode::Plan).then(|| {
         let plan_file_path = crate::utils::plans::get_plan_file_path(context.agent_id.as_deref());
         AttachmentMessage::new(serde_json::json!({
@@ -537,10 +534,7 @@ async fn create_post_compact_attachments(
 fn compact_hook_context(
     context: &crate::tool::ToolUseContext,
 ) -> crate::services::hooks::HookContext {
-    let permission_mode = context
-        .get_app_state()
-        .map(|state| state.tool_permission_context.mode)
-        .unwrap_or(context.tool_permission_context.mode);
+    let permission_mode = context.get_app_state().tool_permission_context.mode;
     crate::services::hooks::HookContext {
         session_id: crate::bootstrap::state::get_session_id(),
         transcript_path: crate::utils::session_storage::get_transcript_path(
@@ -682,10 +676,6 @@ pub async fn compact_conversation(
         // then regenerate model-visible restoration attachments from fresh data.
         let pre_compact_read_file_state = context.read_file_state.snapshot();
         let mut post_compact_context = context.clone();
-        if let Some(state) = context.get_app_state() {
-            post_compact_context.tool_permission_context =
-                (*state.tool_permission_context).clone();
-        }
         post_compact_context.read_file_state.clear();
         post_compact_context.loaded_nested_memory_paths.clear();
         let post_compact_attachments = create_post_compact_attachments(
@@ -953,9 +943,6 @@ pub async fn partial_compact_conversation(
 
         let read_state = context.read_file_state.snapshot();
         let mut post_context = context.clone();
-        if let Some(state) = context.get_app_state() {
-            post_context.tool_permission_context = (*state.tool_permission_context).clone();
-        }
         post_context.read_file_state.clear();
         post_context.loaded_nested_memory_paths.clear();
         let attachments =
@@ -1219,7 +1206,7 @@ async fn stream_compact_summary_fallback(
         (crate::utils::context::COMPACT_MAX_OUTPUT_TOKENS as u32)
             .min(crate::services::api::claude::get_max_output_tokens_for_model(&model)),
     );
-    options.effort_value = app_state.and_then(|state| state.effort_value.clone());
+    options.effort_value = app_state.effort_value.clone();
     // API request descriptors are narrower than ToolUseContext agent
     // definitions. The text-only compact fallback exposes no agent tools.
     options.agents = Vec::new();

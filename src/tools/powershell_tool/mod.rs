@@ -488,12 +488,9 @@ pub(crate) fn powershell_output(
     // escapes `call` as the tool's error.
     let mut stderr_for_shell_reset = String::new();
     if is_main_thread {
-        let app_state = context.get_app_state();
-        let tool_permission_context = app_state
-            .as_ref()
-            .map(|state| state.tool_permission_context.as_ref())
-            .unwrap_or(&context.tool_permission_context);
-        if crate::tools::bash_tool::utils::reset_cwd_if_outside_project(tool_permission_context)
+        if crate::tools::bash_tool::utils::reset_cwd_if_outside_project(
+            &context.get_app_state().tool_permission_context,
+        )
             .map_err(PowerShellExecutionError::error)?
         {
             stderr_for_shell_reset =
@@ -657,12 +654,10 @@ impl crate::tool::ToolCall for PowerShellTool {
         input: &serde_json::Value,
         context: &crate::tool::ToolUseContext,
     ) -> crate::types::permissions::PermissionResult {
-        let state = context.get_app_state();
-        let permissions = state
-            .as_ref()
-            .map(|state| state.tool_permission_context.as_ref())
-            .unwrap_or(&context.tool_permission_context);
-        powershell_permissions::powershell_tool_has_permission(input, permissions)
+        powershell_permissions::powershell_tool_has_permission(
+            input,
+            &context.get_app_state().tool_permission_context,
+        )
     }
 
     /// Maps to: CC `PowerShellTool.tsx:412-414` `async prompt() { return getPrompt() }`.

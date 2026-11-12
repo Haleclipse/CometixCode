@@ -338,7 +338,7 @@ pub fn BackgroundTasksDialog<'a>(
     let live_store = props
         .tool_use_context
         .as_ref()
-        .and_then(|context| context.app_store.store.clone())
+        .and_then(|context| context.app_store.session_store().cloned())
         .or_else(|| props.app_store.clone());
     let live = props.tool_use_context.is_some() || props.app_store.is_some();
     let subscribed =

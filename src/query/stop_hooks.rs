@@ -248,9 +248,9 @@ pub async fn handle_stop_hooks_with_config(
     let event_tx = params.event_tx.clone();
     // CC `executeStopHooks(permissionMode, …, stopHookActive ?? false, …)`
     // (`query/stopHooks.ts:178-184`): the mode comes off the app state's
-    // `toolPermissionContext`, which this port carries on the tool use context.
+    // `toolPermissionContext` (`:177` `toolUseContext.getAppState()`).
     let permission_mode = crate::utils::permissions::permission_mode::to_external_permission_mode(
-        params.tool_use_context.tool_permission_context.mode,
+        params.tool_use_context.get_app_state().tool_permission_context.mode,
     )
     .to_string();
     let stop_hook_active = params.stop_hook_active.unwrap_or(false);
