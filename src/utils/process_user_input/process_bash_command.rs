@@ -107,6 +107,7 @@ pub fn process_bash_command(
         local_action: None,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }

@@ -257,17 +257,17 @@ fn apply_repl_tool_use_context_options(
     context: &mut crate::tool::ToolUseContext,
     callbacks: Option<&crate::services::mcp::channel_permissions::ChannelPermissionCallbacks>,
     interactive_permission_sink: &crate::tool::InteractivePermissionSink,
-    fast_mode: bool,
     thinking_enabled: Option<bool>,
     thinking_config: &crate::utils::thinking::ThinkingConfig,
     model: Option<String>,
-    effort_value: Option<crate::utils::effort::EffortValue>,
 ) {
-    // Maps to CC wiring `getAppState().channelPermissionCallbacks` / fastMode /
-    // thinking / model / effort onto the top-level REPL `toolUseContext` before
-    // `query(...)`. `model` must already be API-resolved (CC
-    // `useMainLoopModel()`). The launch `thinkingConfig` is required just as it
-    // is in CC's REPL Props; only the live AppState enable switch is optional.
+    // Maps to CC wiring `getAppState().channelPermissionCallbacks` / thinking /
+    // model onto the top-level REPL `toolUseContext` before `query(...)`.
+    // `model` must already be API-resolved (CC `useMainLoopModel()`). The
+    // launch `thinkingConfig` is required just as it is in CC's REPL Props;
+    // only the live AppState enable switch is optional. Fast mode and effort
+    // are not options: the request reads them off `getAppState()`
+    // (`query.ts:671-673`, `:694`).
     context.channel_permission_callbacks = callbacks.cloned();
     // Maps to CC `REPL.tsx:3409` passing `canUseTool` into `query(...)`. CC's
     // `canUseTool` is a call argument; the port carries its dialog half on the
@@ -286,7 +286,6 @@ fn apply_repl_tool_use_context_options(
                     .add_notification(notification);
             }) as Arc<dyn Fn(crate::context::notifications::Notification) + Send + Sync>
         }));
-    context.fast_mode = Some(fast_mode);
     // Maps to: CC REPL.tsx
     //   thinkingConfig: s.thinkingEnabled !== false ? thinkingConfig : { type: 'disabled' }
     context.thinking_config = Some(if thinking_enabled == Some(false) {
@@ -297,9 +296,6 @@ fn apply_repl_tool_use_context_options(
     if let Some(model) = model {
         context.main_loop_model = Some(model);
     }
-    // This context is reused across turns. Assign `None` as well so
-    // `/effort auto|unset` cannot leave the previous explicit value behind.
-    context.effort_value = effort_value;
 }
 
 fn repl_response_length_sink(
@@ -756,11 +752,9 @@ fn build_repl_process_user_input_context(
         &mut context,
         callbacks,
         interactive_permission_sink,
-        app_snapshot.fast_mode,
         app_snapshot.thinking_enabled,
         thinking_config,
         Some(main_loop_model),
-        app_snapshot.effort_value.clone(),
     );
     context
 }
@@ -957,6 +951,10 @@ fn apply_repl_query_turn_context(
         &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     >,
     initial_tools: &[crate::types::tools::Tool],
+    // The submitted input's `model` and `effort` (`processUserInput.ts:74-75`),
+    // which `handlePromptSubmit.ts:560-571` hands to `onQuery`.
+    model: Option<&str>,
+    effort: Option<crate::utils::effort::EffortValue>,
     system_prompt_overrides: &crate::utils::system_prompt::CliSystemPromptOverrides,
     channel_permission_callbacks: Option<
         &crate::services::mcp::channel_permissions::ChannelPermissionCallbacks,
@@ -993,10 +991,28 @@ fn apply_repl_query_turn_context(
     };
     params.tool_use_context.content_replacement_state = query_content_replacement_state.clone();
 
-    // Maps to CC `const mainLoopModel = useMainLoopModel()`.
+    // Maps to CC `const mainLoopModel = useMainLoopModel()`, and
+    // `handlePromptSubmit.ts:565-567`: `model ? resolveSkillModelOverride(model,
+    // mainLoopModel) : mainLoopModel` — the turn's `mainLoopModelParam`
+    // (`REPL.tsx:3559`), which the context options and the system prompt take.
     let app_snapshot = app_store.get();
-    let prompt_model = repl_main_loop_model(&app_snapshot);
+    let prompt_model = match model.filter(|model| !model.is_empty()) {
+        Some(model) => crate::utils::model::model::resolve_skill_model_override(
+            model,
+            &repl_main_loop_model(&app_snapshot),
+        ),
+        None => repl_main_loop_model(&app_snapshot),
+    };
     params.attach_app_store(app_store.clone());
+    // Maps to CC `REPL.tsx:3688-3696`: "Scope the skill's effort override to
+    // this turn's context only — wrapping getAppState keeps the override out
+    // of the global store so background agents and UI subscribers (Spinner,
+    // LogoV2) never see it."
+    if let Some(effort) = effort {
+        params
+            .tool_use_context
+            .wrap_get_app_state(move |state| state.effort_value = Some(effort.clone()));
+    }
     prepare_ide_integration_for_query(&params.tool_use_context.mcp_clients);
     // The MCP-prompt path's context never met the builder, so give it the
     // builder-once fields first; everything below is per-turn and shared.
@@ -1067,11 +1083,9 @@ fn apply_repl_query_turn_context(
         &mut params.tool_use_context,
         channel_permission_callbacks,
         interactive_permission_sink,
-        app_snapshot.fast_mode,
         app_snapshot.thinking_enabled,
         thinking_config,
         Some(prompt_model),
-        app_snapshot.effort_value.clone(),
     );
     // Maps to CC `REPL.tsx`'s per-turn `hasInterruptibleToolInProgress` ref
     // installation. Keeping this inside the single context owner prevents
@@ -2014,6 +2028,7 @@ fn result_with_rows(messages: Vec<RenderableMessage>) -> LocalCommandResult {
             local_action: None,
             query_source: crate::constants::query_source::QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         },
     )
@@ -7501,6 +7516,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             }
                         }
                         let allowed_tools = result.allowed_tools.clone();
+                        let submitted_model = result.model.clone();
+                        let submitted_effort = result.effort.clone();
                         let has_compact_boundary = result
                             .messages
                             .iter()
@@ -7543,6 +7560,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 &resume_restore_stores.read(),
                                 main_thread_agent_definition.as_deref(),
                                 initial_tools_for_submit.as_slice(),
+                                submitted_model.as_deref(),
+                                submitted_effort.clone(),
                                 &system_prompt_overrides,
                                 channel_permission_callbacks_for_submit.as_ref(),
                                 &permission_sink_for_submit,
@@ -8165,6 +8184,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     &resume_restore_stores.read(),
                     main_thread_agent_definition.as_deref(),
                     initial_tools_for_inbox.as_slice(),
+                    // CC `REPL.tsx:5373` `onQuery([userMessage], …,
+                    // mainLoopModel)`: an inbox message's turn has the
+                    // session's model and no effort of its own.
+                    None,
+                    None,
                     &system_prompt_overrides,
                     channel_permission_callbacks_for_inbox.as_ref(),
                     &permission_sink_for_inbox,
@@ -13830,10 +13854,8 @@ mod tests {
             &mut context,
             Some(&callbacks),
             &crate::tool::InteractivePermissionSink::default(),
-            false,
             None,
             &crate::utils::thinking::ThinkingConfig::Adaptive,
-            None,
             None,
         );
         assert_eq!(
@@ -13845,40 +13867,26 @@ mod tests {
             context.thinking_config,
             Some(crate::utils::thinking::ThinkingConfig::Adaptive)
         );
-        assert_eq!(context.fast_mode, Some(false));
 
         let mut context = crate::tool::ToolUseContext::default();
         apply_repl_tool_use_context_options(
             &mut context,
             None,
             &crate::tool::InteractivePermissionSink::default(),
-            true,
             Some(false),
             &crate::utils::thinking::ThinkingConfig::Adaptive,
             Some("opus".to_string()),
-            Some(crate::utils::effort::EffortValue::Named("high".to_string())),
         );
-        assert_eq!(context.fast_mode, Some(true));
         // apply_repl_tool_use_context_options stores the caller-provided model
         // as-is; REPL callers pass `useMainLoopModel()`-resolved names.
         assert_eq!(context.main_loop_model.as_deref(), Some("opus"));
-        assert_eq!(
-            context.effort_value,
-            Some(crate::utils::effort::EffortValue::Named("high".to_string()))
-        );
         apply_repl_tool_use_context_options(
             &mut context,
             None,
             &crate::tool::InteractivePermissionSink::default(),
-            true,
             Some(false),
             &crate::utils::thinking::ThinkingConfig::Adaptive,
             None,
-            None,
-        );
-        assert!(
-            context.effort_value.is_none(),
-            "a reused context must clear the previous explicit effort"
         );
         // thinkingEnabled === false → disabled (CC REPL.tsx), ignores config.
         assert_eq!(
@@ -14261,6 +14269,8 @@ mod tests {
             &restore,
             Some(&lead),
             &[],
+            None,
+            None,
             &overrides,
             None,
             &crate::tool::InteractivePermissionSink::default(),
@@ -14290,6 +14300,8 @@ mod tests {
             &restore,
             Some(&lead),
             &[],
+            None,
+            None,
             &overrides,
             None,
             &crate::tool::InteractivePermissionSink::default(),
@@ -14439,16 +14451,102 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(pool_names(shell.refresh_tools.refresh()), Some(builder_pool.clone()));
         assert_eq!(pool_names(builder.refresh_tools.refresh()), Some(builder_pool));
-        assert_eq!(shell.fast_mode, builder.fast_mode);
         assert_eq!(shell.thinking_config, builder.thinking_config);
         assert_eq!(shell.main_loop_model, builder.main_loop_model);
-        assert_eq!(shell.effort_value, builder.effort_value);
         assert_eq!(builder_replacement_state, shell_replacement_state);
         assert_eq!(shell_params.messages, builder_params.messages);
         assert_eq!(shell_params.model_messages, builder_params.model_messages);
         assert_eq!(shell_params.system_prompt, builder_params.system_prompt);
         assert_eq!(shell_params.user_context, builder_params.user_context);
         assert_eq!(shell_params.system_context, builder_params.system_context);
+    }
+
+    /// Maps to: CC `handlePromptSubmit.ts:560-571` → `REPL.tsx:3559-3560`,
+    /// `:3674-3679`, `:3688-3696`. A prompt command's `model:` becomes the
+    /// turn's `mainLoopModelParam` through `resolveSkillModelOverride` (the
+    /// options' model and the system prompt's); its `effort:` is laid over
+    /// this turn's `getAppState` only, never written to the store.
+    #[test]
+    fn a_slash_skills_model_and_effort_last_for_its_turn_only() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.main_loop_model = Some("claude-opus-4-6".to_string());
+        initial.effort_value = Some(crate::utils::effort::EffortValue::Named("high".into()));
+        let store = crate::state::store::AppStore::new(initial, None);
+        let turn = |model: Option<&str>, effort: Option<crate::utils::effort::EffortValue>| {
+            let mut params = crate::query::QueryParams {
+                turn_id: "turn-skill".to_string(),
+                input: "/review".to_string(),
+                messages: Vec::new(),
+                model_messages: Vec::new(),
+                system_prompt: Vec::new(),
+                user_context: std::collections::BTreeMap::new(),
+                system_context: std::collections::BTreeMap::new(),
+                query_source: crate::constants::query_source::QuerySource::Prompt,
+                token_budget: None,
+                task_budget: None,
+                max_turns: None,
+                tool_use_context: ToolUseContext::default(),
+            };
+            let _ = apply_repl_query_turn_context(
+                &mut params,
+                &store,
+                &[],
+                crate::utils::tool_result_storage::ContentReplacementState::new(),
+                &ResumeRestoreStores::default(),
+                None,
+                &[],
+                model,
+                effort,
+                &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
+                None,
+                &crate::tool::InteractivePermissionSink::default(),
+                &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                &crate::tool::SetInProgressToolUseIds::default(),
+                &crate::utils::thinking::ThinkingConfig::Adaptive,
+                None,
+                crate::tool::ResponseLengthSink::default(),
+                crate::tool::StreamModeSink::default(),
+                crate::tool::CompactProgressCallback::default(),
+                crate::tool::SetLocalUi::default(),
+            );
+            params.tool_use_context
+        };
+
+        let skill_turn = turn(
+            Some("haiku"),
+            Some(crate::utils::effort::EffortValue::Named("low".into())),
+        );
+        assert_eq!(
+            skill_turn.main_loop_model.as_deref(),
+            Some(
+                crate::utils::model::model::resolve_skill_model_override(
+                    "haiku",
+                    &repl_main_loop_model(&store.get()),
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            skill_turn.get_app_state().effort_value,
+            Some(crate::utils::effort::EffortValue::Named("low".into()))
+        );
+        assert_eq!(
+            store.get().effort_value,
+            Some(crate::utils::effort::EffortValue::Named("high".into())),
+            "the override stays out of the store"
+        );
+
+        // The next turn, with no prompt command, is the session's again.
+        let plain_turn = turn(None, None);
+        assert_eq!(
+            plain_turn.main_loop_model.as_deref(),
+            Some(repl_main_loop_model(&store.get()).as_str())
+        );
+        assert_eq!(
+            plain_turn.get_app_state().effort_value,
+            Some(crate::utils::effort::EffortValue::Named("high".into()))
+        );
     }
 
     /// CC `REPL.tsx:3562-3575`: a query start hands the fresh clients to
@@ -14505,6 +14603,8 @@ mod tests {
                     &ResumeRestoreStores::default(),
                     None,
                     &[],
+                    None,
+                    None,
                     &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
                     None,
                     &crate::tool::InteractivePermissionSink::default(),
@@ -14685,6 +14785,8 @@ mod tests {
                 &restore,
                 Some(&lead),
                 &[],
+                None,
+                None,
                 &overrides,
                 None,
                 &crate::tool::InteractivePermissionSink::default(),
@@ -14743,6 +14845,8 @@ mod tests {
                 &restore,
                 None,
                 &[],
+                None,
+                None,
                 &overrides,
                 None,
                 &crate::tool::InteractivePermissionSink::default(),
@@ -14779,12 +14883,10 @@ mod tests {
             &mut context,
             None,
             &crate::tool::InteractivePermissionSink::default(),
-            false,
             Some(true),
             &crate::utils::thinking::ThinkingConfig::Enabled {
                 budget_tokens: Some(8000),
             },
-            None,
             None,
         );
         assert_eq!(

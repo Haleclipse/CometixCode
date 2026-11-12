@@ -323,19 +323,15 @@ fn current_model_fallback() -> String {
     crate::utils::model::model::get_main_loop_model()
 }
 
+/// Maps to CC `effort.tsx:135-137`: `useAppState(s => s.effortValue)` and
+/// `useMainLoopModel()`, both off the app state.
 fn current_effort_and_model(context: &ToolUseContext) -> (Option<EffortValue>, String, bool) {
-    if let Some(state) = context.session_app_state() {
-        let model = crate::hooks::use_main_loop_model::use_main_loop_model(
-            state.main_loop_model.as_deref(),
-            state.main_loop_model_for_session.as_deref(),
-        );
-        return (state.effort_value.clone(), model, state.ultracode);
-    }
-    let model = context
-        .main_loop_model
-        .clone()
-        .unwrap_or_else(|| crate::hooks::use_main_loop_model::use_main_loop_model(None, None));
-    (context.effort_value.clone(), model, false)
+    let state = context.get_app_state();
+    let model = crate::hooks::use_main_loop_model::use_main_loop_model(
+        state.main_loop_model.as_deref(),
+        state.main_loop_model_for_session.as_deref(),
+    );
+    (state.effort_value.clone(), model, state.ultracode)
 }
 
 /// Maps to the state application in CC
@@ -408,9 +404,7 @@ pub fn call(args: &str, context: &ToolUseContext) -> EffortCall {
         return EffortCall::OpenPicker;
     }
     let (effort, model, _) = current_effort_and_model(context);
-    let acked = context
-        .session_app_state()
-        .map_or(-1, |state| state.cache_miss_acked_at_output_tokens);
+    let acked = context.get_app_state().cache_miss_acked_at_output_tokens;
     if normalize_effort_picker_arg(args, &model).is_some_and(|value| {
         should_confirm_effort_cache_break(
             value.as_ref(),

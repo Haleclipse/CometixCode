@@ -68,6 +68,7 @@ pub fn process_text_prompt(
         local_action: None,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }

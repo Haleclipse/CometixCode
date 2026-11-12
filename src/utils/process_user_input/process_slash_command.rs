@@ -268,6 +268,7 @@ fn unanswered_slash_input_result(
         local_action: None,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: Some(answer),
     }
 }
@@ -285,6 +286,7 @@ fn warning_result(text: impl Into<String>) -> ProcessUserInputBaseResult {
         local_action: None,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -404,6 +406,7 @@ pub fn mcp_prompt_slash_command_error_result(
         local_action: None,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     };
     prepend_local_command_caveat(&mut result);
@@ -594,8 +597,12 @@ pub(crate) fn prompt_slash_command_messages(
         allowed_tools: Some(allowed_tools),
         local_action: None,
         query_source: QuerySource::Prompt,
-        // CC `:1254-1260`: `model: command.model`.
+        // CC `:1254-1260`: `model: command.model`, `effort: command.effort`.
         model,
+        effort: command
+            .prompt_command
+            .as_ref()
+            .and_then(|prompt| prompt.effort.clone()),
         result_text: None,
     }
 }
@@ -642,6 +649,7 @@ pub(crate) fn system_display_local_command_result(
             local_action: None,
             query_source: QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         };
     }
@@ -668,6 +676,7 @@ pub(crate) fn system_display_local_command_result(
         local_action: None,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -691,6 +700,7 @@ fn local_command_result(
         local_action,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -719,6 +729,7 @@ pub(crate) fn model_visible_local_command_result(
         local_action,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -772,6 +783,7 @@ pub(crate) fn local_text_command_messages(
         local_action: None,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text,
     }
 }
@@ -919,6 +931,7 @@ fn local_command_ui_done_rows(
             local_action: None,
             query_source: QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         };
     }
@@ -963,6 +976,7 @@ pub(crate) fn open_local_command_ui(
         }),
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -1048,6 +1062,7 @@ pub(crate) fn call_export(
         allowed_tools: None,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -1078,6 +1093,7 @@ pub(crate) fn call_resume(
             }),
             query_source: QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         }
     }
@@ -1120,6 +1136,7 @@ pub(crate) fn call_compact(
         }),
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -1141,6 +1158,7 @@ pub(crate) fn call_clear(
         }),
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -1176,6 +1194,7 @@ pub(crate) fn call_context(
         }),
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -1225,6 +1244,7 @@ pub(crate) fn call_plan(
             }),
             query_source: QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         },
     }
@@ -1345,6 +1365,7 @@ pub(crate) fn call_terminal_setup(
         allowed_tools: None,
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -1392,6 +1413,7 @@ pub(crate) fn call_copy(
             }),
             query_source: QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         },
         crate::commands::copy::copy::CopyCall::Picker(data) => {
@@ -1436,6 +1458,7 @@ pub(crate) fn call_rename(
                 local_action: None,
                 query_source: QuerySource::Prompt,
                 model: None,
+                effort: None,
                 result_text: None,
             }
         }
@@ -1449,6 +1472,7 @@ pub(crate) fn call_rename(
             }),
             query_source: QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         },
     }
@@ -1467,6 +1491,7 @@ pub(crate) fn call_rewind(
         local_action: Some(SlashCommandAction::OpenMessageSelector),
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -1484,6 +1509,7 @@ pub(crate) fn call_exit(
         local_action: Some(SlashCommandAction::Exit),
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }
@@ -1632,6 +1658,7 @@ fn process_slash_command_inner(
             local_action: None,
             query_source: QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         };
     };
@@ -1655,6 +1682,7 @@ fn process_slash_command_inner(
             local_action: None,
             query_source: QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         };
     }

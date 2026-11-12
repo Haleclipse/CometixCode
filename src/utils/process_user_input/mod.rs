@@ -63,6 +63,10 @@ pub struct ProcessUserInputBaseResult {
     /// Maps to CC `ProcessUserInputBaseResult.model`: a prompt command's own
     /// model, for this ask only (`QueryEngine.ts:488`).
     pub model: Option<String>,
+    /// Maps to CC `ProcessUserInputBaseResult.effort` (`processUserInput.ts:75`):
+    /// a prompt command's own effort, which the REPL lays over this turn's
+    /// `getAppState` (`REPL.tsx:3688-3696`).
+    pub effort: Option<crate::utils::effort::EffortValue>,
     /// Maps to CC `ProcessUserInputBaseResult.resultText`: the text a
     /// non-querying input leaves as the headless result (`QueryEngine.ts:625`).
     pub result_text: Option<String>,
@@ -114,7 +118,7 @@ pub fn apply_user_prompt_submit_hook_results(
                 );
             // CC `processUserInput.ts:194-208` returns a new result holding
             // only the warning, `shouldQuery: false` and the allowed tools:
-            // a prompt command's model, text and action go with it.
+            // a prompt command's model, effort, text and action go with it.
             result.messages = vec![RenderableMessage::system_notice(
                 uuid::Uuid::new_v4().to_string(),
                 format!("{message}\n\nOriginal prompt: {original_prompt}"),
@@ -122,6 +126,7 @@ pub fn apply_user_prompt_submit_hook_results(
             )];
             result.should_query = false;
             result.model = None;
+            result.effort = None;
             result.result_text = None;
             result.local_action = None;
             return;
@@ -316,6 +321,7 @@ mod tests {
             local_action: None,
             query_source: QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         }
     }
@@ -404,11 +410,12 @@ mod tests {
     }
 
     /// CC `processUserInput.ts:194-208`: the blocked result is a new object —
-    /// a prompt command's model and text do not survive it.
+    /// a prompt command's model, effort and text do not survive it.
     #[test]
     fn a_blocked_prompt_command_keeps_no_model_like_official() {
         let mut result = queried_result();
         result.model = Some("claude-haiku-test".to_string());
+        result.effort = Some(crate::utils::effort::EffortValue::Named("low".into()));
         result.result_text = Some("text".to_string());
         apply_user_prompt_submit_hook_results(
             &mut result,
@@ -422,6 +429,7 @@ mod tests {
         );
 
         assert_eq!((result.model, result.result_text), (None, None));
+        assert_eq!(result.effort, None);
     }
 
     /// CC `processUserInput.ts:238-261`: the hook's message joins the input —

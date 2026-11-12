@@ -7329,7 +7329,7 @@ mod tests {
             "the skill's allowed-tools must widen the NEXT tool use of the turn"
         );
         assert_eq!(
-            result.new_context.effort_value,
+            result.new_context.get_app_state().effort_value,
             Some(crate::utils::effort::EffortValue::Named("high".to_string()))
         );
         // Turn-scoped: the widening lives on the context handed forward, not in

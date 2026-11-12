@@ -140,8 +140,12 @@ pub struct HandlePromptSubmitResult {
     pub query_params: Option<QueryParams>,
     pub local_action: Option<SlashCommandAction>,
     /// `processUserInput`'s `model`, which `QueryEngine` reads
-    /// (`QueryEngine.ts:410-415`).
+    /// (`QueryEngine.ts:410-415`) and the REPL's `onQuery` resolves against
+    /// the session's (`handlePromptSubmit.ts:565-567`).
     pub model: Option<String>,
+    /// `processUserInput`'s `effort`, handed to the REPL's `onQuery`
+    /// (`handlePromptSubmit.ts:518`, `:570`).
+    pub effort: Option<crate::utils::effort::EffortValue>,
     /// `processUserInput`'s `resultText`, which `QueryEngine` reads.
     pub result_text: Option<String>,
 }
@@ -214,6 +218,7 @@ impl HandlePromptSubmit {
             query_params,
             local_action: processed.local_action,
             model: processed.model,
+            effort: processed.effort,
             result_text: processed.result_text,
         }
     }
@@ -259,6 +264,7 @@ impl HandlePromptSubmit {
             query_params,
             local_action: processed.local_action,
             model: processed.model,
+            effort: processed.effort,
             result_text: processed.result_text,
         }
     }
@@ -417,6 +423,7 @@ impl HandlePromptSubmit {
             query_params: None,
             local_action: None,
             model: None,
+            effort: None,
             result_text: None,
         };
         let mut is_first_command = true;
@@ -484,6 +491,8 @@ impl HandlePromptSubmit {
                 aggregate.should_query = result.should_query;
                 aggregate.allowed_tools = result.allowed_tools.clone().unwrap_or_default();
                 aggregate.local_action = result.local_action.clone();
+                aggregate.model = result.model.clone();
+                aggregate.effort = result.effort.clone();
                 if result.should_query {
                     let mut current =
                         Self::into_deferred_query(input, turn_id, result, tool_use_context.clone());
@@ -531,6 +540,7 @@ impl HandlePromptSubmit {
             query_params,
             local_action: processed.local_action,
             model: processed.model,
+            effort: processed.effort,
             result_text: processed.result_text,
         }
     }
@@ -902,6 +912,7 @@ mod tests {
             local_action: None,
             query_source: crate::constants::query_source::QuerySource::Prompt,
             model: None,
+            effort: None,
             result_text: None,
         };
 

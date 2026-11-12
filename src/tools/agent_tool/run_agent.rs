@@ -772,19 +772,6 @@ fn agent_read_file_state(
     }
 }
 
-/// Maps to CC `runAgent(...)` foreground path.
-/// Maps to CC `runAgent.ts#createSubagentContext` `effortValue =
-/// agentDefinition.effort !== undefined ? agentDefinition.effort : state.effortValue`.
-fn effective_agent_effort(
-    agent_definition: &AgentDefinition,
-    context: &ToolUseContext,
-) -> Option<crate::utils::effort::EffortValue> {
-    agent_definition
-        .effort
-        .clone()
-        .or_else(|| context.effort_value.clone())
-}
-
 pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentOutcome> {
     let start = Instant::now();
     // Maps to CC `runAgent.ts:347` `override?.agentId ? override.agentId :
@@ -1122,9 +1109,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         .agent_definition
         .critical_system_reminder_experimental
         .clone();
-    agent_tool_use_context.effort_value =
-        effective_agent_effort(input.agent_definition, input.context);
-    agent_tool_use_context.fast_mode = Some(false);
     agent_tool_use_context.channel_permission_callbacks =
         input.context.channel_permission_callbacks.clone();
     // Maps to CC `runAgent.ts:716-719`: preserve tool use results for
@@ -2360,28 +2344,6 @@ mod tests {
         assert_eq!(
             initial_agent_content_replacement_state(&input),
             Some(parent_state)
-        );
-    }
-
-    #[test]
-    fn effective_agent_effort_prefers_agent_definition_over_parent_context() {
-        let mut agent = AgentDefinition::new(
-            "custom",
-            "Use custom",
-            AgentDefinitionSource::ProjectSettings,
-        );
-        let context = ToolUseContext::default().with_effort_value(Some(
-            crate::utils::effort::EffortValue::Named("low".to_string()),
-        ));
-        assert_eq!(
-            effective_agent_effort(&agent, &context),
-            Some(crate::utils::effort::EffortValue::Named("low".to_string()))
-        );
-
-        agent.effort = Some(crate::utils::effort::EffortValue::Named("high".to_string()));
-        assert_eq!(
-            effective_agent_effort(&agent, &context),
-            Some(crate::utils::effort::EffortValue::Named("high".to_string()))
         );
     }
 
@@ -3949,6 +3911,7 @@ mod tests {
         );
         initial.set_tool_permission_context(parent_permission.clone());
         initial.effort_value = Some(crate::utils::effort::EffortValue::Named("high".into()));
+        initial.fast_mode = true;
         let store = crate::state::store::AppStore::new(initial, None);
         let parent = ToolUseContext::default().with_app_store(store.clone());
 
@@ -3991,6 +3954,9 @@ mod tests {
             read.effort_value,
             Some(crate::utils::effort::EffortValue::Named("low".into()))
         );
+        // Nothing overlays `fastMode` (`:416-497`): the agent's requests
+        // follow the session's (`query.ts:671-673`).
+        assert!(read.fast_mode);
         // None of it is in the parent's state.
         assert_eq!(store.tool_permission_context(), parent_permission);
         assert_eq!(

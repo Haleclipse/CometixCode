@@ -660,12 +660,11 @@ impl crate::tool::ToolCall for WebSearchTool {
                 .is_some_and(|prompt| !prompt.is_empty());
             options.tool_choice = tool_choice;
             options.extra_tool_schemas = Some(vec![make_tool_schema(args)]);
-            // CC :286-289: agents / agentId ride the options bag. effortValue
-            // is CC's live `appState.effortValue` (:267/:289); the context
-            // snapshot hydrated at query start is this port's nearest carrier.
+            // CC :286-289: agents / agentId ride the options bag; effortValue
+            // is `appState.effortValue` of the call's read (:267, :289).
             options.agents = context.agent_definitions.active_agents.clone();
             options.agent_id = context.agent_id.clone().map(crate::types::ids::AgentId);
-            options.effort_value = context.effort_value.clone();
+            options.effort_value = context.get_app_state().effort_value.clone();
             options.mcp_tools = Vec::new();
             options.query_tracking = context.query_tracking.clone();
             options.abort_signal = Some(context.abort_controller.signal());

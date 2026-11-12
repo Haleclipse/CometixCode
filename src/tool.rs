@@ -143,11 +143,10 @@ pub struct AppStoreRef {
     /// Whether [`Self::store`] is a session's store (`true`) or the private one
     /// a context starts with.
     ///
-    /// Transitional. The context still carries copies of some state
-    /// (`effort_value`, `fast_mode`, `channel_permission_callbacks`)
-    /// that a caller with no session store sets on the context itself; their
-    /// readers go through [`ToolUseContext::session_app_state`] and fall back
-    /// to the copy. It goes away with the last of those copies.
+    /// Transitional. Bookkeeping that is skipped when no session store is
+    /// attached reads it through [`Self::session_store`] and
+    /// [`ToolUseContext::session_app_state`]; it goes away with them
+    /// (`docs/STATE_MODEL_FIDELITY_CENSUS.md` §6.6).
     pub attached: bool,
     /// Maps to: CC `shareSetAppState` (default true).
     pub writable: bool,
@@ -1570,11 +1569,6 @@ pub struct ToolUseContext {
     pub main_loop_model: Option<String>,
     /// Maps to official `ToolUseContext.options.thinkingConfig`.
     pub thinking_config: Option<crate::utils::thinking::ThinkingConfig>,
-    /// Maps to CC `ToolUseContext.getAppState().fastMode` snapshot at query start.
-    pub fast_mode: Option<bool>,
-    /// Maps to CC `AppState.effortValue` as observed by
-    /// `runAgent.ts#createSubagentContext` for nested agent effort fallback.
-    pub effort_value: Option<crate::utils::effort::EffortValue>,
     /// Maps to CC `ToolUseContext.options.mcpClients` (`Tool.ts:166`): the
     /// connections captured when the context was built. MCP tools, commands
     /// and the live connection list are `getAppState().mcp`, not options.
@@ -1743,8 +1737,6 @@ impl ToolUseContext {
             tools,
             main_loop_model: None,
             thinking_config: None,
-            fast_mode: None,
-            effort_value: None,
             mcp_clients: Vec::new(),
             mcp_resources: std::collections::BTreeMap::new(),
             is_non_interactive_session: false,
@@ -1795,9 +1787,6 @@ impl ToolUseContext {
         self.channel_permission_callbacks = snap.channel_permission_callbacks.clone();
         self.verbose = snap.verbose;
         self.agent_definitions = snap.agent_definitions.clone();
-        if self.effort_value.is_none() {
-            self.effort_value = snap.effort_value.clone();
-        }
         if self.main_loop_model.is_none() {
             // Maps to CC wiring `useMainLoopModel()` into
             // `toolUseContext.options.mainLoopModel` (API-ready full name).
@@ -2018,19 +2007,6 @@ impl ToolUseContext {
         thinking_config: Option<crate::utils::thinking::ThinkingConfig>,
     ) -> Self {
         self.thinking_config = thinking_config;
-        self
-    }
-
-    pub fn with_fast_mode(mut self, fast_mode: Option<bool>) -> Self {
-        self.fast_mode = fast_mode;
-        self
-    }
-
-    pub fn with_effort_value(
-        mut self,
-        effort_value: Option<crate::utils::effort::EffortValue>,
-    ) -> Self {
-        self.effort_value = effort_value;
         self
     }
 
@@ -2869,6 +2845,27 @@ impl ToolUseContext {
             context: self,
             value,
         }
+    }
+
+    /// Test support: the session's `fastMode` (`AppState.fastMode`), set in
+    /// this context's store.
+    pub(crate) fn with_fast_mode(self, fast_mode: bool) -> Self {
+        self.app_store
+            .store
+            .replace_with(|state| state.fast_mode = fast_mode);
+        self
+    }
+
+    /// Test support: the session's `effortValue` (`AppState.effortValue`), set
+    /// in this context's store.
+    pub(crate) fn with_effort_value(
+        self,
+        effort_value: Option<crate::utils::effort::EffortValue>,
+    ) -> Self {
+        self.app_store
+            .store
+            .replace_with(|state| state.effort_value = effort_value);
+        self
     }
 
     /// Test support: [`Self::mcp_state_mut`] as a builder step.

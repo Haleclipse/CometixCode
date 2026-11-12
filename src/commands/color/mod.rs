@@ -39,6 +39,7 @@ pub fn dispatch(
         }),
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }

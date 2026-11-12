@@ -137,9 +137,6 @@ impl SkillContextModifier {
     /// rule for the sibling effort override ("wrapping getAppState keeps the
     /// override out of the global store so background agents and UI
     /// subscribers never see it").
-    ///
-    /// The context still carries `effort_value` as a field the request reads,
-    /// so that is set as well.
     pub fn modify_context(&self, context: &mut crate::tool::ToolUseContext) {
         // `if (allowedTools.length > 0)` — union into `alwaysAllowRules.command`.
         // CC dedupes with `new Set([...existing, ...allowedTools])` over rule
@@ -184,11 +181,9 @@ impl SkillContextModifier {
 
         // `if (effort !== undefined)` — presence, not truthiness.
         if let Some(effort) = self.effort.clone() {
-            let reported = effort.clone();
             context.wrap_get_app_state(move |state| {
-                state.effort_value = Some(reported.clone());
+                state.effort_value = Some(effort.clone());
             });
-            context.effort_value = Some(effort);
         }
     }
 }
@@ -1297,8 +1292,10 @@ mod tests {
             )]
         );
         assert_eq!(context.main_loop_model.as_deref(), Some("opus"));
+        // CC `SkillTool.ts:822-836`: the effort is what the wrapped
+        // `getAppState` reports.
         assert_eq!(
-            context.effort_value,
+            context.get_app_state().effort_value,
             Some(crate::utils::effort::EffortValue::Named("high".to_string()))
         );
     }

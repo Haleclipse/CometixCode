@@ -1061,7 +1061,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             .unwrap_or(false);
     context.custom_system_prompt = custom_system_prompt;
     context.append_system_prompt = append_system_prompt;
-    context.effort_value = initial_state.effort_value.clone();
     // CC QueryEngine.ts:348/496 — the config's handleElicitation leg rides the
     // tool-use context so MCP URL-elicitation retries reach the SDK consumer.
     context.handle_elicitation = handle_elicitation;
@@ -1107,7 +1106,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         }
         None => crate::tool::InteractivePermissionSink::default(),
     };
-    context.fast_mode = Some(initial_state.fast_mode);
     // `--max-budget-usd` is `Number(value)` (`main.tsx:1450-1460`).
     context.max_budget_usd = config
         .max_budget_usd
@@ -1606,12 +1604,11 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     };
     let mut acknowledged = replay_acks.is_empty();
     let mut context = base.tool_use_context;
-    // The engine's own `getAppState` and this ask's model and effort
+    // The engine's own `getAppState` and this ask's model
     // (`QueryEngine.ts:335-395`), kept apart from whatever the running query
     // does to its context.
     let engine_app_store = context.app_store.clone();
     let engine_main_loop_model = context.main_loop_model.clone();
-    let engine_effort_value = context.effort_value.clone();
     // Maps to CC `QueryEngine.ts:641-654`: every selectable user message from
     // the input is snapshotted under its own id. SDK checkpointing is opt-in
     // through `file_history_enabled()` and only runs for persisted sessions.
@@ -1909,13 +1906,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                     context = next.as_ref().clone();
                     // The query's context can hold what one of its tools
                     // changed for the rest of that query: a wrapped
-                    // `getAppState`, a model, an effort (`SkillTool.ts:775-838`).
-                    // What the engine reads between asks (`get_context_usage`,
-                    // `print.ts:2961-2975`: `getMainLoopModel()`,
-                    // `getAppState()`) is its own.
+                    // `getAppState` (allowed tools, an effort) and a model
+                    // (`SkillTool.ts:775-838`). What the engine reads between
+                    // asks (`get_context_usage`, `print.ts:2961-2975`:
+                    // `getMainLoopModel()`, `getAppState()`) is its own.
                     context.app_store = engine_app_store.clone();
                     context.main_loop_model = engine_main_loop_model.clone();
-                    context.effort_value = engine_effort_value.clone();
                 }
                 // The prompt leg of the main thread's `canUseTool`. The query
                 // actor records the answer (`QueryEngine.ts:261-268`).
@@ -3755,9 +3751,10 @@ mod tests {
         state.fast_mode = true;
         let store = crate::state::store::AppStore::new(state, None);
         let mut stale = crate::tool::ToolUseContext::default().with_app_store(store.clone());
-        stale.effort_value = None;
-        stale.fast_mode = Some(false);
+        // What the previous ask's skill left on its `getAppState`: its own
+        // effort and its allowed tools.
         stale.wrap_get_app_state(|state| {
+            state.effort_value = Some(crate::utils::effort::EffortValue::Named("low".into()));
             let mut permission = (*state.tool_permission_context).clone();
             permission.always_allow_rules.insert(
                 crate::types::permissions::PermissionRuleSource::Command,
@@ -3793,11 +3790,12 @@ mod tests {
 
         assert_eq!(result, Ok(()));
         let context = engine.context().expect("the context stays");
+        let read = context.get_app_state();
         assert_eq!(
-            (context.effort_value.clone(), context.fast_mode),
+            (read.effort_value.clone(), read.fast_mode),
             (
                 Some(crate::utils::effort::EffortValue::Named("high".into())),
-                Some(true)
+                true
             )
         );
         assert!(!context.commands.is_empty());

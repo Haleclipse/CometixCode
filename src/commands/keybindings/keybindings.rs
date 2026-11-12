@@ -103,6 +103,7 @@ pub fn call(
         }),
         query_source: QuerySource::Prompt,
         model: None,
+        effort: None,
         result_text: None,
     }
 }

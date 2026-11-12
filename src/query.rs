@@ -79,14 +79,11 @@ pub struct QueryParams {
 }
 
 impl QueryParams {
-    /// Ensure the seeded ToolUseContext is ready for the actor.
-    /// Fills tools from permission context when empty, and default effort.
+    /// Ensure the seeded ToolUseContext is ready for the actor: fills the
+    /// tool pool when empty.
     pub fn ensure_tool_use_context_ready(&mut self) {
         if self.tool_use_context.tools.is_empty() {
             self.tool_use_context.tools = self.default_tool_pool();
-        }
-        if self.tool_use_context.effort_value.is_none() {
-            self.tool_use_context.effort_value = crate::utils::effort::get_initial_effort_setting();
         }
     }
 
@@ -731,7 +728,8 @@ where
         &params.query_source,
         &system_prompt,
         &system_context,
-        &app_state.mcp,
+        &app_state,
+        config::build_query_config().gates.fast_mode_enabled,
         &params.tool_use_context,
     );
     let mut stream = crate::query::deps::QueryDeps::call_model(&deps, request).await?;
@@ -1298,7 +1296,8 @@ where
                 &params.query_source,
                 &system_prompt,
                 &system_context,
-                &app_state.mcp,
+                &app_state,
+                query_config.gates.fast_mode_enabled,
                 &params.tool_use_context,
             );
             // Maps to CC `callModel({ signal: toolUseContext.abortController.signal })`.
@@ -3539,12 +3538,11 @@ where
         // ...update.newContext, queryTracking }`: the rest of the query runs
         // on the context its tools handed back. A tool's `contextModifier`
         // (`Tool.ts:329-330`; `SkillTool.ts:775-838` is the only producer)
-        // changes these three: the `getAppState` wrapper chain,
-        // `options.mainLoopModel`, and the effort the wrapper reports.
+        // changes two: the `getAppState` wrapper chain (which is where its
+        // allowed tools and effort live) and `options.mainLoopModel`.
         params.tool_use_context.app_store.get_state_override =
             tool_use_context.app_store.get_state_override.clone();
         params.tool_use_context.main_loop_model = tool_use_context.main_loop_model.clone();
-        params.tool_use_context.effort_value = tool_use_context.effort_value.clone();
         resume_restore_stores = tool_use_context.resume_restore_stores.clone();
         params.tool_use_context.resume_restore_stores = resume_restore_stores.clone();
         pending_tool_use_summary = start_pending_tool_use_summary(
@@ -4245,7 +4243,6 @@ fn query_tool_use_context(
         .with_query_tracking(query_tracking)
         .with_resume_restore_stores(resume_restore_stores.clone())
         .with_content_replacement_state(content_replacement_state)
-        .with_effort_value(crate::utils::effort::get_initial_effort_setting())
         .with_messages(messages);
     context.mcp_clients = mcp_clients.to_vec();
     context.mcp_resources = mcp_resources.clone();
@@ -4261,7 +4258,8 @@ fn build_call_model_request(
     query_source: &QuerySource,
     system_prompt: &[String],
     system_context: &std::collections::BTreeMap<String, String>,
-    mcp_state: &crate::state::app_state_store::McpState,
+    app_state: &crate::state::app_state_store::AppState,
+    fast_mode_enabled: bool,
     tool_use_context: &crate::tool::ToolUseContext,
 ) -> crate::query::deps::CallModelRequest {
     // Maps to CC `query.ts` building the `deps.callModel({ messages,
@@ -4312,21 +4310,22 @@ fn build_call_model_request(
         .is_some_and(|prompt| !prompt.is_empty());
     // Maps to CC `query.ts` `fallbackModel: toolUseContext.options.fallbackModel`.
     options.fallback_model = tool_use_context.fallback_model.clone();
-    options.effort_value = tool_use_context
-        .effort_value
-        .clone()
-        .or_else(crate::utils::effort::get_initial_effort_setting);
-    options.fast_mode = tool_use_context
-        .fast_mode
-        .map(|enabled| enabled && crate::utils::fast_mode::is_fast_mode_enabled());
-    // Maps to CC `query.ts` → `services/api/claude.ts` advisor option. Read
-    // the live AppState slot so `/advisor` takes effect on the next turn;
-    // headless contexts fall back to the merged settings snapshot.
-    options.advisor_model = tool_use_context
-        .get_app_state()
-        .advisor_model
-        .clone()
-        .or_else(|| crate::utils::advisor::get_initial_advisor_setting());
+    // CC `query.ts:694` `effortValue: appState.effortValue`, the iteration's
+    // read (`:570`); a subagent's or a skill's effort is what its
+    // `getAppState` wrapper reports (`runAgent.ts:481-497`,
+    // `SkillTool.ts:822-836`). The settings' effort reaches the state at
+    // startup (`main.tsx:3712`, `:4151`), not here: after `/effort auto` the
+    // state holds none and the request carries none.
+    options.effort_value = app_state.effort_value.clone();
+    // CC `query.ts:671-673` `...(config.gates.fastModeEnabled && { fastMode:
+    // appState.fastMode })`, the gate the query snapshotted on entry
+    // (`query.ts:295`, `query/config.ts:44`). Nothing overlays `fastMode` for
+    // a subagent: the agent's requests follow the session's fast mode.
+    options.fast_mode = fast_mode_enabled.then_some(app_state.fast_mode);
+    // Maps to CC `query.ts:695` `advisorModel: appState.advisorModel`, so
+    // `/advisor` takes effect on the next request. The settings' advisor
+    // reaches the state at startup (`main.tsx:3102`, `:4153`).
+    options.advisor_model = app_state.advisor_model.clone();
     // Maps to CC `query.ts:666-669` `getToolPermissionContext: async () =>
     // appState.toolPermissionContext` — resolved here as a snapshot of the
     // same live projection this request already builds its tool pool from;
@@ -4349,9 +4348,9 @@ fn build_call_model_request(
     // Anything that chains this onto `tools` re-opens the `mcp__server` deny
     // bypass `assemble_tool_pool` closes (`tools.ts:352`) and duplicates every
     // MCP tool definition in the payload.
-    options.mcp_tools = mcp_state.tools.clone();
+    options.mcp_tools = app_state.mcp.tools.clone();
     options.has_pending_mcp_servers = Some(crate::services::mcp::client::has_pending_mcp_servers(
-        mcp_state,
+        &app_state.mcp,
     ));
     // Maps to CC `query.ts:660` `tools: toolUseContext.options.tools`, i.e. the
     // pool `useMergedTools` assembled (`hooks/useMergedTools.ts:30` →
@@ -4362,7 +4361,7 @@ fn build_call_model_request(
     // and direct unit calls. It must still yield the same complete pool —
     // `get_tools` is the built-in half only and would drop every MCP tool.
     let tools = if tool_use_context.tools.is_empty() {
-        crate::tools::assemble_tool_pool(&permission_context, &mcp_state.tools)
+        crate::tools::assemble_tool_pool(&permission_context, &app_state.mcp.tools)
     } else {
         tool_use_context.tools.clone()
     };
@@ -6119,20 +6118,6 @@ mod tests {
 
         assert_eq!(context.agent_id.as_deref(), Some("reviewer@alpha"));
         crate::utils::teammate::clear_dynamic_team_context();
-    }
-
-    #[test]
-    fn tool_use_context_seed_carries_effort_for_nested_agents() {
-        // Maps to: nested agents write effort onto ToolUseContext before
-        // spawn_query (formerly QueryRuntimeOptions.effort_value).
-        let context = crate::tool::ToolUseContext::default().with_effort_value(Some(
-            crate::utils::effort::EffortValue::Named("low".to_string()),
-        ));
-
-        assert_eq!(
-            context.effort_value,
-            Some(crate::utils::effort::EffortValue::Named("low".to_string()))
-        );
     }
 
     #[test]
@@ -8241,7 +8226,8 @@ mod tests {
             &QuerySource::Prompt,
             &base_system_prompt,
             &system_context,
-            &crate::state::app_state_store::McpState::default(),
+            &crate::state::app_state_store::AppState::default(),
+            true,
             &crate::tool::ToolUseContext::default(),
         );
 
@@ -8278,7 +8264,8 @@ mod tests {
             &QuerySource::Prompt,
             &[],
             &std::collections::BTreeMap::new(),
-            &crate::state::app_state_store::McpState::default(),
+            &crate::state::app_state_store::AppState::default(),
+            true,
             &interactive_ctx,
         );
         assert!(!interactive_request.options.is_non_interactive_session);
@@ -8294,7 +8281,8 @@ mod tests {
             &QuerySource::Prompt,
             &[],
             &std::collections::BTreeMap::new(),
-            &crate::state::app_state_store::McpState::default(),
+            &crate::state::app_state_store::AppState::default(),
+            true,
             &non_interactive_ctx,
         );
         assert!(non_interactive_request.options.is_non_interactive_session);
@@ -8366,7 +8354,11 @@ mod tests {
             &QuerySource::Prompt,
             &["seeded system prompt".to_string()],
             &std::collections::BTreeMap::new(),
-            &mcp_state,
+            &crate::state::app_state_store::AppState {
+                mcp: std::sync::Arc::new(mcp_state.clone()),
+                ..Default::default()
+            },
+            true,
             &seed,
         );
 
@@ -8421,7 +8413,11 @@ mod tests {
             &QuerySource::Prompt,
             &["seeded system prompt".to_string()],
             &std::collections::BTreeMap::new(),
-            &mcp_state,
+            &crate::state::app_state_store::AppState {
+                mcp: std::sync::Arc::new(mcp_state.clone()),
+                ..Default::default()
+            },
+            true,
             &seed,
         );
 
@@ -8470,7 +8466,7 @@ mod tests {
             .with_effort_value(Some(crate::utils::effort::EffortValue::Named(
                 "medium".to_string(),
             )))
-            .with_fast_mode(Some(false));
+            .with_fast_mode(false);
 
         let request = build_call_model_request(
             Vec::new(),
@@ -8478,7 +8474,8 @@ mod tests {
             &QuerySource::Agent,
             &[],
             &std::collections::BTreeMap::new(),
-            &crate::state::app_state_store::McpState::default(),
+            &seeded.get_app_state(),
+            true,
             &seeded,
         );
 
@@ -8503,14 +8500,15 @@ mod tests {
     fn build_call_model_request_forwards_explicit_fast_mode_owner_state() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::remove("CLAUDE_CODE_DISABLE_FAST_MODE");
-        let seeded = crate::tool::ToolUseContext::default().with_fast_mode(Some(true));
+        let seeded = crate::tool::ToolUseContext::default().with_fast_mode(true);
         let request = build_call_model_request(
             Vec::new(),
             ToolPermissionContext::default(),
             &QuerySource::Prompt,
             &[],
             &std::collections::BTreeMap::new(),
-            &crate::state::app_state_store::McpState::default(),
+            &seeded.get_app_state(),
+            true,
             &seeded,
         );
         assert_eq!(request.options.fast_mode, Some(true));
@@ -8531,7 +8529,8 @@ mod tests {
             &QuerySource::Prompt,
             &[],
             &std::collections::BTreeMap::new(),
-            &crate::state::app_state_store::McpState::default(),
+            &crate::state::app_state_store::AppState::default(),
+            true,
             &crate::tool::ToolUseContext::default(),
         );
         assert_eq!(request.options.model, "default-opus");
@@ -8560,7 +8559,8 @@ mod tests {
             &QuerySource::Prompt,
             &[],
             &std::collections::BTreeMap::new(),
-            &crate::state::app_state_store::McpState::default(),
+            &crate::state::app_state_store::AppState::default(),
+            true,
             &crate::tool::ToolUseContext::default(),
         );
         assert_eq!(guarded_request.options.model, "default-sonnet");
