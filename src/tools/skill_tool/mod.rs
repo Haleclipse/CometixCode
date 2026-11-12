@@ -274,12 +274,11 @@ fn skill_has_only_safe_properties(command: &crate::commands::Command) -> bool {
 /// The catalog root is `getProjectRoot()` (`:91-92`): skills stay those of the
 /// project the session started in, inside a worktree or an agent's cwd too.
 fn get_all_commands(context: &crate::tool::ToolUseContext) -> Vec<crate::commands::Command> {
+    // CC `SkillTool.ts:86-90` reads `context.getAppState().mcp.commands` ahead
+    // of the catalog load (`:92`).
+    let app_state = context.get_app_state();
     let mut commands = crate::commands::get_commands(&crate::bootstrap::state::get_project_root());
-    let state = context.session_app_state();
-    let mcp_commands = state
-        .as_ref()
-        .map_or(&context.mcp_state.commands, |state| &state.mcp.commands);
-    for command in mcp_commands.iter().filter(|command| {
+    for command in app_state.mcp.commands.iter().filter(|command| {
         command.kind == crate::commands::CommandKind::Prompt
             && command.loaded_from == Some(crate::skills::load_skills_dir::SkillLoadedFrom::Mcp)
     }) {
@@ -866,11 +865,11 @@ mod tests {
         disabled.name = "skill-disabled-probe".into();
         disabled.loaded_from = Some(crate::skills::load_skills_dir::SkillLoadedFrom::Mcp);
         disabled.disable_model_invocation = true;
-        context.mcp_state.commands.push(disabled);
+        context.mcp_state_mut().commands.push(disabled);
         let mut plain = crate::commands::Command::from_skill(skill_fixture(None));
         plain.name = "plain-mcp-prompt-probe".into();
         plain.loaded_from = None;
-        context.mcp_state.commands.push(plain);
+        context.mcp_state_mut().commands.push(plain);
         for (name, code, text) in [
             ("skill-disabled-probe", 4, "disable-model-invocation"),
             ("plain-mcp-prompt-probe", 2, "Unknown skill"),
@@ -885,7 +884,7 @@ mod tests {
         let mut duplicate = crate::commands::Command::from_skill(skill_fixture(None));
         duplicate.name = "init".into();
         duplicate.loaded_from = Some(crate::skills::load_skills_dir::SkillLoadedFrom::Mcp);
-        context.mcp_state.commands.push(duplicate);
+        context.mcp_state_mut().commands.push(duplicate);
         let catalog = get_all_commands(&context);
         assert_eq!(
             catalog
@@ -1515,7 +1514,7 @@ mod tests {
         skill.loaded_from = Some(crate::skills::load_skills_dir::SkillLoadedFrom::Mcp);
         let mut context = crate::tool::ToolUseContext::default();
         context
-            .mcp_state
+            .mcp_state_mut()
             .commands
             .extend([prompt("summarize"), skill]);
 

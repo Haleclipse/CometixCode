@@ -301,7 +301,9 @@ fn initial_agent_content_replacement_state(
 
 #[derive(Debug, Default)]
 struct AgentMcpInitialization {
-    mcp_state: crate::state::app_state_store::McpState,
+    /// CC `mergedMcpClients` (`runAgent.ts:648-655`): the parent's clients
+    /// with the agent's own.
+    mcp_clients: Vec<crate::services::mcp::types::McpServerConnection>,
     tools: Vec<Tool>,
     cleanup: AgentMcpCleanup,
 }
@@ -343,17 +345,17 @@ impl Drop for AgentMcpCleanup {
 /// Maps to: CC `runAgent.ts:95-217` `initializeAgentMcpServers`.
 async fn initialize_agent_mcp_servers(
     agent_definition: &AgentDefinition,
-    parent_state: &crate::state::app_state_store::McpState,
+    parent_clients: &[crate::services::mcp::types::McpServerConnection],
 ) -> AgentMcpInitialization {
     let Some(specs) = agent_definition.mcp_servers.as_ref() else {
         return AgentMcpInitialization {
-            mcp_state: parent_state.clone(),
+            mcp_clients: parent_clients.to_vec(),
             ..AgentMcpInitialization::default()
         };
     };
     if specs.is_empty() {
         return AgentMcpInitialization {
-            mcp_state: parent_state.clone(),
+            mcp_clients: parent_clients.to_vec(),
             ..AgentMcpInitialization::default()
         };
     }
@@ -370,12 +372,12 @@ async fn initialize_agent_mcp_servers(
             "skipping user-controlled agent MCP servers due to strict plugin-only MCP policy"
         );
         return AgentMcpInitialization {
-            mcp_state: parent_state.clone(),
+            mcp_clients: parent_clients.to_vec(),
             ..AgentMcpInitialization::default()
         };
     }
 
-    let mut state = parent_state.clone();
+    let mut clients = parent_clients.to_vec();
     let mut tools = Vec::new();
     let mut cleanup = AgentMcpCleanup::default();
 
@@ -403,6 +405,11 @@ async fn initialize_agent_mcp_servers(
             cleanup.connecting = Some((name.clone(), config.clone()));
         }
         let client = crate::services::mcp::client::connect_to_server(&name, &config).await;
+        // CC `:173` `agentClients.push(client)`, connected or not; the return
+        // is `[...parentClients, ...agentClients]` (`:213-214`), so a name the
+        // parent holds is there twice and a `find` by name reaches the
+        // parent's entry first.
+        clients.push(client.clone());
         if is_newly_created {
             cleanup.connecting = None;
             cleanup.newly_created_clients.push(client.clone());
@@ -417,12 +424,6 @@ async fn initialize_agent_mcp_servers(
                 status = ?client.connection_type(),
                 "failed to connect to agent MCP server"
             );
-            // CC appends the agent's clients to the parent's
-            // (`runAgent.ts:213-214`): an entry the parent already holds stays
-            // as it is, with any tools it carries.
-            if !state.clients.iter().any(|server| server.name() == name) {
-                state.clients.push(client);
-            }
             continue;
         }
         // CC `fetchToolsForClient(client)`: memoized by name and refreshed on
@@ -435,22 +436,11 @@ async fn initialize_agent_mcp_servers(
             tools = server_tools.len(),
             "connected to agent MCP server"
         );
-        tools.extend(server_tools.iter().cloned());
-        // The agent fetches the tools only; the prompts and resources state
-        // already holds for the server stay.
-        crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
-            &mut state,
-            crate::services::mcp::use_manage_mcp_connections::McpPendingUpdate {
-                server: client,
-                tools: Some(server_tools),
-                commands: None,
-                resources: None,
-            },
-        );
+        tools.extend(server_tools);
     }
 
     AgentMcpInitialization {
-        mcp_state: state,
+        mcp_clients: clients,
         tools,
         cleanup,
     }
@@ -908,12 +898,7 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     let available_tools = match input.available_tools.clone() {
         Some(tools) => tools,
         None => {
-            assemble_worker_tools(
-                input.context,
-                &app_state.tool_permission_context,
-                input.agent_definition,
-            )
-            .await?
+            assemble_worker_tools(&app_state, input.agent_definition).await?
         }
     };
     // Maps to: CC `runAgent.ts:500-502` `const resolvedTools = useExactTools
@@ -1034,7 +1019,7 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     );
 
     let mut agent_mcp =
-        initialize_agent_mcp_servers(input.agent_definition, &input.context.mcp_state).await;
+        initialize_agent_mcp_servers(input.agent_definition, &input.context.mcp_clients).await;
     let resolved_tools = merge_agent_mcp_tools(resolved_tools, agent_mcp.tools.clone());
 
     let mut agent_content_replacement_state = initial_agent_content_replacement_state(&input);
@@ -1063,7 +1048,13 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     } else {
         Some(ThinkingConfig::Disabled)
     };
-    agent_options.mcp_state = agent_mcp.mcp_state.clone();
+    // CC `runAgent.ts:685-686` `mcpClients: mergedMcpClients, mcpResources:
+    // toolUseContext.options.mcpResources`.
+    agent_options.mcp_clients = agent_mcp.mcp_clients.clone();
+    // CC's `agentOptions` (`runAgent.ts:668-694`) is a fresh object with no
+    // `refreshTools`: the agent's loop keeps the pool it was given rather than
+    // taking the main thread's.
+    agent_options.refresh_tools = crate::tool::RefreshToolsCallback::default();
     // Maps to CC `runAgent.ts:668-672` `isNonInteractiveSession: useExactTools
     // ? toolUseContext.options.isNonInteractiveSession : isAsync ? true :
     // (toolUseContext.options.isNonInteractiveSession ?? false)` — fork
@@ -1671,35 +1662,7 @@ fn subagent_hook_config(agent_id: &str) -> Option<crate::services::hooks::Regist
     (!config.is_empty()).then_some(config)
 }
 
-/// Maps to: CC `AgentTool.tsx:833-845` — the `workerTools` the caller computes
-/// and hands to `runAgent` as `availableTools`, and `resumeAgent.ts:158-164`
-/// for the non-fork resume. Both are
-/// `assembleToolPool(workerPermissionContext, appState.mcp.tools)`, with CC's
-/// stated reason at `:834-837`: "Workers always get their tools from
-/// assembleToolPool with their own permission mode, so they aren't affected by
-/// the parent's tool restrictions."
-///
-/// That is why the parent's `context.tools` is NOT unioned in: a nested agent
-/// must see the full MCP set, not the frontmatter-narrowed pool its parent was
-/// left with.
-///
-/// `appState` is `toolUseContext.getAppState()` (`AgentTool.tsx:407`), so the
-/// MCP source follows the same live-store rule as `agent_tool/mod.rs
-/// #live_mcp_state`, including its fallback: CC always has a store, so the
-/// query-start `context.mcp_state` snapshot branch has no CC counterpart and
-/// exists only for contexts built without one (tests, direct headless callers).
-fn available_tools_for_agent(
-    context: &ToolUseContext,
-    permission_context: &crate::tool::ToolPermissionContext,
-) -> Vec<Tool> {
-    let mcp_tools = context
-        .session_app_state()
-        .map(|state| state.mcp.tools.clone())
-        .unwrap_or_else(|| context.mcp_state.tools.clone());
-    crate::tools::assemble_tool_pool(permission_context, &mcp_tools)
-}
-
-/// Maps to: CC `AgentTool.tsx:838-845` and `resumeAgent.ts:159-164`, the
+/// Maps to: CC `AgentTool.tsx:833-845` and `resumeAgent.ts:158-164`, the
 /// `workerTools` both callers of `runAgent` compute for it:
 ///
 /// ```ts
@@ -1710,29 +1673,36 @@ fn available_tools_for_agent(
 /// const workerTools = assembleToolPool(workerPermissionContext, appState.mcp.tools)
 /// ```
 ///
-/// `appState` there is the caller's ENTRY read (`AgentTool.tsx:407`,
-/// `resumeAgent.ts:56`), so `permission_context` is the value the caller took
-/// before its awaits (the required-MCP-server wait, the worktree), not a read
-/// made here. The MCP half is [`available_tools_for_agent`]'s.
+/// CC's stated reason (`:834-837`): "Workers always get their tools from
+/// assembleToolPool with their own permission mode, so they aren't affected by
+/// the parent's tool restrictions." That is why the parent's `options.tools`
+/// is not an input: a nested agent sees the full MCP set, not the
+/// frontmatter-narrowed pool its parent was left with.
+///
+/// `app_state` is the caller's ENTRY read (`AgentTool.tsx:407`,
+/// `resumeAgent.ts:56`), taken before its awaits (the required-MCP-server
+/// wait, the worktree) — both the permission context and the MCP tools are
+/// that read's, so a server that finished connecting during the wait is not
+/// in the pool.
 ///
 /// A4: the eager Agent schema also reads plugin promises, so the assembly runs
 /// on the blocking pool, off the process loop background agents publish on.
 /// A5: that thread carries the caller's async-context stores (CC's ALS reaches
 /// this call).
 pub(crate) async fn assemble_worker_tools(
-    context: &ToolUseContext,
-    permission_context: &crate::tool::ToolPermissionContext,
+    app_state: &crate::state::app_state_store::AppState,
     agent_definition: &AgentDefinition,
 ) -> anyhow::Result<Vec<Tool>> {
-    let mut worker_permission_context = permission_context.clone();
+    let mut worker_permission_context = (*app_state.tool_permission_context).clone();
     worker_permission_context.mode = agent_definition
         .permission_mode
         .unwrap_or(PermissionMode::AcceptEdits);
-    let context = context.clone();
+    let mcp = std::sync::Arc::clone(&app_state.mcp);
     let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
     Ok(tokio::task::spawn_blocking(move || {
-        async_context
-            .sync_scope(|| available_tools_for_agent(&context, &worker_permission_context))
+        async_context.sync_scope(|| {
+            crate::tools::assemble_tool_pool(&worker_permission_context, &mcp.tools)
+        })
     })
     .await?)
 }
@@ -3111,10 +3081,10 @@ mod tests {
         };
 
         let initialized =
-            futures::executor::block_on(initialize_agent_mcp_servers(&agent, &parent_state));
+            futures::executor::block_on(initialize_agent_mcp_servers(&agent, &parent_state.clients));
 
         let _ = std::fs::remove_dir_all(root);
-        assert_eq!(initialized.mcp_state, parent_state);
+        assert_eq!(initialized.mcp_clients, parent_state.clients);
         assert!(initialized.tools.is_empty());
         assert!(initialized.cleanup.newly_created_clients.is_empty());
     }
@@ -3193,7 +3163,7 @@ mod tests {
                     AgentDefinitionSource::UserSettings,
                 );
                 agent.mcp_servers = Some(vec![AgentMcpServerSpec::Reference("shared".to_string())]);
-                let initialized = initialize_agent_mcp_servers(&agent, &parent_state).await;
+                let initialized = initialize_agent_mcp_servers(&agent, &parent_state.clients).await;
 
                 assert_eq!(fixture.count("initialize"), 1);
                 assert_eq!(fixture.count("tools/list"), 2);
@@ -3207,11 +3177,10 @@ mod tests {
                     ["mcp__shared__lookup_2"]
                 );
                 let shared = initialized
-                    .mcp_state
-                    .clients
+                    .mcp_clients
                     .iter()
                     .find(|server| server.name() == "shared")
-                    .expect("the agent's state holds the server");
+                    .expect("the merged clients hold the server");
                 assert_eq!(connection_id(shared), parent_connection_id);
                 drop(initialized);
 
@@ -3272,11 +3241,7 @@ mod tests {
                         config: broken,
                     },
                 ]);
-                let initialized = initialize_agent_mcp_servers(
-                    &agent,
-                    &crate::state::app_state_store::McpState::default(),
-                )
-                .await;
+                let initialized = initialize_agent_mcp_servers(&agent, &[]).await;
 
                 assert_eq!(
                     initialized
@@ -3288,22 +3253,20 @@ mod tests {
                 );
                 assert_eq!(initialized.cleanup.newly_created_clients.len(), 2);
                 let broken = initialized
-                    .mcp_state
-                    .clients
+                    .mcp_clients
                     .iter()
                     .find(|server| server.name() == "broken")
-                    .expect("the agent's state holds the failed server");
+                    .expect("the merged clients hold the failed server");
                 assert_eq!(broken.connection_type(), McpServerConnectionType::Failed);
                 let inline = initialized
-                    .mcp_state
-                    .clients
+                    .mcp_clients
                     .iter()
                     .find_map(|server| {
                         server
                             .as_connected()
                             .filter(|connected| connected.name == "inline")
                     })
-                    .expect("the agent's state holds the inline connection")
+                    .expect("the merged clients hold the inline connection")
                     .client
                     .clone();
                 assert!(!inline.is_closed());
@@ -3355,7 +3318,7 @@ mod tests {
                     config: config.clone(),
                 }]);
                 let parent_state = crate::state::app_state_store::McpState::default();
-                let initializing = initialize_agent_mcp_servers(&agent, &parent_state);
+                let initializing = initialize_agent_mcp_servers(&agent, &parent_state.clients);
                 tokio::select! {
                     _ = initializing => panic!("the fixture answers its first initialize late"),
                     _ = fixture.until("the first initialize", |fixture| {
@@ -3447,7 +3410,7 @@ mod tests {
                         ..parent_config.clone()
                     },
                 }]);
-                let initialized = initialize_agent_mcp_servers(&agent, &parent_state).await;
+                let initialized = initialize_agent_mcp_servers(&agent, &parent_state.clients).await;
                 let inline = initialized.cleanup.newly_created_clients[0]
                     .as_connected()
                     .expect("the agent's connection")
@@ -3493,9 +3456,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&managed_dir);
     }
 
-    /// CC `runAgent.ts:213-214` appends the agent's clients to the parent's:
-    /// a referenced server that does not connect leaves the parent's entry for
-    /// it — here a needs-auth one with its authenticate tool — as it is.
+    /// CC `runAgent.ts:173` pushes every connection the agent makes, and
+    /// `:213-214` returns `[...parentClients, ...agentClients]`: a referenced
+    /// server that does not connect leaves the parent's entry for it — here a
+    /// needs-auth one — first and as it is, with the agent's failed attempt
+    /// after it. A `find` by name still reaches the parent's.
     #[test]
     fn a_referenced_mcp_server_that_fails_leaves_the_parents_entry() {
         let _env_guard = TEST_ENV_LOCK
@@ -3551,11 +3516,17 @@ mod tests {
                     AgentDefinitionSource::UserSettings,
                 );
                 agent.mcp_servers = Some(vec![AgentMcpServerSpec::Reference("shared".to_string())]);
-                let initialized = initialize_agent_mcp_servers(&agent, &parent_state).await;
+                let initialized = initialize_agent_mcp_servers(&agent, &parent_state.clients).await;
 
                 assert_eq!(fixture.count("initialize"), 1);
                 assert!(initialized.tools.is_empty());
-                assert_eq!(initialized.mcp_state, parent_state);
+                assert_eq!(initialized.mcp_clients.len(), 2);
+                assert_eq!(initialized.mcp_clients[0], parent_state.clients[0]);
+                assert_eq!(initialized.mcp_clients[1].name(), "shared");
+                assert_ne!(
+                    initialized.mcp_clients[1].connection_type(),
+                    crate::services::mcp::types::McpServerConnectionType::Connected
+                );
                 crate::services::mcp::client::clear_server_cache("shared", None).await;
             });
         crate::utils::config::clear_global_config_cache_for_testing();
@@ -3563,12 +3534,12 @@ mod tests {
 
     /// CC `AgentTool.tsx:833-845`: the worker pool is
     /// `assembleToolPool(workerPermissionContext, appState.mcp.tools)` —
-    /// deny-filtered MCP tools are out, and the pool comes from the LIVE app
-    /// state rather than the parent's (possibly frontmatter-narrowed)
+    /// deny-filtered MCP tools are out, and the pool comes from the app state
+    /// rather than the parent's (possibly frontmatter-narrowed)
     /// `toolUseContext.options.tools`, "so they aren't affected by the parent's
     /// tool restrictions" (`:834-837`).
     #[test]
-    fn available_tools_for_agent_assembles_the_pool_from_app_state_not_the_parents_tools() {
+    fn assemble_worker_tools_takes_the_pool_from_app_state_not_the_parents_tools() {
         let _env_guard = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -3591,14 +3562,6 @@ mod tests {
             ],
             ..Default::default()
         });
-        let store = crate::state::store::AppStore::new(initial, None);
-        let mut context = ToolUseContext::default().with_app_store(store);
-        // The parent agent was narrowed to a single built-in by its frontmatter.
-        context.tools = vec![Tool {
-            name: "Read".to_string(),
-            ..Default::default()
-        }];
-
         let mut permission_context = crate::tool::ToolPermissionContext::default();
         permission_context.always_deny_rules.insert(
             crate::types::permissions::PermissionRuleSource::LocalSettings,
@@ -3607,8 +3570,17 @@ mod tests {
                 None,
             )],
         );
+        initial.set_tool_permission_context(permission_context);
+        // The pool's only inputs are the caller's state read and the agent:
+        // a parent narrowed to a few tools by its frontmatter has no way in.
+        let agent = AgentDefinition::new("custom", "Use custom", AgentDefinitionSource::UserSettings);
 
-        let names = available_tools_for_agent(&context, &permission_context)
+        let names = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(assemble_worker_tools(&initial, &agent))
+            .expect("the worker pool assembles")
             .into_iter()
             .map(|tool| tool.name)
             .collect::<Vec<_>>();

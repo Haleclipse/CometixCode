@@ -146,7 +146,7 @@ fn get_cache_sharing_params(
         &context.tools,
         &main_loop_model,
         &additional_working_directories,
-        &context.mcp_state.clients,
+        &context.mcp_clients,
     );
     let options = crate::utils::system_prompt::ToolUseContextOptions {
         main_loop_model: Some(main_loop_model),

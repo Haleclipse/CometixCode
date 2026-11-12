@@ -156,7 +156,7 @@ mod tests {
     ) -> SystemInitInputs<'a> {
         SystemInitInputs {
             tools: &context.tools,
-            mcp_clients: &context.mcp_state.clients,
+            mcp_clients: &context.mcp_clients,
             model: "claude-sonnet-4-5",
             permission_mode: context.get_app_state().tool_permission_context.mode,
             commands: &context.commands,

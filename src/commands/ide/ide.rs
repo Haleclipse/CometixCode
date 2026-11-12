@@ -2,7 +2,7 @@
 
 use crate::commands::Command;
 use crate::components::design_system::dialog::Dialog;
-use crate::state::app_state_store::McpState;
+use crate::services::mcp::types::McpServerConnection;
 use crate::tool::ToolUseContext;
 use crate::utils::process_user_input::ProcessUserInputBaseResult;
 use crate::utils::process_user_input::process_slash_command::{
@@ -38,7 +38,6 @@ pub fn dispatch(
 #[derive(Default, Props)]
 pub struct IdeCommandProps<'a> {
     pub args: String,
-    pub mcp_state: McpState,
     pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
 }
 
@@ -66,9 +65,8 @@ fn cancelled_done(args: &str) -> crate::types::command::LocalCommandUiDone {
     }
 }
 
-fn connected_ide_labels(mcp_state: &McpState) -> Vec<String> {
-    mcp_state
-        .clients
+fn connected_ide_labels(clients: &[McpServerConnection]) -> Vec<String> {
+    clients
         .iter()
         .filter(|server| crate::hooks::use_ide_selection::is_ide_mcp_server_name(server.name()))
         .map(|server| {
@@ -86,9 +84,12 @@ fn connected_ide_labels(mcp_state: &McpState) -> Vec<String> {
 /// (`ide.tsx:338-340`, the default display); the rest is this build's status
 /// surface (Cometix-specific deviation: detection, selection and the open flow
 /// are not ported), kept out of the model's context as system rows.
-fn status_done(args: &str, mcp_state: &McpState) -> crate::types::command::LocalCommandUiDone {
+fn status_done(
+    args: &str,
+    clients: &[McpServerConnection],
+) -> crate::types::command::LocalCommandUiDone {
     let system = Some(crate::types::command::CommandResultDisplay::System);
-    let clients = connected_ide_labels(mcp_state);
+    let clients = connected_ide_labels(clients);
     let has_open = is_open(args);
     let (result, display) = if clients.is_empty() {
         if has_open {
@@ -131,7 +132,14 @@ pub fn IdeCommand<'a>(
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let mut pending = hooks.use_state(|| None::<crate::types::command::LocalCommandUiDone>);
-    let done_for_enter = status_done(&props.args, &props.mcp_state);
+    // CC's IDE flow subscribes to the IDE client in the app state
+    // (`ide.tsx:474` `useAppState(s => s.mcp.clients.find(c => c.name ===
+    // 'ide'))`, inside `IDECommandFlow`, to watch a connection attempt). This
+    // build's status surface reads the same client the same way.
+    let done_for_enter = crate::state::app_state::use_app_state(&mut hooks, {
+        let args = props.args.clone();
+        move |state| status_done(&args, &state.mcp.clients)
+    });
     let summary = done_for_enter.result.clone().unwrap_or_default();
     let cancelled = cancelled_done(&props.args);
     let cancelled_for_dialog = cancelled.clone();
@@ -179,7 +187,7 @@ mod tests {
     #[test]
     fn status_done_matches_no_connection_source_branches() {
         use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
-        let state = McpState::default();
+        let state: Vec<McpServerConnection> = Vec::new();
         // The status surface is this build's own: a system row.
         assert_eq!(
             status_done("", &state),
@@ -217,22 +225,16 @@ mod tests {
 
     #[test]
     fn ide_labels_take_the_configured_ide_name_or_fall_back_to_ide() {
-        use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
-        let unnamed = McpState {
-            clients: vec![McpServerConnection::pending(
-                "ide",
-                ScopedMcpServerConfig::stdio_for_test("ide"),
-            )],
-            ..McpState::default()
-        };
+        use crate::services::mcp::types::ScopedMcpServerConfig;
+        let unnamed = vec![McpServerConnection::pending(
+            "ide",
+            ScopedMcpServerConfig::stdio_for_test("ide"),
+        )];
         assert_eq!(connected_ide_labels(&unnamed), ["IDE (pending)"]);
 
         let mut config = ScopedMcpServerConfig::stdio_for_test("ide");
         config.ide_name = Some("Cursor".to_string());
-        let named = McpState {
-            clients: vec![McpServerConnection::connected_for_test("ide", config)],
-            ..McpState::default()
-        };
+        let named = vec![McpServerConnection::connected_for_test("ide", config)];
         assert_eq!(connected_ide_labels(&named), ["Cursor (connected)"]);
     }
 }

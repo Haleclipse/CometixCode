@@ -10298,7 +10298,7 @@ pub(crate) fn cwd_probe_tool() -> crate::types::tools::Tool {
     cwd_probe_definition(CWD_PROBE_TOOL_NAME)
 }
 
-/// The probe as an agent pool sees it, for `ToolUseContext.mcp_state.tools`
+/// The probe as an agent pool sees it, for `AppState.mcp.tools`
 /// (see [`CWD_PROBE_AGENT_TOOL_NAME`]).
 #[cfg(test)]
 pub(crate) fn cwd_probe_agent_tool() -> crate::types::tools::Tool {
@@ -11550,9 +11550,11 @@ rl.on('line', line => {
                 }
 
                 // The tool pool only: `mcp.clients` and `mcp.tools` are empty.
+                let mcp_state = (*context.get_app_state().mcp).clone();
                 let pool_only = crate::tool::ToolUseContext::default().with_tools(context.tools);
-                assert!(pool_only.mcp_state.clients.is_empty());
-                assert!(pool_only.mcp_state.tools.is_empty());
+                assert!(pool_only.mcp_clients.is_empty());
+                assert!(pool_only.get_app_state().mcp.clients.is_empty());
+                assert!(pool_only.get_app_state().mcp.tools.is_empty());
                 let block = call(&request, &pool_only).await;
                 assert_eq!(
                     block.derived_status(),
@@ -11564,7 +11566,7 @@ rl.on('line', line => {
 
                 // `AppState.mcp` only: the tool is not in the pool.
                 let state_only =
-                    crate::tool::ToolUseContext::default().with_mcp_state(context.mcp_state);
+                    crate::tool::ToolUseContext::default().with_mcp_state(mcp_state);
                 let block = call(&request, &state_only).await;
                 assert_eq!(block.derived_status(), ToolResultStatus::Error);
                 assert_eq!(
@@ -11624,9 +11626,11 @@ rl.on('line', line => {
                 }
 
                 // The tool pool only: `mcp.clients` and `mcp.tools` are empty.
+                let mcp_state = (*context.get_app_state().mcp).clone();
                 let pool_only = crate::tool::ToolUseContext::default().with_tools(context.tools);
-                assert!(pool_only.mcp_state.clients.is_empty());
-                assert!(pool_only.mcp_state.tools.is_empty());
+                assert!(pool_only.mcp_clients.is_empty());
+                assert!(pool_only.get_app_state().mcp.clients.is_empty());
+                assert!(pool_only.get_app_state().mcp.tools.is_empty());
                 let block = call(&request, &pool_only).await;
                 let message = format!(
                     "Server \"{SERVER}\" uses stdio transport which does not support OAuth from this tool. Ask the user to run /mcp and authenticate manually."
@@ -11640,7 +11644,7 @@ rl.on('line', line => {
 
                 // `AppState.mcp` only: the tool is not in the pool.
                 let state_only =
-                    crate::tool::ToolUseContext::default().with_mcp_state(context.mcp_state);
+                    crate::tool::ToolUseContext::default().with_mcp_state(mcp_state);
                 let block = call(&request, &state_only).await;
                 assert_eq!(block.derived_status(), ToolResultStatus::Error);
                 assert_eq!(

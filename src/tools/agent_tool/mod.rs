@@ -1194,24 +1194,6 @@ fn push_unique_mcp_server_name(servers: &mut Vec<String>, server_name: String) {
     }
 }
 
-/// Maps to CC `AgentTool.tsx:572` `let currentAppState = appState` — the MCP
-/// slice the required-server check consumes, taken from the LIVE store
-/// (`AgentTool.tsx:407` `const appState = toolUseContext.getAppState()`) and
-/// re-taken on every poll iteration (`:580`).
-///
-/// `None` when no session store is attached to the context — tests and the
-/// call sites that build a `ToolUseContext` directly. CC always has a store,
-/// so it has no such branch; callers here fall back to the query-start
-/// `context.mcp_state` snapshot and must not poll, since nothing can change
-/// what an immutable snapshot reports.
-fn live_mcp_state(
-    context: &crate::tool::ToolUseContext,
-) -> Option<std::sync::Arc<crate::state::app_state_store::McpState>> {
-    context
-        .session_app_state()
-        .map(|state| std::sync::Arc::clone(&state.mcp))
-}
-
 /// Maps to CC `toolUseContext.getAppState().toolPermissionContext` as read by
 /// BOTH handoff-classifier call sites at agent completion time — the
 /// foreground return (`AgentTool.tsx:1643`) and the async lifecycle tail
@@ -1282,14 +1264,18 @@ fn has_required_mcp_server_with_status(
     })
 }
 
-/// Maps to CC `AgentTool.tsx:558-630`.
+/// Maps to CC `AgentTool.tsx:558-630`. `app_state` is the call's entry read
+/// (`:407`): the pending check starts from it (`:564`, `:572`), and the poll
+/// re-reads through `context` (`:580`).
 async fn validate_required_mcp_servers_for_agent(
     agent: &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     context: &crate::tool::ToolUseContext,
+    app_state: &crate::state::app_state_store::AppState,
 ) -> Result<(), String> {
     validate_required_mcp_servers_for_agent_with_poll(
         agent,
         context,
+        app_state,
         std::time::Duration::from_millis(REQUIRED_MCP_MAX_WAIT_MS),
         std::time::Duration::from_millis(REQUIRED_MCP_POLL_INTERVAL_MS),
     )
@@ -1305,6 +1291,7 @@ async fn validate_required_mcp_servers_for_agent(
 async fn validate_required_mcp_servers_for_agent_with_poll(
     agent: &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     context: &crate::tool::ToolUseContext,
+    app_state: &crate::state::app_state_store::AppState,
     max_wait: std::time::Duration,
     poll_interval: std::time::Duration,
 ) -> Result<(), String> {
@@ -1320,37 +1307,24 @@ async fn validate_required_mcp_servers_for_agent_with_poll(
     // Maps to CC `AgentTool.tsx:572` `let currentAppState = appState` —
     // declared OUTSIDE the loop, so the availability check below consumes the
     // last state the loop read, not the one the call started with.
-    let live = live_mcp_state(context);
-    let can_reread = live.is_some();
-    let mut current_mcp = live.unwrap_or_else(|| {
-        std::sync::Arc::new(
-            // No live read entry: degrade to the query-start snapshot and skip
-            // the poll entirely. Polling here would burn the full deadline
-            // re-reading a value that cannot change.
-            context.mcp_state.clone(),
-        )
-    });
+    let mut current_mcp = std::sync::Arc::clone(&app_state.mcp);
 
     // Maps to CC `AgentTool.tsx:561-563`: "If any required servers are still
     // pending (connecting), wait for them before checking tool availability.
     // This avoids a race condition where the agent is invoked before MCP
     // servers finish connecting."
-    if can_reread
-        && has_required_mcp_server_with_status(
-            &current_mcp,
-            required,
-            crate::services::mcp::types::McpServerConnectionType::Pending,
-        )
-    {
+    if has_required_mcp_server_with_status(
+        &current_mcp,
+        required,
+        crate::services::mcp::types::McpServerConnectionType::Pending,
+    ) {
         let deadline = std::time::Instant::now() + max_wait;
         while std::time::Instant::now() < deadline {
             // Maps to CC `:579` `await sleep(POLL_INTERVAL_MS)` — the sleep
             // comes FIRST, so the state is never re-read at t=0.
             tokio::time::sleep(poll_interval).await;
             // Maps to CC `:580` `currentAppState = toolUseContext.getAppState()`.
-            if let Some(next) = live_mcp_state(context) {
-                current_mcp = next;
-            }
+            current_mcp = std::sync::Arc::clone(&context.get_app_state().mcp);
 
             // Maps to CC `:582-591`: "Early exit: if any required server has
             // already failed, no point waiting for other pending servers — the
@@ -2174,7 +2148,8 @@ impl crate::tool::ToolCall for AgentTool {
                 Err(error) => return agent_tool_error(error),
             };
             if let Err(error) =
-                validate_required_mcp_servers_for_agent(&agent_definition, context).await
+                validate_required_mcp_servers_for_agent(&agent_definition, context, &app_state)
+                    .await
             {
                 return agent_tool_error(error);
             }
@@ -2223,13 +2198,7 @@ impl crate::tool::ToolCall for AgentTool {
             let worker_tools = if is_fork_path {
                 None
             } else {
-                match run_agent::assemble_worker_tools(
-                    context,
-                    &app_state.tool_permission_context,
-                    &agent_definition,
-                )
-                .await
-                {
+                match run_agent::assemble_worker_tools(&app_state, &agent_definition).await {
                     Ok(tools) => Some(tools),
                     Err(error) => return agent_tool_error(error.to_string()),
                 }
@@ -3123,7 +3092,7 @@ mod tests {
         use crate::services::mcp::types::McpServerConnectionType;
         let mut agent = agent_requiring_mcp_servers(&["docs", "jira"]);
         let mut context = crate::tool::ToolUseContext::default();
-        context.mcp_state = mcp_state_with_servers(vec![
+        *context.mcp_state_mut() = mcp_state_with_servers(vec![
             mcp_server_fixture(
                 "company-docs",
                 McpServerConnectionType::Connected,
@@ -3133,12 +3102,12 @@ mod tests {
         ]);
 
         assert!(
-            validate_required_mcp_servers_for_agent(&agent, &context)
+            validate_required_mcp_servers_for_agent(&agent, &context, &context.get_app_state())
                 .await
                 .is_ok()
         );
         agent.required_mcp_servers = Some(vec!["docs".to_string(), "linear".to_string()]);
-        let error = validate_required_mcp_servers_for_agent(&agent, &context)
+        let error = validate_required_mcp_servers_for_agent(&agent, &context, &context.get_app_state())
             .await
             .unwrap_err();
         assert!(error.contains("Agent 'docs-reader' requires MCP servers matching: linear"));
@@ -3157,7 +3126,7 @@ mod tests {
         let agent = agent_requiring_mcp_servers(&["docs"]);
         let mut context = crate::tool::ToolUseContext::default();
         // Live state: the required server has FAILED (no tools).
-        context.mcp_state = mcp_state_with_servers(vec![mcp_server_fixture(
+        *context.mcp_state_mut() = mcp_state_with_servers(vec![mcp_server_fixture(
             "company-docs",
             McpServerConnectionType::Failed,
             &[],
@@ -3168,7 +3137,7 @@ mod tests {
             ..Default::default()
         }];
 
-        let error = validate_required_mcp_servers_for_agent(&agent, &context)
+        let error = validate_required_mcp_servers_for_agent(&agent, &context, &context.get_app_state())
             .await
             .expect_err("a failed required server is unavailable regardless of stale tools");
         assert!(error.contains("requires MCP servers matching: docs"));
@@ -3342,9 +3311,8 @@ mod tests {
     /// The store starts with `company-docs` pending and toolless, which is what
     /// a legitimately-configured agent sees when it is spawned while MCP
     /// servers are still connecting. Deleting the poll fails the call outright;
-    /// keeping the poll but scanning `context.mcp_state` afterwards fails it
-    /// just as hard, only slower — `context.mcp_state` is the query-start
-    /// snapshot and stays pending forever.
+    /// keeping the poll but scanning the entry read afterwards fails it just
+    /// as hard, only slower — that read stays pending forever.
     #[tokio::test]
     async fn required_mcp_server_poll_rereads_state_and_admits_a_late_connection() {
         use crate::services::mcp::types::McpServerConnectionType;
@@ -3355,11 +3323,10 @@ mod tests {
             &[],
         )]);
         let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
-        // `with_app_store` copied the pending snapshot into `context.mcp_state`
-        // (tool.rs:1334) and nothing below ever refreshes it, so a check that
-        // reads the snapshot instead of the re-read state cannot pass.
+        // What the call starts from is pending; only a re-read can pass.
+        let entry_state = context.get_app_state();
         assert_eq!(
-            context.mcp_state.clients[0].connection_type(),
+            entry_state.mcp.clients[0].connection_type(),
             McpServerConnectionType::Pending
         );
 
@@ -3377,6 +3344,7 @@ mod tests {
         let result = validate_required_mcp_servers_for_agent_with_poll(
             &agent,
             &context,
+            &entry_state,
             std::time::Duration::from_secs(5),
             std::time::Duration::from_millis(100),
         )
@@ -3424,6 +3392,7 @@ mod tests {
         let error = validate_required_mcp_servers_for_agent_with_poll(
             &agent,
             &context,
+            &context.get_app_state(),
             std::time::Duration::from_secs(4),
             std::time::Duration::from_millis(50),
         )
@@ -3435,42 +3404,6 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "failed required server did not short-circuit the poll: {elapsed:?}"
-        );
-    }
-
-    /// A context with no session store attached has no live channel for the
-    /// MCP set, so there is nothing for the poll to observe. It must
-    /// degrade to the pre-poll behaviour — report immediately against the
-    /// query-start snapshot — rather than burn CC's 30s deadline re-reading an
-    /// immutable value. CC has no counterpart branch because CC always has a
-    /// store; the seam is `live_mcp_state` returning `None`.
-    #[tokio::test]
-    async fn required_mcp_server_check_without_a_live_store_does_not_poll() {
-        use crate::services::mcp::types::McpServerConnectionType;
-        let agent = agent_requiring_mcp_servers(&["docs"]);
-        let mut context = crate::tool::ToolUseContext::default();
-        context.mcp_state = mcp_state_with_servers(vec![mcp_server_fixture(
-            "company-docs",
-            McpServerConnectionType::Pending,
-            &[],
-        )]);
-        assert!(!context.app_store.attached);
-
-        let started = std::time::Instant::now();
-        let error = validate_required_mcp_servers_for_agent_with_poll(
-            &agent,
-            &context,
-            std::time::Duration::from_secs(4),
-            std::time::Duration::from_millis(50),
-        )
-        .await
-        .unwrap_err();
-
-        assert!(error.contains("MCP servers with tools: none"));
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
-            "storeless context polled anyway: {:?}",
-            started.elapsed()
         );
     }
 
@@ -4579,7 +4512,7 @@ mod tests {
         planner.permission_mode = Some(PermissionMode::Plan);
         let mut state = crate::state::app_state_store::AppState::default();
         state.set_tool_permission_context((*seed.get_app_state().tool_permission_context).clone());
-        state.mcp = std::sync::Arc::new(seed.mcp_state.clone());
+        state.mcp = std::sync::Arc::clone(&seed.get_app_state().mcp);
         state.agent_definitions = context_with_agent_definitions(vec![planner])
             .agent_definitions
             .clone();

@@ -805,7 +805,7 @@ fn teammate_system_prompt(
         &tool_use_context.tools,
         &model,
         &[],
-        &tool_use_context.mcp_state.clients,
+        &tool_use_context.mcp_clients,
     );
     parts.push(TEAMMATE_SYSTEM_PROMPT_ADDENDUM.to_string());
     if let Some(custom_prompt) = custom_agent

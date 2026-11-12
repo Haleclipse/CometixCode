@@ -53,27 +53,6 @@ pub struct ToolSearchOutput {
     pub(crate) pending_mcp_servers: Vec<String>,
 }
 
-fn merge_runtime_mcp_tools(
-    tools: &[crate::types::tools::Tool],
-    mcp_state: &crate::state::app_state_store::McpState,
-) -> Vec<crate::types::tools::Tool> {
-    let mut merged = if tools.is_empty() {
-        crate::tools::get_all_base_tools()
-    } else {
-        tools.to_vec()
-    };
-    let mut names = merged
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    for tool in &mcp_state.tools {
-        if names.insert(tool.name.clone()) {
-            merged.push(tool.clone());
-        }
-    }
-    merged
-}
-
 /// Maps to: CC `ToolSearchTool.call(...)` local `getPendingServerNames()`.
 pub(crate) fn pending_mcp_server_names(
     mcp_state: &crate::state::app_state_store::McpState,
@@ -90,10 +69,16 @@ pub(crate) fn pending_mcp_server_names(
 }
 
 /// Maps to: CC `ToolSearchTool.call(input, { options: { tools }, getAppState })`.
-pub(crate) fn tool_search_output_from_tools_and_mcp_state(
+///
+/// The searched set is `options.tools` alone (`:331` `const deferredTools =
+/// tools.filter(isDeferredTool)`): a tool the turn's request does not carry
+/// must not come back as a `tool_reference`. `getAppState` is read only for
+/// the pending-server names, and only when nothing matched (`:336-337`,
+/// `:396-399`, `:422-429`) — `pending_mcp_servers` is that read.
+pub(crate) fn tool_search_output_from_tools(
     input: &serde_json::Value,
     tools: &[crate::types::tools::Tool],
-    mcp_state: &crate::state::app_state_store::McpState,
+    pending_mcp_servers: impl FnOnce() -> Vec<String>,
 ) -> ToolSearchOutput {
     // CC keeps the raw `query` verbatim in the output (`buildSearchResult`);
     // only the keyword path lowercases + trims its working copy (:192).
@@ -109,15 +94,14 @@ pub(crate) fn tool_search_output_from_tools_and_mcp_state(
         .and_then(|value| value.as_u64())
         .unwrap_or(5) as usize;
 
-    let tools = merge_runtime_mcp_tools(tools, mcp_state);
     let deferred_tools = tools
         .iter()
         .filter(|tool| prompt::is_deferred_tool(tool))
         .cloned()
         .collect::<Vec<_>>();
-    let matches = tool_search_matches(&query, &deferred_tools, &tools, max_results);
+    let matches = tool_search_matches(&query, &deferred_tools, tools, max_results);
     let pending_mcp_servers = if matches.is_empty() {
-        pending_mcp_server_names(mcp_state)
+        pending_mcp_servers()
     } else {
         Vec::new()
     };
@@ -470,13 +454,13 @@ impl crate::tool::ToolCall for ToolSearchTool {
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
             crate::tool::ToolResult {
-                data: crate::tool::ToolOutput::ToolSearch(
-                    tool_search_output_from_tools_and_mcp_state(
-                        args,
-                        &context.tools,
-                        &context.mcp_state,
-                    ),
-                ),
+                data: crate::tool::ToolOutput::ToolSearch(tool_search_output_from_tools(
+                    args,
+                    &context.tools,
+                    // CC `:336-337` `getPendingServerNames`:
+                    // `getAppState().mcp.clients`, read when nothing matched.
+                    || pending_mcp_server_names(&context.get_app_state().mcp),
+                )),
                 new_messages: Vec::new(),
             }
         })
@@ -654,8 +638,23 @@ mod tests {
         assert_eq!(matches.first().map(String::as_str), Some("TaskStop"));
     }
 
+    /// CC `ToolSearchTool.ts:328-331`: the searched set is `options.tools`
+    /// alone, and `:336-337` / `:422-429` read the pending servers from
+    /// `getAppState()` only when nothing matched. An MCP tool the app state
+    /// holds but the turn's pool does not (its server connected after the
+    /// pool was assembled) is not found: a `tool_reference` to it would name a
+    /// tool the request does not carry.
     #[test]
-    fn tool_search_uses_runtime_mcp_tools_and_reports_pending_servers_like_official() {
+    fn tool_search_searches_the_turns_tools_and_reads_pending_servers_only_without_a_match() {
+        let github_tool = crate::services::mcp::client::mcp_tool_for_test(
+            "GitHub Server",
+            serde_json::json!({
+                "name": "Create Issue",
+                "description": "Create a GitHub issue",
+                "inputSchema": {"type": "object"},
+                "annotations": {"title": "Create Issue", "openWorldHint": true}
+            }),
+        );
         let mcp_state = crate::state::app_state_store::McpState {
             clients: vec![
                 crate::services::mcp::types::McpServerConnection::connected_for_test(
@@ -667,35 +666,40 @@ mod tests {
                     crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("slack"),
                 ),
             ],
-            tools: vec![crate::services::mcp::client::mcp_tool_for_test(
-                "GitHub Server",
-                serde_json::json!({
-                    "name": "Create Issue",
-                    "description": "Create a GitHub issue",
-                    "inputSchema": {"type": "object"},
-                    "annotations": {"title": "Create Issue", "openWorldHint": true}
-                }),
-            )],
+            tools: vec![github_tool.clone()],
             ..crate::state::app_state_store::McpState::default()
         };
-        let tools = vec![super::tool_search_tool_schema()];
+        let pending_reads = std::cell::Cell::new(0);
+        let pending = || {
+            pending_reads.set(pending_reads.get() + 1);
+            super::pending_mcp_server_names(&mcp_state)
+        };
 
-        let matched = super::tool_search_output_from_tools_and_mcp_state(
+        // The pool carries the GitHub tool: it is found, and the app state is
+        // not read.
+        let pool = vec![super::tool_search_tool_schema(), github_tool];
+        let matched = super::tool_search_output_from_tools(
             &serde_json::json!({"query":"mcp__github", "max_results": 5}),
-            &tools,
-            &mcp_state,
+            &pool,
+            pending,
         );
         assert_eq!(matched.matches, vec!["mcp__GitHub_Server__Create_Issue"]);
         assert!(matched.pending_mcp_servers.is_empty());
         assert_eq!(matched.total_deferred_tools, 1);
+        assert_eq!(pending_reads.get(), 0);
 
-        let no_match = super::tool_search_output_from_tools_and_mcp_state(
-            &serde_json::json!({"query":"no-such-tool", "max_results": 5}),
-            &tools,
-            &mcp_state,
+        // The pool does not carry it, though the app state does: not found,
+        // and the pending servers are reported.
+        let pool_without = vec![super::tool_search_tool_schema()];
+        let not_in_pool = super::tool_search_output_from_tools(
+            &serde_json::json!({"query":"mcp__github", "max_results": 5}),
+            &pool_without,
+            pending,
         );
-        assert!(no_match.matches.is_empty());
-        assert_eq!(no_match.pending_mcp_servers, vec!["slack"]);
+        assert!(not_in_pool.matches.is_empty());
+        assert_eq!(not_in_pool.total_deferred_tools, 0);
+        assert_eq!(not_in_pool.pending_mcp_servers, vec!["slack"]);
+        assert_eq!(pending_reads.get(), 1);
     }
 
     /// CC `ToolSearchTool.ts:241`/`:262` score against `await

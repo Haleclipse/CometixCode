@@ -144,7 +144,7 @@ pub struct AppStoreRef {
     /// a context starts with.
     ///
     /// Transitional. The context still carries copies of some state
-    /// (`mcp_state`, `effort_value`, `fast_mode`, `channel_permission_callbacks`)
+    /// (`effort_value`, `fast_mode`, `channel_permission_callbacks`)
     /// that a caller with no session store sets on the context itself; their
     /// readers go through [`ToolUseContext::session_app_state`] and fall back
     /// to the copy. It goes away with the last of those copies.
@@ -1149,7 +1149,9 @@ pub struct ToolUseContextOptions {
     pub main_loop_model: Option<String>,
     pub tools: Vec<crate::types::tools::Tool>,
     pub thinking_config: Option<crate::utils::thinking::ThinkingConfig>,
-    pub mcp_state: crate::state::app_state_store::McpState,
+    pub mcp_clients: Vec<crate::services::mcp::types::McpServerConnection>,
+    pub mcp_resources:
+        std::collections::BTreeMap<String, Vec<crate::services::mcp::types::ServerResource>>,
     pub is_non_interactive_session: bool,
     pub agent_definitions:
         std::sync::Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult>,
@@ -1503,10 +1505,9 @@ impl Eq for SharedDenialTracking {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolUseContext {
-    /// Maps to: CC `ToolUseContext.getAppState` / `setAppState` — live store
-    /// handle (plus subagent write-isolation flags). Snapshots below are
-    /// hydrated from / committed to this store when present; tests and
-    /// headless paths may leave it empty.
+    /// Maps to: CC `ToolUseContext.getAppState` / `setAppState` — the store
+    /// handle (plus subagent write-isolation flags). Every context has one: a
+    /// session's, or the private one it was built with ([`AppStoreRef`]).
     pub app_store: AppStoreRef,
     /// Maps to: CC `ToolUseContext.abortController` (Tool.ts:180).
     pub abort_controller: AbortController,
@@ -1574,9 +1575,13 @@ pub struct ToolUseContext {
     /// Maps to CC `AppState.effortValue` as observed by
     /// `runAgent.ts#createSubagentContext` for nested agent effort fallback.
     pub effort_value: Option<crate::utils::effort::EffortValue>,
-    /// Maps to CC `ToolUseContext.getAppState().mcp`: live MCP clients,
-    /// discovered tools, prompts, and resources used by dynamic MCP tools.
-    pub mcp_state: crate::state::app_state_store::McpState,
+    /// Maps to CC `ToolUseContext.options.mcpClients` (`Tool.ts:166`): the
+    /// connections captured when the context was built. MCP tools, commands
+    /// and the live connection list are `getAppState().mcp`, not options.
+    pub mcp_clients: Vec<crate::services::mcp::types::McpServerConnection>,
+    /// Maps to CC `ToolUseContext.options.mcpResources` (`Tool.ts:167`).
+    pub mcp_resources:
+        std::collections::BTreeMap<String, Vec<crate::services::mcp::types::ServerResource>>,
     /// Maps to official `ToolUseContext.options.isNonInteractiveSession`.
     /// Interactive REPL turns keep this false; SDK/headless callers can carry
     /// it through this context without changing query or tool execution
@@ -1740,7 +1745,8 @@ impl ToolUseContext {
             thinking_config: None,
             fast_mode: None,
             effort_value: None,
-            mcp_state: crate::state::app_state_store::McpState::default(),
+            mcp_clients: Vec::new(),
+            mcp_resources: std::collections::BTreeMap::new(),
             is_non_interactive_session: false,
             agent_id: None,
             agent_type: None,
@@ -1774,11 +1780,18 @@ impl ToolUseContext {
         }
     }
 
-    /// Attach the live AppStore (CC getAppState/setAppState) and hydrate the
-    /// mcp snapshot from it.
+    /// Attach the live AppStore (CC getAppState/setAppState) and capture the
+    /// options CC's REPL builds from it.
     pub fn with_app_store(mut self, store: crate::state::store::AppStore) -> Self {
         let snap = store.get();
-        self.mcp_state = (*snap.mcp).clone();
+        // CC `REPL.tsx:3200-3201` `mcpClients: mergeClients(initialMcpClients,
+        // s.mcp.clients)`, `mcpResources: s.mcp.resources`. 2.1.88's
+        // `initialMcpClients` is always `[]` (`main.tsx:3511` and every
+        // `launchRepl` caller), and `mergeClients` of `[]` is
+        // `uniqBy(s.mcp.clients, 'name')` (`useMergedClients.ts:5-13`) over a
+        // list whose writers already keep names unique.
+        self.mcp_clients = snap.mcp.clients.clone();
+        self.mcp_resources = snap.mcp.resources.clone();
         self.channel_permission_callbacks = snap.channel_permission_callbacks.clone();
         self.verbose = snap.verbose;
         self.agent_definitions = snap.agent_definitions.clone();
@@ -1923,7 +1936,8 @@ impl ToolUseContext {
             main_loop_model: self.main_loop_model.clone(),
             tools: self.tools.clone(),
             thinking_config: self.thinking_config.clone(),
-            mcp_state: self.mcp_state.clone(),
+            mcp_clients: self.mcp_clients.clone(),
+            mcp_resources: self.mcp_resources.clone(),
             is_non_interactive_session: self.is_non_interactive_session,
             agent_definitions: self.agent_definitions.clone(),
             max_budget_usd: self.max_budget_usd,
@@ -1942,7 +1956,8 @@ impl ToolUseContext {
         self.main_loop_model = options.main_loop_model;
         self.tools = options.tools;
         self.thinking_config = options.thinking_config;
-        self.mcp_state = options.mcp_state;
+        self.mcp_clients = options.mcp_clients;
+        self.mcp_resources = options.mcp_resources;
         self.is_non_interactive_session = options.is_non_interactive_session;
         self.agent_definitions = options.agent_definitions;
         self.max_budget_usd = options.max_budget_usd;
@@ -2016,11 +2031,6 @@ impl ToolUseContext {
         effort_value: Option<crate::utils::effort::EffortValue>,
     ) -> Self {
         self.effort_value = effort_value;
-        self
-    }
-
-    pub fn with_mcp_state(mut self, mcp_state: crate::state::app_state_store::McpState) -> Self {
-        self.mcp_state = mcp_state;
         self
     }
 
@@ -2800,6 +2810,46 @@ impl Drop for ToolPermissionContextEdit<'_> {
     }
 }
 
+/// Test support: the MCP state a context sees, editable in place. When the
+/// guard goes out of scope the edit lands in the context's store
+/// (`AppState.mcp`) and its clients and resources are captured on the
+/// context, as building the context over that store does
+/// (`ToolUseContext::with_app_store`).
+#[cfg(test)]
+pub(crate) struct McpStateEdit<'a> {
+    context: &'a mut ToolUseContext,
+    value: crate::state::app_state_store::McpState,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for McpStateEdit<'_> {
+    type Target = crate::state::app_state_store::McpState;
+
+    fn deref(&self) -> &crate::state::app_state_store::McpState {
+        &self.value
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for McpStateEdit<'_> {
+    fn deref_mut(&mut self) -> &mut crate::state::app_state_store::McpState {
+        &mut self.value
+    }
+}
+
+#[cfg(test)]
+impl Drop for McpStateEdit<'_> {
+    fn drop(&mut self) {
+        let value = std::mem::take(&mut self.value);
+        self.context.mcp_clients = value.clients.clone();
+        self.context.mcp_resources = value.resources.clone();
+        self.context
+            .app_store
+            .store
+            .replace_with(|state| state.mcp = std::sync::Arc::new(value));
+    }
+}
+
 #[cfg(test)]
 impl ToolUseContext {
     /// Test support: set up this context's permission state field by field,
@@ -2809,6 +2859,25 @@ impl ToolUseContext {
             store: &self.app_store.store,
             value: (*self.app_store.store.get().tool_permission_context).clone(),
         }
+    }
+
+    /// Test support: set up the MCP state this context sees, e.g.
+    /// `context.mcp_state_mut().commands.push(command)`.
+    pub(crate) fn mcp_state_mut(&mut self) -> McpStateEdit<'_> {
+        let value = (*self.app_store.store.get().mcp).clone();
+        McpStateEdit {
+            context: self,
+            value,
+        }
+    }
+
+    /// Test support: [`Self::mcp_state_mut`] as a builder step.
+    pub(crate) fn with_mcp_state(
+        mut self,
+        mcp_state: crate::state::app_state_store::McpState,
+    ) -> Self {
+        *self.mcp_state_mut() = mcp_state;
+        self
     }
 }
 

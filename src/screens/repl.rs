@@ -462,18 +462,39 @@ mod repl_prompt_tools {
         initial_tools: &[Tool],
         main_thread_agent_definition: Option<&AgentDefinition>,
     ) {
+        // CC `REPL.tsx:3173-3176` `computeTools`: `const state = store
+        // .getState()`, then `assembleToolPool(state.toolPermissionContext,
+        // state.mcp.tools)`.
+        let app_state = context.get_app_state();
         let ReplPromptTools {
             tools,
             allowed_agent_types,
         } = assemble_repl_prompt_tools(
             initial_tools,
-            &context.get_app_state().tool_permission_context,
-            &context.mcp_state,
+            &app_state.tool_permission_context,
+            &app_state.mcp,
             main_thread_agent_definition,
         );
         context.tools = tools;
         context.agent_definitions =
             merge_allowed_agent_types(store_definitions, allowed_agent_types);
+        // CC `REPL.tsx:3211` `refreshTools: computeTools` — the same
+        // computation over the store, which the query loop re-runs between
+        // turns (`query.ts:1659-1671`) "so newly-connected MCP servers become
+        // available".
+        let store = context.app_store.store.clone();
+        let initial_tools = initial_tools.to_vec();
+        let main_thread_agent_definition = main_thread_agent_definition.cloned();
+        context.refresh_tools = crate::tool::RefreshToolsCallback::new(move || {
+            let state = store.get();
+            assemble_repl_prompt_tools(
+                &initial_tools,
+                &state.tool_permission_context,
+                &state.mcp,
+                main_thread_agent_definition.as_ref(),
+            )
+            .tools
+        });
     }
 
     /// Maps to: CC `REPL.tsx:5821` / `:6162` `<Messages tools={tools} …>` —
@@ -679,7 +700,6 @@ fn build_repl_process_user_input_context(
     messages: Vec<Message>,
     resume_restore_stores: ResumeRestoreStores,
     loaded_nested_memory_paths: std::collections::HashSet<String>,
-    mcp_state: crate::state::app_state_store::McpState,
     initial_tools: &[crate::types::tools::Tool],
     commands: std::sync::Arc<Vec<crate::commands::Command>>,
     debug: bool,
@@ -701,7 +721,6 @@ fn build_repl_process_user_input_context(
         .with_app_store(app_store.clone())
         .with_messages(messages)
         .with_resume_restore_stores(resume_restore_stores)
-        .with_mcp_state(mcp_state)
         .with_main_loop_model(main_loop_model.clone())
         .with_response_length_sink(response_length_sink);
     // CC `REPL.tsx:3272-3295`, beside `setResponseLength` (`:3257`).
@@ -712,9 +731,9 @@ fn build_repl_process_user_input_context(
     // Maps to CC `REPL.tsx:3192` + `:3206-3208`. Runs AFTER `with_app_store`,
     // which is the `const s = store.getState()` half (`:3165`): the overlay is
     // the builder's LAST word on `agentDefinitions`, never the store read's.
-    // The pool is assembled from the context's own reads rather than from the
-    // parameters: the permission context through `getAppState()`, and the
-    // `mcp_state` `.with_mcp_state` installed above.
+    // The pool is assembled from the context's own read of the store
+    // (`getAppState()`: the permission context and `mcp.tools`), not from the
+    // parameters.
     install_repl_prompt_tools(
         &mut context,
         &app_snapshot.agent_definitions,
@@ -934,7 +953,6 @@ fn apply_repl_query_turn_context(
     history_entries: &[HistoryEntry],
     content_replacement_state: crate::utils::tool_result_storage::ContentReplacementState,
     resume_restore_stores: &ResumeRestoreStores,
-    mcp_state: Option<crate::state::app_state_store::McpState>,
     main_thread_agent_definition: Option<
         &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     >,
@@ -979,10 +997,7 @@ fn apply_repl_query_turn_context(
     let app_snapshot = app_store.get();
     let prompt_model = repl_main_loop_model(&app_snapshot);
     params.attach_app_store(app_store.clone());
-    if let Some(mcp_state) = mcp_state {
-        params.tool_use_context.mcp_state = mcp_state;
-    }
-    prepare_ide_integration_for_query(&params.tool_use_context.mcp_state.clients);
+    prepare_ide_integration_for_query(&params.tool_use_context.mcp_clients);
     // The MCP-prompt path's context never met the builder, so give it the
     // builder-once fields first; everything below is per-turn and shared.
     if let Some(loaded_nested_memory_paths) = shell_context_seed {
@@ -1001,7 +1016,7 @@ fn apply_repl_query_turn_context(
     // AppState deliberately never holds (`AppStateStore.ts:505` has no
     // `allowedAgentTypes`), so a store re-read cannot restore it. Everything
     // `with_app_store` overwrites IS store-backed in CC and correctly re-read:
-    // `mcp_state` (`:3200-3201`), `verbose` (`:3194`),
+    // the MCP clients and resources (`:3200-3201`), `verbose` (`:3194`),
     // `channel_permission_callbacks`. The permission context (`:3175`) needs
     // no refill: it is read through the attached store, which
     // `apply_repl_command_allowed_tools` wrote before this call, exactly as
@@ -1030,10 +1045,10 @@ fn apply_repl_query_turn_context(
             &params.tool_use_context.tools,
             &prompt_model,
             &additional_working_directories,
-            &params.tool_use_context.mcp_state.clients,
+            &params.tool_use_context.mcp_clients,
         ),
         main_thread_agent_definition,
-        &params.tool_use_context.mcp_state,
+        &params.tool_use_context.mcp_clients,
     );
     // Maps to: CC `REPL.tsx:3750` `toolUseContext.renderedSystemPrompt =
     // systemPrompt` — the parent's rendered prompt bytes are frozen at turn
@@ -3875,7 +3890,7 @@ fn build_repl_query_prompt_contexts(
     main_thread_agent_definition: Option<
         &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     >,
-    mcp_state: &crate::state::app_state_store::McpState,
+    mcp_clients: &[crate::services::mcp::types::McpServerConnection],
 ) -> (
     crate::services::api::claude::SystemPrompt,
     std::collections::BTreeMap<String, String>,
@@ -3888,11 +3903,7 @@ fn build_repl_query_prompt_contexts(
         None,
     );
 
-    let mcp_names: Vec<&str> = mcp_state
-        .clients
-        .iter()
-        .map(|server| server.name())
-        .collect();
+    let mcp_names: Vec<&str> = mcp_clients.iter().map(|server| server.name()).collect();
     let scratchpad_dir = crate::utils::permissions::filesystem::is_scratchpad_enabled()
         .then(crate::utils::permissions::filesystem::get_scratchpad_dir);
 
@@ -3977,18 +3988,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         plugin_commands,
     );
     // Connection discovery updates the flat AppState array asynchronously;
-    // the REPL never waits for it before mounting.
-    // CC's REPL has no `useMcp` — no such hook exists at the source. The
-    // component-facing MCP surface is `use_mcp_reconnect`/`use_mcp_toggle_enabled`
-    // on the manager; what REPL needs here is an imperative writer, built from
-    // the store it already holds.
-    let runtime_mcp_context = mcp_manager_store
-        .clone()
-        .map(crate::state::app_state_store::McpWriter::new);
-    // Maps to: CC `useAppState(s => s.mcp)` for the read half. `use_mcp` is
-    // the write handle and carries no subscription of its own, so a
-    // render-time read through it would never be woken by an MCP
-    // connect/disconnect; the imperative call sites below keep using it.
+    // the REPL never waits for it before mounting. Every context the REPL
+    // builds captures its MCP clients and resources off the store when it is
+    // built (CC `REPL.tsx:3200-3201`), so nothing here hands them over.
+    // Maps to: CC `useAppState(s => s.mcp)` for the read half: a
+    // subscription, so an MCP connect/disconnect re-renders.
     let mcp_commands =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.mcp.commands.clone());
     // The existing MCP state retains Vec snapshots. Preserve the array
@@ -5455,8 +5459,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let agent = main_thread_agent_definition.read().clone();
             let context = build_repl_process_user_input_context(
                 (*state.tool_permission_context).clone(), &store, messages.clone(),
-                resume_restore_stores.read().clone(), loaded_nested_memory_paths.read().clone(),
-                (*state.mcp).clone(), &initial_tools, commands.clone(), debug, &overrides,
+                resume_restore_stores.read().clone(), loaded_nested_memory_paths.read().clone(), &initial_tools, commands.clone(), debug, &overrides,
                 agent.as_deref(), state.channel_permission_callbacks.as_ref(), &permission_sink,
                 &thinking, repl_response_length_sink(response_length_ref),
                 repl_stream_mode_sink(stream_mode),
@@ -5487,7 +5490,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 let app_state = context.get_app_state();
                                 let model = context.main_loop_model.clone().unwrap_or_else(crate::utils::model::model::get_main_loop_model);
                                 let directories = app_state.tool_permission_context.additional_working_directories.keys().cloned().collect::<Vec<_>>();
-                                let default_prompt = crate::constants::prompts::get_system_prompt(&context.tools, &model, &directories, &context.mcp_state.clients);
+                                let default_prompt = crate::constants::prompts::get_system_prompt(&context.tools, &model, &directories, &context.mcp_clients);
                                 let system_prompt = overrides.apply_with_agent(default_prompt, None, None, None);
                                 let cache = crate::services::compact::auto_compact::AutoCompactCacheSafeParams {
                                     system_prompt, user_context: crate::context::get_user_context(),
@@ -5651,7 +5654,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         || screen.get() == Screen::Transcript;
 
     hooks.use_future({
-        let runtime_mcp_context = runtime_mcp_context.clone();
         let has_interruptible_tool_in_progress =
             Arc::clone(&has_interruptible_tool_in_progress);
         let mut history_state = history_state;
@@ -6137,13 +6139,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             permission_store.tool_permission_context(),
                         )
                         .with_app_store(permission_store.clone())
-                        .with_resume_restore_stores(restore_store_snapshot)
-                        .with_mcp_state(
-                            runtime_mcp_context
-                                .as_ref()
-                                .map(|context| context.current())
-                                .unwrap_or_default(),
-                        );
+                        .with_resume_restore_stores(restore_store_snapshot);
                         tool_use_context.loaded_nested_memory_paths =
                             loaded_nested_memory_paths.read().clone();
                         let update = run_tools_for_message(
@@ -6596,7 +6592,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let permission_sink_for_submit = interactive_permission_sink.clone();
         let thinking_config_for_submit = thinking_config.clone();
         let system_prompt_overrides_for_submit = system_prompt_overrides.clone();
-        let runtime_mcp_context_for_submit = runtime_mcp_context.clone();
         let initial_main_thread_agent_definition_for_submit =
             initial_main_thread_agent_definition.clone();
         let resume_processing_tx_for_submit = resume_processing_tx.clone();
@@ -6671,7 +6666,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let permission_sink_for_submit = permission_sink_for_submit.clone();
             let thinking_config_for_submit = thinking_config_for_submit.clone();
             let system_prompt_overrides = system_prompt_overrides_for_submit.clone();
-            let runtime_mcp_context_for_submit = runtime_mcp_context_for_submit.clone();
             let initial_main_thread_agent_definition_for_submit =
                 initial_main_thread_agent_definition_for_submit.clone();
             let resume_processing_tx_for_submit = resume_processing_tx_for_submit.clone();
@@ -6908,10 +6902,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         history_model_messages(&history_state.read()),
                         resume_restore_stores.read().clone(),
                         loaded_nested_memory_paths_for_submit.read().clone(),
-                        runtime_mcp_context_for_submit
-                            .as_ref()
-                            .map(|context| context.current())
-                            .unwrap_or_default(),
                         initial_tools_for_submit.as_slice(),
                         commands_for_submit.clone(),
                         debug,
@@ -7551,9 +7541,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 &entries_snapshot,
                                 content_replacement_state.read().clone(),
                                 &resume_restore_stores.read(),
-                                runtime_mcp_context_for_submit
-                                    .as_ref()
-                                    .map(|context| context.current()),
                                 main_thread_agent_definition.as_deref(),
                                 initial_tools_for_submit.as_slice(),
                                 &system_prompt_overrides,
@@ -7943,7 +7930,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         ));
     hooks.use_interval(
         {
-            let runtime_mcp_context = runtime_mcp_context.clone();
             let prompt_submit_for_inbox = prompt_submit.clone();
             let mock_pump_tx_for_inbox = mock_pump_tx.clone();
             let mut inbox_poller_state = inbox_poller_state;
@@ -8114,10 +8100,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     return;
                 };
 
-                let mcp_state_for_input = runtime_mcp_context
-                    .as_ref()
-                    .map(|context| context.current())
-                    .unwrap_or_default();
                 let main_thread_agent_for_input = main_thread_agent_definition.read().clone();
                 let input_context = build_repl_process_user_input_context(
                     permission_store.tool_permission_context(),
@@ -8125,7 +8107,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     history_model_messages(&history_state.read()),
                     resume_restore_stores.read().clone(),
                     loaded_nested_memory_paths.read().clone(),
-                    mcp_state_for_input,
                     initial_tools_for_inbox.as_slice(),
                     commands_for_inbox.clone(),
                     debug,
@@ -8182,9 +8163,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     &entries_snapshot,
                     content_replacement_state.read().clone(),
                     &resume_restore_stores.read(),
-                    runtime_mcp_context
-                        .as_ref()
-                        .map(|context| context.current()),
                     main_thread_agent_definition.as_deref(),
                     initial_tools_for_inbox.as_slice(),
                     &system_prompt_overrides,
@@ -8469,7 +8447,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let mock_pump_tx_for_permission_select = mock_pump_tx.clone();
     let permission_context_for_response = permission_store.clone();
     let app_store_for_permission_response = app_store.clone();
-    let runtime_mcp_context_for_response = runtime_mcp_context.clone();
     let confirm_updaters_for_response = tool_use_confirm_channel.1.clone();
     let on_permission_response = move |response: PermissionPromptResponse| {
         let mut permission_queue_state = permission_queue;
@@ -8565,13 +8542,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let context = ToolUseContext::with_permission_context(
                 permission_context_state.tool_permission_context(),
             )
-            .with_app_store(permission_context_state.clone())
-            .with_mcp_state(
-                runtime_mcp_context_for_response
-                    .as_ref()
-                    .map(|context| context.current())
-                    .unwrap_or_default(),
-            );
+            .with_app_store(permission_context_state.clone());
             let result = check_permissions_and_call_tool_with_response(
                 &effective_request,
                 &response,
@@ -8591,7 +8562,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
     let mock_pump_tx_for_permission_cancel = mock_pump_tx.clone();
     let permission_context_for_cancel = permission_store.clone();
-    let runtime_mcp_context_for_cancel = runtime_mcp_context.clone();
     let confirm_updaters_for_cancel = tool_use_confirm_channel.1.clone();
     let on_permission_cancel = move |tool_use_id: String| {
         let mut permission_queue_state = permission_queue;
@@ -8652,13 +8622,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let context = ToolUseContext::with_permission_context(
                 permission_context_state.tool_permission_context(),
             )
-            .with_app_store(permission_context_state.clone())
-            .with_mcp_state(
-                runtime_mcp_context_for_cancel
-                    .as_ref()
-                    .map(|context| context.current())
-                    .unwrap_or_default(),
-            );
+            .with_app_store(permission_context_state.clone());
             let result =
                 check_permissions_and_call_tool_with_response(&request, &deny, &context, None);
 
@@ -9896,7 +9860,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Ide { args } => Some(element! {
                         crate::commands::ide::ide::IdeCommand(
                             args: args,
-                            mcp_state: (*app_store.get().mcp).clone(),
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
@@ -10139,7 +10102,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Ide { args } => Some(element! {
                         crate::commands::ide::ide::IdeCommand(
                             args: args,
-                            mcp_state: (*app_store.get().mcp).clone(),
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
@@ -13967,7 +13929,6 @@ mod tests {
             messages.clone(),
             restore,
             loaded_nested_memory_paths.clone(),
-            crate::state::app_state_store::McpState::default(),
             &[],
             std::sync::Arc::new(Vec::new()),
             false,
@@ -14047,7 +14008,6 @@ mod tests {
                 Vec::new(),
                 ResumeRestoreStores::default(),
                 std::collections::HashSet::new(),
-                crate::state::app_state_store::McpState::default(),
                 &[],
                 std::sync::Arc::new(Vec::new()),
                 false,
@@ -14280,7 +14240,6 @@ mod tests {
             Vec::new(),
             restore.clone(),
             loaded_nested_memory_paths.clone(),
-            crate::state::app_state_store::McpState::default(),
             &[],
             std::sync::Arc::new(Vec::new()),
             false,
@@ -14300,7 +14259,6 @@ mod tests {
             &[],
             crate::utils::tool_result_storage::ContentReplacementState::new(),
             &restore,
-            None,
             Some(&lead),
             &[],
             &overrides,
@@ -14330,7 +14288,6 @@ mod tests {
             &[],
             crate::utils::tool_result_storage::ContentReplacementState::new(),
             &restore,
-            None,
             Some(&lead),
             &[],
             &overrides,
@@ -14454,7 +14411,8 @@ mod tests {
             shell.content_replacement_state,
             builder.content_replacement_state
         );
-        assert_eq!(shell.mcp_state, builder.mcp_state);
+        assert_eq!(shell.mcp_clients, builder.mcp_clients);
+        assert_eq!(shell.mcp_resources, builder.mcp_resources);
         assert_eq!(shell.resume_restore_stores, builder.resume_restore_stores);
         assert_eq!(
             shell
@@ -14468,6 +14426,19 @@ mod tests {
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>()
         );
+        // CC `REPL.tsx:3211` `refreshTools: computeTools` — both shapes carry
+        // the store-backed pool computation the query loop re-runs between
+        // turns, and it yields the pool they were given.
+        let pool_names = |tools: Option<Vec<crate::types::tools::Tool>>| {
+            tools.map(|tools| tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>())
+        };
+        let builder_pool = builder
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(pool_names(shell.refresh_tools.refresh()), Some(builder_pool.clone()));
+        assert_eq!(pool_names(builder.refresh_tools.refresh()), Some(builder_pool));
         assert_eq!(shell.fast_mode, builder.fast_mode);
         assert_eq!(shell.thinking_config, builder.thinking_config);
         assert_eq!(shell.main_loop_model, builder.main_loop_model);
@@ -14502,10 +14473,14 @@ mod tests {
                     |tool: &str| fixture.tool_calls().iter().any(|call| call["name"] == tool);
                 crate::services::diagnostic_tracking::shutdown();
 
-                let store = crate::state::store::AppStore::new(
-                    crate::state::app_state_store::AppState::default(),
-                    None,
-                );
+                // The fresh clients are the ones the store holds when the turn
+                // builds its context.
+                let mut initial = crate::state::app_state_store::AppState::default();
+                initial.mcp = Arc::new(crate::state::app_state_store::McpState {
+                    clients: vec![ide],
+                    ..Default::default()
+                });
+                let store = crate::state::store::AppStore::new(initial, None);
                 let mut params = crate::query::QueryParams {
                     turn_id: "turn-1".to_string(),
                     input: "hi".to_string(),
@@ -14528,10 +14503,6 @@ mod tests {
                     &[],
                     crate::utils::tool_result_storage::ContentReplacementState::new(),
                     &ResumeRestoreStores::default(),
-                    Some(crate::state::app_state_store::McpState {
-                        clients: vec![ide],
-                        ..Default::default()
-                    }),
                     None,
                     &[],
                     &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
@@ -14668,7 +14639,6 @@ mod tests {
                 Vec::new(),
                 restore.clone(),
                 loaded_nested_memory_paths.clone(),
-                crate::state::app_state_store::McpState::default(),
                 &[],
                 std::sync::Arc::new(Vec::new()),
                 false,
@@ -14713,7 +14683,6 @@ mod tests {
                 &[],
                 crate::utils::tool_result_storage::ContentReplacementState::new(),
                 &restore,
-                None,
                 Some(&lead),
                 &[],
                 &overrides,
@@ -14772,7 +14741,6 @@ mod tests {
                 &[],
                 crate::utils::tool_result_storage::ContentReplacementState::new(),
                 &restore,
-                None,
                 None,
                 &[],
                 &overrides,

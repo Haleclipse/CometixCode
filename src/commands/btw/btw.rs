@@ -68,7 +68,7 @@ pub async fn build_cache_safe_params(context: &crate::tool::ToolUseContext) -> C
         &context.tools,
         &model,
         &[],
-        &context.mcp_state.clients,
+        &context.mcp_clients,
     );
     create_cache_safe_params(CacheSafeParamsContext {
         messages: fork_context_messages,

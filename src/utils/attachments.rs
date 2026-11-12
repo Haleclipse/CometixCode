@@ -1195,15 +1195,20 @@ async fn process_mcp_resource_attachments(
         if server_name.is_empty() || uri.is_empty() {
             return None;
         }
-        let server = context.mcp_state.clients.iter().find(|server| {
-            server.name() == server_name
-                && server.connection_type()
+        // CC `attachments.ts:2016-2017`: the first client of that name, which
+        // must be connected — a later entry of the same name (an agent's own
+        // server, `runAgent.ts:213-214`) is not looked at.
+        let server = context
+            .mcp_clients
+            .iter()
+            .find(|server| server.name() == server_name)
+            .filter(|server| {
+                server.connection_type()
                     == crate::services::mcp::types::McpServerConnectionType::Connected
-        })?;
+            })?;
         // CC `toolUseContext.options.mcpResources?.[serverName]` only.
         let resource = context
-            .mcp_state
-            .resources
+            .mcp_resources
             .get(server_name)
             .and_then(|resources| resources.iter().find(|resource| resource.uri == uri))?;
         let name = if resource.name.is_empty() {
@@ -1878,7 +1883,7 @@ pub async fn get_attachments(
         attachments.push(attachment_continuation(attachment));
     }
     if let Some(attachment) = get_mcp_instructions_delta_attachment(
-        &tool_use_context.mcp_state.clients,
+        &tool_use_context.mcp_clients,
         &tool_use_context.tools,
         &model,
         messages,
@@ -2414,15 +2419,10 @@ fn get_skill_listing_attachments(
     // the session's cwd is now.
     let cwd = crate::bootstrap::state::get_project_root();
     let mut commands = crate::commands::get_skill_tool_commands(&cwd);
-    // CC reads `toolUseContext.getAppState().mcp.commands` here. The cloned
-    // context snapshot remains the headless/test fallback when no live store
-    // is attached, but an attached AppState must win so list_changed updates
-    // are visible to the next attachment.
-    let mcp_commands = tool_use_context
-        .session_app_state()
-        .map(|state| state.mcp.commands.clone())
-        .unwrap_or_else(|| tool_use_context.mcp_state.commands.clone());
-    for command in crate::commands::get_mcp_skill_commands(&mcp_commands) {
+    // CC `:2677-2679` reads `toolUseContext.getAppState().mcp.commands` here,
+    // so a `prompts/list_changed` update reaches the next attachment.
+    let app_state = tool_use_context.get_app_state();
+    for command in crate::commands::get_mcp_skill_commands(&app_state.mcp.commands) {
         if !commands
             .iter()
             .any(|existing| existing.name == command.name)
@@ -3467,7 +3467,7 @@ mod tests {
         };
         let mut context = ToolUseContext::default();
         context.tools = vec![crate::tools::skill_tool::skill_tool_schema()];
-        context.mcp_state.commands = vec![make_command("mcp:first")];
+        context.mcp_state_mut().commands = vec![make_command("mcp:first")];
 
         let initial = get_skill_listing_attachments(&mut context);
         assert_eq!(initial.len(), 1);
@@ -3481,7 +3481,10 @@ mod tests {
         );
         assert!(get_skill_listing_attachments(&mut context).is_empty());
 
-        context.mcp_state.commands.push(make_command("mcp:second"));
+        context
+            .mcp_state_mut()
+            .commands
+            .push(make_command("mcp:second"));
         let delta = get_skill_listing_attachments(&mut context);
         assert_eq!(delta.len(), 1);
         let Message::Attachment(delta) = &delta[0].model_message else {
@@ -3588,16 +3591,20 @@ mod tests {
             command.loaded_from = Some(crate::skills::load_skills_dir::SkillLoadedFrom::Mcp);
             command
         };
-        let mut live_state = crate::state::app_state_store::AppState::default();
-        live_state.mcp = std::sync::Arc::new(crate::state::app_state_store::McpState {
-            commands: vec![make_command("mcp:live")],
+        let mut initial_state = crate::state::app_state_store::AppState::default();
+        initial_state.mcp = std::sync::Arc::new(crate::state::app_state_store::McpState {
+            commands: vec![make_command("mcp:stale")],
             ..Default::default()
         });
-        let store = crate::state::store::AppStore::new(live_state, None);
-        let mut context = ToolUseContext::default().with_app_store(store);
-        // Simulate a stale per-turn snapshot after a prompts/list_changed store
-        // update. The source reads getAppState() at this point.
-        context.mcp_state.commands = vec![make_command("mcp:stale")];
+        let store = crate::state::store::AppStore::new(initial_state, None);
+        // The context is built before the `prompts/list_changed` update lands
+        // in the store. The source reads getAppState() at this point.
+        let mut context = ToolUseContext::default().with_app_store(store.clone());
+        store.replace_with(|state| {
+            let mut mcp = (*state.mcp).clone();
+            mcp.commands = vec![make_command("mcp:live")];
+            state.mcp = std::sync::Arc::new(mcp);
+        });
         context.tools = vec![crate::tools::skill_tool::skill_tool_schema()];
 
         let attachments = get_skill_listing_attachments(&mut context);

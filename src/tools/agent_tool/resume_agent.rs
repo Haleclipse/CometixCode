@@ -160,12 +160,7 @@ pub async fn resume_agent_background(
     let worker_tools = if is_resumed_fork {
         params.tool_use_context.tools.clone()
     } else {
-        run_agent::assemble_worker_tools(
-            params.tool_use_context,
-            &app_state.tool_permission_context,
-            &selected_agent,
-        )
-        .await?
+        run_agent::assemble_worker_tools(&app_state, &selected_agent).await?
     };
 
     let task = crate::tasks::local_agent_task::register_async_agent_with_store(
@@ -453,7 +448,7 @@ pub(super) fn recover_fork_parent_system_prompt(
         &tool_use_context.tools,
         &model,
         &additional_working_directories,
-        &tool_use_context.mcp_state.clients,
+        &tool_use_context.mcp_clients,
     );
     // Maps to CC `:135-141`.
     let options = crate::utils::system_prompt::ToolUseContextOptions {

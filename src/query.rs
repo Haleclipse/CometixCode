@@ -73,8 +73,8 @@ pub struct QueryParams {
     /// this `None`; SDK/headless callers may bound recursive tool continuations.
     pub max_turns: Option<u32>,
     /// Maps to: CC `QueryParams.toolUseContext` — the canonical seeded context
-    /// carried into the query loop. Permission / mcp / resume / app_store /
-    /// content-replacement all live on this seed (Batch 3f).
+    /// carried into the query loop: its store handle, options, resume and
+    /// content-replacement state.
     pub tool_use_context: crate::tool::ToolUseContext,
 }
 
@@ -90,7 +90,8 @@ impl QueryParams {
         }
     }
 
-    /// Attach the live AppStore and hydrate the seed's `mcp_state` from it.
+    /// Attach the live AppStore and capture its MCP clients and resources on
+    /// the seed.
     /// Maps to: REPL `getToolUseContext` before `query(...)`.
     pub fn attach_app_store(&mut self, store: crate::state::store::AppStore) {
         self.tool_use_context = self.tool_use_context.clone().with_app_store(store);
@@ -109,9 +110,10 @@ impl QueryParams {
     /// `get_tools` alone (`tools.ts:349`) is only the built-in half and silently
     /// drops every MCP tool.
     fn default_tool_pool(&self) -> Vec<crate::types::tools::Tool> {
+        let app_state = self.tool_use_context.get_app_state();
         crate::tools::assemble_tool_pool(
-            &self.tool_use_context.get_app_state().tool_permission_context,
-            &self.tool_use_context.mcp_state.tools,
+            &app_state.tool_permission_context,
+            &app_state.mcp.tools,
         )
     }
 
@@ -722,17 +724,14 @@ where
     let system_context = params.system_context.clone();
     let system_prompt = params.system_prompt.clone();
     let user_context = params.user_context.clone();
+    let app_state = params.tool_use_context.get_app_state();
     let request = build_call_model_request(
         prepare_call_model_messages(initial_messages, &user_context, false),
-        (*params
-            .tool_use_context
-            .get_app_state()
-            .tool_permission_context)
-            .clone(),
+        (*app_state.tool_permission_context).clone(),
         &params.query_source,
         &system_prompt,
         &system_context,
-        &params.tool_use_context.mcp_state,
+        &app_state.mcp,
         &params.tool_use_context,
     );
     let mut stream = crate::query::deps::QueryDeps::call_model(&deps, request).await?;
@@ -901,6 +900,12 @@ where
     let mut next_query_depth = 0u32;
     let mut model_fallback_retry_tracking: Option<
         crate::services::api::claude::QueryChainTracking,
+    > = None;
+    // The iteration's `appState` (`query.ts:570`) sits outside CC's
+    // `while (attemptWithFallback)`, so a fallback retry keeps it; this port's
+    // streamed fallback re-enters the loop and carries it over.
+    let mut model_fallback_retry_app_state: Option<
+        std::sync::Arc<crate::state::app_state_store::AppState>,
     > = None;
     // Maps to CC `query.ts` `pendingToolUseSummary`: the previous tool batch
     // starts a non-critical Haiku summary task; the next loop iteration yields
@@ -1266,6 +1271,14 @@ where
         // strip model-bound thinking signatures for ant-internal retries, and
         // rerun the entire request without leaking partial tool results.
         let mut fallback_retry_used = current_model_override.is_some();
+        // CC `query.ts:570` `const appState = toolUseContext.getAppState()`:
+        // once per iteration, after compaction and ahead of the request, and
+        // outside the fallback retry (`while (attemptWithFallback)`). The
+        // request's MCP tools and pending-server flag are this read's
+        // (`:689-690`).
+        let app_state = model_fallback_retry_app_state
+            .take()
+            .unwrap_or_else(|| params.tool_use_context.get_app_state());
         let mut stream = loop {
             let messages_for_model =
                 prepare_call_model_messages(messages_for_query.clone(), &user_context, false);
@@ -1276,9 +1289,8 @@ where
             });
             let cached_mc_pinned_edits =
                 crate::services::compact::micro_compact::get_pinned_cache_edits();
-            // CC `query.ts:570` `const appState = toolUseContext.getAppState()`
-            // sits here, after compaction and ahead of the request, and
-            // `:667` reads it again for `getToolPermissionContext`.
+            // CC `:667` `getToolPermissionContext` reads `getAppState()` again
+            // when the request is made, every attempt.
             permission_context = live_permission_context(&params.tool_use_context);
             let mut request = build_call_model_request(
                 messages_for_model,
@@ -1286,7 +1298,7 @@ where
                 &params.query_source,
                 &system_prompt,
                 &system_context,
-                &params.tool_use_context.mcp_state,
+                &app_state.mcp,
                 &params.tool_use_context,
             );
             // Maps to CC `callModel({ signal: toolUseContext.abortController.signal })`.
@@ -1995,6 +2007,7 @@ where
                     model_fallback_retry_messages = Some(messages_for_query.clone());
                     model_fallback_retry_cache_edits = pending_cache_edits.take();
                     model_fallback_retry_tracking = Some(query_tracking.clone());
+                    model_fallback_retry_app_state = Some(std::sync::Arc::clone(&app_state));
                     current_model_override = Some(fallback_model.clone());
                     if event_tx
                         .send(QueryEvent::Message(model_fallback_warning_message(
@@ -2467,7 +2480,8 @@ where
             params.query_source.clone(),
             Some(query_tracking.clone()),
             &resume_restore_stores,
-            &params.tool_use_context.mcp_state,
+            &params.tool_use_context.mcp_clients,
+            &params.tool_use_context.mcp_resources,
         )
         .await;
 
@@ -3675,6 +3689,14 @@ where
             tool_use_context.dynamic_skill_dir_triggers.clone();
         resume_restore_stores = tool_use_context.resume_restore_stores.clone();
         params.tool_use_context.resume_restore_stores = resume_restore_stores.clone();
+        // CC `query.ts:1659-1671`: "Refresh tools between turns so
+        // newly-connected MCP servers become available" — the context's
+        // `refreshTools` (the REPL's `computeTools`) assembles the pool over
+        // the store again. A context without one keeps its pool.
+        if let Some(refreshed_tools) = tool_use_context.refresh_tools.refresh() {
+            params.tool_use_context.tools = refreshed_tools.clone();
+            tool_use_context.tools = refreshed_tools;
+        }
         if event_tx
             .send(QueryEvent::ToolContextUpdate(std::sync::Arc::new(
                 tool_use_context.clone(),
@@ -4209,7 +4231,11 @@ fn query_tool_use_context(
     messages: Vec<Message>,
     query_tracking: Option<crate::tool::QueryChainTracking>,
     resume_restore_stores: &crate::utils::session_restore::ResumeRestoreStores,
-    mcp_state: &crate::state::app_state_store::McpState,
+    mcp_clients: &[crate::services::mcp::types::McpServerConnection],
+    mcp_resources: &std::collections::BTreeMap<
+        String,
+        Vec<crate::services::mcp::types::ServerResource>,
+    >,
     content_replacement_state: Option<crate::utils::tool_result_storage::ContentReplacementState>,
 ) -> crate::tool::ToolUseContext {
     // Legacy/test builder. Production prefers seeded `QueryParams::tool_use_context`.
@@ -4218,10 +4244,11 @@ fn query_tool_use_context(
         .with_main_loop_model(crate::utils::model::model::get_main_loop_model())
         .with_query_tracking(query_tracking)
         .with_resume_restore_stores(resume_restore_stores.clone())
-        .with_mcp_state(mcp_state.clone())
         .with_content_replacement_state(content_replacement_state)
         .with_effort_value(crate::utils::effort::get_initial_effort_setting())
         .with_messages(messages);
+    context.mcp_clients = mcp_clients.to_vec();
+    context.mcp_resources = mcp_resources.clone();
     if context.agent_id.is_none() {
         context.agent_id = crate::utils::teammate::get_agent_id();
     }
@@ -4731,7 +4758,11 @@ async fn schedule_post_sampling_hooks(
     query_source: QuerySource,
     query_tracking: Option<crate::tool::QueryChainTracking>,
     resume_restore_stores: &crate::utils::session_restore::ResumeRestoreStores,
-    mcp_state: &crate::state::app_state_store::McpState,
+    mcp_clients: &[crate::services::mcp::types::McpServerConnection],
+    mcp_resources: &std::collections::BTreeMap<
+        String,
+        Vec<crate::services::mcp::types::ServerResource>,
+    >,
 ) {
     // Maps to CC `query.ts` `void executePostSamplingHooks(...)`: execute
     // after model sampling completes and before stop hooks / tool execution.
@@ -4751,7 +4782,8 @@ async fn schedule_post_sampling_hooks(
         messages_for_query.to_vec(),
         query_tracking,
         resume_restore_stores,
-        mcp_state,
+        mcp_clients,
+        mcp_resources,
         None,
     );
     let user_context = user_context.clone();
@@ -6080,7 +6112,8 @@ mod tests {
             Vec::new(),
             None,
             &crate::utils::session_restore::ResumeRestoreStores::default(),
-            &crate::state::app_state_store::McpState::default(),
+            &[],
+            &std::collections::BTreeMap::new(),
             None,
         );
 
@@ -15493,6 +15526,7 @@ mod tests {
         model: String,
         effort_value: Option<crate::utils::effort::EffortValue>,
         permission_context: ToolPermissionContext,
+        tools: Vec<String>,
     }
 
     impl ToolUsesThenDoneDeps {
@@ -15523,6 +15557,7 @@ mod tests {
                 model: request.options.model.clone(),
                 effort_value: request.options.effort_value.clone(),
                 permission_context: request.permission_context.clone(),
+                tools: request.tools.iter().map(|tool| tool.name.clone()).collect(),
             });
             if call == 0 {
                 if let Some(during_first_request) = &self.during_first_request {
@@ -15761,6 +15796,65 @@ mod tests {
     /// decide on it, and write it back before every tool batch and after
     /// every tool. Here that meant a prompt for a Write `acceptEdits` allows,
     /// and the mode put back to `default`.
+    /// Maps to: CC `query.ts:1659-1671` — "Refresh tools between turns so
+    /// newly-connected MCP servers become available": the context's
+    /// `refreshTools` (the REPL's `computeTools`, `REPL.tsx:3173-3211`) is
+    /// re-run after a tool turn, and the next request carries its pool. A
+    /// context without one keeps the pool it started with.
+    #[test]
+    fn a_server_that_connects_during_a_turn_reaches_the_next_request_through_refresh_tools() {
+        let run = |with_refresh: bool| {
+            let store = crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            );
+            let mut context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+            if with_refresh {
+                let pool_store = store.clone();
+                context.refresh_tools = crate::tool::RefreshToolsCallback::new(move || {
+                    let state = pool_store.get();
+                    crate::tools::assemble_tool_pool(
+                        &state.tool_permission_context,
+                        &state.mcp.tools,
+                    )
+                });
+            }
+            let mut deps = ToolUsesThenDoneDeps::new(vec![(
+                "toolu_refresh",
+                "NoSuchTool",
+                serde_json::json!({}),
+            )]);
+            // The server finishes connecting while the first request runs.
+            let store_for_request = store.clone();
+            deps.during_first_request = Some(std::sync::Arc::new(move || {
+                store_for_request.replace_with(|state| {
+                    let mut mcp = (*state.mcp).clone();
+                    mcp.tools.push(crate::services::mcp::client::mcp_tool_for_test(
+                        "docs",
+                        serde_json::json!({"name": "search", "inputSchema": {"type": "object"}}),
+                    ));
+                    state.mcp = std::sync::Arc::new(mcp);
+                });
+            }));
+            let requests = deps.requests.clone();
+            let run = run_scripted(
+                scripted_params("turn-refresh-tools", QuerySource::Prompt, context),
+                deps,
+                |request| panic!("unexpected permission prompt: {request:?}"),
+            );
+            assert_eq!(run.terminal.reason, "completed");
+            let requests = requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 2);
+            let has_search =
+                |tools: &[String]| tools.iter().any(|name| name == "mcp__docs__search");
+            assert!(!has_search(&requests[0].tools));
+            has_search(&requests[1].tools)
+        };
+
+        assert!(run(true), "the refreshed pool carries the new server's tool");
+        assert!(!run(false), "without refreshTools the pool is the one the query started with");
+    }
+
     #[test]
     fn a_mode_set_while_the_query_runs_is_used_and_kept() {
         use crate::types::permissions::PermissionMode;

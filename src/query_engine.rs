@@ -573,14 +573,37 @@ impl QueryEngine {
         self.overrides.read_state_seeds.push(seed);
     }
 
-    pub(crate) fn mcp_state(&self) -> Option<&crate::state::app_state_store::McpState> {
-        self.overrides.mcp_state.as_ref()
+    /// Maps to: CC `getAppState().mcp` as print's control handlers read it
+    /// (`print.ts:1612-1614`, `:3134`, `:3203`). Before the first ask there is
+    /// no store yet; the engine's own set is what the store will start from.
+    pub(crate) fn mcp_state(&self) -> Arc<crate::state::app_state_store::McpState> {
+        match self.app_store.as_ref() {
+            Some(store) => Arc::clone(&store.get().mcp),
+            None => Arc::new(self.overrides.mcp_state.clone().unwrap_or_default()),
+        }
     }
 
     pub(crate) fn mcp_state_mut(&mut self) -> &mut crate::state::app_state_store::McpState {
         self.overrides
             .mcp_state
             .get_or_insert_with(Default::default)
+    }
+
+    /// Maps to: the `setAppState` print hands its control handlers. The MCP
+    /// handlers update one server in place (`print.ts:3154-3175`,
+    /// `:3236-3275`), so whatever another writer put into the store — an
+    /// `McpAuthTool` authentication, another server's entry — stays.
+    ///
+    /// Before the first ask there is no store yet: the engine's own set, which
+    /// the handlers also update ([`Self::mcp_state_mut`]), is what that ask's
+    /// store starts from.
+    pub(crate) fn set_app_state(
+        &self,
+        f: impl FnOnce(&mut crate::state::app_state_store::AppState),
+    ) {
+        if let Some(store) = self.app_store.as_ref() {
+            store.replace_with(f);
+        }
     }
 }
 
@@ -867,27 +890,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // print builds a new engine per ask (`:1249`).
     let permission_denials = crate::tool::PermissionDenials::new();
     let mut total_usage = crate::services::api::logging::EMPTY_USAGE;
-    // CC `print.ts:2148-2151`: `uniqBy([...currentCommands,
-    // ...appState.mcp.commands], 'name')` — the launch's table and the MCP
-    // commands the app state holds now, the first of a name winning.
-    let mut command_names = std::collections::HashSet::new();
-    let commands = Arc::new(
-        overrides
-            .commands
-            .iter()
-            .chain(
-                overrides
-                    .mcp_state
-                    .as_ref()
-                    .map(|mcp| mcp.commands.as_slice())
-                    .unwrap_or_default(),
-            )
-            .filter(|command| command_names.insert(command.name.clone()))
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
     let deps = crate::query::deps::ProductionDeps;
-    let submitter = crate::utils::handle_prompt_submit::HandlePromptSubmit::new(commands.clone());
     let settings = crate::utils::settings::get_settings_with_errors();
     if settings.settings.cleanup_period_days == Some(0) {
         crate::bootstrap::state::set_session_persistence_disabled(true);
@@ -903,7 +906,25 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         overrides.mcp_state.as_ref(),
     )
     .await?;
+    // CC `print.ts:1988`: the ask's one `appState` read. Its `mcp` is the
+    // launch's set (`ensure_engine_app_store`) with whatever the control
+    // handlers ([`QueryEngine::set_app_state`]) and the ask's tools
+    // (`McpAuthTool`) wrote since.
     let mut initial_state = app_store.get().as_ref().clone();
+    // CC `print.ts:2148-2151`: `uniqBy([...currentCommands,
+    // ...appState.mcp.commands], 'name')` — the launch's table and the MCP
+    // commands of that same read, the first of a name winning.
+    let mut command_names = std::collections::HashSet::new();
+    let commands = Arc::new(
+        overrides
+            .commands
+            .iter()
+            .chain(initial_state.mcp.commands.iter())
+            .filter(|command| command_names.insert(command.name.clone()))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let submitter = crate::utils::handle_prompt_submit::HandlePromptSubmit::new(commands.clone());
     // A store this ask made holds the resume already. One made before it —
     // by an earlier ask, or by a control request (which applied it too) —
     // gets it in this ask's copy; `apply_to_app_state` is idempotent.
@@ -922,7 +943,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     .await
     .map_err(|error| error.to_string())?;
     context.app_store = crate::tool::AppStoreRef::new(app_store);
-    context.mcp_state = initial_state.mcp.as_ref().clone();
     // Maps to CC `QueryEngine.ts:360-361` `customSystemPrompt, appendSystemPrompt`
     // on the tool-use context options. `query.ts:685-686` reads the latter back
     // as `hasAppendSystemPrompt`, which is what flips `getCLISyspromptPrefix`
@@ -964,7 +984,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     context.tools = build_all_tools_off_executor(
         launch_tools.clone(),
         permission.clone(),
-        context.mcp_state.tools.clone(),
+        initial_state.mcp.tools.clone(),
         init_schema_tool.clone(),
     )
     .await?;
@@ -998,10 +1018,14 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // so a carried-over context gets the pool rebuilt from the current
         // launch tools / permission context / MCP set rather than patched.
         // `appState` is the one read the ask started from (`print.ts:1988`).
+        // (`cli/print.ts:1474-1486` `assembleToolPool(appState
+        // .toolPermissionContext, appState.mcp.tools)`: a late-connecting or
+        // dynamic server's tools are deny-filtered and re-sorted with the
+        // rest.)
         match build_all_tools_off_executor(
             launch_tools.clone(),
             permission.clone(),
-            carried.mcp_state.tools.clone(),
+            initial_state.mcp.tools.clone(),
             init_schema_tool.clone(),
         )
         .await
@@ -1014,33 +1038,19 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         }
         context = carried;
     }
-    if let Some(mcp_state) = &overrides.mcp_state {
-        context.mcp_state = mcp_state.clone();
-        // Maps to CC `cli/print.ts:1474-1486` `buildAllTools`, which re-runs
-        // `assembleToolPool(appState.toolPermissionContext, appState.mcp.tools)`
-        // when late-connecting/dynamic servers change the MCP set — the
-        // replacement set is deny-filtered and re-sorted with the rest.
-        match build_all_tools_off_executor(
-            launch_tools.clone(),
-            permission.clone(),
-            context.mcp_state.tools.clone(),
-            init_schema_tool.clone(),
-        )
-        .await
-        {
-            Ok(tools) => context.tools = tools,
-            Err(error) => {
-                *context_slot = Some(context);
-                return Err(error);
-            }
-        }
-    }
     // CC print builds `processUserInputContext` afresh on every ask
     // (QueryEngine.ts:335-395, print.ts:2155-2185) from the current app state
     // and options; only the engine-held caches carry over. A carried context
     // still holds the previous ask's values, so every per-ask option is set
     // here, whichever context this ask runs on.
     context.commands = commands;
+    // CC `QueryEngine.ts:356-357`, `:504-505`: `mcpClients` (print's
+    // `allMcpClients`, `print.ts:1989-1993`, `:2158`) and `mcpResources: {}`.
+    // `allMcpClients` is `appState.mcp.clients` plus the SDK servers'
+    // (`sdkClients`) and the dynamic ones (`dynamicMcpState.clients`); this
+    // port has neither of those two sources, so the app state's are all.
+    context.mcp_clients = initial_state.mcp.clients.clone();
+    context.mcp_resources = std::collections::BTreeMap::new();
     context.agent_definitions = initial_state.agent_definitions.clone();
     context.is_non_interactive_session = true;
     // `QueryEngine.ts:353` `verbose`: print's (`print.ts:2157`), the launch's
@@ -1172,7 +1182,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         });
     let prompt_config = config.clone();
     let prompt_tools = context.tools.clone();
-    let prompt_clients = context.mcp_state.clients.clone();
+    let prompt_clients = context.mcp_clients.clone();
     let prompt_overrides = overrides.clone();
     let prompt_model = initial_main_loop_model.clone();
     let prompt_parts = tokio::task::spawn_blocking(move || {
@@ -1199,8 +1209,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // Maps to: CC `QueryEngine.ts:301-307`: coordinator context is an
     // entrypoint-owned addition to fetchSystemPromptParts' base user context.
     let mcp_names: Vec<&str> = context
-        .mcp_state
-        .clients
+        .mcp_clients
         .iter()
         .map(|server| server.name())
         .collect();
@@ -1484,7 +1493,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             let init = crate::utils::messages::system_init::build_system_init_message(
                 crate::utils::messages::system_init::SystemInitInputs {
                     tools: &context.tools,
-                    mcp_clients: &context.mcp_state.clients,
+                    mcp_clients: &context.mcp_clients,
                     model: &main_loop_model,
                     permission_mode: initial_permission_mode,
                     commands: &context.commands,
@@ -3565,6 +3574,84 @@ mod tests {
             store.tool_permission_context().always_allow_rules
                 [&crate::types::permissions::PermissionRuleSource::Command],
             Vec::new()
+        );
+    }
+
+    /// Maps to: CC `print.ts:3154-3175` / `:3236-3275` — an MCP control
+    /// handler writes into the app state, and an ask reads its tool pool, its
+    /// `mcpClients` and its command table from one `appState` read
+    /// (`print.ts:1988`, `:2004`, `:2148-2151`, `:2158`); `mcp_status` reads
+    /// `getAppState().mcp` too (`:1612-1614`).
+    ///
+    /// The store here holds a server the engine's own set does not — what an
+    /// `McpAuthTool` authentication leaves (`McpAuthTool.ts:137-160` writes
+    /// the app state only). Every one of those readers sees it.
+    #[tokio::test]
+    async fn an_ask_and_mcp_status_read_the_mcp_set_the_store_holds() {
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.mcp = Arc::new(crate::state::app_state_store::McpState {
+            clients: vec![
+                crate::services::mcp::types::McpServerConnection::connected_for_test(
+                    "docs",
+                    crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("docs"),
+                ),
+            ],
+            tools: vec![crate::services::mcp::client::mcp_tool_for_test(
+                "docs",
+                serde_json::json!({
+                    "name": "search",
+                    "description": "Search the docs",
+                    "inputSchema": {"type": "object"}
+                }),
+            )],
+            commands: vec![crate::services::mcp::client::mcp_command_for_test(
+                "docs",
+                "summarize",
+                Some("Summarize docs"),
+                &[],
+            )],
+            ..Default::default()
+        });
+        let store = crate::state::store::AppStore::new(initial, None);
+        let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        let mut engine = QueryEngine::new(QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: None,
+            permission_resolver: None,
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: headless_commands_for_tests(),
+        });
+        engine.context = Some(context);
+        engine.app_store = Some(store.clone());
+        engine.session_start_completed = true;
+
+        assert_eq!(engine.mcp_state().tools.len(), 1, "mcp_status's source");
+
+        let result = engine.submit_message("/help".to_string(), None).await;
+        assert_eq!(result, Ok(()));
+        let context = engine.context.as_ref().expect("the ask keeps its context");
+        assert!(
+            context.tools.iter().any(|tool| tool.name == "mcp__docs__search"),
+            "the ask's tool pool"
+        );
+        assert!(
+            context
+                .commands
+                .iter()
+                .any(|command| command.name.as_ref() == "mcp__docs__summarize"),
+            "the ask's command table"
+        );
+        assert_eq!(
+            context
+                .mcp_clients
+                .iter()
+                .map(|server| server.name().to_owned())
+                .collect::<Vec<_>>(),
+            ["docs"]
         );
     }
 

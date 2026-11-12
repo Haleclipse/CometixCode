@@ -171,7 +171,7 @@ fn read_mcp_resource_result_from_value(server_name: &str, value: serde_json::Val
 /// Maps to: CC `tools/ReadMcpResourceTool/ReadMcpResourceTool.ts` `call` (:75).
 pub(crate) async fn read_mcp_resource_output(
     input: &serde_json::Value,
-    state: &crate::state::app_state_store::McpState,
+    mcp_clients: &[crate::services::mcp::types::McpServerConnection],
 ) -> Result<Output, String> {
     // CC destructures both required fields and uses them verbatim — no
     // trimming, no empty-string collapse (an empty server simply fails the
@@ -185,13 +185,11 @@ pub(crate) async fn read_mcp_resource_output(
         .and_then(|value| value.as_str())
         .unwrap_or("");
 
-    let available_servers = state
-        .clients
+    let available_servers = mcp_clients
         .iter()
         .map(|candidate| candidate.name())
         .collect::<Vec<_>>();
-    let Some(client) = state
-        .clients
+    let Some(client) = mcp_clients
         .iter()
         .find(|candidate| candidate.name() == server)
     else {
@@ -337,7 +335,7 @@ impl crate::tool::ToolCall for ReadMcpResourceTool {
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
-            match read_mcp_resource_output(args, &context.mcp_state).await {
+            match read_mcp_resource_output(args, &context.mcp_clients).await {
                 Ok(output) => crate::tool::ToolResult {
                     data: crate::tool::ToolOutput::ReadMcpResource(output),
                     new_messages: Vec::new(),
@@ -442,7 +440,7 @@ mod tests {
 
         let error = super::read_mcp_resource_output(
             &serde_json::json!({"server":"offline", "uri":"mem://note"}),
-            &state,
+            &state.clients,
         )
         .await
         .unwrap_err();

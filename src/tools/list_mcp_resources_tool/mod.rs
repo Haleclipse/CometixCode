@@ -60,7 +60,7 @@ const NO_MCP_RESOURCES_COPY: &str =
 /// `fetchResourcesForClient(await ensureConnectedClient(client))`.
 pub(crate) async fn list_mcp_resources_output(
     input: &serde_json::Value,
-    state: &crate::state::app_state_store::McpState,
+    mcp_clients: &[crate::services::mcp::types::McpServerConnection],
 ) -> Result<Output, String> {
     // CC `targetServer ?` is a JS truthiness test — the empty string falls
     // through to "all servers", but any other value (whitespace included)
@@ -70,8 +70,7 @@ pub(crate) async fn list_mcp_resources_output(
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty());
 
-    let available_servers = state
-        .clients
+    let available_servers = mcp_clients
         .iter()
         .map(|server| server.name())
         .collect::<Vec<_>>();
@@ -91,8 +90,7 @@ pub(crate) async fn list_mcp_resources_output(
     // `ensure_connected_client` is a no-op when healthy (memo hit), but after
     // a close it returns a fresh connection so the re-fetch succeeds.
     let results = futures::future::join_all(
-        state
-            .clients
+        mcp_clients
             .iter()
             .filter(|server| target_server.is_none_or(|target| target == server.name()))
             .filter_map(|server| server.as_connected())
@@ -235,7 +233,7 @@ impl crate::tool::ToolCall for ListMcpResourcesTool {
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
-            match list_mcp_resources_output(args, &context.mcp_state).await {
+            match list_mcp_resources_output(args, &context.mcp_clients).await {
                 Ok(output) => crate::tool::ToolResult {
                     data: crate::tool::ToolOutput::ListMcpResources(output),
                     new_messages: Vec::new(),
@@ -389,12 +387,18 @@ mod tests {
         };
 
         let offline_output =
-            super::list_mcp_resources_output(&serde_json::json!({"server":"offline"}), &state)
+            super::list_mcp_resources_output(
+                &serde_json::json!({"server":"offline"}),
+                &state.clients,
+            )
                 .await
                 .expect("official list returns an empty result for non-connected selected clients");
         assert!(offline_output.is_empty());
         let missing_error =
-            super::list_mcp_resources_output(&serde_json::json!({"server":"missing"}), &state)
+            super::list_mcp_resources_output(
+                &serde_json::json!({"server":"missing"}),
+                &state.clients,
+            )
                 .await
                 .unwrap_err();
         assert!(missing_error.contains("Available servers: offline"));
@@ -517,7 +521,7 @@ rl.on('line', line => {
                 // snapshot or a second `resources/list`.
                 let output = super::list_mcp_resources_output(
                     &serde_json::json!({ "server": SERVER }),
-                    &state,
+                    &state.clients,
                 )
                 .await
                 .expect("list should read the memoized live resources");
@@ -527,7 +531,7 @@ rl.on('line', line => {
 
                 let repeat = super::list_mcp_resources_output(
                     &serde_json::json!({ "server": SERVER }),
-                    &state,
+                    &state.clients,
                 )
                 .await
                 .expect("repeat list should hit the LRU cache");

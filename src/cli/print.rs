@@ -1578,10 +1578,9 @@ async fn handle_control_request(
                 .await;
         }
         "mcp_status" => {
-            let servers = engine
-                .mcp_state()
-                .map(build_mcp_server_statuses)
-                .unwrap_or_default();
+            // CC `print.ts:1612-1614` `buildMcpServerStatuses` reads
+            // `getAppState().mcp`.
+            let servers = build_mcp_server_statuses(&engine.mcp_state());
             control_success(
                 &control.request_id,
                 Some(serde_json::json!({"mcpServers": servers})),
@@ -1596,14 +1595,13 @@ async fn handle_control_request(
                 control_error(&control.request_id, "serverName is required");
                 return false;
             };
+            // CC `print.ts:3134` `const currentAppState = getAppState()` is
+            // one of the sources the config is looked up in (`:3142-3150`).
             let config = engine
                 .mcp_state()
-                .and_then(|state| {
-                    state
-                        .clients
-                        .iter()
-                        .find(|server| server.name() == server_name)
-                })
+                .clients
+                .iter()
+                .find(|server| server.name() == server_name)
                 .map(|server| server.config().clone());
             let Some(config) = config else {
                 control_error(
@@ -1619,6 +1617,8 @@ async fn handle_control_request(
                 )
                 .await;
             let error = mcp_reconnect_error(&server.server);
+            // CC `print.ts:3154-3175`: the handler's `setAppState`.
+            engine.set_app_state(|state| set_app_state_mcp_server(state, server_name, &server));
             crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
                 engine.mcp_state_mut(),
                 server,
@@ -1645,7 +1645,8 @@ async fn handle_control_request(
                 control_error(&control.request_id, "enabled is required");
                 return false;
             };
-            let state = engine.mcp_state_mut();
+            // CC `print.ts:3203` `const currentAppState = getAppState()`.
+            let state = engine.mcp_state();
             let config = state
                 .clients
                 .iter()
@@ -1672,7 +1673,7 @@ async fn handle_control_request(
             }
             match crate::services::mcp::use_manage_mcp_connections::toggle_mcp_server_once(
                 server_name,
-                state,
+                &state,
                 &config,
             )
             .await
@@ -1683,8 +1684,14 @@ async fn handle_control_request(
                     let error = enabled
                         .then(|| mcp_reconnect_error(&server.server))
                         .flatten();
+                    // CC `print.ts:3236-3254` (disable) and `:3259-3275`
+                    // (enable): the handler's `setAppState`.
+                    engine.set_app_state(|state| {
+                        set_app_state_mcp_server(state, server_name, &server)
+                    });
                     crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
-                        state, server,
+                        engine.mcp_state_mut(),
+                        server,
                     );
                     match error {
                         None => control_success(&control.request_id, None),
@@ -2156,6 +2163,53 @@ fn mcp_reconnect_error(
 ///   `dynamicMcpState.tools`. Neither extra source exists here yet.
 /// - `reload_plugins` is the second caller upstream; not ported, so this has
 ///   one caller.
+/// Maps to: the `setAppState(prev => ({ ...prev, mcp: { ... } }))` of print's
+/// `mcp_reconnect` (`print.ts:3154-3175`) and `mcp_toggle` (`:3236-3254`
+/// disabling, `:3259-3275` enabling) handlers: one server, updated in place.
+///
+/// - `clients`: `prev.mcp.clients.map(c => c.name === serverName ?
+///   result.client : c)` — an entry of that name is replaced, none is added.
+///   A disabled server is `{ name, type: 'disabled', config }`, which is the
+///   connection a disable produces.
+/// - `tools`: the server's tools (by `getMcpPrefix`) out, the result's in.
+/// - `commands`: the server's commands (`commandBelongsToServer`) out, the
+///   result's in.
+/// - `resources`: the result's when it has any, otherwise the server's key is
+///   removed (`omit(prev.mcp.resources, serverName)`).
+///
+/// This is not the connection manager's flush (`useManageMCPConnections.ts`,
+/// `apply_mcp_server_update`), which appends an unknown client and keeps the
+/// key of an empty resource list.
+fn set_app_state_mcp_server(
+    state: &mut crate::state::app_state_store::AppState,
+    server_name: &str,
+    result: &crate::services::mcp::client::McpConnectionDiscovery,
+) {
+    let prefix = crate::services::mcp::mcp_string_utils::get_mcp_prefix(server_name);
+    let mut mcp = (*state.mcp).clone();
+    for client in &mut mcp.clients {
+        if client.name() == server_name {
+            *client = result.server.clone();
+        }
+    }
+    mcp.tools.retain(|tool| !tool.name.starts_with(&prefix));
+    mcp.tools.extend(result.tools.iter().cloned());
+    mcp.commands.retain(|command| {
+        !crate::services::mcp::utils::command_belongs_to_server(command.name.as_ref(), server_name)
+    });
+    mcp.commands.extend(result.commands.iter().cloned());
+    match result.resources.as_ref().filter(|resources| !resources.is_empty()) {
+        Some(resources) => {
+            mcp.resources
+                .insert(server_name.to_owned(), resources.clone());
+        }
+        None => {
+            mcp.resources.remove(server_name);
+        }
+    }
+    state.mcp = std::sync::Arc::new(mcp);
+}
+
 fn build_mcp_server_statuses(
     state: &crate::state::app_state_store::McpState,
 ) -> Vec<serde_json::Value> {
@@ -3239,6 +3293,86 @@ mod mcp_server_status_tests {
             mcp_reconnect_error(&McpServerConnection::pending("docs", config)).as_deref(),
             Some("Server status: pending")
         );
+    }
+
+    /// Maps to: CC `print.ts:3154-3175` — the reconnect/toggle `setAppState`
+    /// updates one server in place over `prev.mcp`. What another writer put
+    /// into the state (here the `other` server and its tool) stays; the
+    /// server's client is replaced but an unknown one is not added; an empty
+    /// resource list removes the server's key (`omit`).
+    #[test]
+    fn the_mcp_control_set_app_state_updates_one_server_over_the_current_state() {
+        use crate::services::mcp::client::{McpConnectionDiscovery, mcp_tool_for_test};
+        let tool = |server: &str, name: &str| {
+            mcp_tool_for_test(
+                server,
+                serde_json::json!({"name": name, "inputSchema": {"type": "object"}}),
+            )
+        };
+        let resource = |server: &str| crate::services::mcp::types::ServerResource {
+            server: server.to_string(),
+            uri: format!("{server}://note"),
+            name: "note".to_string(),
+            description: None,
+            mime_type: None,
+        };
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.mcp = std::sync::Arc::new(crate::state::app_state_store::McpState {
+            plugin_reconnect_key: 3,
+            clients: vec![
+                McpServerConnection::needs_auth("docs", config(Transport::Stdio)),
+                McpServerConnection::connected_for_test("other", config(Transport::Stdio)),
+            ],
+            tools: vec![tool("docs", "authenticate"), tool("other", "lookup")],
+            commands: Vec::new(),
+            resources: std::collections::BTreeMap::from([
+                ("docs".to_string(), vec![resource("docs")]),
+                ("other".to_string(), vec![resource("other")]),
+            ]),
+        });
+
+        set_app_state_mcp_server(
+            &mut state,
+            "docs",
+            &McpConnectionDiscovery {
+                server: McpServerConnection::connected_for_test("docs", config(Transport::Stdio)),
+                tools: vec![tool("docs", "search")],
+                commands: Vec::new(),
+                resources: Some(Vec::new()),
+            },
+        );
+        let names = |state: &crate::state::app_state_store::AppState| {
+            state
+                .mcp
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(state.mcp.plugin_reconnect_key, 3);
+        assert_eq!(state.mcp.clients.len(), 2);
+        assert_eq!(state.mcp.clients[0].connection_type().as_str(), "connected");
+        assert_eq!(state.mcp.clients[1].name(), "other");
+        assert_eq!(names(&state), ["mcp__other__lookup", "mcp__docs__search"]);
+        assert_eq!(
+            state.mcp.resources.keys().cloned().collect::<Vec<_>>(),
+            ["other"]
+        );
+
+        // A server the state has no client for: its tools arrive, its client
+        // does not (`clients.map` only replaces).
+        set_app_state_mcp_server(
+            &mut state,
+            "ghost",
+            &McpConnectionDiscovery {
+                server: McpServerConnection::connected_for_test("ghost", config(Transport::Stdio)),
+                tools: vec![tool("ghost", "haunt")],
+                commands: Vec::new(),
+                resources: None,
+            },
+        );
+        assert_eq!(state.mcp.clients.len(), 2);
+        assert!(names(&state).contains(&"mcp__ghost__haunt".to_string()));
     }
 
     /// Maps to: CC `:1628-1651` — three config shapes, and anything else

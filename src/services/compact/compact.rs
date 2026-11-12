@@ -522,7 +522,7 @@ async fn create_post_compact_attachments(
     );
     attachments.extend(
         crate::utils::attachments::get_mcp_instructions_delta_attachment(
-            &context.mcp_state.clients,
+            &context.mcp_clients,
             &context.tools,
             &model,
             preserved_messages,
