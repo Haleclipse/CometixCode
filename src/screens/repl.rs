@@ -255,20 +255,18 @@ fn repl_main_loop_model(app_state: &crate::state::app_state_store::AppState) -> 
 #[allow(clippy::too_many_arguments)]
 fn apply_repl_tool_use_context_options(
     context: &mut crate::tool::ToolUseContext,
-    callbacks: Option<&crate::services::mcp::channel_permissions::ChannelPermissionCallbacks>,
     interactive_permission_sink: &crate::tool::InteractivePermissionSink,
     thinking_enabled: Option<bool>,
     thinking_config: &crate::utils::thinking::ThinkingConfig,
     model: Option<String>,
 ) {
-    // Maps to CC wiring `getAppState().channelPermissionCallbacks` / thinking /
-    // model onto the top-level REPL `toolUseContext` before `query(...)`.
-    // `model` must already be API-resolved (CC `useMainLoopModel()`). The
-    // launch `thinkingConfig` is required just as it is in CC's REPL Props;
-    // only the live AppState enable switch is optional. Fast mode and effort
-    // are not options: the request reads them off `getAppState()`
-    // (`query.ts:671-673`, `:694`).
-    context.channel_permission_callbacks = callbacks.cloned();
+    // Maps to CC wiring thinking / model onto the top-level REPL
+    // `toolUseContext` before `query(...)`. `model` must already be
+    // API-resolved (CC `useMainLoopModel()`). The launch `thinkingConfig` is
+    // required just as it is in CC's REPL Props; only the live AppState enable
+    // switch is optional. Fast mode, effort and the channel permission
+    // callbacks are not options: their readers take them off `getAppState()`
+    // (`query.ts:671-673`, `:694`; `useCanUseTool.tsx:318-320`).
     // Maps to CC `REPL.tsx:3409` passing `canUseTool` into `query(...)`. CC's
     // `canUseTool` is a call argument; the port carries its dialog half on the
     // context so a nested `AgentTool` call can reach it the way CC's subagent
@@ -703,7 +701,6 @@ fn build_repl_process_user_input_context(
     main_thread_agent_definition: Option<
         &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     >,
-    callbacks: Option<&crate::services::mcp::channel_permissions::ChannelPermissionCallbacks>,
     interactive_permission_sink: &crate::tool::InteractivePermissionSink,
     thinking_config: &crate::utils::thinking::ThinkingConfig,
     response_length_sink: crate::tool::ResponseLengthSink,
@@ -750,7 +747,6 @@ fn build_repl_process_user_input_context(
         .map(str::to_string);
     apply_repl_tool_use_context_options(
         &mut context,
-        callbacks,
         interactive_permission_sink,
         app_snapshot.thinking_enabled,
         thinking_config,
@@ -956,9 +952,6 @@ fn apply_repl_query_turn_context(
     model: Option<&str>,
     effort: Option<crate::utils::effort::EffortValue>,
     system_prompt_overrides: &crate::utils::system_prompt::CliSystemPromptOverrides,
-    channel_permission_callbacks: Option<
-        &crate::services::mcp::channel_permissions::ChannelPermissionCallbacks,
-    >,
     interactive_permission_sink: &crate::tool::InteractivePermissionSink,
     has_interruptible_tool_in_progress: &Arc<std::sync::atomic::AtomicBool>,
     set_in_progress_tool_use_ids: &crate::tool::SetInProgressToolUseIds,
@@ -1032,11 +1025,13 @@ fn apply_repl_query_turn_context(
     // AppState deliberately never holds (`AppStateStore.ts:505` has no
     // `allowedAgentTypes`), so a store re-read cannot restore it. Everything
     // `with_app_store` overwrites IS store-backed in CC and correctly re-read:
-    // the MCP clients and resources (`:3200-3201`), `verbose` (`:3194`),
-    // `channel_permission_callbacks`. The permission context (`:3175`) needs
-    // no refill: it is read through the attached store, which
-    // `apply_repl_command_allowed_tools` wrote before this call, exactly as
-    // CC writes `alwaysAllowRules.command` at `:3634-3653` before `:3674`.
+    // the MCP clients and resources (`:3200-3201`) and `verbose` (`:3194`).
+    // The permission context (`:3175`) needs no refill: it is read through the
+    // attached store, which `apply_repl_command_allowed_tools` wrote before
+    // this call, exactly as CC writes `alwaysAllowRules.command` at
+    // `:3634-3653` before `:3674`. Nor do the channel permission callbacks,
+    // which the relay reads off `getAppState()` when it asks
+    // (`useCanUseTool.tsx:137`, `:318-320`).
     // `agent_definitions` was the only overlay-bearing field being re-read
     // without being re-applied — this call is the re-apply.
     install_repl_prompt_tools(
@@ -1081,7 +1076,6 @@ fn apply_repl_query_turn_context(
 
     apply_repl_tool_use_context_options(
         &mut params.tool_use_context,
-        channel_permission_callbacks,
         interactive_permission_sink,
         app_snapshot.thinking_enabled,
         thinking_config,
@@ -4706,10 +4700,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let external_editor_runtime = hooks
         .try_use_context::<crate::utils::prompt_editor::ExternalEditorRuntime>()
         .map(|runtime| *runtime);
-    let channel_permission_callbacks =
-        crate::state::app_state::use_app_state(&mut hooks, |state| {
-            state.channel_permission_callbacks.clone()
-        });
     let initial_show_remote_callout = startup_dialog_snapshot
         .remote_callout
         .as_ref()
@@ -5475,7 +5465,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let context = build_repl_process_user_input_context(
                 (*state.tool_permission_context).clone(), &store, messages.clone(),
                 resume_restore_stores.read().clone(), loaded_nested_memory_paths.read().clone(), &initial_tools, commands.clone(), debug, &overrides,
-                agent.as_deref(), state.channel_permission_callbacks.as_ref(), &permission_sink,
+                agent.as_deref(), &permission_sink,
                 &thinking, repl_response_length_sink(response_length_ref),
                 repl_stream_mode_sink(stream_mode),
                 repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
@@ -6603,7 +6593,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut restored_input_for_submit = restored_input;
         let app_store_for_submit = app_store.clone();
         let prompt_submit_for_submit = prompt_submit.clone();
-        let channel_permission_callbacks_for_submit = channel_permission_callbacks.clone();
         let permission_sink_for_submit = interactive_permission_sink.clone();
         let thinking_config_for_submit = thinking_config.clone();
         let system_prompt_overrides_for_submit = system_prompt_overrides.clone();
@@ -6676,8 +6665,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let haiku_title_attempted_for_submit =
                 Arc::clone(&haiku_title_attempted_for_submit_outer);
             let haiku_title_tx_for_submit = haiku_title_tx_for_submit_outer.clone();
-            let channel_permission_callbacks_for_submit =
-                channel_permission_callbacks_for_submit.clone();
             let permission_sink_for_submit = permission_sink_for_submit.clone();
             let thinking_config_for_submit = thinking_config_for_submit.clone();
             let system_prompt_overrides = system_prompt_overrides_for_submit.clone();
@@ -6922,7 +6909,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         debug,
                         &system_prompt_overrides,
                         main_thread_agent_for_command.as_deref(),
-                        channel_permission_callbacks_for_submit.as_ref(),
                         &permission_sink_for_submit,
                         thinking_config_for_submit.as_ref(),
                         repl_response_length_sink(response_length_ref_for_submit),
@@ -7563,7 +7549,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 submitted_model.as_deref(),
                                 submitted_effort.clone(),
                                 &system_prompt_overrides,
-                                channel_permission_callbacks_for_submit.as_ref(),
                                 &permission_sink_for_submit,
                                 &has_interruptible_tool_in_progress,
                                 &set_in_progress_tool_use_ids,
@@ -7966,7 +7951,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let main_thread_agent_definition = main_thread_agent_definition;
             let system_prompt_overrides = system_prompt_overrides.clone();
             let focused_input_dialog_ref = focused_input_dialog_ref;
-            let channel_permission_callbacks_for_inbox = channel_permission_callbacks.clone();
             let permission_sink_for_inbox = interactive_permission_sink.clone();
             let app_store_for_inbox = app_store.clone();
             let thinking_config_for_inbox = thinking_config.clone();
@@ -8131,7 +8115,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     debug,
                     &system_prompt_overrides,
                     main_thread_agent_for_input.as_deref(),
-                    channel_permission_callbacks_for_inbox.as_ref(),
                     &permission_sink_for_inbox,
                     thinking_config_for_inbox.as_ref(),
                     repl_response_length_sink(response_length_ref_for_inbox),
@@ -8190,7 +8173,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     None,
                     None,
                     &system_prompt_overrides,
-                    channel_permission_callbacks_for_inbox.as_ref(),
                     &permission_sink_for_inbox,
                     &has_interruptible_tool_in_progress,
                     &set_in_progress_tool_use_ids,
@@ -13847,20 +13829,13 @@ mod tests {
 
     #[test]
     fn apply_repl_tool_use_context_options_matches_official_live_toggle() {
-        let callbacks =
-            crate::services::mcp::channel_permissions::ChannelPermissionCallbacks::default();
         let mut context = crate::tool::ToolUseContext::default();
         apply_repl_tool_use_context_options(
             &mut context,
-            Some(&callbacks),
             &crate::tool::InteractivePermissionSink::default(),
             None,
             &crate::utils::thinking::ThinkingConfig::Adaptive,
             None,
-        );
-        assert_eq!(
-            context.channel_permission_callbacks.as_ref(),
-            Some(&callbacks)
         );
         assert!(context.main_loop_model.is_none());
         assert_eq!(
@@ -13871,7 +13846,6 @@ mod tests {
         let mut context = crate::tool::ToolUseContext::default();
         apply_repl_tool_use_context_options(
             &mut context,
-            None,
             &crate::tool::InteractivePermissionSink::default(),
             Some(false),
             &crate::utils::thinking::ThinkingConfig::Adaptive,
@@ -13882,7 +13856,6 @@ mod tests {
         assert_eq!(context.main_loop_model.as_deref(), Some("opus"));
         apply_repl_tool_use_context_options(
             &mut context,
-            None,
             &crate::tool::InteractivePermissionSink::default(),
             Some(false),
             &crate::utils::thinking::ThinkingConfig::Adaptive,
@@ -13893,7 +13866,6 @@ mod tests {
             context.thinking_config,
             Some(crate::utils::thinking::ThinkingConfig::Disabled)
         );
-        assert!(context.channel_permission_callbacks.is_none());
     }
 
     #[test]
@@ -13942,7 +13914,6 @@ mod tests {
             false,
             &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
             Some(&agent),
-            None,
             &crate::tool::InteractivePermissionSink::default(),
             &crate::utils::thinking::ThinkingConfig::Adaptive,
             crate::tool::ResponseLengthSink::default(),
@@ -14021,7 +13992,6 @@ mod tests {
                 false,
                 &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
                 agent,
-                None,
                 &crate::tool::InteractivePermissionSink::default(),
                 &crate::utils::thinking::ThinkingConfig::Adaptive,
                 crate::tool::ResponseLengthSink::default(),
@@ -14253,7 +14223,6 @@ mod tests {
             false,
             &overrides,
             Some(&lead),
-            None,
             &crate::tool::InteractivePermissionSink::default(),
             &thinking,
             crate::tool::ResponseLengthSink::default(),
@@ -14272,7 +14241,6 @@ mod tests {
             None,
             None,
             &overrides,
-            None,
             &crate::tool::InteractivePermissionSink::default(),
             &has_interruptible_tool_in_progress,
             &repl_in_progress_setter,
@@ -14303,7 +14271,6 @@ mod tests {
             None,
             None,
             &overrides,
-            None,
             &crate::tool::InteractivePermissionSink::default(),
             &has_interruptible_tool_in_progress,
             &repl_in_progress_setter,
@@ -14499,7 +14466,6 @@ mod tests {
                 model,
                 effort,
                 &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
-                None,
                 &crate::tool::InteractivePermissionSink::default(),
                 &Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 &crate::tool::SetInProgressToolUseIds::default(),
@@ -14606,7 +14572,6 @@ mod tests {
                     None,
                     None,
                     &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
-                    None,
                     &crate::tool::InteractivePermissionSink::default(),
                     &Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     &crate::tool::SetInProgressToolUseIds::default(),
@@ -14744,7 +14709,6 @@ mod tests {
                 false,
                 &overrides,
                 agent,
-                None,
                 &crate::tool::InteractivePermissionSink::default(),
                 &thinking,
                 crate::tool::ResponseLengthSink::default(),
@@ -14788,7 +14752,6 @@ mod tests {
                 None,
                 None,
                 &overrides,
-                None,
                 &crate::tool::InteractivePermissionSink::default(),
                 &has_interruptible_tool_in_progress,
                 &crate::tool::SetInProgressToolUseIds::default(),
@@ -14848,7 +14811,6 @@ mod tests {
                 None,
                 None,
                 &overrides,
-                None,
                 &crate::tool::InteractivePermissionSink::default(),
                 &has_interruptible_tool_in_progress,
                 &crate::tool::SetInProgressToolUseIds::default(),
@@ -14881,7 +14843,6 @@ mod tests {
         let mut context = crate::tool::ToolUseContext::default();
         apply_repl_tool_use_context_options(
             &mut context,
-            None,
             &crate::tool::InteractivePermissionSink::default(),
             Some(true),
             &crate::utils::thinking::ThinkingConfig::Enabled {

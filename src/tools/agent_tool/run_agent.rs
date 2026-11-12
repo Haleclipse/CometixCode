@@ -1109,8 +1109,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         .agent_definition
         .critical_system_reminder_experimental
         .clone();
-    agent_tool_use_context.channel_permission_callbacks =
-        input.context.channel_permission_callbacks.clone();
     // Maps to CC `runAgent.ts:716-719`: preserve tool use results for
     // subagents with viewable transcripts (in-process teammates).
     if input.preserve_tool_use_results {

@@ -1525,10 +1525,6 @@ pub struct ToolUseContext {
     /// Rust carrier for the dialog half of CC's `canUseTool` — see
     /// [`InteractivePermissionSink`].
     pub interactive_permission_sink: InteractivePermissionSink,
-    /// Maps to CC `ToolUseContext.getAppState().channelPermissionCallbacks`
-    /// consumed by `hooks/toolPermission/handlers/interactiveHandler.ts`.
-    pub channel_permission_callbacks:
-        Option<crate::services::mcp::channel_permissions::ChannelPermissionCallbacks>,
     /// Query-owned permission callback. Maps to CC `QueryParams.canUseTool`;
     /// carrying it on the cloned Rust context keeps it available to both the
     /// normal and streaming orchestration paths.
@@ -1716,7 +1712,6 @@ impl ToolUseContext {
             api_metrics_sink: ApiMetricsSink::default(),
             set_local_ui: SetLocalUi::default(),
             interactive_permission_sink: InteractivePermissionSink::default(),
-            channel_permission_callbacks: None,
             can_use_tool: CanUseToolCallback::default(),
             permission_denials: PermissionDenials::default(),
             handle_elicitation: HandleElicitationCallback::default(),
@@ -1784,7 +1779,6 @@ impl ToolUseContext {
         // list whose writers already keep names unique.
         self.mcp_clients = snap.mcp.clients.clone();
         self.mcp_resources = snap.mcp.resources.clone();
-        self.channel_permission_callbacks = snap.channel_permission_callbacks.clone();
         self.verbose = snap.verbose;
         self.agent_definitions = snap.agent_definitions.clone();
         if self.main_loop_model.is_none() {
@@ -1810,9 +1804,9 @@ impl ToolUseContext {
 
     /// [`Self::get_app_state`], but only when a session's store is attached.
     ///
-    /// Transitional, for the state this context still carries a copy of: a
-    /// reader takes the session's value when there is one and the context's
-    /// own copy otherwise. See [`AppStoreRef::attached`].
+    /// Transitional, like [`AppStoreRef::session_store`]: for the readers that
+    /// skip their work, or fall back to a context option, when no session is
+    /// behind the context. See [`AppStoreRef::attached`].
     pub fn session_app_state(
         &self,
     ) -> Option<std::sync::Arc<crate::state::app_state_store::AppState>> {
@@ -2007,14 +2001,6 @@ impl ToolUseContext {
         thinking_config: Option<crate::utils::thinking::ThinkingConfig>,
     ) -> Self {
         self.thinking_config = thinking_config;
-        self
-    }
-
-    pub fn with_channel_permission_callbacks(
-        mut self,
-        callbacks: Option<crate::services::mcp::channel_permissions::ChannelPermissionCallbacks>,
-    ) -> Self {
-        self.channel_permission_callbacks = callbacks;
         self
     }
 

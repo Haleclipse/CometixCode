@@ -453,17 +453,20 @@ pub fn start_channel_permission_relay(
     use crate::services::mcp::channel_permissions;
     use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 
-    // CC `:316-319`: `feature('KAIROS') || feature('KAIROS_CHANNELS')`, and
-    // callbacks in AppState, which the relay gate decided at seeding.
+    // CC `useCanUseTool.tsx:318-320`: `feature('KAIROS') ||
+    // feature('KAIROS_CHANNELS') ? appState.channelPermissionCallbacks :
+    // undefined`, off the asking context's `getAppState()` (`:137`) — for a
+    // subagent, the session's through its wrapper. The relay gate decided at
+    // seeding whether the state holds callbacks at all.
     if !(feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosChannels)) {
         return None;
     }
-    let callbacks = context.channel_permission_callbacks.as_ref()?;
+    let app_state = context.get_app_state();
+    let callbacks = app_state.channel_permission_callbacks.as_ref()?;
     if skips_channel_permission_relay_for_user_interaction(&request.tool_name) {
         return None;
     }
     let allowed_channels = crate::bootstrap::state::get_allowed_channels();
-    let app_state = context.get_app_state();
     let channel_clients = channel_permissions::filter_permission_relay_clients(
         &app_state.mcp.clients,
         |name| {
@@ -1190,8 +1193,11 @@ mod tests {
     fn start_channel_permission_relay_noops_when_official_gate_disabled() {
         let callbacks =
             crate::services::mcp::channel_permissions::ChannelPermissionCallbacks::default();
-        let context = crate::tool::ToolUseContext::default()
-            .with_channel_permission_callbacks(Some(callbacks));
+        let context = crate::tool::ToolUseContext::default();
+        context
+            .app_store
+            .store
+            .replace_with(|state| state.channel_permission_callbacks = Some(callbacks));
         assert!(start_channel_permission_relay(&context, &bash_request("toolu_123")).is_none());
         assert!(
             start_channel_permission_relay(

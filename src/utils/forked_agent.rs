@@ -60,7 +60,7 @@ pub struct SubagentContextOverrides {
 /// - abort: override > share parent > `AbortController::child_of(parent)`
 /// - fresh `localDenialTracking` when setAppState is isolated
 /// - UI sinks cleared (`add_notification`, `set_local_ui`,
-///   `stream_mode_sink`, `set_sdk_status`, channel permission callbacks)
+///   `stream_mode_sink`, `set_sdk_status`)
 /// - fresh `in_progress_tool_use_ids`
 pub fn create_subagent_context(
     parent: &ToolUseContext,
@@ -184,7 +184,6 @@ pub fn create_subagent_context(
     child.stream_mode_sink = crate::tool::StreamModeSink::default();
     child.set_sdk_status = crate::tool::SetSdkStatus::default();
     child.on_compact_progress = crate::tool::CompactProgressCallback::default();
-    child.channel_permission_callbacks = None;
     child.tool_progress_sink = crate::tool::ToolProgressSink::default();
     if !share_set_response_length {
         child.response_length_sink = crate::tool::ResponseLengthSink::default();
@@ -782,7 +781,15 @@ mod tests {
         );
         assert!(child.in_progress_tool_use_ids.is_empty());
         assert!(!child.set_local_ui.is_set());
-        assert!(child.channel_permission_callbacks.is_none());
+        // CC `forkedAgent.ts:362-374` spreads the parent's state into the
+        // fork's `getAppState` and clears no channel callbacks, so the value
+        // stays readable. This child avoids prompts, so its asks never reach
+        // the channel relay (`permissions.ts:932-952` denies them first).
+        store.replace_with(|state| {
+            state.channel_permission_callbacks =
+                Some(crate::services::mcp::channel_permissions::ChannelPermissionCallbacks::default());
+        });
+        assert!(child.get_app_state().channel_permission_callbacks.is_some());
         // Maps to CC `forkedAgent.ts:362-374` on the object the permission gate
         // reads: an isolated fork must not be able to raise the parent's dialog
         // through an Agent call it makes.
