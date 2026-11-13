@@ -70,8 +70,8 @@ pub struct QueryParams {
     /// this `None`; SDK/headless callers may bound recursive tool continuations.
     pub max_turns: Option<u32>,
     /// Maps to: CC `QueryParams.toolUseContext` — the canonical seeded context
-    /// carried into the query loop: its store handle, options, resume and
-    /// content-replacement state.
+    /// carried into the query loop: its store handle, options, the host's
+    /// shared objects and the content-replacement state.
     pub tool_use_context: crate::tool::ToolUseContext,
 }
 
@@ -889,7 +889,6 @@ where
     let system_prompt = params.system_prompt.clone();
     let user_context = params.user_context.clone();
     let system_context = params.system_context.clone();
-    let mut resume_restore_stores = params.tool_use_context.resume_restore_stores.clone();
 
     'query_loop: loop {
         // CC never carries the permission context across iterations: every
@@ -1033,7 +1032,6 @@ where
                 &params,
                 messages_for_query.clone(),
                 Some(query_tracking.clone()),
-                &resume_restore_stores,
                 content_replacement_state.clone(),
                 &abort_controller,
             );
@@ -1066,7 +1064,6 @@ where
                 &params,
                 messages_for_query.clone(),
                 Some(query_tracking.clone()),
-                &resume_restore_stores,
                 content_replacement_state.clone(),
                 &abort_controller,
             );
@@ -1083,7 +1080,6 @@ where
                 &params,
                 messages_for_query.clone(),
                 Some(query_tracking.clone()),
-                &resume_restore_stores,
                 content_replacement_state.clone(),
                 &abort_controller,
             );
@@ -1365,7 +1361,6 @@ where
                 &params,
                 messages_for_query.clone(),
                 Some(query_tracking.clone()),
-                &resume_restore_stores,
                 content_replacement_state.clone(),
                 &abort_controller,
             );
@@ -1607,7 +1602,6 @@ where
                         &params,
                         messages_for_query.clone(),
                         Some(query_tracking.clone()),
-                        &resume_restore_stores,
                         content_replacement_state.clone(),
                         &abort_controller,
                     );
@@ -2306,7 +2300,6 @@ where
             permission_context.clone(),
             params.query_source.clone(),
             Some(query_tracking.clone()),
-            &resume_restore_stores,
             &params.tool_use_context.mcp_clients,
             &params.tool_use_context.mcp_resources,
         )
@@ -2594,7 +2587,6 @@ where
                 &params,
                 messages_for_query.clone(),
                 Some(query_tracking.clone()),
-                &resume_restore_stores,
                 content_replacement_state.clone(),
                 &abort_controller,
             );
@@ -2705,7 +2697,6 @@ where
                     &params,
                     messages_for_query.clone(),
                     Some(query_tracking.clone()),
-                    &resume_restore_stores,
                     content_replacement_state.clone(),
                     &abort_controller,
                 )
@@ -3166,8 +3157,6 @@ where
         params.tool_use_context.app_store.get_state_override =
             tool_use_context.app_store.get_state_override.clone();
         params.tool_use_context.main_loop_model = tool_use_context.main_loop_model.clone();
-        resume_restore_stores = tool_use_context.resume_restore_stores.clone();
-        params.tool_use_context.resume_restore_stores = resume_restore_stores.clone();
         pending_tool_use_summary = start_pending_tool_use_summary(
             &query_config,
             &tool_use_blocks,
@@ -3297,8 +3286,6 @@ where
             tool_use_context.nested_memory_attachment_triggers.clone();
         params.tool_use_context.dynamic_skill_dir_triggers =
             tool_use_context.dynamic_skill_dir_triggers.clone();
-        resume_restore_stores = tool_use_context.resume_restore_stores.clone();
-        params.tool_use_context.resume_restore_stores = resume_restore_stores.clone();
         // CC `query.ts:1659-1671`: "Refresh tools between turns so
         // newly-connected MCP servers become available" — the context's
         // `refreshTools` (the REPL's `computeTools`) assembles the pool over
@@ -3802,12 +3789,11 @@ fn loop_local_tool_use_context(
     params: &QueryParams,
     messages: Vec<Message>,
     query_tracking: Option<crate::tool::QueryChainTracking>,
-    resume_restore_stores: &crate::utils::session_restore::ResumeRestoreStores,
     content_replacement_state: Option<crate::utils::tool_result_storage::ContentReplacementState>,
     abort_controller: &crate::tool::AbortController,
 ) -> crate::tool::ToolUseContext {
     // Clone the seeded ToolUseContext (CC QueryParams.toolUseContext), then
-    // overlay loop-local resume / content-replacement so mid-turn mutations
+    // overlay the loop-local content-replacement state so mid-turn mutations
     // stay visible without rebuilding from flat shims. Options already live
     // on the seed (Batch 3d/3e).
     let mut context = params.tool_use_context(messages, query_tracking, content_replacement_state);
@@ -3820,10 +3806,6 @@ fn loop_local_tool_use_context(
     // each patched this after the fact; compact and stop hooks had not, which
     // is what made the stop-hook abort check unreachable.
     context.abort_controller = abort_controller.clone();
-    // Query-loop snapshots are persistence/reporting data only. Every loop
-    // context keeps the seed's live cache handle, exactly like CC carrying one
-    // mutable ToolUseContext object through model/tool/compact phases.
-    context.resume_restore_stores = resume_restore_stores.clone();
     context
 }
 
@@ -3831,7 +3813,6 @@ fn query_tool_use_context(
     permission_context: ToolPermissionContext,
     messages: Vec<Message>,
     query_tracking: Option<crate::tool::QueryChainTracking>,
-    resume_restore_stores: &crate::utils::session_restore::ResumeRestoreStores,
     mcp_clients: &[crate::services::mcp::types::McpServerConnection],
     mcp_resources: &std::collections::BTreeMap<
         String,
@@ -3844,7 +3825,6 @@ fn query_tool_use_context(
         .with_non_interactive_session(crate::bootstrap::state::get_is_non_interactive_session())
         .with_main_loop_model(crate::utils::model::model::get_main_loop_model())
         .with_query_tracking(query_tracking)
-        .with_resume_restore_stores(resume_restore_stores.clone())
         .with_content_replacement_state(content_replacement_state)
         .with_messages(messages);
     context.mcp_clients = mcp_clients.to_vec();
@@ -4330,7 +4310,6 @@ async fn schedule_post_sampling_hooks(
     permission_context: ToolPermissionContext,
     query_source: QuerySource,
     query_tracking: Option<crate::tool::QueryChainTracking>,
-    resume_restore_stores: &crate::utils::session_restore::ResumeRestoreStores,
     mcp_clients: &[crate::services::mcp::types::McpServerConnection],
     mcp_resources: &std::collections::BTreeMap<
         String,
@@ -4354,7 +4333,6 @@ async fn schedule_post_sampling_hooks(
         permission_context,
         messages_for_query.to_vec(),
         query_tracking,
-        resume_restore_stores,
         mcp_clients,
         mcp_resources,
         None,
@@ -5748,7 +5726,6 @@ mod tests {
             ToolPermissionContext::default(),
             Vec::new(),
             None,
-            &crate::utils::session_restore::ResumeRestoreStores::default(),
             &[],
             &std::collections::BTreeMap::new(),
             None,
@@ -6229,25 +6206,24 @@ mod tests {
     }
 
     #[test]
-    fn query_actor_threads_resume_stores_and_tracking_into_tool_use_context_like_official() {
+    fn query_actor_threads_the_hosts_read_cache_and_tracking_into_tool_use_context_like_official() {
         #[derive(Clone, Debug)]
-        struct CaptureResumeStoresDeps {
-            seen_stores: std::sync::Arc<
-                std::sync::Mutex<Option<crate::utils::session_restore::ResumeRestoreStores>>,
-            >,
+        struct CaptureContextDeps {
+            seen_read_file_state:
+                std::sync::Arc<std::sync::Mutex<Option<crate::tool::SharedFileStateCache>>>,
             seen_tracking:
                 std::sync::Arc<std::sync::Mutex<Option<crate::tool::QueryChainTracking>>>,
         }
 
-        impl crate::query::deps::QueryDeps for CaptureResumeStoresDeps {
+        impl crate::query::deps::QueryDeps for CaptureContextDeps {
             fn microcompact(
                 &self,
                 messages_for_query: Vec<crate::types::message::Message>,
                 tool_use_context: &crate::tool::ToolUseContext,
                 _query_source: &QuerySource,
             ) -> crate::query::deps::MicrocompactResult {
-                *self.seen_stores.lock().unwrap() =
-                    Some(tool_use_context.resume_restore_stores.clone());
+                *self.seen_read_file_state.lock().unwrap() =
+                    Some(tool_use_context.read_file_state.clone());
                 *self.seen_tracking.lock().unwrap() = tool_use_context.query_tracking.clone();
                 crate::query::deps::MicrocompactResult {
                     messages: messages_for_query,
@@ -6283,8 +6259,9 @@ mod tests {
             }
         }
 
-        let stores = crate::utils::session_restore::ResumeRestoreStores {
-            read_file_state: vec![crate::utils::query_helpers::ReadFileStateEntry {
+        // The host's cache, the one the query and its phases run on.
+        let host_read_file_state = crate::tool::SharedFileStateCache::from_entries(vec![
+            crate::utils::query_helpers::ReadFileStateEntry {
                 path: "/tmp/project/src/lib.rs".to_string(),
                 content: Some("fn main() {}".to_string()),
                 timestamp_ms: Some(1),
@@ -6292,20 +6269,20 @@ mod tests {
                 limit: None,
                 is_partial_view: false,
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
-            }],
-            bash_tools: vec!["git".to_string()],
-            ..crate::utils::session_restore::ResumeRestoreStores::default()
-        };
+            },
+        ]);
+        let mut tool_use_context = crate::tool::ToolUseContext::default();
+        tool_use_context.read_file_state = host_read_file_state.clone();
         let params = QueryParams {
-            turn_id: "turn-resume-stores".to_string(),
-            input: "resume context".to_string(),
+            turn_id: "turn-host-read-cache".to_string(),
+            input: "host read cache".to_string(),
             messages: Vec::new(),
             model_messages: vec![crate::types::message::Message::User(
                 crate::types::message::UserMessage {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
                     content: vec![crate::types::message::UserContent::Text(
-                        "resume context".to_string(),
+                        "host read cache".to_string(),
                     )],
                     is_compact_summary: false,
                     plan_content: None,
@@ -6325,10 +6302,9 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default()
-                .with_resume_restore_stores(stores.clone()),
+            tool_use_context,
         };
-        let seen_stores = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_read_file_state = std::sync::Arc::new(std::sync::Mutex::new(None));
         let seen_tracking = std::sync::Arc::new(std::sync::Mutex::new(None));
         let (event_tx, _event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
@@ -6339,8 +6315,8 @@ mod tests {
             .unwrap()
             .block_on(run_query_actor(
                 params,
-                CaptureResumeStoresDeps {
-                    seen_stores: seen_stores.clone(),
+                CaptureContextDeps {
+                    seen_read_file_state: seen_read_file_state.clone(),
                     seen_tracking: seen_tracking.clone(),
                 },
                 event_tx,
@@ -6348,13 +6324,12 @@ mod tests {
             ));
 
         assert_eq!(terminal.reason, "completed");
-        let seen = seen_stores
+        let seen = seen_read_file_state
             .lock()
             .unwrap()
             .clone()
             .expect("microcompact should receive query tool-use context");
-        assert_eq!(seen.read_file_state, stores.read_file_state);
-        assert_eq!(seen.bash_tools, stores.bash_tools);
+        assert!(seen.same_identity(&host_read_file_state));
         let tracking = seen_tracking
             .lock()
             .unwrap()

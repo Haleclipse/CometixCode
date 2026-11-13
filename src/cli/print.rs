@@ -5881,6 +5881,82 @@ mod tests {
         );
     }
 
+    /// CC `print.ts:1147-1155`: the read cache starts from what the loaded
+    /// transcript read, and the cache persists across asks.
+    #[test]
+    fn a_resumed_engine_starts_from_the_transcripts_reads_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("engine-resume-read-cache");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let target = fixture.original.join("resumed.rs");
+        let id = uuid::Uuid::new_v4().to_string();
+        fixture.write_session(
+            &id,
+            &[
+                serde_json::json!({"type":"assistant","uuid":format!("{id}-assistant"),
+                "parentUuid":format!("{id}-user"),"sessionId":id,"timestamp":"2026-10-29T01:00:01Z",
+                "message":{"role":"assistant","content":[{"type":"tool_use","id":"read-1",
+                    "name":"Read","input":{"file_path":target.display().to_string()}}]}}),
+                serde_json::json!({"type":"user","uuid":format!("{id}-result"),
+                "parentUuid":format!("{id}-assistant"),"sessionId":id,
+                "timestamp":"2026-10-29T01:00:02Z","message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"read-1","content":"     1→fn resumed() {}"}]}}),
+            ],
+        );
+        let config = CliConfig {
+            resume: Some(id.clone()),
+            ..CliConfig::default()
+        };
+        let resume_seed = load_headless_resume(&config, "text").unwrap();
+        assert!(resume_seed.is_some());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) =
+            spawn_scripted_messages_api(&runtime, |_| ApiReply::Text("Done.".to_string()));
+        let mut engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
+            cli_config: config,
+            schema: None,
+            resume_seed,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: crate::query_engine::headless_commands_for_tests(),
+        });
+        let read_back = |engine: &QueryEngine| {
+            engine
+                .get_read_file_state()
+                .into_iter()
+                .find(|entry| std::path::Path::new(&entry.path) == target.as_path())
+                .and_then(|entry| entry.content)
+        };
+        runtime
+            .block_on(engine.submit_message("first".to_string(), None))
+            .unwrap();
+        assert_eq!(read_back(&engine).as_deref(), Some("fn resumed() {}"));
+        // A later ask starts from the same cache, not from the transcript again.
+        let cache = engine.context().unwrap().read_file_state.clone();
+        runtime
+            .block_on(engine.submit_message("second".to_string(), None))
+            .unwrap();
+        server.abort();
+        assert!(
+            engine
+                .context()
+                .unwrap()
+                .read_file_state
+                .same_identity(&cache)
+        );
+    }
+
     /// CC `toolHooks.ts:356-365`: a PreToolUse allow without `updatedInput`
     /// for a tool that needs the user (AskUserQuestion) goes back through
     /// `canUseTool`. With no prompt tool that is the bare

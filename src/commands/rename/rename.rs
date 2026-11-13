@@ -61,11 +61,8 @@ pub fn call(context: &ToolUseContext, args: &str) -> RenameCall {
 
     let new_name = args.trim();
     let session_id = crate::bootstrap::state::get_session_id();
-    let full_path = context
-        .resume_restore_stores
-        .full_path
-        .as_deref()
-        .map(PathBuf::from);
+    // CC `rename.ts:54` `getTranscriptPath()`: the current session's file.
+    let full_path = Some(crate::utils::session_storage::get_transcript_path(None));
     if new_name.is_empty() {
         return RenameCall::Generate(RenameGenerationRequest {
             messages: crate::utils::messages::get_messages_after_compact_boundary(
@@ -115,14 +112,29 @@ mod tests {
 
     #[test]
     fn rename_empty_args_uses_messages_after_official_compact_boundary() {
-        let mut context = ToolUseContext::default().with_messages(vec![
+        let _env = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        // CC `getTranscriptPath()` (`sessionStorage.ts:202-205`): the session's
+        // project directory and id.
+        struct RestoreSession(String, Option<std::path::PathBuf>);
+        impl Drop for RestoreSession {
+            fn drop(&mut self) {
+                crate::bootstrap::state::switch_session(self.0.clone(), self.1.clone());
+            }
+        }
+        let _session = RestoreSession(
+            crate::bootstrap::state::get_session_id(),
+            crate::bootstrap::state::get_session_project_dir(),
+        );
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let project_dir = std::env::temp_dir().join(format!("rename-path-{session_id}"));
+        crate::bootstrap::state::switch_session(session_id.clone(), Some(project_dir.clone()));
+        let context = ToolUseContext::default().with_messages(vec![
             assistant("old"),
             Message::System(SystemMessage::compact_boundary(Some(
                 CompactMetadata::default(),
             ))),
             assistant("new"),
         ]);
-        context.resume_restore_stores.full_path = Some("/tmp/session.jsonl".to_string());
 
         let RenameCall::Generate(request) = call(&context, "  ") else {
             panic!("expected generation request");
@@ -134,8 +146,8 @@ mod tests {
                 if message.content == vec![AssistantContent::Text("new".to_string())]
         ));
         assert_eq!(
-            request.full_path.as_deref(),
-            Some(Path::new("/tmp/session.jsonl"))
+            request.full_path,
+            Some(project_dir.join(format!("{session_id}.jsonl")))
         );
     }
 

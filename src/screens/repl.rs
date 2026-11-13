@@ -88,8 +88,8 @@ pub enum Screen {
 /// rows. Both seed the ONE history state as a dual-carrier prefix
 /// (`seed_history_entries`) until the cold model/render producers
 /// converge in batch D. The Rust-only `initial_resume_restore_stores` field is
-/// the established ToolUseContext state adapter for CC's process/session
-/// stores, not AppState.
+/// the restored payload the REPL seeds its own state from (its read cache,
+/// the content-replacement records); it does not enter any ToolUseContext.
 /// These are owned launch snapshots, separate from mutable
 /// [`crate::state::app_state_store::AppState`]. `Default` exists for iocraft's Props
 /// construction and provider-less component tests; production startup always
@@ -131,7 +131,7 @@ pub struct ReplProps {
     pub main_thread_agent_definition:
         Option<Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinition>>,
     pub thinking_config: crate::utils::thinking::ThinkingConfig,
-    /// L1 adapter for process stores restored before the first query.
+    /// The restored payload the REPL seeds its own state from.
     pub initial_resume_restore_stores: Arc<ResumeRestoreStores>,
     /// Maps to: CC `REPL.tsx:6136-6137` `dynamicMcpConfig` /
     /// `isStrictMcpConfig`, the props REPL hands to `<MCPConnectionManager>`.
@@ -694,7 +694,6 @@ fn build_repl_process_user_input_context(
     tool_permission_context: ToolPermissionContext,
     app_store: &crate::state::store::AppStore,
     messages: Vec<Message>,
-    resume_restore_stores: ResumeRestoreStores,
     read_file_state: crate::tool::SharedFileStateCache,
     loaded_nested_memory_paths: crate::tool::SharedOrderedTriggerSet,
     initial_tools: &[crate::types::tools::Tool],
@@ -716,7 +715,6 @@ fn build_repl_process_user_input_context(
     let mut context = ToolUseContext::with_permission_context(tool_permission_context)
         .with_app_store(app_store.clone())
         .with_messages(messages)
-        .with_resume_restore_stores(resume_restore_stores)
         .with_main_loop_model(main_loop_model.clone())
         .with_response_length_sink(response_length_sink);
     // CC `REPL.tsx:3244`, `:3254`: the REPL's own cache and Set, the same
@@ -1081,7 +1079,6 @@ fn apply_repl_query_turn_context(
     params.system_prompt = system_prompt;
     params.user_context = user_context;
     params.system_context = system_context;
-    params.tool_use_context.resume_restore_stores = resume_restore_stores.clone();
 
     apply_repl_tool_use_context_options(
         &mut params.tool_use_context,
@@ -3870,7 +3867,7 @@ fn apply_resume_restore_result(
     // new cache, the live one merged with the resumed read-file state (newer
     // timestamps win), and adds the bash tools. `resume` leaves
     // `loadedNestedMemoryPathsRef` alone (only `/clear` and compact clear it).
-    let live = resume_restore_stores.read().clone();
+    let mut bash_tools = resume_restore_stores.read().bash_tools.clone();
     let mut stores = result.resume_restore_stores.as_ref().clone();
     let live_read_file_state = read_file_state.read().snapshot();
     read_file_state.set(crate::tool::SharedFileStateCache::from_entries(
@@ -3882,7 +3879,6 @@ fn apply_resume_restore_result(
         )
         .entries_lru_to_mru(),
     ));
-    let mut bash_tools = live.bash_tools;
     for tool in std::mem::take(&mut stores.bash_tools) {
         if !bash_tools.contains(&tool) {
             bash_tools.push(tool);
@@ -4666,8 +4662,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             )
         }
     });
-    let mut resume_restore_stores =
-        hooks.use_state(move || initial_resume_restore_stores.as_ref().clone());
+    // The read-file entries live in the cache above, not here.
+    let mut resume_restore_stores = hooks.use_state(move || ResumeRestoreStores {
+        read_file_state: Vec::new(),
+        ..initial_resume_restore_stores.as_ref().clone()
+    });
     // Maps to CC REPL's session-scoped `loadedNestedMemoryPathsRef`
     // (`REPL.tsx:2605`). Unlike readFileState's bounded LRU, this set is
     // non-evicting until `/clear` or compact clears it in place; an
@@ -4924,7 +4923,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     tool_use_context.app_store = crate::tool::AppStoreRef::new(app_store.clone());
                     tool_use_context.read_file_state = read_file_state.read().clone();
                     tool_use_context.loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
-                    tool_use_context.resume_restore_stores = resume_restore_stores.read().clone();
                     // The cached context may carry an earlier query's setter;
                     // this turn writes the REPL's set like every other turn.
                     tool_use_context.set_in_progress_tool_use_ids =
@@ -5481,7 +5479,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let agent = main_thread_agent_definition.read().clone();
             let context = build_repl_process_user_input_context(
                 (*state.tool_permission_context).clone(), &store, messages.clone(),
-                resume_restore_stores.read().clone(), read_file_state.read().clone(), loaded_nested_memory_paths.clone(), &initial_tools, commands.clone(), debug, &overrides,
+                read_file_state.read().clone(), loaded_nested_memory_paths.clone(), &initial_tools, commands.clone(), debug, &overrides,
                 agent.as_deref(), &can_use_tool_for_turn,
                 &thinking, repl_response_length_sink(response_length_ref),
                 repl_stream_mode_sink(stream_mode),
@@ -5707,7 +5705,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut permission_queue = permission_queue;
         let mut classifier_approvals = classifier_approvals;
         let permission_store = permission_store.clone();
-        let resume_restore_stores = resume_restore_stores;
         let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
         let mock_pump_rx = mock_pump_rx.clone();
         let query_pump_profile = crate::utils::debug::query_pump_profile_enabled();
@@ -6127,12 +6124,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
 
                         made_progress = true;
-                        let restore_store_snapshot = resume_restore_stores.read().clone();
                         let mut tool_use_context = ToolUseContext::with_permission_context(
                             permission_store.tool_permission_context(),
                         )
-                        .with_app_store(permission_store.clone())
-                        .with_resume_restore_stores(restore_store_snapshot);
+                        .with_app_store(permission_store.clone());
                         tool_use_context.read_file_state = read_file_state.read().clone();
                         tool_use_context.loaded_nested_memory_paths =
                             loaded_nested_memory_paths.clone();
@@ -6892,7 +6887,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         app_store_for_submit.tool_permission_context(),
                         &app_store_for_submit,
                         history_model_messages(&history_state.read()),
-                        resume_restore_stores.read().clone(),
                         read_file_state.read().clone(),
                         loaded_nested_memory_paths_for_submit.clone(),
                         initial_tools_for_submit.as_slice(),
@@ -8107,7 +8101,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     permission_store.tool_permission_context(),
                     &app_store_for_inbox,
                     history_model_messages(&history_state.read()),
-                    resume_restore_stores.read().clone(),
                     read_file_state.read().clone(),
                     loaded_nested_memory_paths.clone(),
                     initial_tools_for_inbox.as_slice(),
@@ -8947,7 +8940,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         stop_hook_spinner_suffix(&stop_hook_spinner_state.read(), is_loading);
     let is_empty_session = messages.is_empty() && !is_loading;
     let main_screen_width = terminal_cols.max(1) as u32;
-    let resume_store_snapshot = resume_restore_stores.read().clone();
+    let (resume_agent_setting, current_resume_session_id, current_resume_session_name) = {
+        let stores = resume_restore_stores.read();
+        (
+            stores.agent_setting.clone(),
+            stores.session_id.clone(),
+            stores.custom_title.clone(),
+        )
+    };
     // AppState.teamContext / agent are the single source (CC).
     let inbox_team_context =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.team_context.clone());
@@ -8991,7 +8991,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 .as_ref()
                 .and_then(|context| context.color.clone())
         }),
-        cli_agent: app_agent.or_else(|| resume_store_snapshot.agent_setting.clone()),
+        cli_agent: app_agent.or(resume_agent_setting),
         swarm_socket_name: Some(crate::utils::swarm::constants::get_swarm_socket_name()),
         ..Default::default()
     };
@@ -9403,8 +9403,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .is_some_and(|active| active.is_local_command_ui);
     // Maps to official `filterResumableSessions(logs, currentSessionId)`: after
     // resume adoption, keep the current session out of the next picker open.
-    let current_resume_session_id = resume_store_snapshot.session_id.clone();
-    let current_resume_session_name = resume_store_snapshot.custom_title.clone();
     // Maps to `commands/hooks/hooks.tsx`: pass the enabled built-in tool names;
     // HooksConfigMenu adds live MCP tool names from AppState.
     let agents_tools = if active_local_command_ui_snapshot
@@ -13892,10 +13890,6 @@ mod tests {
                 usage: None,
             },
         )];
-        let restore = ResumeRestoreStores {
-            session_id: Some("context-session".to_string()),
-            ..ResumeRestoreStores::default()
-        };
         let read_file_state = crate::tool::SharedFileStateCache::from_entries(Vec::new());
         let loaded_nested_memory_paths = crate::tool::SharedOrderedTriggerSet::fresh();
         loaded_nested_memory_paths.add("/project/.claude/CLAUDE.md".to_string());
@@ -13903,7 +13897,6 @@ mod tests {
             ToolPermissionContext::default(),
             &store,
             messages.clone(),
-            restore,
             read_file_state.clone(),
             loaded_nested_memory_paths.clone(),
             &[],
@@ -13921,10 +13914,6 @@ mod tests {
 
         assert_eq!(context.messages, messages);
         assert!(context.app_store.attached);
-        assert_eq!(
-            context.resume_restore_stores.session_id.as_deref(),
-            Some("context-session")
-        );
         assert!(context.main_loop_model.is_some());
         // CC `REPL.tsx:3244`, `:3254`: the REPL's own objects, not copies.
         assert!(context.read_file_state.same_identity(&read_file_state));
@@ -13985,7 +13974,6 @@ mod tests {
                 ToolPermissionContext::default(),
                 &store,
                 Vec::new(),
-                ResumeRestoreStores::default(),
                 crate::tool::SharedFileStateCache::from_entries(Vec::new()),
                 crate::tool::SharedOrderedTriggerSet::fresh(),
                 &[],
@@ -14231,7 +14219,6 @@ mod tests {
             ToolPermissionContext::default(),
             &store,
             Vec::new(),
-            restore.clone(),
             read_file_state.clone(),
             loaded_nested_memory_paths.clone(),
             &[],
@@ -14415,7 +14402,6 @@ mod tests {
         );
         assert_eq!(shell.mcp_clients, builder.mcp_clients);
         assert_eq!(shell.mcp_resources, builder.mcp_resources);
-        assert_eq!(shell.resume_restore_stores, builder.resume_restore_stores);
         assert_eq!(
             shell
                 .tools
@@ -14726,7 +14712,6 @@ mod tests {
                 ToolPermissionContext::default(),
                 &store,
                 Vec::new(),
-                restore.clone(),
                 read_file_state.clone(),
                 loaded_nested_memory_paths.clone(),
                 &[],

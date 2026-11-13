@@ -4,7 +4,7 @@
 //! execution, hooks, and permission checks. The full CC type carries
 //! model/tool options, app-state callbacks, abort controller, notifications,
 //! and file caches; this port carries the fields currently exercised by tool
-//! execution, `/resume` restore seams, and terminal-notification planning.
+//! execution and terminal-notification planning.
 //!
 //! `ToolCall` below is the behavioral half of CC `Tool` (`call`, Tool.ts:379).
 //! The model/API-visible metadata half stays in `crate::types::tools::Tool`
@@ -17,7 +17,6 @@ use crate::types::permissions::{
 use crate::types::tools::Tool;
 use crate::utils::config::GlobalConfig;
 use crate::utils::query_helpers::ReadFileStateEntry;
-use crate::utils::session_restore::ResumeRestoreStores;
 use crate::utils::terminal_notification::{
     TerminalNotificationEnvironment, TerminalNotificationOptions, TerminalNotificationRequest,
     TerminalNotificationServicePlan, terminal_notification_service_plan_from_config,
@@ -1422,8 +1421,6 @@ pub struct ToolUseContext {
     /// L1 (`FileReadTool fallible source-position state carrier`): ordinary
     /// context clones preserve this independent shallow-shared cache identity.
     pub read_file_state: SharedFileStateCache,
-    /// Read-only resume payload seam for official `bashTools.current`.
-    pub bash_tools: Vec<String>,
     /// Maps to CC `ToolUseContext.contentReplacementState`, used by subagent
     /// context creation to inherit or reset stable tool-result replacement
     /// decisions for prompt-cache-safe repeated context construction.
@@ -1444,11 +1441,6 @@ pub struct ToolUseContext {
     /// by `utils/attachments.ts#getCriticalSystemReminderAttachment` for agents
     /// that re-inject short safety/task reminders at each continuation.
     pub critical_system_reminder_experimental: Option<String>,
-    /// Full UI-safe `/resume` restore-store snapshot. This lets future query
-    /// and tool ports consume official restore boundaries (file history,
-    /// context-collapse, TodoWrite, skill, and metadata state) without session
-    /// writes, backup copies, hooks, cwd/worktree mutation, or real tool I/O.
-    pub resume_restore_stores: ResumeRestoreStores,
     /// UI-only counterpart of official `sendOSNotification`. These requests are
     /// captured in memory so future tool ports can share the official boundary
     /// without emitting terminal OSC/BEL side effects by default.
@@ -1533,11 +1525,9 @@ impl ToolUseContext {
             file_reading_limits: None,
             glob_limits: None,
             read_file_state: SharedFileStateCache::fresh(),
-            bash_tools: Vec::new(),
             content_replacement_state: None,
             rendered_system_prompt: None,
             critical_system_reminder_experimental: None,
-            resume_restore_stores: ResumeRestoreStores::default(),
             terminal_notification_requests: Vec::new(),
             terminal_notification_service_plans: Vec::new(),
         }
@@ -1795,20 +1785,6 @@ impl ToolUseContext {
         self
     }
 
-    pub fn with_resume_payloads(
-        mut self,
-        read_file_state: Vec<ReadFileStateEntry>,
-        bash_tools: Vec<String>,
-    ) -> Self {
-        // A resume/new top-level context gets a detached cache identity; it
-        // must not replace the contents of a cache shared by another live turn.
-        self.read_file_state = SharedFileStateCache::from_entries(read_file_state.clone());
-        self.bash_tools = bash_tools.clone();
-        self.resume_restore_stores.read_file_state = read_file_state;
-        self.resume_restore_stores.bash_tools = bash_tools;
-        self
-    }
-
     pub fn with_content_replacement_state(
         mut self,
         content_replacement_state: Option<
@@ -1816,13 +1792,6 @@ impl ToolUseContext {
         >,
     ) -> Self {
         self.content_replacement_state = content_replacement_state;
-        self
-    }
-
-    pub fn with_resume_restore_stores(mut self, stores: ResumeRestoreStores) -> Self {
-        self.read_file_state = SharedFileStateCache::from_entries(stores.read_file_state.clone());
-        self.bash_tools = stores.bash_tools.clone();
-        self.resume_restore_stores = stores;
         self
     }
 
@@ -2645,7 +2614,6 @@ impl ToolUseContext {
 mod tests {
     use super::*;
     use crate::utils::query_helpers::{ReadFileStateEntry, ReadFileStateSource};
-    use crate::utils::session_restore::{RestoredContextCollapseState, RestoredFileHistoryState};
     use crate::utils::terminal_notification::{
         TerminalNotificationChannel, TerminalNotificationMethod, TerminalNotificationOptions,
         TerminalNotificationRequest,
@@ -2774,72 +2742,6 @@ mod tests {
         assert_eq!(context.tools.len(), 1);
         assert_eq!(context.tools[0].name, "Read");
         assert!(context.is_non_interactive_session);
-    }
-
-    #[test]
-    fn tool_use_context_carries_readonly_resume_payloads() {
-        let read_file_state = vec![ReadFileStateEntry {
-            path: "/tmp/project/src/lib.rs".to_string(),
-            content: Some("fn main() {}".to_string()),
-            timestamp_ms: Some(1),
-            offset: None,
-            limit: None,
-            is_partial_view: false,
-            source: ReadFileStateSource::Read,
-        }];
-        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
-            .with_resume_payloads(read_file_state.clone(), vec!["git".to_string()]);
-
-        assert_eq!(context.read_file_state.snapshot(), read_file_state);
-        assert_eq!(context.bash_tools, vec!["git".to_string()]);
-        assert_eq!(context.resume_restore_stores.read_file_state.len(), 1);
-        assert_eq!(
-            context.resume_restore_stores.bash_tools,
-            vec!["git".to_string()]
-        );
-        assert!(crate::utils::permissions::permission_mode::is_default_mode(
-            context.get_app_state().tool_permission_context.mode
-        ));
-        assert!(context.terminal_notification_requests.is_empty());
-        assert!(context.terminal_notification_service_plans.is_empty());
-    }
-
-    #[test]
-    fn tool_use_context_carries_full_resume_restore_stores_without_side_effects() {
-        let read_file_state = vec![ReadFileStateEntry {
-            path: "/tmp/project/src/lib.rs".to_string(),
-            content: Some("fn main() {}".to_string()),
-            timestamp_ms: Some(1),
-            offset: None,
-            limit: None,
-            is_partial_view: false,
-            source: ReadFileStateSource::Read,
-        }];
-        let stores = ResumeRestoreStores {
-            session_id: Some("session-1".to_string()),
-            project_path: Some("/tmp/project".to_string()),
-            file_history: Some(RestoredFileHistoryState {
-                snapshots: vec![serde_json::json!({"messageId": "message-1"})],
-                tracked_files: vec!["src/lib.rs".to_string()],
-                snapshot_sequence: 1,
-            }),
-            context_collapse: RestoredContextCollapseState {
-                commits: vec![serde_json::json!({"sessionId": "session-1"})],
-                snapshot: Some(serde_json::json!({"sessionId": "session-1"})),
-            },
-            read_file_state: read_file_state.clone(),
-            bash_tools: vec!["git".to_string()],
-            ..ResumeRestoreStores::default()
-        };
-
-        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
-            .with_resume_restore_stores(stores.clone());
-
-        assert_eq!(context.read_file_state.snapshot(), read_file_state);
-        assert_eq!(context.bash_tools, vec!["git".to_string()]);
-        assert_eq!(context.resume_restore_stores, stores);
-        assert!(context.terminal_notification_requests.is_empty());
-        assert!(context.terminal_notification_service_plans.is_empty());
     }
 
     #[test]

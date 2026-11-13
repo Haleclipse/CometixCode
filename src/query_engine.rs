@@ -968,9 +968,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     .await?;
     // A resumed conversation, as `loadInitialMessages` loaded it.
     let resumed = resume_slot.is_some();
+    // CC `print.ts:1147-1155`: the read cache starts from what the loaded
+    // transcript read.
     if let Some(processed) = resume_slot.take() {
-        context =
-            context.with_resume_restore_stores(processed.resume_restore_stores.as_ref().clone());
+        context.read_file_state = crate::tool::SharedFileStateCache::from_entries(
+            processed.resume_restore_stores.read_file_state.clone(),
+        );
     }
     // From here on the context this submit runs on is the one the engine
     // keeps: every early return puts it back into `context_slot`.

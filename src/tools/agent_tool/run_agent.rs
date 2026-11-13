@@ -1100,7 +1100,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
             ..Default::default()
         },
     );
-    agent_tool_use_context.resume_restore_stores = input.context.resume_restore_stores.clone();
     agent_tool_use_context.content_replacement_state = agent_content_replacement_state.clone();
     agent_tool_use_context.critical_system_reminder_experimental = input
         .agent_definition

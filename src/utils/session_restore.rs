@@ -48,7 +48,6 @@ pub struct ResumeRestoreStores {
     pub pr_number: Option<u64>,
     pub pr_url: Option<String>,
     pub pr_repository: Option<String>,
-    pub full_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -437,7 +436,6 @@ impl ProcessedResume {
             pr_number: result.pr_number,
             pr_url: result.pr_url.clone(),
             pr_repository: result.pr_repository.clone(),
-            full_path: result.full_path.clone(),
         });
 
         // CC `restoreSessionStateFromLog` (`sessionRestore.ts:103-108`) sets the
