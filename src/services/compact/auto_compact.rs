@@ -2,8 +2,8 @@
 //! Maps to CC `services/compact/autoCompact.ts` `autoCompactIfNeeded(...)`.
 //!
 //! Estimates thresholds, invokes the shared model-backed conversation compact
-//! path, transports rebuilt Read state, and returns the post-compact message
-//! view. Session-memory-first routing remains owned by the unported
+//! path, which rebuilds the read cache in place, and returns the post-compact
+//! message view. Session-memory-first routing remains owned by the unported
 //! `sessionMemoryCompact.ts` path.
 
 use crate::constants::query_source::QuerySource;
@@ -65,9 +65,6 @@ pub struct AutocompactResult {
     pub compacted: bool,
     /// Maps to: CC `consecutiveFailures` circuit-breaker state.
     pub consecutive_failures: Option<u32>,
-    /// Rust transport for the mutable `ToolUseContext.readFileState` effect
-    /// performed by official post-compact file restoration.
-    pub rebuilt_read_file_state: Option<Vec<crate::utils::query_helpers::ReadFileStateEntry>>,
 }
 
 /// Maps to CC `services/compact/autoCompact.ts` `getEffectiveContextWindowSize(...)`.
@@ -218,7 +215,6 @@ pub async fn auto_compact_if_needed(
             messages: messages_for_query,
             compacted: false,
             consecutive_failures: tracking.and_then(|state| state.consecutive_failures),
-            rebuilt_read_file_state: None,
         };
     }
 
@@ -229,7 +225,6 @@ pub async fn auto_compact_if_needed(
             messages: messages_for_query,
             compacted: false,
             consecutive_failures,
-            rebuilt_read_file_state: None,
         };
     }
 
@@ -272,9 +267,6 @@ pub async fn auto_compact_if_needed(
                     ),
                     compacted: true,
                     consecutive_failures: Some(0),
-                    rebuilt_read_file_state: Some(
-                        compaction_result.rebuilt_read_file_state.clone(),
-                    ),
                 }
             }
             Err(_error) => {
@@ -285,7 +277,6 @@ pub async fn auto_compact_if_needed(
                     messages: original_messages,
                     compacted: false,
                     consecutive_failures: Some(next_failures),
-                    rebuilt_read_file_state: None,
                 }
             }
         };
@@ -295,7 +286,6 @@ pub async fn auto_compact_if_needed(
         messages: messages_for_query,
         compacted: false,
         consecutive_failures,
-        rebuilt_read_file_state: None,
     }
 }
 

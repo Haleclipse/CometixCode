@@ -928,8 +928,10 @@ async fn maybe_compact_teammate_history(
     .await
     .map_err(|error| anyhow::anyhow!(error))?;
     // `compact_conversation` cleared and refilled the copy's cache only; the
-    // shared one is left as it was, as in CC.
-    tool_use_context.loaded_nested_memory_paths.clear();
+    // shared one is left as it was, as in CC. The nested memory paths are not
+    // copied (`inProcessRunner.ts:1084-1089` spreads the context): they are the
+    // spawning context's Set, the leader's (`spawnMultiAgent.ts:927-931`), and
+    // compaction cleared it (`compact.ts:522`).
     let context_messages =
         crate::services::compact::compact::build_post_compact_messages(&compacted);
 
@@ -1876,6 +1878,8 @@ mod tests {
     /// a CLONE of the read cache, because its context shares the leader's
     /// (`spawnMultiAgent.ts:931`) and compaction clears the cache it is handed
     /// (`compact.ts:521`). The leader's reads survive a teammate's compaction.
+    /// The nested memory paths are not copied, so the leader's Set is the one
+    /// compaction clears (`compact.ts:522`).
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn teammate_compaction_keeps_the_leaders_read_cache_like_official() {
@@ -1982,6 +1986,9 @@ mod tests {
                 source: crate::utils::query_helpers::ReadFileStateSource::Read,
             },
         );
+        leader
+            .loaded_nested_memory_paths
+            .add("/project/CLAUDE.md".to_string());
         // The spawn site's copy (`{ ...context, messages: [] }`).
         let mut teammate = leader.clone().with_messages(Vec::new());
 
@@ -2017,6 +2024,7 @@ mod tests {
                 .and_then(|entry| entry.content),
             Some("LEADER_READ".to_string())
         );
+        assert!(leader.loaded_nested_memory_paths.is_empty());
     }
 
     /// One aborted teammate turn, set up the way

@@ -1381,7 +1381,13 @@ pub struct ToolUseContext {
     /// keeps an independently replaceable shallow-shared identity; `None` is
     /// distinct from a present empty Set.
     pub nested_memory_attachment_triggers: Option<SharedOrderedTriggerSet>,
-    pub loaded_nested_memory_paths: HashSet<String>,
+    /// Maps to: CC `ToolUseContext.loadedNestedMemoryPaths` (`Tool.ts:216-222`),
+    /// a `Set<string>` the host owns and every context of a conversation
+    /// shares: the REPL's ref (`REPL.tsx:2605`), the engine's field
+    /// (`QueryEngine.ts:198`). Nested memory loading adds to it in place and
+    /// compact clears it, so the host sees both without anything carried
+    /// back. A subagent gets a fresh one (`forkedAgent.ts:383`).
+    pub loaded_nested_memory_paths: SharedOrderedTriggerSet,
     pub dynamic_skill_dir_triggers: Option<SharedOrderedTriggerSet>,
     pub discovered_skill_names: HashSet<String>,
     pub tool_decisions: Option<std::collections::HashMap<String, ToolDecision>>,
@@ -1517,7 +1523,7 @@ impl ToolUseContext {
             set_has_interruptible_tool_in_progress: SetHasInterruptibleToolInProgress::default(),
             interruptible_tool_use_ids: HashSet::new(),
             nested_memory_attachment_triggers: Some(SharedOrderedTriggerSet::fresh()),
-            loaded_nested_memory_paths: HashSet::new(),
+            loaded_nested_memory_paths: SharedOrderedTriggerSet::fresh(),
             dynamic_skill_dir_triggers: Some(SharedOrderedTriggerSet::fresh()),
             discovered_skill_names: HashSet::new(),
             tool_decisions: None,
@@ -1820,11 +1826,12 @@ impl ToolUseContext {
         self
     }
 
-    /// Explicitly retain all three independently shared Read-visible handles
+    /// Explicitly retain all four independently shared Read-visible handles
     /// when a Rust actor adopts a whole context snapshot while workers run.
     pub(crate) fn retain_file_read_handles_from(&mut self, live: &ToolUseContext) {
         self.read_file_state = live.read_file_state.clone();
         self.nested_memory_attachment_triggers = live.nested_memory_attachment_triggers.clone();
+        self.loaded_nested_memory_paths = live.loaded_nested_memory_paths.clone();
         self.dynamic_skill_dir_triggers = live.dynamic_skill_dir_triggers.clone();
     }
 
@@ -2850,6 +2857,11 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .same_identity(cloned.nested_memory_attachment_triggers.as_ref().unwrap())
+        );
+        assert!(
+            context
+                .loaded_nested_memory_paths
+                .same_identity(&cloned.loaded_nested_memory_paths)
         );
         assert!(
             context

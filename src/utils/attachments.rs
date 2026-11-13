@@ -1798,7 +1798,6 @@ pub async fn get_attachments(
     struct WorkerResult {
         index: usize,
         attachments: Vec<AttachmentContinuation>,
-        loaded_nested_paths: Vec<String>,
     }
 
     let mut workers = tokio::task::JoinSet::new();
@@ -1809,24 +1808,18 @@ pub async fn get_attachments(
         WorkerResult {
             index: 0,
             attachments,
-            loaded_nested_paths: Vec::new(),
         }
     });
 
     let nested_context = tool_use_context.clone();
     workers.spawn(async move {
         let mut context = nested_context;
-        let initial_loaded = context.loaded_nested_memory_paths.clone();
+        // Adds the paths it loads to the context's shared Set
+        // (`attachments.ts:1732`).
         let attachments = get_nested_memory_attachments(&mut context).await;
-        let loaded_nested_paths = context
-            .loaded_nested_memory_paths
-            .into_iter()
-            .filter(|path| !initial_loaded.contains(path))
-            .collect();
         WorkerResult {
             index: 1,
             attachments,
-            loaded_nested_paths,
         }
     });
 
@@ -1837,7 +1830,6 @@ pub async fn get_attachments(
         WorkerResult {
             index: 2,
             attachments,
-            loaded_nested_paths: Vec::new(),
         }
     });
 
@@ -1848,16 +1840,12 @@ pub async fn get_attachments(
         WorkerResult {
             index: 3,
             attachments,
-            loaded_nested_paths: Vec::new(),
         }
     });
 
     let mut completed = Vec::new();
     while let Some(result) = workers.join_next().await {
         if let Ok(result) = result {
-            tool_use_context
-                .loaded_nested_memory_paths
-                .extend(result.loaded_nested_paths);
             completed.push((result.index, result.attachments));
         }
     }
@@ -2190,9 +2178,7 @@ fn memory_files_to_attachments(
             content: memory_info,
             display_path,
         });
-        tool_use_context
-            .loaded_nested_memory_paths
-            .insert(path.clone());
+        tool_use_context.loaded_nested_memory_paths.add(path.clone());
         tool_use_context.read_file_state.set(
             &cache_path,
             crate::utils::query_helpers::ReadFileStateEntry {

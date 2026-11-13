@@ -5831,6 +5831,56 @@ mod tests {
         assert!(!target.exists());
     }
 
+    /// CC `QueryEngine.ts:191`, `:369`, `:517`, `:1166-1168`: the engine
+    /// hands its own read cache to the ask's context, so what the ask's Read
+    /// put there is in the engine's cache when the ask ends, with nothing
+    /// carried back.
+    #[test]
+    fn a_read_in_one_ask_lands_in_the_engines_read_cache_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("engine-read-cache");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let target = fixture.original.join("read-me.txt");
+        std::fs::write(&target, "read in the first ask\n").unwrap();
+        let read = serde_json::json!({
+            "type": "tool_use",
+            "id": "toolu_read",
+            "name": "Read",
+            "input": { "file_path": target.display().to_string() }
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            if request.to_string().contains("tool_result") {
+                ApiReply::Text("Done.".to_string())
+            } else {
+                ApiReply::Blocks(vec![read.clone()])
+            }
+        });
+        let (mut engine, emitted) = collecting_engine(CliConfig::default());
+        let outcome = runtime.block_on(engine.submit_message("Q".to_string(), None));
+        server.abort();
+        outcome.unwrap();
+
+        let tool_results = emitted_tool_results(&emitted.lock().unwrap());
+        assert_eq!(tool_results.len(), 1, "{:#?}", emitted.lock().unwrap());
+        assert_ne!(tool_results[0]["is_error"], true, "{tool_results:#?}");
+        let cached = engine.get_read_file_state();
+        assert!(
+            cached
+                .iter()
+                .any(|entry| std::path::Path::new(&entry.path) == target.as_path()),
+            "{cached:#?}"
+        );
+    }
+
     /// CC `toolHooks.ts:356-365`: a PreToolUse allow without `updatedInput`
     /// for a tool that needs the user (AskUserQuestion) goes back through
     /// `canUseTool`. With no prompt tool that is the bare

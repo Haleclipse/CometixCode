@@ -647,7 +647,9 @@ fn repl_render_tool_pool_deps(
 /// own — `submit_processed_prompt_deferred_query`
 /// (`handle_prompt_submit.rs:110-127`) takes only a `ToolPermissionContext` and
 /// calls `ToolUseContext::with_permission_context`, so `agent_definitions`
-/// starts `Default` (EMPTY) and `loaded_nested_memory_paths` starts empty. Its
+/// starts `Default` (EMPTY) and the read cache and `loaded_nested_memory_paths`
+/// start as fresh objects of its own instead of the REPL's (`REPL.tsx:3244`,
+/// `:3254`). Its
 /// three siblings — the typed-prompt, inbox, and scheduled-queue paths — take a
 /// caller-built context and are unaffected.
 ///
@@ -673,9 +675,13 @@ fn seed_deferred_query_shell_context(
     main_thread_agent_definition: Option<
         &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     >,
-    loaded_nested_memory_paths: std::collections::HashSet<String>,
+    (read_file_state, loaded_nested_memory_paths): (
+        crate::tool::SharedFileStateCache,
+        crate::tool::SharedOrderedTriggerSet,
+    ),
 ) {
     context.agent_type = main_thread_agent_definition.map(|agent| agent.agent_type.clone());
+    context.read_file_state = read_file_state;
     context.loaded_nested_memory_paths = loaded_nested_memory_paths;
 }
 
@@ -689,7 +695,8 @@ fn build_repl_process_user_input_context(
     app_store: &crate::state::store::AppStore,
     messages: Vec<Message>,
     resume_restore_stores: ResumeRestoreStores,
-    loaded_nested_memory_paths: std::collections::HashSet<String>,
+    read_file_state: crate::tool::SharedFileStateCache,
+    loaded_nested_memory_paths: crate::tool::SharedOrderedTriggerSet,
     initial_tools: &[crate::types::tools::Tool],
     commands: std::sync::Arc<Vec<crate::commands::Command>>,
     debug: bool,
@@ -712,6 +719,9 @@ fn build_repl_process_user_input_context(
         .with_resume_restore_stores(resume_restore_stores)
         .with_main_loop_model(main_loop_model.clone())
         .with_response_length_sink(response_length_sink);
+    // CC `REPL.tsx:3244`, `:3254`: the REPL's own cache and Set, the same
+    // objects every turn.
+    context.read_file_state = read_file_state;
     // CC `REPL.tsx:3272-3295`, beside `setResponseLength` (`:3257`).
     context.stream_mode_sink = stream_mode_sink;
     context.on_compact_progress = on_compact_progress;
@@ -952,7 +962,10 @@ fn apply_repl_query_turn_context(
     has_interruptible_tool_in_progress: &Arc<std::sync::atomic::AtomicBool>,
     set_in_progress_tool_use_ids: &crate::tool::SetInProgressToolUseIds,
     thinking_config: &crate::utils::thinking::ThinkingConfig,
-    shell_context_seed: Option<std::collections::HashSet<String>>,
+    shell_context_seed: Option<(
+        crate::tool::SharedFileStateCache,
+        crate::tool::SharedOrderedTriggerSet,
+    )>,
     response_length_sink: crate::tool::ResponseLengthSink,
     stream_mode_sink: crate::tool::StreamModeSink,
     on_compact_progress: crate::tool::CompactProgressCallback,
@@ -1005,11 +1018,11 @@ fn apply_repl_query_turn_context(
     prepare_ide_integration_for_query(&params.tool_use_context.mcp_clients);
     // The MCP-prompt path's context never met the builder, so give it the
     // builder-once fields first; everything below is per-turn and shared.
-    if let Some(loaded_nested_memory_paths) = shell_context_seed {
+    if let Some(shell_context_seed) = shell_context_seed {
         seed_deferred_query_shell_context(
             &mut params.tool_use_context,
             main_thread_agent_definition,
-            loaded_nested_memory_paths,
+            shell_context_seed,
         );
     }
     // Maps to CC `REPL.tsx:3192` + `:3206-3208`, the two lines the SECOND
@@ -3825,6 +3838,7 @@ fn apply_resume_restore_result(
         crate::utils::tool_result_storage::ContentReplacementState,
     >,
     resume_restore_stores: &mut State<ResumeRestoreStores>,
+    read_file_state: &mut iocraft::hooks::Ref<crate::tool::SharedFileStateCache>,
     main_thread_agent_definition: &mut State<
         Option<Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinition>>,
     >,
@@ -3852,19 +3866,22 @@ fn apply_resume_restore_result(
         .unwrap_or_default()
     });
 
-    // CC `restoreReadFileState` (`REPL.tsx:2609-2624`) merges the resumed
-    // read-file state into the live cache (newer timestamps win) and adds the
-    // bash tools. `resume` leaves `loadedNestedMemoryPathsRef` alone (only
-    // `/clear` and compact clear it).
+    // CC `restoreReadFileState` (`REPL.tsx:2609-2624`) points the ref at a
+    // new cache, the live one merged with the resumed read-file state (newer
+    // timestamps win), and adds the bash tools. `resume` leaves
+    // `loadedNestedMemoryPathsRef` alone (only `/clear` and compact clear it).
     let live = resume_restore_stores.read().clone();
     let mut stores = result.resume_restore_stores.as_ref().clone();
-    stores.read_file_state = crate::utils::file_state_cache::merge_file_state_caches(
-        &crate::utils::file_state_cache::FileStateCache::from_entries(live.read_file_state),
-        &crate::utils::file_state_cache::FileStateCache::from_entries(std::mem::take(
-            &mut stores.read_file_state,
-        )),
-    )
-    .entries_lru_to_mru();
+    let live_read_file_state = read_file_state.read().snapshot();
+    read_file_state.set(crate::tool::SharedFileStateCache::from_entries(
+        crate::utils::file_state_cache::merge_file_state_caches(
+            &crate::utils::file_state_cache::FileStateCache::from_entries(live_read_file_state),
+            &crate::utils::file_state_cache::FileStateCache::from_entries(std::mem::take(
+                &mut stores.read_file_state,
+            )),
+        )
+        .entries_lru_to_mru(),
+    ));
     let mut bash_tools = live.bash_tools;
     for tool in std::mem::take(&mut stores.bash_tools) {
         if !bash_tools.contains(&tool) {
@@ -4637,12 +4654,25 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         hooks.use_state(crate::hooks::use_inbox_poller::InboxPollerState::default);
     let mut classifier_approvals = hooks.use_state(ClassifierApprovalsState::default);
     let initial_resume_restore_stores = props.initial_resume_restore_stores.clone();
+    // Maps to CC `REPL.tsx:2590-2593` `readFileState = useRef(...)`: one cache
+    // every turn's context is handed, which tools and compact change in
+    // place. Resume reassigns it to a merged cache (`:2616`); `/clear` clears
+    // it in place (`conversation.ts:130`).
+    let mut read_file_state = hooks.use_ref({
+        let initial_resume_restore_stores = initial_resume_restore_stores.clone();
+        move || {
+            crate::tool::SharedFileStateCache::from_entries(
+                initial_resume_restore_stores.read_file_state.clone(),
+            )
+        }
+    });
     let mut resume_restore_stores =
         hooks.use_state(move || initial_resume_restore_stores.as_ref().clone());
-    // Maps to CC REPL's session-scoped `loadedNestedMemoryPathsRef`. Unlike
-    // readFileState's bounded LRU, this set is non-evicting until `/clear` or
-    // compact; an in-session resume keeps it, as CC's `resume` does.
-    let mut loaded_nested_memory_paths = hooks.use_state(std::collections::HashSet::<String>::new);
+    // Maps to CC REPL's session-scoped `loadedNestedMemoryPathsRef`
+    // (`REPL.tsx:2605`). Unlike readFileState's bounded LRU, this set is
+    // non-evicting until `/clear` or compact clears it in place; an
+    // in-session resume keeps it, as CC's `resume` does.
+    let loaded_nested_memory_paths = hooks.use_const(crate::tool::SharedOrderedTriggerSet::fresh);
 
     // Maps to: CC `screens/REPL.tsx:2643` — REPL owns the hook-local status
     // and passes it down to PromptInput/Notifications.
@@ -4755,6 +4785,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
         let query_guard = Arc::clone(&query_guard);
         let mock_pump_tx = mock_pump_tx.clone();
+        let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
         async move {
             while let Ok(outcome) = speculation_acceptance_rx.recv().await {
                 let is_complete = matches!(
@@ -4808,18 +4839,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     &cwd.to_string_lossy(),
                     crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
                 );
-                if !extracted.is_empty() {
-                    let mut stores = resume_restore_stores.read().clone();
-                    let mut cache = crate::utils::file_state_cache::FileStateCache::from_entries(
-                        stores.read_file_state,
-                    );
-                    for entry in extracted {
-                        let path = std::path::PathBuf::from(&entry.path);
-                        cache.set(&path, entry);
-                    }
-                    stores.read_file_state = cache.entries_lru_to_mru();
-                    resume_restore_stores.set(stores);
-                }
+                // `speculation.ts:915-918`: the ref points at the live cache
+                // merged with what the accepted messages read.
+                let live = read_file_state.read().snapshot();
+                read_file_state.set(crate::tool::SharedFileStateCache::from_entries(
+                    crate::utils::file_state_cache::merge_file_state_caches(
+                        &crate::utils::file_state_cache::FileStateCache::from_entries(live),
+                        &crate::utils::file_state_cache::FileStateCache::from_entries(extracted),
+                    )
+                    .entries_lru_to_mru(),
+                ));
 
                 // Speculation-injected completed turns append as plain
                 // `Message` entries — CC appends the accepted messages whole
@@ -4893,11 +4922,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     let mut tool_use_context = cache.tool_use_context.clone();
                     tool_use_context.messages = history.clone();
                     tool_use_context.app_store = crate::tool::AppStoreRef::new(app_store.clone());
-                    tool_use_context.read_file_state.replace(
-                        resume_restore_stores.read().read_file_state.clone(),
-                    );
-                    tool_use_context.loaded_nested_memory_paths =
-                        loaded_nested_memory_paths.read().clone();
+                    tool_use_context.read_file_state = read_file_state.read().clone();
+                    tool_use_context.loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
                     tool_use_context.resume_restore_stores = resume_restore_stores.read().clone();
                     // The cached context may carry an earlier query's setter;
                     // this turn writes the REPL's set like every other turn.
@@ -5001,11 +5027,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             };
             match result {
                 Ok(command_result) => {
-                    let mut restored = resume_restore_stores.read().clone();
-                    restored.read_file_state =
-                        command_result.compaction_result.rebuilt_read_file_state.clone();
-                    resume_restore_stores.set(restored);
-                    loaded_nested_memory_paths.set(std::collections::HashSet::new());
+                    // Compaction cleared and refilled the REPL's read cache and
+                    // cleared its nested memory paths in place, through the
+                    // context the command ran on (`compact.ts:518-522`).
                     // CC `processSlashCommand.tsx:883-922`: the command's
                     // messages are kept after the summary.
                     let post_messages =
@@ -5269,6 +5293,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             &mut pending_responses,
                             &mut content_replacement_state,
                             &mut resume_restore_stores,
+                            &mut read_file_state,
                             &mut main_thread_agent_definition,
                             &app_store,
                             result,
@@ -5443,6 +5468,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let overrides = system_prompt_overrides.clone();
         let can_use_tool_for_turn = can_use_tool.clone();
         let thinking = thinking_config.clone();
+        let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
         move |(uuid, feedback, direction, completion): (
             String, Option<String>, crate::types::message::PartialCompactDirection,
             futures::channel::oneshot::Sender<Result<(), String>>,
@@ -5455,7 +5481,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let agent = main_thread_agent_definition.read().clone();
             let context = build_repl_process_user_input_context(
                 (*state.tool_permission_context).clone(), &store, messages.clone(),
-                resume_restore_stores.read().clone(), loaded_nested_memory_paths.read().clone(), &initial_tools, commands.clone(), debug, &overrides,
+                resume_restore_stores.read().clone(), read_file_state.read().clone(), loaded_nested_memory_paths.clone(), &initial_tools, commands.clone(), debug, &overrides,
                 agent.as_deref(), &can_use_tool_for_turn,
                 &thinking, repl_response_length_sink(response_length_ref),
                 repl_stream_mode_sink(stream_mode),
@@ -5506,10 +5532,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 };
                 active_compact_abort.set(None);
                 let result = result.map(|result| {
-                    let mut restored = resume_restore_stores.read().clone();
-                    restored.read_file_state = result.rebuilt_read_file_state.clone();
-                    resume_restore_stores.set(restored);
-                    loaded_nested_memory_paths.set(std::collections::HashSet::new());
+                    // The read cache and nested memory paths were reset in
+                    // place through the context (`compact.ts:919-921`).
                     let kept = result.messages_to_keep.unwrap_or_default();
                     let summaries = result.summary_messages.into_iter().map(Message::User);
                     let mut post = vec![Message::System(result.boundary_marker)];
@@ -5683,8 +5707,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut permission_queue = permission_queue;
         let mut classifier_approvals = classifier_approvals;
         let permission_store = permission_store.clone();
-        let mut resume_restore_stores = resume_restore_stores;
-        let mut loaded_nested_memory_paths = loaded_nested_memory_paths;
+        let resume_restore_stores = resume_restore_stores;
+        let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
         let mock_pump_rx = mock_pump_rx.clone();
         let query_pump_profile = crate::utils::debug::query_pump_profile_enabled();
         let query_guard_for_pump = Arc::clone(&query_guard);
@@ -6002,18 +6026,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         Ok(QueryEvent::ContentReplacementStateUpdate(state)) => {
                             content_replacement_state.set(state);
                         }
-                        Ok(QueryEvent::ToolContextUpdate(context)) => {
-                            // ToolUseContext carries mutable Read/Bash caches in
-                            // CC. Rust transports those effects out of the query
-                            // actor so the next top-level interactive turn sees
-                            // post-tool and post-compact state.
-                            let mut stores = resume_restore_stores.read().clone();
-                            stores.read_file_state = context.read_file_state.snapshot();
-                            stores.bash_tools = context.bash_tools.clone();
-                            resume_restore_stores.set(stores);
-                            loaded_nested_memory_paths
-                                .set(context.loaded_nested_memory_paths.clone());
-                        }
                         Ok(QueryEvent::StructuredOutput(_)) => {
                             // StructuredOutput is SDK/headless-only.
                         }
@@ -6121,8 +6133,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )
                         .with_app_store(permission_store.clone())
                         .with_resume_restore_stores(restore_store_snapshot);
+                        tool_use_context.read_file_state = read_file_state.read().clone();
                         tool_use_context.loaded_nested_memory_paths =
-                            loaded_nested_memory_paths.read().clone();
+                            loaded_nested_memory_paths.clone();
                         let update = run_tools_for_message(
                             &pending.message,
                             &tool_use_context,
@@ -6596,7 +6609,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut permission_queue = permission_queue;
         let mut content_replacement_state = content_replacement_state;
         let mut resume_restore_stores = resume_restore_stores;
-        let mut loaded_nested_memory_paths_for_submit = loaded_nested_memory_paths;
+        let loaded_nested_memory_paths_for_submit = loaded_nested_memory_paths.clone();
         let main_thread_agent_definition_for_submit = main_thread_agent_definition;
         let terminal_title_disabled_for_submit = terminal_title_disabled;
         let haiku_title_attempted_for_submit_outer = Arc::clone(&haiku_title_attempted);
@@ -6664,6 +6677,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let has_interruptible_tool_in_progress =
                 Arc::clone(&has_interruptible_tool_in_progress);
             let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+            let loaded_nested_memory_paths_for_submit = loaded_nested_memory_paths_for_submit.clone();
             async move {
                 let ExecuteUserInputParams {
                     commands: queued_commands,
@@ -6879,7 +6893,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         &app_store_for_submit,
                         history_model_messages(&history_state.read()),
                         resume_restore_stores.read().clone(),
-                        loaded_nested_memory_paths_for_submit.read().clone(),
+                        read_file_state.read().clone(),
+                        loaded_nested_memory_paths_for_submit.clone(),
                         initial_tools_for_submit.as_slice(),
                         commands_for_submit.clone(),
                         debug,
@@ -7034,7 +7049,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // CC clear/conversation.ts:170-200 spreads prev AppState:
                     // retain directory/rule grants rather than rerunning startup.
                     resume_restore_stores.set(ResumeRestoreStores::default());
-                    loaded_nested_memory_paths_for_submit.set(std::collections::HashSet::new());
+                    // CC `clear/conversation.ts:130-132`: cleared in place.
+                    let cache = read_file_state.read().clone();
+                    cache.clear();
+                    loaded_nested_memory_paths_for_submit.clear();
                     // Maps to CC `clearConversation` (AppState + caches + session regen + hooks).
                     let clear_outcome = crate::commands::clear::clear_conversation(&app_store_for_submit);
                     // CC: `clearConversation` ends with `if (hookMessages.length
@@ -7534,7 +7552,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 // which already applied the builder-owned
                                 // fields; the MCP prompt's seed otherwise.
                                 is_mcp_prompt
-                                    .then(|| loaded_nested_memory_paths_for_submit.read().clone()),
+                                    .then(|| {
+                                        (
+                                            read_file_state.read().clone(),
+                                            loaded_nested_memory_paths_for_submit.clone(),
+                                        )
+                                    }),
                                 repl_response_length_sink(response_length_ref_for_submit),
                                 repl_stream_mode_sink(stream_mode),
                                 repl_on_compact_progress(
@@ -7923,7 +7946,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let permission_store = permission_store.clone();
             let mut content_replacement_state = content_replacement_state;
             let resume_restore_stores = resume_restore_stores;
-            let loaded_nested_memory_paths = loaded_nested_memory_paths;
+            let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
             let main_thread_agent_definition = main_thread_agent_definition;
             let system_prompt_overrides = system_prompt_overrides.clone();
             let focused_input_dialog_ref = focused_input_dialog_ref;
@@ -8085,7 +8108,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     &app_store_for_inbox,
                     history_model_messages(&history_state.read()),
                     resume_restore_stores.read().clone(),
-                    loaded_nested_memory_paths.read().clone(),
+                    read_file_state.read().clone(),
+                    loaded_nested_memory_paths.clone(),
                     initial_tools_for_inbox.as_slice(),
                     commands_for_inbox.clone(),
                     debug,
@@ -11753,22 +11777,26 @@ mod tests {
                 },
             );
         let mut stores = hooks.use_state(|| ResumeRestoreStores {
-            read_file_state: vec![
-                read_state_entry("/live.txt", "live", 5),
-                read_state_entry("/shared.txt", "live shared", 10),
-            ],
             bash_tools: vec!["git".to_string()],
             ..ResumeRestoreStores::default()
+        });
+        let mut read_file_state = hooks.use_ref(|| {
+            crate::tool::SharedFileStateCache::from_entries(vec![
+                read_state_entry("/live.txt", "live", 5),
+                read_state_entry("/shared.txt", "live shared", 10),
+            ])
         });
         let mut agent = hooks.use_state(|| None);
         let live_history = probe.store.get().file_history.clone();
         hooks.use_effect(
             move || {
+                let live_read_file_state = read_file_state.read().clone();
                 apply_resume_restore_result(
                     &mut history,
                     &mut pending,
                     &mut replacement,
                     &mut stores,
+                    &mut read_file_state,
                     &mut agent,
                     &probe.store,
                     probe.result,
@@ -11784,21 +11812,25 @@ mod tests {
                 );
                 assert!(!replacement.read().seen_ids.contains("recorded-tool-id"));
                 assert!(Arc::ptr_eq(&probe.store.get().file_history, &live_history));
-                // CC `restoreReadFileState` (REPL.tsx:2609-2624) merges into
-                // the live caches.
-                let merged = stores.read();
+                // CC `restoreReadFileState` (REPL.tsx:2609-2624) points the
+                // ref at a new cache, the live one merged with the resumed.
+                assert!(!read_file_state.read().same_identity(&live_read_file_state));
                 assert_eq!(
-                    merged
-                        .read_file_state
+                    read_file_state
+                        .read()
+                        .snapshot()
                         .iter()
-                        .map(|entry| (entry.path.as_str(), entry.content.as_deref().unwrap()))
+                        .map(|entry| {
+                            (entry.path.clone(), entry.content.clone().unwrap())
+                        })
                         .collect::<Vec<_>>(),
                     vec![
-                        ("/live.txt", "live"),
-                        ("/resumed.txt", "resumed"),
-                        ("/shared.txt", "live shared"),
+                        ("/live.txt".to_string(), "live".to_string()),
+                        ("/resumed.txt".to_string(), "resumed".to_string()),
+                        ("/shared.txt".to_string(), "live shared".to_string()),
                     ]
                 );
+                let merged = stores.read();
                 assert_eq!(
                     merged.bash_tools,
                     vec!["git".to_string(), "npm".to_string()]
@@ -13864,13 +13896,15 @@ mod tests {
             session_id: Some("context-session".to_string()),
             ..ResumeRestoreStores::default()
         };
-        let loaded_nested_memory_paths =
-            std::collections::HashSet::from(["/project/.claude/CLAUDE.md".to_string()]);
+        let read_file_state = crate::tool::SharedFileStateCache::from_entries(Vec::new());
+        let loaded_nested_memory_paths = crate::tool::SharedOrderedTriggerSet::fresh();
+        loaded_nested_memory_paths.add("/project/.claude/CLAUDE.md".to_string());
         let context = build_repl_process_user_input_context(
             ToolPermissionContext::default(),
             &store,
             messages.clone(),
             restore,
+            read_file_state.clone(),
             loaded_nested_memory_paths.clone(),
             &[],
             std::sync::Arc::new(Vec::new()),
@@ -13892,9 +13926,12 @@ mod tests {
             Some("context-session")
         );
         assert!(context.main_loop_model.is_some());
-        assert_eq!(
-            context.loaded_nested_memory_paths,
-            loaded_nested_memory_paths
+        // CC `REPL.tsx:3244`, `:3254`: the REPL's own objects, not copies.
+        assert!(context.read_file_state.same_identity(&read_file_state));
+        assert!(
+            context
+                .loaded_nested_memory_paths
+                .same_identity(&loaded_nested_memory_paths)
         );
         assert_eq!(context.agent_type.as_deref(), Some("reviewer"));
         assert_eq!(context.agent_definitions.active_agents, vec![agent]);
@@ -13949,7 +13986,8 @@ mod tests {
                 &store,
                 Vec::new(),
                 ResumeRestoreStores::default(),
-                std::collections::HashSet::new(),
+                crate::tool::SharedFileStateCache::from_entries(Vec::new()),
+                crate::tool::SharedOrderedTriggerSet::fresh(),
                 &[],
                 std::sync::Arc::new(Vec::new()),
                 false,
@@ -14048,10 +14086,13 @@ mod tests {
             "precondition: the deferred path's context starts empty"
         );
 
+        let read_file_state = crate::tool::SharedFileStateCache::from_entries(Vec::new());
+        let loaded_nested_memory_paths = crate::tool::SharedOrderedTriggerSet::fresh();
+        loaded_nested_memory_paths.add("/project/.claude/CLAUDE.md".to_string());
         seed_deferred_query_shell_context(
             &mut context,
             Some(&lead),
-            std::collections::HashSet::from(["/project/.claude/CLAUDE.md".to_string()]),
+            (read_file_state.clone(), loaded_nested_memory_paths.clone()),
         );
         install_repl_prompt_tools(&mut context, &store_definitions, &[], Some(&lead));
 
@@ -14065,11 +14106,14 @@ mod tests {
             Some(vec!["reviewer".to_string()])
         );
         assert_eq!(context.agent_type.as_deref(), Some("lead"));
-        // The other builder-owned field the shell context lacks
-        // (`build_repl_process_user_input_context` sets it too).
-        assert_eq!(
-            context.loaded_nested_memory_paths,
-            std::collections::HashSet::from(["/project/.claude/CLAUDE.md".to_string()])
+        // The other builder-owned fields the shell context lacks
+        // (`build_repl_process_user_input_context` sets them too): the REPL's
+        // own read cache and Set.
+        assert!(context.read_file_state.same_identity(&read_file_state));
+        assert!(
+            context
+                .loaded_nested_memory_paths
+                .same_identity(&loaded_nested_memory_paths)
         );
         // Same `resolveAgentTools` call yields both halves (`REPL.tsx:1218-1219`),
         // so the installed pool reflects `lead`'s declaration.
@@ -14085,7 +14129,14 @@ mod tests {
         // Absent restriction still passes the store object through by identity,
         // same as the builder (`REPL.tsx:3206-3208`).
         let mut plain = ToolUseContext::with_permission_context(ToolPermissionContext::default());
-        seed_deferred_query_shell_context(&mut plain, None, std::collections::HashSet::new());
+        seed_deferred_query_shell_context(
+            &mut plain,
+            None,
+            (
+                crate::tool::SharedFileStateCache::from_entries(Vec::new()),
+                crate::tool::SharedOrderedTriggerSet::fresh(),
+            ),
+        );
         install_repl_prompt_tools(&mut plain, &store_definitions, &[], None);
         assert!(std::sync::Arc::ptr_eq(
             &plain.agent_definitions,
@@ -14146,8 +14197,9 @@ mod tests {
         );
         let store = crate::state::store::AppStore::new(app_state, None);
 
-        let loaded_nested_memory_paths =
-            std::collections::HashSet::from(["/project/.claude/CLAUDE.md".to_string()]);
+        let read_file_state = crate::tool::SharedFileStateCache::from_entries(Vec::new());
+        let loaded_nested_memory_paths = crate::tool::SharedOrderedTriggerSet::fresh();
+        loaded_nested_memory_paths.add("/project/.claude/CLAUDE.md".to_string());
         let restore = ResumeRestoreStores::default();
         let overrides = crate::utils::system_prompt::CliSystemPromptOverrides::default();
         let thinking = crate::utils::thinking::ThinkingConfig::Adaptive;
@@ -14180,6 +14232,7 @@ mod tests {
             &store,
             Vec::new(),
             restore.clone(),
+            read_file_state.clone(),
             loaded_nested_memory_paths.clone(),
             &[],
             std::sync::Arc::new(Vec::new()),
@@ -14238,7 +14291,7 @@ mod tests {
             &has_interruptible_tool_in_progress,
             &repl_in_progress_setter,
             &thinking,
-            Some(loaded_nested_memory_paths.clone()),
+            Some((read_file_state.clone(), loaded_nested_memory_paths.clone())),
             repl_length_sink.clone(),
             repl_stream_mode_sink.clone(),
             repl_compact_progress.clone(),
@@ -14333,11 +14386,18 @@ mod tests {
             shell.agent_definitions.allowed_agent_types,
             Some(vec!["reviewer".to_string()])
         );
-        assert_eq!(
-            shell.loaded_nested_memory_paths,
-            builder.loaded_nested_memory_paths
+        assert!(
+            shell
+                .loaded_nested_memory_paths
+                .same_identity(&builder.loaded_nested_memory_paths)
         );
-        assert_eq!(shell.loaded_nested_memory_paths, loaded_nested_memory_paths);
+        assert!(
+            shell
+                .loaded_nested_memory_paths
+                .same_identity(&loaded_nested_memory_paths)
+        );
+        assert!(shell.read_file_state.same_identity(&builder.read_file_state));
+        assert!(shell.read_file_state.same_identity(&read_file_state));
         // …and so must every other field the owner writes. The permission
         // context is not a field: both shapes read it through the session's
         // store, so what is pinned is that the shell seed was attached to the
@@ -14640,8 +14700,9 @@ mod tests {
         let thinking = crate::utils::thinking::ThinkingConfig::Adaptive;
         let has_interruptible_tool_in_progress =
             Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let loaded_nested_memory_paths =
-            std::collections::HashSet::from(["/project/.claude/CLAUDE.md".to_string()]);
+        let read_file_state = crate::tool::SharedFileStateCache::from_entries(Vec::new());
+        let loaded_nested_memory_paths = crate::tool::SharedOrderedTriggerSet::fresh();
+        loaded_nested_memory_paths.add("/project/.claude/CLAUDE.md".to_string());
         let make_params = |context: ToolUseContext| crate::query::QueryParams {
             turn_id: "turn-1".to_string(),
             input: "hello".to_string(),
@@ -14666,6 +14727,7 @@ mod tests {
                 &store,
                 Vec::new(),
                 restore.clone(),
+                read_file_state.clone(),
                 loaded_nested_memory_paths.clone(),
                 &[],
                 std::sync::Arc::new(Vec::new()),
@@ -14689,7 +14751,7 @@ mod tests {
 
         let mut restricted = vec![
             (builder_shape(Some(&lead)), None),
-            (shell_shape(), Some(loaded_nested_memory_paths.clone())),
+            (shell_shape(), Some((read_file_state.clone(), loaded_nested_memory_paths.clone()))),
         ];
 
         // The store gains a definition AFTER the builders above ran and BEFORE
@@ -14760,7 +14822,7 @@ mod tests {
         // `s.agentDefinitions` itself, so the owner must not manufacture a copy.
         let mut unrestricted = vec![
             (builder_shape(None), None),
-            (shell_shape(), Some(loaded_nested_memory_paths.clone())),
+            (shell_shape(), Some((read_file_state.clone(), loaded_nested_memory_paths.clone()))),
         ];
         for (params, shell_context_seed) in &mut unrestricted {
             let _ = apply_repl_query_turn_context(
@@ -19842,6 +19904,178 @@ mod tests {
                     if text == crate::utils::messages::INTERRUPT_MESSAGE
             )))
         })
+    }
+
+    /// CC `REPL.tsx:2593`, `:2605`, `:3244`, `:3254`: every turn's context is
+    /// handed the REPL's own read cache and nested memory Set, so what one
+    /// turn's tools put there the next turn sees, with nothing carried back.
+    /// `/clear` empties both in place (`conversation.ts:130-132`).
+    #[test]
+    fn every_turn_runs_on_the_repls_read_cache_and_clear_empties_it() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        crate::utils::message_queue_manager::clear_command_queue();
+        let (first, first_events, _first_commands) = held_query_handle("first-query");
+        let (second, second_events, _second_commands) = held_query_handle("second-query");
+        let (third, _third_events, _third_commands) = held_query_handle("third-query");
+        let (unused, _unused_events, _unused_commands) = held_query_handle("unused-query");
+        // Submitted queries take `later_handles` in order.
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: unused,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::new(Mutex::new(std::collections::VecDeque::from([
+                first, second, third,
+            ]))),
+        };
+        // A query ends on its terminal event.
+        let end_query = |events: &async_channel::Sender<QueryEvent>| {
+            events
+                .try_send(QueryEvent::Terminal(
+                    crate::query::transitions::Terminal::new("completed"),
+                ))
+                .unwrap();
+        };
+        let theme = *theme::current();
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(theme)) {
+                        IsolatedRepl
+                    }
+                }
+            }
+        }
+        .into_any();
+        let started = |index: usize| {
+            probe.started_queries.lock().unwrap()[index]
+                .tool_use_context
+                .clone()
+        };
+        let idle = || {
+            probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.query_active)
+        };
+        // Whether the conversation still holds a user message with `text`.
+        let history_has = |text: &str| {
+            probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|snapshot| {
+                    snapshot.model_messages.iter().any(|message| {
+                        matches!(message, Message::User(user)
+                            if crate::utils::messages::get_user_message_text(user)
+                                .is_some_and(|content| content.contains(text)))
+                    })
+                })
+        };
+        let mut seen_by_second_turn = false;
+        // Multi-threaded: the clear handler waits for its hooks synchronously.
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (keys, events) = async_channel::unbounded();
+                let mut frames = Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(events).with_size(100, 32),
+                ));
+                let mut stage = 0;
+                let mut frame_count = 0usize;
+                while let Some(canvas) = frames.next().await {
+                    let text = canvas_lines(&canvas).join("\n");
+                    let count = probe.started_queries.lock().unwrap().len();
+                    frame_count += 1;
+                    if frame_count % 100 == 0 {
+                        eprintln!(
+                            "shared cache: frame {frame_count} stage {stage} started {count} idle {}",
+                            idle()
+                        );
+                    }
+                    match stage {
+                        0 => {
+                            eprintln!("shared cache: first prompt");
+                            for event in text_input_events("first prompt") {
+                                keys.try_send(event).unwrap();
+                            }
+                            stage = 1;
+                        }
+                        1 if count == 1 => {
+                            eprintln!("shared cache: first query started");
+                            // What the first turn's tools would leave behind.
+                            let context = started(0);
+                            context.read_file_state.set_entry(read_state_entry(
+                                "/tmp/turn-one.rs",
+                                "read in turn one",
+                                1,
+                            ));
+                            context
+                                .loaded_nested_memory_paths
+                                .add("/tmp/CLAUDE.md".to_string());
+                            end_query(&first_events);
+                            stage = 2;
+                        }
+                        2 if idle() => {
+                            eprintln!("shared cache: second prompt");
+                            for event in text_input_events("second prompt") {
+                                keys.try_send(event).unwrap();
+                            }
+                            stage = 3;
+                        }
+                        3 if count == 2 => {
+                            let context = started(1);
+                            seen_by_second_turn = context
+                                .read_file_state
+                                .has(std::path::Path::new("/tmp/turn-one.rs"))
+                                && context.loaded_nested_memory_paths.contains("/tmp/CLAUDE.md");
+                            end_query(&second_events);
+                            stage = 4;
+                        }
+                        4 if idle() => {
+                            eprintln!("shared cache: /clear");
+                            for c in "/clear".chars() {
+                                keys.try_send(key(KeyCode::Char(c))).unwrap();
+                            }
+                            stage = 5;
+                        }
+                        5 if text.contains("Clear conversation history") => {
+                            eprintln!("shared cache: run /clear");
+                            keys.try_send(key(KeyCode::Enter)).unwrap();
+                            stage = 6;
+                        }
+                        6 if !history_has("second prompt") => {
+                            eprintln!("shared cache: third prompt");
+                            for event in text_input_events("third prompt") {
+                                keys.try_send(event).unwrap();
+                            }
+                            stage = 7;
+                        }
+                        7 if count == 3 => break,
+                        _ => {}
+                    }
+                }
+            });
+
+        assert!(seen_by_second_turn, "the second turn ran on a different cache");
+        let (first, second, third) = (started(0), started(1), started(2));
+        for context in [&second, &third] {
+            assert!(context.read_file_state.same_identity(&first.read_file_state));
+            assert!(
+                context
+                    .loaded_nested_memory_paths
+                    .same_identity(&first.loaded_nested_memory_paths)
+            );
+        }
+        assert!(third.read_file_state.snapshot().is_empty());
+        assert!(third.loaded_nested_memory_paths.is_empty());
     }
 
     fn held_query_handle(

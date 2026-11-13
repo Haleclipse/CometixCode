@@ -190,9 +190,6 @@ pub struct CompactionResult {
     pub post_compact_token_count: Option<i64>,
     pub true_post_compact_token_count: Option<i64>,
     pub compaction_usage: Option<crate::types::message::TokenUsage>,
-    /// Rust transport for CC's in-place `context.readFileState.clear()` plus
-    /// FileRead repopulation during post-compact attachment generation.
-    pub rebuilt_read_file_state: Vec<crate::utils::query_helpers::ReadFileStateEntry>,
 }
 
 /// Maps to CC `services/compact/compact.ts` `buildPostCompactMessages(...)`.
@@ -684,7 +681,6 @@ pub async fn compact_conversation(
             &[],
         )
         .await;
-        let rebuilt_read_file_state = post_compact_context.read_file_state.snapshot();
 
         context
             .on_compact_progress
@@ -744,7 +740,6 @@ pub async fn compact_conversation(
             summary_response.compaction_call_tokens,
             summary_response.assistant.usage.clone(),
             post_compact_attachments,
-            rebuilt_read_file_state,
             hook_messages,
             (!user_display_message.is_empty()).then_some(user_display_message),
         ))
@@ -1055,7 +1050,6 @@ pub async fn partial_compact_conversation(
             ),
             true_post_compact_token_count: None,
             compaction_usage: summary_response.assistant.usage,
-            rebuilt_read_file_state: post_context.read_file_state.snapshot(),
         })
     }
     .await;
@@ -1329,7 +1323,6 @@ fn finalize_compaction_result(
     compaction_call_tokens: i64,
     compaction_usage: Option<crate::types::message::TokenUsage>,
     attachments: Vec<AttachmentMessage>,
-    rebuilt_read_file_state: Vec<crate::utils::query_helpers::ReadFileStateEntry>,
     hook_results: Vec<crate::types::message::HookResultMessage>,
     user_display_message: Option<String>,
 ) -> CompactionResult {
@@ -1386,7 +1379,6 @@ fn finalize_compaction_result(
         post_compact_token_count: Some(compaction_call_tokens),
         true_post_compact_token_count: None,
         compaction_usage,
-        rebuilt_read_file_state,
     };
     result.true_post_compact_token_count = Some(crate::utils::tokens::token_count_with_estimation(
         &build_post_compact_messages(&result),
@@ -1712,7 +1704,6 @@ mod tests {
             post_compact_token_count: None,
             true_post_compact_token_count: None,
             compaction_usage: None,
-            rebuilt_read_file_state: Vec::new(),
         };
 
         let messages = build_post_compact_messages(&result);
@@ -1787,7 +1778,6 @@ mod tests {
             None,
             Vec::new(),
             Vec::new(),
-            Vec::new(),
             None,
         );
 
@@ -1831,7 +1821,6 @@ mod tests {
             pre_compact_tokens,
             42,
             None,
-            Vec::new(),
             Vec::new(),
             Vec::new(),
             None,

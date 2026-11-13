@@ -1182,7 +1182,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // What the engine keeps if this submit ends without a query. Cloned
     // before the history goes in: the kept context does not hold it.
     context.messages = Vec::new();
-    let mut context_before_input = context.clone();
+    let context_before_input = context.clone();
     // CC `processUserInput({ context: { ...processUserInputContext,
     // messages: this.mutableMessages } })` (`QueryEngine.ts:416-428`).
     context.messages = messages.clone();
@@ -1291,10 +1291,8 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             }
             match run_compact_command(compact_context, custom_instructions).await {
                 Ok(command_result) => {
-                    // `compactConversation` clears the context's nested
-                    // memory paths (`compact.ts:522`); the kept context is
-                    // where this engine carries them.
-                    context_before_input.loaded_nested_memory_paths.clear();
+                    // `compactConversation` cleared the nested memory paths
+                    // the kept context shares (`compact.ts:522`).
                     Some(process_slash_command::compact_command_messages(
                         command_result,
                         synthetic_caveat_message,
@@ -1563,11 +1561,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     };
     let mut acknowledged = replay_acks.is_empty();
     let mut context = base.tool_use_context;
-    // The engine's own `getAppState` and this ask's model
-    // (`QueryEngine.ts:335-395`), kept apart from whatever the running query
-    // does to its context.
-    let engine_app_store = context.app_store.clone();
-    let engine_main_loop_model = context.main_loop_model.clone();
     // Maps to CC `QueryEngine.ts:641-654`: every selectable user message from
     // the input is snapshotted under its own id. SDK checkpointing is opt-in
     // through `file_history_enabled()` and only runs for persisted sessions.
@@ -1860,17 +1853,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                             "Failed to record assistant delta: {error}"
                         ));
                     }
-                }
-                QueryEvent::ToolContextUpdate(next) => {
-                    context = next.as_ref().clone();
-                    // The query's context can hold what one of its tools
-                    // changed for the rest of that query: a wrapped
-                    // `getAppState` (allowed tools, an effort) and a model
-                    // (`SkillTool.ts:775-838`). What the engine reads between
-                    // asks (`get_context_usage`, `print.ts:2961-2975`:
-                    // `getMainLoopModel()`, `getAppState()`) is its own.
-                    context.app_store = engine_app_store.clone();
-                    context.main_loop_model = engine_main_loop_model.clone();
                 }
                 // `:771-783`: a tool's progress message joins the history,
                 // recorded inline (the writer drops progress), and goes out

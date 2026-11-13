@@ -378,9 +378,6 @@ pub enum QueryEvent {
     /// Maps to CC `query.ts` yielding a pending `ToolUseSummaryMessage` from
     /// the previous completed tool batch after the next model stream resolves.
     ToolUseSummary(crate::types::message::ToolUseSummaryMessage),
-    /// Full out-of-band tool context for non-interactive multi-turn owners
-    /// (cwd/read cache/structured output). Interactive REPL may ignore it.
-    ToolContextUpdate(std::sync::Arc<crate::tool::ToolUseContext>),
     /// Validated `StructuredOutput` payload for print/SDK result projection.
     StructuredOutput(serde_json::Value),
     Terminal(transitions::Terminal),
@@ -833,18 +830,6 @@ where
             }
             model_messages.push(attachment.model_message);
         }
-        // CC mutates one shared ToolUseContext in place. The Rust actor always
-        // publishes its current context after this phase so no Read field is
-        // diffed or reconstructed merely to decide whether to carry identity.
-        if event_tx
-            .send(QueryEvent::ToolContextUpdate(std::sync::Arc::new(
-                params.tool_use_context.clone(),
-            )))
-            .await
-            .is_err()
-        {
-            return Ok(transitions::Terminal::new("aborted_streaming"));
-        }
     }
     let mut budget_tracker = token_budget::create_budget_tracker();
     let mut turn_output_tokens = 0i64;
@@ -1112,7 +1097,7 @@ where
             let pre_autocompact_final_context_tokens = params.task_budget.as_ref().map(|_| {
                 crate::utils::tokens::final_context_tokens_from_last_response(&messages_for_query)
             });
-            let mut autocompact_result = deps
+            let autocompact_result = deps
                 .autocompact(
                     messages_for_query,
                     &autocompact_context,
@@ -1122,22 +1107,10 @@ where
                     snip_tokens_freed,
                 )
                 .await;
-            if autocompact_result.rebuilt_read_file_state.take().is_some() {
-                // `compactConversation` cleared and rebuilt this authoritative
-                // handle in place. The result Vec is an actor/durable snapshot,
-                // never completion authority for cache or trigger replay.
-                params.tool_use_context.loaded_nested_memory_paths.clear();
-                let updated_context = params.tool_use_context.clone();
-                if event_tx
-                    .send(QueryEvent::ToolContextUpdate(std::sync::Arc::new(
-                        updated_context,
-                    )))
-                    .await
-                    .is_err()
-                {
-                    return Ok(transitions::Terminal::new("aborted_streaming"));
-                }
-            }
+            // `compactConversation` cleared and refilled the read cache and
+            // cleared the nested memory paths in place (`compact.ts:518-522`):
+            // the compact context shares both with this query's, and so does
+            // the host that handed them in.
             let autocompact_compacted = autocompact_result.compacted;
             let autocompact_consecutive_failures = autocompact_result.consecutive_failures;
             messages_for_query = autocompact_result.messages;
@@ -3180,8 +3153,6 @@ where
             }
         }
 
-        params.tool_use_context.loaded_nested_memory_paths =
-            tool_use_context.loaded_nested_memory_paths.clone();
         params.tool_use_context.nested_memory_attachment_triggers =
             tool_use_context.nested_memory_attachment_triggers.clone();
         params.tool_use_context.dynamic_skill_dir_triggers =
@@ -3244,18 +3215,8 @@ where
         // Maps to CC query.ts `shouldPreventContinuation`: the canonical
         // hook_stopped_continuation attachment is emitted after the primary
         // tool result, then the query terminates before post-tool attachments
-        // or another API request. Publish mutable Read context first so a
-        // stopped continuation cannot lose successful tool side effects.
+        // or another API request.
         if should_prevent_continuation {
-            if event_tx
-                .send(QueryEvent::ToolContextUpdate(std::sync::Arc::new(
-                    tool_use_context.clone(),
-                )))
-                .await
-                .is_err()
-            {
-                return Ok(transitions::Terminal::new("aborted_tools"));
-            }
             return Ok(transitions::Terminal::new("hook_stopped"));
         }
 
@@ -3328,11 +3289,10 @@ where
 
         // Attachment producers mutate the same live context in CC: nested
         // memory consumes triggers while adding loaded paths/read state, and
-        // dynamic-skill collection drains its trigger set. Persist those
-        // mutations before the next model turn instead of restoring the
-        // pre-attachment snapshot.
-        params.tool_use_context.loaded_nested_memory_paths =
-            tool_use_context.loaded_nested_memory_paths.clone();
+        // dynamic-skill collection drains its trigger set. The read cache and
+        // the loaded paths are shared handles; carry the trigger Sets' handles
+        // into the next model turn instead of restoring the pre-attachment
+        // snapshot.
         params.tool_use_context.nested_memory_attachment_triggers =
             tool_use_context.nested_memory_attachment_triggers.clone();
         params.tool_use_context.dynamic_skill_dir_triggers =
@@ -3346,15 +3306,6 @@ where
         if let Some(refreshed_tools) = tool_use_context.refresh_tools.refresh() {
             params.tool_use_context.tools = refreshed_tools.clone();
             tool_use_context.tools = refreshed_tools;
-        }
-        if event_tx
-            .send(QueryEvent::ToolContextUpdate(std::sync::Arc::new(
-                tool_use_context.clone(),
-            )))
-            .await
-            .is_err()
-        {
-            return Ok(transitions::Terminal::new("aborted_tools"));
         }
 
         let next_turn_count = turn_count.saturating_add(1);
@@ -4077,11 +4028,6 @@ async fn emit_structured_output_update(
     event_tx: &QueryEventSender,
     context: &crate::tool::ToolUseContext,
 ) -> Result<(), async_channel::SendError<()>> {
-    event_tx
-        .send(QueryEvent::ToolContextUpdate(std::sync::Arc::new(
-            context.clone(),
-        )))
-        .await?;
     if let Some(output) = context.structured_output.clone() {
         event_tx.send(QueryEvent::StructuredOutput(output)).await?;
     }
@@ -6166,7 +6112,6 @@ mod tests {
                         )],
                         compacted: true,
                         consecutive_failures: Some(0),
-                        rebuilt_read_file_state: None,
                     }
                 })
             }
@@ -6622,7 +6567,6 @@ mod tests {
                         messages: messages_for_query,
                         compacted: false,
                         consecutive_failures: None,
-                        rebuilt_read_file_state: None,
                     }
                 })
             }
@@ -10692,14 +10636,10 @@ mod tests {
             {
                 // Reproduce the real contract: `compact_conversation` clears and
                 // rebuilds the read-file state THROUGH THE SHARED HANDLE
-                // (`compact.rs:653-665` clones the context, and
+                // (`compact.rs` clones the context, and
                 // `ToolUseContext::read_file_state` is a
                 // `SharedFileStateCache(Arc<Mutex<..>>)`, so the clone is the
-                // same cache). The `rebuilt_read_file_state` this returns is the
-                // durable snapshot, not the transport — `query.rs:1042` only
-                // uses it as a "did it rebuild?" signal. A mock that filled the
-                // Vec without touching the handle was testing a contract the
-                // production path does not have.
+                // same cache, the one the host handed in).
                 tool_use_context.read_file_state.set_entry(
                     crate::utils::query_helpers::ReadFileStateEntry {
                         path: "/tmp/post-compact.rs".to_string(),
@@ -10741,17 +10681,6 @@ mod tests {
                         messages: post_compact_messages,
                         compacted: true,
                         consecutive_failures: None,
-                        rebuilt_read_file_state: Some(vec![
-                            crate::utils::query_helpers::ReadFileStateEntry {
-                                path: "/tmp/post-compact.rs".to_string(),
-                                content: Some("fresh".to_string()),
-                                timestamp_ms: Some(1),
-                                offset: Some(serde_json::json!(1)),
-                                limit: None,
-                                is_partial_view: false,
-                                source: crate::utils::query_helpers::ReadFileStateSource::Read,
-                            },
-                        ]),
                     }
                 })
             }
@@ -10786,6 +10715,10 @@ mod tests {
         }
 
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // The host's cache: compaction rebuilds it in place, through the
+        // compact context that shares it.
+        let host_context = crate::tool::ToolUseContext::default();
+        let host_read_file_state = host_context.read_file_state.clone();
         let params = QueryParams {
             turn_id: "turn-compact-flow".to_string(),
             input: "hello".to_string(),
@@ -10798,7 +10731,7 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default(),
+            tool_use_context: host_context,
         };
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
@@ -10842,7 +10775,6 @@ mod tests {
 
         let mut compacted_model_texts = Vec::new();
         let mut saw_compact_boundary_message = false;
-        let mut rebuilt_read_state = None;
         while let Ok(event) = event_rx.try_recv() {
             match event {
                 // CC query.ts:528-535: the post-compact flood arrives as whole
@@ -10859,16 +10791,6 @@ mod tests {
                 {
                     saw_compact_boundary_message = true;
                 }
-                QueryEvent::ToolContextUpdate(context) => {
-                    if context
-                        .read_file_state
-                        .snapshot()
-                        .into_iter()
-                        .any(|entry| entry.path == "/tmp/post-compact.rs")
-                    {
-                        rebuilt_read_state = Some(context.read_file_state.snapshot());
-                    }
-                }
                 _ => {}
             }
         }
@@ -10881,8 +10803,12 @@ mod tests {
             saw_compact_boundary_message,
             "the compact boundary must arrive as a whole Message (CC query.ts:528-535)"
         );
+        let rebuilt_read_state = host_read_file_state.snapshot();
         assert_eq!(
-            rebuilt_read_state.unwrap()[0].content.as_deref(),
+            rebuilt_read_state
+                .iter()
+                .find(|entry| entry.path == "/tmp/post-compact.rs")
+                .and_then(|entry| entry.content.as_deref()),
             Some("fresh")
         );
     }
@@ -11055,7 +10981,6 @@ mod tests {
                         messages: messages_for_query,
                         compacted: call_index == 0,
                         consecutive_failures: (call_index == 0).then_some(0),
-                        rebuilt_read_file_state: None,
                     }
                 })
             }
@@ -13778,36 +13703,25 @@ mod tests {
                                     }
                                 }
                             }
-                            Ok(QueryEvent::ToolContextUpdate(context)) => {
-                                observed.push(format!(
-                                    "context user_modified={:?}",
-                                    context.user_modified
-                                ));
-                            }
                             Ok(_) => {}
                             Err(_) => panic!("query event channel closed before terminal"),
                         }
                     }
                 };
                 while let Ok(event) = event_rx.try_recv() {
-                    match event {
-                        QueryEvent::Row(message) => {
-                            if let Some(output) = row_user_tool_result(&message)
-                                .and_then(|result| result.tool_use_result.as_ref())
-                                .and_then(crate::tools::file_edit_tool::ui::parse_output)
-                            {
-                                observed.push(format!(
-                                    "raw user_modified={:?} new_string={:?}",
-                                    output.user_modified, output.new_string
-                                ));
-                                if output.user_modified && output.new_string == "user-new" {
-                                    saw_user_modified = true;
-                                }
+                    if let QueryEvent::Row(message) = event {
+                        if let Some(output) = row_user_tool_result(&message)
+                            .and_then(|result| result.tool_use_result.as_ref())
+                            .and_then(crate::tools::file_edit_tool::ui::parse_output)
+                        {
+                            observed.push(format!(
+                                "raw user_modified={:?} new_string={:?}",
+                                output.user_modified, output.new_string
+                            ));
+                            if output.user_modified && output.new_string == "user-new" {
+                                saw_user_modified = true;
                             }
                         }
-                        QueryEvent::ToolContextUpdate(context) => observed
-                            .push(format!("context user_modified={:?}", context.user_modified)),
-                        _ => {}
                     }
                 }
                 (terminal, saw_user_modified, observed)
@@ -15519,13 +15433,11 @@ mod tests {
         }
     }
 
-    /// What a scripted run saw: the terminal, how many permission prompts
-    /// were raised, and the permission mode on every context the loop
-    /// published.
+    /// What a scripted run saw: the terminal and how many permission prompts
+    /// were raised.
     struct ScriptedRun {
         terminal: transitions::Terminal,
         prompts: usize,
-        published_modes: Vec<crate::types::permissions::PermissionMode>,
     }
 
     /// Run the actor, answering every permission prompt with `answer`.
@@ -15545,27 +15457,17 @@ mod tests {
             .block_on(async {
                 let actor = run_query_actor(params, deps, event_tx, command_rx);
                 tokio::pin!(actor);
-                let mut published_modes = Vec::new();
-                let mut observe = |event: QueryEvent| {
-                    if let QueryEvent::ToolContextUpdate(context) = event {
-                        published_modes.push(context.get_app_state().tool_permission_context.mode);
-                    }
-                };
                 let terminal = loop {
                     tokio::select! {
                         terminal = &mut actor => break terminal,
                         event = event_rx.recv() => {
-                            observe(event.expect("query event channel closed before terminal"));
+                            event.expect("query event channel closed before terminal");
                         }
                     }
                 };
-                while let Ok(event) = event_rx.try_recv() {
-                    observe(event);
-                }
                 ScriptedRun {
                     terminal,
                     prompts: prompts.load(std::sync::atomic::Ordering::SeqCst),
-                    published_modes,
                 }
             })
     }
@@ -15622,14 +15524,13 @@ mod tests {
         );
 
         assert_eq!(run.terminal.reason, "completed");
-        // The agent's own loop ran on the overlay throughout.
-        assert!(!run.published_modes.is_empty());
+        // The agent's tool ran on the overlay.
+        let seen = crate::services::tools::tool_execution::cwd_probe_rows("agent-overlay");
+        assert!(!seen.is_empty());
         assert!(
-            run.published_modes
-                .iter()
-                .all(|mode| *mode == PermissionMode::DontAsk),
-            "{:?}",
-            run.published_modes
+            seen.iter()
+                .all(|row| row.permission_mode == PermissionMode::DontAsk),
+            "{seen:?}"
         );
         assert_eq!(
             store.tool_permission_context(),
@@ -16113,11 +16014,6 @@ mod tests {
             )),
             "events: {events:#?}"
         );
-        assert!(events.iter().any(|event| matches!(
-            event,
-            QueryEvent::ToolContextUpdate(context)
-                if context.structured_output == Some(serde_json::json!({"answer": "ok"}))
-        )));
     }
 
     #[test]

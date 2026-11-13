@@ -150,7 +150,7 @@ pub fn create_subagent_context(
         .nested_memory_attachment_triggers
         .as_ref()
         .map(|_| crate::tool::SharedOrderedTriggerSet::fresh());
-    child.loaded_nested_memory_paths.clear();
+    child.loaded_nested_memory_paths = crate::tool::SharedOrderedTriggerSet::fresh();
     child.dynamic_skill_dir_triggers = parent
         .dynamic_skill_dir_triggers
         .as_ref()
@@ -1023,7 +1023,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .add("nested".into());
-        parent.loaded_nested_memory_paths.insert("loaded".into());
+        parent.loaded_nested_memory_paths.add("loaded".into());
         parent
             .dynamic_skill_dir_triggers
             .as_ref()
@@ -1090,6 +1090,8 @@ mod tests {
                 .is_empty()
         );
         assert!(child.loaded_nested_memory_paths.is_empty());
+        // A Set of the child's own: the parent's is left as it was.
+        assert!(parent.loaded_nested_memory_paths.contains("loaded"));
         assert!(
             child
                 .dynamic_skill_dir_triggers
