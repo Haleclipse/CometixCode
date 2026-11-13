@@ -310,8 +310,7 @@ pub struct RequiredCanUseToolResult {
 /// REPL's, print's, a teammate's or a fork's, each answering its own `ask` —
 /// or, when none is set, the sync permission path
 /// (`can_use_tool_or_queue_permission_for_params_with_store`), whose `ask` is
-/// the refusal: print's bare `hasPermissionsToUseTool` (`print.ts:4276-4293`)
-/// for the contexts that reach a query with none set.
+/// the refusal.
 ///
 /// `hook_supplied_updated_input` is CC's
 /// `hookPermissionResult.updatedInput !== undefined` on the hook ALLOW decision
@@ -319,11 +318,11 @@ pub struct RequiredCanUseToolResult {
 /// interactive tool IS the user interaction (`interactionSatisfied`), so the
 /// duplicate `canUseTool` re-prompt is skipped and only deny/ask rules re-check.
 ///
-/// The denials CC's engine records around `canUseTool` (`QueryEngine.ts:243-270`)
-/// are recorded here when `canUseTool` does not allow. Hook decisions are not
-/// recorded, because CC's `resolveHookPermissionDecision` never calls
-/// `canUseTool` for them: a hook deny, a hook allow with no rule in the way,
-/// and a hook allow that a deny rule overrides.
+/// The denials CC's engine records around `canUseTool` (`QueryEngine.ts:243-271`)
+/// are recorded by the engine's wrapper (`query_engine.rs#wrapped_can_use_tool`).
+/// Hook decisions are not recorded, because CC's `resolveHookPermissionDecision`
+/// never calls `canUseTool` for them: a hook deny, a hook allow with no rule in
+/// the way, and a hook allow that a deny rule overrides.
 pub async fn apply_required_can_use_tool_after_hooks(
     mut request: PermissionRequest,
     context: &ToolUseContext,
@@ -429,7 +428,7 @@ pub async fn apply_required_can_use_tool_after_hooks(
         )
         .into_decision()?
     };
-    Ok(resolved_by_can_use_tool(request, decision, context))
+    Ok(resolved_by_can_use_tool(request, decision))
 }
 
 /// A decision's `contentBlocks` (`toolExecution.ts:1040-1046`, `:1431-1438`)
@@ -465,7 +464,6 @@ fn resolved_without_can_use_tool(
 fn resolved_by_can_use_tool(
     mut request: PermissionRequest,
     decision: PermissionDecision,
-    context: &ToolUseContext,
 ) -> RequiredCanUseToolResult {
     request.permission_result = Some(decision.clone());
     let response = match decision {
@@ -525,10 +523,6 @@ fn resolved_by_can_use_tool(
         }
     };
     pin_user_approved_edit_destination(&mut request);
-    // `QueryEngine.ts:261-268`: `result.behavior !== 'allow'`.
-    if response.choice == PermissionPromptChoice::Deny {
-        context.permission_denials.push(&request);
-    }
     RequiredCanUseToolResult { request, response }
 }
 
@@ -9284,7 +9278,7 @@ mod tests {
         assert_eq!(denied.response.choice, PermissionPromptChoice::Deny);
     }
 
-    /// CC's engine records what `canUseTool` returns (`QueryEngine.ts:243-270`),
+    /// CC's engine records what `canUseTool` returns (`QueryEngine.ts:243-271`),
     /// and `resolveHookPermissionDecision` (`toolHooks.ts:332-433`) does not
     /// call `canUseTool` for a hook deny, or for a hook allow that a deny rule
     /// overrides. Neither is recorded. Without a hook, the same deny rule is
@@ -9307,13 +9301,23 @@ mod tests {
                 PermissionMode::Default,
             )
         };
+        // The engine's wrapper around print's bare `canUseTool`
+        // (`print.ts:4276-4293`), which it runs when given none.
+        let print_can_use_tool = |denials: &crate::query_engine::PermissionDenials| {
+            crate::query_engine::wrapped_can_use_tool(
+                crate::tool::CanUseToolCallback::default(),
+                denials.clone(),
+            )
+        };
+        let asking_denials = crate::query_engine::PermissionDenials::default();
         let mut asking = ToolUseContext::default();
         asking.tools = vec![crate::tools::bash_tool::bash_tool_schema()];
-        asking.permission_denials = crate::tool::PermissionDenials::new();
+        asking.can_use_tool = print_can_use_tool(&asking_denials);
         // A context of its own: a clone would share `asking`'s state.
+        let denying_denials = crate::query_engine::PermissionDenials::default();
         let mut denying = ToolUseContext::default();
         denying.tools = asking.tools.clone();
-        denying.permission_denials = crate::tool::PermissionDenials::new();
+        denying.can_use_tool = print_can_use_tool(&denying_denials);
         denying
             .tool_permission_context_mut()
             .always_deny_rules
@@ -9321,13 +9325,28 @@ mod tests {
                 crate::types::permissions::PermissionRuleSource::Session,
                 vec![PermissionRuleValue::new("Bash", Some("cargo build".to_string()))],
             );
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: Vec::new(),
+            model: None,
+            stop_reason: Some(crate::types::message::StopReason::ToolUse),
+            usage: None,
+        };
         let resolve = |context: &ToolUseContext, hook_choice| {
             let context = context.clone();
             let request = make_request();
+            let assistant = assistant.clone();
             async move {
-                apply_required_can_use_tool_after_hooks(request, &context, None, hook_choice, false)
-                    .await
-                    .expect("permission check should not abort")
+                apply_required_can_use_tool_after_hooks(
+                    request,
+                    &context,
+                    Some(&assistant),
+                    hook_choice,
+                    false,
+                )
+                .await
+                .expect("permission check should not abort")
             }
         };
 
@@ -9335,12 +9354,12 @@ mod tests {
         let overridden = resolve(&denying, Some(PermissionPromptChoice::AllowOnce)).await;
         assert_eq!(hook_denied.response.choice, PermissionPromptChoice::Deny);
         assert_eq!(overridden.response.choice, PermissionPromptChoice::Deny);
-        assert_eq!(denying.permission_denials.snapshot(), Vec::<serde_json::Value>::new());
+        assert_eq!(denying_denials.snapshot(), Vec::<serde_json::Value>::new());
 
         let rule_denied = resolve(&denying, None).await;
         assert_eq!(rule_denied.response.choice, PermissionPromptChoice::Deny);
         assert_eq!(
-            denying.permission_denials.snapshot(),
+            denying_denials.snapshot(),
             [serde_json::json!({
                 "tool_name": "Bash",
                 "tool_use_id": "toolu-denial-record",
@@ -9350,7 +9369,7 @@ mod tests {
 
         let asked = resolve(&asking, None).await;
         assert_eq!(asked.response.choice, PermissionPromptChoice::Deny);
-        assert_eq!(asking.permission_denials.snapshot().len(), 1);
+        assert_eq!(asking_denials.snapshot().len(), 1);
     }
 
     #[tokio::test]

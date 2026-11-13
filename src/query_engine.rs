@@ -142,8 +142,8 @@ pub(crate) struct QueryEngineConfig {
     pub(crate) mcp_state: Option<crate::state::app_state_store::McpState>,
     pub(crate) output_sink: Option<QueryEngineOutputSink>,
     /// Maps to: CC `QueryEngineConfig.canUseTool` (`QueryEngine.ts:136`),
-    /// print's `getCanUseToolFn(...)` (`print.ts:4267-4330`). Unset is its
-    /// bare `hasPermissionsToUseTool`.
+    /// print's `getCanUseToolFn(...)` (`print.ts:4267-4334`). Unset runs its
+    /// bare form (`wrapped_can_use_tool`).
     pub(crate) can_use_tool: crate::tool::CanUseToolCallback,
     /// Maps to: CC `QueryEngineConfig.handleElicitation` (QueryEngine.ts:153)
     /// — the print/SDK elicitation forwarding leg carried onto the tool-use
@@ -866,7 +866,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     let started = std::time::Instant::now();
     // CC's engine fields (`QueryEngine.ts:188-189`), fresh for every ask since
     // print builds a new engine per ask (`:1249`).
-    let permission_denials = crate::tool::PermissionDenials::new();
+    let permission_denials = PermissionDenials::default();
     let mut total_usage = crate::services::api::logging::EMPTY_USAGE;
     let deps = crate::query::deps::ProductionDeps;
     let settings = crate::utils::settings::get_settings_with_errors();
@@ -1060,13 +1060,11 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         }
         None => crate::tool::SetSdkStatus::default(),
     };
-    // `QueryEngine.ts:680`: this ask's query runs on the wrapped `canUseTool`,
-    // and so does every subagent it starts.
-    context.permission_denials = permission_denials.clone();
-    // Print's `canUseTool` (`print.ts:4267-4330`); a subagent runs on its
-    // parent's (`runAgent.ts:753`), so its ask goes the same way under its own
-    // `agent_id` and abort signal (`structuredIO.ts:601`).
-    context.can_use_tool = can_use_tool;
+    // `QueryEngine.ts:680`: this ask's query runs on print's `canUseTool`
+    // (`print.ts:4267-4334`) wrapped to record denials, and so does every
+    // subagent it starts (`runAgent.ts:753`), whose ask goes the same way
+    // under its own `agent_id` and abort signal (`structuredIO.ts:601`).
+    context.can_use_tool = wrapped_can_use_tool(can_use_tool, permission_denials.clone());
     // `--max-budget-usd` is `Number(value)` (`main.tsx:1450-1460`).
     context.max_budget_usd = config
         .max_budget_usd
@@ -2481,6 +2479,119 @@ fn structured_output_retries_error(max_retries: f64) -> String {
     )
 }
 
+/// CC `QueryEngine.permissionDenials` (`QueryEngine.ts:188`, `:204`): the
+/// denials one ask's `canUseTool` returned, reported on every result. Clones
+/// share the list.
+#[derive(Clone, Default)]
+pub(crate) struct PermissionDenials(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+
+impl PermissionDenials {
+    /// `QueryEngine.ts:263-267`: `{ tool_name: sdkCompatToolName(tool.name),
+    /// tool_use_id, tool_input: input }`.
+    fn push(&self, tool_name: &str, tool_use_id: &str, input: &serde_json::Value) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(serde_json::json!({
+                "tool_name": crate::utils::messages::system_init::sdk_compat_tool_name(tool_name),
+                "tool_use_id": tool_use_id,
+                "tool_input": input,
+            }));
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<serde_json::Value> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// CC `wrappedCanUseTool` (`QueryEngine.ts:243-271`): the ask's query, and
+/// every subagent running on its `canUseTool`, records each result other than
+/// `allow`.
+///
+/// An ask the interrupt ends is a deny in CC: the parent abort rejects the
+/// pending SDK request and the `catch` settles `canUseTool` with it
+/// (`structuredIO.ts:570-573`, `:639-649`). An interrupted auto-mode
+/// classifier comes back unavailable (`yoloClassifier.ts:942-947`,
+/// `:1261-1266`), which with `tengu_iron_gate_closed` on — its default, and
+/// frozen on here — is a deny too (`permissions.ts:845-867`). Here the query
+/// stops awaiting and drops the call instead, so a call dropped after it
+/// started records that deny. A rejection — the `AbortError`
+/// `hasPermissionsToUseTool` throws for a turn already aborted
+/// (`permissions.ts:1163-1165`) or rethrows from a check it interrupted
+/// (`:651-653`, `:1122-1124`, `:1219-1221`) — records nothing, in CC and
+/// here.
+///
+/// CC's engine is always given a `canUseTool`. An engine built without one
+/// runs print's bare form (`print.ts:4276-4293`).
+pub(crate) fn wrapped_can_use_tool(
+    can_use_tool: crate::tool::CanUseToolCallback,
+    permission_denials: PermissionDenials,
+) -> crate::tool::CanUseToolCallback {
+    struct Pending<'a> {
+        permission_denials: &'a PermissionDenials,
+        tool_name: &'a str,
+        tool_use_id: &'a str,
+        input: &'a serde_json::Value,
+        settled: bool,
+    }
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if !self.settled && !std::thread::panicking() {
+                self.permission_denials
+                    .push(self.tool_name, self.tool_use_id, self.input);
+            }
+        }
+    }
+    crate::tool::CanUseToolCallback::new_async_fallible(
+        move |tool, input, context, assistant_message, tool_use_id, force_decision| {
+            let can_use_tool = can_use_tool.clone();
+            let permission_denials = permission_denials.clone();
+            Box::pin(async move {
+                let mut pending = Pending {
+                    permission_denials: &permission_denials,
+                    tool_name: &tool.name,
+                    tool_use_id,
+                    input,
+                    settled: false,
+                };
+                let result = if can_use_tool.is_some() {
+                    can_use_tool
+                        .decide_async(
+                            tool,
+                            input,
+                            context,
+                            assistant_message,
+                            tool_use_id,
+                            force_decision,
+                        )
+                        .await
+                        .map(|decision| decision.expect("an installed canUseTool decides"))
+                } else {
+                    crate::hooks::use_can_use_tool::has_permissions_or_forced(
+                        tool,
+                        input,
+                        context,
+                        assistant_message,
+                        tool_use_id,
+                        force_decision,
+                    )
+                    .await
+                    .into_decision()
+                };
+                pending.settled = true;
+                let decision = result?;
+                if !matches!(decision, crate::types::permissions::PermissionDecision::Allow { .. }) {
+                    permission_denials.push(&tool.name, tool_use_id, input);
+                }
+                Ok(decision)
+            })
+        },
+    )
+}
+
 /// What every result the QueryEngine yields carries besides its subtype and
 /// outcome (`QueryEngine.ts:618-638`, `:851-871`, `:981-1001`, `:1024-1046`,
 /// `:1083-1117`, `:1135-1155`).
@@ -2489,7 +2600,7 @@ struct ResultFrame<'a> {
     num_turns: i64,
     stop_reason: Option<&'a str>,
     usage: &'a crate::services::api::logging::NonNullableUsage,
-    permission_denials: &'a crate::tool::PermissionDenials,
+    permission_denials: &'a PermissionDenials,
     /// `getFastModeState`'s arguments; the state is read as the result is
     /// built.
     fast_mode: (&'a str, bool),
@@ -2790,6 +2901,107 @@ pub(crate) fn headless_commands_for_tests() -> Arc<Vec<crate::commands::Command>
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
+
+    /// CC `wrappedCanUseTool` (`QueryEngine.ts:243-271`): each result other
+    /// than `allow` is recorded under the tool's SDK name (`sdkCompatToolName`,
+    /// Agent → Task), and a subagent's context, cloned from the ask's, records
+    /// into the same list. A call the interrupt drops after it started records
+    /// the deny CC's `catch` returns (`structuredIO.ts:639-649`); a rejection
+    /// and a call never started record nothing.
+    #[tokio::test]
+    async fn wrapped_can_use_tool_records_every_result_but_allow() {
+        use crate::types::permissions::{PermissionDecision, PermissionDecisionReason};
+        let inner = crate::tool::CanUseToolCallback::new_async_fallible(
+            |_tool, input, _context, _assistant_message, _tool_use_id, _force_decision| {
+                Box::pin(async move {
+                    match input["outcome"].as_str() {
+                        Some("allow") => Ok(PermissionDecision::Allow {
+                            updated_input: None,
+                            user_modified: None,
+                            decision_reason: None,
+                            tool_use_id: None,
+                            accept_feedback: None,
+                            content_blocks: Vec::new(),
+                        }),
+                        Some("deny") => Ok(PermissionDecision::Deny {
+                            message: "denied".to_string(),
+                            decision_reason: PermissionDecisionReason::Other {
+                                reason: "denied".to_string(),
+                            },
+                            tool_use_id: None,
+                        }),
+                        Some("reject") => Err(crate::utils::errors::AbortError::new("aborted")),
+                        _ => futures::future::pending().await,
+                    }
+                })
+            },
+        );
+        let denials = PermissionDenials::default();
+        let mut context = crate::tool::ToolUseContext::default();
+        context.can_use_tool = wrapped_can_use_tool(inner, denials.clone());
+        let child = context.clone();
+        let agent = crate::tools::agent_tool::agent_tool_schema();
+        let bash = crate::tools::bash_tool::bash_tool_schema();
+        let assistant = crate::types::message::AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: Vec::new(),
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+        let input = |outcome: &str| serde_json::json!({"outcome": outcome});
+        let decide = |context: &crate::tool::ToolUseContext,
+                      tool: &crate::types::tools::Tool,
+                      outcome: &str,
+                      id: &str| {
+            let context = context.clone();
+            let tool = tool.clone();
+            let input = input(outcome);
+            let assistant = assistant.clone();
+            let id = id.to_string();
+            async move {
+                context
+                    .can_use_tool
+                    .decide_async(&tool, &input, &context, &assistant, &id, None)
+                    .await
+                    .map(|decision| {
+                        decision.map(|decision| {
+                            crate::types::permissions::PermissionResult::from(decision).behavior()
+                        })
+                    })
+            }
+        };
+
+        assert_eq!(decide(&context, &bash, "allow", "toolu_allow").await, Ok(Some("allow")));
+        assert_eq!(decide(&context, &agent, "deny", "toolu_agent").await, Ok(Some("deny")));
+        assert_eq!(decide(&child, &bash, "deny", "toolu_child").await, Ok(Some("deny")));
+        assert!(decide(&context, &bash, "reject", "toolu_reject").await.is_err());
+        // Never polled: nothing started, nothing recorded.
+        drop(decide(&context, &bash, "pending", "toolu_unstarted"));
+        // Started, then dropped by the interrupt.
+        {
+            let interrupted = decide(&context, &bash, "pending", "toolu_interrupted");
+            tokio::pin!(interrupted);
+            assert!(futures::poll!(interrupted.as_mut()).is_pending());
+        }
+
+        let entry = |tool_name: &str, tool_use_id: &str, outcome: &str| {
+            serde_json::json!({
+                "tool_name": tool_name,
+                "tool_use_id": tool_use_id,
+                "tool_input": input(outcome),
+            })
+        };
+        assert_eq!(
+            denials.snapshot(),
+            [
+                entry("Task", "toolu_agent", "deny"),
+                entry("Bash", "toolu_child", "deny"),
+                entry("Bash", "toolu_interrupted", "pending"),
+            ]
+        );
+    }
 
     fn mcp_tool(server: &str, name: &str) -> crate::types::tools::Tool {
         crate::types::tools::Tool {

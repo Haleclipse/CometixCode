@@ -1300,10 +1300,6 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         .content_replacement_state
         .as_ref()
         .map(|_| crate::utils::tool_result_storage::ContentReplacementState::new());
-    // The teammate runs on its own `canUseTool` (`:1179-1192`), not on the
-    // engine's wrapped one, so its denials are not the ask's
-    // (`QueryEngine.ts:243-270`).
-    tool_use_context.permission_denials = crate::tool::PermissionDenials::default();
 
     let _ = try_claim_next_task(&identity.parent_session_id, &identity.agent_name);
 

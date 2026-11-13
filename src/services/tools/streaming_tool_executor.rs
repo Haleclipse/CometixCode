@@ -728,9 +728,9 @@ async fn execute_tool_worker(
     );
     // An ask the asker stops waiting on ends with the query's interrupt, the
     // way the serial path drops it (`query.rs#wait_for_permission_decision`):
-    // the REPL row is withdrawn, the SDK request cancelled. A resolution
-    // already in wins.
-    let asked_request = request.clone();
+    // the REPL row is withdrawn, the SDK request cancelled, and the engine's
+    // wrapper records the deny CC's `catch` would have returned
+    // (`query_engine.rs#wrapped_can_use_tool`). A resolution already in wins.
     let mut interrupted = query_abort.signal();
     let required = tokio::select! {
         biased;
@@ -742,11 +742,8 @@ async fn execute_tool_worker(
             pre_tool_prepare.hook_supplied_updated_input,
         ) => required,
         _ = interrupted.aborted() => {
-            // CC `structuredIO.ts:639-649`: the interrupt settles the pending
-            // ask as a deny the engine records (`QueryEngine.ts:261-268`). The
-            // query's abort branch pairs the tool use with its interrupted
-            // result.
-            context.permission_denials.push(&asked_request);
+            // The query's abort branch pairs the tool use with its
+            // interrupted result.
             let modifier = ToolContextModifier::mark_complete(id.clone());
             context_modifiers.push(modifier);
             return ToolCompletion {
@@ -1970,7 +1967,7 @@ pub(crate) mod streaming_hook_decision_tests {
         let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
         let fixture = PermissionRequestFixture::new("1");
         fixture.install_hooks(true);
-        let mut context = fixture.context();
+        let context = fixture.context();
         context
             .tool_permission_context_mut()
             .await_automated_checks_before_dialog = true;

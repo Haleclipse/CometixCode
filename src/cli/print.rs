@@ -363,7 +363,15 @@ pub fn run(config: &CliConfig) -> i32 {
             output_sink: Some(QueryEngine::output_sink(move |message| {
                 write_output(&engine_output, message);
             })),
-            can_use_tool: crate::tool::CanUseToolCallback::default(),
+            // CC wraps text input in a one-line stream (`print.ts:5207-5220`)
+            // that `read()` has finished before the first ask
+            // (`structuredIO.ts:247-260`), so a `stdio` ask fails as it is
+            // sent (`:480-482`).
+            can_use_tool: {
+                let structured_io = SdkControlBridge::default();
+                structured_io.close_input();
+                get_can_use_tool_fn(config.permission_prompt_tool.as_deref(), &structured_io)
+            },
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model,
             commands,
@@ -1024,22 +1032,37 @@ async fn headless_launch_commands(
     Ok(std::sync::Arc::new(commands))
 }
 
-/// Maps to: CC `cli/print.ts:4267-4330` `getCanUseToolFn(permissionPromptToolName,
+/// Maps to: CC `cli/print.ts:4267-4334` `getCanUseToolFn(permissionPromptToolName,
 /// structuredIO, ...)` — print's `canUseTool`.
 ///
 /// `stdio` is `structuredIO.createCanUseTool` (`:4273-4275`). With no prompt
 /// tool it is the bare `forceDecision ?? hasPermissionsToUseTool`
-/// (`:4276-4293`), which an unset callback already is. The third form, an
-/// MCP tool named by `--permission-prompt-tool`
-/// (`createCanUseToolWithPermissionPrompt`, `:4294-4330`), is not ported and
-/// falls back to the bare form.
+/// (`:4276-4293`), whose `ask` the tool use reports as a refusal
+/// (`toolExecution.ts:995-1035`). The third form, an MCP tool named by
+/// `--permission-prompt-tool` (`createCanUseToolWithPermissionPrompt`,
+/// `:4294-4330`), is not ported; the launch refuses such a name.
 fn get_can_use_tool_fn(
     permission_prompt_tool: Option<&str>,
     structured_io: &SdkControlBridge,
 ) -> crate::tool::CanUseToolCallback {
     match permission_prompt_tool {
         Some("stdio") => crate::cli::structured_io::create_can_use_tool(structured_io.clone()),
-        _ => crate::tool::CanUseToolCallback::default(),
+        _ => crate::tool::CanUseToolCallback::new_async_fallible(
+            |tool, input, context, assistant_message, tool_use_id, force_decision| {
+                Box::pin(async move {
+                    crate::hooks::use_can_use_tool::has_permissions_or_forced(
+                        tool,
+                        input,
+                        context,
+                        assistant_message,
+                        tool_use_id,
+                        force_decision,
+                    )
+                    .await
+                    .into_decision()
+                })
+            },
+        ),
     }
 }
 
@@ -5751,6 +5774,63 @@ mod tests {
         assert!(!target.exists());
     }
 
+    /// CC `print.ts:5207-5220`: text input is a one-line stream that `read()`
+    /// has finished by the first ask, so with `--permission-prompt-tool stdio`
+    /// the ask fails as it is sent (`structuredIO.ts:480-482`). The `catch`
+    /// turns it into a deny (`:639-649`) whose message is the error
+    /// tool_result, the query goes on, and the engine records the denial.
+    #[test]
+    fn a_stdio_ask_after_text_input_fails_on_the_closed_stream_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("stdio-ask-after-text-input");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let write = asking_write(&fixture, "toolu_write");
+        let target = fixture.original.join("toolu_write.txt");
+        let structured_io = SdkControlBridge::default();
+        structured_io.close_input();
+
+        let call = write.clone();
+        let emitted = run_scripted_ask_with_resolver(
+            get_can_use_tool_fn(Some("stdio"), &structured_io),
+            move |request| {
+                if request.to_string().contains("tool_result") {
+                    ApiReply::Text("Done.".to_string())
+                } else {
+                    ApiReply::Blocks(vec![call.clone()])
+                }
+            },
+        );
+
+        let result = emitted.last().unwrap();
+        assert_eq!(
+            (&result["subtype"], &result["result"]),
+            (&serde_json::json!("success"), &serde_json::json!("Done.")),
+            "{emitted:#?}"
+        );
+        assert_eq!(
+            result["permission_denials"],
+            serde_json::json!([{
+                "tool_name": "Write",
+                "tool_use_id": "toolu_write",
+                "tool_input": write["input"],
+            }]),
+            "{result:#}"
+        );
+        let tool_results = emitted_tool_results(&emitted);
+        assert_eq!(tool_results.len(), 1, "{emitted:#?}");
+        assert_eq!(tool_results[0]["is_error"], true, "{tool_results:#?}");
+        assert_eq!(
+            tool_results[0]["content"],
+            "Tool permission request failed: Error: Stream closed",
+            "{tool_results:#?}"
+        );
+        assert!(!target.exists());
+    }
+
     /// CC `toolHooks.ts:356-365`: a PreToolUse allow without `updatedInput`
     /// for a tool that needs the user (AskUserQuestion) goes back through
     /// `canUseTool`. With no prompt tool that is the bare
@@ -5859,8 +5939,8 @@ mod tests {
     }
 
     /// With `--permission-prompt-tool stdio` the main thread's ask goes to
-    /// the SDK, and a deny is recorded exactly once: the query records it, so
-    /// the engine that answers the ask must not record it as well.
+    /// the SDK, and a deny is recorded exactly once, by the engine's wrapper
+    /// around the `canUseTool` that answered it.
     #[test]
     fn a_main_thread_ask_denied_through_the_prompt_tool_is_recorded_once() {
         crate::utils::process_runtime::initialize_test_process_runtime();

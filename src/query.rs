@@ -2922,13 +2922,10 @@ where
                 )
                 .await;
                 let Some(required) = resolution else {
-                    // CC `structuredIO.ts:639-649`: the interrupt
-                    // rejects the pending SDK request, and the
-                    // catch settles `canUseTool` as a deny, which
-                    // the engine records (`QueryEngine.ts:261-268`).
-                    tool_use_context
-                        .permission_denials
-                        .push(&permission_request);
+                    // Dropping the pending `canUseTool` withdraws its
+                    // ask; under the engine its wrapper records the
+                    // deny CC's `catch` would have returned
+                    // (`query_engine.rs#wrapped_can_use_tool`).
                     // Same ruling as the streaming-abort branch
                     // above: interrupting a tool that is still
                     // waiting for its permission answer fires no
@@ -11576,9 +11573,9 @@ mod tests {
     }
 
     /// CC's engine records what the prompt leg of `canUseTool` answers
-    /// (`QueryEngine.ts:261-268`). The actor records a denied answer once,
-    /// whether the tool runs after the stream or on the streaming executor,
-    /// and an allowed one not at all.
+    /// (`QueryEngine.ts:261-268`). Under the engine's wrapper a denied answer
+    /// is recorded once, whether the tool runs after the stream or on the
+    /// streaming executor, and an allowed one not at all.
     #[test]
     fn query_actor_records_a_denied_prompt_answer_once_on_both_tool_paths() {
         #[derive(Clone, Debug)]
@@ -11648,12 +11645,12 @@ mod tests {
                 let _streaming_gate =
                     crate::query::config::set_streaming_tool_execution_for_test(streaming);
                 let mut tool_use_context = crate::tool::ToolUseContext::default();
-                tool_use_context.permission_denials = crate::tool::PermissionDenials::new();
+                let denials = crate::query_engine::PermissionDenials::default();
                 let (sink, asks) = answering_can_use_tool(move |_| {
                     PermissionPromptResponse::new(choice).with_decision_message("answered")
                 });
-                tool_use_context.can_use_tool = sink;
-                let denials = tool_use_context.permission_denials.clone();
+                tool_use_context.can_use_tool =
+                    crate::query_engine::wrapped_can_use_tool(sink, denials.clone());
                 let params = QueryParams {
                     turn_id: "turn-denial-record".to_string(),
                     input: "write it".to_string(),
@@ -11759,10 +11756,10 @@ mod tests {
             "content": "x"
         });
         let mut tool_use_context = crate::tool::ToolUseContext::default();
-        tool_use_context.permission_denials = crate::tool::PermissionDenials::new();
-        let denials = tool_use_context.permission_denials.clone();
+        let denials = crate::query_engine::PermissionDenials::default();
         let (sink, asks) = ask_channel_can_use_tool();
-        tool_use_context.can_use_tool = sink;
+        tool_use_context.can_use_tool =
+            crate::query_engine::wrapped_can_use_tool(sink, denials.clone());
         let params = QueryParams {
             turn_id: "turn-denial-interrupt".to_string(),
             input: "write it".to_string(),
@@ -11816,6 +11813,124 @@ mod tests {
             [serde_json::json!({
                 "tool_name": "Write",
                 "tool_use_id": "toolu_interrupted_write",
+                "tool_input": input,
+            })]
+        );
+    }
+
+    /// The same interrupt on the serial path: the stream has ended and the
+    /// tool's ask is pending after it. The interrupt drops the pending
+    /// `canUseTool`, and the engine's wrapper records the deny CC's `catch`
+    /// returns (`structuredIO.ts:639-649`) once.
+    #[test]
+    fn query_actor_records_a_serial_ask_pending_at_an_interrupt() {
+        #[derive(Clone, Debug)]
+        struct ToolUseDeps {
+            tool_use: crate::types::message::ToolUseBlock,
+        }
+
+        impl crate::query::deps::QueryDeps for ToolUseDeps {
+            fn call_model(
+                &self,
+                _request: crate::query::deps::CallModelRequest,
+            ) -> crate::query::deps::CallModelStreamFuture {
+                let tool_use = self.tool_use.clone();
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(4);
+                    tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
+                        crate::services::api::claude::ClaudeStreamItem::ToolUse {
+                            id: tool_use.id.0.clone(),
+                            name: tool_use.name.clone(),
+                            input: tool_use.input.clone(),
+                            is_server: false,
+                        },
+                    ))
+                    .await
+                    .ok();
+                    tx.send(crate::services::api::claude::QueryModelStreamItem::Assistant(
+                        crate::types::message::AssistantMessage {
+                            uuid: uuid::Uuid::new_v4().to_string(),
+                            timestamp: chrono::Utc::now(),
+                            content: vec![crate::types::message::AssistantContent::ToolUse(
+                                tool_use,
+                            )],
+                            model: None,
+                            stop_reason: Some(crate::types::message::StopReason::ToolUse),
+                            usage: None,
+                        },
+                    ))
+                    .await
+                    .ok();
+                    Ok(rx)
+                })
+            }
+        }
+
+        let _streaming_gate = crate::query::config::set_streaming_tool_execution_for_test(false);
+        let target = std::env::temp_dir()
+            .join(format!("cometix-serial-interrupt-{}", uuid::Uuid::new_v4().simple()))
+            .join("out.txt");
+        let input = serde_json::json!({
+            "file_path": target.display().to_string(),
+            "content": "x"
+        });
+        let mut tool_use_context = crate::tool::ToolUseContext::default();
+        let denials = crate::query_engine::PermissionDenials::default();
+        let (sink, asks) = ask_channel_can_use_tool();
+        tool_use_context.can_use_tool =
+            crate::query_engine::wrapped_can_use_tool(sink, denials.clone());
+        let params = QueryParams {
+            turn_id: "turn-serial-interrupt".to_string(),
+            input: "write it".to_string(),
+            messages: vec![RenderableMessage::user("u1", "write it")],
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: std::collections::BTreeMap::new(),
+            system_context: std::collections::BTreeMap::new(),
+            query_source: QuerySource::Prompt,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            tool_use_context,
+        };
+        let deps = ToolUseDeps {
+            tool_use: crate::types::message::ToolUseBlock {
+                id: crate::types::ids::ToolUseId("toolu_serial_write".to_string()),
+                name: "Write".to_string(),
+                input: input.clone(),
+            },
+        };
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (command_tx, command_rx) = async_channel::unbounded();
+
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let actor = run_query_actor(params, deps, event_tx, command_rx);
+                tokio::pin!(actor);
+                // The ask stays pending: its answerer is held, never used.
+                let mut pending_answers = Vec::new();
+                loop {
+                    tokio::select! {
+                        terminal = &mut actor => break terminal,
+                        ask = asks.recv() => {
+                            if let Ok((_, answer)) = ask {
+                                pending_answers.push(answer);
+                                command_tx.send(QueryCommand::Abort).await.unwrap();
+                            }
+                        }
+                    }
+                }
+            });
+
+        assert_eq!(terminal.reason, "aborted_tools");
+        assert_eq!(
+            denials.snapshot(),
+            [serde_json::json!({
+                "tool_name": "Write",
+                "tool_use_id": "toolu_serial_write",
                 "tool_input": input,
             })]
         );
