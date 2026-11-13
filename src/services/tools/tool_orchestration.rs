@@ -278,7 +278,7 @@ pub fn run_tools_serially(
             // Maps to CC `runToolsSerially(...)`: `runToolUse(...)` awaits the
             // interactive permission decision before the next serial tool is
             // started. Rust returns control to the query actor at this yield
-            // point; the actor asks (`resolve_permission_ask`) and resumes
+            // point; the actor awaits `canUseTool` and resumes
             // `runTools` with the remaining blocks once the answer is in.
             break;
         }

@@ -516,6 +516,54 @@ fn serialize_decision_reason(
     }
 }
 
+/// Maps to: CC `cli/structuredIO.ts:533-657` `StructuredIO.createCanUseTool` —
+/// print's `canUseTool` with `--permission-prompt-tool stdio`
+/// (`print.ts:4273-4275`).
+///
+/// `forceDecision ?? hasPermissionsToUseTool` decides, and allow and deny pass
+/// through (`:545-559`); an `ask` goes to the SDK as a `can_use_tool` control
+/// request under the asker's own `agent_id` and abort signal (`:570-601`),
+/// raced against the PermissionRequest hooks
+/// ([`request_sdk_tool_permission`]). A subagent runs on its parent's
+/// `canUseTool` (`runAgent.ts:753`), so its ask reaches the SDK the same way.
+pub(crate) fn create_can_use_tool(bridge: SdkControlBridge) -> crate::tool::CanUseToolCallback {
+    crate::tool::CanUseToolCallback::new_async_fallible(
+        move |tool, input, context, assistant_message, tool_use_id, force_decision| {
+            let bridge = bridge.clone();
+            Box::pin(async move {
+                let result = crate::hooks::use_can_use_tool::has_permissions_or_forced(
+                    tool,
+                    input,
+                    context,
+                    assistant_message,
+                    tool_use_id,
+                    force_decision,
+                )
+                .await;
+                let crate::hooks::use_can_use_tool::CanUseToolResult::Ask(request) = result else {
+                    return result.into_decision();
+                };
+                let mut response = request_sdk_tool_permission(
+                    &bridge,
+                    &request,
+                    &context.abort_controller,
+                    context.agent_id.as_deref(),
+                    &context.app_store,
+                )
+                .await;
+                // The SDK's allow carries no `userModified`
+                // (`PermissionPromptToolResultSchema.ts:43-60`), and a hook
+                // allow raced against it pins `false` (`:834-838`):
+                // `toolExecution.ts:1212` reads `?? false`.
+                response.user_modified = Some(response.user_modified.unwrap_or(false));
+                Ok(crate::hooks::use_can_use_tool::decision_for_dialog_answer(
+                    response, &request, input, context,
+                ))
+            })
+        },
+    )
+}
+
 /// Maps to: CC `cli/structuredIO.ts:533-659` — the `can_use_tool` control
 /// request raced against the PermissionRequest hooks, and the
 /// `PermissionToolOutput` response it awaits.

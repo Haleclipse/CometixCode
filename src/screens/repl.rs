@@ -254,7 +254,7 @@ fn repl_main_loop_model(app_state: &crate::state::app_state_store::AppState) -> 
 #[allow(clippy::too_many_arguments)]
 fn apply_repl_tool_use_context_options(
     context: &mut crate::tool::ToolUseContext,
-    interactive_permission_sink: &crate::tool::InteractivePermissionSink,
+    can_use_tool: &crate::tool::CanUseToolCallback,
     thinking_enabled: Option<bool>,
     thinking_config: &crate::utils::thinking::ThinkingConfig,
     model: Option<String>,
@@ -267,13 +267,10 @@ fn apply_repl_tool_use_context_options(
     // callbacks are not options: their readers take them off `getAppState()`
     // (`query.ts:671-673`, `:694`; `useCanUseTool.tsx:318-320`).
     // Maps to CC `REPL.tsx:3409` passing `canUseTool` into `query(...)`. CC's
-    // `canUseTool` is a call argument; the port carries its dialog half on the
-    // context so a nested `AgentTool` call can reach it the way CC's subagent
-    // reaches the same closure (`AgentTool.tsx:399` → `runAgent.ts:753`).
-    // Installed here and only here: a headless/forked actor has no REPL behind
-    // it, and CC's print mode likewise supplies a `canUseTool` with no dialog
-    // leg (`cli/print.ts:4276-4293`).
-    context.interactive_permission_sink = interactive_permission_sink.clone();
+    // `canUseTool` is a call argument; the port carries it on the context so a
+    // nested `AgentTool` call reaches it the way CC's subagent reaches the same
+    // closure (`AgentTool.tsx:399` → `runAgent.ts:753`).
+    context.can_use_tool = can_use_tool.clone();
     // Maps to CC REPL.tsx:3246 getToolUseContext.addNotification. This is
     // the REPL producer; an arbitrary AppStore elsewhere does not supply it.
     context.add_notification =
@@ -700,7 +697,7 @@ fn build_repl_process_user_input_context(
     main_thread_agent_definition: Option<
         &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     >,
-    interactive_permission_sink: &crate::tool::InteractivePermissionSink,
+    can_use_tool: &crate::tool::CanUseToolCallback,
     thinking_config: &crate::utils::thinking::ThinkingConfig,
     response_length_sink: crate::tool::ResponseLengthSink,
     stream_mode_sink: crate::tool::StreamModeSink,
@@ -746,7 +743,7 @@ fn build_repl_process_user_input_context(
         .map(str::to_string);
     apply_repl_tool_use_context_options(
         &mut context,
-        interactive_permission_sink,
+        can_use_tool,
         app_snapshot.thinking_enabled,
         thinking_config,
         Some(main_loop_model),
@@ -951,7 +948,7 @@ fn apply_repl_query_turn_context(
     model: Option<&str>,
     effort: Option<crate::utils::effort::EffortValue>,
     system_prompt_overrides: &crate::utils::system_prompt::CliSystemPromptOverrides,
-    interactive_permission_sink: &crate::tool::InteractivePermissionSink,
+    can_use_tool: &crate::tool::CanUseToolCallback,
     has_interruptible_tool_in_progress: &Arc<std::sync::atomic::AtomicBool>,
     set_in_progress_tool_use_ids: &crate::tool::SetInProgressToolUseIds,
     thinking_config: &crate::utils::thinking::ThinkingConfig,
@@ -1075,7 +1072,7 @@ fn apply_repl_query_turn_context(
 
     apply_repl_tool_use_context_options(
         &mut params.tool_use_context,
-        interactive_permission_sink,
+        can_use_tool,
         app_snapshot.thinking_enabled,
         thinking_config,
         Some(prompt_model),
@@ -3207,7 +3204,7 @@ enum PermissionAnswerClaim {
 /// (`components/permissions/permission_request.rs`). Popping `queue[0]`
 /// instead was wrong from the moment a row could be withdrawn between the
 /// render and the keypress — a teammate abort
-/// (`in_process_runner.rs#teammate_leader_dialog_sink`, #179) or a recheck
+/// (`in_process_runner.rs#create_in_process_can_use_tool`, #179) or a recheck
 /// sweep resolving the head (`recheck_permission`, #218) both move the head,
 /// and the user's "allow" then landed on the successor. The claim mechanism
 /// cannot catch it: both rows are unclaimed, so the answer legitimately wins
@@ -3252,10 +3249,10 @@ fn permission_queue_index_for_answer(
 /// having done nothing.
 ///
 /// This port cannot take that claim at the abort site: the row's responder is
-/// built inside the leader sink's per-ask closure
-/// (`interactive_handler.rs#create_repl_interactive_permission_sink`) and
+/// built inside the push
+/// (`interactive_handler.rs#handle_interactive_permission`) and
 /// escapes only onto the row that travels this FIFO, so
-/// `in_process_runner.rs#teammate_leader_dialog_sink` — which holds the
+/// `in_process_runner.rs#create_in_process_can_use_tool` — which holds the
 /// `tool_use_id` and nothing else — publishes claim-and-withdraw as an UPDATER
 /// (`SetToolUseConfirmQueueFn::claim_and_remove_from_queue`). The FIFO is
 /// therefore this port's serialization point, and the answer path settles it
@@ -4516,13 +4513,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             )
         }
     });
-    let interactive_permission_sink = hooks.use_const({
+    // Maps to: CC `REPL.tsx:3137` `const canUseTool =
+    // useCanUseTool(setToolUseConfirmQueue, setToolPermissionContext)`.
+    let can_use_tool = hooks.use_const({
         let set_tool_use_confirm_queue = set_tool_use_confirm_queue.clone();
-        move || {
-            crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
-                set_tool_use_confirm_queue,
-            )
-        }
+        move || crate::hooks::use_can_use_tool::use_can_use_tool(set_tool_use_confirm_queue)
     });
     let _leader_permission_bridge_registration = hooks.use_state({
         let set_tool_use_confirm_queue = set_tool_use_confirm_queue.clone();
@@ -5446,7 +5441,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let commands = commands.clone();
         let initial_tools = initial_tools.clone();
         let overrides = system_prompt_overrides.clone();
-        let permission_sink = interactive_permission_sink.clone();
+        let can_use_tool_for_turn = can_use_tool.clone();
         let thinking = thinking_config.clone();
         move |(uuid, feedback, direction, completion): (
             String, Option<String>, crate::types::message::PartialCompactDirection,
@@ -5461,7 +5456,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let context = build_repl_process_user_input_context(
                 (*state.tool_permission_context).clone(), &store, messages.clone(),
                 resume_restore_stores.read().clone(), loaded_nested_memory_paths.read().clone(), &initial_tools, commands.clone(), debug, &overrides,
-                agent.as_deref(), &permission_sink,
+                agent.as_deref(), &can_use_tool_for_turn,
                 &thinking, repl_response_length_sink(response_length_ref),
                 repl_stream_mode_sink(stream_mode),
                 repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
@@ -5578,11 +5573,26 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let query_guard_for_cancel = Arc::clone(&query_guard);
     let reset_loading_state_for_cancel = Arc::clone(&reset_loading_state);
     let mock_pump_tx_for_cancel = mock_pump_tx.clone();
+    let confirm_updaters_for_on_cancel = tool_use_confirm_channel.1.clone();
     let on_cancel = move || {
         // Maps to: CC handleCancel priority 1 —
         // setToolUseConfirmQueue([]) + onCancel() →
         // abortController.abort('user-cancel').
+        //
+        // The rows a producer already published are settled first, and each
+        // is claimed before it goes: CC's `onCancel` answers the head entry
+        // through `onAbort`, whose `claim()` (`interactiveHandler.ts:137-152`)
+        // keeps a recheck still in flight from allowing it afterwards. The
+        // askers see their entries go unanswered and settle them as the
+        // dialog's reject.
         let mut permission_queue_for_cancel = permission_queue_for_cancel;
+        let queue = settle_pending_permission_queue_updaters(
+            &confirm_updaters_for_on_cancel,
+            permission_queue_for_cancel.read().clone(),
+        );
+        for row in &queue {
+            row.responder.claim();
+        }
         permission_queue_for_cancel.set(Vec::new());
         // Maps to: CC `REPL.tsx:2832` `queryGuard.forceEnd()`: loading ends
         // now; the aborted query's own end is skipped as stale, while the
@@ -6559,7 +6569,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut restored_input_for_submit = restored_input;
         let app_store_for_submit = app_store.clone();
         let prompt_submit_for_submit = prompt_submit.clone();
-        let permission_sink_for_submit = interactive_permission_sink.clone();
+        let can_use_tool_for_submit = can_use_tool.clone();
         let thinking_config_for_submit = thinking_config.clone();
         let system_prompt_overrides_for_submit = system_prompt_overrides.clone();
         let initial_main_thread_agent_definition_for_submit =
@@ -6631,7 +6641,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let haiku_title_attempted_for_submit =
                 Arc::clone(&haiku_title_attempted_for_submit_outer);
             let haiku_title_tx_for_submit = haiku_title_tx_for_submit_outer.clone();
-            let permission_sink_for_submit = permission_sink_for_submit.clone();
+            let can_use_tool_for_submit = can_use_tool_for_submit.clone();
             let thinking_config_for_submit = thinking_config_for_submit.clone();
             let system_prompt_overrides = system_prompt_overrides_for_submit.clone();
             let initial_main_thread_agent_definition_for_submit =
@@ -6875,7 +6885,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         debug,
                         &system_prompt_overrides,
                         main_thread_agent_for_command.as_deref(),
-                        &permission_sink_for_submit,
+                        &can_use_tool_for_submit,
                         thinking_config_for_submit.as_ref(),
                         repl_response_length_sink(response_length_ref_for_submit),
                         repl_stream_mode_sink(stream_mode),
@@ -7515,7 +7525,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 submitted_model.as_deref(),
                                 submitted_effort.clone(),
                                 &system_prompt_overrides,
-                                &permission_sink_for_submit,
+                                &can_use_tool_for_submit,
                                 &has_interruptible_tool_in_progress,
                                 &set_in_progress_tool_use_ids,
                                 thinking_config_for_submit.as_ref(),
@@ -7917,7 +7927,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let main_thread_agent_definition = main_thread_agent_definition;
             let system_prompt_overrides = system_prompt_overrides.clone();
             let focused_input_dialog_ref = focused_input_dialog_ref;
-            let permission_sink_for_inbox = interactive_permission_sink.clone();
+            let can_use_tool_for_inbox = can_use_tool.clone();
             let app_store_for_inbox = app_store.clone();
             let thinking_config_for_inbox = thinking_config.clone();
             let initial_tools_for_inbox = initial_tools.clone();
@@ -8081,7 +8091,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     debug,
                     &system_prompt_overrides,
                     main_thread_agent_for_input.as_deref(),
-                    &permission_sink_for_inbox,
+                    &can_use_tool_for_inbox,
                     thinking_config_for_inbox.as_ref(),
                     repl_response_length_sink(response_length_ref_for_inbox),
                     repl_stream_mode_sink(stream_mode),
@@ -8139,7 +8149,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     None,
                     None,
                     &system_prompt_overrides,
-                    &permission_sink_for_inbox,
+                    &can_use_tool_for_inbox,
                     &has_interruptible_tool_in_progress,
                     &set_in_progress_tool_use_ids,
                     thinking_config_for_inbox.as_ref(),
@@ -11140,7 +11150,7 @@ mod tests {
 
         // The teammate's turn aborts. CC would have marked the decision made
         // here; this port publishes claim-and-withdraw as an updater
-        // (`teammate_leader_dialog_sink` holds the id, not the responder), and
+        // (`create_in_process_can_use_tool` holds the id, not the responder), and
         // the REPL has not applied it yet — that gap is the window.
         setter.claim_and_remove_from_queue("toolu_abort");
         assert_eq!(
@@ -11201,23 +11211,23 @@ mod tests {
     /// `interactiveHandler.ts:204-231` `recheckPermission` settle it.
     ///
     /// The REPL's own asks go through the same `ask` arm as a subagent's:
-    /// the dialog leg the REPL installs on its context
-    /// (`create_repl_interactive_permission_sink`). The row it queues carries
-    /// the asker's answerer, and the sweep settles the ask with it.
+    /// `handleInteractivePermission`
+    /// (`interactive_handler.rs#handle_interactive_permission`). The row it
+    /// queues carries the asker's answerer, and the sweep settles the ask with
+    /// it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_repls_own_query_row_carries_a_resolver_the_sweep_can_settle() {
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let fixture = racing_permission_fixture("repl-owned");
-        let sink = crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
-            fixture.leader.setter.clone(),
-        );
+        let setter = fixture.leader.setter.clone();
         let leader_context =
             crate::tool::ToolUseContext::default().with_app_store(fixture.store.clone());
         let ask = tokio::spawn(async move {
-            sink.ask(
-                crate::tool::InteractivePermissionAsk::new(racing_bash_request(
-                    "toolu_repl_owned",
-                ))
+            crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
+                &setter,
+                crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
+                    racing_bash_request("toolu_repl_owned"),
+                )
                 .with_asking_tool_use_context(&leader_context),
             )
             .await
@@ -13785,7 +13795,7 @@ mod tests {
         let mut context = crate::tool::ToolUseContext::default();
         apply_repl_tool_use_context_options(
             &mut context,
-            &crate::tool::InteractivePermissionSink::default(),
+            &crate::tool::CanUseToolCallback::default(),
             None,
             &crate::utils::thinking::ThinkingConfig::Adaptive,
             None,
@@ -13799,7 +13809,7 @@ mod tests {
         let mut context = crate::tool::ToolUseContext::default();
         apply_repl_tool_use_context_options(
             &mut context,
-            &crate::tool::InteractivePermissionSink::default(),
+            &crate::tool::CanUseToolCallback::default(),
             Some(false),
             &crate::utils::thinking::ThinkingConfig::Adaptive,
             Some("opus".to_string()),
@@ -13809,7 +13819,7 @@ mod tests {
         assert_eq!(context.main_loop_model.as_deref(), Some("opus"));
         apply_repl_tool_use_context_options(
             &mut context,
-            &crate::tool::InteractivePermissionSink::default(),
+            &crate::tool::CanUseToolCallback::default(),
             Some(false),
             &crate::utils::thinking::ThinkingConfig::Adaptive,
             None,
@@ -13867,7 +13877,7 @@ mod tests {
             false,
             &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
             Some(&agent),
-            &crate::tool::InteractivePermissionSink::default(),
+            &crate::tool::CanUseToolCallback::default(),
             &crate::utils::thinking::ThinkingConfig::Adaptive,
             crate::tool::ResponseLengthSink::default(),
             crate::tool::StreamModeSink::default(),
@@ -13945,7 +13955,7 @@ mod tests {
                 false,
                 &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
                 agent,
-                &crate::tool::InteractivePermissionSink::default(),
+                &crate::tool::CanUseToolCallback::default(),
                 &crate::utils::thinking::ThinkingConfig::Adaptive,
                 crate::tool::ResponseLengthSink::default(),
                 crate::tool::StreamModeSink::default(),
@@ -14176,7 +14186,7 @@ mod tests {
             false,
             &overrides,
             Some(&lead),
-            &crate::tool::InteractivePermissionSink::default(),
+            &crate::tool::CanUseToolCallback::default(),
             &thinking,
             crate::tool::ResponseLengthSink::default(),
             crate::tool::StreamModeSink::default(),
@@ -14194,7 +14204,7 @@ mod tests {
             None,
             None,
             &overrides,
-            &crate::tool::InteractivePermissionSink::default(),
+            &crate::tool::CanUseToolCallback::default(),
             &has_interruptible_tool_in_progress,
             &repl_in_progress_setter,
             &thinking,
@@ -14224,7 +14234,7 @@ mod tests {
             None,
             None,
             &overrides,
-            &crate::tool::InteractivePermissionSink::default(),
+            &crate::tool::CanUseToolCallback::default(),
             &has_interruptible_tool_in_progress,
             &repl_in_progress_setter,
             &thinking,
@@ -14419,7 +14429,7 @@ mod tests {
                 model,
                 effort,
                 &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
-                &crate::tool::InteractivePermissionSink::default(),
+                &crate::tool::CanUseToolCallback::default(),
                 &Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 &crate::tool::SetInProgressToolUseIds::default(),
                 &crate::utils::thinking::ThinkingConfig::Adaptive,
@@ -14525,7 +14535,7 @@ mod tests {
                     None,
                     None,
                     &crate::utils::system_prompt::CliSystemPromptOverrides::default(),
-                    &crate::tool::InteractivePermissionSink::default(),
+                    &crate::tool::CanUseToolCallback::default(),
                     &Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     &crate::tool::SetInProgressToolUseIds::default(),
                     &crate::utils::thinking::ThinkingConfig::Adaptive,
@@ -14662,7 +14672,7 @@ mod tests {
                 false,
                 &overrides,
                 agent,
-                &crate::tool::InteractivePermissionSink::default(),
+                &crate::tool::CanUseToolCallback::default(),
                 &thinking,
                 crate::tool::ResponseLengthSink::default(),
                 crate::tool::StreamModeSink::default(),
@@ -14705,7 +14715,7 @@ mod tests {
                 None,
                 None,
                 &overrides,
-                &crate::tool::InteractivePermissionSink::default(),
+                &crate::tool::CanUseToolCallback::default(),
                 &has_interruptible_tool_in_progress,
                 &crate::tool::SetInProgressToolUseIds::default(),
                 &thinking,
@@ -14764,7 +14774,7 @@ mod tests {
                 None,
                 None,
                 &overrides,
-                &crate::tool::InteractivePermissionSink::default(),
+                &crate::tool::CanUseToolCallback::default(),
                 &has_interruptible_tool_in_progress,
                 &crate::tool::SetInProgressToolUseIds::default(),
                 &thinking,
@@ -14796,7 +14806,7 @@ mod tests {
         let mut context = crate::tool::ToolUseContext::default();
         apply_repl_tool_use_context_options(
             &mut context,
-            &crate::tool::InteractivePermissionSink::default(),
+            &crate::tool::CanUseToolCallback::default(),
             Some(true),
             &crate::utils::thinking::ThinkingConfig::Enabled {
                 budget_tokens: Some(8000),
@@ -21272,17 +21282,20 @@ mod tests {
                 break;
             }
         }
-        // The query asks through the dialog leg the REPL put on its context.
+        // The query's ask reaches the dialog the way the REPL's `canUseTool`
+        // sends it: `handleInteractivePermission` over the queue setter the
+        // mounted REPL registered.
+        let setter = crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
+            .expect("the mounted REPL registers its queue setter");
         let _ask = tokio::spawn(async move {
-            context
-                .interactive_permission_sink
-                .ask(
-                    crate::tool::InteractivePermissionAsk::new(racing_bash_request(
-                        "toolu_beside_hint",
-                    ))
-                    .with_asking_tool_use_context(&context),
+            crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
+                &setter,
+                crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
+                    racing_bash_request("toolu_beside_hint"),
                 )
-                .await
+                .with_asking_tool_use_context(&context),
+            )
+            .await
         });
         eprintln!("hint and dialog: waiting for the dialog");
         let frame = loop {
@@ -21739,20 +21752,21 @@ mod tests {
             )
         };
 
-        // The held query asks through the REPL's dialog leg: the same
-        // `create_repl_interactive_permission_sink` over the queue setter the
-        // mounted REPL registered.
+        // The held query's ask reaches the dialog the way the REPL's
+        // `canUseTool` sends it: `handleInteractivePermission` over the queue
+        // setter the mounted REPL registered.
         frames.next().await.expect("the REPL ended");
-        let sink = crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
-            crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
-                .expect("the mounted REPL registers its queue setter"),
-        );
+        let setter = crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
+            .expect("the mounted REPL registers its queue setter");
         let asking_context =
             crate::tool::ToolUseContext::default().with_app_store(store.clone());
         let _ask = tokio::spawn(async move {
-            sink.ask(
-                crate::tool::InteractivePermissionAsk::new(racing_bash_request("toolu_asking"))
-                    .with_asking_tool_use_context(&asking_context),
+            crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
+                &setter,
+                crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
+                    racing_bash_request("toolu_asking"),
+                )
+                .with_asking_tool_use_context(&asking_context),
             )
             .await
         });

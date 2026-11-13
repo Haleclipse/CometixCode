@@ -12,16 +12,13 @@
 //! inside the executor like React's `useCanUseTool` promise.
 
 use crate::services::tools::tool_execution::{
-    ToolContextModifier, find_tool_call, prepare_permission_prompt_hooks,
-    prepare_permission_request_before_prompt, run_tool_use, should_ask_permission_request,
+    ToolContextModifier, find_tool_call, prepare_permission_request_before_prompt, run_tool_use,
     streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response,
 };
 use crate::services::tools::tool_orchestration::MessageUpdate;
 use crate::tool::{AbortController, InterruptBehavior, ToolUseContext};
 use crate::types::message::{AssistantMessage, ToolUseBlock, UserMessage};
-use crate::types::permissions::{
-    PermissionPromptChoice, PermissionPromptResponse, PermissionRequest, ToolUseConfirm,
-};
+use crate::types::permissions::ToolUseConfirm;
 use crate::types::tools::Tool;
 use std::sync::mpsc;
 
@@ -303,59 +300,6 @@ impl StreamingToolExecutor {
         results
     }
 
-    /// Maps to the continuation half of CC `runToolUse(...)` while the
-    /// `StreamingToolExecutor` promise remains alive awaiting `useCanUseTool`.
-    ///
-    /// `response` is what that `canUseTool` resolved to, so a deny is one the
-    /// engine records (`QueryEngine.ts:261-268`). The query actor answers
-    /// every blocked streamed tool through here.
-    pub async fn continue_after_permission(
-        &mut self,
-        permission_request: PermissionRequest,
-        response: PermissionPromptResponse,
-        mut tool_use_context: ToolUseContext,
-    ) -> Vec<MessageUpdate> {
-        if response.choice == PermissionPromptChoice::Deny {
-            tool_use_context
-                .permission_denials
-                .push(&permission_request);
-        }
-        self.drain_completed_workers();
-        let Some(index) = self
-            .tools
-            .iter()
-            .position(|tool| tool.id == permission_request.tool_use_id)
-        else {
-            return Vec::new();
-        };
-        tool_use_context.retain_file_read_handles_from(&self.tool_use_context);
-        tool_use_context.tools = self.tool_definitions.clone();
-        tool_use_context.abort_controller =
-            AbortController::child_of(self.sibling_abort_controller.clone());
-        let interrupt_behavior = find_tool_call(&self.tools[index].block.name)
-            .map(|tool| tool.interrupt_behavior())
-            .unwrap_or(InterruptBehavior::Block);
-        tool_use_context.mark_in_progress_with_behavior(
-            permission_request.tool_use_id.clone(),
-            interrupt_behavior,
-        );
-        let pre_tool_prevent_continuation = self.tools[index].pre_tool_prevent_continuation;
-        let pre_tool_stop_reason = self.tools[index].pre_tool_stop_reason.clone();
-        self.tools[index].status = ToolStatus::Executing;
-        let completion = continue_after_permission_worker(
-            self.tools[index].block.clone(),
-            self.tools[index].assistant_message.clone(),
-            permission_request,
-            pre_tool_prevent_continuation,
-            pre_tool_stop_reason,
-            tool_use_context,
-            response,
-        )
-        .await;
-        self.apply_completion(completion);
-        self.get_completed_results()
-    }
-
     /// Maps to: CC `StreamingToolExecutor.getUpdatedContext()`.
     pub fn get_updated_context(&self) -> ToolUseContext {
         self.tool_use_context.clone()
@@ -418,6 +362,7 @@ impl StreamingToolExecutor {
         let block = self.tools[index].block.clone();
         let assistant_message = self.tools[index].assistant_message.clone();
         let id = self.tools[index].id.clone();
+        let query_abort = self.tool_use_context.abort_controller.clone();
         let mut context = self.tool_use_context.clone();
         context.abort_controller = AbortController::child_of(self.sibling_abort_controller.clone());
         let interrupt_behavior = find_tool_call(&block.name)
@@ -500,7 +445,7 @@ impl StreamingToolExecutor {
                                 &block.name,
                             );
                             let worker =
-                                Box::pin(execute_tool_worker(block, assistant_message, context));
+                                Box::pin(execute_tool_worker(block, assistant_message, context, query_abort));
                             match missing {
                                 Some(expected) => runtime.block_on(
                                     crate::utils::cwd::run_with_cwd_override(expected, worker),
@@ -702,10 +647,14 @@ impl StreamingToolExecutor {
     }
 }
 
+/// `query_abort` is the query's own controller (`toolUseContext.abortController`),
+/// which an interrupt aborts — not the per-tool child the sibling-error
+/// cascade also aborts.
 async fn execute_tool_worker(
     block: ToolUseBlock,
     assistant_message: AssistantMessage,
     mut context: ToolUseContext,
+    query_abort: AbortController,
 ) -> ToolCompletion {
     let id = block.id.0.clone();
     let mut results = Vec::new();
@@ -777,14 +726,39 @@ async fn execute_tool_worker(
         pre_tool_prepare.forced_choice,
         gate.forced_choice,
     );
-    let required = crate::services::tools::tool_execution::apply_required_can_use_tool_after_hooks(
-        request,
-        &context,
-        Some(&assistant_message),
-        hook_choice,
-        pre_tool_prepare.hook_supplied_updated_input,
-    )
-    .await;
+    // An ask the asker stops waiting on ends with the query's interrupt, the
+    // way the serial path drops it (`query.rs#wait_for_permission_decision`):
+    // the REPL row is withdrawn, the SDK request cancelled. A resolution
+    // already in wins.
+    let asked_request = request.clone();
+    let mut interrupted = query_abort.signal();
+    let required = tokio::select! {
+        biased;
+        required = crate::services::tools::tool_execution::apply_required_can_use_tool_after_hooks(
+            request,
+            &context,
+            Some(&assistant_message),
+            hook_choice,
+            pre_tool_prepare.hook_supplied_updated_input,
+        ) => required,
+        _ = interrupted.aborted() => {
+            // CC `structuredIO.ts:639-649`: the interrupt settles the pending
+            // ask as a deny the engine records (`QueryEngine.ts:261-268`). The
+            // query's abort branch pairs the tool use with its interrupted
+            // result.
+            context.permission_denials.push(&asked_request);
+            let modifier = ToolContextModifier::mark_complete(id.clone());
+            context_modifiers.push(modifier);
+            return ToolCompletion {
+                id,
+                results,
+                context_modifiers,
+                bash_error_description: None,
+                pre_tool_prevent_continuation,
+                pre_tool_stop_reason,
+            };
+        }
+    };
     let required = match required {
         Ok(required) => required,
         Err(error) => {
@@ -820,85 +794,12 @@ async fn execute_tool_worker(
             };
         }
     };
+    // CC `StreamingToolExecutor.ts:320-323` runs `runToolUse` with
+    // `canUseTool` in the tool's own task: an `ask` is answered inside
+    // `canUseTool`, so the worker waits here for the decision.
     request = required.request;
-    let mut forced_choice = required.forced_choice;
-    let mut should_ask = required.force_ask
-        || (gate.blocked_on_permission
-            && forced_choice.is_none()
-            && should_ask_permission_request(&request, &context));
-
-    if should_ask {
-        let prompt_prepare = prepare_permission_prompt_hooks(&request, &context).await;
-        for hook_message in prompt_prepare.hook_messages {
-            results.push(MessageUpdate {
-                message: Some(hook_message),
-                model_message: None,
-                progress: None,
-                tool_result: None,
-                new_context: context.clone(),
-                permission_request: None,
-                blocked_on_permission: false,
-                forced_choice: None,
-                context_modifier: None,
-            });
-        }
-        for model_message in prompt_prepare.hook_model_messages {
-            results.push(MessageUpdate {
-                message: None,
-                model_message: Some(model_message),
-                progress: None,
-                tool_result: None,
-                new_context: context.clone(),
-                permission_request: None,
-                blocked_on_permission: false,
-                forced_choice: None,
-                context_modifier: None,
-            });
-        }
-        request = prompt_prepare.request;
-        if !prompt_prepare.permission_updates.is_empty() {
-            // CC `PermissionContext.ts:319-335` `handleHookAllow` →
-            // `persistPermissions`: this worker is the one that applies the
-            // hook's `updatedPermissions`.
-            context.apply_permission_updates(&prompt_prepare.permission_updates);
-        }
-        // CC PermissionContext.ts:319-335 / interactiveHandler.ts:417-429:
-        // PermissionRequest resolves the existing Ask. Its allow is not a
-        // PreToolUse approval and must not re-enter that rule-check path.
-        // No hook decision leaves the original Ask pending. The producer's
-        // existing Glob/Grep reroute guard remains an explicit partial seam.
-        forced_choice = prompt_prepare.forced_choice;
-        should_ask = forced_choice.is_none() || prompt_prepare.force_ask;
-    }
-
-    if should_ask {
-        results.push(MessageUpdate {
-            message: None,
-            model_message: None,
-            progress: None,
-            tool_result: None,
-            new_context: context,
-            permission_request: Some(request),
-            blocked_on_permission: true,
-            forced_choice,
-            context_modifier: None,
-        });
-        return ToolCompletion {
-            id,
-            results,
-            context_modifiers,
-            bash_error_description: None,
-            pre_tool_prevent_continuation,
-            pre_tool_stop_reason,
-        };
-    }
-
-    let choice = forced_choice.unwrap_or(PermissionPromptChoice::AllowOnce);
-    // CC toolExecution.ts:1023-1068 consumes the resolving system decision's
-    // message. No dialog ran on this branch; its separate continuation keeps
-    // the user's response unchanged (PermissionContext.ts:154-172).
-    let response =
-        PermissionPromptResponse::new(choice).with_decision_message(request.message.clone());
+    let response = required.response;
+    let choice = response.choice;
     let result = streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
         &request,
         &response,
@@ -1036,155 +937,6 @@ async fn execute_tool_worker(
     }
 }
 
-async fn continue_after_permission_worker(
-    block: ToolUseBlock,
-    assistant_message: AssistantMessage,
-    permission_request: PermissionRequest,
-    pre_tool_prevent_continuation: bool,
-    pre_tool_stop_reason: Option<String>,
-    mut context: ToolUseContext,
-    response: PermissionPromptResponse,
-) -> ToolCompletion {
-    let id = block.id.0.clone();
-    let mut results = Vec::new();
-    let mut context_modifiers = Vec::new();
-    let choice = response.choice;
-    let result = streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
-        &permission_request,
-        &response,
-        pre_tool_prevent_continuation,
-        pre_tool_stop_reason.as_deref(),
-        &context,
-        Some(&assistant_message),
-    )
-    .await;
-    context = result.new_context.clone();
-    // Maps to: CC `StreamingToolExecutor.ts:379-381` —
-    // `contextModifiers.push(update.contextModifier.modifyContext)` for the
-    // tool's own `ToolResult.contextModifier`. The executor replays this list
-    // onto `this.toolUseContext` at :391-395 once the tool completes, which is
-    // how the effect reaches the tools started after this one. `context` above
-    // already carries it: tool execution applied it to `new_context`.
-    if let Some(modifier) = result.context_modifier {
-        context_modifiers.push(modifier);
-    }
-    let modifier = ToolContextModifier::mark_complete(id.clone());
-    context = modifier.modify_context(context);
-    context_modifiers.push(modifier.clone());
-
-    for hook_message in result.pre_tool_messages {
-        results.push(MessageUpdate {
-            message: Some(hook_message),
-            model_message: None,
-            progress: None,
-            tool_result: None,
-            new_context: context.clone(),
-            permission_request: None,
-            blocked_on_permission: false,
-            forced_choice: None,
-            context_modifier: None,
-        });
-    }
-    for model_message in result.pre_tool_model_messages {
-        results.push(MessageUpdate {
-            message: None,
-            model_message: Some(model_message),
-            progress: None,
-            tool_result: None,
-            new_context: context.clone(),
-            permission_request: None,
-            blocked_on_permission: false,
-            forced_choice: None,
-            context_modifier: None,
-        });
-    }
-
-    let update = MessageUpdate {
-        message: result.message,
-        model_message: None,
-        progress: None,
-        tool_result: result.tool_result,
-        new_context: context.clone(),
-        permission_request: None,
-        blocked_on_permission: false,
-        forced_choice: Some(choice),
-        // The row keeps this port's mark-complete modifier. The tool's own
-        // `ToolResult.contextModifier` (CC `toolExecution.ts:1465-1470`) is
-        // already in `context_modifiers` above, which is the list
-        // `apply_completion` replays onto the executor's context — CC's
-        // `StreamingToolExecutor.ts:391-395`.
-        context_modifier: Some(modifier),
-    };
-    let bash_error_description = (block.name == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME
-        && is_error_tool_result(update.tool_result.as_ref()))
-    .then(|| StreamingToolExecutor::get_tool_description(&block));
-    results.push(update);
-
-    // Official yield order is primary tool_result, PostToolUse feedback, then
-    // supplemental ToolResult.newMessages.
-    for trailing_message in result.post_tool_messages {
-        results.push(MessageUpdate {
-            message: Some(trailing_message),
-            model_message: None,
-            progress: None,
-            tool_result: None,
-            new_context: context.clone(),
-            permission_request: None,
-            blocked_on_permission: false,
-            forced_choice: None,
-            context_modifier: None,
-        });
-    }
-    for model_message in result.post_tool_model_messages {
-        results.push(MessageUpdate {
-            message: None,
-            model_message: Some(model_message),
-            progress: None,
-            tool_result: None,
-            new_context: context.clone(),
-            permission_request: None,
-            blocked_on_permission: false,
-            forced_choice: None,
-            context_modifier: None,
-        });
-    }
-
-    for new_message in result.new_messages {
-        results.push(MessageUpdate {
-            message: None,
-            model_message: Some(new_message),
-            progress: None,
-            tool_result: None,
-            new_context: context.clone(),
-            permission_request: None,
-            blocked_on_permission: false,
-            forced_choice: None,
-            context_modifier: None,
-        });
-    }
-    for model_message in result.continuation_messages {
-        results.push(MessageUpdate {
-            message: None,
-            model_message: Some(model_message),
-            progress: None,
-            tool_result: None,
-            new_context: context.clone(),
-            permission_request: None,
-            blocked_on_permission: false,
-            forced_choice: None,
-            context_modifier: None,
-        });
-    }
-
-    ToolCompletion {
-        id,
-        results,
-        context_modifiers,
-        bash_error_description,
-        pre_tool_prevent_continuation: false,
-        pre_tool_stop_reason: None,
-    }
-}
 
 /// Maps to: CC `services/tools/StreamingToolExecutor.ts#markToolUseAsComplete`.
 fn mark_tool_use_as_complete(tool_use_context: &mut ToolUseContext, tool_use_id: &str) {
@@ -1393,8 +1145,12 @@ mod tests {
         assert!(!executor.tools[2].is_concurrency_safe);
     }
 
+    /// CC `StreamingToolExecutor.ts:320-323` runs `runToolUse` — and its
+    /// `canUseTool`, ask included — in the tool's own task. With print's bare
+    /// `canUseTool` (none installed) the ask is the refusal, and the tool's
+    /// result carries it; nothing waits on the query loop.
     #[test]
-    fn streaming_executor_add_tool_yields_permission_request_from_typed_block() {
+    fn streaming_executor_resolves_an_unanswered_ask_in_the_tool_task() {
         let block = bash_block("toolu_stream_bash", "printf streaming");
         let assistant = assistant_with_block(block.clone());
         let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
@@ -1403,47 +1159,60 @@ mod tests {
         executor.add_tool(block, assistant);
         let updates = executor.get_remaining_results();
 
-        assert_eq!(updates.len(), 1);
-        assert!(updates[0].blocked_on_permission);
-        assert_eq!(
-            updates[0]
-                .permission_request
-                .as_ref()
-                .expect("permission request")
-                .tool_use_id,
-            "toolu_stream_bash"
-        );
+        assert!(updates.iter().all(|update| !update.blocked_on_permission));
+        let result = updates
+            .iter()
+            .filter_map(|update| update.tool_result.as_ref())
+            .flat_map(|message| &message.content)
+            .find_map(|content| match content {
+                crate::types::message::UserContent::ToolResult(result) => Some(result),
+                _ => None,
+            })
+            .expect("the refused tool's result");
+        assert_eq!(result.tool_use_id.0, "toolu_stream_bash");
+        assert!(result.is_error);
     }
 
+    /// An ask the context's `canUseTool` answers is waited for in the tool's
+    /// task, and the tool runs once it is allowed.
     #[tokio::test]
-    async fn streaming_executor_continues_permission_inside_executor() {
+    async fn streaming_executor_waits_for_the_answer_inside_the_tool_task() {
+        use crate::types::permissions::{PermissionPromptChoice, PermissionPromptResponse};
         let block = bash_block("toolu_stream_resume", "printf streaming-resume");
         let assistant = assistant_with_block(block.clone());
-        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
+        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
+        context.can_use_tool = crate::tool::CanUseToolCallback::new_async_fallible(
+            |tool, input, context, assistant_message, tool_use_id, force_decision| {
+                Box::pin(async move {
+                    let result = crate::hooks::use_can_use_tool::has_permissions_or_forced(
+                        tool,
+                        input,
+                        context,
+                        assistant_message,
+                        tool_use_id,
+                        force_decision,
+                    )
+                    .await;
+                    let crate::hooks::use_can_use_tool::CanUseToolResult::Ask(request) = result
+                    else {
+                        return result.into_decision();
+                    };
+                    Ok(crate::hooks::use_can_use_tool::decision_for_dialog_answer(
+                        PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
+                        &request,
+                        input,
+                        context,
+                    ))
+                })
+            },
+        );
         let mut executor = StreamingToolExecutor::new(context.tools.clone(), context);
 
         executor.add_tool(block, assistant);
         let updates = executor.get_remaining_results();
-        let permission_request = updates[0]
-            .permission_request
-            .clone()
-            .expect("permission request");
 
-        let updated_context = executor.get_updated_context();
-        let continuation = executor
-            .continue_after_permission(
-                permission_request,
-                PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
-                updated_context,
-            )
-            .await;
-
-        assert!(
-            continuation
-                .iter()
-                .any(|update| update.tool_result.is_some())
-        );
-        assert!(executor.get_remaining_results().is_empty());
+        assert!(updates.iter().all(|update| !update.blocked_on_permission));
+        assert!(updates.iter().any(|update| update.tool_result.is_some()));
         assert!(
             executor
                 .get_updated_context()
@@ -1482,7 +1251,8 @@ mod tests {
 
         assert_eq!(updates.len(), 1);
         assert!(!updates[0].blocked_on_permission);
-        let request: Option<&PermissionRequest> = updates[0].permission_request.as_ref();
+        let request: Option<&crate::types::permissions::PermissionRequest> =
+            updates[0].permission_request.as_ref();
         assert!(request.is_none());
         let tool_result = updates[0].tool_result.as_ref().expect("tool_result");
         match &tool_result.content[0] {
@@ -2018,6 +1788,8 @@ pub(crate) mod streaming_hook_decision_tests {
         _simple: EnvVarGuard,
         _managed: crate::services::hooks::test_support::ManagedSettingsGuard,
         _registered: RegisteredHooksGuard,
+        /// The tool uses whose ask reached the REPL's dialog.
+        pub(crate) dialog_rows: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl PermissionRequestFixture {
@@ -2043,6 +1815,7 @@ pub(crate) mod streaming_hook_decision_tests {
                     Some(r#"{"allowManagedHooksOnly":true}"#),
                 ),
                 _registered: RegisteredHooksGuard(crate::bootstrap::state::get_registered_hooks()),
+                dialog_rows: Arc::default(),
                 root,
                 target,
                 _project: project,
@@ -2059,6 +1832,26 @@ pub(crate) mod streaming_hook_decision_tests {
             // no agent override, so `get_cwd()` reads the global cwd state.
             let mut context = ToolUseContext::with_permission_context(permissions);
             context.tools = vec![crate::tools::file_read_tool::file_read_tool_schema()];
+            // The REPL's `canUseTool`, whose ask arm runs the PermissionRequest
+            // hooks (`interactiveHandler.ts:409-428`). A row that reaches its
+            // dialog is recorded and refused at once with a system message,
+            // so nothing waits on a user and nothing aborts.
+            let dialog_rows = self.dialog_rows.clone();
+            context.can_use_tool = crate::hooks::use_can_use_tool::use_can_use_tool(
+                crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn::new(
+                    move |updater| {
+                        for row in updater(Vec::new()) {
+                            dialog_rows.lock().unwrap().push(row.tool_use_id().to_string());
+                            row.responder.respond(
+                                crate::types::permissions::PermissionPromptResponse::new(
+                                    crate::types::permissions::PermissionPromptChoice::Deny,
+                                )
+                                .with_decision_message("left to the dialog"),
+                            );
+                        }
+                    },
+                ),
+            );
             context
         }
 
@@ -2182,7 +1975,7 @@ pub(crate) mod streaming_hook_decision_tests {
                 stop_reason: None,
                 usage: None,
             };
-            let completion = execute_tool_worker(block, assistant, context.clone()).await;
+            let completion = execute_tool_worker(block, assistant, context.clone(), context.abort_controller.clone()).await;
             assert!(
                 !context.abort_controller.is_aborted(),
                 "the losing deny cannot interrupt"
@@ -2202,22 +1995,18 @@ pub(crate) mod streaming_hook_decision_tests {
                 "the whole-tool Ask remains; resolving this request does not remove it"
             );
             if !decide {
-                assert!(
-                    completion
-                        .results
-                        .iter()
-                        .any(|update| update.blocked_on_permission
-                            && update.permission_request.is_some())
-                );
-                assert!(
-                    completion
-                        .results
-                        .iter()
-                        .all(|update| update.tool_result.is_none())
+                // No hook decided: the ask went on to the dialog.
+                assert_eq!(
+                    *fixture.dialog_rows.lock().unwrap(),
+                    vec!["toolu_pr_resolved".to_string()]
                 );
                 assert!(!fixture.local_settings().exists());
                 continue;
             }
+            assert!(
+                fixture.dialog_rows.lock().unwrap().is_empty(),
+                "a hook decision leaves no dialog"
+            );
             assert!(
                 completion
                     .results
@@ -2330,6 +2119,18 @@ pub(crate) mod streaming_hook_decision_tests {
             );
             let mut context = ToolUseContext::with_permission_context(permission_context);
             context.tools = vec![crate::tools::file_read_tool::file_read_tool_schema()];
+            // The REPL's `canUseTool`, whose ask arm runs the PermissionRequest
+            // hooks; the hook decides, so its dialog must stay empty.
+            context.can_use_tool = crate::hooks::use_can_use_tool::use_can_use_tool(
+                crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn::new(
+                    |updater| {
+                        assert!(
+                            updater(Vec::new()).is_empty(),
+                            "the hook resolved the ask without opening a dialog"
+                        );
+                    },
+                ),
+            );
             let block = ToolUseBlock {
                 id: crate::types::ids::ToolUseId("toolu_stream_hook_deny".into()),
                 name: "Read".into(),
@@ -2343,7 +2144,7 @@ pub(crate) mod streaming_hook_decision_tests {
                 stop_reason: None,
                 usage: None,
             };
-            let completion = execute_tool_worker(block, assistant, context.clone()).await;
+            let completion = execute_tool_worker(block, assistant, context.clone(), context.abort_controller.clone()).await;
             assert!(
                 completion
                     .results
@@ -2469,12 +2270,11 @@ pub(crate) mod streaming_hook_decision_tests {
                 .await
                 .expect("permission baseline must not reject");
             assert_eq!(
-                baseline.forced_choice,
-                Some(PermissionPromptChoice::AllowOnce)
+                baseline.response.choice,
+                crate::types::permissions::PermissionPromptChoice::AllowOnce
             );
-            assert!(!baseline.force_ask);
             assert_eq!(baseline.request.message, "");
-            let completion = execute_tool_worker(block, assistant, context.clone()).await;
+            let completion = execute_tool_worker(block, assistant, context.clone(), context.abort_controller.clone()).await;
             assert!(
                 completion
                     .results
@@ -2582,7 +2382,8 @@ pub(crate) mod streaming_hook_decision_tests {
             stop_reason: None,
             usage: None,
         };
-        let completion = execute_tool_worker(block, assistant, context).await;
+        let query_abort = context.abort_controller.clone();
+        let completion = execute_tool_worker(block, assistant, context, query_abort).await;
         assert_eq!(prompt_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(
             completion

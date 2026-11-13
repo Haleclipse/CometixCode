@@ -10,8 +10,6 @@ use crate::types::message::{AssistantContent, Message};
 use crate::utils::process_env::JsTruthy;
 use crate::utils::process_user_input::process_slash_command::{self, SlashCommandAction};
 use crate::utils::string_utils::{js_parse_int, js_string_to_number};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 /// Initial history/state supplied by `cli/print.ts` resume/fork loading.
@@ -66,29 +64,6 @@ struct QueryEngineOverrides {
 /// consumed immediately by `cli/print.rs`; query state and stdout ownership
 /// remain separated.
 pub(crate) type QueryEngineOutputSink = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
-type QueryEnginePermissionFuture =
-    Pin<Box<dyn Future<Output = crate::types::permissions::PermissionPromptResponse> + Send>>;
-/// The third argument is CC `toolUseContext.agentId` (`Tool.ts:245`), which
-/// `cli/structuredIO.ts:601` sends as the `agent_id` key of the `can_use_tool`
-/// control request. CC reads it from the `toolUseContext` its `canUseTool`
-/// closure is called with; this port's resolver is a free function, so the
-/// engine passes the id from the same context it takes the abort controller from.
-///
-/// The fourth argument is CC `toolUseContext.setAppState` reaching the SDK
-/// permission normalizer (`PermissionPromptToolResultSchema.ts:98-104`): an
-/// allow's `updatedPermissions` is projected into the live AppState there,
-/// BEFORE persistence — same sourcing rule as the other two.
-pub(crate) type QueryEnginePermissionResolver = Arc<
-    dyn Fn(
-            crate::types::permissions::PermissionRequest,
-            crate::tool::AbortController,
-            Option<String>,
-            crate::tool::AppStoreRef,
-        ) -> QueryEnginePermissionFuture
-        + Send
-        + Sync,
->;
-
 #[derive(Default)]
 struct ActiveQueryState {
     abort_controller: Option<crate::tool::AbortController>,
@@ -166,7 +141,10 @@ pub(crate) struct QueryEngineConfig {
     pub(crate) resume_seed: Option<QueryEngineResumeSeed>,
     pub(crate) mcp_state: Option<crate::state::app_state_store::McpState>,
     pub(crate) output_sink: Option<QueryEngineOutputSink>,
-    pub(crate) permission_resolver: Option<QueryEnginePermissionResolver>,
+    /// Maps to: CC `QueryEngineConfig.canUseTool` (`QueryEngine.ts:136`),
+    /// print's `getCanUseToolFn(...)` (`print.ts:4267-4330`). Unset is its
+    /// bare `hasPermissionsToUseTool`.
+    pub(crate) can_use_tool: crate::tool::CanUseToolCallback,
     /// Maps to: CC `QueryEngineConfig.handleElicitation` (QueryEngine.ts:153)
     /// — the print/SDK elicitation forwarding leg carried onto the tool-use
     /// context.
@@ -211,7 +189,7 @@ pub(crate) struct QueryEngine {
     /// applied by the first submit.
     resume: Option<crate::utils::session_restore::ProcessedResume>,
     output_sink: Option<QueryEngineOutputSink>,
-    permission_resolver: Option<QueryEnginePermissionResolver>,
+    can_use_tool: crate::tool::CanUseToolCallback,
     handle_elicitation: crate::tool::HandleElicitationCallback,
     session_start_completed: bool,
     control: QueryEngineControl,
@@ -244,7 +222,7 @@ impl QueryEngine {
             context: None,
             resume,
             output_sink: config.output_sink,
-            permission_resolver: config.permission_resolver,
+            can_use_tool: config.can_use_tool,
             handle_elicitation: config.handle_elicitation,
             session_start_completed: false,
             control: QueryEngineControl { state },
@@ -298,7 +276,7 @@ impl QueryEngine {
             overrides: &self.overrides,
             active_abort: Some(&self.control.state),
             output_sink: self.output_sink.as_ref(),
-            permission_resolver: self.permission_resolver.as_ref(),
+            can_use_tool: self.can_use_tool.clone(),
             handle_elicitation: self.handle_elicitation.clone(),
         })
         .await;
@@ -849,7 +827,7 @@ struct QueryRunInput<'a> {
     overrides: &'a QueryEngineOverrides,
     active_abort: Option<&'a SharedActiveQueryState>,
     output_sink: Option<&'a QueryEngineOutputSink>,
-    permission_resolver: Option<&'a QueryEnginePermissionResolver>,
+    can_use_tool: crate::tool::CanUseToolCallback,
     handle_elicitation: crate::tool::HandleElicitationCallback,
 }
 
@@ -871,7 +849,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         overrides,
         active_abort,
         output_sink,
-        permission_resolver,
+        can_use_tool,
         handle_elicitation,
     } = input;
     // The prompt as the SDK sent it, before a SessionStart
@@ -1085,29 +1063,10 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // `QueryEngine.ts:680`: this ask's query runs on the wrapped `canUseTool`,
     // and so does every subagent it starts.
     context.permission_denials = permission_denials.clone();
-    // The `ask` arm of print's `canUseTool`. With `--permission-prompt-tool
-    // stdio` it is `structuredIO.createCanUseTool` (`print.ts:4273-4275`); a
-    // subagent runs on its parent's `canUseTool` (`runAgent.ts:753`), so its
-    // ask reaches the SDK as the main thread's does, under the asker's own
-    // `agent_id` (`structuredIO.ts:601`) and abort signal. Without a prompt
-    // tool there is no ask leg: `canUseTool` is the bare
-    // `hasPermissionsToUseTool` (`print.ts:4276-4293`), whose ask is the
-    // decision ([`crate::hooks::use_can_use_tool::resolve_permission_ask`]).
-    context.interactive_permission_sink = match permission_resolver {
-        Some(permission_resolver) => {
-            let permission_resolver = permission_resolver.clone();
-            crate::tool::InteractivePermissionSink::new(move |ask| {
-                let response = permission_resolver(
-                    ask.request,
-                    ask.abort_controller,
-                    ask.agent_id,
-                    ask.app_store.unwrap_or_default(),
-                );
-                Box::pin(async move { Some(response.await) })
-            })
-        }
-        None => crate::tool::InteractivePermissionSink::default(),
-    };
+    // Print's `canUseTool` (`print.ts:4267-4330`); a subagent runs on its
+    // parent's (`runAgent.ts:753`), so its ask goes the same way under its own
+    // `agent_id` and abort signal (`structuredIO.ts:601`).
+    context.can_use_tool = can_use_tool;
     // `--max-budget-usd` is `Number(value)` (`main.tsx:1450-1460`).
     context.max_budget_usd = config
         .max_budget_usd
@@ -3281,7 +3240,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: Arc::new(Vec::new()),
@@ -3315,7 +3274,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -3337,7 +3296,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -3377,7 +3336,7 @@ mod tests {
                 output_sink: Some(QueryEngine::output_sink(move |message| {
                     sink_emitted.lock().unwrap().push(message);
                 })),
-                permission_resolver: None,
+                can_use_tool: crate::tool::CanUseToolCallback::default(),
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
                 commands: headless_commands_for_tests(),
@@ -3411,7 +3370,7 @@ mod tests {
             output_sink: Some(QueryEngine::output_sink(move |message| {
                 sink_emitted.lock().unwrap().push(message);
             })),
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -3524,7 +3483,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -3586,7 +3545,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -3640,7 +3599,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -3686,7 +3645,7 @@ mod tests {
             resume_seed: Some(QueryEngineResumeSeed::new(resumed.clone(), None)),
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -3747,7 +3706,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -3822,7 +3781,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -3860,7 +3819,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -4080,7 +4039,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -4175,7 +4134,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: headless_commands_for_tests(),
@@ -4269,7 +4228,7 @@ mod sdk_mapper_tests {
                 output_sink: Some(QueryEngine::output_sink(move |message| {
                     sink_emitted.lock().unwrap().push(message);
                 })),
-                permission_resolver: None,
+                can_use_tool: crate::tool::CanUseToolCallback::default(),
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
                 commands: headless_commands_for_tests(),

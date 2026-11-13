@@ -14,10 +14,10 @@
 
 use crate::cli::CliConfig;
 use crate::cli::structured_io::{
-    SdkControlBridge, create_hook_callback, request_sdk_elicitation, request_sdk_tool_permission,
+    SdkControlBridge, create_hook_callback, request_sdk_elicitation,
 };
 use crate::query_engine::{
-    QueryEngine, QueryEngineConfig, QueryEnginePermissionResolver, QueryEngineReplayInput,
+    QueryEngine, QueryEngineConfig, QueryEngineReplayInput,
     QueryEngineResumeSeed,
 };
 #[cfg(test)]
@@ -363,7 +363,7 @@ pub fn run(config: &CliConfig) -> i32 {
             output_sink: Some(QueryEngine::output_sink(move |message| {
                 write_output(&engine_output, message);
             })),
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model,
             commands,
@@ -1024,6 +1024,25 @@ async fn headless_launch_commands(
     Ok(std::sync::Arc::new(commands))
 }
 
+/// Maps to: CC `cli/print.ts:4267-4330` `getCanUseToolFn(permissionPromptToolName,
+/// structuredIO, ...)` — print's `canUseTool`.
+///
+/// `stdio` is `structuredIO.createCanUseTool` (`:4273-4275`). With no prompt
+/// tool it is the bare `forceDecision ?? hasPermissionsToUseTool`
+/// (`:4276-4293`), which an unset callback already is. The third form, an
+/// MCP tool named by `--permission-prompt-tool`
+/// (`createCanUseToolWithPermissionPrompt`, `:4294-4330`), is not ported and
+/// falls back to the bare form.
+fn get_can_use_tool_fn(
+    permission_prompt_tool: Option<&str>,
+    structured_io: &SdkControlBridge,
+) -> crate::tool::CanUseToolCallback {
+    match permission_prompt_tool {
+        Some("stdio") => crate::cli::structured_io::create_can_use_tool(structured_io.clone()),
+        _ => crate::tool::CanUseToolCallback::default(),
+    }
+}
+
 async fn run_stream_json(
     config: &CliConfig,
     schema: Option<serde_json::Value>,
@@ -1058,33 +1077,8 @@ async fn run_stream_json(
     };
 
     let sdk_control = SdkControlBridge::default();
-    let permission_resolver = if config.permission_prompt_tool.as_deref() == Some("stdio") {
-        let bridge = sdk_control.clone();
-        Some(std::sync::Arc::new(
-            move |request, abort, agent_id: Option<String>, app_store: crate::tool::AppStoreRef| {
-                let bridge = bridge.clone();
-                Box::pin(async move {
-                    request_sdk_tool_permission(
-                        &bridge,
-                        &request,
-                        &abort,
-                        agent_id.as_deref(),
-                        &app_store,
-                    )
-                    .await
-                })
-                    as std::pin::Pin<
-                        Box<
-                            dyn std::future::Future<
-                                    Output = crate::types::permissions::PermissionPromptResponse,
-                                > + Send,
-                        >,
-                    >
-            },
-        ) as QueryEnginePermissionResolver)
-    } else {
-        None
-    };
+    let can_use_tool =
+        get_can_use_tool_fn(config.permission_prompt_tool.as_deref(), &sdk_control);
     // CC print.ts:2189-2198 — with a stream-json SDK consumer on the other
     // end, MCP elicitations forward as `elicitation` control requests instead
     // of queuing for a dialog that headless mode never renders.
@@ -1122,7 +1116,7 @@ async fn run_stream_json(
         output_sink: Some(QueryEngine::output_sink(move |message| {
             write_output(&engine_output, message);
         })),
-        permission_resolver,
+        can_use_tool,
         handle_elicitation,
         user_specified_model,
         commands,
@@ -4096,7 +4090,7 @@ mod tests {
             resume_seed,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
@@ -4185,7 +4179,7 @@ mod tests {
                 resume_seed: None,
                 mcp_state: Some(mcp),
                 output_sink: None,
-                permission_resolver: None,
+                can_use_tool: crate::tool::CanUseToolCallback::default(),
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
                 commands: crate::query_engine::headless_commands_for_tests(),
@@ -4626,7 +4620,7 @@ mod tests {
             output_sink: Some(QueryEngine::output_sink(move |message| {
                 sink.lock().unwrap().push(message);
             })),
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
@@ -5006,7 +5000,7 @@ mod tests {
             output_sink: Some(QueryEngine::output_sink(move |message| {
                 sink.lock().unwrap().push(message);
             })),
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: std::sync::Arc::new(vec![advisor]),
@@ -5186,7 +5180,7 @@ mod tests {
                 }
                 sink.lock().unwrap().push(message);
             })),
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
@@ -5293,7 +5287,7 @@ mod tests {
                 }
                 sink.lock().unwrap().push(message);
             })),
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
@@ -5622,10 +5616,10 @@ mod tests {
         }
     }
 
-    /// One ask on an engine whose prompt leg is `resolver`, as print builds
-    /// it for `--permission-prompt-tool stdio`.
+    /// One ask on an engine whose `canUseTool` is `can_use_tool`, as print
+    /// builds it for `--permission-prompt-tool stdio`.
     fn run_scripted_ask_with_resolver(
-        resolver: QueryEnginePermissionResolver,
+        can_use_tool: crate::tool::CanUseToolCallback,
         reply: impl Fn(&serde_json::Value) -> ApiReply + Send + Sync + 'static,
     ) -> Vec<serde_json::Value> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5643,7 +5637,7 @@ mod tests {
             output_sink: Some(QueryEngine::output_sink(move |message| {
                 sink.lock().unwrap().push(message);
             })),
-            permission_resolver: Some(resolver),
+            can_use_tool,
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model: None,
             commands: crate::query_engine::headless_commands_for_tests(),
@@ -5656,40 +5650,50 @@ mod tests {
         emitted.lock().unwrap().clone()
     }
 
-    /// A resolver that denies every ask with `message`, recording what it
-    /// was asked and under which agent id.
+    /// A `canUseTool` shaped like `structuredIO.createCanUseTool` whose SDK
+    /// denies every ask with `message`, recording what it was asked and under
+    /// which agent id.
     fn denying_resolver(
         message: &'static str,
     ) -> (
-        QueryEnginePermissionResolver,
+        crate::tool::CanUseToolCallback,
         std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
     ) {
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
-        let resolver: QueryEnginePermissionResolver = std::sync::Arc::new(
-            move |request: crate::types::permissions::PermissionRequest,
-                  _abort,
-                  agent_id: Option<String>,
-                  _app_store| {
-                seen.lock()
-                    .unwrap()
-                    .push((request.tool_use_id.clone(), agent_id));
+        let can_use_tool = crate::tool::CanUseToolCallback::new_async_fallible(
+            move |tool, input, context, assistant_message, tool_use_id, force_decision| {
+                let seen = seen.clone();
                 Box::pin(async move {
-                    crate::types::permissions::PermissionPromptResponse::new(
-                        crate::types::permissions::PermissionPromptChoice::Deny,
+                    let result = crate::hooks::use_can_use_tool::has_permissions_or_forced(
+                        tool,
+                        input,
+                        context,
+                        assistant_message,
+                        tool_use_id,
+                        force_decision,
                     )
-                    .with_decision_message(message)
+                    .await;
+                    let crate::hooks::use_can_use_tool::CanUseToolResult::Ask(request) = result
+                    else {
+                        return result.into_decision();
+                    };
+                    seen.lock()
+                        .unwrap()
+                        .push((request.tool_use_id.clone(), context.agent_id.clone()));
+                    Ok(crate::hooks::use_can_use_tool::decision_for_dialog_answer(
+                        crate::types::permissions::PermissionPromptResponse::new(
+                            crate::types::permissions::PermissionPromptChoice::Deny,
+                        )
+                        .with_decision_message(message),
+                        &request,
+                        input,
+                        context,
+                    ))
                 })
-                    as std::pin::Pin<
-                        Box<
-                            dyn std::future::Future<
-                                    Output = crate::types::permissions::PermissionPromptResponse,
-                                > + Send,
-                        >,
-                    >
             },
         );
-        (resolver, asked)
+        (can_use_tool, asked)
     }
 
     /// CC `print.ts:4276-4293`: with no `--permission-prompt-tool`,
@@ -7048,7 +7052,7 @@ mod tests {
                 resume_seed: None,
                 mcp_state: Some(crate::state::app_state_store::McpState::default()),
                 output_sink: None,
-                permission_resolver: None,
+                can_use_tool: crate::tool::CanUseToolCallback::default(),
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
                 commands: crate::query_engine::headless_commands_for_tests(),
@@ -7637,7 +7641,7 @@ mod tests {
                 resume_seed: None,
                 mcp_state: Some(crate::state::app_state_store::McpState::default()),
                 output_sink: None,
-                permission_resolver: None,
+                can_use_tool: crate::tool::CanUseToolCallback::default(),
                 handle_elicitation: crate::tool::HandleElicitationCallback::default(),
                 user_specified_model: None,
                 commands: crate::query_engine::headless_commands_for_tests(),
@@ -7950,7 +7954,7 @@ mod tests {
             resume_seed: None,
             mcp_state: Some(crate::state::app_state_store::McpState::default()),
             output_sink: None,
-            permission_resolver: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
             handle_elicitation: crate::tool::HandleElicitationCallback::default(),
             user_specified_model,
             commands: crate::query_engine::headless_commands_for_tests(),

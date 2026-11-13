@@ -322,7 +322,7 @@ pub struct MailboxPermissionResponseTarget {
 /// promise: the `resolve` of the promise the asking `canUseTool` returned,
 /// closed over by the queued entry (`interactiveHandler.ts:57-60`,
 /// `inProcessRunner.ts:199`). The asker parks on the `bounded(1)` hand-off
-/// `interactive_handler.rs#create_repl_interactive_permission_sink` awaits,
+/// `interactive_handler.rs#handle_interactive_permission` awaits,
 /// whichever query asked — the REPL's own or a nested one.
 #[derive(Clone)]
 struct PermissionResponseDelivery(async_channel::Sender<PermissionPromptResponse>);
@@ -493,7 +493,7 @@ impl Eq for PermissionPromptResponder {}
 ///   `setToolUseConfirmQueue(queue => queue.filter(item => item.toolUseID !==
 ///   toolUseID))` (`inProcessRunner.ts:214-216`, `:321-323`;
 ///   `ctx.removeFromQueue()` in `interactiveHandler.ts`). The abort half is
-///   wired: `in_process_runner.rs#teammate_leader_dialog_sink` withdraws its
+///   wired: `in_process_runner.rs#create_in_process_can_use_tool` withdraws its
 ///   own row when the turn aborts (CC `:209-217`), so the human no longer sees
 ///   a prompt for a tool use nobody is waiting on.
 /// - **recheckPermission.** The body is
@@ -713,6 +713,18 @@ pub struct PermissionMediaSource {
 }
 
 impl PermissionContentBlock {
+    /// The `ContentBlockParam` a `PermissionDecision` carries
+    /// (`types/permissions.ts` `contentBlocks?: ContentBlockParam[]`).
+    pub fn to_param(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// The block a decision's `ContentBlockParam` names, when it is one a
+    /// permission answer can carry (text or a base64 image).
+    pub fn from_param(value: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value(value.clone()).ok()
+    }
+
     pub fn image_base64(media_type: impl Into<String>, data: impl Into<String>) -> Self {
         Self::Image {
             source: PermissionMediaSource {
@@ -788,6 +800,14 @@ pub struct PermissionPromptResponse {
     /// transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
+    /// Maps to: CC `PermissionAllowDecision.userModified`, which the dialog
+    /// computes when the user answers (`PermissionContext.ts:308-310`
+    /// `handleUserAllow`) and `toolExecution.ts:1212` reads as
+    /// `permissionDecision.userModified ?? false`. `Some` is the resolved
+    /// decision's own value; `None` is an answer handed straight to execution
+    /// (the scripted runtime, direct callers), which compares the inputs itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_modified: Option<bool>,
 }
 
 impl PermissionPromptResponse {
@@ -802,6 +822,7 @@ impl PermissionPromptResponse {
             decision_message: None,
             decision_reason: None,
             tool_use_id: None,
+            user_modified: None,
         }
     }
 
@@ -839,7 +860,15 @@ impl PermissionPromptResponse {
             decision_message: None,
             decision_reason: None,
             tool_use_id: None,
+            user_modified: None,
         }
+    }
+
+    /// Maps to: CC `buildAllow(..., { userModified })`
+    /// (`PermissionContext.ts:264-284`).
+    pub fn with_user_modified(mut self, user_modified: Option<bool>) -> Self {
+        self.user_modified = user_modified;
+        self
     }
 
     pub fn with_permission_updates(mut self, permission_updates: Vec<PermissionUpdate>) -> Self {

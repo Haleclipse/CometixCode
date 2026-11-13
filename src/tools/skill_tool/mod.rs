@@ -304,7 +304,7 @@ fn forked_skill_agent_definition(
 /// #156: no `canUseTool`/`parentMessage` params — CC hands `canUseTool` to
 /// `runAgent` (`SkillTool.ts:223-234`) only so `query()` can thread it to the
 /// child's tool execution; this port's equivalent rides the cloned context
-/// (`ToolUseContext.can_use_tool` + `interactive_permission_sink`), see the
+/// (`ToolUseContext.can_use_tool`), see the
 /// RunAgentInput note in `run_agent.rs`.
 async fn execute_forked_skill(
     command: &crate::skills::load_skills_dir::SkillCommand,

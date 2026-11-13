@@ -675,160 +675,6 @@ impl PartialEq for SetLocalUi {
     }
 }
 
-/// What an asker hands the leader's dialog queue.
-///
-/// Maps to: CC `interactiveHandler.ts:92-100` `ctx.pushToQueue({
-/// assistantMessage, tool, description, input, toolUseContext, toolUseID,
-/// permissionResult, permissionPromptStartTimeMs, ... })` and the
-/// byte-equivalent `inProcessRunner.ts:225-236` (which adds `workerBadge`).
-/// CC needs no such struct because its asker owns `setToolUseConfirmQueue`
-/// directly; this port's asker reaches the queue through
-/// [`InteractivePermissionSink`], so the payload has to travel.
-///
-/// `request` folds CC's `tool` / `input` / `description` / `toolUseID` /
-/// `permissionResult` (see [`crate::types::permissions::PermissionRequest`]);
-/// `permissionPromptStartTimeMs` is stamped at the push
-/// (`interactive_handler.rs#tool_use_confirm_for_request`); CC's
-/// `assistantMessage` is used only for `logPermissionDecision`'s `messageId`
-/// (`PermissionContext.ts:105,120-130`), which this port logs from the query
-/// actor instead.
-#[derive(Clone, Debug)]
-pub struct InteractivePermissionAsk {
-    pub request: crate::types::permissions::PermissionRequest,
-    /// Maps to: CC `inProcessRunner.ts:234-236` `workerBadge`.
-    pub worker_badge: Option<crate::types::permissions::PermissionWorkerBadge>,
-    /// Maps to: what CC reads off the asking `toolUseContext`. The print/SDK
-    /// `canUseTool` (`structuredIO.ts:533-657`) takes its `agentId`, sent as
-    /// the `can_use_tool` request's `agent_id` (`:601`), its abort signal,
-    /// which cancels the request (`:570-573`), and the context the
-    /// PermissionRequest hooks run against (`:577-583`). The REPL dialog leg
-    /// puts the context on the pushed row (`interactiveHandler.ts:97`
-    /// `toolUseContext: ctx.toolUseContext`), where `recheckPermission` calls
-    /// its `getAppState()` — these handles
-    /// ([`crate::types::permissions::ToolUseConfirm::asking_app_store`]).
-    /// `None` until the asker names its context
-    /// ([`Self::with_asking_tool_use_context`]); such a row is re-evaluated
-    /// against the leader's state.
-    pub agent_id: Option<String>,
-    pub abort_controller: AbortController,
-    pub app_store: Option<AppStoreRef>,
-}
-
-impl InteractivePermissionAsk {
-    pub fn new(request: crate::types::permissions::PermissionRequest) -> Self {
-        Self {
-            request,
-            worker_badge: None,
-            agent_id: None,
-            abort_controller: AbortController::default(),
-            app_store: None,
-        }
-    }
-
-    pub fn with_asking_tool_use_context(mut self, context: &ToolUseContext) -> Self {
-        self.agent_id = context.agent_id.clone();
-        self.abort_controller = context.abort_controller.clone();
-        self.app_store = Some(context.app_store.clone());
-        self
-    }
-
-    pub fn with_worker_badge(
-        mut self,
-        worker_badge: Option<crate::types::permissions::PermissionWorkerBadge>,
-    ) -> Self {
-        self.worker_badge = worker_badge;
-        self
-    }
-}
-
-/// The dialog half of CC's `canUseTool`, carried on the context.
-///
-/// Maps to: CC `hooks/useCanUseTool.tsx:189-327` `case 'ask':` →
-/// `handleInteractivePermission({ ctx, ... }, resolve)` — the leg that pushes a
-/// `ToolUseConfirm` onto the REPL's queue and leaves the `canUseTool` promise
-/// pending until `onAllow`/`onReject` fires.
-///
-/// CC needs no carrier: `canUseTool` is literally the parent REPL's closure,
-/// handed to a subagent as a call parameter (`AgentTool.tsx:399` → `:879` →
-/// `runAgent.ts:753`). This port evaluates permissions inside each query actor,
-/// and every actor's ask — the REPL's own and a subagent's alike — goes through
-/// this sink ([`crate::hooks::use_can_use_tool::resolve_permission_ask`]): the
-/// REPL installs it on the context it hands to `query(...)`
-/// (`screens/repl.rs#apply_repl_tool_use_context_options`), and the entry
-/// carries its own `onAllow`/`onReject` so the answer returns to the asking
-/// query rather than to `active_query`.
-///
-/// Print installs one only for `--permission-prompt-tool stdio`, where it asks
-/// the SDK (`query_engine.rs#run_query`, CC `structuredIO.createCanUseTool`).
-///
-/// `None` means no dialog leg is attached: tests, and print without a prompt
-/// tool, where CC's `canUseTool` is `hasPermissionsToUseTool` with nothing
-/// behind it (`cli/print.ts:4276-4293`, and `:4654-4655` "print.ts never calls
-/// handleInteractivePermission"). Callers must fall back to CC's no-prompt
-/// behaviour, not block. A leg that answers `None` let the ask go unanswered;
-/// the asker settles it as the dialog's reject.
-#[derive(Clone, Default)]
-pub struct InteractivePermissionSink(
-    #[allow(clippy::type_complexity)]
-    Option<
-        std::sync::Arc<
-            dyn Fn(
-                    InteractivePermissionAsk,
-                ) -> BoxFuture<
-                    'static,
-                    Option<crate::types::permissions::PermissionPromptResponse>,
-                > + Send
-                + Sync,
-        >,
-    >,
-);
-
-impl InteractivePermissionSink {
-    pub fn new<F>(callback: F) -> Self
-    where
-        F: Fn(
-                InteractivePermissionAsk,
-            )
-                -> BoxFuture<'static, Option<crate::types::permissions::PermissionPromptResponse>>
-            + Send
-            + Sync
-            + 'static,
-    {
-        Self(Some(std::sync::Arc::new(callback)))
-    }
-
-    pub fn is_some(&self) -> bool {
-        self.0.is_some()
-    }
-
-    /// Raise the dialog and await the user's answer. `None` when no sink is
-    /// installed, or when the REPL dropped the request without answering.
-    pub async fn ask(
-        &self,
-        ask: InteractivePermissionAsk,
-    ) -> Option<crate::types::permissions::PermissionPromptResponse> {
-        let callback = self.0.as_ref()?;
-        callback(ask).await
-    }
-}
-
-impl std::fmt::Debug for InteractivePermissionSink {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() {
-            "InteractivePermissionSink(set)"
-        } else {
-            "InteractivePermissionSink(unset)"
-        })
-    }
-}
-
-impl PartialEq for InteractivePermissionSink {
-    // Contexts compare on sink presence; the closure itself is identity-free.
-    fn eq(&self, other: &Self) -> bool {
-        self.0.is_some() == other.0.is_some()
-    }
-}
-
 /// Maps to: CC `QueryEngine.permissionDenials` (`QueryEngine.ts:188`) and the
 /// `wrappedCanUseTool` that fills it (`:243-270`).
 ///
@@ -1522,12 +1368,15 @@ pub struct ToolUseContext {
     pub api_metrics_sink: ApiMetricsSink,
     /// Maps to CC `ToolUseContext.setToolJSX` — see [`SetLocalUi`].
     pub set_local_ui: SetLocalUi,
-    /// Rust carrier for the dialog half of CC's `canUseTool` — see
-    /// [`InteractivePermissionSink`].
-    pub interactive_permission_sink: InteractivePermissionSink,
-    /// Query-owned permission callback. Maps to CC `QueryParams.canUseTool`;
-    /// carrying it on the cloned Rust context keeps it available to both the
-    /// normal and streaming orchestration paths.
+    /// Maps to CC `QueryParams.canUseTool`, the one `canUseTool` the query
+    /// and its tools run on: the REPL's (`use_can_use_tool`), print's
+    /// (`get_can_use_tool_fn`), an in-process teammate's
+    /// (`create_in_process_can_use_tool`) or a fork's own. Unset runs the sync
+    /// permission path, where an `ask` is a refusal — print's bare
+    /// `hasPermissionsToUseTool` (`print.ts:4276-4293`) for the contexts that
+    /// reach a query with none set. CC passes it as a parameter (`query()` → `runTools` →
+    /// `tool.call` → `runAgent`); here the context carries it, and a
+    /// subagent's context, cloned from its parent's, carries the parent's.
     pub can_use_tool: CanUseToolCallback,
     /// Rust carrier for the denials CC's engine records around `canUseTool`
     /// — see [`PermissionDenials`].
@@ -1711,7 +1560,6 @@ impl ToolUseContext {
             set_sdk_status: SetSdkStatus::default(),
             api_metrics_sink: ApiMetricsSink::default(),
             set_local_ui: SetLocalUi::default(),
-            interactive_permission_sink: InteractivePermissionSink::default(),
             can_use_tool: CanUseToolCallback::default(),
             permission_denials: PermissionDenials::default(),
             handle_elicitation: HandleElicitationCallback::default(),

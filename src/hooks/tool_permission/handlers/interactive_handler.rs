@@ -17,7 +17,9 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn handle_interactive_permission(queue: &mut Vec<ToolUseConfirm>, request: PermissionRequest) {
+/// The scripted `pending_responses` runtime's push: a row with no asker
+/// behind it, answered by that runtime rather than by a pending promise.
+pub fn queue_interactive_permission(queue: &mut Vec<ToolUseConfirm>, request: PermissionRequest) {
     push_to_queue(
         queue,
         tool_use_confirm_for_request(
@@ -73,8 +75,8 @@ pub fn tool_use_confirm_for_request(
     // (`interactiveHandler.ts:92-232`). The condition under which CC is inside
     // the former is "an in-process teammate is asking", which this port reads
     // off the teammate task scope (CC's `teammateContext.ts` ALS) — the same
-    // test `use_can_use_tool.rs#resolve_permission_ask` uses one frame up to
-    // pick the worker badge. Both behaviours that differ between the two
+    // test `in_process_runner.rs#create_in_process_can_use_tool` answers by
+    // installing its own `canUseTool`. Both behaviours that differ between the two
     // builders hang off this one fact; see [`PermissionRowSource`].
     confirm.source = if is_in_process_teammate {
         crate::types::permissions::PermissionRowSource::InProcessTeammate
@@ -84,15 +86,12 @@ pub fn tool_use_confirm_for_request(
     confirm
 }
 
-/// Builds the `ask` leg of CC's `canUseTool` for a REPL that owns the
-/// `ToolUseConfirm` queue.
-///
-/// Maps to: CC `hooks/useCanUseTool.tsx:55-79,189-327` — `useCanUseTool` closes
-/// over `setToolUseConfirmQueue`, calls `handleInteractivePermission(..., resolve)`
-/// on `ask`, and the queued entry's `onAllow`/`onReject` resolve the promise the
-/// caller is awaiting. The REPL hands the resulting closure to `query(...)` as
-/// `canUseTool` (`REPL.tsx:3137`, `:3409`), which is how a subagent gets it
-/// (`AgentTool.tsx:399` → `:879` → `runAgent.ts:753`).
+/// Maps to: CC `interactiveHandler.ts:57-232` `handleInteractivePermission(params,
+/// resolve)` — push the `ToolUseConfirm` row and wait for the answer its
+/// `onAllow`/`onReject` deliver. The REPL's `canUseTool`
+/// (`use_can_use_tool.rs#use_can_use_tool`) calls it on `ask`, and an
+/// in-process teammate's (`in_process_runner.rs#create_in_process_can_use_tool`)
+/// pushes through it with its worker badge.
 ///
 /// The entry reaches the REPL through the bridge setter
 /// (`utils/swarm/leaderPermissionBridge.ts#SetToolUseConfirmQueueFn`) because
@@ -105,7 +104,7 @@ pub fn tool_use_confirm_for_request(
 /// already aborted (CC `resolveIfAborted`, `useCanUseTool.tsx:145`), or the
 /// entry went away unanswered (the REPL cleared its queue, the applier dropped
 /// the entry, the REPL is gone). The asker settles it as the dialog's reject
-/// rather than parking (`use_can_use_tool.rs#resolve_permission_ask`).
+/// rather than parking (`use_can_use_tool.rs#ask_through_the_repl_dialog`).
 ///
 /// For the head entry that is CC's `onCancel` → `onAbort` → `cancelAndAbort`
 /// (`REPL.tsx:2854-2857`, `interactiveHandler.ts:137-152`), with one
@@ -114,54 +113,110 @@ pub fn tool_use_confirm_for_request(
 /// it. Only an agent with a controller of its own (a `bubble` fork) can tell.
 /// The other entries CC's `onCancel` clears are never settled there — their
 /// askers wait on — and get the same reject here instead of a hang.
-pub fn create_repl_interactive_permission_sink(
-    set_tool_use_confirm_queue: impl Into<
-        crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
-    >,
-) -> crate::tool::InteractivePermissionSink {
-    let set_tool_use_confirm_queue = set_tool_use_confirm_queue.into();
-    crate::tool::InteractivePermissionSink::new(
-        move |ask: crate::tool::InteractivePermissionAsk| {
-            let set_tool_use_confirm_queue = set_tool_use_confirm_queue.clone();
-            Box::pin(async move {
-                // Maps to: CC `useCanUseTool.tsx:145`
-                // `if (ctx.resolveIfAborted(resolve)) return` — an asker
-                // already aborted gets `cancelAndAbort(undefined, true)` and
-                // no dialog. `None` is settled as that reject by the asker.
-                if ask.abort_controller.is_aborted() {
-                    return None;
-                }
-                let tool_use_id = ask.request.tool_use_id.clone();
-                let (response_tx, response_rx) = async_channel::bounded(1);
-                let mut confirm = tool_use_confirm_for_request(
-                    ask.request,
-                    crate::types::permissions::PermissionPromptResponder::new(response_tx),
-                    // Maps to: CC `interactiveHandler.ts:97` /
-                    // `inProcessRunner.ts:230` — the row records the context of
-                    // the caller that is parked on the promise, so
-                    // `recheckPermission` re-evaluates against THAT context.
-                    ask.app_store,
-                );
-                // Maps to: CC `inProcessRunner.ts:229-232` — the in-process
-                // teammate's queue entry carries `workerBadge` so the leader
-                // dialog shows who is asking.
-                if let Some(worker_badge) = ask.worker_badge {
-                    confirm = confirm.with_worker_badge(worker_badge);
-                }
-                set_tool_use_confirm_queue.push_to_queue(confirm);
-                let mut withdrawal = WithdrawUnansweredRow {
-                    set_tool_use_confirm_queue,
-                    tool_use_id: Some(tool_use_id),
-                };
-                let answer = response_rx.recv().await.ok();
-                if answer.is_some() {
-                    withdrawal.tool_use_id = None;
-                }
-                answer
-            })
-        },
-    )
+pub async fn handle_interactive_permission(
+    set_tool_use_confirm_queue: &crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
+    ask: InteractivePermissionAsk,
+) -> Option<PermissionPromptResponse> {
+    // Maps to: CC `useCanUseTool.tsx:145` `if (ctx.resolveIfAborted(resolve))
+    // return` — an asker already aborted gets `cancelAndAbort(undefined,
+    // true)` and no dialog. `None` is settled as that reject by the asker.
+    if ask.abort_controller.is_aborted() {
+        return None;
+    }
+    let tool_use_id = ask.request.tool_use_id.clone();
+    let (response_tx, response_rx) = async_channel::bounded(1);
+    let mut confirm = tool_use_confirm_for_request(
+        ask.request,
+        crate::types::permissions::PermissionPromptResponder::new(response_tx),
+        // Maps to: CC `interactiveHandler.ts:97` / `inProcessRunner.ts:230` —
+        // the row records the context of the caller that is parked on the
+        // promise, so `recheckPermission` re-evaluates against THAT context.
+        ask.app_store,
+    );
+    // Maps to: CC `inProcessRunner.ts:229-232` — the in-process teammate's
+    // queue entry carries `workerBadge` so the leader dialog shows who is
+    // asking.
+    if let Some(worker_badge) = ask.worker_badge {
+        confirm = confirm.with_worker_badge(worker_badge);
+    }
+    set_tool_use_confirm_queue.push_to_queue(confirm);
+    let mut withdrawal = WithdrawUnansweredRow {
+        set_tool_use_confirm_queue: set_tool_use_confirm_queue.clone(),
+        tool_use_id: Some(tool_use_id),
+    };
+    let answer = response_rx.recv().await.ok();
+    if answer.is_some() {
+        withdrawal.tool_use_id = None;
+    }
+    answer
 }
+
+/// What an asker hands the leader's dialog queue.
+///
+/// Maps to: CC `interactiveHandler.ts:92-100` `ctx.pushToQueue({
+/// assistantMessage, tool, description, input, toolUseContext, toolUseID,
+/// permissionResult, permissionPromptStartTimeMs, ... })` and the
+/// byte-equivalent `inProcessRunner.ts:225-236` (which adds `workerBadge`).
+/// CC needs no such struct because the asker's `canUseTool` builds the entry
+/// in place; here the entry is built at the push
+/// ([`handle_interactive_permission`]), so the payload has to travel there.
+///
+/// `request` folds CC's `tool` / `input` / `description` / `toolUseID` /
+/// `permissionResult` (see [`crate::types::permissions::PermissionRequest`]);
+/// `permissionPromptStartTimeMs` is stamped at the push
+/// (`interactive_handler.rs#tool_use_confirm_for_request`); CC's
+/// `assistantMessage` is used only for `logPermissionDecision`'s `messageId`
+/// (`PermissionContext.ts:105,120-130`), which this port logs from the query
+/// actor instead.
+#[derive(Clone, Debug)]
+pub struct InteractivePermissionAsk {
+    pub request: crate::types::permissions::PermissionRequest,
+    /// Maps to: CC `inProcessRunner.ts:234-236` `workerBadge`.
+    pub worker_badge: Option<crate::types::permissions::PermissionWorkerBadge>,
+    /// Maps to: what CC reads off the asking `toolUseContext`. The print/SDK
+    /// `canUseTool` (`structuredIO.ts:533-657`) takes its `agentId`, sent as
+    /// the `can_use_tool` request's `agent_id` (`:601`), its abort signal,
+    /// which cancels the request (`:570-573`), and the context the
+    /// PermissionRequest hooks run against (`:577-583`). The REPL dialog leg
+    /// puts the context on the pushed row (`interactiveHandler.ts:97`
+    /// `toolUseContext: ctx.toolUseContext`), where `recheckPermission` calls
+    /// its `getAppState()` — these handles
+    /// ([`crate::types::permissions::ToolUseConfirm::asking_app_store`]).
+    /// `None` until the asker names its context
+    /// ([`Self::with_asking_tool_use_context`]); such a row is re-evaluated
+    /// against the leader's state.
+    pub agent_id: Option<String>,
+    pub abort_controller: crate::tool::AbortController,
+    pub app_store: Option<crate::tool::AppStoreRef>,
+}
+
+impl InteractivePermissionAsk {
+    pub fn new(request: crate::types::permissions::PermissionRequest) -> Self {
+        Self {
+            request,
+            worker_badge: None,
+            agent_id: None,
+            abort_controller: crate::tool::AbortController::default(),
+            app_store: None,
+        }
+    }
+
+    pub fn with_asking_tool_use_context(mut self, context: &crate::tool::ToolUseContext) -> Self {
+        self.agent_id = context.agent_id.clone();
+        self.abort_controller = context.abort_controller.clone();
+        self.app_store = Some(context.app_store.clone());
+        self
+    }
+
+    pub fn with_worker_badge(
+        mut self,
+        worker_badge: Option<crate::types::permissions::PermissionWorkerBadge>,
+    ) -> Self {
+        self.worker_badge = worker_badge;
+        self
+    }
+}
+
 
 /// The row an ask pushed, withdrawn when the ask ends without its answer.
 ///
@@ -284,7 +339,7 @@ impl Drop for WithdrawUnansweredRow {
 /// - **Only entries that carry a resolver can be resolved.** Every production
 ///   row now carries one — every query's ask, the REPL's own as much as a
 ///   nested one's, reaches the queue through the dialog leg
-///   ([`create_repl_interactive_permission_sink`]) with the asker's channel on
+///   ([`handle_interactive_permission`]) with the asker's channel on
 ///   it. What is left without one is the scripted `pending_responses` runtime's row
 ///   (`the_scripted_runtimes_rows_carry_no_resolver`), which no sweep can
 ///   settle and which is never withdrawn either — withdrawing without resolving
@@ -473,15 +528,19 @@ fn register_channel_permission_response(
 ) -> ChannelPermissionRelayRegistration {
     let (tx, rx) = async_channel::bounded(1);
     let unsubscribe = callbacks.on_response(request_id, move |response| {
-        let choice = match response.behavior {
+        let answer = match response.behavior {
             crate::services::mcp::channel_permissions::ChannelPermissionBehavior::Allow => {
-                PermissionPromptChoice::AllowOnce
+                PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
             }
+            // CC `interactiveHandler.ts:393-395` `cancelAndAbort(\`Denied via
+            // channel ${response.fromServer}\`)`: a reject with feedback, so
+            // the turn goes on.
             crate::services::mcp::channel_permissions::ChannelPermissionBehavior::Deny => {
-                PermissionPromptChoice::Deny
+                PermissionPromptResponse::new(PermissionPromptChoice::Deny)
+                    .with_feedback(format!("Denied via channel {}", response.from_server))
             }
         };
-        let _ = tx.try_send(PermissionPromptResponse::new(choice));
+        let _ = tx.try_send(answer);
     });
     ChannelPermissionRelayRegistration {
         request_id: request_id.to_string(),
@@ -614,7 +673,7 @@ mod tests {
     #[test]
     fn interactive_handler_pushes_permission_request() {
         let mut queue = Vec::new();
-        handle_interactive_permission(&mut queue, bash_request("toolu"));
+        queue_interactive_permission(&mut queue, bash_request("toolu"));
 
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].tool_use_id(), "toolu");
@@ -628,12 +687,12 @@ mod tests {
     /// reports a win for them.
     ///
     /// The REPL's OWN query rows are no longer built here: they come through
-    /// the dialog leg ([`create_repl_interactive_permission_sink`]) with the
+    /// the dialog leg ([`handle_interactive_permission`]) with the
     /// asker's channel as CC's per-entry `resolve` (`useCanUseTool.tsx:70`).
     #[test]
     fn the_scripted_runtimes_rows_carry_no_resolver() {
         let mut queue = Vec::new();
-        handle_interactive_permission(&mut queue, bash_request("toolu"));
+        queue_interactive_permission(&mut queue, bash_request("toolu"));
 
         assert!(!queue[0].responder.is_some());
         // No resolver means no racer: the answer path may proceed.
@@ -697,14 +756,14 @@ mod tests {
     }
 
     #[test]
-    fn sink_queues_one_tool_use_confirm_and_resolves_the_waiting_call() {
+    fn the_dialog_queues_one_tool_use_confirm_and_resolves_the_waiting_call() {
         // Maps to: CC `useCanUseTool.tsx:307-324` — `handleInteractivePermission`
         // pushes the entry and the promise stays pending until `onAllow` fires.
         // The queued value is the ordinary `ToolUseConfirm`
         // (`PermissionRequest.tsx:137-166`) in the ordinary queue
         // (`REPL.tsx:1529`); only the resolver behind it differs.
         let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
-        let sink = create_repl_interactive_permission_sink(leader.setter.clone());
+        let setter = leader.setter.clone();
         let versions = leader.versions.clone();
         let answerer = std::thread::spawn(move || {
             // What the REPL does: apply the updater to `permission_queue`,
@@ -716,8 +775,9 @@ mod tests {
             queue[0].clone()
         });
 
-        let response = futures::executor::block_on(sink.ask(
-            crate::tool::InteractivePermissionAsk::new(bash_request("toolu")),
+        let response = futures::executor::block_on(handle_interactive_permission(
+            &setter,
+            InteractivePermissionAsk::new(bash_request("toolu")),
         ))
         .expect("an answered prompt resolves the waiting call");
 
@@ -730,23 +790,21 @@ mod tests {
     }
 
     #[test]
-    fn sink_ask_returns_none_when_the_repl_is_gone() {
-        // The dropped-queue rule `repl_sandbox_ask_flow` uses: with no resolver
-        // left, the caller falls back to its no-prompt behaviour instead of
-        // parking on a promise nothing can settle. An unmounted REPL is an
-        // applier whose queue goes nowhere.
-        let sink = create_repl_interactive_permission_sink(
-            crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn::new(
-                |updater| {
-                    drop(updater(Vec::new()));
-                },
-            ),
+    fn the_dialog_returns_none_when_the_repl_is_gone() {
+        // With no resolver left the asker does not park on a promise nothing
+        // can settle: `None` is settled as the dialog's reject. An unmounted
+        // REPL is an applier whose queue goes nowhere.
+        let setter = crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn::new(
+            |updater| {
+                drop(updater(Vec::new()));
+            },
         );
 
         assert!(
-            futures::executor::block_on(sink.ask(crate::tool::InteractivePermissionAsk::new(
-                bash_request("toolu")
-            )))
+            futures::executor::block_on(handle_interactive_permission(
+                &setter,
+                InteractivePermissionAsk::new(bash_request("toolu")),
+            ))
             .is_none()
         );
     }
@@ -1274,7 +1332,7 @@ mod tests {
             content_blocks: Vec::new(),
         });
         let mut queue = Vec::new();
-        handle_interactive_permission(&mut queue, request);
+        queue_interactive_permission(&mut queue, request);
         assert_eq!(queue[0].request.input, updated);
         assert_eq!(queue[0].request.call_input, Some(call_input));
     }

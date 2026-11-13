@@ -514,7 +514,6 @@ where
     use crate::query::{QueryEvent, QueryParams};
     use crate::services::api::claude::accumulate_usage;
     use crate::services::api::logging::EMPTY_USAGE;
-    use crate::types::permissions::{PermissionPromptChoice, PermissionPromptResponse};
 
     let ForkedAgentParams {
         prompt_messages,
@@ -543,18 +542,6 @@ where
         )
     });
     isolated.can_use_tool = can_use_tool;
-    // The fork's `canUseTool` is the caller's own (compact's, a side
-    // question's, a suggestion's), and none of them has a dialog. An isolated
-    // fork carries the avoid-prompts overlay (CC `forkedAgent.ts:362-374`),
-    // so an ask it raises is the system deny before any dialog leg is
-    // consulted; this leg covers a fork whose caller lifted that overlay,
-    // which must still not open the parent REPL inherited from the context.
-    isolated.interactive_permission_sink =
-        crate::tool::InteractivePermissionSink::new(|_ask| {
-            Box::pin(async {
-                Some(PermissionPromptResponse::new(PermissionPromptChoice::Deny))
-            })
-        });
     // The fork runs on the caller's `canUseTool`, not on the engine's wrapped
     // one, so its denials are not the ask's (`QueryEngine.ts:243-270`).
     isolated.permission_denials = crate::tool::PermissionDenials::default();

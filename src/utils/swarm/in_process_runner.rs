@@ -8,14 +8,10 @@
 //! idle teammates alive by polling the official teammate mailbox boundary for
 //! wake-up/shutdown messages. Live per-message progress is mirrored through
 //! the `runAgent` message-yield seam, and the prompt loop mirrors the official
-//! in-process autocompaction/reset branch. Teammate permission asks (#156)
-//! resolve on the path the child query actually reaches
-//! (`use_can_use_tool.rs#resolve_permission_ask`): the leader's dialog with
-//! a worker badge through the inherited `interactive_permission_sink` — wrapped
-//! per turn by [`teammate_leader_dialog_sink`], which carries CC's abort race
-//! and permission-wait report (CC `createInProcessCanUseTool`'s standard leg) —
-//! or [`resolve_teammate_ask_via_mailbox`] (CC's mailbox fallback leg) when no
-//! sink is installed.
+//! in-process autocompaction/reset branch. A teammate's permission asks run
+//! on its own `canUseTool`, [`create_in_process_can_use_tool`]: the leader's
+//! dialog with a worker badge, or [`resolve_teammate_ask_via_mailbox`] when no
+//! leader queue is registered.
 
 use crate::constants::xml::TEAMMATE_MESSAGE_TAG;
 use crate::tasks::in_process_teammate_task::{
@@ -122,116 +118,142 @@ fn teammate_user_message(content: String) -> Message {
     })
 }
 
-/// Maps to: CC `utils/swarm/inProcessRunner.ts:198-334` — the STANDARD branch
-/// of `createInProcessCanUseTool`, taken when the leader's ToolUseConfirm queue
-/// is available (`getLeaderToolUseConfirmQueue()` non-null; Rust: the context
-/// carries an `interactive_permission_sink`).
+/// Maps to: CC `utils/swarm/inProcessRunner.ts:128-447`
+/// `createInProcessCanUseTool(identity, abortController, onPermissionWaitMs)`
+/// — an in-process teammate's `canUseTool`, built per turn around that turn's
+/// controller (`:1179-1192`).
 ///
-/// The port's carrier for that branch is the sink itself, so this is a WRAPPER
-/// installed by [`run_in_process_teammate`] on the context it hands to
-/// `run_agent` — the same construction point and the same per-turn
-/// `currentWorkAbortController` CC closes over at `:1179-1192`. The queueing and
-/// the allow/reject answer stay in the leader's sink; what this adds is the two
-/// things CC's promise wrapper owns and the sink cannot know about:
+/// `forceDecision ?? hasPermissionsToUseTool` decides (`:141-149`); allow and
+/// deny pass straight through (`:152-154`). An `ask` resolves on the leader:
 ///
-/// 1. **The abort race** (CC `:179-181`, `:191-193`, `:209-221`): CC checks
-///    `abortController.signal.aborted` twice before showing UI and registers an
-///    `'abort'` listener that resolves the pending ask with
-///    `SUBAGENT_REJECT_MESSAGE`. Without it a teammate whose turn is aborted
-///    (Escape on that teammate) stays parked on a channel only the leader's
-///    dialog can answer, because `AbortController` here is a flag, not a
-///    cancellation of the awaiting future.
-/// 2. **The permission-wait report** (CC `:201`, `:205-207`): `permissionStartMs`
-///    is stamped when the entry is queued and `reportPermissionWait()` fires on
-///    EVERY resolution path (`:212` signal abort, `:247` dialog abort, `:262`
-///    allow, `:299` reject, `:320` recheck) into `onPermissionWaitMs`, which the
-///    runner turns into `totalPausedMs += waitMs` (`:1182-1191`).
-///    `Instant::elapsed` is the monotonic form of `Date.now() - permissionStartMs`.
+/// 1. **Abort before the dialog** (`:179-181`, `:191-193`): the SUBAGENT
+///    reject, nothing queued, no wait to report.
+/// 2. **The leader's dialog** (`:198-334`), taken when the leader's queue is
+///    registered (`getLeaderToolUseConfirmQueue()`, read at call time as
+///    `:195` reads it): the row carries the teammate's worker badge
+///    (`:229-232`) and races the turn's abort. The abort listener
+///    (`:209-217`) marks the decision made and withdraws the row in one
+///    updater (`claim_and_remove_from_queue`), so a dialog answer still in
+///    flight loses its claim before it persists anything; the answer side
+///    settles the queue FIFO first
+///    (`screens/repl.rs#settle_pending_permission_queue_updaters`), which
+///    gives an abort published before a keypress CC's precedence. The wait
+///    is reported on every resolution (`:201`, `:205-207`) into
+///    `totalPausedMs` (`:1182-1191`).
+/// 3. **The mailbox** (`:337-447`) when no leader queue is registered (print
+///    with `--permission-prompt-tool stdio`, for one).
 ///
-/// 3. **Entry withdrawal on abort** (CC `:210-216`): the `onAbortListener`
-///    marks the decision made (`decisionMade = true`) and then ends with
-///    `setToolUseConfirmQueue(queue => queue.filter(item => item.toolUseID !==
-///    toolUseID))`. The teammate has stopped waiting, so the leader's dialog row
-///    must go with it — otherwise the human answers a prompt for a tool use
-///    nobody is listening to, and the answer is a silent no-op
-///    (`PermissionPromptResponder::respond` returns false once the waiter is
-///    gone) that nonetheless persisted its rules. Both halves travel one updater
-///    (`claim_and_remove_from_queue`), because CC's two statements are adjacent
-///    and synchronous while this port's updater is applied by the REPL later.
-///    The updater that reaches a queued row from outside the REPL is
-///    `leader_permission_bridge.rs#get_leader_tool_use_confirm_queue`, CC's own
-///    `:195` accessor, read at call time exactly as CC reads it.
-///
-///    The claim cannot be taken HERE, synchronously, the way CC's `:211`
-///    `decisionMade = true` is: the row's responder is created inside the
-///    leader sink's per-ask closure
-///    (`interactive_handler.rs#create_repl_interactive_permission_sink`) and
-///    never comes back out — this site holds `tool_use_id` and the pending
-///    `leader_sink.ask` future, nothing else. What restores CC's ORDER is the
-///    answer side settling the queue FIFO before it addresses a row
-///    (`screens/repl.rs#settle_pending_permission_queue_updaters`), so an abort
-///    published before a keypress is applied before that keypress can claim.
-///
-/// Note which paths withdraw: CC filters in the SIGNAL listener (`:214-216`)
-/// and in `recheckPermission` (`:321-323`), but NOT in the entry's own
-/// `onAbort` (`:240-249`) — there the dialog is already removing itself.
-///
-/// `None` (abort, or a leader that dropped the entry) is settled by the asker
-/// as the dialog's reject (`use_can_use_tool.rs#resolve_permission_ask`), which
-/// for a teammate is CC's `{ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE }`
-/// once `cancel_and_abort` picks the subagent copy.
-fn teammate_leader_dialog_sink(
-    leader_sink: crate::tool::InteractivePermissionSink,
-    task_id: String,
+/// An ask that ends unanswered is the dialog's reject, which
+/// `cancel_and_abort` turns into `SUBAGENT_REJECT_MESSAGE` for the teammate
+/// (`:212-213`, `:388-391`, `:435-438`) without aborting it.
+pub(crate) fn create_in_process_can_use_tool(
     abort_controller: AbortController,
-) -> crate::tool::InteractivePermissionSink {
-    crate::tool::InteractivePermissionSink::new(
-        move |ask: crate::tool::InteractivePermissionAsk| {
-            let leader_sink = leader_sink.clone();
-            let task_id = task_id.clone();
+    task_id: String,
+) -> crate::tool::CanUseToolCallback {
+    crate::tool::CanUseToolCallback::new_async_fallible(
+        move |tool, input, context, assistant_message, tool_use_id, force_decision| {
             let abort_controller = abort_controller.clone();
+            let task_id = task_id.clone();
             Box::pin(async move {
-                // CC `:179-181` / `:191-193`: aborted before the dialog is
-                // shown → SUBAGENT reject without queueing anything, and no
-                // wait to report (`reportPermissionWait` is not reached).
-                if abort_controller.is_aborted() {
-                    return None;
-                }
-                // CC `:231` `toolUseID` — the row this ask owns, and the key
-                // the abort listener withdraws it by.
-                let tool_use_id = ask.request.tool_use_id.clone();
-                // CC `:201` `const permissionStartMs = Date.now()`.
-                let permission_start = std::time::Instant::now();
-                let mut abort_signal = abort_controller.signal();
-                let response = tokio::select! {
-                    // `biased` is CC's `decisionMade` guard: an answer that has
-                    // already arrived is a decision made, and a simultaneous
-                    // abort must not overwrite it. `select!` is otherwise random.
-                    biased;
-                    // CC `:230` `toolUseContext` travels to the leader's row
-                    // untouched — this wrapper owns the abort race and the wait
-                    // report, not the payload.
-                    response = leader_sink.ask(ask) => response,
-                    // CC `:209-221` `abortController.signal.addEventListener(
-                    // 'abort', onAbortListener, { once: true })`.
-                    _ = abort_signal.aborted() => {
-                        // CC `:210-216` — `decisionMade = true` and then the
-                        // filter, so a dialog answer still in flight loses its
-                        // claim and stops before it persists anything.
-                        if let Some(setter) =
-                            crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
-                        {
-                            setter.claim_and_remove_from_queue(&tool_use_id);
-                        }
-                        None
-                    }
+                use crate::hooks::use_can_use_tool::CanUseToolResult;
+                use crate::types::permissions::{PermissionPromptChoice, PermissionPromptResponse};
+                let result = crate::hooks::use_can_use_tool::has_permissions_or_forced(
+                    tool,
+                    input,
+                    context,
+                    assistant_message,
+                    tool_use_id,
+                    force_decision,
+                )
+                .await;
+                let CanUseToolResult::Ask(mut request) = result else {
+                    return result.into_decision();
                 };
-                // CC `:205-207` `reportPermissionWait()`.
-                crate::tasks::in_process_teammate_task::record_teammate_permission_wait_ms(
-                    &task_id,
-                    permission_start.elapsed().as_millis() as u64,
+                let rejected = |context: &crate::tool::ToolUseContext| {
+                    crate::hooks::use_can_use_tool::cancel_and_abort_decision(
+                        &tool.name,
+                        context,
+                        None,
+                        false,
+                        Vec::new(),
+                    )
+                };
+                if abort_controller.is_aborted() {
+                    return Ok(rejected(context));
+                }
+                crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
+                    &mut request,
                 );
-                response
+                if abort_controller.is_aborted() {
+                    return Ok(rejected(context));
+                }
+                let identity = crate::utils::teammate_context::get_teammate_context()
+                    .filter(|identity| identity.is_in_process);
+                let response = match crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue() {
+                    Some(setter) => {
+                        let worker_badge = identity.as_ref().and_then(|identity| {
+                            identity.color.clone().map(|color| {
+                                crate::types::permissions::PermissionWorkerBadge {
+                                    name: identity.agent_name.clone(),
+                                    color: Some(color),
+                                }
+                            })
+                        });
+                        let permission_start = std::time::Instant::now();
+                        let mut abort_signal = abort_controller.signal();
+                        let ask = crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
+                            request.clone(),
+                        )
+                        .with_worker_badge(worker_badge)
+                        .with_asking_tool_use_context(context);
+                        let response = tokio::select! {
+                            // `biased` is `decisionMade`: an answer that has
+                            // already arrived is a decision made, and a
+                            // simultaneous abort must not overwrite it.
+                            biased;
+                            response = crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(&setter, ask) => response,
+                            _ = abort_signal.aborted() => {
+                                setter.claim_and_remove_from_queue(&request.tool_use_id);
+                                None
+                            }
+                        };
+                        crate::tasks::in_process_teammate_task::record_teammate_permission_wait_ms(
+                            &task_id,
+                            permission_start.elapsed().as_millis() as u64,
+                        );
+                        response
+                    }
+                    None => match identity.as_ref() {
+                        Some(identity) => {
+                            let response =
+                                resolve_teammate_ask_via_mailbox(identity, &request, &abort_controller)
+                                    .await;
+                            // CC `:356-360` `onAllow` → `persistPermissionUpdates(permissionUpdates)`.
+                            if let Some(response) = response.as_ref()
+                                && response.choice != PermissionPromptChoice::Deny
+                                && !response.permission_updates.is_empty()
+                            {
+                                if let Err(error) =
+                                    crate::utils::permissions::permission_update::persist_permission_updates(
+                                        &response.permission_updates,
+                                    )
+                                {
+                                    crate::utils::debug::log_for_debugging(&error.to_string());
+                                }
+                            }
+                            response
+                        }
+                        None => None,
+                    },
+                };
+                // Both of the leader's answers resolve with `userModified:
+                // false` (`:283-290`, `:363-369`).
+                let response = response
+                    .unwrap_or_else(|| PermissionPromptResponse::new(PermissionPromptChoice::Deny))
+                    .with_user_modified(Some(false));
+                Ok(crate::hooks::use_can_use_tool::decision_for_dialog_answer(
+                    response, &request, input, context,
+                ))
             })
         },
     )
@@ -240,16 +262,7 @@ fn teammate_leader_dialog_sink(
 /// Maps to: CC `utils/swarm/inProcessRunner.ts:337-447` — the MAILBOX FALLBACK
 /// branch of `createInProcessCanUseTool`, taken when the leader's
 /// ToolUseConfirm queue is unavailable (`getLeaderToolUseConfirmQueue()`
-/// returns null; Rust: the context has no `interactive_permission_sink`).
-///
-/// #156 re-homed this from the deleted `create_in_process_can_use_tool`
-/// callback: that callback fed `RunAgentInput.can_use_tool`, which #141
-/// deliberately never read, so none of it ever ran. The live caller is
-/// `use_can_use_tool.rs#resolve_permission_ask` (the path a teammate's ask
-/// actually reaches). The evaluation half of the deleted callback
-/// (`hasPermissionsToUseTool` + non-ask passthrough) is NOT re-homed — the
-/// child query's own permission gate already runs it, which is the single
-/// evaluation #141 established.
+/// returns null). Its caller is [`create_in_process_can_use_tool`].
 ///
 /// CC ordering preserved: register the response callback BEFORE sending
 /// (`inProcessRunner.ts:350-352`), send via mailbox (`:383`), then poll the
@@ -280,7 +293,7 @@ fn teammate_leader_dialog_sink(
 /// state belongs to the out-of-process `swarmWorkerHandler.ts`).
 ///
 /// `None` means unresolved (send failed / aborted); the asker settles it as
-/// the dialog's reject (`use_can_use_tool.rs#resolve_permission_ask`), which
+/// the dialog's reject ([`create_in_process_can_use_tool`]), which
 /// `cancel_and_abort` turns into the SUBAGENT reject copy — CC's
 /// `resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })` at
 /// `:388-391` / `:435-438`. A failed send differs: CC fires it with `void`
@@ -1235,9 +1248,8 @@ fn finish_teammate_turn(
 /// loop. This port keeps the teammate alive between turns and mirrors the
 /// official task claiming, mailbox, permission, live-progress, and in-process
 /// compaction branches. Permission asks bubble to the leader through the
-/// per-turn [`teammate_leader_dialog_sink`] wrapper this installs (CC
-/// `:1179-1192`), or [`resolve_teammate_ask_via_mailbox`] when no leader sink
-/// is installed.
+/// per-turn [`create_in_process_can_use_tool`] this installs (CC
+/// `:1179-1192`).
 pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::Result<()> {
     let InProcessRunnerConfig {
         identity,
@@ -1288,23 +1300,6 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         .content_replacement_state
         .as_ref()
         .map(|_| crate::utils::tool_result_storage::ContentReplacementState::new());
-    // Maps to CC `inProcessRunner.ts:104` `getLeaderToolUseConfirmQueue` — the
-    // leader's dialog leg as this port carries it. Captured ONCE, before the
-    // loop wraps it per turn, so iteration N+1 wraps the leader's sink and not
-    // iteration N's wrapper (which closes over a dead turn controller).
-    //
-    // CC's guard is the queue the REPL registers (`:195`), not the spawner's
-    // `canUseTool`. In print with `--permission-prompt-tool stdio` the
-    // inherited sink asks the SDK and no queue is registered, so the teammate
-    // takes the mailbox fallback, as CC's does.
-    let leader_permission_sink =
-        if crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
-            .is_some()
-        {
-            tool_use_context.interactive_permission_sink.clone()
-        } else {
-            crate::tool::InteractivePermissionSink::default()
-        };
     // The teammate runs on its own `canUseTool` (`:1179-1192`), not on the
     // engine's wrapped one, so its denials are not the ask's
     // (`QueryEngine.ts:243-270`).
@@ -1368,22 +1363,11 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         // Maps to: CC `inProcessRunner.ts:1179-1192` — `canUseTool:
         // createInProcessCanUseTool(identity, currentWorkAbortController,
         // waitMs => updateTaskState(taskId, ... totalPausedMs ...))`, rebuilt
-        // per iteration around THIS turn's controller. The guard is CC's own
-        // `if (setToolUseConfirmQueue)` (`:198`): with no leader queue the ask
-        // must still reach the mailbox fallback, and
-        // `use_can_use_tool.rs#resolve_permission_ask` selects that leg by
-        // `interactive_permission_sink.is_some()` — installing a wrapper over an
-        // absent leader sink would report a dialog leg that cannot answer, and
-        // keeping an inherited non-leader sink would skip the mailbox.
-        tool_use_context.interactive_permission_sink = if leader_permission_sink.is_some() {
-            teammate_leader_dialog_sink(
-                leader_permission_sink.clone(),
-                task_id.clone(),
-                tool_use_context.abort_controller.clone(),
-            )
-        } else {
-            crate::tool::InteractivePermissionSink::default()
-        };
+        // per iteration around THIS turn's controller.
+        tool_use_context.can_use_tool = create_in_process_can_use_tool(
+            tool_use_context.abort_controller.clone(),
+            task_id.clone(),
+        );
         let progress_tracker = Arc::new(Mutex::new(
             crate::tasks::local_agent_task::create_progress_tracker(),
         ));
@@ -1464,16 +1448,11 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
                         // registers itself as derived from the lifetime
                         // identity on `tool_use_context`.
                         cwd_registration: None,
-                        // #156: no canUseTool param — CC `inProcessRunner.ts:1179`
-                        // hands `createInProcessCanUseTool(...)` into runAgent so
-                        // `query()` threads it to the child's tool execution; this
-                        // port's teammate permission behaviors live on the ask
-                        // path the child actually reaches
-                        // (`use_can_use_tool.rs#resolve_permission_ask`: the
-                        // `teammate_leader_dialog_sink` wrapper installed above,
+                        // CC `inProcessRunner.ts:1179` hands
+                        // `createInProcessCanUseTool(...)` into runAgent; here it
+                        // rides `tool_use_context.can_use_tool`, installed above,
                         // which `create_subagent_context`'s clone carries to the
-                        // child, or `resolve_teammate_ask_via_mailbox` when no
-                        // leader sink exists).
+                        // child.
                         parent_tool_use_id: None,
                         on_progress: None,
                         background_task_id: None,
@@ -2456,24 +2435,61 @@ mod tests {
         );
     }
 
+    /// A teammate's `canUseTool` asked about a `cargo build` Bash call, which
+    /// the permission engine leaves to a dialog, run inside the teammate's
+    /// scope (CC `teammateContext.ts`).
+    fn teammate_can_use_tool_ask(
+        abort: &AbortController,
+        task_id: &str,
+        tool_use_id: &str,
+    ) -> crate::types::permissions::PermissionDecision {
+        let can_use_tool = create_in_process_can_use_tool(abort.clone(), task_id.to_string());
+        let mut context = ToolUseContext::default();
+        context.tools = vec![crate::tools::bash_tool::bash_tool_schema()];
+        context.agent_id = Some("reviewer@alpha".to_string());
+        let tool = context.tools[0].clone();
+        let assistant = crate::types::message::AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: Vec::new(),
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+        let input = serde_json::json!({ "command": "cargo build" });
+        block_on(crate::utils::teammate_context::run_with_teammate_context(
+            teammate_context("reviewer"),
+            can_use_tool.decide_async(&tool, &input, &context, &assistant, tool_use_id, None),
+        ))
+        .expect("the ask does not abort")
+        .expect("an installed canUseTool decides")
+    }
+
+    fn subagent_reject() -> String {
+        crate::hooks::tool_permission::permission_context::cancel_and_abort_message(true, None)
+    }
+
     /// Maps to: CC `inProcessRunner.ts:198-208`, `:250-291` — the standard leg
-    /// hands the ask to the leader's queue and reports the wait it cost into
-    /// `onPermissionWaitMs` (`:262` on allow) → `totalPausedMs` (`:1182-1191`).
+    /// hands the ask to the leader's queue with the teammate's worker badge
+    /// and reports the wait it cost into `onPermissionWaitMs` (`:262` on
+    /// allow) → `totalPausedMs` (`:1182-1191`).
     #[test]
     fn teammate_dialog_ask_reports_its_wait_into_total_paused_ms() {
         let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
             .lock()
             .unwrap();
+        let _bridge_lock =
+            crate::utils::swarm::leader_permission_bridge::TEST_LEADER_PERMISSION_BRIDGE_LOCK
+                .lock()
+                .unwrap();
         crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         let task_id = register_task("reviewer");
 
         let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
-        let leader_sink =
-            crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
-                leader.setter.clone(),
-            );
+        crate::utils::swarm::leader_permission_bridge::register_leader_tool_use_confirm_queue(
+            leader.setter.clone(),
+        );
         let abort = AbortController::default();
-        let sink = teammate_leader_dialog_sink(leader_sink, task_id.clone(), abort.clone());
 
         // The leader takes a measurable moment before answering; CC measures
         // exactly that span (`Date.now() - permissionStartMs`).
@@ -2483,8 +2499,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             assert!(
                 queue[0].responder.respond(
-                    crate::types::permissions::PermissionPromptResponse::new(
-                        crate::types::permissions::PermissionPromptChoice::AllowOnce,
+                    crate::types::permissions::PermissionPromptResponse::allow_once_with_input(
+                        serde_json::json!({ "command": "cargo build --release" }),
                     )
                 ),
                 "the teammate must still be waiting on the entry"
@@ -2492,29 +2508,19 @@ mod tests {
             queue[0].clone()
         });
 
-        let response = block_on(
-            sink.ask(
-                crate::tool::InteractivePermissionAsk::new(mailbox_ask_request(
-                    "toolu_dialog",
-                    "cargo build",
-                ))
-                .with_worker_badge(Some(
-                    crate::types::permissions::PermissionWorkerBadge {
-                        name: "reviewer".to_string(),
-                        color: Some("green".to_string()),
-                    },
-                )),
-            ),
-        )
-        .expect("the leader's answer resolves the teammate's ask");
+        let decision = teammate_can_use_tool_ask(&abort, &task_id, "toolu_dialog");
         let queued = answerer.join().expect("answerer panicked");
+        crate::utils::swarm::leader_permission_bridge::unregister_leader_tool_use_confirm_queue();
 
-        assert_eq!(
-            response.choice,
-            crate::types::permissions::PermissionPromptChoice::AllowOnce
-        );
-        // CC `:234-236` `workerBadge: identity.color ? {...} : undefined` — the
-        // wrapper forwards it untouched.
+        // The leader's allow resolves with `userModified: false` (`:283-290`).
+        assert!(matches!(
+            decision,
+            crate::types::permissions::PermissionDecision::Allow {
+                user_modified: Some(false),
+                ..
+            }
+        ));
+        // CC `:234-236` `workerBadge: identity.color ? {...} : undefined`.
         assert_eq!(
             queued
                 .worker_badge
@@ -2533,18 +2539,11 @@ mod tests {
     }
 
     /// Maps to: CC `inProcessRunner.ts:209-221` — the `'abort'` listener resolves
-    /// the pending ask with `SUBAGENT_REJECT_MESSAGE` (this port: `None`, which
-    /// the caller turns into the same deny), reports the wait
+    /// the pending ask with `SUBAGENT_REJECT_MESSAGE`, reports the wait
     /// (`:212 reportPermissionWait()`), and WITHDRAWS its own row from the
     /// leader's queue (`:214-216`), instead of leaving the teammate parked on a
     /// dialog only the leader can answer — or leaving the human answering a
     /// dialog nobody is parked on.
-    ///
-    /// OLD SHAPE: the withdrawal had no carrier
-    /// (`leaderPermissionBridge.ts#getLeaderToolUseConfirmQueue` was missing),
-    /// so the row survived until the REPL's own cancel path cleared the whole
-    /// queue and answering it was a silent no-op. `leader.queue` would still
-    /// hold one row at the end of this test.
     #[test]
     fn teammate_dialog_ask_withdraws_its_row_and_stops_waiting_when_the_turn_aborts() {
         let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
@@ -2563,12 +2562,7 @@ mod tests {
         crate::utils::swarm::leader_permission_bridge::register_leader_tool_use_confirm_queue(
             leader.setter.clone(),
         );
-        let leader_sink =
-            crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
-                leader.setter.clone(),
-            );
         let abort = AbortController::default();
-        let sink = teammate_leader_dialog_sink(leader_sink, task_id.clone(), abort.clone());
 
         // Nobody ever answers; the turn is aborted while the dialog is up.
         let versions = leader.versions.clone();
@@ -2585,12 +2579,14 @@ mod tests {
             })
         };
 
-        let response = block_on(sink.ask(crate::tool::InteractivePermissionAsk::new(
-            mailbox_ask_request("toolu_dialog_abort", "cargo build"),
-        )));
+        let decision = teammate_can_use_tool_ask(&abort, &task_id, "toolu_dialog_abort");
         aborter.join().expect("aborter panicked");
 
-        assert!(response.is_none(), "abort must not wait for the leader");
+        assert!(matches!(
+            &decision,
+            crate::types::permissions::PermissionDecision::Ask { message, .. }
+                if *message == subagent_reject()
+        ));
         assert!(
             leader.queue.lock().unwrap().is_empty(),
             "CC `:214-216` withdraws the row the aborted ask owned"
@@ -2606,51 +2602,6 @@ mod tests {
         crate::utils::swarm::leader_permission_bridge::unregister_leader_tool_use_confirm_queue();
     }
 
-    /// The withdrawal's null branch: CC's `:214-216` runs
-    /// `setToolUseConfirmQueue(...)` on the setter captured at `:195`, the
-    /// same one that pushed the row. With no registered leader queue the
-    /// wrapper's own withdrawal has nothing to go through, so the row leaves
-    /// through the dialog leg that pushed it, whose dropped ask withdraws it
-    /// (`interactive_handler.rs#create_repl_interactive_permission_sink`), and
-    /// the abort still stops the teammate waiting.
-    #[test]
-    fn teammate_dialog_abort_without_a_registered_bridge_still_stops_waiting() {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        let _bridge_lock =
-            crate::utils::swarm::leader_permission_bridge::TEST_LEADER_PERMISSION_BRIDGE_LOCK
-                .lock()
-                .unwrap();
-        crate::utils::swarm::leader_permission_bridge::unregister_leader_tool_use_confirm_queue();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
-        let task_id = register_task("reviewer");
-
-        let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
-        let leader_sink =
-            crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
-                leader.setter.clone(),
-            );
-        let abort = AbortController::default();
-        let sink = teammate_leader_dialog_sink(leader_sink, task_id.clone(), abort.clone());
-
-        let versions = leader.versions.clone();
-        let aborter = std::thread::spawn(move || {
-            let queue = versions.recv_blocking().expect("entry must be queued");
-            abort.abort();
-            std::thread::sleep(Duration::from_millis(50));
-            drop(queue);
-        });
-
-        let response = block_on(sink.ask(crate::tool::InteractivePermissionAsk::new(
-            mailbox_ask_request("toolu_dialog_abort_no_bridge", "cargo build"),
-        )));
-        aborter.join().expect("aborter panicked");
-
-        assert!(response.is_none());
-        assert!(leader.queue.lock().unwrap().is_empty());
-    }
-
     /// Maps to: CC `inProcessRunner.ts:179-181` / `:191-193` — the two
     /// pre-dialog `abortController.signal.aborted` checks: nothing is queued,
     /// and `reportPermissionWait` is never reached.
@@ -2659,23 +2610,28 @@ mod tests {
         let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
             .lock()
             .unwrap();
+        let _bridge_lock =
+            crate::utils::swarm::leader_permission_bridge::TEST_LEADER_PERMISSION_BRIDGE_LOCK
+                .lock()
+                .unwrap();
         crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         let task_id = register_task("reviewer");
 
         let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
-        let leader_sink =
-            crate::hooks::tool_permission::handlers::interactive_handler::create_repl_interactive_permission_sink(
-                leader.setter.clone(),
-            );
+        crate::utils::swarm::leader_permission_bridge::register_leader_tool_use_confirm_queue(
+            leader.setter.clone(),
+        );
         let abort = AbortController::default();
         abort.abort();
-        let sink = teammate_leader_dialog_sink(leader_sink, task_id.clone(), abort);
 
-        let response = block_on(sink.ask(crate::tool::InteractivePermissionAsk::new(
-            mailbox_ask_request("toolu_dialog_pre_abort", "cargo build"),
-        )));
+        let decision = teammate_can_use_tool_ask(&abort, &task_id, "toolu_dialog_pre_abort");
+        crate::utils::swarm::leader_permission_bridge::unregister_leader_tool_use_confirm_queue();
 
-        assert!(response.is_none());
+        assert!(matches!(
+            &decision,
+            crate::types::permissions::PermissionDecision::Ask { message, .. }
+                if *message == subagent_reject()
+        ));
         assert!(
             leader.queue.lock().unwrap().is_empty(),
             "no dialog may be queued"

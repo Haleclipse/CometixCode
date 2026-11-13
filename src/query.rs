@@ -26,9 +26,6 @@ use crate::types::message::{
     Attachment, GroupedToolUseMessage, RenderableMessage, RenderableMessageKind, SystemMessage,
     SystemMessageLevel, TombstoneMessage, ToolUseProgressMessage, ToolUseStatus, UserContent,
 };
-use crate::types::permissions::{
-    PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
-};
 use crate::utils::classifier_approvals::ClassifierChecking;
 use crate::utils::process_env::JsTruthy;
 use std::{sync::Arc, time::Duration};
@@ -1413,8 +1410,6 @@ where
             .as_ref()
             .map(|executor| executor.wakeup_receiver());
         let mut streaming_executor_tool_use_ids = std::collections::HashSet::<String>::new();
-        let mut streaming_deferred_updates =
-            Vec::<crate::services::tools::tool_orchestration::MessageUpdate>::new();
         let mut streaming_deferred_model_messages = Vec::<crate::types::message::Message>::new();
         let mut tool_results = Vec::<crate::types::message::UserMessage>::new();
         // Maps to CC `query.ts` `toolResults: (UserMessage | AttachmentMessage)[]`.
@@ -1423,34 +1418,12 @@ where
         // their ordering and model normalization remain lossless.
         let mut tool_result_attachments = Vec::<crate::types::message::Message>::new();
         let mut processed_tool_use_ids = std::collections::HashSet::<String>::new();
-        let mut streaming_pending_permission_decisions =
-            std::collections::HashMap::<String, PermissionPromptResponse>::new();
-        let mut streaming_permission_requests_sent = std::collections::HashSet::<String>::new();
-        // Answers to the asks this iteration starts ahead of their tool's turn
-        // (`start_permission_ask`).
-        let (ask_tx, ask_rx) = async_channel::unbounded::<(String, PermissionPromptResponse)>();
 
         loop {
             let item = tokio::select! {
                             command = command_rx.recv() => match command {
                                 Ok(QueryCommand::Abort) | Err(_) => {
                                     abort_controller.abort();
-                                    // CC `structuredIO.ts:639-649`: the interrupt rejects
-                                    // every pending SDK request, and each catch settles
-                                    // its `canUseTool` as a deny, which the engine records
-                                    // (`QueryEngine.ts:261-268`). A streamed ask still
-                                    // pending is one sent and not yet answered.
-                                    for update in &streaming_deferred_updates {
-                                        if let Some(request) = update.permission_request.as_ref() {
-                                            if streaming_permission_requests_sent
-                                                .contains(&request.tool_use_id)
-                                                && !streaming_pending_permission_decisions
-                                                    .contains_key(&request.tool_use_id)
-                                            {
-                                                params.tool_use_context.permission_denials.push(request);
-                                            }
-                                        }
-                                    }
                                     // The scan list is CC's `assistantMessages`
                                     // (`query.ts:1015-1052`): the assistants this attempt
                                     // yielded, so the interrupt tool_results below pair
@@ -1590,58 +1563,6 @@ where
                                     return Ok(transitions::Terminal::new("aborted_streaming"));
                                 }
                             },
-                            asked = ask_rx.recv() => {
-                                // A streamed tool's ask, started by
-                                // `drain_streaming_executor_updates`, has an answer.
-                                let Ok((tool_use_id, response)) = asked else {
-                                    continue;
-                                };
-                                if streaming_tool_executor.is_some() {
-                                    let deferred_index = streaming_deferred_updates.iter().position(|update| {
-                                        update.permission_request.as_ref().map(|request| request.tool_use_id.as_str())
-                                            == Some(tool_use_id.as_str())
-                                    });
-                                    if let Some(index) = deferred_index {
-                                        let update = streaming_deferred_updates.remove(index);
-                                        if let Some(permission_request) = update.permission_request.clone() {
-            let mut current_tool_use_context = streaming_tool_executor
-                                                .as_ref()
-                                                .map(|executor| executor.get_updated_context())
-                                                .unwrap_or_else(|| update.new_context.clone());
-                                            current_tool_use_context.messages = messages_for_query.clone();
-                                            install_tool_progress_sink(&mut current_tool_use_context, &event_tx);
-
-                                            if let Some(executor) = streaming_tool_executor.as_mut() {
-                                                executor.sync_tool_use_context(current_tool_use_context.clone());
-                                                let continuation_updates = executor
-                                                    .continue_after_permission(
-                                                        permission_request,
-                                                        response.clone(),
-                                                        current_tool_use_context,
-                                                    )
-                                                    .await;
-                                                for continuation_update in continuation_updates {
-                                                    if let Some(terminal) = process_streaming_completed_tool_update(
-                                                        continuation_update,
-                                                        &event_tx,
-                                                        &mut tool_results,
-                                                        &mut processed_tool_use_ids,
-                                                        &mut streaming_deferred_model_messages,
-                                                    )
-                                                    .await
-                                                    {
-                                                        return Ok(terminal);
-                                                    }
-                                                }
-                                                continue;
-                                            }
-                                        }
-                                        streaming_deferred_updates.insert(index, update);
-                                    }
-                                }
-                                streaming_pending_permission_decisions.insert(tool_use_id, response);
-                                continue;
-                            }
                             _ = async {
                                 if let Some(rx) = &streaming_tool_wakeup_rx {
                                     let _ = rx.recv().await;
@@ -1657,9 +1578,6 @@ where
                                         executor,
                                         &abort_controller,
                                         &event_tx,
-                                        &ask_tx,
-                                        &mut streaming_permission_requests_sent,
-                                        &mut streaming_deferred_updates,
                                         &mut tool_results,
                                         &mut processed_tool_use_ids,
                                         &mut streaming_deferred_model_messages,
@@ -1703,10 +1621,7 @@ where
                 tool_results.clear();
                 processed_tool_use_ids.clear();
                 streaming_executor_tool_use_ids.clear();
-                streaming_deferred_updates.clear();
                 streaming_deferred_model_messages.clear();
-                streaming_pending_permission_decisions.clear();
-                streaming_permission_requests_sent.clear();
                 streaming_text_message_uuid = None;
                 streaming_thinking_message_uuid = None;
                 emitted_assistant_content = false;
@@ -2280,9 +2195,6 @@ where
                     executor,
                     &abort_controller,
                     &event_tx,
-                    &ask_tx,
-                    &mut streaming_permission_requests_sent,
-                    &mut streaming_deferred_updates,
                     &mut tool_results,
                     &mut processed_tool_use_ids,
                     &mut streaming_deferred_model_messages,
@@ -2856,17 +2768,13 @@ where
                 // `runTools(...)` once `tengu_streaming_tool_execution2` is
                 // enabled. The executor was populated as tool_use blocks
                 // arrived during model streaming; hand it the context with the
-                // live permission read before draining queued work after any
-                // pause/resume.
+                // live permission read before draining queued work.
                 let mut updates = Vec::new();
-                updates.append(&mut streaming_deferred_updates);
-                if !updates.iter().any(|update| update.blocked_on_permission) {
-                    if let Some(executor) = streaming_tool_executor.as_mut() {
-                        executor.sync_tool_use_context(tool_use_context.clone());
-                        let remaining_updates = executor.get_remaining_results();
-                        tool_use_context = executor.get_updated_context();
-                        updates.extend(remaining_updates);
-                    }
+                if let Some(executor) = streaming_tool_executor.as_mut() {
+                    executor.sync_tool_use_context(tool_use_context.clone());
+                    let remaining_updates = executor.get_remaining_results();
+                    tool_use_context = executor.get_updated_context();
+                    updates.extend(remaining_updates);
                 }
                 updates
             } else {
@@ -2951,403 +2859,187 @@ where
 
                 let mut current_tool_use_context = tool_use_context.clone();
                 current_tool_use_context.messages = messages_for_query.clone();
-                let mut pre_tool_prevent_continuation = false;
-                let mut pre_tool_stop_reason = None;
-                let (forced_choice, should_ask) = if using_streaming_tool_execution {
-                    // StreamingToolExecutor runs the pre-tool and permission-request
-                    // hook seam before yielding an interactive permission update.
-                    // Query only pauses/resumes the actor here; rerunning hooks
-                    // would duplicate CC `toolExecution.ts` side effects.
-                    (
-                        update.forced_choice,
-                        update.blocked_on_permission && update.forced_choice.is_none(),
-                    )
-                } else {
-                    // Each non-streaming step re-runs the A5 carry check;
-                    // see `tool_execution::cwd_override_missing_from_task_local`.
-                    let pre_tool_prepare = crate::services::tools::tool_execution::enter_missing_cwd_override(
+                // Each non-streaming step re-runs the A5 carry check;
+                // see `tool_execution::cwd_override_missing_from_task_local`.
+                let pre_tool_prepare = crate::services::tools::tool_execution::enter_missing_cwd_override(
+                    &current_tool_use_context,
+                    &permission_request.tool_name,
+                    Box::pin(crate::services::tools::tool_execution::prepare_permission_request_before_prompt(
+                        &permission_request,
                         &current_tool_use_context,
-                        &permission_request.tool_name,
-                        Box::pin(crate::services::tools::tool_execution::prepare_permission_request_before_prompt(
-                            &permission_request,
-                            &current_tool_use_context,
-                        )),
-                    )
-                    .await;
-                    pre_tool_prevent_continuation = pre_tool_prepare.prevent_continuation;
-                    pre_tool_stop_reason = pre_tool_prepare.stop_reason.clone();
-                    for hook_message in pre_tool_prepare.hook_messages {
-                        if event_tx.send(QueryEvent::Row(hook_message)).await.is_err() {
-                            return Ok(transitions::Terminal::new("aborted_tools"));
-                        }
+                    )),
+                )
+                .await;
+                let pre_tool_prevent_continuation = pre_tool_prepare.prevent_continuation;
+                let pre_tool_stop_reason = pre_tool_prepare.stop_reason.clone();
+                for hook_message in pre_tool_prepare.hook_messages {
+                    if event_tx.send(QueryEvent::Row(hook_message)).await.is_err() {
+                        return Ok(transitions::Terminal::new("aborted_tools"));
                     }
-                    for model_message in pre_tool_prepare.hook_model_messages {
-                        if event_tx
-                            .send(QueryEvent::ModelMessage(model_message.clone()))
-                            .await
-                            .is_err()
-                        {
-                            return Ok(transitions::Terminal::new("aborted_tools"));
-                        }
-                        append_tool_update_to_tool_results(model_message, &mut tool_results);
+                }
+                for model_message in pre_tool_prepare.hook_model_messages {
+                    if event_tx
+                        .send(QueryEvent::ModelMessage(model_message.clone()))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(transitions::Terminal::new("aborted_tools"));
                     }
-                    permission_request = pre_tool_prepare.request;
-                    let hook_choice =
-                        crate::services::tools::tool_execution::merge_forced_permission_choices(
-                            pre_tool_prepare.forced_choice,
-                            update.forced_choice,
-                        );
-                    let assistant_for_tool = assistant_messages.iter().rev().find(|assistant| {
-                        assistant_tool_use_blocks(assistant)
-                            .iter()
-                            .any(|tool_use| tool_use.id.0 == permission_request.tool_use_id)
-                    });
-                    let permission_error_identity = (
-                        permission_request.tool_use_id.clone(),
-                        permission_request.tool_name.clone(),
+                    append_tool_update_to_tool_results(model_message, &mut tool_results);
+                }
+                permission_request = pre_tool_prepare.request;
+                let hook_choice =
+                    crate::services::tools::tool_execution::merge_forced_permission_choices(
+                        pre_tool_prepare.forced_choice,
+                        update.forced_choice,
                     );
-                    let required = crate::services::tools::tool_execution::enter_missing_cwd_override(
+                let assistant_for_tool = assistant_messages.iter().rev().find(|assistant| {
+                    assistant_tool_use_blocks(assistant)
+                        .iter()
+                        .any(|tool_use| tool_use.id.0 == permission_request.tool_use_id)
+                });
+                let permission_error_identity = (
+                    permission_request.tool_use_id.clone(),
+                    permission_request.tool_name.clone(),
+                );
+                // `resolveHookPermissionDecision` → `canUseTool`, whose `ask`
+                // the context's `canUseTool` answers itself (the REPL's dialog,
+                // the SDK, a teammate's leader, or a refusal). The interrupt
+                // races the whole of it.
+                let resolution = wait_for_permission_decision(
+                    &command_rx,
+                    crate::services::tools::tool_execution::enter_missing_cwd_override(
                         &current_tool_use_context,
                         &permission_error_identity.1,
                         Box::pin(crate::services::tools::tool_execution::apply_required_can_use_tool_after_hooks(
-                            permission_request,
+                            permission_request.clone(),
                             &current_tool_use_context,
                             assistant_for_tool,
                             hook_choice,
                             pre_tool_prepare.hook_supplied_updated_input,
                         )),
-                    )
-                    .await;
-                    let required = match required {
-                        Ok(required) => required,
-                        Err(error) => {
-                            let failed = crate::services::tools::tool_execution::permission_check_error_result(
-                                &permission_error_identity.0, &permission_error_identity.1, assistant_for_tool, &error,
-                            );
-                            if let Some(message) = failed.message {
-                                if emit_tool_result_renderable_message(&event_tx, message)
-                                    .await
-                                    .is_err()
-                                {
-                                    return Ok(transitions::Terminal::new("aborted_tools"));
-                                }
-                            }
-                            if let Some(user_message) = failed.tool_result {
-                                processed_tool_use_ids.insert(permission_error_identity.0);
-                                if event_tx
-                                    .send(QueryEvent::ModelMessage(Message::User(
-                                        user_message.clone(),
-                                    )))
-                                    .await
-                                    .is_err()
-                                {
-                                    return Ok(transitions::Terminal::new("aborted_tools"));
-                                }
-                                tool_results.push(user_message);
-                            }
-                            continue;
+                    ),
+                )
+                .await;
+                let Some(required) = resolution else {
+                    // CC `structuredIO.ts:639-649`: the interrupt
+                    // rejects the pending SDK request, and the
+                    // catch settles `canUseTool` as a deny, which
+                    // the engine records (`QueryEngine.ts:261-268`).
+                    tool_use_context
+                        .permission_denials
+                        .push(&permission_request);
+                    // Same ruling as the streaming-abort branch
+                    // above: interrupting a tool that is still
+                    // waiting for its permission answer fires no
+                    // PostToolUseFailure, because CC's `catch`
+                    // (`toolExecution.ts:1589`) starts after the
+                    // permission decision (`:921`) at the `try` on
+                    // `:1206`.
+                    // CC never leaves a tool in the REPL's
+                    // in-progress set after an interrupt: the
+                    // aborted permission resolves the tool call,
+                    // and `markToolUseAsComplete` follows every
+                    // `runToolUse` (`toolOrchestration.ts:148,173`,
+                    // `StreamingToolExecutor.ts:525`). This branch
+                    // returns before that bookkeeping, so it
+                    // completes the waiting tool and any still
+                    // marked in progress here.
+                    let mut still_in_progress: Vec<String> = tool_use_context
+                        .in_progress_tool_use_ids
+                        .iter()
+                        .chain(current_tool_use_context.in_progress_tool_use_ids.iter())
+                        .cloned()
+                        .chain(std::iter::once(permission_request.tool_use_id.clone()))
+                        .collect();
+                    still_in_progress.sort_unstable();
+                    still_in_progress.dedup();
+                    for tool_use_id in &still_in_progress {
+                        tool_use_context.mark_complete(tool_use_id);
+                    }
+                    let unresolved_assistant_messages =
+                        assistant_messages_with_unresolved_tool_uses(
+                            &assistant_messages,
+                            &processed_tool_use_ids,
+                        );
+                    for missing in crate::services::tools::tool_execution::yield_missing_tool_result_blocks(
+                        &unresolved_assistant_messages,
+                        "Interrupted by user",
+                    ) {
+                        if event_tx
+                            .send(QueryEvent::Row(missing.message))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(transitions::Terminal::new("aborted_tools"));
                         }
-                    };
-                    permission_request = required.request;
-                    let mut forced_choice = required.forced_choice;
-                    let mut should_ask = required.force_ask
-                        || (update.blocked_on_permission
-                            && forced_choice.is_none()
-                            && crate::services::tools::tool_execution::should_ask_permission_request(
-                                &permission_request,
-                                &current_tool_use_context,
-                            ));
-                    if should_ask {
-                        let prompt_prepare = crate::services::tools::tool_execution::enter_missing_cwd_override(
-                            &current_tool_use_context,
-                            &permission_request.tool_name,
-                            Box::pin(crate::services::tools::tool_execution::prepare_permission_prompt_hooks(
-                                &permission_request,
-                                &current_tool_use_context,
-                            )),
-                        )
-                        .await;
-                        for hook_message in prompt_prepare.hook_messages {
-                            if event_tx.send(QueryEvent::Row(hook_message)).await.is_err() {
-                                return Ok(transitions::Terminal::new("aborted_tools"));
+                        if event_tx
+                            .send(QueryEvent::ModelMessage(Message::User(
+                                missing.tool_result,
+                            )))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(transitions::Terminal::new("aborted_tools"));
+                        }
+                    }
+                    // Maps to CC `query.ts` aborted-tools maxTurns
+                    // branch: `nextTurnCountOnAbort = turnCount + 1`
+                    // is checked before returning `{ reason:
+                    // 'aborted_tools' }`.
+                    let next_turn_count_on_abort = turn_count.saturating_add(1);
+                    if let Some(max_turns) = params.max_turns {
+                        if next_turn_count_on_abort > max_turns {
+                            if let Err(terminal) = emit_max_turns_reached(
+                                &event_tx,
+                                &params.turn_id,
+                                max_turns,
+                                next_turn_count_on_abort,
+                                "aborted_tools",
+                            )
+                            .await
+                            {
+                                return Ok(terminal);
                             }
                         }
-                        for model_message in prompt_prepare.hook_model_messages {
-                            if event_tx
-                                .send(QueryEvent::ModelMessage(model_message.clone()))
+                    }
+                    return Ok(transitions::Terminal::new("aborted_tools"));
+                };
+                let required = match required {
+                    Ok(required) => required,
+                    Err(error) => {
+                        let failed = crate::services::tools::tool_execution::permission_check_error_result(
+                            &permission_error_identity.0, &permission_error_identity.1, assistant_for_tool, &error,
+                        );
+                        if let Some(message) = failed.message {
+                            if emit_tool_result_renderable_message(&event_tx, message)
                                 .await
                                 .is_err()
                             {
                                 return Ok(transitions::Terminal::new("aborted_tools"));
                             }
-                            append_tool_update_to_tool_results(model_message, &mut tool_results);
                         }
-                        permission_request = prompt_prepare.request;
-                        if !prompt_prepare.permission_updates.is_empty() {
-                            // CC `PermissionContext.ts:319-335` `handleHookAllow`
-                            // → `persistPermissions`: the hook's
-                            // `updatedPermissions` are applied here, by the
-                            // caller that ran the hook.
-                            current_tool_use_context
-                                .apply_permission_updates(&prompt_prepare.permission_updates);
-                        }
-                        // CC PermissionContext.ts:319-335 and
-                        // interactiveHandler.ts:417-429 resolve this Ask with
-                        // the PermissionRequest decision itself. Only PreToolUse
-                        // approvals take the earlier rule-check path.
-                        // The producer's Glob/Grep reroute guard stays partial.
-                        forced_choice = prompt_prepare.forced_choice;
-                        should_ask = forced_choice.is_none() || prompt_prepare.force_ask;
-                    }
-                    (forced_choice, should_ask)
-                };
-
-                let prompt_already_sent = using_streaming_tool_execution
-                    && streaming_permission_requests_sent.contains(&permission_request.tool_use_id);
-                let channel_permission_relay = if should_ask && !prompt_already_sent {
-                    crate::hooks::tool_permission::handlers::interactive_handler::start_channel_permission_relay(
-                        &current_tool_use_context,
-                        &permission_request,
-                    )
-                } else {
-                    None
-                };
-
-                let response = if should_ask {
-                    if let Some(response) = if using_streaming_tool_execution {
-                        streaming_pending_permission_decisions
-                            .remove(&permission_request.tool_use_id)
-                    } else {
-                        None
-                    } {
-                        response
-                    } else {
-                        // The `ask` arm of `canUseTool` — the session's dialog
-                        // leg, the SDK, or a deny — answers this tool use. A
-                        // streamed tool's ask started when the executor
-                        // reached it, and its answer arrives on `ask_rx`.
-                        let answer = async {
-                            if prompt_already_sent {
-                                loop {
-                                    match ask_rx.recv().await {
-                                        Ok((tool_use_id, response))
-                                            if tool_use_id == permission_request.tool_use_id =>
-                                        {
-                                            return Some(response);
-                                        }
-                                        Ok((tool_use_id, response)) => {
-                                            streaming_pending_permission_decisions
-                                                .insert(tool_use_id, response);
-                                        }
-                                        Err(_) => return None,
-                                    }
-                                }
-                            } else {
-                                Some(
-                                    crate::hooks::use_can_use_tool::resolve_permission_ask(
-                                        &permission_request,
-                                        &current_tool_use_context,
-                                    )
-                                    .await,
-                                )
-                            }
-                        };
-                        match wait_for_permission_decision(
-                            &command_rx,
-                            answer,
-                            channel_permission_relay.as_ref(),
-                        )
-                        .await
-                        {
-                            PermissionWaitResult::Response(response) => response,
-                            PermissionWaitResult::Abort => {
-                                // CC `structuredIO.ts:639-649`: the interrupt
-                                // rejects the pending SDK request, and the
-                                // catch settles `canUseTool` as a deny, which
-                                // the engine records (`QueryEngine.ts:261-268`).
-                                tool_use_context
-                                    .permission_denials
-                                    .push(&permission_request);
-                                // Same ruling as the streaming-abort branch
-                                // above: interrupting a tool that is still
-                                // waiting for its permission answer fires no
-                                // PostToolUseFailure, because CC's `catch`
-                                // (`toolExecution.ts:1589`) starts after the
-                                // permission decision (`:921`) at the `try` on
-                                // `:1206`.
-                                // CC never leaves a tool in the REPL's
-                                // in-progress set after an interrupt: the
-                                // aborted permission resolves the tool call,
-                                // and `markToolUseAsComplete` follows every
-                                // `runToolUse` (`toolOrchestration.ts:148,173`,
-                                // `StreamingToolExecutor.ts:525`). This branch
-                                // returns before that bookkeeping, so it
-                                // completes the waiting tool and any still
-                                // marked in progress here.
-                                let mut still_in_progress: Vec<String> = tool_use_context
-                                    .in_progress_tool_use_ids
-                                    .iter()
-                                    .chain(current_tool_use_context.in_progress_tool_use_ids.iter())
-                                    .cloned()
-                                    .chain(std::iter::once(permission_request.tool_use_id.clone()))
-                                    .collect();
-                                still_in_progress.sort_unstable();
-                                still_in_progress.dedup();
-                                for tool_use_id in &still_in_progress {
-                                    tool_use_context.mark_complete(tool_use_id);
-                                }
-                                let unresolved_assistant_messages =
-                                    assistant_messages_with_unresolved_tool_uses(
-                                        &assistant_messages,
-                                        &processed_tool_use_ids,
-                                    );
-                                for missing in crate::services::tools::tool_execution::yield_missing_tool_result_blocks(
-                                    &unresolved_assistant_messages,
-                                    "Interrupted by user",
-                                ) {
-                                    if event_tx
-                                        .send(QueryEvent::Row(missing.message))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return Ok(transitions::Terminal::new("aborted_tools"));
-                                    }
-                                    if event_tx
-                                        .send(QueryEvent::ModelMessage(Message::User(
-                                            missing.tool_result,
-                                        )))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return Ok(transitions::Terminal::new("aborted_tools"));
-                                    }
-                                }
-                                // Maps to CC `query.ts` aborted-tools maxTurns
-                                // branch: `nextTurnCountOnAbort = turnCount + 1`
-                                // is checked before returning `{ reason:
-                                // 'aborted_tools' }`.
-                                let next_turn_count_on_abort = turn_count.saturating_add(1);
-                                if let Some(max_turns) = params.max_turns {
-                                    if next_turn_count_on_abort > max_turns {
-                                        if let Err(terminal) = emit_max_turns_reached(
-                                            &event_tx,
-                                            &params.turn_id,
-                                            max_turns,
-                                            next_turn_count_on_abort,
-                                            "aborted_tools",
-                                        )
-                                        .await
-                                        {
-                                            return Ok(terminal);
-                                        }
-                                    }
-                                }
+                        if let Some(user_message) = failed.tool_result {
+                            processed_tool_use_ids.insert(permission_error_identity.0);
+                            if event_tx
+                                .send(QueryEvent::ModelMessage(Message::User(
+                                    user_message.clone(),
+                                )))
+                                .await
+                                .is_err()
+                            {
                                 return Ok(transitions::Terminal::new("aborted_tools"));
                             }
-                        }
-                    }
-                } else {
-                    // No dialog ran, so the permission SYSTEM's decision is what
-                    // resolves this tool use. CC reads that decision's own
-                    // `message` at `toolExecution.ts:1023`; carry it across so a
-                    // classifier/rule deny reaches the model with its real
-                    // reason instead of the generic REJECT_MESSAGE.
-                    PermissionPromptResponse::new(
-                        forced_choice.unwrap_or(PermissionPromptChoice::AllowOnce),
-                    )
-                    .with_decision_message(permission_request.message.clone())
-                };
-                // `QueryEngine.ts:261-268`: the ask went to the prompt leg of
-                // `canUseTool`, so its answer is what `canUseTool` returned. A
-                // streamed tool's answer is recorded where the executor resumes
-                // it (`StreamingToolExecutor::continue_after_permission`).
-                if should_ask
-                    && !using_streaming_tool_execution
-                    && response.choice == PermissionPromptChoice::Deny
-                {
-                    current_tool_use_context
-                        .permission_denials
-                        .push(&permission_request);
-                }
-                // Preserve the model/hook-final request here. The execution
-                // owner applies `response.updated_input` after comparing it to
-                // this request to derive FileEditOutput.userModified. Applying
-                // it in the actor first makes every SDK/user amendment compare
-                // equal to itself and incorrectly records `userModified=false`.
-
-                if using_streaming_tool_execution {
-                    if let Some(executor) = streaming_tool_executor.as_mut() {
-                        current_tool_use_context.messages = messages_for_query.clone();
-                        install_tool_progress_sink(&mut current_tool_use_context, &event_tx);
-                        executor.sync_tool_use_context(current_tool_use_context.clone());
-                        let continuation_updates = executor
-                            .continue_after_permission(
-                                permission_request.clone(),
-                                response.clone(),
-                                current_tool_use_context,
-                            )
-                            .await;
-                        tool_use_context = executor.get_updated_context();
-                        for continuation_update in continuation_updates {
-                            if let Some(progress) = continuation_update.progress {
-                                if event_tx
-                                    .send(QueryEvent::ToolProgress(progress))
-                                    .await
-                                    .is_err()
-                                {
-                                    return Ok(transitions::Terminal::new("aborted_tools"));
-                                }
-                            }
-                            if let Some(message) = continuation_update.message {
-                                if emit_tool_result_renderable_message(&event_tx, message)
-                                    .await
-                                    .is_err()
-                                {
-                                    return Ok(transitions::Terminal::new("aborted_tools"));
-                                }
-                            }
-                            if let Some(user_message) = continuation_update.tool_result {
-                                if let Some(tool_use_id) =
-                                    model_tool_result_tool_use_id(&user_message)
-                                {
-                                    processed_tool_use_ids.insert(tool_use_id);
-                                }
-                                if event_tx
-                                    .send(QueryEvent::ModelMessage(Message::User(
-                                        user_message.clone(),
-                                    )))
-                                    .await
-                                    .is_err()
-                                {
-                                    return Ok(transitions::Terminal::new("aborted_tools"));
-                                }
-                                tool_results.push(user_message);
-                            }
-                            if let Some(model_message) = continuation_update.model_message {
-                                if matches!(
-                                    &model_message,
-                                    Message::Attachment(attachment)
-                                        if attachment.attachment_type()
-                                            == "hook_stopped_continuation"
-                                ) {
-                                    should_prevent_continuation = true;
-                                }
-                                if event_tx
-                                    .send(QueryEvent::ModelMessage(model_message.clone()))
-                                    .await
-                                    .is_err()
-                                {
-                                    return Ok(transitions::Terminal::new("aborted_tools"));
-                                }
-                                append_tool_update_to_tool_results(
-                                    model_message,
-                                    &mut tool_results,
-                                );
-                            }
+                            tool_results.push(user_message);
                         }
                         continue;
                     }
-                }
+                };
+                permission_request = required.request;
+                let response = required.response;
+                // Preserve the model/hook-final request here. The execution
+                // owner applies `response.updated_input` after comparing it to
+                // this request to derive FileEditOutput.userModified.
 
                 let parent_assistant_message = assistant_message_for_tool_use(
                     &assistant_messages,
@@ -4399,37 +4091,10 @@ async fn emit_structured_output_update(
     Ok(())
 }
 
-/// Where an ask started ahead of its tool's turn reports its answer: the tool
-/// use id and the response.
-type PermissionAskSender = async_channel::Sender<(String, PermissionPromptResponse)>;
-
-/// Start the `ask` arm of `canUseTool`
-/// ([`crate::hooks::use_can_use_tool::resolve_permission_ask`]) for a tool the
-/// streaming executor reached while the model stream is still open, so the
-/// dialog shows now; the answer comes back on `ask_tx`. The ask runs with the
-/// caller's async-context stores (a teammate's identity, an agent's), which a
-/// spawned task does not inherit on its own.
-fn start_permission_ask(
-    context: crate::tool::ToolUseContext,
-    request: PermissionRequest,
-    ask_tx: PermissionAskSender,
-) {
-    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
-    tokio::spawn(async_context.scope(async move {
-        let tool_use_id = request.tool_use_id.clone();
-        let response =
-            crate::hooks::use_can_use_tool::resolve_permission_ask(&request, &context).await;
-        let _ = ask_tx.send((tool_use_id, response)).await;
-    }));
-}
-
 async fn drain_streaming_executor_updates(
     executor: &mut crate::services::tools::streaming_tool_executor::StreamingToolExecutor,
     abort_controller: &crate::tool::AbortController,
     event_tx: &QueryEventSender,
-    ask_tx: &PermissionAskSender,
-    streaming_permission_requests_sent: &mut std::collections::HashSet<String>,
-    streaming_deferred_updates: &mut Vec<crate::services::tools::tool_orchestration::MessageUpdate>,
     tool_results: &mut Vec<crate::types::message::UserMessage>,
     processed_tool_use_ids: &mut std::collections::HashSet<String>,
     streaming_deferred_model_messages: &mut Vec<crate::types::message::Message>,
@@ -4438,31 +4103,9 @@ async fn drain_streaming_executor_updates(
         return None;
     }
     for update in executor.get_completed_results() {
-        // Interactive permission resumes through the Rust query actor after
-        // model streaming completes, but the ask itself starts as soon as
-        // StreamingToolExecutor reaches it (CC `StreamingToolExecutor.ts:320-323`
-        // runs `runToolUse` with `canUseTool` right away). Answers that arrive
-        // before the stream ends are stored and applied when draining the
-        // deferred update.
-        if let Some(permission_request) = update.permission_request.clone() {
-            if let Some(message) = update.message.clone() {
-                if emit_tool_result_renderable_message(event_tx, message)
-                    .await
-                    .is_err()
-                {
-                    return Some(transitions::Terminal::new("aborted_streaming"));
-                }
-            }
-            if streaming_permission_requests_sent.insert(permission_request.tool_use_id.clone()) {
-                start_permission_ask(
-                    executor.get_updated_context(),
-                    permission_request,
-                    ask_tx.clone(),
-                );
-            }
-            streaming_deferred_updates.push(update);
-            continue;
-        }
+        // A streamed tool's `canUseTool` — its ask included — resolves in the
+        // tool's own task (CC `StreamingToolExecutor.ts:320-323`), so what
+        // arrives here has run.
         if let Some(terminal) = process_streaming_completed_tool_update(
             update,
             event_tx,
@@ -4961,42 +4604,28 @@ fn claude_stream_item_to_assistant_content(
     }
 }
 
-enum PermissionWaitResult {
-    Response(PermissionPromptResponse),
-    Abort,
-}
-
-/// Wait for the answer to an ask, the channel relay's, or an interrupt,
-/// whichever comes first. An answer of `None` (the ask's own channel closed)
-/// is an interrupt too.
+/// Wait for a tool use's permission to resolve, or for an interrupt, whichever
+/// comes first; `None` is the interrupt.
 ///
-/// An answer that has already arrived wins over an interrupt seen in the same
-/// poll: CC's ask settles once (`resolveOnce`), and nothing after that changes
-/// the decision. The REPL's `onCancel` drops its queue before it sends `Abort`
-/// (`screens/repl.rs`), so the asker's dialog leg has usually answered `None`
-/// by the time the interrupt is seen, and
-/// [`crate::hooks::use_can_use_tool::resolve_permission_ask`] settles that as
-/// the dialog's reject — what CC's `onAbort` gives the head entry
+/// `resolution` is the whole of `resolveHookPermissionDecision` →
+/// `canUseTool`, the context's `canUseTool` answering its own `ask` (CC
+/// `checkPermissionsAndCallTool` awaits it, `toolExecution.ts:921`). An
+/// interrupt drops it mid-ask: the REPL's row is withdrawn and the SDK
+/// request cancelled by their own guards.
+///
+/// A resolution that has already arrived wins over an interrupt seen in the
+/// same poll: CC's ask settles once (`resolveOnce`), and nothing after that
+/// changes the decision. The REPL's `onCancel` drops its queue before it sends
+/// `Abort` (`screens/repl.rs`), so the dialog has usually answered by the time
+/// the interrupt is seen, and the REPL's `canUseTool` settles the dropped row
+/// as the dialog's reject — what CC's `onAbort` gives the head entry
 /// (`REPL.tsx:2854-2857`). While something else still holds the row (a
 /// recheck in flight) the answer is pending and the interrupt wins.
-async fn wait_for_permission_decision(
+async fn wait_for_permission_decision<T>(
     command_rx: &async_channel::Receiver<QueryCommand>,
-    answer: impl std::future::Future<Output = Option<PermissionPromptResponse>>,
-    channel_permission_relay: Option<
-        &crate::hooks::tool_permission::handlers::interactive_handler::ChannelPermissionRelayRegistration,
-    >,
-) -> PermissionWaitResult {
-    let answer = std::pin::pin!(answer);
-    let relay = async {
-        match channel_permission_relay {
-            Some(relay) => match relay.receiver.recv().await {
-                Ok(response) => response,
-                // A relay that goes away without an answer leaves the ask.
-                Err(_) => std::future::pending().await,
-            },
-            None => std::future::pending().await,
-        }
-    };
+    resolution: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let resolution = std::pin::pin!(resolution);
     let interrupt = async {
         loop {
             match command_rx.recv().await {
@@ -5006,12 +4635,8 @@ async fn wait_for_permission_decision(
     };
     tokio::select! {
         biased;
-        answer = answer => match answer {
-            Some(response) => PermissionWaitResult::Response(response),
-            None => PermissionWaitResult::Abort,
-        },
-        response = relay => PermissionWaitResult::Response(response),
-        () = interrupt => PermissionWaitResult::Abort,
+        resolved = resolution => Some(resolved),
+        () = interrupt => None,
     }
 }
 
@@ -5555,48 +5180,90 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::permissions::{
+        PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
+    };
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     /// An ask the test answers through `answer` (or never, to leave it
     /// pending).
     type PendingAsk = (PermissionRequest, async_channel::Sender<PermissionPromptResponse>);
 
-    /// Test support: the dialog leg of `canUseTool`, handing every ask to the
-    /// test. It is what the REPL installs, with the queue replaced by a
-    /// channel the test reads.
-    fn ask_channel_sink() -> (
-        crate::tool::InteractivePermissionSink,
+    /// Test support: a host `canUseTool` shaped like the REPL's
+    /// (`use_can_use_tool`) — `forceDecision ?? hasPermissionsToUseTool`, and
+    /// an `ask` handed to `dialog`, whose answer resolves the decision the way
+    /// a dialog answer does. `None` from `dialog` is an entry that went away
+    /// unanswered.
+    fn dialog_can_use_tool(
+        dialog: impl Fn(PermissionRequest) -> futures::future::BoxFuture<'static, Option<PermissionPromptResponse>>
+            + Send
+            + Sync
+            + 'static,
+    ) -> crate::tool::CanUseToolCallback {
+        let dialog = std::sync::Arc::new(dialog);
+        crate::tool::CanUseToolCallback::new_async_fallible(
+            move |tool, input, context, assistant_message, tool_use_id, force_decision| {
+                let dialog = dialog.clone();
+                Box::pin(async move {
+                    let result = crate::hooks::use_can_use_tool::has_permissions_or_forced(
+                        tool,
+                        input,
+                        context,
+                        assistant_message,
+                        tool_use_id,
+                        force_decision,
+                    )
+                    .await;
+                    let crate::hooks::use_can_use_tool::CanUseToolResult::Ask(request) = result
+                    else {
+                        return result.into_decision();
+                    };
+                    let response = dialog(request.clone())
+                        .await
+                        .unwrap_or_else(|| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+                    Ok(crate::hooks::use_can_use_tool::decision_for_dialog_answer(
+                        response, &request, input, context,
+                    ))
+                })
+            },
+        )
+    }
+
+    /// Test support: a `canUseTool` whose dialog hands every ask to the test
+    /// through a channel.
+    fn ask_channel_can_use_tool() -> (
+        crate::tool::CanUseToolCallback,
         async_channel::Receiver<PendingAsk>,
     ) {
         let (asks_tx, asks_rx) = async_channel::unbounded::<PendingAsk>();
-        let sink = crate::tool::InteractivePermissionSink::new(move |ask| {
+        let can_use_tool = dialog_can_use_tool(move |request| {
             let asks_tx = asks_tx.clone();
             Box::pin(async move {
                 let (answer_tx, answer_rx) = async_channel::bounded(1);
-                asks_tx.send((ask.request, answer_tx)).await.ok()?;
+                asks_tx.send((request, answer_tx)).await.ok()?;
                 answer_rx.recv().await.ok()
             })
         });
-        (sink, asks_rx)
+        (can_use_tool, asks_rx)
     }
 
-    /// Test support: a dialog leg that answers every ask at once with
-    /// `answer`, and the count of asks it saw.
-    pub(super) fn answering_sink(
+    /// Test support: a `canUseTool` whose dialog answers every ask at once
+    /// with `answer`, and the count of asks it saw.
+    fn answering_can_use_tool(
         answer: impl Fn(&PermissionRequest) -> PermissionPromptResponse + Send + Sync + 'static,
     ) -> (
-        crate::tool::InteractivePermissionSink,
+        crate::tool::CanUseToolCallback,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
         let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = asks.clone();
         let answer = std::sync::Arc::new(answer);
-        let sink = crate::tool::InteractivePermissionSink::new(move |ask| {
+        let can_use_tool = dialog_can_use_tool(move |request| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let response = answer(&ask.request);
+            let response = answer(&request);
             Box::pin(async move { Some(response) })
         });
-        (sink, asks)
+        (can_use_tool, asks)
     }
 
     /// Wall-clock ceiling for "the actor must terminate", not a latency
@@ -9331,8 +8998,8 @@ mod tests {
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
-        let (sink, asks) = ask_channel_sink();
-        params.tool_use_context.interactive_permission_sink = sink;
+        let (sink, asks) = ask_channel_can_use_tool();
+        params.tool_use_context.can_use_tool = sink;
         let (event_tx, event_rx) = async_channel::unbounded();
         let (command_tx, command_rx) = async_channel::unbounded();
         let actor = tokio::spawn(run_query_actor(
@@ -9454,8 +9121,8 @@ mod tests {
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
-        let (sink, asks) = ask_channel_sink();
-        params.tool_use_context.interactive_permission_sink = sink;
+        let (sink, asks) = ask_channel_can_use_tool();
+        params.tool_use_context.can_use_tool = sink;
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
         let actor = tokio::spawn(run_query_actor(
@@ -9541,8 +9208,8 @@ mod tests {
             max_turns: Some(1),
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
-        let (sink, asks) = ask_channel_sink();
-        params.tool_use_context.interactive_permission_sink = sink;
+        let (sink, asks) = ask_channel_can_use_tool();
+        params.tool_use_context.can_use_tool = sink;
         let (event_tx, event_rx) = async_channel::unbounded();
         let (command_tx, command_rx) = async_channel::unbounded();
         let actor = tokio::spawn(run_query_actor(
@@ -9654,7 +9321,7 @@ mod tests {
                 task_budget: None,
                 max_turns: None,
                 tool_use_context: crate::tool::ToolUseContext {
-                    interactive_permission_sink: answering_sink(|_| {
+                    can_use_tool: answering_can_use_tool(|_| {
                         PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
                     })
                     .0,
@@ -11804,8 +11471,8 @@ mod tests {
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
-        let (sink, asks) = ask_channel_sink();
-        params.tool_use_context.interactive_permission_sink = sink;
+        let (sink, asks) = ask_channel_can_use_tool();
+        params.tool_use_context.can_use_tool = sink;
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
         // Snapshot creation is a one-time provider cost of the first Bash
@@ -11982,10 +11649,10 @@ mod tests {
                     crate::query::config::set_streaming_tool_execution_for_test(streaming);
                 let mut tool_use_context = crate::tool::ToolUseContext::default();
                 tool_use_context.permission_denials = crate::tool::PermissionDenials::new();
-                let (sink, asks) = answering_sink(move |_| {
+                let (sink, asks) = answering_can_use_tool(move |_| {
                     PermissionPromptResponse::new(choice).with_decision_message("answered")
                 });
-                tool_use_context.interactive_permission_sink = sink;
+                tool_use_context.can_use_tool = sink;
                 let denials = tool_use_context.permission_denials.clone();
                 let params = QueryParams {
                     turn_id: "turn-denial-record".to_string(),
@@ -12042,8 +11709,10 @@ mod tests {
 
     /// CC `structuredIO.ts:639-649`: an interrupt rejects the pending SDK
     /// request, and `canUseTool` settles as a deny the engine records
-    /// (`QueryEngine.ts:261-268`). A streamed tool's ask can still be pending
-    /// while the model stream is open; the interrupt there records it once.
+    /// (`QueryEngine.ts:261-268`). A streamed tool's ask runs in the tool's
+    /// own task and can still be pending while the model stream is open; the
+    /// interrupt alone ends it — the answer is held, never given — and the
+    /// refusal is recorded once.
     #[test]
     fn query_actor_records_a_streamed_ask_pending_at_an_interrupt() {
         #[derive(Clone, Debug)]
@@ -12092,8 +11761,8 @@ mod tests {
         let mut tool_use_context = crate::tool::ToolUseContext::default();
         tool_use_context.permission_denials = crate::tool::PermissionDenials::new();
         let denials = tool_use_context.permission_denials.clone();
-        let (sink, asks) = ask_channel_sink();
-        tool_use_context.interactive_permission_sink = sink;
+        let (sink, asks) = ask_channel_can_use_tool();
+        tool_use_context.can_use_tool = sink;
         let params = QueryParams {
             turn_id: "turn-denial-interrupt".to_string(),
             input: "write it".to_string(),
@@ -12696,7 +12365,7 @@ mod tests {
         }
 
         let (prompt_sink, prompts) =
-            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+            answering_can_use_tool(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-server-tool-use".to_string(),
             input: "search".to_string(),
@@ -12710,7 +12379,7 @@ mod tests {
             task_budget: None,
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext {
-                interactive_permission_sink: prompt_sink,
+                can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default()
             },
         };
@@ -13630,7 +13299,7 @@ mod tests {
         permission_context.always_allow_rules = rules;
 
         let (prompt_sink, prompts) =
-            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+            answering_can_use_tool(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-preallowed".to_string(),
             input: "please run it".to_string(),
@@ -13644,7 +13313,7 @@ mod tests {
             task_budget: None,
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext {
-                interactive_permission_sink: prompt_sink,
+                can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::with_permission_context(permission_context)
             },
         };
@@ -13768,7 +13437,7 @@ mod tests {
             }
         }
 
-        let (prompt_sink, prompts) = answering_sink(|request| {
+        let (prompt_sink, prompts) = answering_can_use_tool(|request| {
             assert_eq!(request.tool_use_id, "toolu_permission");
             PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
         });
@@ -13785,7 +13454,7 @@ mod tests {
             task_budget: None,
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext {
-                interactive_permission_sink: prompt_sink,
+                can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default()
             },
         };
@@ -13926,7 +13595,7 @@ mod tests {
         // panic would be swallowed; what it saw is checked afterwards.
         let asked_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let asked_ids_for_answer = asked_ids.clone();
-        let (prompt_sink, prompts) = answering_sink(move |request| {
+        let (prompt_sink, prompts) = answering_can_use_tool(move |request| {
             asked_ids_for_answer
                 .lock()
                 .unwrap()
@@ -13938,7 +13607,7 @@ mod tests {
                 "replace_all": false
             }))
         });
-        tool_context.interactive_permission_sink = prompt_sink;
+        tool_context.can_use_tool = prompt_sink;
         let params = QueryParams {
             turn_id: "turn-edit-user-modified".to_string(),
             input: "edit it".to_string(),
@@ -14328,7 +13997,7 @@ mod tests {
 
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (prompt_sink, prompts) =
-            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+            answering_can_use_tool(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-todos".to_string(),
             input: "track work".to_string(),
@@ -14342,7 +14011,7 @@ mod tests {
             task_budget: None,
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext {
-                interactive_permission_sink: prompt_sink,
+                can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default()
             },
         };
@@ -14463,7 +14132,7 @@ mod tests {
         permission_context.always_deny_rules = deny_rules;
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (prompt_sink, prompts) =
-            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+            answering_can_use_tool(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-deny-rule".to_string(),
             input: "please run it".to_string(),
@@ -14477,7 +14146,7 @@ mod tests {
             task_budget: None,
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext {
-                interactive_permission_sink: prompt_sink,
+                can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::with_permission_context(permission_context)
             },
         };
@@ -14597,7 +14266,7 @@ mod tests {
         });
         let store = crate::state::store::AppStore::new(initial, None);
         let (prompt_sink, prompts) =
-            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+            answering_can_use_tool(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-enter-plan-context".to_string(),
             input: "make a plan".to_string(),
@@ -14611,7 +14280,7 @@ mod tests {
             task_budget: None,
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext {
-                interactive_permission_sink: prompt_sink,
+                can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default().with_app_store(store.clone())
             },
         };
@@ -14736,7 +14405,7 @@ mod tests {
             Vec<ToolResultStatus>,
         ) {
             let (prompt_sink, _prompts) =
-                answering_sink(move |_| PermissionPromptResponse::new(choice));
+                answering_can_use_tool(move |_| PermissionPromptResponse::new(choice));
             let params = QueryParams {
                 turn_id: format!("turn-{choice:?}"),
                 input: "please run it".to_string(),
@@ -14750,7 +14419,7 @@ mod tests {
                 task_budget: None,
                 max_turns: None,
                 tool_use_context: crate::tool::ToolUseContext {
-                    interactive_permission_sink: prompt_sink,
+                    can_use_tool: prompt_sink,
                     ..crate::tool::ToolUseContext::default()
                 },
             };
@@ -14908,7 +14577,7 @@ mod tests {
         // reads them back.
         let answering_store = tool_use_context.app_store.store.clone();
         let answer_store = answering_store.clone();
-        let (prompt_sink, prompts) = answering_sink(move |request| {
+        let (prompt_sink, prompts) = answering_can_use_tool(move |request| {
             let response = PermissionPromptResponse::new(PermissionPromptChoice::AlwaysAllow);
             let decision =
                 crate::utils::permissions::permissions::decision_for_response(request, &response);
@@ -14918,7 +14587,7 @@ mod tests {
             );
             response
         });
-        tool_use_context.interactive_permission_sink = prompt_sink;
+        tool_use_context.can_use_tool = prompt_sink;
         let params = QueryParams {
             turn_id: "turn-always-allow-batch".to_string(),
             input: "please run both".to_string(),
@@ -15071,7 +14740,7 @@ mod tests {
             // `persistPermissions` → `setToolPermissionContext`); the next
             // turn's context reads what the store holds.
             let answering_store = store.clone();
-            let (prompt_sink, prompts) = answering_sink(move |request| {
+            let (prompt_sink, prompts) = answering_can_use_tool(move |request| {
                 let response = PermissionPromptResponse::new(prompt_choice);
                 let decision = crate::utils::permissions::permissions::decision_for_response(
                     request, &response,
@@ -15095,7 +14764,7 @@ mod tests {
                 task_budget: None,
                 max_turns: None,
                 tool_use_context: crate::tool::ToolUseContext {
-                    interactive_permission_sink: prompt_sink,
+                    can_use_tool: prompt_sink,
                     ..crate::tool::ToolUseContext::default().with_app_store(store.clone())
                 },
             };
@@ -15361,7 +15030,7 @@ mod tests {
         }
 
         let (prompt_sink, prompts) =
-            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+            answering_can_use_tool(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-brief-continuation".to_string(),
             input: "reply briefly".to_string(),
@@ -15375,7 +15044,7 @@ mod tests {
             task_budget: None,
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext {
-                interactive_permission_sink: prompt_sink,
+                can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default()
             },
         };
@@ -15514,7 +15183,7 @@ mod tests {
         let _registration =
             crate::utils::cwd::register_agent_cwd("turn-cwd-override", Some(&worktree), None);
         let (prompt_sink, prompts) =
-            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+            answering_can_use_tool(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         let params = QueryParams {
             turn_id: "turn-cwd-override".to_string(),
             input: "probe the cwd".to_string(),
@@ -15528,7 +15197,7 @@ mod tests {
             task_budget: None,
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext {
-                interactive_permission_sink: prompt_sink,
+                can_use_tool: prompt_sink,
                 ..crate::tool::ToolUseContext::default().with_tools(vec![cwd_probe_tool()])
             },
         };
@@ -15750,8 +15419,8 @@ mod tests {
         deps: ToolUsesThenDoneDeps,
         answer: impl Fn(&PermissionRequest) -> PermissionPromptResponse + Send + Sync + 'static,
     ) -> ScriptedRun {
-        let (prompt_sink, prompts) = answering_sink(answer);
-        params.tool_use_context.interactive_permission_sink = prompt_sink;
+        let (prompt_sink, prompts) = answering_can_use_tool(answer);
+        params.tool_use_context.can_use_tool = prompt_sink;
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
         tokio::runtime::Builder::new_current_thread()
@@ -16276,8 +15945,8 @@ mod tests {
             crate::tools::synthetic_output_tool::create_synthetic_output_tool(schema).unwrap(),
         ];
         let (prompt_sink, prompts) =
-            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
-        context.interactive_permission_sink = prompt_sink;
+            answering_can_use_tool(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+        context.can_use_tool = prompt_sink;
         let params = QueryParams {
             turn_id: "turn-structured".to_string(),
             input: "return JSON".to_string(),
@@ -16569,7 +16238,6 @@ mod prompt_context_contract_tests {
 
 #[cfg(test)]
 mod permission_request_resolution_tests {
-    use super::tests::answering_sink;
     use super::*;
     use crate::services::tools::streaming_tool_executor::streaming_hook_decision_tests::PermissionRequestFixture;
     use crate::types::message::{
@@ -16643,11 +16311,10 @@ mod permission_request_resolution_tests {
             block: fixture.block(),
             requests: requests.clone(),
         };
-        let mut context = fixture.context();
+        // The REPL's `canUseTool`, whose ask arm runs the PermissionRequest
+        // hooks; `fixture.dialog_rows` records any ask that reaches its dialog.
+        let context = fixture.context();
         let abort = context.abort_controller.clone();
-        let (prompt_sink, prompts) =
-            answering_sink(|_| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
-        context.interactive_permission_sink = prompt_sink;
         let params = QueryParams {
             turn_id: "turn-pr-serial-resolution".into(),
             input: "read the authorized file".into(),
@@ -16684,9 +16351,8 @@ mod permission_request_resolution_tests {
         }
         assert_eq!(terminal.reason, "completed");
         assert!(!abort.is_aborted());
-        assert_eq!(
-            prompts.load(std::sync::atomic::Ordering::SeqCst),
-            0,
+        assert!(
+            fixture.dialog_rows.lock().unwrap().is_empty(),
             "PermissionRequest hook already resolved both pending Ask sources"
         );
         let requests = requests.lock().unwrap();

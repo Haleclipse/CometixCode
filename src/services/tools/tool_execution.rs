@@ -287,97 +287,31 @@ pub(crate) fn merge_forced_permission_choices(
 }
 
 /// The port's carrier for CC `resolveHookPermissionDecision`'s
-/// `{ decision, input }` (`services/tools/toolHooks.ts:340-343`), reshaped for
-/// the query actor: the decision's input rides `request`, its behavior rides
-/// `forced_choice` / `force_ask`.
+/// `{ decision, input }` (`services/tools/toolHooks.ts:340-343`): the
+/// decision's input rides `request`, and the decision itself rides `response`
+/// in the shape execution consumes
+/// (`check_permissions_and_call_tool_with_response_async`).
 ///
-/// Deliberately NOT as wide as `PermissionAllowDecision`
-/// (`types/permissions.ts:174-184`) on the allow side. CC's decision object
-/// does reach `toolExecution.ts` with every allow field — but the allow that
-/// crosses the `canUseTool` boundary is REBUILT, not forwarded
-/// (`hooks/useCanUseTool.tsx:113-134`):
-///
-/// ```text
-/// if (result.behavior === 'allow') {
-///   …
-///   resolve(
-///     ctx.buildAllow(result.updatedInput ?? input, {
-///       decisionReason: result.decisionReason,
-///     }),
-///   )
-/// ```
-///
-/// and `buildAllow` (`hooks/toolPermission/PermissionContext.ts:264-284`) emits
-/// exactly `{ behavior:'allow', updatedInput, userModified:false,
-/// decisionReason? }`. A gate/rule/mode/force allow therefore loses `toolUseID`,
-/// `acceptFeedback` and `contentBlocks` inside CC itself, at precisely the layer
-/// the three `CanUseToolResult::Allow { updated_input, .. }` consumers below sit
-/// at.
-///
-/// **#185 ownership ruling — the strip is applied one layer UP.**
-/// `hooks/use_can_use_tool.rs#forced_decision_to_can_use_tool_result` now
-/// performs CC's `buildAllow` rebuild at its own boundary: it keeps
-/// `updated_input` + `decision_reason`, pins `user_modified: Some(false)`, and
-/// zeroes `tool_use_id` / `accept_feedback` / `content_blocks`. Before that
-/// ruling the projection forwarded all six (#170) and these consumers' `..` was
-/// LOAD-BEARING — correct behavior depended on each consumer remembering to
-/// discard. It is now merely defensive: nothing arrives in those three fields
-/// to discard, and the `..` only absorbs `user_modified`, which no consumer
-/// reads. Read the two comments together; do not "fix" one without the other.
-/// (issue-4 already misread this `..` once as a lossy flatten.)
-///
-/// Field by field:
-///
-/// - `updatedInput` → folded onto `request` (CC `getUpdatedInputOrFallback`,
-///   `utils/permissions/permissions.ts:1477`), read back at
-///   `toolExecution.ts:1130-1132`.
-/// - `userModified` (`toolExecution.ts:1212`) → recomputed from the permission
-///   RESPONSE by `permission_response_user_modified`, mirroring CC's own
-///   `tool.inputsEquivalent` comparison inside `handleUserAllow`
-///   (`PermissionContext.ts:308-309`). `buildAllow` pins `false` for every
-///   non-dialog allow, which is what a `PermissionPromptResponse` carrying no
-///   `updated_input` yields here.
-/// - `decisionReason` → its only allow-side CC readers are
-///   `decisionReasonToOTelSource` (`toolExecution.ts:958-961`, analytics) and
-///   the `hook_permission_decision` attachment (`:980-993`). That attachment
-///   now HAS a producer ([`hook_permission_decision_attachment`]), and it reads
-///   the reason off `PermissionRequest.decision_reason` /
-///   `PermissionPromptResponse.decision_reason` — the two carriers CC's single
-///   decision object is split across here — not off this struct. The allow
-///   legs of [`apply_required_can_use_tool_after_hooks`] install the arriving
-///   allow's reason onto the request for exactly that reason, mirroring
-///   `buildAllow`'s `...(opts?.decisionReason && { decisionReason })`
-///   (`PermissionContext.ts:277`).
-/// - `toolUseID` → no reader anywhere in the flow. ast-grep
-///   `permissionDecision.$FIELD` over `services/tools/toolExecution.ts` yields
-///   behavior / decisionReason / message / updatedInput / userModified /
-///   acceptFeedback / contentBlocks and nothing else; the id the flow uses is
-///   the `toolUseID` parameter, and `request.tool_use_id` already carries it.
-///   #170 kept it because the SDK permission-prompt normalizer really does
-///   produce one — but that producer terminates in
-///   `PermissionPromptResponse::with_tool_use_id` (`cli/structured_io.rs:782-793`),
-///   never in a `force_decision`, so it cannot reach this layer either way.
-///   Census in `hooks/use_can_use_tool.rs`'s allow arm (#185).
-/// - `acceptFeedback` (`toolExecution.ts:1421-1429`) and the allow-side
-///   `contentBlocks` (`:1431-1438`) → only ever set by a dialog/leader
-///   RESOLUTION: `PermissionContext.ts:291-317#handleUserAllow` (callers
-///   `interactiveHandler.ts:173-180`, `swarmWorkerHandler.ts:100-106`) and the
-///   in-process teammate answer (`inProcessRunner.ts:283-290`). In this port
-///   all three resolve a `PermissionPromptResponse` instead, whose `feedback`
-///   and `content_blocks` feed the same append chain
-///   (`append_accept_feedback_to_tool_result` /
-///   `append_permission_content_blocks`). Widening this struct for them would
-///   duplicate that carrier, not repair a drop.
+/// `response` is what resolved the tool use, whichever way: a hook, a rule, or
+/// `canUseTool` — a policy's answer, a dialog's, or the SDK's. Its
+/// `decision_message` is the resolving decision's `message`
+/// (`toolExecution.ts:1023`); an `ask` that comes back from `canUseTool` is a
+/// refusal like a deny (`toolExecution.ts:995` `behavior !== 'allow'`).
 pub struct RequiredCanUseToolResult {
     pub request: PermissionRequest,
-    pub forced_choice: Option<PermissionPromptChoice>,
-    pub force_ask: bool,
+    pub response: PermissionPromptResponse,
 }
 
-/// Maps to CC `resolveHookPermissionDecision(...)`: PreToolUse hooks run first,
-/// then the final processed input is passed through `canUseTool`. Nested/forked
-/// callers use their required callback; normal callers re-run the shared
-/// settings/classifier gate so a hook rewrite cannot inherit an earlier grant.
+/// Maps to CC `resolveHookPermissionDecision(...)` (`toolHooks.ts:332-433`):
+/// PreToolUse hooks have run, and the final processed input goes through
+/// `canUseTool` unless a hook already decided.
+///
+/// `canUseTool` is the context's own ([`ToolUseContext::can_use_tool`]) — the
+/// REPL's, print's, a teammate's or a fork's, each answering its own `ask` —
+/// or, when none is set, the sync permission path
+/// (`can_use_tool_or_queue_permission_for_params_with_store`), whose `ask` is
+/// the refusal: print's bare `hasPermissionsToUseTool` (`print.ts:4276-4293`)
+/// for the contexts that reach a query with none set.
 ///
 /// `hook_supplied_updated_input` is CC's
 /// `hookPermissionResult.updatedInput !== undefined` on the hook ALLOW decision
@@ -386,11 +320,10 @@ pub struct RequiredCanUseToolResult {
 /// duplicate `canUseTool` re-prompt is skipped and only deny/ask rules re-check.
 ///
 /// The denials CC's engine records around `canUseTool` (`QueryEngine.ts:243-270`)
-/// are recorded here when `canUseTool` denies without a prompt. Hook decisions
-/// are not recorded, because CC's `resolveHookPermissionDecision`
-/// (`toolHooks.ts:332-433`) never calls `canUseTool` for them: a hook deny, a
-/// hook allow with no rule in the way, and a hook allow that a deny rule
-/// overrides.
+/// are recorded here when `canUseTool` does not allow. Hook decisions are not
+/// recorded, because CC's `resolveHookPermissionDecision` never calls
+/// `canUseTool` for them: a hook deny, a hook allow with no rule in the way,
+/// and a hook allow that a deny rule overrides.
 pub async fn apply_required_can_use_tool_after_hooks(
     mut request: PermissionRequest,
     context: &ToolUseContext,
@@ -400,18 +333,10 @@ pub async fn apply_required_can_use_tool_after_hooks(
 ) -> Result<RequiredCanUseToolResult, crate::utils::errors::AbortError> {
     let Some(tool) = crate::types::tools::find_tool_by_name(&context.tools, &request.tool_name)
     else {
-        return Ok(RequiredCanUseToolResult {
-            request,
-            forced_choice: Some(PermissionPromptChoice::Deny),
-            force_ask: false,
-        });
+        return Ok(resolved_without_can_use_tool(request, PermissionPromptChoice::Deny));
     };
     if hook_choice == Some(PermissionPromptChoice::Deny) {
-        return Ok(RequiredCanUseToolResult {
-            request,
-            forced_choice: hook_choice,
-            force_ask: false,
-        });
+        return Ok(resolved_without_can_use_tool(request, PermissionPromptChoice::Deny));
     }
     let hook_allowed = matches!(
         hook_choice,
@@ -423,11 +348,6 @@ pub async fn apply_required_can_use_tool_after_hooks(
     // CC toolHooks.ts:356-365: these hook allows go back through `canUseTool`.
     let can_use_tool_required = context.require_can_use_tool
         || (hook_allowed && requires_interaction && !interaction_satisfied);
-    // A caller-owned `canUseTool` (a fork's, an agent hook's) decides alone.
-    // Without one, `canUseTool` is the session's own, the REPL's or print's
-    // (`useCanUseTool.tsx`, `print.ts:4267-4330`): the permission check below
-    // and the prompt leg behind it, called without a forceDecision.
-    let required_callback = can_use_tool_required && context.can_use_tool.is_some();
     if hook_allowed && !can_use_tool_required {
         // CC toolHooks.ts:372-405: null/deny finish here; an ask re-enters
         // canUseTool without forceDecision, after the read-only rule check.
@@ -440,11 +360,8 @@ pub async fn apply_required_can_use_tool_after_hooks(
         match decision {
             None => {
                 pin_user_approved_edit_destination(&mut request);
-                return Ok(RequiredCanUseToolResult {
-                    request,
-                    forced_choice: hook_choice,
-                    force_ask: false,
-                });
+                let choice = hook_choice.unwrap_or(PermissionPromptChoice::AllowOnce);
+                return Ok(resolved_without_can_use_tool(request, choice));
             }
             Some(decision @ PermissionDecision::Deny { .. }) => {
                 if let PermissionDecision::Deny {
@@ -457,18 +374,15 @@ pub async fn apply_required_can_use_tool_after_hooks(
                     request.decision_reason = Some(decision_reason.clone());
                 }
                 request.permission_result = Some(decision);
-                return Ok(RequiredCanUseToolResult {
+                return Ok(resolved_without_can_use_tool(
                     request,
-                    forced_choice: Some(PermissionPromptChoice::Deny),
-                    force_ask: false,
-                });
+                    PermissionPromptChoice::Deny,
+                ));
             }
             Some(PermissionDecision::Ask { .. }) => {}
             Some(PermissionDecision::Allow { .. }) => unreachable!("rule-only check cannot allow"),
         }
     }
-    // CC toolHooks.ts:419-432: only a hook's own ask is a forceDecision;
-    // the rule-only ask above rechecks without one.
     let force_decision = if !hook_allowed {
         request.permission_result.clone().filter(|decision| matches!(decision,
             PermissionDecision::Ask { decision_reason: Some(crate::types::permissions::PermissionDecisionReason::Hook { hook_name, .. }), .. }
@@ -477,7 +391,11 @@ pub async fn apply_required_can_use_tool_after_hooks(
         None
     };
     // CC toolHooks.ts:356-365,396-403: a rejected Promise stays an error up to runToolUse.
-    let callback_decision = if let Some(assistant) = assistant_message {
+    let decision = if context.can_use_tool.is_some() {
+        let Some(assistant) = assistant_message else {
+            // An installed `canUseTool` with no assistant message to call it with.
+            return Ok(resolved_without_can_use_tool(request, PermissionPromptChoice::Deny));
+        };
         context
             .can_use_tool
             .decide_async(
@@ -486,149 +404,132 @@ pub async fn apply_required_can_use_tool_after_hooks(
                 context,
                 assistant,
                 &request.tool_use_id,
-                force_decision.clone(),
+                force_decision,
             )
             .await?
+            .expect("an installed canUseTool decides")
     } else {
-        None
-    };
-    // An installed callback with no assistant message to call it with.
-    if required_callback && callback_decision.is_none() {
-        return Ok(RequiredCanUseToolResult {
-            request,
-            forced_choice: Some(PermissionPromptChoice::Deny),
-            force_ask: false,
-        });
-    }
-    if let Some(decision) = callback_decision.as_ref() {
-        let updated_input = match decision {
-            PermissionDecision::Allow { updated_input, .. }
-            | PermissionDecision::Ask { updated_input, .. } => updated_input.clone(),
-            PermissionDecision::Deny { .. } => None,
+        let tool_use = ToolUsePermissionRequest {
+            tool_use_id: request.tool_use_id.clone(),
+            tool_name: request.tool_name.clone(),
+            input_summary: permission_input_summary(&request.tool_name, &request.input),
+            input: request.input.clone(),
         };
-        if let Some(input) = updated_input {
-            request = permission_request_with_updated_input(request, input);
-        }
-    }
-    if required_callback {
-        let decision = callback_decision.expect("required callback presence checked");
-        match &decision {
-            PermissionDecision::Deny {
-                message,
-                decision_reason,
-                ..
-            } => {
-                request.message = message.clone();
-                request.decision_reason = Some(decision_reason.clone());
-            }
-            PermissionDecision::Ask {
-                message,
-                decision_reason,
-                suggestions,
-                blocked_path,
-                metadata,
-                ..
-            } => {
-                request.message = message.clone();
-                request.decision_reason = decision_reason.clone();
-                request.suggestions = suggestions.clone();
-                request.blocked_path = blocked_path.clone();
-                request.metadata = metadata.clone();
-                request.is_compound_command = matches!(
-                    decision_reason,
-                    Some(
-                        crate::types::permissions::PermissionDecisionReason::SubcommandResults { .. }
-                    )
-                );
-            }
-            PermissionDecision::Allow {
-                decision_reason, ..
-            } => request.decision_reason = decision_reason.clone(),
-        }
-        let (forced_choice, force_ask) = match &decision {
-            PermissionDecision::Deny { .. } => (Some(PermissionPromptChoice::Deny), false),
-            PermissionDecision::Ask { .. } if context.abort_controller.is_aborted() => {
-                (Some(PermissionPromptChoice::Deny), false)
-            }
-            PermissionDecision::Ask { .. } => (None, true),
-            PermissionDecision::Allow { .. } => (
-                merge_forced_permission_choices(
-                    hook_choice,
-                    Some(PermissionPromptChoice::AllowOnce),
-                ),
-                false,
+        crate::hooks::use_can_use_tool::can_use_tool_or_queue_permission_for_params_with_store(
+            CanUseToolParams::from_tool_use_context(
+                context,
+                Some(tool),
+                &tool_use,
+                &request.tool_use_id,
+                assistant_message,
+                force_decision,
             ),
-        };
-        request.permission_result = Some(decision);
-        pin_user_approved_edit_destination(&mut request);
-        // `QueryEngine.ts:261-268`: `canUseTool` decided without a prompt. An
-        // ask goes on to the prompt leg, which records its own answer.
-        if forced_choice == Some(PermissionPromptChoice::Deny) {
-            context.permission_denials.push(&request);
-        }
-        return Ok(RequiredCanUseToolResult {
-            request,
-            forced_choice,
-            force_ask,
-        });
-    }
-    let tool_use = ToolUsePermissionRequest {
-        tool_use_id: request.tool_use_id.clone(),
-        tool_name: request.tool_name.clone(),
-        input_summary: permission_input_summary(&request.tool_name, &request.input),
-        input: request.input.clone(),
+            &mut Vec::new(),
+            context.app_store.session_store(),
+        )
+        .into_decision()?
     };
-    let mut ignored_queue = Vec::new();
-    let result = can_use_tool_or_queue_permission_for_params_with_store(
-        CanUseToolParams::from_tool_use_context(
-            context,
-            Some(tool),
-            &tool_use,
-            &request.tool_use_id,
-            assistant_message,
-            callback_decision.or(force_decision),
-        ),
-        &mut ignored_queue,
-        context.app_store.session_store(),
-    );
-    let (mut request, forced_choice, force_ask) = match result {
-        CanUseToolResult::Aborted(error) => return Err(error),
-        CanUseToolResult::Deny(mut result) => {
-            result.call_input = request.call_input;
-            (result, Some(PermissionPromptChoice::Deny), false)
-        }
-        CanUseToolResult::Ask(mut result) => {
-            result.call_input = request.call_input;
-            // CC useCanUseTool may resolve Ask after cancelAndAbort. That is a
-            // completed refusal, not a still-pending interactive prompt.
-            if context.abort_controller.is_aborted() {
-                (result, Some(PermissionPromptChoice::Deny), false)
-            } else {
-                (result, None, true)
-            }
-        }
-        CanUseToolResult::Allow {
+    Ok(resolved_by_can_use_tool(request, decision, context))
+}
+
+/// A decision's `contentBlocks` (`toolExecution.ts:1040-1046`, `:1431-1438`)
+/// as the answer carries them.
+fn permission_content_blocks(
+    content_blocks: &[serde_json::Value],
+) -> Vec<crate::types::permissions::PermissionContentBlock> {
+    content_blocks
+        .iter()
+        .filter_map(crate::types::permissions::PermissionContentBlock::from_param)
+        .collect()
+}
+
+/// A tool use a hook or a rule resolved before `canUseTool` was reached. With
+/// no dialog behind it, the system decision's own `message` is what a refusal
+/// gives the model (`toolExecution.ts:1023`).
+fn resolved_without_can_use_tool(
+    request: PermissionRequest,
+    choice: PermissionPromptChoice,
+) -> RequiredCanUseToolResult {
+    let response = PermissionPromptResponse::new(choice).with_decision_message(request.message.clone());
+    RequiredCanUseToolResult { request, response }
+}
+
+/// The decision `canUseTool` resolved with, folded onto the request and into
+/// the answer execution consumes.
+///
+/// An allow's `updatedInput` becomes the request's input
+/// (`toolExecution.ts:1130-1132`) and its `userModified` rides the answer
+/// (`:1212`, `?? false`). Anything else refuses the tool use with the
+/// decision's `message`: a deny, or an `ask` — a dialog's reject, already
+/// shaped by `cancelAndAbort`, or an ask nobody answered.
+fn resolved_by_can_use_tool(
+    mut request: PermissionRequest,
+    decision: PermissionDecision,
+    context: &ToolUseContext,
+) -> RequiredCanUseToolResult {
+    request.permission_result = Some(decision.clone());
+    let response = match decision {
+        PermissionDecision::Allow {
             updated_input,
+            user_modified,
             decision_reason,
-            ..
+            tool_use_id,
+            accept_feedback,
+            content_blocks,
         } => {
             if let Some(input) = updated_input {
                 request = permission_request_with_updated_input(request, input);
             }
+            request.decision_reason = decision_reason.clone();
+            let mut response = PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
+                .with_decision_reason(decision_reason)
+                .with_tool_use_id(tool_use_id)
+                .with_user_modified(Some(user_modified.unwrap_or(false)))
+                .with_content_blocks(permission_content_blocks(&content_blocks));
+            response.feedback = accept_feedback;
+            response
+        }
+        PermissionDecision::Deny {
+            message,
+            decision_reason,
+            tool_use_id,
+        } => {
+            request.message = message.clone();
+            request.decision_reason = Some(decision_reason.clone());
+            PermissionPromptResponse::new(PermissionPromptChoice::Deny)
+                .with_decision_message(message)
+                .with_decision_reason(Some(decision_reason))
+                .with_tool_use_id(tool_use_id)
+        }
+        PermissionDecision::Ask {
+            message,
+            decision_reason,
+            suggestions,
+            blocked_path,
+            metadata,
+            content_blocks,
+            ..
+        } => {
+            request.message = message.clone();
+            request.is_compound_command = matches!(
+                decision_reason,
+                Some(crate::types::permissions::PermissionDecisionReason::SubcommandResults { .. })
+            );
             request.decision_reason = decision_reason;
-            (request, Some(PermissionPromptChoice::AllowOnce), false)
+            request.suggestions = suggestions;
+            request.blocked_path = blocked_path;
+            request.metadata = metadata;
+            PermissionPromptResponse::new(PermissionPromptChoice::Deny)
+                .with_decision_message(message)
+                .with_content_blocks(permission_content_blocks(&content_blocks))
         }
     };
     pin_user_approved_edit_destination(&mut request);
-    // `QueryEngine.ts:261-268`, as on the required-callback path above.
-    if forced_choice == Some(PermissionPromptChoice::Deny) {
+    // `QueryEngine.ts:261-268`: `result.behavior !== 'allow'`.
+    if response.choice == PermissionPromptChoice::Deny {
         context.permission_denials.push(&request);
     }
-    Ok(RequiredCanUseToolResult {
-        request,
-        forced_choice,
-        force_ask,
-    })
+    RequiredCanUseToolResult { request, response }
 }
 
 fn run_tool_use_permission_gate_for_request_with_assistant(
@@ -2945,6 +2846,12 @@ fn permission_response_user_modified(
     ) {
         return Ok(false);
     }
+    // The resolved decision says (CC `toolExecution.ts:1212`
+    // `permissionDecision.userModified ?? false`); an answer handed straight
+    // to execution is compared here instead.
+    if let Some(user_modified) = response.user_modified {
+        return Ok(user_modified);
+    }
     let Some(updated_input) = response.updated_input.as_ref() else {
         return Ok(false);
     };
@@ -3066,7 +2973,10 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     // Maps to: CC `runToolUse` abort gate ahead of `canUseTool`
     // (toolExecution.ts:415-453) — an already-aborted turn yields the
     // official cancelled tool_result instead of running hooks or the tool.
-    if context.abort_controller.is_aborted() {
+    // A refusal is the decision `canUseTool` resolved with, after that gate:
+    // the abort a dialog reject raises (`cancelAndAbort`) leaves its REJECT
+    // copy as the result (`toolExecution.ts:995-1068`).
+    if context.abort_controller.is_aborted() && response.choice != PermissionPromptChoice::Deny {
         let message = permission_terminal_result(
             request,
             crate::types::message::ToolResultStatus::Canceled,
@@ -8067,7 +7977,6 @@ mod tests {
             rerouted.forced_choice,
             Some(PermissionPromptChoice::AllowOnce)
         );
-        assert!(!rerouted.force_ask);
         let execution = crate::utils::cwd::run_with_cwd_override(
             root.clone(),
             streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
@@ -8186,7 +8095,7 @@ mod tests {
         .await
         .expect("permission check should not abort");
         assert!(saw_final.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(required.forced_choice, Some(PermissionPromptChoice::Deny));
+        assert_eq!(required.response.choice, PermissionPromptChoice::Deny);
         assert_eq!(
             required
                 .request
@@ -8920,8 +8829,8 @@ mod tests {
                 .await
                 .expect("permission check should not abort");
             assert_eq!(
-                symlink_blocked.forced_choice,
-                Some(PermissionPromptChoice::Deny)
+                symlink_blocked.response.choice,
+                PermissionPromptChoice::Deny
             );
         }
         let _ = std::fs::remove_dir_all(root);
@@ -9100,8 +9009,8 @@ mod tests {
 
         assert!(!saw_force.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(
-            required.forced_choice,
-            Some(PermissionPromptChoice::AllowOnce)
+            required.response.choice,
+            PermissionPromptChoice::AllowOnce
         );
         assert_eq!(
             required
@@ -9192,11 +9101,10 @@ mod tests {
         .await
         .expect("permission check should not abort");
         assert_eq!(
-            satisfied.forced_choice,
-            Some(PermissionPromptChoice::AllowOnce),
+            satisfied.response.choice,
+            PermissionPromptChoice::AllowOnce,
             "hook-satisfied interaction must not re-invoke canUseTool"
         );
-        assert!(!satisfied.force_ask);
 
         // Unsatisfied (allow without updatedInput): CC's
         // `(requiresInteraction && !interactionSatisfied)` branch re-enters
@@ -9210,8 +9118,10 @@ mod tests {
         )
         .await
         .expect("permission check should not abort");
-        assert_eq!(unsatisfied.forced_choice, None);
-        assert!(unsatisfied.force_ask);
+        // With no `canUseTool` of its own the context's is print's bare one,
+        // whose ask is the refusal (`print.ts:4276-4293`): canUseTool ran
+        // and did not take the hook's allow.
+        assert_eq!(unsatisfied.response.choice, PermissionPromptChoice::Deny);
     }
 
     #[tokio::test]
@@ -9280,7 +9190,7 @@ mod tests {
         .await
         .expect("permission check should not abort");
         assert!(saw_rewritten.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(required.forced_choice, Some(PermissionPromptChoice::Deny));
+        assert_eq!(required.response.choice, PermissionPromptChoice::Deny);
         assert_eq!(
             required
                 .request
@@ -9327,10 +9237,9 @@ mod tests {
         .await
         .expect("permission check should not abort");
         assert_eq!(
-            allowed.forced_choice,
-            Some(PermissionPromptChoice::AllowOnce)
+            allowed.response.choice,
+            PermissionPromptChoice::AllowOnce
         );
-        assert!(!allowed.force_ask);
 
         let safety_checked = apply_required_can_use_tool_after_hooks(
             make_request(&safety),
@@ -9341,8 +9250,9 @@ mod tests {
         )
         .await
         .expect("permission check should not abort");
-        assert_eq!(safety_checked.forced_choice, None);
-        assert!(safety_checked.force_ask);
+        // canUseTool ran (the safety check asks) and, with no dialog behind
+        // it, the ask is the refusal.
+        assert_eq!(safety_checked.response.choice, PermissionPromptChoice::Deny);
 
         let denied_context = context.clone();
         denied_context
@@ -9371,16 +9281,16 @@ mod tests {
         )
         .await
         .expect("permission check should not abort");
-        assert_eq!(denied.forced_choice, Some(PermissionPromptChoice::Deny));
-        assert!(!denied.force_ask);
+        assert_eq!(denied.response.choice, PermissionPromptChoice::Deny);
     }
 
     /// CC's engine records what `canUseTool` returns (`QueryEngine.ts:243-270`),
     /// and `resolveHookPermissionDecision` (`toolHooks.ts:332-433`) does not
     /// call `canUseTool` for a hook deny, or for a hook allow that a deny rule
     /// overrides. Neither is recorded. Without a hook, the same deny rule is
-    /// `canUseTool`'s own decision and is recorded. An ask goes on to the
-    /// prompt leg, which records the answer, so it is not recorded here.
+    /// `canUseTool`'s own decision and is recorded. So is an ask that
+    /// `canUseTool` returns unanswered — print's bare `hasPermissionsToUseTool`
+    /// — since the wrapper records every `behavior !== 'allow'`.
     ///
     /// A Bash rule, because a file tool's path deny rule stops the call in
     /// `validateInput`, before any permission check.
@@ -9423,12 +9333,12 @@ mod tests {
 
         let hook_denied = resolve(&denying, Some(PermissionPromptChoice::Deny)).await;
         let overridden = resolve(&denying, Some(PermissionPromptChoice::AllowOnce)).await;
-        assert_eq!(hook_denied.forced_choice, Some(PermissionPromptChoice::Deny));
-        assert_eq!(overridden.forced_choice, Some(PermissionPromptChoice::Deny));
+        assert_eq!(hook_denied.response.choice, PermissionPromptChoice::Deny);
+        assert_eq!(overridden.response.choice, PermissionPromptChoice::Deny);
         assert_eq!(denying.permission_denials.snapshot(), Vec::<serde_json::Value>::new());
 
         let rule_denied = resolve(&denying, None).await;
-        assert_eq!(rule_denied.forced_choice, Some(PermissionPromptChoice::Deny));
+        assert_eq!(rule_denied.response.choice, PermissionPromptChoice::Deny);
         assert_eq!(
             denying.permission_denials.snapshot(),
             [serde_json::json!({
@@ -9439,8 +9349,8 @@ mod tests {
         );
 
         let asked = resolve(&asking, None).await;
-        assert!(asked.force_ask);
-        assert_eq!(asking.permission_denials.snapshot(), Vec::<serde_json::Value>::new());
+        assert_eq!(asked.response.choice, PermissionPromptChoice::Deny);
+        assert_eq!(asking.permission_denials.snapshot().len(), 1);
     }
 
     #[tokio::test]
@@ -9586,8 +9496,8 @@ mod tests {
             .await
             .expect("permission check should not abort");
             assert_eq!(
-                required.forced_choice,
-                Some(PermissionPromptChoice::Deny),
+                required.response.choice,
+                PermissionPromptChoice::Deny,
                 "mode={mode:?}"
             );
             assert!(queue.is_empty(), "mode={mode:?}");
@@ -9645,7 +9555,7 @@ mod tests {
         .await
         .expect("permission check should not abort");
 
-        assert_eq!(required.forced_choice, Some(PermissionPromptChoice::Deny));
+        assert_eq!(required.response.choice, PermissionPromptChoice::Deny);
         assert_eq!(
             required.request.message,
             "Tool use is not allowed during compaction"
@@ -9671,38 +9581,17 @@ mod tests {
         assert_eq!(block.content, "Tool use is not allowed during compaction");
     }
 
-    /// The allow that leaves this layer is CC's `buildAllow` PROJECTION, not the
-    /// raw decision.
+    /// The allow `canUseTool` resolves with reaches execution as it is.
     ///
-    /// Maps to: CC `hooks/useCanUseTool.tsx:113-134` — whatever the gate or a
-    /// `forceDecision` produced, an allow is rebuilt before it crosses the
-    /// `canUseTool` boundary:
-    ///   `resolve(ctx.buildAllow(result.updatedInput ?? input,
-    ///            { decisionReason: result.decisionReason }))`
-    /// and `buildAllow` (`hooks/toolPermission/PermissionContext.ts:264-284`)
-    /// emits only `{ behavior:'allow', updatedInput, userModified:false,
-    /// decisionReason? }`. `toolUseID` / `acceptFeedback` / `contentBlocks` are
-    /// dropped by CC itself here, so the `..` in
-    /// `CanUseToolResult::Allow { updated_input, .. }` is the CC shape rather
-    /// than a lossy flatten.
-    ///
-    /// #185: this is the CONSUMER half of the pin. The callback below still
-    /// hands in a maximal six-field allow, but the rebuild now happens up in
-    /// `hooks/use_can_use_tool.rs#forced_decision_to_can_use_tool_result`, so
-    /// the three extras are already gone by the time this arm destructures.
-    /// The producer half is
-    /// `use_can_use_tool.rs#forced_allow_decision_projects_official_build_allow_shape`.
-    ///
-    /// The half after the gate is what makes the pin load-bearing: the no-dialog
-    /// response the query actor builds for an allow carries no feedback and no
-    /// content blocks, so the append chain adds nothing — matching CC, where
-    /// `toolExecution.ts:1421-1438` finds neither field on a rebuilt allow.
-    /// Forwarding the callback allow's `accept_feedback`/`content_blocks` into
-    /// that chain instead would append text CC never appends here, and would
-    /// double it for a dialog allow (which already rides
-    /// `PermissionPromptResponse.feedback`).
+    /// Maps to: CC `toolExecution.ts:1129-1133` (`updatedInput` is the call's
+    /// input), `:1212` (`userModified ?? false`) and `:1421-1438`
+    /// (`acceptFeedback` and `contentBlocks` follow the tool_result). The
+    /// `buildAllow` rebuild that drops them (`useCanUseTool.tsx:113-134`) is a
+    /// step of the REPL's own `canUseTool`, not of this layer: a `canUseTool`
+    /// that answers with them — a dialog answer, a fork's callback — has them
+    /// read.
     #[tokio::test]
-    async fn required_can_use_tool_allow_projects_official_build_allow_shape() {
+    async fn a_can_use_tool_allow_reaches_execution_as_it_is_like_official() {
         let request = mock_permission_request_with_input(
             "perm-allow-projection",
             "toolu-allow-projection",
@@ -9763,25 +9652,20 @@ mod tests {
             Some("/overlay/file")
         );
         assert_eq!(
-            required.forced_choice,
-            Some(PermissionPromptChoice::AllowOnce)
+            required.response.choice,
+            PermissionPromptChoice::AllowOnce
         );
-        assert!(!required.force_ask);
         // CC's allow variant has no `message` (`types/permissions.ts:174-184`),
         // so nothing off the decision may write one onto the request.
         assert!(required.request.message.is_empty());
-
-        // The response `query.rs` builds when no dialog ran, and the append
-        // chain CC's `addToolResult` maps to.
-        let response = PermissionPromptResponse::new(required.forced_choice.expect("allow choice"))
-            .with_decision_message(required.request.message.clone());
-        assert!(
-            response.feedback.is_none(),
-            "a config/callback allow has no acceptFeedback in CC"
-        );
-        assert!(
-            response.content_blocks.is_empty(),
-            "a config/callback allow has no contentBlocks in CC"
+        let response = &required.response;
+        assert_eq!(response.user_modified, Some(true));
+        assert_eq!(response.feedback.as_deref(), Some("looks good"));
+        assert_eq!(
+            response.content_blocks,
+            vec![crate::types::permissions::PermissionContentBlock::Text {
+                text: "extra".to_string()
+            }]
         );
 
         let executed = RenderableMessage::user_tool_result(
@@ -9792,19 +9676,18 @@ mod tests {
         );
         let mut model = append_accept_feedback_to_tool_result(
             transcript_tool_result_to_model_message(&executed, "Read"),
-            &response,
+            response,
             response.choice,
         );
-        append_permission_content_blocks(&mut model, &response);
+        append_permission_content_blocks(&mut model, response);
         let model = model.expect("model tool_result should exist");
-        assert_eq!(
-            model.content.len(),
-            1,
-            "CC appends nothing after the tool_result for a rebuilt allow"
-        );
         assert!(matches!(
-            model.content.first(),
-            Some(UserContent::ToolResult(result)) if result.content == "ok"
+            model.content.as_slice(),
+            [
+                UserContent::ToolResult(result),
+                UserContent::Text(feedback),
+                UserContent::Text(extra),
+            ] if result.content == "ok" && feedback == "looks good" && extra == "extra"
         ));
     }
 
@@ -10061,7 +9944,7 @@ mod tests {
         )
         .await
         .expect("permission check should not abort");
-        assert_eq!(gated.forced_choice, Some(PermissionPromptChoice::AllowOnce));
+        assert_eq!(gated.response.choice, PermissionPromptChoice::AllowOnce);
         assert_eq!(
             gated.request.decision_reason,
             Some(hook_reason("PermissionRequest"))
@@ -10627,11 +10510,11 @@ impl LocalToolExecutor {
                         }
                             // Maps to CC `checkPermissionsAndCallTool(...)`
                             // passing the official `canUseTool` callback into
-                            // `tool.call(...)`. This synchronous Rust adapter
-                            // reuses the same permission engine; if a nested tool
-                            // would need interactive approval, it returns an
-                            // ask-shaped safe denial until nested permission
-                            // continuations are fully ported.
+                            // `tool.call(...)`. This synchronous adapter calls
+                            // the context's `canUseTool` (the REPL's answers its
+                            // own ask through its dialog), or, with none set,
+                            // the sync permission path, whose ask comes back
+                            // unanswered.
                             let can_use_tool = |tool: &crate::types::tools::Tool,
                                                 input: &serde_json::Value,
                                                 tool_context: &crate::tool::ToolUseContext,
@@ -14755,8 +14638,7 @@ mod permission_request_hook_decision_tests {
             let result = LocalToolExecutor
                 .check_permissions_and_call_tool(
                     &required.request,
-                    &PermissionPromptResponse::new(required.forced_choice.unwrap())
-                        .with_decision_message(required.request.message.clone()),
+                    &required.response,
                     &context,
                     None,
                     None,
@@ -15306,7 +15188,7 @@ mod permission_request_mutation_tests {
             )
             .await
             .unwrap();
-            assert_eq!(result.forced_choice, Some(PermissionPromptChoice::Deny));
+            assert_eq!(result.response.choice, PermissionPromptChoice::Deny);
             assert_eq!(result.request.message, "callback policy");
             assert_eq!(*store.get().tool_permission_context, permission);
         }
@@ -15367,8 +15249,9 @@ mod permission_request_mutation_tests {
             )
             .await
             .unwrap();
-            assert!(result.force_ask);
-            assert_eq!(result.forced_choice, None);
+            // The hook's ask is the forceDecision; with no dialog behind
+            // canUseTool it is the refusal, carrying the hook's message.
+            assert_eq!(result.response.choice, PermissionPromptChoice::Deny);
             assert_eq!(result.request.message, "hook requests confirmation");
         }
     }
@@ -15430,8 +15313,7 @@ mod permission_request_mutation_tests {
                 assert!(matches!(result, Err(ref error) if error.message == "canonical rejection"));
             } else {
                 let result = result.unwrap();
-                assert_eq!(result.forced_choice, Some(PermissionPromptChoice::Deny));
-                assert!(!result.force_ask);
+                assert_eq!(result.response.choice, PermissionPromptChoice::Deny);
                 assert_eq!(result.request.message, "cancelled by user");
             }
         }

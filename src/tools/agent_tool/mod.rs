@@ -1993,8 +1993,8 @@ impl crate::tool::ToolCall for AgentTool {
         request: &'a crate::types::permissions::PermissionRequest,
         context: &'a crate::tool::ToolUseContext,
         // #156: no longer forwarded into RunAgentInput — the child inherits the
-        // context's `can_use_tool` carrier and `interactive_permission_sink`
-        // via `create_subagent_context` (see run_agent.rs RunAgentInput note).
+        // context's `can_use_tool` carrier via `create_subagent_context` (see
+        // run_agent.rs RunAgentInput note).
         _can_use_tool: Option<crate::tool::CanUseToolFn<'a>>,
         // Maps to CC `Tool.call(...)` `assistantMessage` (`AgentTool.tsx:400`).
         // Live on the fork path: `:755` `buildForkedMessages(prompt,

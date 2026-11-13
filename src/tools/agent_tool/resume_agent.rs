@@ -190,9 +190,7 @@ pub async fn resume_agent_background(
     // equivalent already rides `background_context` itself: the owned
     // `ToolUseContext.can_use_tool` carrier is cloned into the subagent context
     // by `create_subagent_context` (`ToolUseContext` clone) and read at the
-    // `tool_execution.rs` decide sites, while the `ask` dialog leg is the
-    // inherited `interactive_permission_sink`
-    // (`use_can_use_tool.rs#resolve_permission_ask`). The former
+    // `tool_execution.rs` decide sites, its `ask` arm included. The former
     // re-borrowing closure here fed `RunAgentInput.can_use_tool`, which #141
     // deliberately never read — it was dead on arrival and is deleted, not
     // re-wired.

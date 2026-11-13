@@ -5,7 +5,7 @@
 //! converted at the orchestration edge, then permission checks operate on a
 //! `ToolUsePermissionRequest` instead of renderer message enums.
 
-use crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission;
+use crate::hooks::tool_permission::handlers::interactive_handler::queue_interactive_permission;
 use crate::tool::ToolPermissionContext;
 use crate::types::message::{AssistantMessage, ToolUseBlock};
 use crate::types::message::{RenderableMessage, RenderableMessageKind};
@@ -424,54 +424,15 @@ impl<'a> CanUseToolParams<'a> {
     }
 }
 
-/// Maps to: CC `hooks/useCanUseTool.tsx` `canUseTool(...)`.
+/// Maps to: CC `hooks/useCanUseTool.tsx` `canUseTool(...)` up to its `ask`
+/// arm (`:81-185`): the abort check, `forceDecision ?? hasPermissionsToUseTool`,
+/// and the deny bookkeeping. The `ask` arm is the caller's (`use_can_use_tool`).
 pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
-    let tool_name = params
-        .tool
-        .map(|tool| tool.name.as_str())
-        .unwrap_or(params.tool_use.tool_name.as_str());
-    let interactive_context = || {
-        params.tool_use_context.filter(|context| {
-            !context
-                .get_app_state()
-                .tool_permission_context
-                .should_avoid_permission_prompts
-        })
-    };
-    // Maps to: CC useCanUseTool.tsx:81,330-346 and PermissionContext.ts:148-176.
-    // This UI boundary resolves cancellation to Ask; canonical/headless callbacks
-    // still transport the rejected AbortError to their own caller.
-    let cancel = |context: &crate::tool::ToolUseContext| {
-        let message = crate::hooks::tool_permission::permission_context::cancel_and_abort(
-            tool_name,
-            context,
-            None,
-            true,
-            &[],
-        );
-        forced_decision_to_can_use_tool_result(
-            PermissionDecision::Ask {
-                message,
-                updated_input: None,
-                decision_reason: None,
-                suggestions: Vec::new(),
-                blocked_path: None,
-                metadata: None,
-                is_bash_security_check_for_misparsing: false,
-                pending_classifier_check: None,
-                content_blocks: Vec::new(),
-            },
-            tool_name,
-            params.tool_use,
-            &params.context,
-        )
-    };
-    if let Some(context) =
-        interactive_context().filter(|context| context.abort_controller.is_aborted())
-    {
-        return cancel(context);
+    if let Some(cancelled) = cancel_if_aborted(&params) {
+        return cancelled;
     }
-    let result = if let Some(decision) = params.force_decision {
+    let tool_name = can_use_tool_name(&params);
+    let result = if let Some(decision) = params.force_decision.clone() {
         forced_decision_to_can_use_tool_result(decision, tool_name, params.tool_use, &params.context)
     } else if let Some(tool) = params.tool {
         let mut canonical_tool_use = params.tool_use.clone();
@@ -483,8 +444,8 @@ pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
             params.tool_use_context,
             params.messages,
             params.app_store,
-            params.local_denial_tracking,
-            params.abort_signal,
+            params.local_denial_tracking.clone(),
+            params.abort_signal.clone(),
         )
     } else {
         check_can_use_tool(
@@ -494,12 +455,120 @@ pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
             params.tool_use_context,
             params.messages,
             params.app_store,
-            params.local_denial_tracking,
-            params.abort_signal,
+            params.local_denial_tracking.clone(),
+            params.abort_signal.clone(),
         )
     };
-    if let (CanUseToolResult::Aborted(_), Some(context)) = (&result, interactive_context()) {
-        return cancel(context);
+    settle_can_use_tool_result(&params, result)
+}
+
+/// [`can_use_tool`] for async callers, so the classifier does not block the
+/// runtime: the same steps with `hasPermissionsToUseTool` awaited.
+pub async fn can_use_tool_async(params: CanUseToolParams<'_>) -> CanUseToolResult {
+    if let Some(cancelled) = cancel_if_aborted(&params) {
+        return cancelled;
+    }
+    let tool_name = can_use_tool_name(&params);
+    let result = if let Some(decision) = params.force_decision.clone() {
+        forced_decision_to_can_use_tool_result(decision, tool_name, params.tool_use, &params.context)
+    } else {
+        let tool_use = if let Some(tool) = params.tool {
+            let mut canonical = params.tool_use.clone();
+            canonical.tool_name = tool.name.clone();
+            canonical
+        } else {
+            params.tool_use.clone()
+        };
+        crate::utils::permissions::permissions::has_permissions_to_use_tool_async_with_context(
+            HasPermissionsToUseToolParams {
+                tool_use_id: &tool_use.tool_use_id,
+                tool_name: &tool_use.tool_name,
+                mcp_info: params.tool.and_then(|tool| tool.mcp_info.as_ref()),
+                input_summary: &tool_use.input_summary,
+                input: &tool_use.input,
+                context: &params.context,
+                messages: params.messages,
+                app_store: params.app_store,
+                local_denial_tracking: params.local_denial_tracking.clone(),
+                abort_signal: params.abort_signal.clone(),
+            },
+            params.tool_use_context,
+        )
+        .await
+    };
+    settle_can_use_tool_result(&params, result)
+}
+
+fn can_use_tool_name<'a>(params: &CanUseToolParams<'a>) -> &'a str {
+    params
+        .tool
+        .map(|tool| tool.name.as_str())
+        .unwrap_or(params.tool_use.tool_name.as_str())
+}
+
+/// The asker whose abort [`can_use_tool`] settles as a cancel (the REPL's
+/// scripted runtime). A context that avoids prompts — print, an async agent on
+/// the sync path — keeps the `AbortError`, as print's bare
+/// `hasPermissionsToUseTool` does (`print.ts:4276-4293`); the REPL's own
+/// `canUseTool` cancels for every asker ([`use_can_use_tool`]).
+fn interactive_context<'a>(params: &CanUseToolParams<'a>) -> Option<&'a crate::tool::ToolUseContext> {
+    params.tool_use_context.filter(|context| {
+        !context
+            .get_app_state()
+            .tool_permission_context
+            .should_avoid_permission_prompts
+    })
+}
+
+/// Maps to: CC useCanUseTool.tsx:81,330-346 and PermissionContext.ts:148-176.
+/// This UI boundary resolves cancellation to Ask; canonical/headless callbacks
+/// still transport the rejected AbortError to their own caller.
+fn cancelled_can_use_tool(
+    params: &CanUseToolParams<'_>,
+    context: &crate::tool::ToolUseContext,
+) -> CanUseToolResult {
+    let tool_name = can_use_tool_name(params);
+    let message = crate::hooks::tool_permission::permission_context::cancel_and_abort(
+        tool_name,
+        context,
+        None,
+        true,
+        &[],
+    );
+    forced_decision_to_can_use_tool_result(
+        PermissionDecision::Ask {
+            message,
+            updated_input: None,
+            decision_reason: None,
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check: None,
+            content_blocks: Vec::new(),
+        },
+        tool_name,
+        params.tool_use,
+        &params.context,
+    )
+}
+
+/// Maps to: CC `useCanUseTool.tsx:81` `if (ctx.resolveIfAborted(resolve)) return`.
+fn cancel_if_aborted(params: &CanUseToolParams<'_>) -> Option<CanUseToolResult> {
+    interactive_context(params)
+        .filter(|context| context.abort_controller.is_aborted())
+        .map(|context| cancelled_can_use_tool(params, context))
+}
+
+/// What `canUseTool` does with the decision before its `ask` arm: an abort
+/// rejection becomes the cancel, and an auto-mode deny is recorded.
+fn settle_can_use_tool_result(
+    params: &CanUseToolParams<'_>,
+    result: CanUseToolResult,
+) -> CanUseToolResult {
+    let tool_name = can_use_tool_name(params);
+    if let (CanUseToolResult::Aborted(_), Some(context)) = (&result, interactive_context(params)) {
+        return cancelled_can_use_tool(params, context);
     }
     // Maps to: CC useCanUseTool.tsx:138-185, deny / auto-mode classifier.
     // This is the interactive canUseTool owner, not the lower permission
@@ -531,10 +600,10 @@ pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
                     // Source rechecks abort after awaiting description before
                     // recording or notifying. The current synchronous ToolCall
                     // description carrier resolves at this same boundary.
-                    if let Some(context) = interactive_context()
+                    if let Some(context) = interactive_context(params)
                         .filter(|context| context.abort_controller.is_aborted())
                     {
-                        return cancel(context);
+                        return cancelled_can_use_tool(params, context);
                     }
                     // An unregistered non-MCP tool has no description callback
                     // in this port. Do not substitute the model prompt or input
@@ -577,46 +646,6 @@ pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
         }
     }
     result
-}
-
-/// Async `canUseTool` — Maps to CC `await canUseTool(...)` / `await hasPermissionsToUseTool`.
-/// Prefer this from async contexts so classifier does not block the runtime.
-pub async fn can_use_tool_async(params: CanUseToolParams<'_>) -> CanUseToolResult {
-    let tool_name = params
-        .tool
-        .map(|tool| tool.name.as_str())
-        .unwrap_or(params.tool_use.tool_name.as_str());
-    if let Some(decision) = params.force_decision {
-        return forced_decision_to_can_use_tool_result(
-            decision,
-            tool_name,
-            params.tool_use,
-            &params.context,
-        );
-    }
-    let tool_use = if let Some(tool) = params.tool {
-        let mut canonical = params.tool_use.clone();
-        canonical.tool_name = tool.name.clone();
-        canonical
-    } else {
-        params.tool_use.clone()
-    };
-    crate::utils::permissions::permissions::has_permissions_to_use_tool_async_with_context(
-        HasPermissionsToUseToolParams {
-            tool_use_id: &tool_use.tool_use_id,
-            tool_name: &tool_use.tool_name,
-            mcp_info: params.tool.and_then(|tool| tool.mcp_info.as_ref()),
-            input_summary: &tool_use.input_summary,
-            input: &tool_use.input,
-            context: &params.context,
-            messages: params.messages,
-            app_store: params.app_store,
-            local_denial_tracking: params.local_denial_tracking,
-            abort_signal: params.abort_signal,
-        },
-        params.tool_use_context,
-    )
-    .await
 }
 
 /// Maps to: CC `useCanUseTool.tsx:83-92` — `forceDecision !== undefined ?
@@ -928,170 +957,414 @@ pub fn can_use_tool_or_queue_permission_for_params_with_store(
                 request.input = input.clone();
             }
         }
-        handle_interactive_permission(queue, request.clone());
+        queue_interactive_permission(queue, request.clone());
         return CanUseToolResult::Ask(request);
     }
     result
 }
 
-/// Maps to: the `ask` arm of `canUseTool` (`useCanUseTool.tsx:189-327`) —
-/// NOT a second `hasPermissionsToUseTool`.
+/// Maps to: CC `hooks/useCanUseTool.tsx` `useCanUseTool(setToolUseConfirmQueue,
+/// setToolPermissionContext)` — the REPL's `canUseTool`. The REPL hands it to
+/// `query(...)` (`REPL.tsx:3137`, `:3409`) and every subagent inherits it
+/// (`AgentTool.tsx:399` → `runAgent.ts:753`); here it rides the context, and
+/// `create_subagent_context`'s clone carries it to a subagent.
 ///
-/// The query loop (`query.rs`) has already run the permission system and
-/// calls this once `should_ask` is true, for every query alike: the REPL's
-/// main thread, the headless engine's, a subagent's, a fork's. CC never
-/// evaluates that Ask again: `runAgent.ts:753` hands the parent's
-/// `canUseTool` INTO the subagent's `query()`, so for every asker this is the
-/// session's `ask` arm — the REPL's `handleInteractivePermission`
-/// (`:307-324`) or print's SDK request (`structuredIO.createCanUseTool`),
-/// whichever dialog leg the context carries.
-///
-/// The prompt is skipped in exactly the two cases CC skips it:
-/// `shouldAvoidPermissionPrompts` — set for async agents by
-/// `runAgent.ts:446-451` and consumed by `permissions.ts:932-952`, which denies
-/// with `decisionReason: { type: 'asyncAgent' }` rather than waiting for a
-/// terminal nobody is watching — and a context with no dialog leg at all
-/// (print/SDK, tests), where CC has no `setToolUseConfirmQueue` to close over.
-///
-/// A skipped prompt is a Deny carrying [`PermissionRequest::message`] — the
-/// SYSTEM decision `toolExecution.ts:1023` gives the model — not a hang.
-///
-/// A prompt the dialog leg took and then let go of unanswered (the asker was
-/// already aborted, the REPL cleared its queue, an in-process teammate's ask
-/// was aborted on the leader dialog or the mailbox, the REPL is gone) is the
-/// dialog's own reject instead: a Deny with no decision message, which
-/// `tool_execution.rs` settles through `cancel_and_abort` — the REJECT copy
-/// for the main thread, `SUBAGENT_REJECT_MESSAGE` for an agent. That is CC's
-/// `onAbort` (`interactiveHandler.ts:137-152`, short of its `isAbort`; see
-/// `interactive_handler.rs#create_repl_interactive_permission_sink`) and the
-/// teammate's abort listeners (`inProcessRunner.ts:209-217`, `:388-391`,
-/// `:435-438`).
-pub(crate) async fn resolve_permission_ask(
-    request: &crate::types::permissions::PermissionRequest,
-    context: &crate::tool::ToolUseContext,
-) -> crate::types::permissions::PermissionPromptResponse {
-    if let Some(response) = ask_through_dialog_leg(request, context).await {
-        return response;
-    }
-    crate::types::permissions::PermissionPromptResponse::new(
-        crate::types::permissions::PermissionPromptChoice::Deny,
+/// The decision half is [`can_use_tool_async`]; an `ask` goes to
+/// [`ask_through_the_repl_dialog`].
+pub fn use_can_use_tool(
+    set_tool_use_confirm_queue: crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
+) -> CanUseToolCallback {
+    CanUseToolCallback::new_async_fallible(
+        move |tool, input, context, assistant_message, tool_use_id, force_decision| {
+            let set_tool_use_confirm_queue = set_tool_use_confirm_queue.clone();
+            Box::pin(async move {
+                // `:81` and `:114`/`:145` `ctx.resolveIfAborted(resolve)`, and
+                // the catch at `:330-343`: whatever asks — an async agent
+                // included — an abort before, during or right after the
+                // decision is `cancelAndAbort(undefined, true)`.
+                let cancelled = || cancel_and_abort_decision(&tool.name, context, None, true, Vec::new());
+                if context.abort_controller.is_aborted() {
+                    return Ok(cancelled());
+                }
+                let tool_use = tool_use_permission_request(tool, input, tool_use_id);
+                let result = can_use_tool_async(CanUseToolParams::from_tool_use_context(
+                    context,
+                    Some(tool),
+                    &tool_use,
+                    tool_use_id,
+                    Some(assistant_message),
+                    force_decision,
+                ))
+                .await;
+                if matches!(result, CanUseToolResult::Aborted(_)) || context.abort_controller.is_aborted() {
+                    return Ok(cancelled());
+                }
+                let request = match result {
+                    CanUseToolResult::Ask(request) => request,
+                    // `:113-134`: an allow is rebuilt by
+                    // `buildAllow(result.updatedInput ?? input, { decisionReason })`.
+                    CanUseToolResult::Allow {
+                        updated_input,
+                        decision_reason,
+                        ..
+                    } => {
+                        // `None` keeps "no override": the request's own
+                        // input is `?? input` already, and installing it
+                        // again would recompute its summary and rule.
+                        return Ok(PermissionDecision::Allow {
+                            updated_input,
+                            user_modified: Some(false),
+                            decision_reason,
+                            tool_use_id: None,
+                            accept_feedback: None,
+                            content_blocks: Vec::new(),
+                        });
+                    }
+                    result => return result.into_decision(),
+                };
+                Ok(ask_through_the_repl_dialog(request, input, context, &set_tool_use_confirm_queue).await)
+            })
+        },
     )
-    .with_decision_message(request.message.clone())
 }
 
-/// The `case 'ask'` arm of the session's `canUseTool`
-/// (CC `hooks/useCanUseTool.tsx:189-327`): raise the parent terminal's dialog
-/// and leave the subagent's call pending until the user answers. In print with
-/// `--permission-prompt-tool stdio` the inherited sink is the engine's, and the
-/// ask goes to the SDK instead (`structuredIO.createCanUseTool`).
+/// Maps to: CC `useCanUseTool.tsx:189-327`, the `case 'ask':` arm of the
+/// REPL's `canUseTool`.
 ///
-/// `None` means CC would not have shown a dialog either:
+/// In CC's order: the abort check (`:218-220`), the swarm worker's forward to
+/// its leader (`:222-236`), then `handleInteractivePermission`
+/// (`interactiveHandler.ts`), which pushes the dialog row (`:92`), starts the
+/// channel relay (`:300-408`) and runs the PermissionRequest hooks (`:409-428`)
+/// in the background, settled by whichever answers first. Here the hooks run
+/// to their end before the relay and the row.
 ///
-/// - `should_avoid_permission_prompts` — `runAgent.ts:446-451` sets it for
-///   every async agent (and `forkedAgent.ts:362-374` for isolated forks), and
-///   `permissions.ts:932-952` converts the ask into
-///   `{ behavior: 'deny', decisionReason: { type: 'asyncAgent' } }` *before*
-///   `useCanUseTool` ever reaches its switch. Nobody is watching the terminal
-///   for a background agent, and CC does not park on one.
-/// - no sink installed — the context has no dialog leg (print without a
-///   prompt tool, direct test callers). CC's equivalent is `getCanUseToolFn`'s no-prompt-tool
-///   arm (`cli/print.ts:4276-4293`), a bare `hasPermissionsToUseTool` whose
-///   `ask` is rejected by `toolExecution.ts:995` (`behavior !== 'allow'`);
-///   `:4654-4655` states the rule outright — "print.ts never calls
-///   handleInteractivePermission". Exception (#156): an IN-PROCESS TEAMMATE
-///   with no sink takes CC's mailbox fallback (`inProcessRunner.ts:337-447`)
-///   instead of the bare deny.
-///
-/// The caller keeps the existing deny in both cases, so this never converts a
-/// deny into a hang. An ask the dialog leg or the mailbox leaves unanswered
-/// comes back as the dialog's reject, not `None`.
-async fn ask_through_dialog_leg(
-    request: &crate::types::permissions::PermissionRequest,
+/// What the hooks yield besides their decision does not reach the
+/// conversation: CC's `runHooks` (`PermissionContext.ts:216-270`) reads only
+/// `permissionRequestResult`.
+async fn ask_through_the_repl_dialog(
+    mut request: crate::types::permissions::PermissionRequest,
+    input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
-) -> Option<crate::types::permissions::PermissionPromptResponse> {
-    if context
-        .get_app_state()
-        .tool_permission_context
-        .should_avoid_permission_prompts
-    {
-        return None;
+    set_tool_use_confirm_queue: &crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
+) -> PermissionDecision {
+    use crate::types::permissions::{PermissionPromptChoice, PermissionPromptResponse};
+
+    // `:218-220` `if (ctx.resolveIfAborted(resolve)) return`.
+    if context.abort_controller.is_aborted() {
+        return cancel_and_abort_decision(&request.tool_name, context, None, true, Vec::new());
     }
-    // Maps to: CC `utils/swarm/inProcessRunner.ts#createInProcessCanUseTool` —
-    // an in-process teammate's ask resolves on the leader. The task-local
-    // teammate scope (`teammateContext.ts` ALS; entered by
-    // `run_in_process_teammate` around this whole run) identifies the asker.
-    let teammate = crate::utils::teammate_context::get_teammate_context()
-        .filter(|identity| identity.is_in_process);
-    if !context.interactive_permission_sink.is_some() {
-        // Maps to: CC `inProcessRunner.ts:337-447` — when the leader's
-        // ToolUseConfirm queue is unavailable (`getLeaderToolUseConfirmQueue()`
-        // null; Rust: no sink), the teammate falls back to the mailbox:
-        // forward the request to the leader's inbox and wait for the response.
-        // #156 re-homed this from the dead `create_in_process_can_use_tool`
-        // callback (whose destination param was never read) onto this path,
-        // which is the one that actually runs.
-        if let Some(identity) = teammate.as_ref() {
-            let mut request = request.clone();
-            crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
-                &mut request,
-            );
-            return crate::utils::swarm::in_process_runner::resolve_teammate_ask_via_mailbox(
-                identity,
-                &request,
-                &context.abort_controller,
-            )
-            .await
-            .or_else(|| {
-                Some(crate::types::permissions::PermissionPromptResponse::new(
-                    crate::types::permissions::PermissionPromptChoice::Deny,
-                ))
-            });
-        }
-        return None;
-    }
-    // Maps to CC `useCanUseTool.tsx:138-143` computing `tool.description(...)`
-    // before the dialog; the interactive handler owns the same fill for the
-    // parent's own prompts.
-    let mut request = request.clone();
+    // `:138-143`: the description the dialog shows.
     crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
         &mut request,
     );
-    // Maps to: CC `inProcessRunner.ts:229-232` `workerBadge: identity.color ?
-    // { name: identity.agentName, color: identity.color } : undefined` — the
-    // standard leader-dialog leg carries the asking teammate's badge.
-    let worker_badge = teammate.as_ref().and_then(|identity| {
-        identity
-            .color
-            .clone()
-            .map(|color| crate::types::permissions::PermissionWorkerBadge {
-                name: identity.agent_name.clone(),
-                color: Some(color),
-            })
-    });
-    context
-        .interactive_permission_sink
-        .ask(
-            crate::tool::InteractivePermissionAsk::new(request)
-                .with_worker_badge(worker_badge)
-                // Maps to: CC `interactiveHandler.ts:97` / `inProcessRunner.ts:230`
-                // `toolUseContext` on the queued row — for an agent, the
-                // context whose `getAppState` is `agentGetAppState`
-                // (`runAgent.ts:416-497`), NOT the parent's. Without it the
-                // leader's recheck sweep would re-evaluate a `plan` agent's
-                // row against a `default` leader, or a scoped agent's row
-                // against allow rules `:469-478` had deliberately dropped.
-                // What travels is the agent's `getAppState` handles, which a
-                // recheck reads live. The print/SDK leg also asks under the
-                // subagent's own id and abort signal
-                // (`structuredIO.ts:570-601`).
-                .with_asking_tool_use_context(context),
+    // `:222-236` `handleSwarmWorkerPermission`.
+    let wait_timeout = crate::utils::process_env::var("COMETIX_SWARM_PERMISSION_WAIT_MS")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or_else(|| std::time::Duration::from_millis(30_000));
+    if let Some(decision) =
+        crate::hooks::tool_permission::handlers::swarm_worker_handler::try_resolve_swarm_worker_ask(
+            &request.tool_name,
+            &request.tool_use_id,
+            &request.description,
+            &request.input,
+            &[],
+            context.app_store.session_store(),
+            wait_timeout,
+            // `swarmWorkerHandler.ts:135-145`: the worker's abort settles it.
+            || context.abort_controller.is_aborted(),
         )
-        .await
-        .or_else(|| {
-            Some(crate::types::permissions::PermissionPromptResponse::new(
-                crate::types::permissions::PermissionPromptChoice::Deny,
-            ))
-        })
+    {
+        return match decision.behavior {
+            PermissionBehavior::Allow => PermissionDecision::Allow {
+                updated_input: decision.updated_input,
+                user_modified: Some(false),
+                decision_reason: None,
+                tool_use_id: None,
+                accept_feedback: None,
+                content_blocks: Vec::new(),
+            },
+            PermissionBehavior::Deny | PermissionBehavior::Ask => CanUseToolResult::Deny(request)
+                .into_decision()
+                .expect("a deny is a decision"),
+        };
+    }
+    // `interactiveHandler.ts:84`: the dialog shows `result.updatedInput ??
+    // ctx.input`; the hooks get `ctx.input` (`PermissionContext.ts:222-229`).
+    let display_input = match &request.permission_result {
+        Some(PermissionDecision::Ask {
+            updated_input: Some(display_input),
+            ..
+        }) => Some(display_input.clone()),
+        _ => None,
+    };
+
+    // `interactiveHandler.ts:409-428`: the PermissionRequest hooks.
+    let prompt_prepare = crate::services::tools::tool_execution::enter_missing_cwd_override(
+        context,
+        &request.tool_name,
+        Box::pin(crate::services::tools::tool_execution::prepare_permission_prompt_hooks(
+            &request, context,
+        )),
+    )
+    .await;
+    request = prompt_prepare.request;
+    if !prompt_prepare.permission_updates.is_empty() {
+        // `PermissionContext.ts:319-335` `handleHookAllow` → `persistPermissions`.
+        context.apply_permission_updates(&prompt_prepare.permission_updates);
+    }
+    if !prompt_prepare.force_ask {
+        match prompt_prepare.forced_choice {
+            // `handleHookAllow` → `buildAllow(finalInput, { decisionReason })`.
+            Some(PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow) => {
+                return PermissionDecision::Allow {
+                    updated_input: Some(request.input.clone()),
+                    user_modified: Some(false),
+                    decision_reason: request.decision_reason.clone(),
+                    tool_use_id: None,
+                    accept_feedback: None,
+                    content_blocks: Vec::new(),
+                };
+            }
+            // `PermissionContext.ts:240-260` `buildDeny`.
+            Some(PermissionPromptChoice::Deny) => {
+                return PermissionDecision::Deny {
+                    message: request.message.clone(),
+                    decision_reason: request.decision_reason.clone().unwrap_or(
+                        crate::types::permissions::PermissionDecisionReason::Hook {
+                            hook_name: "PermissionRequest".to_string(),
+                            hook_source: None,
+                            reason: None,
+                        },
+                    ),
+                    tool_use_id: None,
+                };
+            }
+            None => {}
+        }
+    }
+    // A hook that rerouted the input (the Glob/Grep revalidation) shows its
+    // own; otherwise the row shows the ask's display input.
+    if let Some(display_input) = display_input
+        && request.input == *input
+    {
+        request.input = display_input;
+    }
+
+    // `interactiveHandler.ts:300-408`: the channel relay races the dialog.
+    let relay = crate::hooks::tool_permission::handlers::interactive_handler::start_channel_permission_relay(
+        context, &request,
+    );
+    let dialog = crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
+        set_tool_use_confirm_queue,
+        crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
+            request.clone(),
+        )
+        // `interactiveHandler.ts:97` `toolUseContext: ctx.toolUseContext` — for
+        // an agent, the context whose `getAppState` is `agentGetAppState`
+        // (`runAgent.ts:416-497`), so the leader's recheck sweep re-evaluates
+        // the row against the agent's own view.
+        .with_asking_tool_use_context(context),
+    );
+    let response = match relay.as_ref() {
+        Some(relay) => {
+            // A relay that goes away without an answer leaves the dialog.
+            let relayed = async {
+                match relay.receiver.recv().await {
+                    Ok(response) => Some(response),
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                answer = dialog => answer,
+                relayed = relayed => relayed,
+            }
+        }
+        None => dialog.await,
+    };
+    // An entry that went away unanswered is the dialog's reject: the REPL's
+    // `onCancel` answers its head entry with `onAbort` (`REPL.tsx:2854-2857`).
+    let mut response =
+        response.unwrap_or_else(|| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+    // The dialog answers `onAllow(toolUseConfirm.input)`: an allow that names
+    // no input runs on the input the row showed.
+    if response.choice != PermissionPromptChoice::Deny
+        && response.updated_input.is_none()
+        && request.input != *input
+    {
+        response.updated_input = Some(request.input.clone());
+    }
+    decision_for_dialog_answer(response, &request, input, context)
+}
+
+/// Maps to: CC `PermissionContext.ts:286-317` `handleUserAllow` and the
+/// dialog's `onReject` → `cancelAndAbort` (`interactiveHandler.ts:183-203`,
+/// `PermissionContext.ts:154-173`): the decision a dialog answer resolves
+/// `canUseTool` with.
+///
+/// `userModified` is the answer's own when the answerer set it — the SDK and
+/// an in-process teammate's leader resolve with `false`
+/// (`PermissionPromptToolResultSchema.ts:43-60,110-116`, `structuredIO.ts:834-838`,
+/// `inProcessRunner.ts:283-290`, `:363-369`). Otherwise it is decided here,
+/// when the answer arrives, as the REPL dialog's `handleUserAllow` does
+/// (`:308-310`). A comparison the tool cannot make (the FileEdit comparison
+/// reads the file) counts as unmodified, and the tool call meets the same
+/// problem itself.
+///
+/// A reject with no `decision_message` is the dialog's: `cancelAndAbort`
+/// shapes its message (the REJECT copy, or the SUBAGENT copy for an agent)
+/// and aborts a main-thread turn. A reject with one is a system decision the
+/// answerer forwarded (an SDK deny), returned as it is.
+pub(crate) fn decision_for_dialog_answer(
+    response: crate::types::permissions::PermissionPromptResponse,
+    request: &crate::types::permissions::PermissionRequest,
+    input: &serde_json::Value,
+    context: &crate::tool::ToolUseContext,
+) -> PermissionDecision {
+    use crate::types::permissions::PermissionPromptChoice;
+    match response.choice {
+        PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow => {
+            let user_modified = response.user_modified.unwrap_or_else(|| {
+                response.updated_input.as_ref().is_some_and(|updated_input| {
+                    crate::services::tools::tool_execution::find_tool_call(&request.tool_name)
+                        .and_then(|tool| tool.inputs_equivalent(input, updated_input, context).ok())
+                        .flatten()
+                        .is_some_and(|equivalent| !equivalent)
+                })
+            });
+            PermissionDecision::Allow {
+                updated_input: response.updated_input,
+                user_modified: Some(user_modified),
+                decision_reason: response.decision_reason,
+                tool_use_id: response.tool_use_id,
+                accept_feedback: response.feedback,
+                content_blocks: response
+                    .content_blocks
+                    .iter()
+                    .map(crate::types::permissions::PermissionContentBlock::to_param)
+                    .collect(),
+            }
+        }
+        PermissionPromptChoice::Deny => match (response.decision_message, response.decision_reason) {
+            (Some(message), Some(decision_reason)) => PermissionDecision::Deny {
+                message,
+                decision_reason,
+                tool_use_id: response.tool_use_id,
+            },
+            (Some(message), None) => ask_decision(message, None, response.content_blocks),
+            (None, _) => cancel_and_abort_decision(
+                &request.tool_name,
+                context,
+                response.feedback.as_deref(),
+                false,
+                response.content_blocks,
+            ),
+        },
+    }
+}
+
+/// Maps to: CC `PermissionContext.ts:154-173` `cancelAndAbort(feedback,
+/// isAbort, contentBlocks)` → `{ behavior: 'ask', message, contentBlocks }`.
+pub(crate) fn cancel_and_abort_decision(
+    tool_name: &str,
+    context: &crate::tool::ToolUseContext,
+    feedback: Option<&str>,
+    is_abort: bool,
+    content_blocks: Vec<crate::types::permissions::PermissionContentBlock>,
+) -> PermissionDecision {
+    let message = crate::hooks::tool_permission::permission_context::cancel_and_abort(
+        tool_name,
+        context,
+        feedback,
+        is_abort,
+        &content_blocks,
+    );
+    ask_decision(message, None, content_blocks)
+}
+
+/// An `ask` decision carrying only its message: what a rejected or skipped
+/// prompt resolves `canUseTool` with.
+pub(crate) fn ask_decision(
+    message: String,
+    decision_reason: Option<crate::types::permissions::PermissionDecisionReason>,
+    content_blocks: Vec<crate::types::permissions::PermissionContentBlock>,
+) -> PermissionDecision {
+    PermissionDecision::Ask {
+        message,
+        updated_input: None,
+        decision_reason,
+        suggestions: Vec::new(),
+        blocked_path: None,
+        metadata: None,
+        is_bash_security_check_for_misparsing: false,
+        pending_classifier_check: None,
+        content_blocks: content_blocks
+            .iter()
+            .map(crate::types::permissions::PermissionContentBlock::to_param)
+            .collect(),
+    }
+}
+
+/// The permission engine's view of one tool use, as `canUseTool` receives it.
+pub(crate) fn tool_use_permission_request(
+    tool: &Tool,
+    input: &serde_json::Value,
+    tool_use_id: &str,
+) -> ToolUsePermissionRequest {
+    ToolUsePermissionRequest {
+        tool_use_id: tool_use_id.to_string(),
+        tool_name: tool.name.clone(),
+        input_summary: tool_use_input_summary(&tool.name, input),
+        input: input.clone(),
+    }
+}
+
+/// Maps to: CC `forceDecision ?? await hasPermissionsToUseTool(...)` — the
+/// first statement of print's (`print.ts:4276-4293`, `structuredIO.ts:545-552`)
+/// and an in-process teammate's (`inProcessRunner.ts:141-149`) `canUseTool`,
+/// which add nothing the REPL's does before the decision.
+pub(crate) async fn has_permissions_or_forced(
+    tool: &Tool,
+    input: &serde_json::Value,
+    context: &crate::tool::ToolUseContext,
+    assistant_message: &AssistantMessage,
+    tool_use_id: &str,
+    force_decision: Option<PermissionDecision>,
+) -> CanUseToolResult {
+    let tool_use = tool_use_permission_request(tool, input, tool_use_id);
+    let params = CanUseToolParams::from_tool_use_context(
+        context,
+        Some(tool),
+        &tool_use,
+        tool_use_id,
+        Some(assistant_message),
+        force_decision,
+    );
+    if let Some(decision) = params.force_decision.clone() {
+        return forced_decision_to_can_use_tool_result(
+            decision,
+            &tool.name,
+            params.tool_use,
+            &params.context,
+        );
+    }
+    crate::utils::permissions::permissions::has_permissions_to_use_tool_async_with_context(
+        HasPermissionsToUseToolParams {
+            tool_use_id,
+            tool_name: &tool.name,
+            mcp_info: tool.mcp_info.as_ref(),
+            input_summary: &tool_use.input_summary,
+            input,
+            context: &params.context,
+            messages: params.messages,
+            app_store: params.app_store,
+            local_denial_tracking: params.local_denial_tracking.clone(),
+            abort_signal: params.abort_signal.clone(),
+        },
+        Some(context),
+    )
+    .await
 }
 
 #[cfg(test)]
