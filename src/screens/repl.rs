@@ -3250,7 +3250,7 @@ fn permission_queue_index_for_answer(
 ///
 /// This port cannot take that claim at the abort site: the row's responder is
 /// built inside the push
-/// (`interactive_handler.rs#handle_interactive_permission`) and
+/// (`interactive_handler.rs#push_permission_row`) and
 /// escapes only onto the row that travels this FIFO, so
 /// `in_process_runner.rs#create_in_process_can_use_tool` — which holds the
 /// `tool_use_id` and nothing else — publishes claim-and-withdraw as an UPDATER
@@ -11223,7 +11223,7 @@ mod tests {
         let leader_context =
             crate::tool::ToolUseContext::default().with_app_store(fixture.store.clone());
         let ask = tokio::spawn(async move {
-            crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
+            crate::hooks::tool_permission::handlers::interactive_handler::ask_through_permission_queue(
                 &setter,
                 crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
                     racing_bash_request("toolu_repl_owned"),
@@ -21288,7 +21288,7 @@ mod tests {
         let setter = crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
             .expect("the mounted REPL registers its queue setter");
         let _ask = tokio::spawn(async move {
-            crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
+            crate::hooks::tool_permission::handlers::interactive_handler::ask_through_permission_queue(
                 &setter,
                 crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
                     racing_bash_request("toolu_beside_hint"),
@@ -21761,7 +21761,7 @@ mod tests {
         let asking_context =
             crate::tool::ToolUseContext::default().with_app_store(store.clone());
         let _ask = tokio::spawn(async move {
-            crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
+            crate::hooks::tool_permission::handlers::interactive_handler::ask_through_permission_queue(
                 &setter,
                 crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
                     racing_bash_request("toolu_asking"),

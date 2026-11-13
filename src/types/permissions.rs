@@ -322,7 +322,7 @@ pub struct MailboxPermissionResponseTarget {
 /// promise: the `resolve` of the promise the asking `canUseTool` returned,
 /// closed over by the queued entry (`interactiveHandler.ts:57-60`,
 /// `inProcessRunner.ts:199`). The asker parks on the `bounded(1)` hand-off
-/// `interactive_handler.rs#handle_interactive_permission` awaits,
+/// `interactive_handler.rs#push_permission_row` hands its asker,
 /// whichever query asked — the REPL's own or a nested one.
 #[derive(Clone)]
 struct PermissionResponseDelivery(async_channel::Sender<PermissionPromptResponse>);
@@ -421,6 +421,18 @@ impl PermissionPromptResponder {
     pub fn claim(&self) -> bool {
         match &self.0 {
             Some(inner) => inner.guard.claim(),
+            None => true,
+        }
+    }
+
+    /// [`Self::claim`] for a racer beside the row — a hook, a channel relay —
+    /// that must not keep the row's answer channel open: while the row lives
+    /// it claims as the row does; once the row is gone (the REPL dropped it)
+    /// there is nothing left to claim.
+    pub fn claimer(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let inner = self.0.as_ref().map(Arc::downgrade);
+        move || match &inner {
+            Some(inner) => inner.upgrade().is_some_and(|inner| inner.guard.claim()),
             None => true,
         }
     }

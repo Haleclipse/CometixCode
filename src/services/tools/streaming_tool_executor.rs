@@ -1790,6 +1790,12 @@ pub(crate) mod streaming_hook_decision_tests {
         _registered: RegisteredHooksGuard,
         /// The tool uses whose ask reached the REPL's dialog.
         pub(crate) dialog_rows: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The dialog queue as the REPL holds it: every updater applied.
+        pub(crate) dialog_queue: Arc<std::sync::Mutex<Vec<ToolUseConfirm>>>,
+        /// What the dialog answers a row with when it is pushed; `None`
+        /// leaves it up for the hooks to settle.
+        pub(crate) dialog_answer:
+            Arc<std::sync::Mutex<Option<crate::types::permissions::PermissionPromptResponse>>>,
     }
 
     impl PermissionRequestFixture {
@@ -1816,6 +1822,8 @@ pub(crate) mod streaming_hook_decision_tests {
                 ),
                 _registered: RegisteredHooksGuard(crate::bootstrap::state::get_registered_hooks()),
                 dialog_rows: Arc::default(),
+                dialog_queue: Arc::default(),
+                dialog_answer: Arc::default(),
                 root,
                 target,
                 _project: project,
@@ -1832,22 +1840,28 @@ pub(crate) mod streaming_hook_decision_tests {
             // no agent override, so `get_cwd()` reads the global cwd state.
             let mut context = ToolUseContext::with_permission_context(permissions);
             context.tools = vec![crate::tools::file_read_tool::file_read_tool_schema()];
-            // The REPL's `canUseTool`, whose ask arm runs the PermissionRequest
-            // hooks (`interactiveHandler.ts:409-428`). A row that reaches its
-            // dialog is recorded and refused at once with a system message,
-            // so nothing waits on a user and nothing aborts.
+            // The REPL's `canUseTool`, whose ask pushes its dialog row and lets
+            // the PermissionRequest hooks race it (`interactiveHandler.ts:92`,
+            // `:409-428`). The queue applies every updater; a pushed row is
+            // recorded and, when `dialog_answer` is set, answered at once.
             let dialog_rows = self.dialog_rows.clone();
+            let dialog_queue = self.dialog_queue.clone();
+            let dialog_answer = self.dialog_answer.clone();
             context.can_use_tool = crate::hooks::use_can_use_tool::use_can_use_tool(
                 crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn::new(
                     move |updater| {
-                        for row in updater(Vec::new()) {
+                        let mut queue = dialog_queue.lock().unwrap();
+                        let before: Vec<String> =
+                            queue.iter().map(|row| row.tool_use_id().to_string()).collect();
+                        *queue = updater(std::mem::take(&mut *queue));
+                        for row in queue.iter() {
+                            if before.iter().any(|id| id == row.tool_use_id()) {
+                                continue;
+                            }
                             dialog_rows.lock().unwrap().push(row.tool_use_id().to_string());
-                            row.responder.respond(
-                                crate::types::permissions::PermissionPromptResponse::new(
-                                    crate::types::permissions::PermissionPromptChoice::Deny,
-                                )
-                                .with_decision_message("left to the dialog"),
-                            );
+                            if let Some(answer) = dialog_answer.lock().unwrap().clone() {
+                                row.responder.respond(answer);
+                            }
                         }
                     },
                 ),
@@ -1946,6 +1960,124 @@ pub(crate) mod streaming_hook_decision_tests {
         }
     }
 
+    /// Maps to: CC `useCanUseTool.tsx:190-216` and `coordinatorHandler.ts` — an
+    /// asker with `awaitAutomatedChecksBeforeDialog` (a background agent that
+    /// may prompt) awaits its PermissionRequest hooks before any dialog: a
+    /// hook that decides leaves the user uninterrupted.
+    #[tokio::test]
+    async fn a_background_agent_awaits_its_hooks_before_any_dialog() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let fixture = PermissionRequestFixture::new("1");
+        fixture.install_hooks(true);
+        let mut context = fixture.context();
+        context
+            .tool_permission_context_mut()
+            .await_automated_checks_before_dialog = true;
+        let block = fixture.block();
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![AssistantContent::ToolUse(block.clone())],
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+
+        let completion = execute_tool_worker(
+            block,
+            assistant,
+            context.clone(),
+            context.abort_controller.clone(),
+        )
+        .await;
+
+        assert!(
+            fixture.dialog_rows.lock().unwrap().is_empty(),
+            "the hook decided before any dialog went up"
+        );
+        let result = completion
+            .results
+            .iter()
+            .filter_map(|update| update.tool_result.as_ref())
+            .flat_map(|message| &message.content)
+            .find_map(|content| match content {
+                UserContent::ToolResult(block) => Some(block),
+                _ => None,
+            })
+            .expect("the worker emits the tool_result");
+        assert!(!result.is_error, "{}", result.content);
+    }
+
+    /// Maps to: CC `interactiveHandler.ts:409-428` — the hooks race the dialog
+    /// they run beside. A user who answers before the hook decides wins the
+    /// row's `claim()`, and the hook's later decision is dropped
+    /// (`if (!hookDecision || !claim()) return`).
+    #[tokio::test]
+    async fn the_users_answer_wins_over_a_hook_that_decides_later() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let fixture = PermissionRequestFixture::new("1");
+        let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+        let late_allow = RegisteredHook::Callback(HookCallback {
+            callback: Arc::new(move |_, _| {
+                let release_rx = release_rx.clone();
+                Box::pin(async move {
+                    let _ = release_rx.recv().await;
+                    json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                        "decision": {"behavior": "allow"}}})
+                })
+            }),
+            timeout: Some(3),
+        });
+        crate::bootstrap::state::replace_registered_hooks(std::collections::HashMap::from([(
+            "PermissionRequest".into(),
+            vec![RegisteredHookMatcher {
+                matcher: Some("Read".into()),
+                hooks: vec![late_allow],
+                ..Default::default()
+            }],
+        )]));
+        *fixture.dialog_answer.lock().unwrap() = Some(
+            crate::types::permissions::PermissionPromptResponse::new(
+                crate::types::permissions::PermissionPromptChoice::Deny,
+            )
+            .with_decision_message("the user said no"),
+        );
+        let context = fixture.context();
+        let block = fixture.block();
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![AssistantContent::ToolUse(block.clone())],
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+
+        let completion = execute_tool_worker(
+            block,
+            assistant,
+            context.clone(),
+            context.abort_controller.clone(),
+        )
+        .await;
+        let _ = release_tx.send(()).await;
+
+        let result = completion
+            .results
+            .iter()
+            .filter_map(|update| update.tool_result.as_ref())
+            .flat_map(|message| &message.content)
+            .find_map(|content| match content {
+                UserContent::ToolResult(block) => Some(block),
+                _ => None,
+            })
+            .expect("the worker emits the tool_result");
+        assert_eq!(result.content, "the user said no");
+        assert!(result.is_error);
+    }
+
     /// CC PermissionContext.handleHookAllow resolves whole-tool Ask rules;
     /// persistPermissions ignores ordinary disk errors but publishes the grant.
     #[tokio::test]
@@ -1960,6 +2092,16 @@ pub(crate) mod streaming_hook_decision_tests {
         ] {
             let fixture = PermissionRequestFixture::new(writes);
             fixture.install_hooks(decide);
+            if !decide {
+                // No hook decides, so the dialog has to: a system refusal,
+                // which leaves the turn running.
+                *fixture.dialog_answer.lock().unwrap() = Some(
+                    crate::types::permissions::PermissionPromptResponse::new(
+                        crate::types::permissions::PermissionPromptChoice::Deny,
+                    )
+                    .with_decision_message("left to the dialog"),
+                );
+            }
             if ordinary_io_failure {
                 // A directory where the canonical writer expects a file is a
                 // real ordinary I/O failure, unrelated to the explicit no-write gate.
@@ -1994,18 +2136,19 @@ pub(crate) mod streaming_hook_decision_tests {
                     .is_some_and(|rules| rules.contains(&PermissionRuleValue::new("Read", None))),
                 "the whole-tool Ask remains; resolving this request does not remove it"
             );
+            // `interactiveHandler.ts:92`: the row goes up first either way.
+            assert_eq!(
+                *fixture.dialog_rows.lock().unwrap(),
+                vec!["toolu_pr_resolved".to_string()]
+            );
             if !decide {
-                // No hook decided: the ask went on to the dialog.
-                assert_eq!(
-                    *fixture.dialog_rows.lock().unwrap(),
-                    vec!["toolu_pr_resolved".to_string()]
-                );
+                // No hook decided: the dialog's answer settled the ask.
                 assert!(!fixture.local_settings().exists());
                 continue;
             }
             assert!(
-                fixture.dialog_rows.lock().unwrap().is_empty(),
-                "a hook decision leaves no dialog"
+                fixture.dialog_queue.lock().unwrap().is_empty(),
+                "the hook's decision takes the row it won off the queue"
             );
             assert!(
                 completion
@@ -2119,15 +2262,15 @@ pub(crate) mod streaming_hook_decision_tests {
             );
             let mut context = ToolUseContext::with_permission_context(permission_context);
             context.tools = vec![crate::tools::file_read_tool::file_read_tool_schema()];
-            // The REPL's `canUseTool`, whose ask arm runs the PermissionRequest
-            // hooks; the hook decides, so its dialog must stay empty.
+            // The REPL's `canUseTool`: its row goes up first and the hook,
+            // deciding, takes it back down (`interactiveHandler.ts:92`, `:420`).
+            let dialog_queue = Arc::new(std::sync::Mutex::new(Vec::<ToolUseConfirm>::new()));
+            let applied = dialog_queue.clone();
             context.can_use_tool = crate::hooks::use_can_use_tool::use_can_use_tool(
                 crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn::new(
-                    |updater| {
-                        assert!(
-                            updater(Vec::new()).is_empty(),
-                            "the hook resolved the ask without opening a dialog"
-                        );
+                    move |updater| {
+                        let mut queue = applied.lock().unwrap();
+                        *queue = updater(std::mem::take(&mut *queue));
                     },
                 ),
             );
@@ -2151,6 +2294,10 @@ pub(crate) mod streaming_hook_decision_tests {
                     .iter()
                     .all(|update| !update.blocked_on_permission),
                 "the hook resolved the ask without opening a dialog"
+            );
+            assert!(
+                dialog_queue.lock().unwrap().is_empty(),
+                "the hook's decision takes its row off the queue"
             );
             let result = completion
                 .results

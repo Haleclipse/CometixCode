@@ -86,7 +86,7 @@ impl SetToolUseConfirmQueueFn {
     /// CC runs both statements synchronously in the listener; here the claim
     /// travels inside the updater because that is the only place with the row
     /// in hand — the responder is built inside the push
-    /// (`interactive_handler.rs#handle_interactive_permission`)
+    /// (`interactive_handler.rs#push_permission_row`)
     /// and escapes only onto the row that travels this FIFO, so the abort site
     /// holds the `tool_use_id` and nothing else.
     ///

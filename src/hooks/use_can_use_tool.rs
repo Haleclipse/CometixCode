@@ -1031,32 +1031,41 @@ pub fn use_can_use_tool(
 /// Maps to: CC `useCanUseTool.tsx:189-327`, the `case 'ask':` arm of the
 /// REPL's `canUseTool`.
 ///
-/// In CC's order: the abort check (`:218-220`), the swarm worker's forward to
-/// its leader (`:222-236`), then `handleInteractivePermission`
-/// (`interactiveHandler.ts`), which pushes the dialog row (`:92`), starts the
-/// channel relay (`:300-408`) and runs the PermissionRequest hooks (`:409-428`)
-/// in the background, settled by whichever answers first. Here the hooks run
-/// to their end before the relay and the row.
-///
-/// What the hooks yield besides their decision does not reach the
-/// conversation: CC's `runHooks` (`PermissionContext.ts:216-270`) reads only
-/// `permissionRequestResult`.
+/// In CC's order: the coordinator branch for an asker that awaits its
+/// automated checks before any dialog (`:190-216`), the abort check
+/// (`:218-220`), the swarm worker's forward to its leader (`:222-236`), then
+/// `handleInteractivePermission` (`:306-326`,
+/// `interactive_handler.rs#handle_interactive_permission`).
 async fn ask_through_the_repl_dialog(
     mut request: crate::types::permissions::PermissionRequest,
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
     set_tool_use_confirm_queue: &crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
 ) -> PermissionDecision {
-    use crate::types::permissions::{PermissionPromptChoice, PermissionPromptResponse};
-
-    // `:218-220` `if (ctx.resolveIfAborted(resolve)) return`.
-    if context.abort_controller.is_aborted() {
-        return cancel_and_abort_decision(&request.tool_name, context, None, true, Vec::new());
-    }
+    // `:137` `const appState = toolUseContext.getAppState()`.
+    let await_automated_checks_before_dialog = context
+        .get_app_state()
+        .tool_permission_context
+        .await_automated_checks_before_dialog;
     // `:138-143`: the description the dialog shows.
     crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
         &mut request,
     );
+    // `:190-216`: a background agent that may still prompt awaits its
+    // automated checks first, and only an undecided ask interrupts the user.
+    if await_automated_checks_before_dialog
+        && let Some(decision) =
+            crate::hooks::tool_permission::handlers::coordinator_handler::handle_coordinator_permission(
+                &request, context,
+            )
+            .await
+    {
+        return decision;
+    }
+    // `:218-220` `if (ctx.resolveIfAborted(resolve)) return`.
+    if context.abort_controller.is_aborted() {
+        return cancel_and_abort_decision(&request.tool_name, context, None, true, Vec::new());
+    }
     // `:222-236` `handleSwarmWorkerPermission`.
     let wait_timeout = crate::utils::process_env::var("COMETIX_SWARM_PERMISSION_WAIT_MS")
         .and_then(|value| value.parse::<u64>().ok())
@@ -1089,113 +1098,16 @@ async fn ask_through_the_repl_dialog(
                 .expect("a deny is a decision"),
         };
     }
-    // `interactiveHandler.ts:84`: the dialog shows `result.updatedInput ??
-    // ctx.input`; the hooks get `ctx.input` (`PermissionContext.ts:222-229`).
-    let display_input = match &request.permission_result {
-        Some(PermissionDecision::Ask {
-            updated_input: Some(display_input),
-            ..
-        }) => Some(display_input.clone()),
-        _ => None,
-    };
-
-    // `interactiveHandler.ts:409-428`: the PermissionRequest hooks.
-    let prompt_prepare = crate::services::tools::tool_execution::enter_missing_cwd_override(
-        context,
-        &request.tool_name,
-        Box::pin(crate::services::tools::tool_execution::prepare_permission_prompt_hooks(
-            &request, context,
-        )),
-    )
-    .await;
-    request = prompt_prepare.request;
-    if !prompt_prepare.permission_updates.is_empty() {
-        // `PermissionContext.ts:319-335` `handleHookAllow` → `persistPermissions`.
-        context.apply_permission_updates(&prompt_prepare.permission_updates);
-    }
-    if !prompt_prepare.force_ask {
-        match prompt_prepare.forced_choice {
-            // `handleHookAllow` → `buildAllow(finalInput, { decisionReason })`.
-            Some(PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow) => {
-                return PermissionDecision::Allow {
-                    updated_input: Some(request.input.clone()),
-                    user_modified: Some(false),
-                    decision_reason: request.decision_reason.clone(),
-                    tool_use_id: None,
-                    accept_feedback: None,
-                    content_blocks: Vec::new(),
-                };
-            }
-            // `PermissionContext.ts:240-260` `buildDeny`.
-            Some(PermissionPromptChoice::Deny) => {
-                return PermissionDecision::Deny {
-                    message: request.message.clone(),
-                    decision_reason: request.decision_reason.clone().unwrap_or(
-                        crate::types::permissions::PermissionDecisionReason::Hook {
-                            hook_name: "PermissionRequest".to_string(),
-                            hook_source: None,
-                            reason: None,
-                        },
-                    ),
-                    tool_use_id: None,
-                };
-            }
-            None => {}
-        }
-    }
-    // A hook that rerouted the input (the Glob/Grep revalidation) shows its
-    // own; otherwise the row shows the ask's display input.
-    if let Some(display_input) = display_input
-        && request.input == *input
-    {
-        request.input = display_input;
-    }
-
-    // `interactiveHandler.ts:300-408`: the channel relay races the dialog.
-    let relay = crate::hooks::tool_permission::handlers::interactive_handler::start_channel_permission_relay(
-        context, &request,
-    );
-    let dialog = crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
+    // `:306-326` `handleInteractivePermission`: the row, raced by the channel
+    // relay and — unless they already ran — the PermissionRequest hooks.
+    crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
         set_tool_use_confirm_queue,
-        crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
-            request.clone(),
-        )
-        // `interactiveHandler.ts:97` `toolUseContext: ctx.toolUseContext` — for
-        // an agent, the context whose `getAppState` is `agentGetAppState`
-        // (`runAgent.ts:416-497`), so the leader's recheck sweep re-evaluates
-        // the row against the agent's own view.
-        .with_asking_tool_use_context(context),
-    );
-    let response = match relay.as_ref() {
-        Some(relay) => {
-            // A relay that goes away without an answer leaves the dialog.
-            let relayed = async {
-                match relay.receiver.recv().await {
-                    Ok(response) => Some(response),
-                    Err(_) => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                biased;
-                answer = dialog => answer,
-                relayed = relayed => relayed,
-            }
-        }
-        None => dialog.await,
-    };
-    // An entry that went away unanswered is the dialog's reject: the REPL's
-    // `onCancel` answers its head entry with `onAbort` (`REPL.tsx:2854-2857`).
-    let mut response =
-        response.unwrap_or_else(|| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
-    // The dialog answers `onAllow(toolUseConfirm.input)`: an allow that names
-    // no input runs on the input the row showed.
-    if response.choice != PermissionPromptChoice::Deny
-        && response.updated_input.is_none()
-        && request.input != *input
-    {
-        response.updated_input = Some(request.input.clone());
-    }
-    decision_for_dialog_answer(response, &request, input, context)
+        request,
+        input,
+        context,
+        await_automated_checks_before_dialog,
+    )
+    .await
 }
 
 /// Maps to: CC `PermissionContext.ts:286-317` `handleUserAllow` and the

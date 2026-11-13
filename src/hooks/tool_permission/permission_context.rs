@@ -273,6 +273,82 @@ impl<T> ResolveOnce<T> {
     }
 }
 
+/// Maps to: CC `PermissionContext.ts:216-263` `runHooks(permissionMode,
+/// suggestions, updatedInput, permissionPromptStartTimeMs)` — run the
+/// PermissionRequest hooks and turn their result into the decision that
+/// settles the ask, or `None` when no hook decided.
+///
+/// An allowing hook's `updatedPermissions` are persisted
+/// (`handleHookAllow` → `persistPermissions`, `:319-335`): to disk inside
+/// `prepare_permission_prompt_hooks`, then to the live context here. What the
+/// hooks yield besides `permissionRequestResult` does not reach the
+/// conversation.
+pub(crate) async fn run_hooks(
+    request: &PermissionRequest,
+    context: &crate::tool::ToolUseContext,
+) -> Option<crate::types::permissions::PermissionDecision> {
+    let prepared = run_hooks_on_disk(request, context).await;
+    if !prepared.permission_updates.is_empty() {
+        context.apply_permission_updates(&prepared.permission_updates);
+    }
+    hook_decision(&prepared)
+}
+
+/// The PermissionRequest hooks with what an allowing hook persists to disk
+/// already written; the live-context half of `persistPermissions` is the
+/// caller's.
+pub(crate) async fn run_hooks_on_disk(
+    request: &PermissionRequest,
+    context: &crate::tool::ToolUseContext,
+) -> crate::services::tools::tool_execution::PreToolUsePrepareResult {
+    crate::services::tools::tool_execution::enter_missing_cwd_override(
+        context,
+        &request.tool_name,
+        Box::pin(crate::services::tools::tool_execution::prepare_permission_prompt_hooks(
+            request, context,
+        )),
+    )
+    .await
+}
+
+/// The decision a PermissionRequest hook's result settles the ask with
+/// (`PermissionContext.ts:231-260`). A hook input the Glob/Grep revalidation
+/// sends back to the user (`force_ask`) is no decision.
+pub(crate) fn hook_decision(
+    prepared: &crate::services::tools::tool_execution::PreToolUsePrepareResult,
+) -> Option<crate::types::permissions::PermissionDecision> {
+    use crate::types::permissions::{PermissionDecision, PermissionPromptChoice};
+    if prepared.force_ask {
+        return None;
+    }
+    match prepared.forced_choice {
+        // `handleHookAllow` → `buildAllow(finalInput, { decisionReason })`.
+        Some(PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow) => {
+            Some(PermissionDecision::Allow {
+                updated_input: Some(prepared.request.input.clone()),
+                user_modified: Some(false),
+                decision_reason: prepared.request.decision_reason.clone(),
+                tool_use_id: None,
+                accept_feedback: None,
+                content_blocks: Vec::new(),
+            })
+        }
+        // `:240-260` `buildDeny(message || 'Permission denied by hook', ...)`.
+        Some(PermissionPromptChoice::Deny) => Some(PermissionDecision::Deny {
+            message: prepared.request.message.clone(),
+            decision_reason: prepared.request.decision_reason.clone().unwrap_or(
+                crate::types::permissions::PermissionDecisionReason::Hook {
+                    hook_name: "PermissionRequest".to_string(),
+                    hook_source: None,
+                    reason: None,
+                },
+            ),
+            tool_use_id: None,
+        }),
+        None => None,
+    }
+}
+
 pub fn create_resolve_once<T>() -> ResolveOnce<T> {
     ResolveOnce::new()
 }

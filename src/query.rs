@@ -16311,8 +16311,8 @@ mod permission_request_resolution_tests {
             block: fixture.block(),
             requests: requests.clone(),
         };
-        // The REPL's `canUseTool`, whose ask arm runs the PermissionRequest
-        // hooks; `fixture.dialog_rows` records any ask that reaches its dialog.
+        // The REPL's `canUseTool`: the ask's row goes up and the deciding
+        // PermissionRequest hook takes it back down.
         let context = fixture.context();
         let abort = context.abort_controller.clone();
         let params = QueryParams {
@@ -16352,7 +16352,7 @@ mod permission_request_resolution_tests {
         assert_eq!(terminal.reason, "completed");
         assert!(!abort.is_aborted());
         assert!(
-            fixture.dialog_rows.lock().unwrap().is_empty(),
+            fixture.dialog_queue.lock().unwrap().is_empty(),
             "PermissionRequest hook already resolved both pending Ask sources"
         );
         let requests = requests.lock().unwrap();

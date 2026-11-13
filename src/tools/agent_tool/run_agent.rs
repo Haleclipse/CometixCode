@@ -2634,7 +2634,7 @@ mod tests {
         );
         let context = context_with_bash_tool();
         let mut ask = Box::pin(
-            crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
+            crate::hooks::tool_permission::handlers::interactive_handler::ask_through_permission_queue(
                 &setter,
                 crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
                     bash_permission_request(),

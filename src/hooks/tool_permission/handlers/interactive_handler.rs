@@ -30,7 +30,7 @@ pub fn queue_interactive_permission(queue: &mut Vec<ToolUseConfirm>, request: Pe
     );
 }
 
-/// Builds the queue entry `handle_interactive_permission` pushes.
+/// Builds the queue entry [`push_permission_row`] pushes.
 ///
 /// Maps to: CC `interactiveHandler.ts:57` `handleInteractivePermission(...,
 /// resolve)` constructing the `ToolUseConfirm`
@@ -86,12 +86,10 @@ pub fn tool_use_confirm_for_request(
     confirm
 }
 
-/// Maps to: CC `interactiveHandler.ts:57-232` `handleInteractivePermission(params,
-/// resolve)` — push the `ToolUseConfirm` row and wait for the answer its
-/// `onAllow`/`onReject` deliver. The REPL's `canUseTool`
-/// (`use_can_use_tool.rs#use_can_use_tool`) calls it on `ask`, and an
-/// in-process teammate's (`in_process_runner.rs#create_in_process_can_use_tool`)
-/// pushes through it with its worker badge.
+/// Maps to: CC `interactiveHandler.ts:92` `ctx.pushToQueue({...})` — the push
+/// every producer of a dialog row performs (`inProcessRunner.ts:223-236` is
+/// an in-process teammate's) — and the wait on the `resolve` its
+/// `onAllow`/`onReject` call (`PermissionRequest.tsx:158-164`).
 ///
 /// The entry reaches the REPL through the bridge setter
 /// (`utils/swarm/leaderPermissionBridge.ts#SetToolUseConfirmQueueFn`) because
@@ -100,11 +98,11 @@ pub fn tool_use_confirm_for_request(
 /// ordinary `ToolUseConfirm`, in the ordinary queue, appended by the ordinary
 /// updater — the same setter `inProcessRunner.ts:223` pushes through.
 ///
-/// `None` from the returned future means no answer will come: the asker was
-/// already aborted (CC `resolveIfAborted`, `useCanUseTool.tsx:145`), or the
-/// entry went away unanswered (the REPL cleared its queue, the applier dropped
-/// the entry, the REPL is gone). The asker settles it as the dialog's reject
-/// rather than parking (`use_can_use_tool.rs#ask_through_the_repl_dialog`).
+/// `None` means no answer will come: the asker was already aborted (CC
+/// `resolveIfAborted`, `useCanUseTool.tsx:145`), or the entry went away
+/// unanswered (the REPL cleared its queue, the applier dropped the entry, the
+/// REPL is gone). The asker settles it as the dialog's reject rather than
+/// parking.
 ///
 /// For the head entry that is CC's `onCancel` → `onAbort` → `cancelAndAbort`
 /// (`REPL.tsx:2854-2857`, `interactiveHandler.ts:137-152`), with one
@@ -113,10 +111,38 @@ pub fn tool_use_confirm_for_request(
 /// it. Only an agent with a controller of its own (a `bubble` fork) can tell.
 /// The other entries CC's `onCancel` clears are never settled there — their
 /// askers wait on — and get the same reject here instead of a hang.
-pub async fn handle_interactive_permission(
+pub async fn ask_through_permission_queue(
     set_tool_use_confirm_queue: &crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
     ask: InteractivePermissionAsk,
 ) -> Option<PermissionPromptResponse> {
+    let mut row = push_permission_row(set_tool_use_confirm_queue, ask)?;
+    row.answer().await
+}
+
+/// A row an asker pushed: the claim on its `resolve`-once guard, the answer
+/// it waits for, and the withdrawal that follows it if the asker stops
+/// waiting. The claim holds no part of the answer channel, so a row the REPL
+/// drops still ends the wait.
+struct PushedPermissionRow {
+    claim: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    answer: async_channel::Receiver<PermissionPromptResponse>,
+    withdrawal: WithdrawUnansweredRow,
+}
+
+impl PushedPermissionRow {
+    async fn answer(&mut self) -> Option<PermissionPromptResponse> {
+        let answer = self.answer.recv().await.ok();
+        if answer.is_some() {
+            self.withdrawal.tool_use_id = None;
+        }
+        answer
+    }
+}
+
+fn push_permission_row(
+    set_tool_use_confirm_queue: &crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
+    ask: InteractivePermissionAsk,
+) -> Option<PushedPermissionRow> {
     // Maps to: CC `useCanUseTool.tsx:145` `if (ctx.resolveIfAborted(resolve))
     // return` — an asker already aborted gets `cancelAndAbort(undefined,
     // true)` and no dialog. `None` is settled as that reject by the asker.
@@ -125,9 +151,10 @@ pub async fn handle_interactive_permission(
     }
     let tool_use_id = ask.request.tool_use_id.clone();
     let (response_tx, response_rx) = async_channel::bounded(1);
+    let responder = crate::types::permissions::PermissionPromptResponder::new(response_tx);
     let mut confirm = tool_use_confirm_for_request(
         ask.request,
-        crate::types::permissions::PermissionPromptResponder::new(response_tx),
+        responder.clone(),
         // Maps to: CC `interactiveHandler.ts:97` / `inProcessRunner.ts:230` —
         // the row records the context of the caller that is parked on the
         // promise, so `recheckPermission` re-evaluates against THAT context.
@@ -140,15 +167,194 @@ pub async fn handle_interactive_permission(
         confirm = confirm.with_worker_badge(worker_badge);
     }
     set_tool_use_confirm_queue.push_to_queue(confirm);
-    let mut withdrawal = WithdrawUnansweredRow {
-        set_tool_use_confirm_queue: set_tool_use_confirm_queue.clone(),
-        tool_use_id: Some(tool_use_id),
+    Some(PushedPermissionRow {
+        claim: std::sync::Arc::new(responder.claimer()),
+        answer: response_rx,
+        withdrawal: WithdrawUnansweredRow {
+            set_tool_use_confirm_queue: set_tool_use_confirm_queue.clone(),
+            tool_use_id: Some(tool_use_id),
+        },
+    })
+}
+
+/// Maps to: CC `interactiveHandler.ts:57-531` `handleInteractivePermission(params,
+/// resolve)` — the REPL's dialog for an `ask`: push the row (`:92`), then let
+/// the channel relay (`:300-408`) and the PermissionRequest hooks (`:409-431`)
+/// race the user in the background. Whoever settles first wins through the
+/// row's `claim()` (`createResolveOnce`, `:70`); a remote or hook win takes the
+/// row off the queue (`ctx.removeFromQueue()`). The bridge racer (`:234-298`)
+/// has no carrier here (`appState.replBridgePermissionCallbacks` is not
+/// ported), and the classifier racer (`:433-530`) needs a
+/// `pendingClassifierCheck`, which `isClassifierPermissionsEnabled()` never
+/// lets exist (`utils/permissions/bash_classifier.rs`).
+///
+/// The hooks run detached, as CC's `void (async () => ...)()` does, and are
+/// skipped when they already ran before the dialog
+/// (`await_automated_checks_before_dialog`, `:411`). An allowing hook
+/// persists its `updatedPermissions` (`handleHookAllow`,
+/// `PermissionContext.ts:319-335`) whether or not it then wins the claim.
+///
+/// `request` is the asker's `ask` with its description; `input` is the input
+/// `canUseTool` was called with (`ctx.input`), which the hooks get
+/// (`PermissionContext.ts:222-229`) while the row shows
+/// `result.updatedInput ?? ctx.input` (`:84`).
+pub(crate) async fn handle_interactive_permission(
+    set_tool_use_confirm_queue: &crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
+    request: PermissionRequest,
+    input: &serde_json::Value,
+    context: &crate::tool::ToolUseContext,
+    await_automated_checks_before_dialog: bool,
+) -> crate::types::permissions::PermissionDecision {
+    use crate::hooks::use_can_use_tool::{cancel_and_abort_decision, decision_for_dialog_answer};
+    use crate::types::permissions::PermissionDecision;
+
+    let display_input = match &request.permission_result {
+        Some(PermissionDecision::Ask {
+            updated_input: Some(display_input),
+            ..
+        }) => display_input.clone(),
+        _ => request.input.clone(),
     };
-    let answer = response_rx.recv().await.ok();
-    if answer.is_some() {
-        withdrawal.tool_use_id = None;
+    let mut row_request = request.clone();
+    row_request.input = display_input.clone();
+    let tool_use_id = request.tool_use_id.clone();
+
+    let Some(row) = push_permission_row(
+        set_tool_use_confirm_queue,
+        InteractivePermissionAsk::new(row_request.clone())
+            // `:97` `toolUseContext: ctx.toolUseContext` — for an agent, the
+            // context whose `getAppState` is `agentGetAppState`
+            // (`runAgent.ts:416-497`), so the leader's recheck sweep
+            // re-evaluates the row against the agent's own view.
+            .with_asking_tool_use_context(context),
+    ) else {
+        return cancel_and_abort_decision(&request.tool_name, context, None, true, Vec::new());
+    };
+
+    // `:300-408`: the channel relay.
+    let relay = start_channel_permission_relay(context, &row_request);
+    let relayed = async {
+        match relay.as_ref() {
+            Some(relay) => match relay.receiver.recv().await {
+                Ok(response) => response,
+                // A relay that goes away without an answer leaves the others.
+                Err(_) => std::future::pending().await,
+            },
+            None => std::future::pending().await,
+        }
+    };
+    let PushedPermissionRow {
+        claim,
+        answer,
+        mut withdrawal,
+    } = row;
+    // `:409-431`: the PermissionRequest hooks, detached — unless they already
+    // ran in the coordinator branch (`:411`).
+    let mut hooks_running = !await_automated_checks_before_dialog;
+    let hooked = run_permission_request_hooks_detached(
+        hooks_running,
+        request.clone(),
+        context.clone(),
+        claim.clone(),
+    );
+    let mut relayed = std::pin::pin!(relayed);
+    let mut hooked = std::pin::pin!(hooked);
+    let mut relay_running = true;
+
+    let response = loop {
+        tokio::select! {
+            // An answer that has already arrived is a decision made.
+            biased;
+            answer = answer.recv() => {
+                let answer = answer.ok();
+                if answer.is_some() {
+                    withdrawal.tool_use_id = None;
+                }
+                break answer;
+            }
+            response = &mut relayed, if relay_running => {
+                relay_running = false;
+                // `:363-367`: `if (!claim()) return` — another racer won.
+                if claim() {
+                    set_tool_use_confirm_queue.remove_from_queue(&tool_use_id);
+                    withdrawal.tool_use_id = None;
+                    let mut response = response;
+                    // `:384` `buildAllow(displayInput)`.
+                    if response.choice != PermissionPromptChoice::Deny {
+                        response.updated_input = Some(display_input.clone());
+                    }
+                    break Some(response);
+                }
+            }
+            decided = &mut hooked, if hooks_running => {
+                hooks_running = false;
+                // `:423` `if (!hookDecision || !claim()) return` — claimed in
+                // the hooks' own task.
+                if let Some(decision) = decided {
+                    set_tool_use_confirm_queue.remove_from_queue(&tool_use_id);
+                    withdrawal.tool_use_id = None;
+                    return decision;
+                }
+            }
+        }
+    };
+    // An entry that went away unanswered is the dialog's reject: the REPL's
+    // `onCancel` answers its head entry with `onAbort` (`REPL.tsx:2854-2857`).
+    let mut response =
+        response.unwrap_or_else(|| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+    // The dialog answers `onAllow(toolUseConfirm.input)`: an allow that names
+    // no input runs on the input the row showed.
+    if response.choice != PermissionPromptChoice::Deny
+        && response.updated_input.is_none()
+        && display_input != *input
+    {
+        response.updated_input = Some(display_input);
     }
-    answer
+    decision_for_dialog_answer(response, &request, input, context)
+}
+
+/// Maps to: CC `interactiveHandler.ts:409-431` — `void (async () => { ...
+/// const hookDecision = await ctx.runHooks(...); if (!hookDecision ||
+/// !claim()) return ... })()`. The hooks run on the process runtime with the
+/// asker's async context (PORTING A3/A5), so they finish — and persist what an
+/// allowing hook carries — whether or not the user answers first.
+///
+/// The claim is taken here, after the hook's rules are on disk and before
+/// they reach the live context: putting them there sweeps the queue
+/// (`recheck_queued_permissions`), and the sweep must find this row already
+/// settled, as CC's deferred sweep (`REPL.tsx:3116` `setImmediate`) always
+/// does. The future yields the decision only when this claim won.
+fn run_permission_request_hooks_detached(
+    run: bool,
+    request: PermissionRequest,
+    mut context: crate::tool::ToolUseContext,
+    claim: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+) -> impl std::future::Future<Output = Option<crate::types::permissions::PermissionDecision>> {
+    let (decided_tx, decided_rx) = async_channel::bounded(1);
+    if run {
+        // The hooks read the context's state, identity, abort signal and
+        // tools; the conversation is not theirs to keep alive.
+        context.messages = Vec::new();
+        let hooks = async move {
+            use crate::hooks::tool_permission::permission_context::{hook_decision, run_hooks_on_disk};
+            let prepared = run_hooks_on_disk(&request, &context).await;
+            let decision = hook_decision(&prepared).filter(|_| claim());
+            if !prepared.permission_updates.is_empty() {
+                context.apply_permission_updates(&prepared.permission_updates);
+            }
+            let _ = decided_tx.send(decision).await;
+        };
+        let hooks = crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(hooks);
+        match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+            Some(handle) => {
+                handle.spawn(hooks);
+            }
+            None => {
+                tokio::spawn(hooks);
+            }
+        }
+    }
+    async move { decided_rx.recv().await.ok().flatten() }
 }
 
 /// What an asker hands the leader's dialog queue.
@@ -159,7 +365,7 @@ pub async fn handle_interactive_permission(
 /// byte-equivalent `inProcessRunner.ts:225-236` (which adds `workerBadge`).
 /// CC needs no such struct because the asker's `canUseTool` builds the entry
 /// in place; here the entry is built at the push
-/// ([`handle_interactive_permission`]), so the payload has to travel there.
+/// ([`push_permission_row`]), so the payload has to travel there.
 ///
 /// `request` folds CC's `tool` / `input` / `description` / `toolUseID` /
 /// `permissionResult` (see [`crate::types::permissions::PermissionRequest`]);
@@ -298,9 +504,9 @@ impl Drop for WithdrawUnansweredRow {
 ///   bridge (`bridge/bridgePermissionCallbacks.ts`) is unported; there is no
 ///   remote prompt to dismiss. It comes back with the bridge, not before.
 /// - `:226` `channelUnsubscribe?.()` — the channel relay IS ported, but its
-///   registration is owned by the asking query
-///   (`query.rs:3208` holds a [`ChannelPermissionRelayRegistration`] whose
-///   `Drop` unsubscribes), so the row resolving here drops the asker's
+///   registration is owned by the asker's [`handle_interactive_permission`]
+///   (it holds a [`ChannelPermissionRelayRegistration`] whose `Drop`
+///   unsubscribes), so the row resolving here drops the asker's
 ///   registration by RAII on the same event. There is no per-row handle to
 ///   call, and adding one would duplicate the owner.
 /// - `:228` `ctx.logDecision({ decision: 'accept', source: 'config' })` —
@@ -679,9 +885,9 @@ mod tests {
         assert_eq!(queue[0].tool_use_id(), "toolu");
     }
 
-    /// `handle_interactive_permission` is the queue-only push, and its one
+    /// `queue_interactive_permission` is the queue-only push, and its one
     /// remaining caller is the scripted `use_can_use_tool` path
-    /// (`hooks/use_can_use_tool.rs:752`) whose rows are answered by the REPL's
+    /// (`can_use_tool_or_queue_permission_for_params_with_store`) whose rows are answered by the REPL's
     /// `pending_responses` runtime, not by any pending promise. Those rows have
     /// no second racer, which is why [`PermissionPromptResponder::claim`]
     /// reports a win for them.
@@ -755,6 +961,64 @@ mod tests {
         assert!(response_rx.try_recv().is_err(), "and only one");
     }
 
+    /// Maps to: CC `interactiveHandler.ts:409-431` with `PermissionContext.ts:319-335`
+    /// — an allowing hook persists its `updatedPermissions` before it tries to
+    /// claim the row (`handleHookAllow` inside `runHooks`), so a hook that loses
+    /// the claim to the user decides nothing yet still leaves its rules, on disk
+    /// and in the live context; one that wins returns its decision.
+    #[tokio::test]
+    async fn a_hook_that_loses_the_claim_decides_nothing_but_keeps_its_rules() {
+        use crate::services::tools::streaming_tool_executor::streaming_hook_decision_tests::PermissionRequestFixture;
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let fixture = PermissionRequestFixture::new("1");
+        fixture.install_hooks(true);
+        let context = fixture.context();
+        let block = fixture.block();
+        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-hook-claim",
+            block.id.0.clone(),
+            block.name.clone(),
+            "original.txt",
+            block.input.clone(),
+            crate::types::permissions::PermissionMode::Default,
+        );
+
+        let lost = run_permission_request_hooks_detached(
+            true,
+            request.clone(),
+            context.clone(),
+            std::sync::Arc::new(|| false),
+        )
+        .await;
+        assert!(lost.is_none(), "the user's claim stands");
+        assert!(fixture.local_settings().exists(), "the hook's rule is on disk");
+        assert!(
+            context
+                .get_app_state()
+                .tool_permission_context
+                .always_allow_rules
+                .values()
+                .flatten()
+                .any(|rule| rule.tool_name == "Read"),
+            "and in the live context"
+        );
+
+        let won = run_permission_request_hooks_detached(
+            true,
+            request,
+            context,
+            std::sync::Arc::new(|| true),
+        )
+        .await;
+        assert!(matches!(
+            won,
+            Some(crate::types::permissions::PermissionDecision::Allow { .. })
+        ));
+    }
+
     #[test]
     fn the_dialog_queues_one_tool_use_confirm_and_resolves_the_waiting_call() {
         // Maps to: CC `useCanUseTool.tsx:307-324` — `handleInteractivePermission`
@@ -775,7 +1039,7 @@ mod tests {
             queue[0].clone()
         });
 
-        let response = futures::executor::block_on(handle_interactive_permission(
+        let response = futures::executor::block_on(ask_through_permission_queue(
             &setter,
             InteractivePermissionAsk::new(bash_request("toolu")),
         ))
@@ -801,7 +1065,7 @@ mod tests {
         );
 
         assert!(
-            futures::executor::block_on(handle_interactive_permission(
+            futures::executor::block_on(ask_through_permission_queue(
                 &setter,
                 InteractivePermissionAsk::new(bash_request("toolu")),
             ))

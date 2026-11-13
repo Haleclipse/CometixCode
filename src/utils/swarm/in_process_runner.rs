@@ -211,7 +211,7 @@ pub(crate) fn create_in_process_can_use_tool(
                             // already arrived is a decision made, and a
                             // simultaneous abort must not overwrite it.
                             biased;
-                            response = crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(&setter, ask) => response,
+                            response = crate::hooks::tool_permission::handlers::interactive_handler::ask_through_permission_queue(&setter, ask) => response,
                             _ = abort_signal.aborted() => {
                                 setter.claim_and_remove_from_queue(&request.tool_use_id);
                                 None
