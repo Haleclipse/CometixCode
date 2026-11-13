@@ -1205,7 +1205,6 @@ mod tests {
             total_duration_ms: 12,
             total_tokens: 34,
             usage: None,
-            content_replacement_state: None,
         });
         enqueue_agent_notification(EnqueueAgentNotificationParams {
             task_id: &task_id,
@@ -1273,7 +1272,6 @@ mod tests {
             total_duration_ms: 1,
             total_tokens: 2,
             usage: None,
-            content_replacement_state: None,
         });
         assert!(
             !speculation_abort.is_aborted(),
@@ -1311,7 +1309,6 @@ mod tests {
             total_duration_ms: 1,
             total_tokens: 0,
             usage: None,
-            content_replacement_state: None,
         });
         enqueue_agent_notification(EnqueueAgentNotificationParams {
             task_id: &task_id,
@@ -1598,7 +1595,6 @@ mod tests {
             total_duration_ms: 1,
             total_tokens: 2,
             usage: None,
-            content_replacement_state: None,
         });
         let entry = app_state_other(&store, &task_id);
         assert_eq!(entry.status, "completed");

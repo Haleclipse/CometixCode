@@ -1069,7 +1069,6 @@ fn continue_backgrounded_agent(
     // consume (`:1286`, `:1356`) — reattached below after the run.
     let foreground_messages = backgrounded.messages;
     let foreground_elapsed_ms = backgrounded.elapsed_ms;
-    let content_replacement_state = backgrounded.content_replacement_state;
     let worktree_path_for_run = worktree_info
         .as_ref()
         .map(|info| info.worktree_path.clone());
@@ -1145,7 +1144,9 @@ fn continue_backgrounded_agent(
             parent_tool_use_id: None,
             on_progress: None,
             background_task_id: Some(&agent_id_for_run),
-            content_replacement_state,
+            // The original params carry none (`:875-911`), so the re-run's
+            // context clones the parent's again (`forkedAgent.ts:399-402`).
+            content_replacement_state: None,
             background_signal: None,
             on_message: None,
             // CC `:1240` spreads the original runAgentParams — the re-run
@@ -3877,7 +3878,6 @@ mod tests {
             total_duration_ms: 40,
             total_tokens: 0,
             usage: None,
-            content_replacement_state: None,
         };
         let reattached = reattach_foreground_phase(
             Ok(run_agent::RunAgentOutcome::Completed(completed)),
@@ -3896,7 +3896,6 @@ mod tests {
         let aborted = reattach_foreground_phase(
             Err(anyhow::Error::new(run_agent::AgentExecutionAborted {
                 agent_messages: vec![assistant_text_message("partial rerun")],
-                content_replacement_state: None,
             })),
             foreground,
             60,
@@ -3998,7 +3997,6 @@ mod tests {
             agent_id: sync_agent_id.clone(),
             agent_type: "general-purpose".to_string(),
             messages: Vec::new(),
-            content_replacement_state: None,
             elapsed_ms: 0,
         };
         // The first thing `continue_backgrounded_agent` does with that id
@@ -4427,6 +4425,59 @@ mod tests {
     /// The explicit-`cwd` arm is used because it needs no git repository; the
     /// worktree arm feeds the same `cwdOverridePath` (pinned by
     /// `cwd_override_matches_official_explicit_cwd_over_worktree_precedence`).
+    /// CC `runAgent.ts:713` → `forkedAgent.ts:400`: a `contentReplacementState`
+    /// the caller hands `runAgent` is the agent's own object, not a clone, so
+    /// what its query's tool-result budget decides lands in the caller's —
+    /// a teammate's across its turns (`inProcessRunner.ts:1202`), a resumed
+    /// agent's (`resumeAgent.ts:194`).
+    #[tokio::test]
+    async fn run_agent_records_into_the_callers_content_replacement_state_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let fixture = AgentCwdFixture::start(false).await;
+        let context = fixture.context();
+        let agent =
+            crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent();
+        let holder = crate::utils::tool_result_storage::SharedContentReplacementState::new(
+            crate::utils::tool_result_storage::ContentReplacementState::new(),
+        );
+
+        // An empty pool: the model's tool uses come back as error results,
+        // which the next request still carries for the budget to decide on.
+        let outcome = run_agent::run_agent(run_agent::RunAgentInput {
+            agent_definition: &agent,
+            prompt: AGENT_CWD_PROMPT,
+            description: None,
+            model_override: None,
+            context: &context,
+            query_source: crate::constants::query_source::QuerySource::AgentCustom,
+            is_async: false,
+            can_show_permission_prompts: None,
+            available_tools: Some(Vec::new()),
+            fork_context_messages: None,
+            preserve_tool_use_results: false,
+            transcript_subdir: None,
+            r#override: run_agent::RunAgentOverride::default(),
+            use_exact_tools: false,
+            allowed_tools: None,
+            worktree_path: None,
+            cwd_registration: None,
+            parent_tool_use_id: None,
+            on_progress: None,
+            background_task_id: None,
+            content_replacement_state: Some(holder.clone()),
+            background_signal: None,
+            on_message: None,
+            prompt_messages: None,
+        })
+        .await
+        .expect("the agent run completes");
+        assert!(matches!(outcome, run_agent::RunAgentOutcome::Completed(_)));
+
+        let recorded = holder.snapshot();
+        assert!(recorded.seen_ids.contains(AGENT_CWD_BASH_ID), "{recorded:?}");
+        assert!(recorded.seen_ids.contains(AGENT_CWD_PROBE_ID), "{recorded:?}");
+    }
+
     /// CC's external build strips `cwd` from the schema (`AgentTool.tsx:241-243`,
     /// KAIROS only); this calls `call` directly, past the schema.
     ///
@@ -5859,7 +5910,6 @@ mod tests {
             total_duration_ms: 12,
             total_tokens: 34,
             usage: None,
-            content_replacement_state: None,
         }
     }
 
@@ -6069,7 +6119,6 @@ mod tests {
             // CC `:640-668` — the AbortError arm.
             Err(anyhow::Error::new(run_agent::AgentExecutionAborted {
                 agent_messages: Vec::new(),
-                content_replacement_state: None,
             })),
             // CC `:670-681` — every other error.
             Err(anyhow::anyhow!("agent blew up")),
@@ -6137,7 +6186,6 @@ mod tests {
             // typed abort error, which carries the accumulated agentMessages.
             Err(anyhow::Error::new(run_agent::AgentExecutionAborted {
                 agent_messages: Vec::new(),
-                content_replacement_state: None,
             })),
             &context,
             "unreachable in this arm",
@@ -6174,19 +6222,10 @@ mod tests {
 
     /// CC `agentToolUtils.ts:658-667` / `AgentTool.tsx:1355-1365` — the killed
     /// notification's `finalMessage` is `extractPartialResult(agentMessages)`,
-    /// "preserve what the killed agent accomplished".
-    ///
-    /// The other consumer of `AgentExecutionAborted`. It is pinned here because
-    /// the error grew a second field for the teammate turn boundary
-    /// (`in_process_runner.rs#finish_teammate_turn`), and this arm reads the
-    /// error by `downcast_ref` — a widened carrier must not cost the user the
-    /// only record of what a killed background agent got done.
-    ///
-    /// Old shape: passes (the field did not exist). This is a fence, not a
-    /// regression reproduction — it fails only if the widening ever displaces
-    /// `agent_messages` on this path. Nothing here stalls, so it cannot hang.
+    /// "preserve what the killed agent accomplished", read off the
+    /// `AgentExecutionAborted` the abort arm downcasts.
     #[tokio::test]
-    async fn killed_agent_notification_still_reports_the_partial_result_after_the_abort_widening() {
+    async fn killed_agent_notification_reports_the_partial_result() {
         let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
@@ -6198,12 +6237,6 @@ mod tests {
         let context = crate::tool::ToolUseContext::default();
         context.abort_controller.abort();
 
-        // The teammate carrier rides along on the SAME error value the killed
-        // arm downcasts; it must be inert here.
-        let mut replacement_state =
-            crate::utils::tool_result_storage::ContentReplacementState::new();
-        replacement_state.seen_ids.insert("toolu_seen".to_string());
-
         finish_async_agent_run(
             &task_id,
             Err(anyhow::Error::new(run_agent::AgentExecutionAborted {
@@ -6211,7 +6244,6 @@ mod tests {
                     assistant_text_message("read the config"),
                     assistant_text_message("found the stale timeout in server.rs"),
                 ],
-                content_replacement_state: Some(replacement_state),
             })),
             &context,
             "unreachable in this arm",

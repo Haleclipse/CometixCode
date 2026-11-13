@@ -25,11 +25,6 @@ pub struct CompletedAgentRun {
     pub total_duration_ms: u64,
     pub total_tokens: u64,
     pub usage: Option<TokenUsage>,
-    /// Maps to CC `runAgent.ts` returning with the same mutable
-    /// `contentReplacementState` object having accumulated replacement
-    /// decisions during query execution.
-    pub content_replacement_state:
-        Option<crate::utils::tool_result_storage::ContentReplacementState>,
 }
 
 /// Maps to: CC `agentToolUtils.ts#ResolvedAgentTools`.
@@ -313,7 +308,6 @@ pub fn finalize_agent_tool_result(
         total_duration_ms,
         total_tokens,
         usage: assistant.usage.clone(),
-        content_replacement_state: None,
     }
 }
 
@@ -366,7 +360,6 @@ pub fn finalize_agent_tool_result_from_messages(
         total_duration_ms,
         total_tokens,
         usage: last_assistant.usage.clone(),
-        content_replacement_state: None,
     })
 }
 

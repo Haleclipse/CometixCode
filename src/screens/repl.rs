@@ -696,6 +696,9 @@ fn build_repl_process_user_input_context(
     messages: Vec<Message>,
     read_file_state: crate::tool::SharedFileStateCache,
     loaded_nested_memory_paths: crate::tool::SharedOrderedTriggerSet,
+    content_replacement_state: Option<
+        crate::utils::tool_result_storage::SharedContentReplacementState,
+    >,
     initial_tools: &[crate::types::tools::Tool],
     commands: std::sync::Arc<Vec<crate::commands::Command>>,
     debug: bool,
@@ -717,9 +720,10 @@ fn build_repl_process_user_input_context(
         .with_messages(messages)
         .with_main_loop_model(main_loop_model.clone())
         .with_response_length_sink(response_length_sink);
-    // CC `REPL.tsx:3244`, `:3254`: the REPL's own cache and Set, the same
-    // objects every turn.
+    // CC `REPL.tsx:3244`, `:3254`, `:3303`: the REPL's own cache, Set and
+    // content-replacement state, the same objects every turn.
     context.read_file_state = read_file_state;
+    context.content_replacement_state = content_replacement_state;
     // CC `REPL.tsx:3272-3295`, beside `setResponseLength` (`:3257`).
     context.stream_mode_sink = stream_mode_sink;
     context.on_compact_progress = on_compact_progress;
@@ -926,8 +930,7 @@ fn install_repl_interruptible_tool_sink(
 /// the dispatch result carries edits the builder has no input for: `/plan`
 /// installs its prepared permission mode on the way out
 /// (`commands/plan/plan.rs#call` writes the store, which is where the context
-/// reads it), and the content-replacement state is provisioned and written
-/// back here rather than recomputed by the builder.
+/// reads it).
 ///
 /// Refreshing instead of rebuilding means CC's second builder call has to be
 /// reassembled out of two pieces, and BOTH are mandatory: `attach_app_store` is
@@ -935,18 +938,14 @@ fn install_repl_interruptible_tool_sink(
 /// the memo half (`:3192` + `:3206-3208`). Porting only the first is what let
 /// the `Agent(x,y)` restriction go missing a third time — a store re-read
 /// cannot restore a value AppState never holds.
-///
-/// Returns the content-replacement state the caller must publish back into REPL
-/// state (`None` when the feature is off), mirroring CC's
-/// `contentReplacementStateRef` being shared by identity rather than by value.
 #[allow(clippy::too_many_arguments)]
-#[must_use]
 fn apply_repl_query_turn_context(
     params: &mut crate::query::QueryParams,
     app_store: &crate::state::store::AppStore,
     history_entries: &[HistoryEntry],
-    content_replacement_state: crate::utils::tool_result_storage::ContentReplacementState,
-    resume_restore_stores: &ResumeRestoreStores,
+    content_replacement_state: Option<
+        crate::utils::tool_result_storage::SharedContentReplacementState,
+    >,
     main_thread_agent_definition: Option<
         &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     >,
@@ -968,28 +967,15 @@ fn apply_repl_query_turn_context(
     stream_mode_sink: crate::tool::StreamModeSink,
     on_compact_progress: crate::tool::CompactProgressCallback,
     set_local_ui: crate::tool::SetLocalUi,
-) -> Option<crate::utils::tool_result_storage::ContentReplacementState> {
+) {
     // C3c-4: the submitted user rows already entered the ONE history as
     // `Message` entries; both query views below are projections of that one
     // history, so the caller must append before calling in.
     params.messages = project_history_rows(history_entries);
-    let typed_history = history_model_messages(history_entries);
-    params.model_messages = typed_history.clone();
+    params.model_messages = history_model_messages(history_entries);
 
-    let should_reconstruct_content_replacement_state = resume_restore_stores.session_id.is_some()
-        && content_replacement_state
-            == crate::utils::tool_result_storage::ContentReplacementState::new();
-    let query_content_replacement_state = if should_reconstruct_content_replacement_state {
-        crate::utils::tool_result_storage::provision_content_replacement_state(
-            Some(&typed_history),
-            &resume_restore_stores.content_replacements,
-        )
-    } else if crate::utils::tool_result_storage::is_content_replacement_enabled() {
-        Some(content_replacement_state)
-    } else {
-        None
-    };
-    params.tool_use_context.content_replacement_state = query_content_replacement_state.clone();
+    // CC `REPL.tsx:3303`: the ref's object, which the query updates in place.
+    params.tool_use_context.content_replacement_state = content_replacement_state;
 
     // Maps to CC `const mainLoopModel = useMainLoopModel()`, and
     // `handlePromptSubmit.ts:565-567`: `model ? resolveSkillModelOverride(model,
@@ -1105,8 +1091,6 @@ fn apply_repl_query_turn_context(
     params.tool_use_context.on_compact_progress = on_compact_progress;
     // CC `REPL.tsx:3245` `setToolJSX` on the same builder call.
     params.tool_use_context.set_local_ui = set_local_ui;
-
-    query_content_replacement_state
 }
 
 impl ReplStartupDialogSnapshot {
@@ -3831,8 +3815,8 @@ fn seed_history_entries(
 fn apply_resume_restore_result(
     history_state: &mut State<Arc<Vec<HistoryEntry>>>,
     pending_responses: &mut State<Vec<PendingRuntimeMessage>>,
-    content_replacement_state: &mut State<
-        crate::utils::tool_result_storage::ContentReplacementState,
+    content_replacement_state: &mut iocraft::hooks::Ref<
+        Option<crate::utils::tool_result_storage::SharedContentReplacementState>,
     >,
     resume_restore_stores: &mut State<ResumeRestoreStores>,
     read_file_state: &mut iocraft::hooks::Ref<crate::tool::SharedFileStateCache>,
@@ -3846,22 +3830,29 @@ fn apply_resume_restore_result(
     // query and render projections switch atomically; startup resume uses the
     // same ProcessedResume before mount.
     app_store.replace_with(|state| result.apply_to_app_state(state));
-    // CC REPL.tsx:2548-2558: hot forks preserve the live replacement state
-    // (including frozen classification and already-applied tool IDs).
-    let replacement_state = (result.resume_restore_stores.entrypoint
-        != Some(crate::types::command::ResumeEntrypoint::Fork))
-    .then(|| {
+    // CC REPL.tsx:2546-2556: with the feature on, the ref points at a state
+    // rebuilt from the resumed messages and records; a hot fork keeps the
+    // live one (including frozen classification and already-applied tool
+    // IDs).
+    if content_replacement_state.read().is_some()
+        && result.resume_restore_stores.entrypoint
+            != Some(crate::types::command::ResumeEntrypoint::Fork)
+    {
         let replacements = result
             .content_replacements
             .as_deref()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        crate::utils::tool_result_storage::provision_content_replacement_state(
-            Some(result.messages.as_slice()),
-            replacements,
-        )
-        .unwrap_or_default()
-    });
+        content_replacement_state.set(Some(
+            crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                crate::utils::tool_result_storage::reconstruct_content_replacement_state(
+                    result.messages.as_slice(),
+                    replacements,
+                    None,
+                ),
+            ),
+        ));
+    }
 
     // CC `restoreReadFileState` (`REPL.tsx:2609-2624`) points the ref at a
     // new cache, the live one merged with the resumed read-file state (newer
@@ -3892,9 +3883,6 @@ fn apply_resume_restore_result(
         &result.messages,
         &result.renderable_messages,
     )));
-    if let Some(replacement_state) = replacement_state {
-        content_replacement_state.set(replacement_state);
-    }
 }
 
 /// Maps to: CC REPL building `systemPrompt` via `buildEffectiveSystemPrompt` +
@@ -4229,9 +4217,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         })
         .or_else(|| haiku_title.read().clone())
         .unwrap_or_else(|| "Claude Code".to_string());
-    // Maps to CC lazy `provisionContentReplacementState(initialMessages,
-    // initialContentReplacements)` initialization.
-    let mut content_replacement_state = hooks.use_state(move || {
+    // Maps to CC `REPL.tsx:2039-2044`: the ref provisioned once, lazily, from
+    // `provisionContentReplacementState(initialMessages,
+    // initialContentReplacements)` — absent when the feature is off. Every
+    // turn's context is handed its object, which the query updates in place.
+    let mut content_replacement_state = hooks.use_ref(move || {
         crate::utils::tool_result_storage::provision_content_replacement_state(
             Some(initial_model_messages_for_replacements.as_slice()),
             initial_content_replacements
@@ -4239,7 +4229,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
         )
-        .unwrap_or_default()
+        .map(crate::utils::tool_result_storage::SharedContentReplacementState::new)
     });
     let mut pending_responses = hooks.use_state(Vec::<PendingRuntimeMessage>::new);
     let mut streaming_text_preview = hooks.use_state(|| Option::<StreamingTextPreview>::None);
@@ -4923,6 +4913,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     tool_use_context.app_store = crate::tool::AppStoreRef::new(app_store.clone());
                     tool_use_context.read_file_state = read_file_state.read().clone();
                     tool_use_context.loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
+                    tool_use_context.content_replacement_state =
+                        content_replacement_state.read().clone();
                     // The cached context may carry an earlier query's setter;
                     // this turn writes the REPL's set like every other turn.
                     tool_use_context.set_in_progress_tool_use_ids =
@@ -5479,7 +5471,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let agent = main_thread_agent_definition.read().clone();
             let context = build_repl_process_user_input_context(
                 (*state.tool_permission_context).clone(), &store, messages.clone(),
-                read_file_state.read().clone(), loaded_nested_memory_paths.clone(), &initial_tools, commands.clone(), debug, &overrides,
+                read_file_state.read().clone(), loaded_nested_memory_paths.clone(), content_replacement_state.read().clone(), &initial_tools, commands.clone(), debug, &overrides,
                 agent.as_deref(), &can_use_tool_for_turn,
                 &thinking, repl_response_length_sink(response_length_ref),
                 repl_stream_mode_sink(stream_mode),
@@ -5691,7 +5683,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             Arc::clone(&has_interruptible_tool_in_progress);
         let mut history_state = history_state;
         let mut conversation_id = conversation_id;
-        let mut content_replacement_state = content_replacement_state;
         let mut pending_responses = pending_responses;
         let mut streaming_text_preview = streaming_text_preview;
         // Read at delta time (not captured at pump start) so a `/settings`
@@ -6019,9 +6010,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         Ok(QueryEvent::ApiError(_)) => {
                             // The paired QueryEvent::Message owns rendering;
                             // retain this typed payload for forked consumers.
-                        }
-                        Ok(QueryEvent::ContentReplacementStateUpdate(state)) => {
-                            content_replacement_state.set(state);
                         }
                         Ok(QueryEvent::StructuredOutput(_)) => {
                             // StructuredOutput is SDK/headless-only.
@@ -6602,7 +6590,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let mut pending_responses = pending_responses;
         let mut active_query = active_query;
         let mut permission_queue = permission_queue;
-        let mut content_replacement_state = content_replacement_state;
+        let content_replacement_state = content_replacement_state;
         let mut resume_restore_stores = resume_restore_stores;
         let loaded_nested_memory_paths_for_submit = loaded_nested_memory_paths.clone();
         let main_thread_agent_definition_for_submit = main_thread_agent_definition;
@@ -6889,6 +6877,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         history_model_messages(&history_state.read()),
                         read_file_state.read().clone(),
                         loaded_nested_memory_paths_for_submit.clone(),
+                        content_replacement_state.read().clone(),
                         initial_tools_for_submit.as_slice(),
                         commands_for_submit.clone(),
                         debug,
@@ -7067,8 +7056,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             .map(|message| HistoryEntry::Message(Message::Attachment(message)))
                             .collect(),
                     ));
-                    content_replacement_state
-                        .set(crate::utils::tool_result_storage::ContentReplacementState::new());
+                    // CC's clear leaves `contentReplacementStateRef` as it is
+                    // (`clear/conversation.ts` does not touch it).
                     let rows = crate::utils::process_user_input::process_slash_command::local_text_command_result(
                         user_message,
                         Ok(String::new()),
@@ -7526,12 +7515,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 crate::utils::permissions::bypass_permissions_killswitch::check_and_disable_auto_mode_if_needed(
                                     &command_permission_context, &app_store_for_submit, Some(gate_snapshot.fast_mode)),
                             );
-                            let next_content_replacement_state = apply_repl_query_turn_context(
+                            apply_repl_query_turn_context(
                                 &mut params,
                                 &app_store_for_submit,
                                 &entries_snapshot,
                                 content_replacement_state.read().clone(),
-                                &resume_restore_stores.read(),
                                 main_thread_agent_definition.as_deref(),
                                 initial_tools_for_submit.as_slice(),
                                 submitted_model.as_deref(),
@@ -7561,9 +7549,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 ),
                                 repl_set_local_ui(active_local_command_ui),
                             );
-                            if let Some(state) = next_content_replacement_state {
-                                content_replacement_state.set(state);
-                            }
                             stream_mode.set(SpinnerMode::Responding);
                             response_length_ref.set(0);
                             #[cfg(test)]
@@ -7938,8 +7923,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let mut running_queries = running_queries;
             let mut permission_queue = permission_queue;
             let permission_store = permission_store.clone();
-            let mut content_replacement_state = content_replacement_state;
-            let resume_restore_stores = resume_restore_stores;
+            let content_replacement_state = content_replacement_state;
             let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
             let main_thread_agent_definition = main_thread_agent_definition;
             let system_prompt_overrides = system_prompt_overrides.clone();
@@ -8103,6 +8087,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     history_model_messages(&history_state.read()),
                     read_file_state.read().clone(),
                     loaded_nested_memory_paths.clone(),
+                    content_replacement_state.read().clone(),
                     initial_tools_for_inbox.as_slice(),
                     commands_for_inbox.clone(),
                     debug,
@@ -8152,12 +8137,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 };
                 let entries_snapshot = Arc::clone(&*history_state.read());
                 let main_thread_agent_definition = main_thread_agent_definition.read().clone();
-                let next_content_replacement_state = apply_repl_query_turn_context(
+                apply_repl_query_turn_context(
                     &mut params,
                     &app_store_for_inbox,
                     &entries_snapshot,
                     content_replacement_state.read().clone(),
-                    &resume_restore_stores.read(),
                     main_thread_agent_definition.as_deref(),
                     initial_tools_for_inbox.as_slice(),
                     // CC `REPL.tsx:5373` `onQuery([userMessage], …,
@@ -8178,9 +8162,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
                     repl_set_local_ui(active_local_command_ui),
                 );
-                if let Some(state) = next_content_replacement_state {
-                    content_replacement_state.set(state);
-                }
                 stream_mode.set(SpinnerMode::Responding);
                 response_length_ref.set(0);
                 run_query(
@@ -11764,16 +11745,17 @@ mod tests {
         let probe = hooks.use_context::<ForkRestoreCommitProbe>().clone();
         let mut history = hooks.use_state(|| Arc::new(Vec::new()));
         let mut pending = hooks.use_state(Vec::new);
-        let mut replacement =
-            hooks.use_state(
-                || crate::utils::tool_result_storage::ContentReplacementState {
+        let mut replacement = hooks.use_ref(|| {
+            Some(crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                crate::utils::tool_result_storage::ContentReplacementState {
                     seen_ids: std::collections::HashSet::from(["frozen-tool-id".into()]),
                     replacements: std::collections::HashMap::from([(
                         "frozen-tool-id".into(),
                         "live frozen preview".into(),
                     )]),
                 },
-            );
+            ))
+        });
         let mut stores = hooks.use_state(|| ResumeRestoreStores {
             bash_tools: vec!["git".to_string()],
             ..ResumeRestoreStores::default()
@@ -11789,6 +11771,7 @@ mod tests {
         hooks.use_effect(
             move || {
                 let live_read_file_state = read_file_state.read().clone();
+                let live_replacement = replacement.read().clone().unwrap();
                 apply_resume_restore_result(
                     &mut history,
                     &mut pending,
@@ -11799,16 +11782,18 @@ mod tests {
                     &probe.store,
                     probe.result,
                 );
-                assert!(replacement.read().seen_ids.contains("frozen-tool-id"));
+                // CC `REPL.tsx:2550`: a hot fork keeps the live object.
+                let kept = replacement.read().clone().unwrap();
+                assert!(kept.same_identity(&live_replacement));
+                let kept = kept.snapshot();
+                assert!(kept.seen_ids.contains("frozen-tool-id"));
                 assert_eq!(
-                    replacement
-                        .read()
-                        .replacements
+                    kept.replacements
                         .get("frozen-tool-id")
                         .map(String::as_str),
                     Some("live frozen preview")
                 );
-                assert!(!replacement.read().seen_ids.contains("recorded-tool-id"));
+                assert!(!kept.seen_ids.contains("recorded-tool-id"));
                 assert!(Arc::ptr_eq(&probe.store.get().file_history, &live_history));
                 // CC `restoreReadFileState` (REPL.tsx:2609-2624) points the
                 // ref at a new cache, the live one merged with the resumed.
@@ -11905,6 +11890,145 @@ mod tests {
             }
         });
         assert!(probe.committed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[derive(Clone)]
+    struct ResumeReplacementProbe {
+        result: crate::utils::session_restore::ProcessedResume,
+        store: crate::state::store::AppStore,
+        /// Whether the ref holds an object before the resume (the feature on).
+        live: bool,
+        committed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[component]
+    fn ResumeReplacementHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let probe = hooks.use_context::<ResumeReplacementProbe>().clone();
+        let mut history = hooks.use_state(|| Arc::new(Vec::new()));
+        let mut pending = hooks.use_state(Vec::new);
+        let live = probe.live;
+        let mut replacement = hooks.use_ref(move || {
+            live.then(|| {
+                crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                    crate::utils::tool_result_storage::ContentReplacementState::new(),
+                )
+            })
+        });
+        let mut stores = hooks.use_state(ResumeRestoreStores::default);
+        let mut read_file_state =
+            hooks.use_ref(|| crate::tool::SharedFileStateCache::from_entries(Vec::new()));
+        let mut agent = hooks.use_state(|| None);
+        hooks.use_effect(
+            move || {
+                let before = replacement.read().clone();
+                apply_resume_restore_result(
+                    &mut history,
+                    &mut pending,
+                    &mut replacement,
+                    &mut stores,
+                    &mut read_file_state,
+                    &mut agent,
+                    &probe.store,
+                    probe.result,
+                );
+                let after = replacement.read().clone();
+                match (before, after) {
+                    // CC `REPL.tsx:2550-2555`: the ref points at a state
+                    // rebuilt from the resumed messages and records.
+                    (Some(before), Some(after)) => {
+                        assert!(!after.same_identity(&before));
+                        let rebuilt = after.snapshot();
+                        assert!(rebuilt.seen_ids.contains("recorded-tool-id"));
+                        assert_eq!(
+                            rebuilt
+                                .replacements
+                                .get("recorded-tool-id")
+                                .map(String::as_str),
+                            Some("recorded preview")
+                        );
+                    }
+                    // The feature off: the ref stays empty.
+                    (None, None) => {}
+                    other => panic!("unexpected ref change: {other:?}"),
+                }
+                probe
+                    .committed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+            (),
+        );
+        element!(Text(content: "resume commit"))
+    }
+
+    /// CC `REPL.tsx:2546-2556`: an ordinary resume rebuilds the
+    /// content-replacement state from the resumed messages and their records
+    /// when the ref holds one, and leaves an empty ref (the feature off)
+    /// empty.
+    #[test]
+    fn resume_rebuilds_the_content_replacement_state_like_official() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        for live in [true, false] {
+            let mut loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+                Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                    crate::types::logs::LogOption {
+                        session_id: Some(Uuid::new_v4().to_string()),
+                        messages: vec![
+                            json!({"type": "user", "uuid": "user-1", "message": {"role": "user", "content": "resumed"}}),
+                            json!({"type": "assistant", "uuid": "assistant-1", "message": {"role": "assistant", "content": [
+                                {"type": "tool_use", "id": "recorded-tool-id", "name": "Bash", "input": {"command": "ls"}}
+                            ]}}),
+                            json!({"type": "user", "uuid": "user-2", "message": {"role": "user", "content": [
+                                {"type": "tool_result", "tool_use_id": "recorded-tool-id", "content": "large output"}
+                            ]}}),
+                        ],
+                        content_replacements: Some(vec![
+                            json!({"kind": "tool-result", "toolUseId": "recorded-tool-id", "replacement": "recorded preview"}),
+                        ]),
+                        ..crate::types::logs::LogOption::default()
+                    },
+                )),
+                None,
+            )
+            .unwrap();
+            loaded.entrypoint = Some(ResumeEntrypoint::CliFlag);
+            let result = crate::utils::session_restore::ProcessedResume::from_load_result(
+                loaded,
+                None,
+                Arc::new(Default::default()),
+            );
+            let probe = ResumeReplacementProbe {
+                result,
+                store: crate::state::store::AppStore::new(
+                    crate::state::app_state_store::AppState::default(),
+                    None,
+                ),
+                live,
+                committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            futures::executor::block_on(async {
+                let mut app = element! {
+                    ContextProvider(value: Context::owned(probe.clone())) { ResumeReplacementHarness }
+                };
+                let mut frames =
+                    Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
+                for _ in 0..5 {
+                    let next = crate::utils::race(frames.next(), async {
+                        futures_timer::Delay::new(Duration::from_secs(1)).await;
+                        None
+                    })
+                    .await;
+                    if next.is_none() || probe.committed.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                }
+            });
+            assert!(
+                probe.committed.load(std::sync::atomic::Ordering::SeqCst),
+                "live {live}"
+            );
+        }
     }
 
     #[test]
@@ -13893,12 +14017,17 @@ mod tests {
         let read_file_state = crate::tool::SharedFileStateCache::from_entries(Vec::new());
         let loaded_nested_memory_paths = crate::tool::SharedOrderedTriggerSet::fresh();
         loaded_nested_memory_paths.add("/project/.claude/CLAUDE.md".to_string());
+        let content_replacement_state =
+            crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                crate::utils::tool_result_storage::ContentReplacementState::new(),
+            );
         let context = build_repl_process_user_input_context(
             ToolPermissionContext::default(),
             &store,
             messages.clone(),
             read_file_state.clone(),
             loaded_nested_memory_paths.clone(),
+            Some(content_replacement_state.clone()),
             &[],
             std::sync::Arc::new(Vec::new()),
             false,
@@ -13915,8 +14044,15 @@ mod tests {
         assert_eq!(context.messages, messages);
         assert!(context.app_store.attached);
         assert!(context.main_loop_model.is_some());
-        // CC `REPL.tsx:3244`, `:3254`: the REPL's own objects, not copies.
+        // CC `REPL.tsx:3244`, `:3254`, `:3303`: the REPL's own objects, not
+        // copies.
         assert!(context.read_file_state.same_identity(&read_file_state));
+        assert!(
+            context
+                .content_replacement_state
+                .as_ref()
+                .is_some_and(|state| state.same_identity(&content_replacement_state))
+        );
         assert!(
             context
                 .loaded_nested_memory_paths
@@ -13976,6 +14112,7 @@ mod tests {
                 Vec::new(),
                 crate::tool::SharedFileStateCache::from_entries(Vec::new()),
                 crate::tool::SharedOrderedTriggerSet::fresh(),
+                None,
                 &[],
                 std::sync::Arc::new(Vec::new()),
                 false,
@@ -14188,7 +14325,6 @@ mod tests {
         let read_file_state = crate::tool::SharedFileStateCache::from_entries(Vec::new());
         let loaded_nested_memory_paths = crate::tool::SharedOrderedTriggerSet::fresh();
         loaded_nested_memory_paths.add("/project/.claude/CLAUDE.md".to_string());
-        let restore = ResumeRestoreStores::default();
         let overrides = crate::utils::system_prompt::CliSystemPromptOverrides::default();
         let thinking = crate::utils::thinking::ThinkingConfig::Adaptive;
         let has_interruptible_tool_in_progress =
@@ -14221,6 +14357,7 @@ mod tests {
             Vec::new(),
             read_file_state.clone(),
             loaded_nested_memory_paths.clone(),
+            None,
             &[],
             std::sync::Arc::new(Vec::new()),
             false,
@@ -14233,12 +14370,11 @@ mod tests {
             crate::tool::CompactProgressCallback::default(),
             crate::tool::SetLocalUi::default(),
         ));
-        let builder_replacement_state = apply_repl_query_turn_context(
+        apply_repl_query_turn_context(
             &mut builder_params,
             &store,
             &[],
-            crate::utils::tool_result_storage::ContentReplacementState::new(),
-            &restore,
+            None,
             Some(&lead),
             &[],
             None,
@@ -14263,12 +14399,11 @@ mod tests {
             "precondition: the MCP-prompt path's context starts as a shell"
         );
         let mut shell_params = make_params(shell);
-        let shell_replacement_state = apply_repl_query_turn_context(
+        apply_repl_query_turn_context(
             &mut shell_params,
             &store,
             &[],
-            crate::utils::tool_result_storage::ContentReplacementState::new(),
-            &restore,
+            None,
             Some(&lead),
             &[],
             None,
@@ -14429,7 +14564,6 @@ mod tests {
         assert_eq!(pool_names(builder.refresh_tools.refresh()), Some(builder_pool));
         assert_eq!(shell.thinking_config, builder.thinking_config);
         assert_eq!(shell.main_loop_model, builder.main_loop_model);
-        assert_eq!(builder_replacement_state, shell_replacement_state);
         assert_eq!(shell_params.messages, builder_params.messages);
         assert_eq!(shell_params.model_messages, builder_params.model_messages);
         assert_eq!(shell_params.system_prompt, builder_params.system_prompt);
@@ -14464,12 +14598,11 @@ mod tests {
                 max_turns: None,
                 tool_use_context: ToolUseContext::default(),
             };
-            let _ = apply_repl_query_turn_context(
+            apply_repl_query_turn_context(
                 &mut params,
                 &store,
                 &[],
-                crate::utils::tool_result_storage::ContentReplacementState::new(),
-                &ResumeRestoreStores::default(),
+                None,
                 None,
                 &[],
                 model,
@@ -14570,12 +14703,11 @@ mod tests {
                         ToolPermissionContext::default(),
                     ),
                 };
-                let _ = apply_repl_query_turn_context(
+                apply_repl_query_turn_context(
                     &mut params,
                     &store,
                     &[],
-                    crate::utils::tool_result_storage::ContentReplacementState::new(),
-                    &ResumeRestoreStores::default(),
+                    None,
                     None,
                     &[],
                     None,
@@ -14681,7 +14813,6 @@ mod tests {
         });
         let store = crate::state::store::AppStore::new(app_state, None);
 
-        let restore = ResumeRestoreStores::default();
         let overrides = crate::utils::system_prompt::CliSystemPromptOverrides::default();
         let thinking = crate::utils::thinking::ThinkingConfig::Adaptive;
         let has_interruptible_tool_in_progress =
@@ -14714,6 +14845,7 @@ mod tests {
                 Vec::new(),
                 read_file_state.clone(),
                 loaded_nested_memory_paths.clone(),
+                None,
                 &[],
                 std::sync::Arc::new(Vec::new()),
                 false,
@@ -14751,12 +14883,11 @@ mod tests {
         });
 
         for (params, shell_context_seed) in &mut restricted {
-            let _ = apply_repl_query_turn_context(
+            apply_repl_query_turn_context(
                 params,
                 &store,
                 &[],
-                crate::utils::tool_result_storage::ContentReplacementState::new(),
-                &restore,
+                None,
                 Some(&lead),
                 &[],
                 None,
@@ -14810,12 +14941,11 @@ mod tests {
             (shell_shape(), Some((read_file_state.clone(), loaded_nested_memory_paths.clone()))),
         ];
         for (params, shell_context_seed) in &mut unrestricted {
-            let _ = apply_repl_query_turn_context(
+            apply_repl_query_turn_context(
                 params,
                 &store,
                 &[],
-                crate::utils::tool_result_storage::ContentReplacementState::new(),
-                &restore,
+                None,
                 None,
                 &[],
                 None,
@@ -18308,7 +18438,10 @@ mod tests {
         );
         assert_eq!(stores.bash_tools, vec!["git".to_string()]);
         assert_eq!(stores.attribution_snapshots.len(), 1);
-        assert_eq!(stores.content_replacements.len(), 1);
+        assert_eq!(
+            result.content_replacements.as_ref().map(|records| records.len()),
+            Some(1)
+        );
         assert_eq!(stores.context_collapse.commits.len(), 1);
         assert!(stores.context_collapse.snapshot.is_some());
         assert_eq!(

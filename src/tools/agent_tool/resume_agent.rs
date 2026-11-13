@@ -89,12 +89,18 @@ pub async fn resume_agent_background(
     // toolUseContext.contentReplacementState, resumedMessages,
     // transcript.contentReplacements)` — computed from the sanitized transcript
     // BEFORE the new prompt row is appended.
+    let parent_replacement_state = params
+        .tool_use_context
+        .content_replacement_state
+        .as_ref()
+        .map(crate::utils::tool_result_storage::SharedContentReplacementState::snapshot);
     let resumed_replacement_state =
         crate::utils::tool_result_storage::reconstruct_for_subagent_resume(
-            params.tool_use_context.content_replacement_state.as_ref(),
+            parent_replacement_state.as_ref(),
             &resumed_messages,
             &sidechain_records,
-        );
+        )
+        .map(crate::utils::tool_result_storage::SharedContentReplacementState::new);
     // Maps to CC `resumeAgent.ts:80-97`.
     let resumed_worktree_path = resolve_resumed_worktree_path(metadata.as_ref());
     if let Some(worktree_path) = resumed_worktree_path.as_deref() {

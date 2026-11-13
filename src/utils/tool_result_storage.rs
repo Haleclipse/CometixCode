@@ -44,6 +44,72 @@ impl ContentReplacementState {
     }
 }
 
+/// Maps to: CC `ToolUseContext.contentReplacementState` (`Tool.ts:292`), the
+/// `ContentReplacementState` object its holders share: the REPL's ref
+/// (`REPL.tsx:2039-2044`), a teammate's `teammateReplacementState`
+/// (`inProcessRunner.ts:1043`), and every context handed it.
+///
+/// Shared and mutable because CC's is a plain object reference that
+/// `applyToolResultBudget` updates in place (`query.ts:379-381`;
+/// `toolResultStorage.ts:759-762`: "The caller holds a stable reference across
+/// turns"). A plain `Option<ContentReplacementState>` on a context cloned by
+/// value could not express that: every holder would need the new state carried
+/// back after each query. `Clone` shares; [`Self::cloned_contents`] is CC
+/// `cloneContentReplacementState` (`toolResultStorage.ts:405-413`).
+///
+/// Same carrier shape as `tool::SharedDenialTracking`.
+#[derive(Clone)]
+pub struct SharedContentReplacementState(
+    std::sync::Arc<std::sync::Mutex<ContentReplacementState>>,
+);
+
+impl SharedContentReplacementState {
+    pub fn new(state: ContentReplacementState) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(state)))
+    }
+
+    /// CC `cloneContentReplacementState`: a new object with copies of the
+    /// Set and the Map.
+    pub fn cloned_contents(&self) -> Self {
+        Self::new(self.snapshot())
+    }
+
+    pub fn snapshot(&self) -> ContentReplacementState {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Runs `operation` on the shared object in place.
+    pub fn with_state<R>(&self, operation: impl FnOnce(&mut ContentReplacementState) -> R) -> R {
+        operation(
+            &mut self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for SharedContentReplacementState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.snapshot().fmt(f)
+    }
+}
+
+impl PartialEq for SharedContentReplacementState {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_identity(other) || self.snapshot() == other.snapshot()
+    }
+}
+
+impl Eq for SharedContentReplacementState {}
+
 /// Maps to CC `utils/toolResultStorage.ts` `ContentReplacementRecord`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

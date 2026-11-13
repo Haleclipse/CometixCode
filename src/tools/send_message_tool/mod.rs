@@ -1226,7 +1226,6 @@ mod tests {
                 total_duration_ms: 1,
                 total_tokens: 2,
                 usage: None,
-                content_replacement_state: None,
             },
         );
         let output = super::send_message_output(&serde_json::json!({
@@ -1276,7 +1275,6 @@ mod tests {
                 total_duration_ms: 1,
                 total_tokens: 2,
                 usage: None,
-                content_replacement_state: None,
             },
         );
         let args = serde_json::json!({

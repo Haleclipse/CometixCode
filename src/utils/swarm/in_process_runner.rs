@@ -889,7 +889,7 @@ async fn maybe_compact_teammate_history(
     current_user_message: &Message,
     tool_use_context: &mut ToolUseContext,
     teammate_replacement_state: &mut Option<
-        crate::utils::tool_result_storage::ContentReplacementState,
+        crate::utils::tool_result_storage::SharedContentReplacementState,
     >,
 ) -> anyhow::Result<()> {
     let token_count = crate::utils::tokens::token_count_with_estimation(all_messages);
@@ -940,9 +940,13 @@ async fn maybe_compact_teammate_history(
     crate::services::compact::post_compact_cleanup::run_post_compact_cleanup(Some(
         &crate::constants::query_source::QuerySource::Agent,
     ));
+    // CC `:1111-1113`: a fresh object for the compacted history.
     if teammate_replacement_state.is_some() {
-        *teammate_replacement_state =
-            Some(crate::utils::tool_result_storage::ContentReplacementState::new());
+        *teammate_replacement_state = Some(
+            crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                crate::utils::tool_result_storage::ContentReplacementState::new(),
+            ),
+        );
     }
 
     all_messages.clear();
@@ -1091,9 +1095,6 @@ fn finish_teammate_turn(
     current_work: &AbortController,
     result: anyhow::Result<crate::tools::agent_tool::run_agent::RunAgentOutcome>,
     all_messages: &mut Vec<Message>,
-    teammate_replacement_state: &mut Option<
-        crate::utils::tool_result_storage::ContentReplacementState,
-    >,
 ) -> anyhow::Result<TeammateTurnVerdict> {
     // Maps to: CC `:1279-1289` — clear the turn controller ("it's no longer
     // valid"), then check the LIFECYCLE controller FIRST, because that one
@@ -1121,10 +1122,10 @@ fn finish_teammate_turn(
     match result {
         Ok(crate::tools::agent_tool::run_agent::RunAgentOutcome::Completed(completed)) => {
             // Live UI state was already mirrored by `on_agent_message` as each
-            // query message arrived. Keep the future prompt context and
-            // sustained replacement state in sync without duplicating task
-            // scrollback rows.
-            *teammate_replacement_state = completed.content_replacement_state.clone();
+            // query message arrived. Keep the future prompt context in sync
+            // without duplicating task scrollback rows; the replacement
+            // decisions are already in `teammateReplacementState`, which the
+            // turn updated in place.
             all_messages.extend(completed.messages);
         }
         Ok(crate::tools::agent_tool::run_agent::RunAgentOutcome::Backgrounded(_)) => {
@@ -1162,22 +1163,10 @@ fn finish_teammate_turn(
                         agent_id = %identity.agent_id,
                         "in-process teammate work interrupted, returning to idle"
                     );
-                    // CC keeps the aborted turn's replacement decisions for
-                    // free: `:1043` `let teammateReplacementState` is a
-                    // reference to the one object `enforceToolResultBudget`
-                    // mutates in place ("MUTATED: seenIds and replacements are
-                    // updated in place", `toolResultStorage.ts:759-762`), and
-                    // the `:1213-1219` break does not touch it. Only the
-                    // compaction reset at `:1111-1113` ever rebinds it. Same
-                    // assignment as the `Completed` arm above, because this
-                    // port's state travels by value on the return.
-                    //
-                    // Losing it was invisible until 948daa7 gave an aborted
-                    // turn a NEXT turn: the state reverted to its pre-turn
-                    // value, so turn N+1 re-decided over results turn N had
-                    // already frozen or replaced, changing the wire prefix the
-                    // `:1035-1042` comment exists to keep stable.
-                    *teammate_replacement_state = aborted.content_replacement_state;
+                    // The aborted turn's replacement decisions stay in
+                    // `teammateReplacementState`, which it updated in place
+                    // (`toolResultStorage.ts:759-762`); the `:1213-1219` break
+                    // does not touch it.
                     all_messages.extend(aborted.agent_messages);
                 }
                 Err(error) => {
@@ -1301,7 +1290,11 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
     let mut teammate_replacement_state = tool_use_context
         .content_replacement_state
         .as_ref()
-        .map(|_| crate::utils::tool_result_storage::ContentReplacementState::new());
+        .map(|_| {
+            crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                crate::utils::tool_result_storage::ContentReplacementState::new(),
+            )
+        });
 
     let _ = try_claim_next_task(&identity.parent_session_id, &identity.agent_name);
 
@@ -1479,7 +1472,6 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
             &current_work,
             result,
             &mut all_messages,
-            &mut teammate_replacement_state,
         )? {
             // CC `:1288` `break`, or the port-only backgrounded case: the
             // teammate is over and the loop's terminal write already happened.
@@ -1762,13 +1754,15 @@ mod tests {
             .map(|index| teammate_user_message(format!("older teammate turn {index}")))
             .collect::<Vec<_>>();
         let current_user_message = teammate_user_message("new compact-triggering turn".to_string());
-        let mut replacement_state =
-            Some(crate::utils::tool_result_storage::ContentReplacementState::new());
+        let mut replacement_state = Some(
+            crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                crate::utils::tool_result_storage::ContentReplacementState::new(),
+            ),
+        );
         replacement_state
-            .as_mut()
+            .as_ref()
             .unwrap()
-            .seen_ids
-            .insert("toolu_old".to_string());
+            .with_state(|state| state.seen_ids.insert("toolu_old".to_string()));
         let mut context = ToolUseContext::default()
             .with_main_loop_model(crate::utils::model::model::get_main_loop_model());
         context.abort_controller.abort();
@@ -1798,6 +1792,7 @@ mod tests {
             replacement_state
                 .as_ref()
                 .unwrap()
+                .snapshot()
                 .seen_ids
                 .contains("toolu_old")
         );
@@ -1879,7 +1874,8 @@ mod tests {
     /// (`spawnMultiAgent.ts:931`) and compaction clears the cache it is handed
     /// (`compact.ts:521`). The leader's reads survive a teammate's compaction.
     /// The nested memory paths are not copied, so the leader's Set is the one
-    /// compaction clears (`compact.ts:522`).
+    /// compaction clears (`compact.ts:522`). The teammate's replacement state
+    /// starts over (`inProcessRunner.ts:1111-1113`).
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn teammate_compaction_keeps_the_leaders_read_cache_like_official() {
@@ -1967,7 +1963,12 @@ mod tests {
             .map(|index| teammate_user_message(format!("older teammate turn {index}")))
             .collect::<Vec<_>>();
         let current_user_message = teammate_user_message("new compact-triggering turn".to_string());
-        let mut replacement_state = None;
+        // `teammateReplacementState` with a decision in it.
+        let before = crate::utils::tool_result_storage::SharedContentReplacementState::new(
+            crate::utils::tool_result_storage::ContentReplacementState::new(),
+        );
+        before.with_state(|state| state.seen_ids.insert("toolu_before".to_string()));
+        let mut replacement_state = Some(before.clone());
         let leader = ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
         // A file the leader read that no longer exists: a compaction that
         // cleared the cache could not read it back.
@@ -2025,6 +2026,13 @@ mod tests {
             Some("LEADER_READ".to_string())
         );
         assert!(leader.loaded_nested_memory_paths.is_empty());
+        // CC `:1111-1113`: a fresh object for the compacted history.
+        let after = replacement_state.expect("the gate is still on");
+        assert!(!after.same_identity(&before));
+        assert_eq!(
+            after.snapshot(),
+            crate::utils::tool_result_storage::ContentReplacementState::new()
+        );
     }
 
     /// One aborted teammate turn, set up the way
@@ -2039,32 +2047,12 @@ mod tests {
         AbortController,
         anyhow::Result<crate::tools::agent_tool::run_agent::RunAgentOutcome>,
     ) {
-        escaped_turn_with_replacement_state(task_id, agent_messages, None)
-    }
-
-    /// The same escaped turn, with the replacement state `run_agent` hands back
-    /// out of `run_agent.rs:1010` — the port's carrier for the object CC's
-    /// break leaves mutated in the runner's own scope.
-    fn escaped_turn_with_replacement_state(
-        task_id: &str,
-        agent_messages: Vec<Message>,
-        content_replacement_state: Option<
-            crate::utils::tool_result_storage::ContentReplacementState,
-        >,
-    ) -> (
-        AbortController,
-        AbortController,
-        anyhow::Result<crate::tools::agent_tool::run_agent::RunAgentOutcome>,
-    ) {
         let lifecycle = AbortController::default();
         let current_work = AbortController::child_of(lifecycle.clone());
         mark_teammate_running(task_id, Some(current_work.clone()));
         current_work.abort();
         let result = Err(anyhow::Error::new(
-            crate::tools::agent_tool::run_agent::AgentExecutionAborted {
-                agent_messages,
-                content_replacement_state,
-            },
+            crate::tools::agent_tool::run_agent::AgentExecutionAborted { agent_messages },
         ));
         (lifecycle, current_work, result)
     }
@@ -2102,7 +2090,6 @@ mod tests {
         );
 
         let mut all_messages = vec![teammate_user_message("review this".to_string())];
-        let mut replacement_state = None;
         let verdict = finish_teammate_turn(
             &identity,
             &task_id,
@@ -2110,7 +2097,6 @@ mod tests {
             &current_work,
             result,
             &mut all_messages,
-            &mut replacement_state,
         )
         .expect("a turn-only abort is CC's `break`, not the `:1465` catch");
 
@@ -2199,7 +2185,6 @@ mod tests {
         let (lifecycle, current_work, result) = escaped_turn(&task_id, Vec::new());
 
         let mut all_messages = vec![teammate_user_message("review this".to_string())];
-        let mut replacement_state = None;
         finish_teammate_turn(
             &identity,
             &task_id,
@@ -2207,7 +2192,6 @@ mod tests {
             &current_work,
             result,
             &mut all_messages,
-            &mut replacement_state,
         )
         .expect("a turn-only abort is CC's `break`");
 
@@ -2244,96 +2228,6 @@ mod tests {
         );
     }
 
-    /// Maps to: CC `inProcessRunner.ts:1035-1045` + `:1202` +
-    /// `toolResultStorage.ts:759-762`.
-    ///
-    /// The runner's `teammateReplacementState` is ONE object, created once
-    /// before the `while` and handed to every turn's `runAgent`;
-    /// `enforceToolResultBudget` mutates it in place ("MUTATED: seenIds and
-    /// replacements are updated in place to record choices made this call. The
-    /// caller holds a stable reference across turns"). The `:1213-1219` turn
-    /// break does not rebind it — only the compaction reset at `:1111-1113`
-    /// ever does — so an aborted CC turn KEEPS the decisions it made, and turn
-    /// N+1 re-applies the cached preview for `frozen`/`mustReapply` ids
-    /// (`:642-667` `partitionByPriorDecision`) instead of re-deciding
-    /// holistically. That is the whole point of `:1035-1042`: "Without
-    /// persisting state across iterations ... wire prefix differs → cache
-    /// miss."
-    ///
-    /// Old shape: `AgentExecutionAborted` carried only `agent_messages`, so
-    /// `finish_teammate_turn`'s abort arm left `teammate_replacement_state` at
-    /// its PRE-turn value — the aborted turn's decisions were dropped. Fails
-    /// this test on both `seen_ids`/`replacements` asserts (it observes the
-    /// empty pre-turn state); nothing here awaits, so it cannot hang.
-    ///
-    /// It was unreachable before 948daa7 (#194) because the old turn shape
-    /// killed the teammate on Escape, so there was no turn N+1 to lose it for.
-    #[test]
-    fn escaped_teammate_turn_keeps_its_replacement_decisions_so_the_next_turn_reapplies_not_redecides()
-     {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
-        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
-
-        let identity = identity("reviewer");
-        let task_id = register_task("reviewer");
-
-        // What `run_agent` hands back at `run_agent.rs:1010`: the state its
-        // `QueryEvent::ContentReplacementStateUpdate` arm rebound during the
-        // turn that was then aborted. `toolu_frozen` was seen and left alone,
-        // `toolu_replaced` was persisted and previewed.
-        let mut turn_state = crate::utils::tool_result_storage::ContentReplacementState::new();
-        turn_state.seen_ids.insert("toolu_frozen".to_string());
-        turn_state.seen_ids.insert("toolu_replaced".to_string());
-        turn_state.replacements.insert(
-            "toolu_replaced".to_string(),
-            "[large tool result preview]".to_string(),
-        );
-        let (lifecycle, current_work, result) = escaped_turn_with_replacement_state(
-            &task_id,
-            vec![assistant_text("read three large files")],
-            Some(turn_state),
-        );
-
-        // The runner's pre-turn value: gated on the parent (`:1043-1045`), so
-        // `Some`, but empty — this is what the old shape left behind.
-        let mut all_messages = vec![teammate_user_message("review this".to_string())];
-        let mut replacement_state =
-            Some(crate::utils::tool_result_storage::ContentReplacementState::new());
-        finish_teammate_turn(
-            &identity,
-            &task_id,
-            &lifecycle,
-            &current_work,
-            result,
-            &mut all_messages,
-            &mut replacement_state,
-        )
-        .expect("a turn-only abort is CC's `break`");
-
-        let carried = replacement_state.expect("the parent gate is still on after the abort");
-        assert!(
-            carried.seen_ids.contains("toolu_frozen"),
-            "CC `:658-659`: a result seen and left unreplaced is frozen forever. \
-             Dropping it lets turn N+1 replace it, changing an already-cached prefix"
-        );
-        assert_eq!(
-            carried
-                .replacements
-                .get("toolu_replaced")
-                .map(String::as_str),
-            Some("[large tool result preview]"),
-            "CC `:655-657` re-applies the cached preview byte-identically every \
-             turn. Dropping it sends the FULL original content next turn — the \
-             prefix the aborted turn already cached no longer matches"
-        );
-    }
-
     /// The fence on the other side of the same split: CC only swallows the turn
     /// abort. An exception that escapes the `runAgent` generator still reaches
     /// the `inProcessRunner.ts:1465` catch, which marks the task `failed`, sends
@@ -2356,7 +2250,6 @@ mod tests {
         mark_teammate_running(&task_id, Some(current_work.clone()));
 
         let mut all_messages = Vec::new();
-        let mut replacement_state = None;
         let error = finish_teammate_turn(
             &identity,
             &task_id,
@@ -2364,7 +2257,6 @@ mod tests {
             &current_work,
             Err(anyhow::anyhow!("upstream connection reset")),
             &mut all_messages,
-            &mut replacement_state,
         )
         .expect_err("a non-abort error is CC's throw, not its break");
         assert!(error.to_string().contains("upstream connection reset"));

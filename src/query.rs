@@ -127,16 +127,10 @@ impl QueryParams {
         &self,
         messages: Vec<Message>,
         query_tracking: Option<crate::tool::QueryChainTracking>,
-        content_replacement_state: Option<
-            crate::utils::tool_result_storage::ContentReplacementState,
-        >,
     ) -> crate::tool::ToolUseContext {
         let mut context = self.tool_use_context.clone();
         context.messages = messages;
         context.query_tracking = query_tracking;
-        if content_replacement_state.is_some() {
-            context.content_replacement_state = content_replacement_state;
-        }
         if context.agent_id.is_none() {
             context.agent_id = crate::utils::teammate::get_agent_id();
         }
@@ -336,10 +330,6 @@ pub enum QueryEvent {
     /// Typed API-error metadata retained alongside the renderable error row.
     /// Forked consumers use this instead of reparsing display text.
     ApiError(crate::types::message::SystemApiErrorMessage),
-    /// Rust actor seam for CC `ToolUseContext.contentReplacementState` mutation
-    /// inside `applyToolResultBudget(...)`; REPL stores this for the next
-    /// top-level query call.
-    ContentReplacementStateUpdate(crate::utils::tool_result_storage::ContentReplacementState),
     /// Live tool execution progress crossing the actor boundary.
     /// Maps to: CC `runToolUse` `onToolProgress` forwarding
     /// (toolExecution.ts:1216-1221) surfaced to the REPL for the in-flight
@@ -846,9 +836,10 @@ where
     let mut task_budget_remaining: Option<u64> = None;
     // Maps to CC `ToolUseContext.contentReplacementState`: `None` mirrors the
     // official feature-gated `undefined` state and skips aggregate tool-result
-    // budgeting; `Some` keeps decisions stable across this query loop so prompt
-    // cache prefixes remain byte-identical on later continuations.
-    let mut content_replacement_state = params.tool_use_context.content_replacement_state.clone();
+    // budgeting; `Some` is the holder's object, whose decisions the budget
+    // records in place (`query.ts:379-381`), so later continuations and the
+    // holder's next query re-apply them byte-identically.
+    let content_replacement_state = params.tool_use_context.content_replacement_state.clone();
     let mut auto_compact_tracking: Option<
         crate::services::compact::auto_compact::AutoCompactTrackingState,
     > = None;
@@ -926,16 +917,14 @@ where
         {
             return Ok(transitions::Terminal::new("aborted_streaming"));
         }
-        let mut content_replacement_state_changed = false;
         let mut messages_for_query = if let Some(retry_messages) =
             model_fallback_retry_messages.take()
         {
             retry_messages
         } else {
-            let previous_content_replacement_state = content_replacement_state.clone();
             let messages_after_compact_boundary =
                 crate::utils::messages::get_messages_after_compact_boundary(&model_messages);
-            let messages = if let Some(state) = content_replacement_state.as_mut() {
+            if let Some(state) = content_replacement_state.as_ref() {
                 // Maps to CC `query.ts:379-393`: derive `skipToolNames` from
                 // the live Tool definitions whose result budget is Infinity.
                 let skip_tool_names = crate::tools::get_tools(&permission_context)
@@ -949,11 +938,13 @@ where
                     })
                     .map(|tool| tool.name)
                     .collect::<std::collections::HashSet<_>>();
-                let budget_result = crate::utils::tool_result_storage::apply_tool_result_budget_with_state_and_skip_tool_names_result(
-                    messages_after_compact_boundary,
-                    state,
-                    &skip_tool_names,
-                );
+                let budget_result = state.with_state(|state| {
+                    crate::utils::tool_result_storage::apply_tool_result_budget_with_state_and_skip_tool_names_result(
+                        messages_after_compact_boundary,
+                        state,
+                        &skip_tool_names,
+                    )
+                });
                 // Maps to CC `query.ts` optional `recordContentReplacement(...)`
                 // callback. Query owns the official repl/agent persistence gate;
                 // accepted records enter the sessionStorage `Project` queue at
@@ -969,10 +960,7 @@ where
                 budget_result.messages
             } else {
                 messages_after_compact_boundary
-            };
-            content_replacement_state_changed =
-                content_replacement_state != previous_content_replacement_state;
-            messages
+            }
         };
         // CC `query.ts:423` computes `pendingCacheEdits` once, outside the
         // model-fallback `while`, so the retry keeps it; the microcompact pass
@@ -980,18 +968,6 @@ where
         let mut pending_cache_edits: Option<
             crate::services::compact::micro_compact::PendingCacheEdits,
         > = model_fallback_retry_cache_edits.take();
-
-        if content_replacement_state_changed {
-            if let Some(state) = content_replacement_state.clone() {
-                if event_tx
-                    .send(QueryEvent::ContentReplacementStateUpdate(state))
-                    .await
-                    .is_err()
-                {
-                    return Ok(transitions::Terminal::new("aborted_streaming"));
-                }
-            }
-        }
 
         if !retrying_model_fallback {
             // Maps to: CC `query.ts` `applyToolResultBudget(...)` before
@@ -1032,7 +1008,6 @@ where
                 &params,
                 messages_for_query.clone(),
                 Some(query_tracking.clone()),
-                content_replacement_state.clone(),
                 &abort_controller,
             );
             let microcompact_result = deps.microcompact(
@@ -1064,7 +1039,6 @@ where
                 &params,
                 messages_for_query.clone(),
                 Some(query_tracking.clone()),
-                content_replacement_state.clone(),
                 &abort_controller,
             );
             let collapse_result = crate::services::context_collapse::apply_collapses_if_needed(
@@ -1080,7 +1054,6 @@ where
                 &params,
                 messages_for_query.clone(),
                 Some(query_tracking.clone()),
-                content_replacement_state.clone(),
                 &abort_controller,
             );
             let autocompact_cache_safe_params =
@@ -1361,7 +1334,6 @@ where
                 &params,
                 messages_for_query.clone(),
                 Some(query_tracking.clone()),
-                content_replacement_state.clone(),
                 &abort_controller,
             );
             install_tool_progress_sink(&mut streaming_context, &event_tx);
@@ -1602,7 +1574,6 @@ where
                         &params,
                         messages_for_query.clone(),
                         Some(query_tracking.clone()),
-                        content_replacement_state.clone(),
                         &abort_controller,
                     );
                     install_tool_progress_sink(&mut streaming_context, &event_tx);
@@ -2587,7 +2558,6 @@ where
                 &params,
                 messages_for_query.clone(),
                 Some(query_tracking.clone()),
-                content_replacement_state.clone(),
                 &abort_controller,
             );
             // CC `yield* handleStopHooks(…)` (query.ts:1267-1276): the
@@ -2697,7 +2667,6 @@ where
                     &params,
                     messages_for_query.clone(),
                     Some(query_tracking.clone()),
-                    content_replacement_state.clone(),
                     &abort_controller,
                 )
             });
@@ -3789,14 +3758,13 @@ fn loop_local_tool_use_context(
     params: &QueryParams,
     messages: Vec<Message>,
     query_tracking: Option<crate::tool::QueryChainTracking>,
-    content_replacement_state: Option<crate::utils::tool_result_storage::ContentReplacementState>,
     abort_controller: &crate::tool::AbortController,
 ) -> crate::tool::ToolUseContext {
-    // Clone the seeded ToolUseContext (CC QueryParams.toolUseContext), then
-    // overlay the loop-local content-replacement state so mid-turn mutations
-    // stay visible without rebuilding from flat shims. Options already live
-    // on the seed (Batch 3d/3e).
-    let mut context = params.tool_use_context(messages, query_tracking, content_replacement_state);
+    // Clone the seeded ToolUseContext (CC QueryParams.toolUseContext): its
+    // shared objects (the read cache, the content-replacement state) stay the
+    // seed's, so mid-turn changes stay visible. Options already live on the
+    // seed (Batch 3d/3e).
+    let mut context = params.tool_use_context(messages, query_tracking);
     // CC carries ONE `toolUseContext.abortController` through the whole query
     // (model, tools, compact, stop hooks), and that is what every
     // `signal.aborted` check reads. The Rust seed controller is the caller's:
@@ -3818,14 +3786,12 @@ fn query_tool_use_context(
         String,
         Vec<crate::services::mcp::types::ServerResource>,
     >,
-    content_replacement_state: Option<crate::utils::tool_result_storage::ContentReplacementState>,
 ) -> crate::tool::ToolUseContext {
     // Legacy/test builder. Production prefers seeded `QueryParams::tool_use_context`.
     let mut context = crate::tool::ToolUseContext::with_permission_context(permission_context)
         .with_non_interactive_session(crate::bootstrap::state::get_is_non_interactive_session())
         .with_main_loop_model(crate::utils::model::model::get_main_loop_model())
         .with_query_tracking(query_tracking)
-        .with_content_replacement_state(content_replacement_state)
         .with_messages(messages);
     context.mcp_clients = mcp_clients.to_vec();
     context.mcp_resources = mcp_resources.clone();
@@ -4335,7 +4301,6 @@ async fn schedule_post_sampling_hooks(
         query_tracking,
         mcp_clients,
         mcp_resources,
-        None,
     );
     let user_context = user_context.clone();
     let system_context = system_context.clone();
@@ -5728,7 +5693,6 @@ mod tests {
             None,
             &[],
             &std::collections::BTreeMap::new(),
-            None,
         );
 
         assert_eq!(context.agent_id.as_deref(), Some("reviewer@alpha"));
@@ -5771,7 +5735,9 @@ mod tests {
             crate::tool::ToolUseContext::with_permission_context(ToolPermissionContext::default())
                 .with_app_store(store);
         seed.agent_id = Some("agent-1".into());
-        let replacement = crate::utils::tool_result_storage::ContentReplacementState::new();
+        let replacement = crate::utils::tool_result_storage::SharedContentReplacementState::new(
+            crate::utils::tool_result_storage::ContentReplacementState::new(),
+        );
         let params = QueryParams {
             turn_id: "t1".into(),
             input: "hi".into(),
@@ -5786,9 +5752,12 @@ mod tests {
             max_turns: None,
             tool_use_context: seed.with_content_replacement_state(Some(replacement.clone())),
         };
-        assert_eq!(
-            params.tool_use_context.content_replacement_state,
-            Some(replacement)
+        assert!(
+            params
+                .tool_use_context
+                .content_replacement_state
+                .as_ref()
+                .is_some_and(|state| state.same_identity(&replacement))
         );
         assert_eq!(params.tool_use_context.agent_id.as_deref(), Some("agent-1"));
         assert!(params.tool_use_context.app_store.attached);
@@ -7552,6 +7521,11 @@ mod tests {
             }
         }
 
+        // The holder's object (CC `REPL.tsx:2039-2044`, `inProcessRunner.ts:1043`):
+        // the budget records its decisions in it in place (`query.ts:379-381`).
+        let holder = crate::utils::tool_result_storage::SharedContentReplacementState::new(
+            crate::utils::tool_result_storage::ContentReplacementState::new(),
+        );
         let params = QueryParams {
             turn_id: "turn-budget".to_string(),
             input: String::new(),
@@ -7584,9 +7558,7 @@ mod tests {
             task_budget: None,
             max_turns: None,
             tool_use_context: crate::tool::ToolUseContext::default()
-                .with_content_replacement_state(Some(
-                    crate::utils::tool_result_storage::ContentReplacementState::new(),
-                )),
+                .with_content_replacement_state(Some(holder.clone())),
         };
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -7618,6 +7590,10 @@ mod tests {
                                 == crate::utils::tool_result_storage::TOOL_RESULT_CLEARED_MESSAGE
                 ))
         )));
+        // Nothing carried back: the holder's own object has the decisions.
+        let recorded = holder.snapshot();
+        assert!(recorded.seen_ids.contains("toolu_large"), "{recorded:?}");
+        assert!(recorded.replacements.contains_key("toolu_large"), "{recorded:?}");
     }
 
     #[test]
@@ -7698,8 +7674,11 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
-            tool_use_context: crate::tool::ToolUseContext::default()
-                .with_content_replacement_state(Some(replacement_state)),
+            tool_use_context: crate::tool::ToolUseContext::default().with_content_replacement_state(
+                Some(crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                    replacement_state,
+                )),
+            ),
         };
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (event_tx, _event_rx) = async_channel::unbounded();

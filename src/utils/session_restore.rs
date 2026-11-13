@@ -30,7 +30,6 @@ pub struct ResumeRestoreStores {
     /// Commit attribution payloads are ant-only upstream; keep the restored
     /// snapshots available without enabling git attribution side effects.
     pub attribution_snapshots: Vec<serde_json::Value>,
-    pub content_replacements: Vec<crate::utils::tool_result_storage::ContentReplacementRecord>,
     /// Always replaced on resume, including empty inputs, to avoid stale
     /// context-collapse state leaking from the previous session.
     pub context_collapse: RestoredContextCollapseState,
@@ -419,7 +418,6 @@ impl ProcessedResume {
                 result.project_path.as_deref(),
             ),
             attribution_snapshots: result.attribution_snapshots.clone(),
-            content_replacements: content_replacements.clone(),
             context_collapse: context_collapse_restore_state_from_log(
                 &result.context_collapse_commits,
                 result.context_collapse_snapshot.as_ref(),

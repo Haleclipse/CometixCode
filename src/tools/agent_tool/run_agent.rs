@@ -194,11 +194,13 @@ pub struct RunAgentInput<'a> {
     /// Maps to CC `AgentTool.tsx#runAsyncAgentLifecycle` progress tracker
     /// updates for background LocalAgentTask state.
     pub background_task_id: Option<&'a str>,
-    /// Maps to CC `runAgent.ts` `contentReplacementState`: callers can pass
-    /// a reconstructed or sustained state so query re-applies large tool-result
-    /// replacements byte-identically across resumed/subsequent agent turns.
+    /// Maps to CC `runAgent.ts` `contentReplacementState` (`:308`): a
+    /// reconstructed or sustained object the caller holds, which the agent's
+    /// query records its decisions into in place, so resumed and later turns
+    /// re-apply large tool-result replacements byte-identically. Without one
+    /// the agent gets a clone of the parent's (`forkedAgent.ts:399-402`).
     pub content_replacement_state:
-        Option<crate::utils::tool_result_storage::ContentReplacementState>,
+        Option<crate::utils::tool_result_storage::SharedContentReplacementState>,
     /// Maps to CC `AgentTool.tsx` `backgroundPromise` race against
     /// `agentIterator.next()`: foreground AgentTool callers pass the task's
     /// background signal so runAgent can stop the active query and hand control
@@ -221,8 +223,6 @@ pub struct BackgroundedAgentRun {
     pub agent_id: String,
     pub agent_type: String,
     pub messages: Vec<Message>,
-    pub content_replacement_state:
-        Option<crate::utils::tool_result_storage::ContentReplacementState>,
     pub elapsed_ms: u64,
 }
 
@@ -243,28 +243,14 @@ pub enum RunAgentOutcome {
 /// notification's `finalMessage`. Rust has no closure over the loop's locals,
 /// so the error itself carries what the agent accomplished.
 ///
-/// `content_replacement_state` rides along for the same reason, one caller
-/// further out. CC's `contentReplacementState` is ONE object the caller owns
-/// and `enforceToolResultBudget` mutates in place —
-/// `toolResultStorage.ts:759-762`: "@param state — MUTATED: seenIds and
-/// replacements are updated in place to record choices made this call. The
-/// caller holds a stable reference across turns; returning a new object would
-/// require error-prone ref updates after every query." So when
-/// `inProcessRunner.ts:1213-1219` breaks the turn on Escape, the runner's
-/// `let teammateReplacementState` (`:1043`, reassigned only by the compaction
-/// reset at `:1111-1113`) still points at the object the aborted turn wrote
-/// into: an aborted CC turn KEEPS its replacement decisions. This port has no
-/// shared mutable object — `query.rs:916-926` hands each new state out as a
-/// `QueryEvent::ContentReplacementStateUpdate` and `run_agent` rebinds a local
-/// — so the abort return is where that local has to be handed back, exactly as
-/// `CompletedAgentRun::content_replacement_state` and
-/// [`BackgroundedAgentRun::content_replacement_state`] already do on the two
-/// non-abort exits.
+/// The content-replacement decisions an aborted turn made are not carried
+/// here: the turn recorded them in place in its context's object
+/// (`toolResultStorage.ts:759-762`) — the caller's when it handed one in (a
+/// teammate's, a resumed agent's), otherwise a clone of the parent's that
+/// ends with the agent.
 #[derive(Debug)]
 pub struct AgentExecutionAborted {
     pub agent_messages: Vec<crate::types::message::Message>,
-    pub content_replacement_state:
-        Option<crate::utils::tool_result_storage::ContentReplacementState>,
 }
 
 impl std::fmt::Display for AgentExecutionAborted {
@@ -283,17 +269,6 @@ pub fn create_agent_id(label: Option<&str>) -> String {
         Some(label) => format!("a{label}-{suffix}"),
         None => format!("a{suffix}"),
     }
-}
-
-/// Maps to CC `runAgent.ts` `contentReplacementState` parameter and
-/// `createSubagentContext(...)` fallback to the parent's state when omitted.
-fn initial_agent_content_replacement_state(
-    input: &RunAgentInput<'_>,
-) -> Option<crate::utils::tool_result_storage::ContentReplacementState> {
-    input
-        .content_replacement_state
-        .clone()
-        .or_else(|| input.context.content_replacement_state.clone())
 }
 
 #[derive(Debug, Default)]
@@ -1006,8 +981,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         initialize_agent_mcp_servers(input.agent_definition, &input.context.mcp_clients).await;
     let resolved_tools = merge_agent_mcp_tools(resolved_tools, agent_mcp.tools.clone());
 
-    let mut agent_content_replacement_state = initial_agent_content_replacement_state(&input);
-
     // Maps to: CC `runAgent.ts:694,755`: one required parameter feeds both
     // the exact-tool child's options and its own query/retry source.
     let query_source = input.query_source.clone();
@@ -1081,7 +1054,9 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
             agent_id: Some(agent_id.clone()),
             agent_type: Some(input.agent_definition.agent_type.clone()),
             messages: Some(prompt_messages.clone()),
-            content_replacement_state: agent_content_replacement_state.clone(),
+            // CC `runAgent.ts:713`: the caller's object, or (absent) a clone
+            // of the parent's.
+            content_replacement_state: input.content_replacement_state.clone(),
             critical_system_reminder_experimental: input
                 .agent_definition
                 .critical_system_reminder_experimental
@@ -1100,7 +1075,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
             ..Default::default()
         },
     );
-    agent_tool_use_context.content_replacement_state = agent_content_replacement_state.clone();
     agent_tool_use_context.critical_system_reminder_experimental = input
         .agent_definition
         .critical_system_reminder_experimental
@@ -1166,7 +1140,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                     agent_id,
                     agent_type: input.agent_definition.agent_type.clone(),
                     messages: agent_messages,
-                    content_replacement_state: agent_content_replacement_state,
                     elapsed_ms: start.elapsed().as_millis() as u64,
                 }));
             }
@@ -1186,7 +1159,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                             agent_id,
                             agent_type: input.agent_definition.agent_type.clone(),
                             messages: agent_messages,
-                            content_replacement_state: agent_content_replacement_state,
                             elapsed_ms: start.elapsed().as_millis() as u64,
                         }));
                     }
@@ -1209,15 +1181,7 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
             agent_mcp.cleanup.run();
             release_agent_registrations(&agent_id, input.context);
             crate::tasks::local_shell_task::kill_shell_tasks::kill_shell_tasks_for_agent(&agent_id);
-            return Err(anyhow::Error::new(AgentExecutionAborted {
-                agent_messages,
-                // CC's break leaves the caller holding the same mutated object
-                // (`toolResultStorage.ts:759-762`), so the decisions this turn
-                // made survive it. Here the local is the only copy — hand it
-                // back or the caller silently reverts to its pre-turn state and
-                // re-decides holistically next turn (cache miss).
-                content_replacement_state: agent_content_replacement_state,
-            }));
+            return Err(anyhow::Error::new(AgentExecutionAborted { agent_messages }));
         }
 
         // The transcript half of the loop, over a borrow, before the arms below
@@ -1307,9 +1271,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                     input.on_progress,
                 );
             }
-            crate::query::QueryEvent::ContentReplacementStateUpdate(state) => {
-                agent_content_replacement_state = Some(state);
-            }
             crate::query::QueryEvent::Terminal(terminal) => {
                 terminal_reason = Some(terminal.reason);
                 break;
@@ -1344,7 +1305,7 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     // not outlive that subagent.
     crate::tasks::local_shell_task::kill_shell_tasks::kill_shell_tasks_for_agent(&agent_id);
 
-    let mut completed = finalize_agent_tool_result_from_messages(
+    let completed = finalize_agent_tool_result_from_messages(
         &agent_messages,
         &agent_id,
         &input.agent_definition.agent_type,
@@ -1359,7 +1320,6 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                 .unwrap_or_default()
         )
     })?;
-    completed.content_replacement_state = agent_content_replacement_state;
     Ok(RunAgentOutcome::Completed(completed))
 }
 
@@ -2119,64 +2079,6 @@ mod tests {
         let labeled = create_agent_id(Some("compact"));
         assert!(labeled.starts_with("acompact-"));
         assert_eq!(labeled.len(), "acompact-".len() + 16);
-    }
-
-    #[test]
-    fn content_replacement_state_explicit_override_precedes_parent_context_like_official() {
-        let agent = AgentDefinition::new(
-            "custom",
-            "Use custom",
-            AgentDefinitionSource::ProjectSettings,
-        );
-        let mut parent_state = crate::utils::tool_result_storage::ContentReplacementState::new();
-        parent_state.seen_ids.insert("parent-toolu".to_string());
-        let mut explicit_state = crate::utils::tool_result_storage::ContentReplacementState::new();
-        explicit_state.seen_ids.insert("explicit-toolu".to_string());
-        let context = ToolUseContext {
-            tools: vec![tool("Bash")],
-            content_replacement_state: Some(parent_state.clone()),
-            ..ToolUseContext::default()
-        };
-        let input = RunAgentInput {
-            agent_definition: &agent,
-            prompt: "inspect",
-            description: None,
-            model_override: None,
-            context: &context,
-            query_source: QuerySource::AgentCustom,
-            is_async: false,
-            can_show_permission_prompts: None,
-            available_tools: None,
-            fork_context_messages: None,
-            preserve_tool_use_results: false,
-            transcript_subdir: None,
-            r#override: RunAgentOverride::default(),
-            use_exact_tools: false,
-            allowed_tools: None,
-            worktree_path: None,
-            cwd_registration: None,
-            parent_tool_use_id: None,
-            on_progress: None,
-            background_task_id: None,
-            content_replacement_state: Some(explicit_state.clone()),
-            background_signal: None,
-            on_message: None,
-            prompt_messages: None,
-        };
-
-        assert_eq!(
-            initial_agent_content_replacement_state(&input),
-            Some(explicit_state)
-        );
-
-        let input = RunAgentInput {
-            content_replacement_state: None,
-            ..input
-        };
-        assert_eq!(
-            initial_agent_content_replacement_state(&input),
-            Some(parent_state)
-        );
     }
 
     #[test]

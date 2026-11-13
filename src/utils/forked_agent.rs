@@ -43,7 +43,7 @@ pub struct SubagentContextOverrides {
     pub require_can_use_tool: Option<bool>,
     /// Maps to: CC `contentReplacementState` override.
     pub content_replacement_state:
-        Option<crate::utils::tool_result_storage::ContentReplacementState>,
+        Option<crate::utils::tool_result_storage::SharedContentReplacementState>,
     /// Maps to: CC `criticalSystemReminder_EXPERIMENTAL`.
     pub critical_system_reminder_experimental: Option<String>,
     /// L1 test/headless override for the getAppState prompt-avoidance projection.
@@ -195,8 +195,14 @@ pub fn create_subagent_context(
     );
     child.agent_type = agent_type;
     child.require_can_use_tool = require_can_use_tool.unwrap_or(false);
-    child.content_replacement_state =
-        content_replacement_state.or_else(|| parent.content_replacement_state.clone());
+    // CC `forkedAgent.ts:399-402`: the override, or a clone of the parent's
+    // object; a child never writes into the parent's.
+    child.content_replacement_state = content_replacement_state.or_else(|| {
+        parent
+            .content_replacement_state
+            .as_ref()
+            .map(crate::utils::tool_result_storage::SharedContentReplacementState::cloned_contents)
+    });
     // CC assigns this directly from the override; omission clears an inherited
     // reminder rather than leaking it into unrelated forks.
     child.critical_system_reminder_experimental = critical_system_reminder_experimental;
@@ -973,31 +979,42 @@ mod tests {
         assert!(override_cache.is_empty());
     }
 
+    /// CC `forkedAgent.ts:399-402`: the override is used as given; without
+    /// one the child gets a clone of the parent's object, and what it records
+    /// stays out of the parent's.
     #[test]
     fn content_replacement_override_and_clone_defaults() {
+        use crate::utils::tool_result_storage::{
+            ContentReplacementState, SharedContentReplacementState,
+        };
         let mut parent = ToolUseContext::with_permission_context(ToolPermissionContext::default());
-        let mut parent_state = crate::utils::tool_result_storage::ContentReplacementState::new();
+        let mut parent_state = ContentReplacementState::new();
         parent_state.seen_ids.insert("parent-id".into());
-        parent.content_replacement_state = Some(parent_state);
+        let parent_handle = SharedContentReplacementState::new(parent_state);
+        parent.content_replacement_state = Some(parent_handle.clone());
 
         let cloned = create_subagent_context(&parent, SubagentContextOverrides::default());
-        assert_eq!(
-            cloned
-                .content_replacement_state
-                .as_ref()
-                .map(|s| s.seen_ids.contains("parent-id")),
-            Some(true)
-        );
+        let child_handle = cloned.content_replacement_state.clone().unwrap();
+        assert!(child_handle.snapshot().seen_ids.contains("parent-id"));
+        assert!(!child_handle.same_identity(&parent_handle));
+        child_handle.with_state(|state| state.seen_ids.insert("child-id".into()));
+        assert!(!parent_handle.snapshot().seen_ids.contains("child-id"));
 
-        let override_state = crate::utils::tool_result_storage::ContentReplacementState::new();
+        let override_handle = SharedContentReplacementState::new(ContentReplacementState::new());
         let overridden = create_subagent_context(
             &parent,
             SubagentContextOverrides {
-                content_replacement_state: Some(override_state.clone()),
+                content_replacement_state: Some(override_handle.clone()),
                 ..Default::default()
             },
         );
-        assert_eq!(overridden.content_replacement_state, Some(override_state));
+        assert!(
+            overridden
+                .content_replacement_state
+                .as_ref()
+                .unwrap()
+                .same_identity(&override_handle)
+        );
     }
 
     #[test]

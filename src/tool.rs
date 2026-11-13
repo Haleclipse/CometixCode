@@ -1421,11 +1421,11 @@ pub struct ToolUseContext {
     /// L1 (`FileReadTool fallible source-position state carrier`): ordinary
     /// context clones preserve this independent shallow-shared cache identity.
     pub read_file_state: SharedFileStateCache,
-    /// Maps to CC `ToolUseContext.contentReplacementState`, used by subagent
-    /// context creation to inherit or reset stable tool-result replacement
-    /// decisions for prompt-cache-safe repeated context construction.
+    /// Maps to CC `ToolUseContext.contentReplacementState` (`Tool.ts:292`): the
+    /// holder's object, which the query loop's tool-result budget updates in
+    /// place. Subagent context creation clones it or takes an override.
     pub content_replacement_state:
-        Option<crate::utils::tool_result_storage::ContentReplacementState>,
+        Option<crate::utils::tool_result_storage::SharedContentReplacementState>,
     /// Parent's rendered system prompt bytes, frozen at turn start.
     /// Used by fork subagents to share the parent's prompt cache — re-calling
     /// getSystemPrompt() at fork-spawn time can diverge (GrowthBook cold→warm)
@@ -1788,7 +1788,7 @@ impl ToolUseContext {
     pub fn with_content_replacement_state(
         mut self,
         content_replacement_state: Option<
-            crate::utils::tool_result_storage::ContentReplacementState,
+            crate::utils::tool_result_storage::SharedContentReplacementState,
         >,
     ) -> Self {
         self.content_replacement_state = content_replacement_state;
