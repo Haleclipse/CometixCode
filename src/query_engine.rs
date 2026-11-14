@@ -178,13 +178,13 @@ pub(crate) struct QueryEngine {
     /// (`QueryEngine.ts:202`). Submits push into it in place, so a submit
     /// that fails part-way keeps what it had added, as CC's array does.
     mutable_messages: Vec<Message>,
-    /// The tool-use context the next submit continues from, for the
-    /// read-file state CC print keeps across asks (`print.ts:2168-2180`). It
-    /// also carries what CC's per-ask engine starts empty
-    /// (`loadedNestedMemoryPaths`, `QueryEngine.ts:198`, a new engine per
-    /// `ask` at `:1249`) — a deviation registered in the QE census. Its
-    /// `messages` is not kept; each submit sets it from `mutable_messages`.
-    context: Option<crate::tool::ToolUseContext>,
+    /// The read-file cache print keeps across asks (`print.ts:1151`,
+    /// `:2168-2180`) and each ask's engine holds (`QueryEngine.ts:191`,
+    /// `:205`): every ask's context is handed this object, which its tools and
+    /// compaction change in place. Everything else an ask's context holds is
+    /// built afresh for it (`QueryEngine.ts:335-395`, `:504-526`), as CC's new
+    /// engine per ask does (`:1249`).
+    read_file_state: crate::tool::SharedFileStateCache,
     /// What `loadConversationForResume` restored besides the messages,
     /// applied by the first submit.
     resume: Option<crate::utils::session_restore::ProcessedResume>,
@@ -192,6 +192,9 @@ pub(crate) struct QueryEngine {
     can_use_tool: crate::tool::CanUseToolCallback,
     handle_elicitation: crate::tool::HandleElicitationCallback,
     session_start_completed: bool,
+    /// The context the last ask built, for tests to read what it held.
+    #[cfg(test)]
+    ask_context: Option<crate::tool::ToolUseContext>,
     control: QueryEngineControl,
     /// The dynamic-skills generation the command table reflects, for CC
     /// print's skill change subscription (`print.ts:1823-1829`); `None` when
@@ -219,12 +222,21 @@ impl QueryEngine {
             init_schema: None,
             app_store: None,
             mutable_messages,
-            context: None,
+            // CC `print.ts:1147-1155`: seeded from what the loaded transcript
+            // read, before any ask.
+            read_file_state: crate::tool::SharedFileStateCache::from_entries(
+                resume
+                    .as_ref()
+                    .map(|processed| processed.resume_restore_stores.read_file_state.clone())
+                    .unwrap_or_default(),
+            ),
             resume,
             output_sink: config.output_sink,
             can_use_tool: config.can_use_tool,
             handle_elicitation: config.handle_elicitation,
             session_start_completed: false,
+            #[cfg(test)]
+            ask_context: None,
             control: QueryEngineControl { state },
             commands_generation: (!crate::utils::env_utils::is_bare_mode())
                 .then(crate::skills::load_skills_dir::dynamic_skills_generation),
@@ -257,10 +269,9 @@ impl QueryEngine {
         self.refresh_commands_on_skill_change().await;
         let tool_schema = self.tool_schema().cloned();
         let engine_schema = self.schema().cloned();
-        // The history is pushed into `mutable_messages` in place; the context
-        // and the resume state leave their slots only where `run_query`
-        // consumes them, and every path that ends early puts the context
-        // back, so no failed submit drops either.
+        // The history is pushed into `mutable_messages` in place, and the
+        // resume state leaves its slot only where `run_query` consumes it, so
+        // no failed submit drops either.
         let result = run_query(QueryRunInput {
             config: &self.config,
             prompt,
@@ -269,10 +280,12 @@ impl QueryEngine {
             engine_schema,
             app_store: &mut self.app_store,
             messages: &mut self.mutable_messages,
-            context: &mut self.context,
+            read_file_state: &self.read_file_state,
             resume: &mut self.resume,
             replay_input,
             run_session_start_hooks: !self.session_start_completed,
+            #[cfg(test)]
+            ask_context: &mut self.ask_context,
             overrides: &self.overrides,
             active_abort: Some(&self.control.state),
             output_sink: self.output_sink.as_ref(),
@@ -284,13 +297,9 @@ impl QueryEngine {
         // CC `ask`'s finally (`QueryEngine.ts:1290-1294`) hands the engine's
         // read-file state to print's `setReadFileCache` (`print.ts:2172-2180`),
         // which applies each pending seed that is newer and clears them, even
-        // when the ask threw. With no context yet (a first submit that
-        // failed before building one) the seeds stay for the next submit,
-        // which applies them on the way in.
-        if let Some(context) = &self.context {
-            for seed in self.overrides.read_state_seeds.drain(..) {
-                apply_read_state_seed(&context.read_file_state, seed);
-            }
+        // when the ask threw.
+        for seed in self.overrides.read_state_seeds.drain(..) {
+            apply_read_state_seed(&self.read_file_state, seed);
         }
         self.control.reset_after_query();
         result
@@ -332,6 +341,8 @@ impl QueryEngine {
 
     /// Maps to CC `QueryEngine.ts:1162-1164` `QueryEngine.getMessages()`;
     /// print reads the same array as its `mutableMessages`.
+    // CC public API (QueryEngine.ts:1158-1172); CC has no internal caller either.
+    #[allow(dead_code)]
     pub(crate) fn get_messages(&self) -> &[Message] {
         &self.mutable_messages
     }
@@ -340,19 +351,13 @@ impl QueryEngine {
         self.mutable_messages.push(message);
     }
 
-    pub(crate) fn context(&self) -> Option<&crate::tool::ToolUseContext> {
-        self.context.as_ref()
-    }
-
     /// Maps to CC `QueryEngine.ts:1166-1168` `QueryEngine.getReadFileState()`.
     // CC public API (QueryEngine.ts:1158-1172); CC has no internal caller either.
     #[allow(dead_code)]
     pub(crate) fn get_read_file_state(
         &self,
     ) -> Vec<crate::utils::query_helpers::ReadFileStateEntry> {
-        self.context()
-            .map(|context| context.read_file_state.snapshot())
-            .unwrap_or_default()
+        self.read_file_state.snapshot()
     }
 
     /// Maps to CC `QueryEngine.ts:1170-1172` `QueryEngine.getSessionId()`.
@@ -539,6 +544,57 @@ impl QueryEngine {
             }
             outcome
         })
+    }
+
+    /// The store print's control handlers read and write through
+    /// `getAppState`/`setAppState`; `None` before anything has made it.
+    pub(crate) fn app_store(&self) -> Option<&crate::state::store::AppStore> {
+        self.app_store.as_ref()
+    }
+
+    /// Maps to: CC print's `get_context_usage` handler (`print.ts:2961-2975`),
+    /// which builds its options at request time — `mainLoopModel:
+    /// getMainLoopModel()`, `tools: buildAllTools(appState)`,
+    /// `agentDefinitions: appState.agentDefinitions`, `customSystemPrompt`,
+    /// `appendSystemPrompt` — and hands `collectContextData` those with
+    /// `messages: mutableMessages` and `getAppState`. Here they ride a
+    /// tool-use context, which print turns into the collector's request.
+    pub(crate) async fn context_usage_context(
+        &mut self,
+    ) -> Result<crate::tool::ToolUseContext, String> {
+        let store = ensure_engine_app_store(
+            &mut self.app_store,
+            &self.config,
+            self.resume.as_ref(),
+            self.overrides.mcp_state.as_ref(),
+        )
+        .await?;
+        let app_state = store.get();
+        let permission = (*app_state.tool_permission_context).clone();
+        let tools = build_all_tools_off_executor(
+            self.tool_schema().cloned(),
+            self.schema.is_none() && self.init_schema.is_some(),
+            permission.clone(),
+            app_state.mcp.tools.clone(),
+        )
+        .await?;
+        let mut context = tokio::task::spawn_blocking(move || {
+            crate::tool::ToolUseContext::with_permission_context(permission)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        context.app_store = crate::tool::AppStoreRef::new(store);
+        context.tools = tools;
+        // `getMainLoopModel()` (`print.ts:2967`), which filters a model the
+        // availableModels allowlist does not hold (`model.ts:72-75`).
+        context.main_loop_model = Some(crate::utils::model::model::get_main_loop_model());
+        context.agent_definitions = app_state.agent_definitions.clone();
+        let (custom_system_prompt, append_system_prompt) =
+            resolve_system_prompt_overrides(&self.config, &self.overrides);
+        context.custom_system_prompt = custom_system_prompt;
+        context.append_system_prompt = append_system_prompt;
+        context.messages = self.mutable_messages.clone();
+        Ok(context)
     }
 
     pub(crate) fn seed_read_state(
@@ -820,10 +876,12 @@ struct QueryRunInput<'a> {
     app_store: &'a mut Option<crate::state::store::AppStore>,
     /// CC `this.mutableMessages`.
     messages: &'a mut Vec<Message>,
-    context: &'a mut Option<crate::tool::ToolUseContext>,
+    read_file_state: &'a crate::tool::SharedFileStateCache,
     resume: &'a mut Option<crate::utils::session_restore::ProcessedResume>,
     replay_input: Option<QueryEngineReplayInput>,
     run_session_start_hooks: bool,
+    #[cfg(test)]
+    ask_context: &'a mut Option<crate::tool::ToolUseContext>,
     overrides: &'a QueryEngineOverrides,
     active_abort: Option<&'a SharedActiveQueryState>,
     output_sink: Option<&'a QueryEngineOutputSink>,
@@ -842,16 +900,22 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         engine_schema,
         app_store,
         messages,
-        context: context_slot,
+        read_file_state,
         resume: resume_slot,
         replay_input,
         run_session_start_hooks,
+        #[cfg(test)]
+        ask_context,
         overrides,
         active_abort,
         output_sink,
         can_use_tool,
         handle_elicitation,
     } = input;
+    #[cfg(test)]
+    {
+        *ask_context = None;
+    }
     // The prompt as the SDK sent it, before a SessionStart
     // `initialUserMessage` is put in front of it.
     let sent_prompt = prompt.clone();
@@ -932,98 +996,24 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         resolve_system_prompt_overrides(config, overrides);
     let initial_main_loop_model = initial_main_loop_model(overrides);
     let structured_required = engine_schema.is_some();
-    // The Rust engine derives from `CliConfig` what CC threads through three
-    // layers, so the two upstream owners are called here rather than copied:
-    //   main.tsx:2755-2785  -> `crate::main::build_headless_tools` (the `tools`
-    //                          argument, incl. the argv `--json-schema` tool)
-    //   print.ts:1474-1500  -> `crate::cli::print::build_all_tools`
-    //                          (`assembleToolPool` + `mergeAndFilterTools`,
-    //                          plus the init-control schema tool)
-    // Both re-enter the eager tool registry, hence `spawn_blocking` (see
-    // `build_all_tools_off_executor`). `tool_schema` reaches exactly one of
-    // them: argv → main.tsx (sorted into the built-ins), init → print.ts
-    // (appended after the sort).
-    let (argv_json_schema, init_json_schema) = if tool_schema_from_init {
-        (None, tool_schema)
-    } else {
-        (tool_schema, None)
-    };
-    let tool_permission = permission.clone();
-    let launch_tools = tokio::task::spawn_blocking(move || {
-        crate::main::build_headless_tools(&tool_permission, argv_json_schema.as_ref())
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    // CC main.tsx:2781-2801 / print.ts:1494-1497: an invalid schema means the
-    // tool is silently absent — creation failure never fails the query itself.
-    let init_schema_tool = init_json_schema.and_then(|schema| {
-        crate::tools::synthetic_output_tool::create_synthetic_output_tool(schema).ok()
-    });
     context.tools = build_all_tools_off_executor(
-        launch_tools.clone(),
+        tool_schema,
+        tool_schema_from_init,
         permission.clone(),
         initial_state.mcp.tools.clone(),
-        init_schema_tool.clone(),
     )
     .await?;
-    // A resumed conversation, as `loadInitialMessages` loaded it.
-    let resumed = resume_slot.is_some();
-    // CC `print.ts:1147-1155`: the read cache starts from what the loaded
-    // transcript read.
-    if let Some(processed) = resume_slot.take() {
-        context.read_file_state = crate::tool::SharedFileStateCache::from_entries(
-            processed.resume_restore_stores.read_file_state.clone(),
-        );
-    }
-    // From here on the context this submit runs on is the one the engine
-    // keeps: every early return puts it back into `context_slot`.
-    if let Some(mut carried) = context_slot.take() {
-        // QueryEngine reuses its session cache but each submit constructs new
-        // optional trigger Sets, matching QueryEngine.ts's processUserInput
-        // context literals rather than retaining a prior submit's Set identity.
-        carried.nested_memory_attachment_triggers = carried
-            .nested_memory_attachment_triggers
-            .as_ref()
-            .map(|_| crate::tool::SharedOrderedTriggerSet::fresh());
-        carried.dynamic_skill_dir_triggers = carried
-            .dynamic_skill_dir_triggers
-            .as_ref()
-            .map(|_| crate::tool::SharedOrderedTriggerSet::fresh());
-        carried.structured_output = None;
-        // CC `QueryEngine.ts:335-395` hands every ask the engine's own
-        // `getAppState`. The previous ask's context may hold a wrapped one: a
-        // skill's `contextModifier` (`SkillTool.ts:779-799`) lasts for the
-        // query that ran it, not for the session.
-        carried.app_store = context.app_store.clone();
-        // CC `print.ts:2004` calls `buildAllTools(appState)` on EVERY `ask()`,
-        // so a carried-over context gets the pool rebuilt from the current
-        // launch tools / permission context / MCP set rather than patched.
-        // `appState` is the one read the ask started from (`print.ts:1988`).
-        // (`cli/print.ts:1474-1486` `assembleToolPool(appState
-        // .toolPermissionContext, appState.mcp.tools)`: a late-connecting or
-        // dynamic server's tools are deny-filtered and re-sorted with the
-        // rest.)
-        match build_all_tools_off_executor(
-            launch_tools.clone(),
-            permission.clone(),
-            initial_state.mcp.tools.clone(),
-            init_schema_tool.clone(),
-        )
-        .await
-        {
-            Ok(tools) => carried.tools = tools,
-            Err(error) => {
-                *context_slot = Some(carried);
-                return Err(error);
-            }
-        }
-        context = carried;
-    }
+    // A resumed conversation, as `loadInitialMessages` loaded it; the first
+    // ask consumes it (its app state is applied above, its reads seeded the
+    // engine's cache).
+    let resumed = resume_slot.take().is_some();
+    // CC `QueryEngine.ts:369`, `:517`: the engine's own cache. The trigger
+    // Sets and the loaded nested memory paths are this ask's, fresh
+    // (`:370-372`, `:518-520`), as a new engine per ask has them (`:198`).
+    context.read_file_state = read_file_state.clone();
     // CC print builds `processUserInputContext` afresh on every ask
     // (QueryEngine.ts:335-395, print.ts:2155-2185) from the current app state
-    // and options; only the engine-held caches carry over. A carried context
-    // still holds the previous ask's values, so every per-ask option is set
-    // here, whichever context this ask runs on.
+    // and options; only the engine-held cache carries over.
     context.commands = commands;
     // CC `QueryEngine.ts:356-357`, `:504-505`: `mcpClients` (print's
     // `allMcpClients`, `print.ts:1989-1993`, `:2158`) and `mcpResources: {}`.
@@ -1082,15 +1072,14 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         }
     });
     context.main_loop_model = Some(initial_main_loop_model.clone());
-    // On every submit, after a carried context replaced the fresh one.
     context.thinking_config = Some(initial_thinking_config(
         &overrides.thinking,
         &settings.settings,
         config,
     ));
     // CC `getReadFileCache` (`print.ts:2168-2171`): the pending seeds merge
-    // into the cache this ask starts from; the engine clears them once they
-    // are in the context it keeps (`QueryEngine::submit_message`).
+    // into the cache this ask starts from; `QueryEngine::submit_message`
+    // applies them again and clears them when the ask ends.
     for seed in &overrides.read_state_seeds {
         apply_read_state_seed(&context.read_file_state, seed.clone());
     }
@@ -1114,9 +1103,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         {
             prompt = format!("{initial_user_message}\n{prompt}");
         }
-    }
-    if context.abort_controller.is_aborted() {
-        context.abort_controller = crate::tool::AbortController::default();
     }
     // Maps to CC `QueryEngine.ts:288-300` `await fetchSystemPromptParts({
     // tools, mainLoopModel: initialMainLoopModel, additionalWorkingDirectories:
@@ -1160,11 +1146,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     .and_then(|parts| parts);
     let (system_prompt, mut user_context, system_context) = match prompt_parts {
         Ok(parts) => parts,
-        Err(error) => {
-            context.messages = Vec::new();
-            *context_slot = Some(context);
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     };
     // Maps to: CC `QueryEngine.ts:301-307`: coordinator context is an
     // entrypoint-owned addition to fetchSystemPromptParts' base user context.
@@ -1182,10 +1164,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         ),
     );
     let command_permission_store = context.app_store.store.clone();
-    // What the engine keeps if this submit ends without a query. Cloned
-    // before the history goes in: the kept context does not hold it.
-    context.messages = Vec::new();
+    // The context a submit that ends without a query reports its init from.
     let context_before_input = context.clone();
+    #[cfg(test)]
+    {
+        *ask_context = Some(context.clone());
+    }
     // CC `processUserInput({ context: { ...processUserInputContext,
     // messages: this.mutableMessages } })` (`QueryEngine.ts:416-428`).
     context.messages = messages.clone();
@@ -1255,7 +1239,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         {
             Ok(Some(submitted)) => submitted,
             failed => {
-                *context_slot = Some(context_before_input);
                 return Err(match failed {
                     Err(error) => error.to_string(),
                     _ => "Unable to initialize input processing runtime".to_string(),
@@ -1294,8 +1277,8 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             }
             match run_compact_command(compact_context, custom_instructions).await {
                 Ok(command_result) => {
-                    // `compactConversation` cleared the nested memory paths
-                    // the kept context shares (`compact.ts:522`).
+                    // `compactConversation` cleared and refilled the engine's
+                    // read cache in place (`compact.ts:518-522`).
                     Some(process_slash_command::compact_command_messages(
                         command_result,
                         synthetic_caveat_message,
@@ -1360,16 +1343,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 Err(error) => Err(error),
             }
         };
-        if let Err(error) = recorded {
-            *context_slot = Some(match submitted.query_params {
-                Some(mut base) => {
-                    base.tool_use_context.messages = Vec::new();
-                    base.tool_use_context
-                }
-                None => context_before_input,
-            });
-            return Err(error);
-        }
+        recorded?;
     }
     // Maps to CC `QueryEngine.ts:476-486`: every processed headless turn
     // replaces the command-scoped allow bucket, including the empty reset on a
@@ -1408,8 +1382,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // `:529-538`: skills and cache-only plugins, loaded side by side, so
     // headless startup does not block on the network. Command loading awaits
     // the plugin readers on this executor (A4), hence `spawn_blocking`; a
-    // rejected plugin load fails the ask as `Promise.all` does, the context
-    // kept for the next one like the transcript failure above.
+    // rejected plugin load fails the ask as `Promise.all` does.
     let init_skills_and_plugins = if output_sink.is_some() {
         let cwd = crate::utils::cwd::get_cwd();
         let (skills, plugins) = tokio::join!(
@@ -1432,16 +1405,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             .map_err(|error| error.to_string());
         match loaded {
             Ok(loaded) => Some(loaded),
-            Err(error) => {
-                *context_slot = Some(match submitted.query_params {
-                    Some(mut base) => {
-                        base.tool_use_context.messages = Vec::new();
-                        base.tool_use_context
-                    }
-                    None => context_before_input,
-                });
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         }
     } else {
         None
@@ -1465,11 +1429,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         }
     };
     let Some(mut base) = submitted.query_params else {
-        // The kept context takes the ask's model, as the query path does
-        // below.
-        let mut context = context_before_input;
-        context.main_loop_model = Some(main_loop_model.clone());
-        emit_init(&context);
+        emit_init(&context_before_input);
         if let Some(active_abort) = active_abort {
             let mut state = active_abort
                 .lock()
@@ -1491,7 +1451,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // `:608-616`: the history stays with the engine and is recorded — a
         // resumed seed and this session's startup hook rows included — so
         // later asks still build on it. Awaited even under `--bare`.
-        *context_slot = Some(context);
         record_transcript(messages.iter())?;
         flush_if_eager().await?;
         // `:618-638`.
@@ -1563,7 +1522,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         Vec::new()
     };
     let mut acknowledged = replay_acks.is_empty();
-    let mut context = base.tool_use_context;
+    let context = base.tool_use_context;
     // Maps to CC `QueryEngine.ts:641-654`: every selectable user message from
     // the input is snapshotted under its own id. SDK checkpointing is opt-in
     // through `file_history_enabled()` and only runs for persisted sessions.
@@ -1675,11 +1634,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         .await
         {
             Ok(handle) => handle,
-            Err(error) => {
-                context.messages = Vec::new();
-                *context_slot = Some(context);
-                return Err(error.to_string());
-            }
+            Err(error) => return Err(error.to_string()),
         };
 
         while let Ok(event) = handle.events.recv().await {
@@ -2050,11 +2005,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         break;
     }
 
-    context.messages = Vec::new();
-    if context.abort_controller.is_aborted() {
-        context.abort_controller = crate::tool::AbortController::default();
-    }
-    *context_slot = Some(context);
     if let Some(active_abort) = active_abort {
         let mut state = active_abort
             .lock()
@@ -2261,22 +2211,47 @@ fn initial_main_loop_model(overrides: &QueryEngineOverrides) -> String {
         .unwrap_or_else(crate::utils::model::model::get_main_loop_model)
 }
 
-/// `cli/print.rs#build_all_tools` (CC `print.ts:1474-1500`) off the
-/// single-thread process executor.
+/// An ask's tool pool — the launch tools and `cli/print.rs#build_all_tools`
+/// (CC `print.ts:1474-1500`) — built off the single-thread process executor,
+/// for each ask and for `get_context_usage`.
 ///
-/// Executor adapter only — no CC logic lives here. `assemble_tool_pool`
-/// re-enters `get_tools`, which renders the eager tool registry (Agent's
-/// schema goes through `block_on_from_sync`); on the current-thread runtime
-/// the headless entrypoint runs on, doing that inline deadlocks the first
-/// query — the same reason the `build_headless_tools` call in [`run_query`]
-/// is `spawn_blocking` (pinned by
+/// Both halves re-enter `get_tools`, which renders the eager tool registry
+/// (Agent's schema goes through `block_on_from_sync`); on the current-thread
+/// runtime the headless entrypoint runs on, doing that inline deadlocks the
+/// first query, hence `spawn_blocking` for each (pinned by
 /// `first_local_query_without_sdk_initialize_keeps_process_executor_live`).
+///
+/// The Rust engine derives from `CliConfig` what CC threads through three
+/// layers, so the two upstream owners are called here rather than copied:
+///   main.tsx:2755-2785  -> `crate::main::build_headless_tools` (the `tools`
+///                          argument, incl. the argv `--json-schema` tool)
+///   print.ts:1474-1500  -> `crate::cli::print::build_all_tools`
+///                          (`assembleToolPool` + `mergeAndFilterTools`,
+///                          plus the init-control schema tool)
+/// `tool_schema` reaches exactly one of them: argv → main.tsx (sorted into the
+/// built-ins), init → print.ts (appended after the sort).
 async fn build_all_tools_off_executor(
-    launch_tools: Vec<crate::types::tools::Tool>,
+    tool_schema: Option<serde_json::Value>,
+    tool_schema_from_init: bool,
     permission_context: crate::tool::ToolPermissionContext,
     mcp_tools: Vec<crate::types::tools::Tool>,
-    init_schema_tool: Option<crate::types::tools::Tool>,
 ) -> Result<Vec<crate::types::tools::Tool>, String> {
+    let (argv_json_schema, init_json_schema) = if tool_schema_from_init {
+        (None, tool_schema)
+    } else {
+        (tool_schema, None)
+    };
+    let tool_permission = permission_context.clone();
+    let launch_tools = tokio::task::spawn_blocking(move || {
+        crate::main::build_headless_tools(&tool_permission, argv_json_schema.as_ref())
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    // CC main.tsx:2781-2801 / print.ts:1494-1497: an invalid schema means the
+    // tool is silently absent — creation failure never fails the query itself.
+    let init_schema_tool = init_json_schema.and_then(|schema| {
+        crate::tools::synthetic_output_tool::create_synthetic_output_tool(schema).ok()
+    });
     tokio::task::spawn_blocking(move || {
         crate::cli::print::build_all_tools(
             &launch_tools,
@@ -3673,7 +3648,6 @@ mod tests {
         );
         initial.set_tool_permission_context(permission);
         let store = crate::state::store::AppStore::new(initial, None);
-        let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
         let mut engine = QueryEngine::new(QueryEngineConfig {
             cli_config: CliConfig::default(),
             schema: None,
@@ -3685,7 +3659,6 @@ mod tests {
             user_specified_model: None,
             commands: headless_commands_for_tests(),
         });
-        engine.context = Some(context);
         engine.app_store = Some(store.clone());
         engine.session_start_completed = true;
 
@@ -3735,7 +3708,6 @@ mod tests {
             ..Default::default()
         });
         let store = crate::state::store::AppStore::new(initial, None);
-        let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
         let mut engine = QueryEngine::new(QueryEngineConfig {
             cli_config: CliConfig::default(),
             schema: None,
@@ -3747,7 +3719,6 @@ mod tests {
             user_specified_model: None,
             commands: headless_commands_for_tests(),
         });
-        engine.context = Some(context);
         engine.app_store = Some(store.clone());
         engine.session_start_completed = true;
 
@@ -3755,7 +3726,7 @@ mod tests {
 
         let result = engine.submit_message("/help".to_string(), None).await;
         assert_eq!(result, Ok(()));
-        let context = engine.context.as_ref().expect("the ask keeps its context");
+        let context = engine.ask_context.as_ref().expect("the ask built its context");
         assert!(
             context.tools.iter().any(|tool| tool.name == "mcp__docs__search"),
             "the ask's tool pool"
@@ -3801,7 +3772,6 @@ mod tests {
             user_specified_model: None,
             commands: headless_commands_for_tests(),
         });
-        engine.context = Some(crate::tool::ToolUseContext::default().with_app_store(store.clone()));
         engine.app_store = Some(store);
         engine.session_start_completed = true;
 
@@ -3859,44 +3829,21 @@ mod tests {
             let history = engine.get_messages();
             assert_eq!(&history[..resumed.len()], resumed.as_slice());
             assert_eq!(history.len(), resumed.len() + 2 * ask);
-            assert!(engine.context().is_some(), "the context stays");
         }
     }
 
     /// CC print builds the tool-use context afresh on every ask from the
-    /// current app state (QueryEngine.ts:335-395): a carried context must not
-    /// keep the previous ask's effort, fast mode or commands — nor its
-    /// `getAppState`, which a skill of that ask may have wrapped to allow its
-    /// own tools (`SkillTool.ts:779-799`).
+    /// current app state (QueryEngine.ts:335-395), as a new engine per ask
+    /// does (`:1249`): its `getAppState` is the engine's, unwrapped, and it
+    /// holds this ask's command table.
     #[tokio::test]
-    async fn a_carried_context_takes_this_asks_app_state_like_official() {
+    async fn each_ask_builds_its_context_from_this_asks_app_state_like_official() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
         let mut state = crate::state::app_state_store::AppState::default();
         state.effort_value = Some(crate::utils::effort::EffortValue::Named("high".into()));
         state.fast_mode = true;
         let store = crate::state::store::AppStore::new(state, None);
-        let mut stale = crate::tool::ToolUseContext::default().with_app_store(store.clone());
-        // What the previous ask's skill left on its `getAppState`: its own
-        // effort and its allowed tools.
-        stale.wrap_get_app_state(|state| {
-            state.effort_value = Some(crate::utils::effort::EffortValue::Named("low".into()));
-            let mut permission = (*state.tool_permission_context).clone();
-            permission.always_allow_rules.insert(
-                crate::types::permissions::PermissionRuleSource::Command,
-                vec![crate::types::permissions::PermissionRuleValue::new(
-                    "Write", None,
-                )],
-            );
-            state.tool_permission_context = std::sync::Arc::new(permission);
-        });
-        assert!(
-            stale
-                .get_app_state()
-                .tool_permission_context
-                .always_allow_rules
-                .contains_key(&crate::types::permissions::PermissionRuleSource::Command)
-        );
         let mut engine = QueryEngine::new(QueryEngineConfig {
             cli_config: CliConfig::default(),
             schema: None,
@@ -3908,14 +3855,13 @@ mod tests {
             user_specified_model: None,
             commands: headless_commands_for_tests(),
         });
-        engine.context = Some(stale);
         engine.app_store = Some(store);
         engine.session_start_completed = true;
 
         let result = engine.submit_message("/help".into(), None).await;
 
         assert_eq!(result, Ok(()));
-        let context = engine.context().expect("the context stays");
+        let context = engine.ask_context.as_ref().expect("the ask built its context");
         let read = context.get_app_state();
         assert_eq!(
             (read.effort_value.clone(), read.fast_mode),
@@ -3925,17 +3871,86 @@ mod tests {
             )
         );
         assert!(!context.commands.is_empty());
-        let rules = context
-            .get_app_state()
-            .tool_permission_context
-            .always_allow_rules
-            .clone();
+        assert_eq!(
+            context.app_store.get_state_override,
+            crate::tool::GetAppStateCallback::default()
+        );
+    }
+
+    /// CC `QueryEngine.ts:191`, `:198`, `:369-373`, with a new engine per ask
+    /// (`:1249`): every ask runs on the engine's one read cache, and on
+    /// nested memory paths and trigger Sets of its own.
+    #[tokio::test]
+    async fn each_ask_shares_the_read_cache_and_starts_its_own_sets_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut engine = QueryEngine::new(QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: headless_commands_for_tests(),
+        });
+        engine.session_start_completed = true;
+
+        assert_eq!(engine.submit_message("/help".into(), None).await, Ok(()));
+        let first = engine.ask_context.clone().expect("the first ask's context");
+        first
+            .loaded_nested_memory_paths
+            .add("/project/CLAUDE.md".to_string());
+        assert_eq!(engine.submit_message("/help".into(), None).await, Ok(()));
+        let second = engine.ask_context.clone().expect("the second ask's context");
+
+        assert!(second.read_file_state.same_identity(&engine.read_file_state));
+        assert!(second.read_file_state.same_identity(&first.read_file_state));
         assert!(
-            rules
-                .values()
-                .flatten()
-                .all(|rule| rule.tool_name != "Write"),
-            "{rules:?}"
+            !second
+                .loaded_nested_memory_paths
+                .same_identity(&first.loaded_nested_memory_paths)
+        );
+        assert!(second.loaded_nested_memory_paths.is_empty());
+    }
+
+    /// CC print's `get_context_usage` (`print.ts:2961-2975`) builds its options
+    /// at request time from the app state, so it answers before any ask.
+    #[tokio::test]
+    async fn context_usage_is_built_at_request_time_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut engine = QueryEngine::new(QueryEngineConfig {
+            cli_config: CliConfig::default(),
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: None,
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: headless_commands_for_tests(),
+        });
+        engine.push_history(Message::User(crate::utils::messages::create_user_message(
+            "earlier".into(),
+        )));
+
+        let first = engine
+            .context_usage_context()
+            .await
+            .expect("no ask has run, and the options still build");
+        assert_eq!(first.messages, engine.get_messages());
+        assert!(!first.messages.is_empty());
+
+        // What the store holds when the request comes.
+        engine.set_app_state(|state| {
+            state.effort_value = Some(crate::utils::effort::EffortValue::Named("low".into()));
+        });
+        let second = engine.context_usage_context().await.unwrap();
+        assert_eq!(
+            second.get_app_state().effort_value,
+            Some(crate::utils::effort::EffortValue::Named("low".into()))
         );
     }
 
@@ -3965,10 +3980,6 @@ mod tests {
     async fn a_failed_submit_still_applies_the_pending_seeds_like_official() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
-        let context = crate::tool::ToolUseContext::default();
-        context
-            .read_file_state
-            .set_entry(read_state_entry("/seeded/newer-in-cache", 200));
         let mut engine = QueryEngine::new(QueryEngineConfig {
             cli_config: CliConfig {
                 add_dirs: vec![std::path::PathBuf::from("bad\0dir")],
@@ -3983,14 +3994,16 @@ mod tests {
             user_specified_model: None,
             commands: headless_commands_for_tests(),
         });
-        engine.context = Some(context);
+        engine
+            .read_file_state
+            .set_entry(read_state_entry("/seeded/newer-in-cache", 200));
         engine.seed_read_state(read_state_entry("/seeded/newer-in-cache", 100));
         engine.seed_read_state(read_state_entry("/seeded/missing", 100));
 
         let result = engine.submit_message("hello".into(), None).await;
 
         assert!(result.is_err(), "the permission setup fails the submit");
-        let cache = &engine.context().unwrap().read_file_state;
+        let cache = &engine.read_file_state;
         let timestamp = |path: &str| {
             cache
                 .get(std::path::Path::new(path))
@@ -4005,8 +4018,9 @@ mod tests {
         );
         assert!(engine.overrides.read_state_seeds.is_empty());
 
-        // A first submit that fails before any context exists keeps the
-        // seeds for the next one, which applies them on the way in.
+        // The cache exists before any ask (print's `readFileState`,
+        // `print.ts:1151`), so a first submit that fails early applies the
+        // seeds too.
         let mut first = QueryEngine::new(QueryEngineConfig {
             cli_config: CliConfig {
                 add_dirs: vec![std::path::PathBuf::from("bad\0dir")],
@@ -4023,11 +4037,11 @@ mod tests {
         });
         first.seed_read_state(read_state_entry("/seeded/missing", 100));
         assert!(first.submit_message("hello".into(), None).await.is_err());
-        assert!(first.context().is_none());
         assert_eq!(
-            first.overrides.read_state_seeds,
+            first.get_read_file_state(),
             vec![read_state_entry("/seeded/missing", 100)]
         );
+        assert!(first.overrides.read_state_seeds.is_empty());
     }
 
     /// CC's local `messages` (`QueryEngine.ts:434`) never receives the
@@ -4241,7 +4255,6 @@ mod tests {
             user_specified_model: None,
             commands: headless_commands_for_tests(),
         });
-        engine.context = Some(crate::tool::ToolUseContext::default().with_app_store(store.clone()));
         engine.app_store = Some(store.clone());
         engine.session_start_completed = true;
         for _ in 0..2 {

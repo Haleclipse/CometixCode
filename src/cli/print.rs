@@ -1831,13 +1831,8 @@ async fn handle_control_request(
                 control_error(&control.request_id, "task_id is required");
                 return false;
             };
-            let app_store = engine.context().and_then(|context| {
-                context
-                    .app_store
-                    .tasks_store
-                    .clone()
-                    .or_else(|| context.app_store.session_store().cloned())
-            });
+            // CC `print.ts:3775-3778`: print's own `getAppState`/`setAppState`.
+            let app_store = engine.app_store().cloned();
             match crate::tasks::stop_task::stop_task(task_id, app_store.as_ref()).await {
                 Ok(_) => control_success(
                     &control.request_id,
@@ -1851,23 +1846,16 @@ async fn handle_control_request(
             control_success(&control.request_id, None);
             return true;
         }
-        "get_context_usage" => match engine.context() {
-            Some(context) => {
-                // Maps to print.ts's awaited collectContextData. Its sync
-                // adapter can rediscover commands after cache invalidation.
-                // `messages: mutableMessages` (`print.ts:2965`): the engine's
-                // conversation, which its carried context does not keep.
-                let mut context = context.clone();
-                context.messages = engine.get_messages().to_vec();
+        "get_context_usage" => match engine.context_usage_context().await {
+            // Maps to print.ts's awaited collectContextData. Its sync adapter
+            // can rediscover commands after cache invalidation.
+            Ok(context) => {
                 match tokio::task::spawn_blocking(move || context_usage_response(&context)).await {
                     Ok(response) => control_success(&control.request_id, Some(response)),
                     Err(error) => control_error(&control.request_id, &error.to_string()),
                 }
             }
-            None => control_error(
-                &control.request_id,
-                "Context usage is unavailable before the first query",
-            ),
+            Err(error) => control_error(&control.request_id, &error),
         },
         other => control_error(
             &control.request_id,
@@ -1938,9 +1926,11 @@ fn read_state_seed_from_control(
 /// this port only accepts `--permission-prompt-tool=stdio` ([`run`]), which
 /// names no tool, so that filter has nothing to remove here.
 ///
-/// Called from `query_engine.rs#run_query` because the Rust engine builds its
-/// own pool from `CliConfig` (CC's `print.ts` calls this before handing
-/// `tools` to `QueryEngine.ask`); the body stays here with its source.
+/// Called through `query_engine.rs#build_all_tools_off_executor`, for each ask
+/// and for `get_context_usage`, because the Rust engine builds its own pool
+/// from `CliConfig` (CC's `print.ts` calls this before handing `tools` to
+/// `QueryEngine.ask`, and again in the `get_context_usage` handler); the body
+/// stays here with its source.
 pub(crate) fn build_all_tools(
     launch_tools: &[crate::types::tools::Tool],
     permission_context: &crate::tool::ToolPermissionContext,
@@ -1964,9 +1954,15 @@ pub(crate) fn build_all_tools(
 }
 
 fn context_usage_response(context: &crate::tool::ToolUseContext) -> serde_json::Value {
-    let data = crate::commands::context::context::collect_context_data(
-        &crate::commands::context::ContextCommandRequest::new(context),
-    );
+    // CC hands the collector `customSystemPrompt` and `appendSystemPrompt`
+    // (`print.ts:2970-2971`), which `analyzeContextUsage` counts
+    // (`analyzeContext.ts:944-946`).
+    let mut request = crate::commands::context::ContextCommandRequest::new(context);
+    request.system_prompt_overrides = crate::utils::system_prompt::CliSystemPromptOverrides {
+        custom: context.custom_system_prompt.as_deref().map(std::sync::Arc::from),
+        append: context.append_system_prompt.as_deref().map(std::sync::Arc::from),
+    };
+    let data = crate::commands::context::context::collect_context_data(&request);
     let categories = data
         .categories
         .iter()
@@ -5938,23 +5934,18 @@ mod tests {
                 .find(|entry| std::path::Path::new(&entry.path) == target.as_path())
                 .and_then(|entry| entry.content)
         };
+        // Seeded before any ask, as print seeds it at startup.
+        assert_eq!(read_back(&engine).as_deref(), Some("fn resumed() {}"));
         runtime
             .block_on(engine.submit_message("first".to_string(), None))
             .unwrap();
         assert_eq!(read_back(&engine).as_deref(), Some("fn resumed() {}"));
-        // A later ask starts from the same cache, not from the transcript again.
-        let cache = engine.context().unwrap().read_file_state.clone();
+        // A later ask keeps the same cache.
         runtime
             .block_on(engine.submit_message("second".to_string(), None))
             .unwrap();
         server.abort();
-        assert!(
-            engine
-                .context()
-                .unwrap()
-                .read_file_state
-                .same_identity(&cache)
-        );
+        assert_eq!(read_back(&engine).as_deref(), Some("fn resumed() {}"));
     }
 
     /// CC `toolHooks.ts:356-365`: a PreToolUse allow without `updatedInput`
