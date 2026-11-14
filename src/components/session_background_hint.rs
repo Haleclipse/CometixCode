@@ -353,7 +353,7 @@ mod tests {
             None,
         );
         let register = |owner: &crate::state::store::AppStore| {
-            agents::register_agent_foreground_with_store(
+            agents::register_agent_foreground(
                 agents::RegisterAgentForegroundParams {
                     agent_id: format!("ctrl-b-snapshot-{}", uuid::Uuid::new_v4()),
                     description: "snapshot isolation".into(),
@@ -366,27 +366,27 @@ mod tests {
                     auto_background_ms: None,
                     tool_use_id: None,
                 },
-                Some(owner.clone()),
+                owner,
             )
             .task_id
         };
-        struct TestAgents(Vec<String>);
+        struct TestAgents(Vec<(String, crate::state::store::AppStore)>);
         impl Drop for TestAgents {
             fn drop(&mut self) {
-                for id in &self.0 {
-                    agents::unregister_agent_foreground(id);
+                for (id, owner) in &self.0 {
+                    agents::unregister_agent_foreground(id, owner);
                     agents::remove_local_agent_task_entry(id);
                 }
             }
         }
         let mut owned = TestAgents(Vec::new());
         let foreign_id = register(&outside);
-        owned.0.push(foreign_id.clone());
+        owned.0.push((foreign_id.clone(), outside.clone()));
         assert!(!has_foreground_tasks(&store.get()));
         assert!(!background_all(&store));
 
         let removed_id = register(&store);
-        owned.0.push(removed_id.clone());
+        owned.0.push((removed_id.clone(), store.clone()));
         assert!(has_foreground_tasks(&store.get()));
         crate::utils::task::framework::remove_task(&removed_id, &store);
         assert!(!has_foreground_tasks(&store.get()));
@@ -394,7 +394,7 @@ mod tests {
         assert!(!store.get().tasks.contains_key(&removed_id));
 
         let current_id = register(&store);
-        owned.0.push(current_id.clone());
+        owned.0.push((current_id.clone(), store.clone()));
         assert!(background_all(&store));
         assert!(!has_foreground_tasks(&store.get()));
         assert!(

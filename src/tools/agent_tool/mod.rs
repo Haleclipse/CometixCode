@@ -701,12 +701,14 @@ async fn finish_async_agent_run(
         "finishAsyncAgentRun[{agent_id}]: reached terminal transition (ok={})",
         result.is_ok()
     ));
+    // CC `AgentTool.tsx:409-412` / `resumeAgent.ts:57-60` `rootSetAppState`.
+    let root_store = context.app_store.store_for_tasks();
     match result {
         Ok(run_agent::RunAgentOutcome::Completed(completed)) => {
             // CC `:603` `completeAsyncAgent(agentResult, rootSetAppState)`.
             // Marked completed FIRST so `TaskOutput(block=true)` unblocks
             // before the classifier/worktree embellishments (CC `:599-602`).
-            local_agent_task::complete_agent_task(&completed);
+            local_agent_task::complete_agent_task(&completed, root_store);
             // CC `:605` `extractTextContent(agentResult.content, '\n')`. The
             // stored `task.result` stays undecorated — CC only prepends the
             // handoff warning onto this local notification string.
@@ -755,6 +757,7 @@ async fn finish_async_agent_run(
                         completed.total_duration_ms,
                     )),
                     worktree: worktree_result.as_notification_tuple(),
+                    store: root_store,
                 },
             );
         }
@@ -762,7 +765,7 @@ async fn finish_async_agent_run(
             // Rust-only outcome: an already-async run cannot hand itself to a
             // foreground owner, so this lands on CC's non-abort catch shape
             // (`:670-681`) — fail first, then worktree, then notify.
-            local_agent_task::fail_agent_task(agent_id, backgrounded_error);
+            local_agent_task::fail_agent_task(agent_id, backgrounded_error, root_store);
             let worktree_result = get_worktree_result();
             local_agent_task::enqueue_agent_notification(
                 local_agent_task::EnqueueAgentNotificationParams {
@@ -772,6 +775,7 @@ async fn finish_async_agent_run(
                     final_message: None,
                     usage: None,
                     worktree: worktree_result.as_notification_tuple(),
+                    store: root_store,
                 },
             );
         }
@@ -785,7 +789,7 @@ async fn finish_async_agent_run(
                 // when TaskStop already set `status: 'killed'` (`:641-642`), but
                 // required when the abort came from a linked parent controller
                 // and nothing else moved the task off `running`.
-                local_agent_task::kill_async_agent(agent_id);
+                local_agent_task::kill_async_agent(agent_id, root_store);
                 // CC `:657`.
                 let worktree_result = get_worktree_result();
                 // CC `:658` `extractPartialResult(agentMessages)` — preserve
@@ -802,12 +806,13 @@ async fn finish_async_agent_run(
                         final_message: partial_result.as_deref(),
                         usage: None,
                         worktree: worktree_result.as_notification_tuple(),
+                        store: root_store,
                     },
                 );
             } else {
                 let message = error.to_string();
                 // CC `:671` `failAsyncAgent(taskId, msg, rootSetAppState)`.
-                local_agent_task::fail_agent_task(agent_id, message.clone());
+                local_agent_task::fail_agent_task(agent_id, message.clone(), root_store);
                 // CC `:672`.
                 let worktree_result = get_worktree_result();
                 // CC `:673-681`.
@@ -819,6 +824,7 @@ async fn finish_async_agent_run(
                         final_message: None,
                         usage: None,
                         worktree: worktree_result.as_notification_tuple(),
+                        store: root_store,
                     },
                 );
             }
@@ -1682,7 +1688,7 @@ fn launch_background_agent(
         );
     };
 
-    let task = crate::tasks::local_agent_task::register_async_agent_with_store(
+    let task = crate::tasks::local_agent_task::register_async_agent(
         crate::tasks::local_agent_task::RegisterAsyncAgentParams {
             agent_id: agent_id.clone(),
             description: description.to_string(),
@@ -1691,7 +1697,7 @@ fn launch_background_agent(
             tool_use_id: parent_tool_use_id.map(ToOwned::to_owned),
         },
         // CC `AgentTool.tsx:409-412` `setAppStateForTasks ?? setAppState`.
-        Some(context.app_store.store_for_tasks().clone()),
+        context.app_store.store_for_tasks(),
     );
 
     let mut background_context = context.clone();
@@ -2383,7 +2389,7 @@ impl crate::tool::ToolCall for AgentTool {
                     // CC `:1104` `if (!isBackgroundTasksDisabled)`, the module-level
                     // constant.
                     let foreground_registration = (!is_background_tasks_disabled()).then(|| {
-                        crate::tasks::local_agent_task::register_agent_foreground_with_store(
+                        crate::tasks::local_agent_task::register_agent_foreground(
                             crate::tasks::local_agent_task::RegisterAgentForegroundParams {
                                 // CC `:1106` `agentId: syncAgentId` — the registration
                                 // is keyed by the run's id, which is why its `taskId`
@@ -2398,7 +2404,7 @@ impl crate::tool::ToolCall for AgentTool {
                                 tool_use_id: Some(request.tool_use_id.clone()),
                             },
                             // CC `AgentTool.tsx:409-412`.
-                            Some(context.app_store.store_for_tasks().clone()),
+                            context.app_store.store_for_tasks(),
                         )
                     });
                     // Maps to CC `:1114` `foregroundTaskId = registration.taskId`, which
@@ -2513,8 +2519,10 @@ impl crate::tool::ToolCall for AgentTool {
                         if let Some(cancel) = &registration.cancel_auto_background {
                             cancel.cancel();
                         }
+                        // CC `AgentTool.tsx:1549` `rootSetAppState`.
                         crate::tasks::local_agent_task::unregister_agent_foreground(
                             &registration.task_id,
+                            context.app_store.store_for_tasks(),
                         );
                     }
                     // Maps to CC `AgentTool.tsx:1576-1583` — the sync branch's own
@@ -3946,7 +3954,7 @@ mod tests {
     ///
     /// Old shape: passes. The `foreground_registration.map(task_id)
     /// .unwrap_or(early_agent_id)` re-derivation this replaces computed the
-    /// same string — `register_agent_foreground_with_store` returns
+    /// same string — `register_agent_foreground` returns
     /// `task_id: params.agent_id` and `merge_reregistered_task_state` never
     /// touches `task_id`. This is a fence, not a bug reproduction; it fails the
     /// moment either side stops minting one id. Nothing here awaits, so it
@@ -3974,6 +3982,10 @@ mod tests {
                 auto_background_ms: None,
                 tool_use_id: None,
             },
+            &crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            ),
         );
 
         assert_eq!(
@@ -5864,6 +5876,10 @@ mod tests {
                 ),
                 tool_use_id: None,
             },
+            &crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            ),
         );
         task_id
     }
@@ -6292,7 +6308,13 @@ mod tests {
                     crate::tasks::local_agent_task::task_identity_snapshot(&notifier_task_id)
                         .is_some_and(|snapshot| snapshot.status != "running");
                 if terminal {
-                    crate::tasks::local_agent_task::mark_agent_task_notified(&notifier_task_id);
+                    crate::tasks::local_agent_task::mark_agent_task_notified(
+                        &notifier_task_id,
+                        &crate::state::store::AppStore::new(
+                            crate::state::app_state_store::AppState::default(),
+                            None,
+                        ),
+                    );
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));

@@ -1985,20 +1985,24 @@ fn get_agent_pending_message_attachments(
     let Some(agent_id) = tool_use_context.agent_id.as_deref() else {
         return Vec::new();
     };
-    crate::tasks::local_agent_task::drain_pending_messages(agent_id)
-        .into_iter()
-        .map(|message| {
-            attachment_continuation(AttachmentMessage::new(Attachment::QueuedCommand {
-                prompt: serde_json::Value::String(message),
-                source_uuid: None,
-                image_paste_ids: None,
-                command_mode: None,
-                // CC attachments.ts:1098 preserves the coordinator provenance.
-                origin: Some(serde_json::json!({"kind":"coordinator"})),
-                is_meta: Some(true),
-            }))
-        })
-        .collect()
+    // CC `:1090-1094` `setAppStateForTasks ?? setAppState`.
+    crate::tasks::local_agent_task::drain_pending_messages(
+        agent_id,
+        tool_use_context.app_store.store_for_tasks(),
+    )
+    .into_iter()
+    .map(|message| {
+        attachment_continuation(AttachmentMessage::new(Attachment::QueuedCommand {
+            prompt: serde_json::Value::String(message),
+            source_uuid: None,
+            image_paste_ids: None,
+            command_mode: None,
+            // CC attachments.ts:1098 preserves the coordinator provenance.
+            origin: Some(serde_json::json!({"kind":"coordinator"})),
+            is_meta: Some(true),
+        }))
+    })
+    .collect()
 }
 
 /// Maps to: CC `utils/attachments.ts#getCriticalSystemReminderAttachment`.
@@ -3981,6 +3985,8 @@ mod tests {
             "Use for general tasks",
             crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
         );
+        let mut context = ToolUseContext::default().with_agent_id(Some(task_id.clone()));
+        let store = context.app_store.store_for_tasks().clone();
         crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
                 agent_id: task_id.clone(),
@@ -3989,12 +3995,16 @@ mod tests {
                 selected_agent: agent,
                 tool_use_id: None,
             },
+            &store,
         );
         assert_eq!(
-            crate::tasks::local_agent_task::queue_pending_message(&task_id, "continue with tests"),
+            crate::tasks::local_agent_task::queue_pending_message(
+                &task_id,
+                "continue with tests",
+                &store
+            ),
             crate::tasks::local_agent_task::QueuePendingMessageResult::Queued
         );
-        let mut context = ToolUseContext::default().with_agent_id(Some(task_id.clone()));
         let attachments = get_attachments(GetAttachmentMessagesParams {
             tool_use_context: &mut context,
             messages: &[],
@@ -4022,7 +4032,9 @@ mod tests {
             }
             other => panic!("unexpected agent pending model message: {other:?}"),
         }
-        assert!(crate::tasks::local_agent_task::drain_pending_messages(&task_id).is_empty());
+        assert!(
+            crate::tasks::local_agent_task::drain_pending_messages(&task_id, &store).is_empty()
+        );
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
     }
 

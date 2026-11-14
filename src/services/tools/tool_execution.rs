@@ -10258,8 +10258,11 @@ impl crate::tool::ToolCall for CwdProbeTool {
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
             {
-                if let Some(context) = crate::utils::agent_context::get_agent_context() {
-                    crate::tasks::local_agent_task::background_agent_task(context.agent_id());
+                if let Some(agent) = crate::utils::agent_context::get_agent_context() {
+                    crate::tasks::local_agent_task::background_agent_task(
+                        agent.agent_id(),
+                        context.app_store.store_for_tasks(),
+                    );
                 }
             }
             crate::tool::ToolResult {

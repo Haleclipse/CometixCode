@@ -145,8 +145,12 @@ async fn send_message_output_for_tool_call(
         .and_then(|value| value.as_str())
         .map(str::to_string);
     if let Some(prompt) = plain_text.as_deref().filter(|_| recipient != "*") {
-        match crate::tasks::local_agent_task::queue_pending_message(&recipient, prompt.to_string())
-        {
+        // CC `SendMessageTool.ts:810-813` `setAppStateForTasks ?? setAppState`.
+        match crate::tasks::local_agent_task::queue_pending_message(
+            &recipient,
+            prompt.to_string(),
+            context.app_store.store_for_tasks(),
+        ) {
             crate::tasks::local_agent_task::QueuePendingMessageResult::Queued => {
                 return SendMessageOutput {
                     success: true,
@@ -350,10 +354,19 @@ fn send_message_output_for_context(
     // Maps to CC `SendMessageTool.ts` local-agent routing branch before
     // ambient teammate mailbox routing.
     if structured_type.is_none() && recipient != "*" {
-        match crate::tasks::local_agent_task::queue_pending_message(
-            &recipient,
-            plain_text.clone().unwrap_or_default(),
-        ) {
+        // CC `SendMessageTool.ts:810-813` `setAppStateForTasks ?? setAppState`;
+        // with no context there is no task to queue into.
+        let queued = context.map_or(
+            crate::tasks::local_agent_task::QueuePendingMessageResult::NotFound,
+            |context| {
+                crate::tasks::local_agent_task::queue_pending_message(
+                    &recipient,
+                    plain_text.clone().unwrap_or_default(),
+                    context.app_store.store_for_tasks(),
+                )
+            },
+        );
+        match queued {
             crate::tasks::local_agent_task::QueuePendingMessageResult::Queued => {
                 return SendMessageOutput {
                     success: true,
@@ -1165,6 +1178,8 @@ mod tests {
             "Use for general tasks",
             crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
         );
+        let context = crate::tool::ToolUseContext::default();
+        let store = context.app_store.store_for_tasks();
         crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
                 agent_id: task_id.clone(),
@@ -1173,18 +1188,22 @@ mod tests {
                 selected_agent: agent,
                 tool_use_id: None,
             },
+            store,
         );
 
-        let output = super::send_message_output(&serde_json::json!({
-            "to": task_id,
-            "summary": "continue tests",
-            "message": "continue with tests"
-        }));
+        let output = super::send_message_output_for_context(
+            &serde_json::json!({
+                "to": task_id,
+                "summary": "continue tests",
+                "message": "continue with tests"
+            }),
+            Some(&context),
+        );
 
         assert!(output.success);
         assert!(output.message.contains("queued for delivery"));
         assert_eq!(
-            crate::tasks::local_agent_task::drain_pending_messages(&task_id),
+            crate::tasks::local_agent_task::drain_pending_messages(&task_id, store),
             vec!["continue with tests".to_string()]
         );
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
@@ -1207,6 +1226,8 @@ mod tests {
             "Use for general tasks",
             crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
         );
+        let context = crate::tool::ToolUseContext::default();
+        let store = context.app_store.store_for_tasks();
         crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
                 agent_id: task_id.clone(),
@@ -1215,6 +1236,7 @@ mod tests {
                 selected_agent: agent,
                 tool_use_id: None,
             },
+            store,
         );
         crate::tasks::local_agent_task::complete_agent_task(
             &crate::tools::agent_tool::agent_tool_utils::CompletedAgentRun {
@@ -1227,12 +1249,16 @@ mod tests {
                 total_tokens: 2,
                 usage: None,
             },
+            store,
         );
-        let output = super::send_message_output(&serde_json::json!({
-            "to": task_id,
-            "summary": "continue tests",
-            "message": "continue with tests"
-        }));
+        let output = super::send_message_output_for_context(
+            &serde_json::json!({
+                "to": task_id,
+                "summary": "continue tests",
+                "message": "continue with tests"
+            }),
+            Some(&context),
+        );
         assert!(!output.success);
         assert!(output.message.contains("could not be resumed"));
         crate::utils::message_queue_manager::clear_command_queue();
@@ -1256,6 +1282,8 @@ mod tests {
             "Use for general tasks",
             crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
         );
+        let context = crate::tool::ToolUseContext::default();
+        let store = context.app_store.store_for_tasks();
         crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
                 agent_id: task_id.clone(),
@@ -1264,6 +1292,7 @@ mod tests {
                 selected_agent: agent,
                 tool_use_id: None,
             },
+            store,
         );
         crate::tasks::local_agent_task::complete_agent_task(
             &crate::tools::agent_tool::agent_tool_utils::CompletedAgentRun {
@@ -1276,6 +1305,7 @@ mod tests {
                 total_tokens: 2,
                 usage: None,
             },
+            store,
         );
         let args = serde_json::json!({
             "to": task_id,
@@ -1305,7 +1335,7 @@ mod tests {
             &super::SendMessageTool,
             &args,
             &request,
-            &crate::tool::ToolUseContext::default(),
+            &context,
             None,
             None,
             None,
@@ -1332,11 +1362,17 @@ mod tests {
             .unwrap();
         crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         let agent_id = crate::tools::agent_tool::run_agent::create_agent_id(None);
-        let output = super::send_message_output(&serde_json::json!({
-            "to": agent_id,
-            "summary": "continue tests",
-            "message": "continue with tests"
-        }));
+        // With a context, so the lookup itself (not a missing store) is what
+        // finds no task.
+        let context = crate::tool::ToolUseContext::default();
+        let output = super::send_message_output_for_context(
+            &serde_json::json!({
+                "to": agent_id,
+                "summary": "continue tests",
+                "message": "continue with tests"
+            }),
+            Some(&context),
+        );
         assert!(!output.success);
         assert!(
             output

@@ -111,7 +111,7 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
         "app:interrupt",
         ContextName::Global,
         {
-            let app_store = app_store;
+            let app_store = app_store.clone();
             let can_cancel_running_task = Arc::clone(&can_cancel_running_task);
             move || {
                 !is_context_blocked
@@ -157,7 +157,10 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
                 last_kill_agents_press.set(None);
                 notifications.remove_notification("kill-agents-confirm");
                 crate::utils::message_queue_manager::clear_command_queue();
-                let killed = crate::tasks::local_agent_task::kill_all_running_agent_tasks();
+                // CC `useCancelRequest.ts:178` `killAllRunningAgentTasks(tasks,
+                // setAppState)`.
+                let killed =
+                    crate::tasks::local_agent_task::kill_all_running_agent_tasks(&app_store);
                 let descriptions = killed
                     .iter()
                     .map(|task| format!("\"{}\"", task.description))

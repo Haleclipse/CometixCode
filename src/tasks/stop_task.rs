@@ -141,7 +141,8 @@ pub async fn stop_task(
         "local_bash" => app_store.is_some_and(|store| {
             crate::tasks::local_shell_task::kill_shell_tasks::kill_task(task_id, store)
         }),
-        "local_agent" => crate::tasks::local_agent_task::kill_async_agent(task_id),
+        "local_agent" => app_store
+            .is_some_and(|store| crate::tasks::local_agent_task::kill_async_agent(task_id, store)),
         "in_process_teammate" => {
             crate::tasks::in_process_teammate_task::kill_in_process_teammate(task_id)
         }
@@ -234,6 +235,7 @@ mod tests {
             .unwrap();
         crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
+        let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
         crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
@@ -247,9 +249,10 @@ mod tests {
                 ),
                 tool_use_id: Some("toolu_agent".to_string()),
             },
+            &store,
         );
 
-        let result = stop_task(&task_id, None).await.unwrap();
+        let result = stop_task(&task_id, Some(&store)).await.unwrap();
         assert_eq!(result.task_type, "local_agent");
         let task = crate::tasks::local_agent_task::get_local_agent_task(&task_id).unwrap();
         assert_eq!(task.status, "killed");

@@ -2028,6 +2028,10 @@ mod tests {
                 selected_agent: agent,
                 tool_use_id: None,
             },
+            &crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            ),
         );
         let mut permission = crate::tool::ToolPermissionContext::default();
         permission.mode = crate::types::permissions::PermissionMode::Plan;

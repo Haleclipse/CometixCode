@@ -308,10 +308,12 @@ fn dispatch_action(
 ) {
     if props.tool_use_context.is_some() || props.app_store.is_some() {
         if let BackgroundTasksDialogAction::Stop(id) = &action {
-            if crate::tasks::local_agent_task::task_identity_snapshot(id).is_some() {
-                crate::tasks::local_agent_task::kill_async_agent(id);
-            } else if let Some(store) = store {
-                crate::tasks::local_shell_task::kill_shell_tasks::kill_task(id, store);
+            if let Some(store) = store {
+                if crate::tasks::local_agent_task::task_identity_snapshot(id).is_some() {
+                    crate::tasks::local_agent_task::kill_async_agent(id, store);
+                } else {
+                    crate::tasks::local_shell_task::kill_shell_tasks::kill_task(id, store);
+                }
             }
             return;
         }
@@ -1143,6 +1145,10 @@ mod tests {
             crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
         );
 
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
         let backgrounded = format!("agent-{}", uuid::Uuid::new_v4());
         crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
@@ -1152,6 +1158,7 @@ mod tests {
                 selected_agent: agent.clone(),
                 tool_use_id: None,
             },
+            &store,
         );
         let foreground = format!("agent-{}", uuid::Uuid::new_v4());
         crate::tasks::local_agent_task::register_agent_foreground(
@@ -1163,6 +1170,7 @@ mod tests {
                 auto_background_ms: None,
                 tool_use_id: None,
             },
+            &store,
         );
         let completed = format!("agent-{}", uuid::Uuid::new_v4());
         crate::tasks::local_agent_task::register_async_agent(
@@ -1173,6 +1181,7 @@ mod tests {
                 selected_agent: agent,
                 tool_use_id: None,
             },
+            &store,
         );
         crate::tasks::local_agent_task::complete_agent_task(
             &crate::tools::agent_tool::agent_tool_utils::CompletedAgentRun {
@@ -1185,6 +1194,7 @@ mod tests {
                 total_tokens: 2,
                 usage: None,
             },
+            &store,
         );
 
         let items = crate::components::tasks::background_tasks_dialog::background_task_items(
@@ -1230,7 +1240,7 @@ mod tests {
         dispatch_action(
             &mut props,
             BackgroundTasksDialogAction::Stop(backgrounded.clone()),
-            None,
+            Some(&store),
         );
         assert!(
             crate::tasks::local_agent_task::local_agent_tasks_snapshot()
@@ -1270,6 +1280,10 @@ mod tests {
             ("agent-old", 1_000, "running"),
             ("agent-pending", 3_000, "pending"),
         ];
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
         for (id, start, status) in fixtures {
             crate::tasks::local_agent_task::register_async_agent(
                 crate::tasks::local_agent_task::RegisterAsyncAgentParams {
@@ -1279,8 +1293,9 @@ mod tests {
                     selected_agent: agent.clone(),
                     tool_use_id: None,
                 },
+                &store,
             );
-            crate::tasks::local_agent_task::update_task_state_and_mirror(id, |task| {
+            crate::tasks::local_agent_task::update_task_state_and_mirror(id, &store, |task| {
                 task.start_time_ms = start;
                 task.status = status.to_string();
             });

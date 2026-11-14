@@ -141,7 +141,18 @@ fn kill_partitioned_tasks(killed: Vec<(String, Arc<TaskState>)>) {
                 if let Some(registry_task) =
                     crate::tasks::local_agent_task::remove_local_agent_task_entry(&task_id)
                 {
-                    registry_task.lock().unwrap().abort_controller.abort();
+                    // CC :147-160 — a running task: abort, then
+                    // `unregisterCleanup`.
+                    let cleanup = {
+                        let task = registry_task.lock().unwrap();
+                        (task.status == "running").then(|| {
+                            task.abort_controller.abort();
+                            task.unregister_cleanup.clone()
+                        })
+                    };
+                    if let Some(cleanup) = cleanup.flatten() {
+                        cleanup.unregister();
+                    }
                 }
             }
             TaskState::InProcessTeammate(_) | TaskState::Dream(_) | TaskState::Other(_) => {}
@@ -447,7 +458,7 @@ mod tests {
             crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
         );
         let foreground = format!("agent-{}", uuid::Uuid::new_v4());
-        let registration = crate::tasks::local_agent_task::register_agent_foreground_with_store(
+        let registration = crate::tasks::local_agent_task::register_agent_foreground(
             crate::tasks::local_agent_task::RegisterAgentForegroundParams {
                 agent_id: foreground.clone(),
                 description: "fg work".to_string(),
@@ -456,10 +467,25 @@ mod tests {
                 auto_background_ms: None,
                 tool_use_id: None,
             },
-            Some(store.clone()),
+            &store,
         );
+        // A foreground agent that already failed: still partitioned out, but
+        // CC :147 only aborts and unregisters a running task.
+        let failed = format!("agent-{}", uuid::Uuid::new_v4());
+        let failed_registration = crate::tasks::local_agent_task::register_agent_foreground(
+            crate::tasks::local_agent_task::RegisterAgentForegroundParams {
+                agent_id: failed.clone(),
+                description: "failed work".to_string(),
+                prompt: "failed".to_string(),
+                selected_agent: agent.clone(),
+                auto_background_ms: None,
+                tool_use_id: None,
+            },
+            &store,
+        );
+        crate::tasks::local_agent_task::fail_agent_task(&failed, "boom", &store);
         let background = format!("agent-{}", uuid::Uuid::new_v4());
-        crate::tasks::local_agent_task::register_async_agent_with_store(
+        crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
                 agent_id: background.clone(),
                 description: "bg work".to_string(),
@@ -467,24 +493,47 @@ mod tests {
                 selected_agent: agent,
                 tool_use_id: None,
             },
-            Some(store.clone()),
+            &store,
         );
         assert!(store.get().tasks.contains_key(&foreground));
         // The controller is shared with the registry entry (clone of the same
         // abort flag), so it observes the /clear abort.
-        let foreground_abort = crate::tasks::local_agent_task::get_local_agent_task(&foreground)
+        let foreground_task =
+            crate::tasks::local_agent_task::get_local_agent_task(&foreground).unwrap();
+        let foreground_abort = foreground_task.abort_controller;
+        let foreground_cleanup = foreground_task
+            .unregister_cleanup
+            .expect("a foreground agent registers its kill cleanup");
+        let failed_abort = crate::tasks::local_agent_task::get_local_agent_task(&failed)
             .unwrap()
             .abort_controller;
+        let background_cleanup = crate::tasks::local_agent_task::get_local_agent_task(&background)
+            .unwrap()
+            .unregister_cleanup
+            .expect("an async agent registers its kill cleanup");
         drop(registration);
+        drop(failed_registration);
 
         apply_clear_conversation_app_state(&store);
 
-        // The foreground agent: aborted (CC :155-157), AppState entry gone,
-        // registry entry gone.
+        // The foreground agent: aborted (CC :155-157), kill cleanup
+        // unregistered (CC :158-160), AppState entry gone, registry entry
+        // gone.
         assert!(
             foreground_abort.is_aborted(),
             "CC conversation.ts:155-157 — the partition aborts the controller"
         );
+        assert!(
+            !foreground_cleanup.unregister(),
+            "CC conversation.ts:158-160 — the partition unregisters the kill cleanup"
+        );
+        // The failed foreground agent: dropped without an abort.
+        assert!(
+            !failed_abort.is_aborted(),
+            "CC :147 — only a running task is aborted"
+        );
+        assert!(!store.get().tasks.contains_key(&failed));
+        assert!(crate::tasks::local_agent_task::get_local_agent_task(&failed).is_none());
         assert!(
             !store.get().tasks.contains_key(&foreground),
             "AppState entry dropped by the partition"
@@ -501,11 +550,16 @@ mod tests {
                 .status,
             "running"
         );
+        assert!(
+            background_cleanup.unregister(),
+            "a preserved agent keeps its kill cleanup"
+        );
 
         // Simulate the later abort catch: killAsyncAgent + the notification
         // CAS must both be no-ops on the removed id.
         assert!(!crate::tasks::local_agent_task::kill_async_agent(
-            &foreground
+            &foreground,
+            &store
         ));
         crate::tasks::local_agent_task::enqueue_agent_notification(
             crate::tasks::local_agent_task::EnqueueAgentNotificationParams {
@@ -515,6 +569,7 @@ mod tests {
                 final_message: None,
                 usage: None,
                 worktree: None,
+                store: &store,
             },
         );
         assert_eq!(
@@ -527,7 +582,7 @@ mod tests {
             "no mirror resurrects the entry"
         );
 
-        for id in [&foreground, &background] {
+        for id in [&foreground, &failed, &background] {
             let _ = crate::utils::task::disk_output::cleanup_task_output(id);
         }
         crate::utils::message_queue_manager::clear_command_queue();

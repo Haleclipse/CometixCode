@@ -15,8 +15,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static CLEANUP_FUNCTIONS: LazyLock<Mutex<HashMap<u64, CleanupFunction>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Handle corresponding to CC's unregister closure.
-#[derive(Debug)]
+/// Handle corresponding to CC's unregister closure. Two handles are equal when
+/// they unregister the same cleanup.
+#[derive(Debug, PartialEq, Eq)]
 pub struct CleanupRegistration {
     id: u64,
 }

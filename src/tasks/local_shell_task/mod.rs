@@ -562,7 +562,7 @@ pub fn background_all(store: &AppStore) -> bool {
         .into_iter()
         .fold(false, |changed, id| background_task(&id, store) || changed);
     for id in agent_ids {
-        changed |= crate::tasks::local_agent_task::background_agent_task(&id);
+        changed |= crate::tasks::local_agent_task::background_agent_task(&id, store);
     }
     changed
 }

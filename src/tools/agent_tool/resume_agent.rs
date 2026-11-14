@@ -169,7 +169,7 @@ pub async fn resume_agent_background(
         run_agent::assemble_worker_tools(&app_state, &selected_agent).await?
     };
 
-    let task = crate::tasks::local_agent_task::register_async_agent_with_store(
+    let task = crate::tasks::local_agent_task::register_async_agent(
         crate::tasks::local_agent_task::RegisterAsyncAgentParams {
             agent_id: params.agent_id.to_string(),
             description: description.clone(),
@@ -181,7 +181,7 @@ pub async fn resume_agent_background(
             tool_use_id: params.tool_use_context.tool_use_id.clone(),
         },
         // CC `resumeAgent.ts:57-60` `setAppStateForTasks ?? setAppState`.
-        Some(params.tool_use_context.app_store.store_for_tasks().clone()),
+        params.tool_use_context.app_store.store_for_tasks(),
     );
 
     let mut background_context = params.tool_use_context.clone();

@@ -60,14 +60,11 @@ pub struct MainSessionTaskRegistration {
     pub abort_controller: AbortController,
 }
 
-/// Maps to: CC `LocalMainSessionTask.ts:94-162` `registerMainSessionTask`.
-///
-/// CC `:116-122` also registers a process-exit cleanup that removes the
-/// AppState entry; the cleanup registry is not wired for local_agent-family
-/// tasks (same seam as LocalAgentTask's `unregisterCleanup`).
+/// Maps to: CC `LocalMainSessionTask.ts:94-162` `registerMainSessionTask`;
+/// `store` is its `setAppState`.
 pub fn register_main_session_task(
     description: &str,
-    root_store: Option<AppStore>,
+    store: &AppStore,
     main_thread_agent_definition: Option<AgentDefinition>,
     existing_abort_controller: Option<AbortController>,
 ) -> MainSessionTaskRegistration {
@@ -88,6 +85,21 @@ pub fn register_main_session_task(
     // CC `:112-114` — reuse the active query's controller when provided, so
     // aborting the task aborts the actual query.
     let abort_controller = existing_abort_controller.unwrap_or_default();
+    // CC `:116-122` — on process exit the entry is removed, not killed.
+    let unregister_cleanup = {
+        let task_id = task_id.clone();
+        let store = store.clone();
+        std::sync::Arc::new(crate::utils::cleanup_registry::register_cleanup(
+            move || {
+                let task_id = task_id.clone();
+                let store = store.clone();
+                async move {
+                    local_agent_task::remove_local_agent_task_entry(&task_id);
+                    crate::utils::task::framework::remove_task(&task_id, &store);
+                }
+            },
+        ))
+    };
     // CC `:124-125`.
     let selected_agent = main_thread_agent_definition.unwrap_or_else(default_main_session_agent);
 
@@ -119,11 +131,12 @@ pub fn register_main_session_task(
         tool_use_id: None,
         output_file,
         abort_controller: abort_controller.clone(),
+        unregister_cleanup: Some(unregister_cleanup),
         notified: false,
         evict_after: None,
     };
     // CC `:150` `registerTask(taskState, setAppState)`.
-    local_agent_task::insert_task_state(state, root_store);
+    local_agent_task::insert_task_state(state, store);
 
     MainSessionTaskRegistration {
         task_id,
@@ -132,18 +145,21 @@ pub fn register_main_session_task(
 }
 
 /// Maps to: CC `LocalMainSessionTask.ts:168-219` `completeMainSessionTask` —
-/// called when the backgrounded query finishes.
-pub fn complete_main_session_task(task_id: &str, success: bool) {
+/// called when the backgrounded query finishes; `store` is its `setAppState`.
+pub fn complete_main_session_task(task_id: &str, success: bool, store: &AppStore) {
     // CC `:173-174` — non-running no-ops leave wasBackgrounded true so the
     // notification CAS still runs (and is suppressed by `notified`).
     let mut was_backgrounded = true;
     let mut tool_use_id: Option<String> = None;
-    local_agent_task::update_task_state_and_mirror(task_id, |task| {
+    let mut cleanup = None;
+    local_agent_task::update_task_state_and_mirror(task_id, store, |task| {
         if task.status != "running" {
             return;
         }
         was_backgrounded = task.is_backgrounded;
         tool_use_id = task.tool_use_id.clone();
+        // CC `:185` `task.unregisterCleanup?.()`.
+        cleanup = task.unregister_cleanup.clone();
         task.status = if success { "completed" } else { "failed" }.to_string();
         task.end_time_ms = Some(crate::utils::task::framework::now_ms());
         // CC `:191` — keep only the last accumulated message.
@@ -152,6 +168,9 @@ pub fn complete_main_session_task(task_id: &str, success: bool) {
             task.messages = task.messages.split_off(last);
         }
     });
+    if let Some(cleanup) = cleanup {
+        cleanup.unregister();
+    }
 
     // CC `:195` `void evictTaskOutput(taskId)` not performed. CC DOES call
     // it on both families — local_agent terminal transitions
@@ -167,6 +186,7 @@ pub fn complete_main_session_task(task_id: &str, success: bool) {
             task_id,
             "Background session",
             success,
+            store,
             tool_use_id.as_deref(),
         );
     } else {
@@ -174,7 +194,7 @@ pub fn complete_main_session_task(task_id: &str, success: bool) {
         // notification, but set notified so eviction guards pass.
         // SEAM (sdk queue missing): CC also emits `emitTaskTerminatedSdk`
         // (`utils/sdkEventQueue.ts`), which has no Rust port.
-        local_agent_task::update_task_state_and_mirror(task_id, |task| {
+        local_agent_task::update_task_state_and_mirror(task_id, store, |task| {
             task.notified = true;
         });
     }
@@ -187,10 +207,11 @@ fn enqueue_main_session_notification(
     task_id: &str,
     description: &str,
     success: bool,
+    store: &AppStore,
     tool_use_id: Option<&str>,
 ) {
     // CC `:231-243` — atomic check-and-set on notified.
-    let should_enqueue = local_agent_task::update_task_state_and_mirror(task_id, |task| {
+    let should_enqueue = local_agent_task::update_task_state_and_mirror(task_id, store, |task| {
         if task.notified {
             false
         } else {
@@ -289,11 +310,11 @@ pub fn foreground_main_session_task(
     // The mirrors these two updates trigger re-write the same values the
     // flip already installed (value-identical no-ops beyond the notify).
     if let Some(prev_id) = restored_prev {
-        local_agent_task::update_task_state_and_mirror(&prev_id, |task| {
+        local_agent_task::update_task_state_and_mirror(&prev_id, store, |task| {
             task.is_backgrounded = true;
         });
     }
-    local_agent_task::update_task_state_and_mirror(task_id, |task| {
+    local_agent_task::update_task_state_and_mirror(task_id, store, |task| {
         task.is_backgrounded = false;
     });
     messages
@@ -338,8 +359,7 @@ mod tests {
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let store = store();
 
-        let registration =
-            register_main_session_task("finish the refactor", Some(store.clone()), None, None);
+        let registration = register_main_session_task("finish the refactor", &store, None, None);
         assert!(registration.task_id.starts_with('s'));
         assert_eq!(registration.task_id.len(), 9);
         let task =
@@ -357,7 +377,7 @@ mod tests {
 
         // CC :168-219 — completed backgrounded session enqueues the
         // Background session notification exactly once.
-        complete_main_session_task(&registration.task_id, true);
+        complete_main_session_task(&registration.task_id, true, &store);
         let entry = mirror_entry(&store, &registration.task_id);
         assert_eq!(entry.status, "completed");
         assert!(entry.notified);
@@ -374,7 +394,7 @@ mod tests {
         assert!(queued.value.contains(&registration.task_id));
 
         // Duplicate terminal transition stays suppressed by the CAS.
-        complete_main_session_task(&registration.task_id, true);
+        complete_main_session_task(&registration.task_id, true, &store);
         assert_eq!(
             crate::utils::message_queue_manager::get_command_queue_length(),
             0
@@ -396,8 +416,8 @@ mod tests {
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let store = store();
 
-        let first = register_main_session_task("first", Some(store.clone()), None, None);
-        let second = register_main_session_task("second", Some(store.clone()), None, None);
+        let first = register_main_session_task("first", &store, None, None);
+        let second = register_main_session_task("second", &store, None, None);
 
         // CC :270-302 — foreground the first task.
         assert!(foreground_main_session_task(&first.task_id, &store).is_some());
@@ -434,7 +454,7 @@ mod tests {
 
         // CC :199-218 — a foregrounded completion sets notified WITHOUT an
         // XML notification.
-        complete_main_session_task(&second.task_id, false);
+        complete_main_session_task(&second.task_id, false, &store);
         let entry = mirror_entry(&store, &second.task_id);
         assert_eq!(entry.status, "failed");
         assert!(entry.notified);
@@ -448,6 +468,43 @@ mod tests {
         assert!(foreground_main_session_task("missing", &store).is_none());
 
         for id in [&first.task_id, &second.task_id] {
+            let _ = crate::utils::task::disk_output::cleanup_task_output(id);
+        }
+        crate::utils::message_queue_manager::clear_command_queue();
+        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
+    }
+
+    /// CC `:116-122`: the main-session task's process-exit cleanup removes
+    /// its entry (it does not kill it), and `completeMainSessionTask`
+    /// unregisters it (`:185`).
+    #[test]
+    fn shutdown_cleanup_removes_the_entry_and_completion_unregisters_it() {
+        let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
+        crate::utils::message_queue_manager::clear_command_queue();
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
+        let store = store();
+
+        let removed = register_main_session_task("removed at exit", &store, None, None);
+        assert!(store.get().tasks.contains_key(&removed.task_id));
+        crate::utils::cleanup_registry::run_cleanup_functions_sync();
+        assert!(!store.get().tasks.contains_key(&removed.task_id));
+        assert!(crate::tasks::local_agent_task::get_local_agent_task(&removed.task_id).is_none());
+
+        let completed = register_main_session_task("completed", &store, None, None);
+        let registration = crate::tasks::local_agent_task::get_local_agent_task(&completed.task_id)
+            .and_then(|task| task.unregister_cleanup)
+            .expect("registered with a cleanup");
+        complete_main_session_task(&completed.task_id, true, &store);
+        assert!(
+            !registration.unregister(),
+            "completeMainSessionTask unregistered it"
+        );
+
+        for id in [&removed.task_id, &completed.task_id] {
             let _ = crate::utils::task::disk_output::cleanup_task_output(id);
         }
         crate::utils::message_queue_manager::clear_command_queue();

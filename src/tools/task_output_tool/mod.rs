@@ -194,7 +194,9 @@ fn mark_task_notified(task_id: &str, app_store: Option<&crate::state::store::App
     }) {
         crate::tasks::local_shell_task::mark_task_notified(task_id, store);
     } else if crate::tasks::local_agent_task::task_identity_snapshot(task_id).is_some() {
-        crate::tasks::local_agent_task::mark_agent_task_notified(task_id);
+        if let Some(store) = app_store {
+            crate::tasks::local_agent_task::mark_agent_task_notified(task_id, store);
+        }
     } else {
         crate::tasks::in_process_teammate_task::mark_in_process_teammate_notified(task_id);
     }
@@ -569,6 +571,10 @@ mod tests {
             "Use for general tasks",
             crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
         );
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
         crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
                 agent_id: task_id.clone(),
@@ -577,6 +583,7 @@ mod tests {
                 selected_agent: agent,
                 tool_use_id: None,
             },
+            &store,
         );
         crate::tasks::local_agent_task::complete_agent_task(
             &crate::tools::agent_tool::agent_tool_utils::CompletedAgentRun {
@@ -589,11 +596,12 @@ mod tests {
                 total_tokens: 2,
                 usage: None,
             },
+            &store,
         );
 
         let output = task_output_output(
             &serde_json::json!({"task_id": task_id}),
-            None,
+            Some(&store),
             &crate::tool::AbortController::default(),
             None,
             None,
@@ -617,6 +625,10 @@ mod tests {
         crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
         crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
                 agent_id: task_id.clone(),
@@ -629,6 +641,7 @@ mod tests {
                 ),
                 tool_use_id: None,
             },
+            &store,
         );
 
         let progress_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -638,7 +651,7 @@ mod tests {
         abort.abort();
         let error = task_output_output(
             &serde_json::json!({"task_id": task_id, "timeout": 1000}),
-            None,
+            Some(&store),
             &abort,
             Some(&progress),
             Some("toolu_task_output"),
@@ -657,7 +670,9 @@ mod tests {
                 && task_type == "local_agent"
         ));
 
-        assert!(crate::tasks::local_agent_task::kill_async_agent(&task_id));
+        assert!(crate::tasks::local_agent_task::kill_async_agent(
+            &task_id, &store
+        ));
         assert!(
             !crate::tasks::local_agent_task::get_local_agent_task(&task_id)
                 .unwrap()
@@ -665,7 +680,7 @@ mod tests {
         );
         let output = task_output_output(
             &serde_json::json!({"task_id": task_id, "block": false}),
-            None,
+            Some(&store),
             &crate::tool::AbortController::default(),
             None,
             None,
@@ -692,6 +707,10 @@ mod tests {
         crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
         crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
                 agent_id: task_id.clone(),
@@ -704,16 +723,18 @@ mod tests {
                 ),
                 tool_use_id: None,
             },
+            &store,
         );
 
         let task_id_for_kill = task_id.clone();
+        let store_for_kill = store.clone();
         let args = serde_json::json!({"task_id": task_id.clone(), "timeout": 1000});
         let abort = crate::tool::AbortController::default();
         let (output, killed) = tokio::join!(
-            task_output_output(&args, None, &abort, None, None),
+            task_output_output(&args, Some(&store), &abort, None, None),
             async move {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                crate::tasks::local_agent_task::kill_async_agent(&task_id_for_kill)
+                crate::tasks::local_agent_task::kill_async_agent(&task_id_for_kill, &store_for_kill)
             }
         );
         assert!(killed, "the sibling future must run while TaskOutput waits");

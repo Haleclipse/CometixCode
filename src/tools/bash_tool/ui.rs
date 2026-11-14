@@ -793,10 +793,10 @@ mod tests {
             element! { Text(content: format!("foreground={foreground}")) }
         }
 
-        struct TestAgent(String);
+        struct TestAgent(String, crate::state::store::AppStore);
         impl Drop for TestAgent {
             fn drop(&mut self) {
-                agents::unregister_agent_foreground(&self.0);
+                agents::unregister_agent_foreground(&self.0, &self.1);
                 agents::remove_local_agent_task_entry(&self.0);
             }
         }
@@ -810,7 +810,7 @@ mod tests {
             None,
         );
         let _agent = TestAgent(
-            agents::register_agent_foreground_with_store(
+            agents::register_agent_foreground(
                 agents::RegisterAgentForegroundParams {
                     agent_id: format!("background-hint-{}", uuid::Uuid::new_v4()),
                     description: "background hint".into(),
@@ -823,9 +823,10 @@ mod tests {
                     auto_background_ms: None,
                     tool_use_id: None,
                 },
-                Some(store.clone()),
+                &store,
             )
             .task_id,
+            store.clone(),
         );
 
         let mut app = element! {
