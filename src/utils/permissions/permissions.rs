@@ -456,9 +456,10 @@ pub struct HasPermissionsToUseToolParams<'a> {
     /// Maps to: CC `context.messages` passed into `classifyYoloAction`.
     /// Empty when caller has no transcript (skill shell checks, etc.).
     pub messages: &'a [crate::types::message::Message],
-    /// Optional AppStore for persisting `AppState.denialTracking`
-    /// (CC `context.setAppState({ denialTracking })`).
-    pub app_store: Option<&'a crate::state::store::AppStore>,
+    /// The context's `getAppState`/`setAppState` for `AppState.denialTracking`
+    /// (CC `appState.denialTracking`, `context.setAppState({ denialTracking })`);
+    /// `None` for callers with no context (tests, the bare decision helpers).
+    pub app_store: Option<&'a crate::tool::AppStoreRef>,
     /// Maps to CC `ToolUseContext.localDenialTracking` for isolated subagents.
     /// A clone of the context's handle, not a borrow: CC reads it off `context`
     /// at each use (`permissions.ts:490`, `:556`) and writes it in place with
@@ -488,7 +489,7 @@ pub fn has_permissions_to_use_tool_callback() -> crate::tool::CanUseToolCallback
                         input,
                         context: permission,
                         messages: &context.messages,
-                        app_store: context.app_store.session_store(),
+                        app_store: Some(&context.app_store),
                         local_denial_tracking: context.local_denial_tracking.clone(),
                         abort_signal: Some(context.abort_controller.signal()),
                     },
@@ -695,7 +696,7 @@ fn reset_consecutive_denials_on_allow(
         .or_else(|| {
             params
                 .app_store
-                .and_then(|store| store.get().denial_tracking)
+                .and_then(|app_store| app_store.get_app_state().denial_tracking)
         });
     // CC reads `appState.toolPermissionContext.mode`; this port passes that same
     // permission context in as `params.context` (see `should_try_auto_mode_classifier`).
@@ -2314,7 +2315,7 @@ fn resolve_auto_mode_classifier_decision(
 
 /// Maps to: CC denial state load from localDenialTracking ?? appState.denialTracking.
 fn load_denial_tracking(
-    app_store: Option<&crate::state::store::AppStore>,
+    app_store: Option<&crate::tool::AppStoreRef>,
     local: Option<&crate::tool::SharedDenialTracking>,
 ) -> crate::utils::permissions::denial_tracking::DenialTrackingState {
     use crate::utils::permissions::denial_tracking::create_denial_tracking_state;
@@ -2324,17 +2325,16 @@ fn load_denial_tracking(
     if let Some(local) = local {
         return local.get();
     }
-    if let Some(store) = app_store {
-        if let Some(state) = store.get().denial_tracking {
-            return state;
-        }
+    if let Some(state) = app_store.and_then(|app_store| app_store.get_app_state().denial_tracking)
+    {
+        return state;
     }
     create_denial_tracking_state()
 }
 
 /// Maps to: CC `persistDenialState` — local Object.assign or setAppState.
 fn persist_denial_tracking(
-    app_store: Option<&crate::state::store::AppStore>,
+    app_store: Option<&crate::tool::AppStoreRef>,
     local: Option<&crate::tool::SharedDenialTracking>,
     new_state: crate::utils::permissions::denial_tracking::DenialTrackingState,
 ) {
@@ -2347,13 +2347,14 @@ fn persist_denial_tracking(
         local.set(new_state);
         return;
     }
-    if let Some(store) = app_store {
-        // B3 flip-audit: CC permissions.ts:974 — `if (prev.denialTracking ===
-        // newState) return prev` ("recordSuccess returns the same reference
-        // when state is unchanged"); DenialTrackingState is Copy+PartialEq,
-        // value equality is the exact projection of that same-reference
-        // early-return (denialTracking.ts:33 returns `state` untouched).
-        store.set_state(|prev| {
+    if let Some(app_store) = app_store {
+        // CC `:970-975` `context.setAppState(prev => prev.denialTracking ===
+        // newState ? prev : {...})` ("recordSuccess returns the same
+        // reference when state is unchanged"); DenialTrackingState is
+        // Copy+PartialEq, value equality is the projection of that
+        // same-reference early-return (denialTracking.ts:33 returns `state`
+        // untouched).
+        app_store.set_app_state_decided(|prev| {
             if prev.denial_tracking == Some(new_state) {
                 return crate::state::store::UpdateDecision::Same(());
             }
@@ -8898,7 +8899,7 @@ mod tests {
             input: &input,
             context: &auto_context,
             messages: &[],
-            app_store: Some(&store),
+            app_store: Some(&crate::tool::AppStoreRef::new(store.clone())),
             local_denial_tracking: None,
             abort_signal: None,
         });
@@ -8931,7 +8932,7 @@ mod tests {
             input: &input,
             context: &default_context,
             messages: &[],
-            app_store: Some(&default_store),
+            app_store: Some(&crate::tool::AppStoreRef::new(default_store.clone())),
             local_denial_tracking: None,
             abort_signal: None,
         });
@@ -8985,7 +8986,7 @@ mod tests {
             input: &input,
             context: &auto_context,
             messages: &[],
-            app_store: Some(&store),
+            app_store: Some(&crate::tool::AppStoreRef::new(store.clone())),
             local_denial_tracking: None,
             abort_signal: None,
         });
@@ -9030,9 +9031,9 @@ mod tests {
     /// hardcoded `local_denial_tracking: None`, so the writes fell through to
     /// `app_store` — and `forked_agent.rs:79` hands the child the PARENT's
     /// store. A child that kept getting denied pushed the parent session toward
-    /// `should_fallback_to_prompting`. `writable = false` (`:102`) does not
-    /// protect it: the permission path takes `&AppStore`, not the handle that
-    /// carries the flag.
+    /// `should_fallback_to_prompting`. (The permission path then took
+    /// `&AppStore`, not the handle carrying `writable`; it takes the handle
+    /// now, and the local state still wins first, as in CC.)
     #[test]
     fn isolated_subagent_denials_stay_local_matches_official() {
         use crate::utils::permissions::denial_tracking::{DenialTrackingState, record_denial};
@@ -9089,7 +9090,7 @@ mod tests {
                 input: &input,
                 context: &child.get_app_state().tool_permission_context,
                 messages: &[],
-                app_store: child.app_store.session_store(),
+                app_store: Some(&child.app_store),
                 local_denial_tracking: child.local_denial_tracking.clone(),
                 abort_signal: None,
             },
@@ -9130,7 +9131,7 @@ mod tests {
             "CC shares the parent's handle, which is absent on a main-loop context"
         );
         persist_denial_tracking(
-            shared.app_store.session_store(),
+            Some(&shared.app_store),
             shared.local_denial_tracking.as_ref(),
             record_denial(parent_state),
         );
@@ -9177,7 +9178,7 @@ mod tests {
             input: &input,
             context: &auto_context,
             messages: &[],
-            app_store: Some(&store),
+            app_store: Some(&crate::tool::AppStoreRef::new(store.clone())),
             local_denial_tracking: Some(local.clone()),
             abort_signal: None,
         });

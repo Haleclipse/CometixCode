@@ -84,20 +84,14 @@ pub(crate) fn team_create_output(
         .to_string();
 
     // CC reads the one-team-per-leader guard from AppState
-    // (`appState.teamContext?.teamName`, :133-140); the in-memory record
-    // store is the fallback carrier when no store is mounted — same
-    // resolution order as TeamDelete's team-name lookup.
+    // (`appState.teamContext?.teamName`, :133-140). The in-memory record
+    // store is a Rust-only second source, consulted when the state has no
+    // team context — same resolution order as TeamDelete's team-name lookup.
     let existing_team_name = context
-        .app_store
-        .session_store()
-        .or(context.app_store.tasks_store.as_ref())
-        .and_then(|store| {
-            store
-                .get()
-                .team_context
-                .as_ref()
-                .map(|tc| tc.team_name.clone())
-        })
+        .get_app_state()
+        .team_context
+        .as_ref()
+        .map(|tc| tc.team_name.clone())
         .or_else(|| {
             TEAM_TOOL_STATE
                 .lock()
@@ -131,19 +125,11 @@ pub(crate) fn team_create_output(
         .map(str::to_string);
     // CC `parseUserSpecifiedModel(appState.mainLoopModelForSession ??
     // appState.mainLoopModel ?? getDefaultMainLoopModel())` (:149-153).
-    let app_state = context
-        .app_store
-        .session_store()
-        .or(context.app_store.tasks_store.as_ref())
-        .map(|store| store.get());
+    let app_state = context.get_app_state();
     let lead_model_raw = app_state
-        .as_ref()
-        .and_then(|state| state.main_loop_model_for_session.clone())
-        .or_else(|| {
-            app_state
-                .as_ref()
-                .and_then(|state| state.main_loop_model.clone())
-        })
+        .main_loop_model_for_session
+        .clone()
+        .or_else(|| app_state.main_loop_model.clone())
         .unwrap_or_else(crate::utils::model::model::get_default_main_loop_model);
     let lead_model = Some(crate::utils::model::model::parse_user_specified_model(
         &lead_model_raw,
@@ -168,11 +154,8 @@ pub(crate) fn team_create_output(
     crate::utils::tasks::set_leader_team_name(&task_list_id);
 
     // Maps to: CC `TeamCreateTool.ts:194-212` — the leader's AppState gains
-    // the team context with the lead registered as its first teammate entry.
-    if let Some(store) = context
-        .app_store
-        .session_store()
-        .or(context.app_store.tasks_store.as_ref())
+    // the team context with the lead registered as its first teammate entry,
+    // through `context.setAppState` (`:129`; a no-op for an async subagent).
     {
         let spawned_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -205,7 +188,7 @@ pub(crate) fn team_create_output(
             self_agent_color: None,
             teammates,
         };
-        store.replace_with(move |state| {
+        context.set_app_state(move |state| {
             state.team_context = Some(std::sync::Arc::new(team_context));
         });
     }

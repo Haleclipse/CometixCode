@@ -73,13 +73,14 @@ pub fn call(context: &ToolUseContext, args: &str) -> RenameCall {
         });
     }
 
-    let Some(app_store) = context.app_store.session_store() else {
-        return RenameCall::Output {
-            text: "Cannot rename: app state is unavailable.".to_string(),
-            is_error: true,
-        };
-    };
-    match save_session_name(&session_id, new_name, full_path.as_deref(), app_store) {
+    // CC `rename.ts:77-83` `context.setAppState` — the command's context is
+    // the main thread's, whose store this is.
+    match save_session_name(
+        &session_id,
+        new_name,
+        full_path.as_deref(),
+        &context.app_store.store,
+    ) {
         Ok(()) => RenameCall::Output {
             text: format!("Session renamed to: {new_name}"),
             is_error: false,

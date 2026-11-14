@@ -509,19 +509,19 @@ impl crate::tool::ToolCall for TaskUpdateTool {
             let _ = request;
             // Maps to: CC `TaskUpdateTool.ts:139-143` — the tasks panel
             // auto-expands at the very top of call(), before the existence
-            // check, unless it already is expanded.
-            if let Some(store) = context
-                .app_store
-                .tasks_store
-                .as_ref()
-                .or(context.app_store.session_store())
-            {
-                if store.get().expanded_view != crate::state::app_state_store::ExpandedView::Tasks {
-                    store.replace_with(|state| {
-                        state.expanded_view = crate::state::app_state_store::ExpandedView::Tasks;
-                    });
+            // check, unless it already is expanded, through `context.setAppState`
+            // (a no-op for an async subagent).
+            context.set_app_state_decided(|prev| {
+                if prev.expanded_view == crate::state::app_state_store::ExpandedView::Tasks {
+                    return crate::state::store::UpdateDecision::Same(());
                 }
-            }
+                let mut next = (**prev).clone();
+                next.expanded_view = crate::state::app_state_store::ExpandedView::Tasks;
+                crate::state::store::UpdateDecision::Replace {
+                    next: std::sync::Arc::new(next),
+                    result: (),
+                }
+            });
             // Maps to: CC `TaskUpdateTool.ts:231-265` — TaskCompleted hooks run
             // BEFORE the write, and a blocking one returns `success: false`
             // with no `updatedFields` instead of persisting anything. Note the

@@ -340,13 +340,9 @@ fn live_permission_mode(
 }
 
 /// Maps to: CC `getAppState().mainLoopModel` as read by all three handlers
-/// (`:313`/`:553`/`:848`) when resolving the teammate model. The context's
-/// own value answers when no session store is attached.
+/// (`:313`/`:553`/`:848`) when resolving the teammate model.
 fn live_main_loop_model(context: &crate::tool::ToolUseContext) -> Option<String> {
-    context
-        .session_app_state()
-        .and_then(|state| state.main_loop_model.clone())
-        .or_else(|| context.main_loop_model.clone())
+    context.get_app_state().main_loop_model.clone()
 }
 
 /// Maps to the `{ stdout, stderr, code }` result returned by CC

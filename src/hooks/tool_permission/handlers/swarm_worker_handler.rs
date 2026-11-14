@@ -104,21 +104,27 @@ pub fn handle_swarm_worker_permission(
 /// Maps to: CC `setAppState` → `pendingWorkerRequest: { toolName, toolUseId, description }`.
 /// P4 identity: fresh `Arc::new` per write mirrors CC's whole-object write
 /// (swarmWorkerHandler.ts:62-65/:126-133).
-pub fn set_pending_worker_request(store: &AppStore, pending: Option<PendingWorkerRequest>) {
-    store.replace_with(|state| {
+///
+/// Written through the asker's `ctx.toolUseContext.setAppState`, a no-op for
+/// an async subagent.
+pub fn set_pending_worker_request(
+    app_store: &crate::tool::AppStoreRef,
+    pending: Option<PendingWorkerRequest>,
+) {
+    app_store.set_app_state(|state| {
         state.pending_worker_request = pending.map(std::sync::Arc::new);
     });
 }
 
 /// Maps to: CC `clearPendingRequest` → `pendingWorkerRequest: null`.
-pub fn clear_pending_worker_request(store: &AppStore) {
-    set_pending_worker_request(store, None);
+pub fn clear_pending_worker_request(app_store: &crate::tool::AppStoreRef) {
+    set_pending_worker_request(app_store, None);
 }
 
 /// Apply the pending indicator after a successful forward-to-leader outcome
 /// (CC body after `sendPermissionRequestViaMailbox`).
 pub fn apply_pending_worker_request_from_outcome(
-    store: &AppStore,
+    store: &crate::tool::AppStoreRef,
     outcome: &SwarmWorkerPermissionOutcome,
 ) {
     if let SwarmWorkerPermissionOutcome::ForwardedToLeader {
@@ -150,7 +156,7 @@ pub fn try_resolve_swarm_worker_ask(
     description: &str,
     input: &serde_json::Value,
     suggestions: &[PermissionUpdate],
-    app_store: Option<&AppStore>,
+    app_store: Option<&crate::tool::AppStoreRef>,
     wait_timeout: std::time::Duration,
     mut is_aborted: impl FnMut() -> bool,
 ) -> Option<PromptDecision> {
@@ -471,13 +477,19 @@ mod tests {
     #[test]
     fn apply_pending_worker_request_writes_app_state() {
         let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
+        let mut handles = crate::tool::AppStoreRef::new(store.clone());
         let outcome = handle_swarm_worker_permission(params());
-        apply_pending_worker_request_from_outcome(&store, &outcome);
+        apply_pending_worker_request_from_outcome(&handles, &outcome);
         let pending = store.get().pending_worker_request.clone().unwrap();
         assert_eq!(pending.tool_name, "Bash");
         assert_eq!(pending.tool_use_id, "toolu_1");
         assert_eq!(pending.description, "Run command?");
-        clear_pending_worker_request(&store);
+        clear_pending_worker_request(&handles);
+        assert!(store.get().pending_worker_request.is_none());
+
+        // An async subagent's `setAppState` is a no-op (`forkedAgent.ts:410-412`).
+        handles.writable = false;
+        apply_pending_worker_request_from_outcome(&handles, &outcome);
         assert!(store.get().pending_worker_request.is_none());
     }
 

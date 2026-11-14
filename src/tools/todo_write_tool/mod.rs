@@ -57,49 +57,43 @@ impl TodoWriteOutput {
             .agent_id
             .clone()
             .unwrap_or_else(crate::bootstrap::state::get_session_id);
+        // CC `TodoWriteTool.ts:66-68`: `context.getAppState().todos[todoKey] ?? []`.
         let old_todos = context
-            .app_store
-            .session_store()
-            .map(|store| {
-                store
-                    .get()
-                    .todos
-                    .get(&todo_key)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|item| {
-                        serde_json::json!({
-                            "content": item.content,
-                            "status": match item.status {
-                                crate::utils::todo::types::TodoStatus::Pending => "pending",
-                                crate::utils::todo::types::TodoStatus::InProgress => "in_progress",
-                                crate::utils::todo::types::TodoStatus::Completed => "completed",
-                            },
-                            "activeForm": item.active_form,
-                        })
-                    })
-                    .collect::<Vec<_>>()
+            .get_app_state()
+            .todos
+            .get(&todo_key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| {
+                serde_json::json!({
+                    "content": item.content,
+                    "status": match item.status {
+                        crate::utils::todo::types::TodoStatus::Pending => "pending",
+                        crate::utils::todo::types::TodoStatus::InProgress => "in_progress",
+                        crate::utils::todo::types::TodoStatus::Completed => "completed",
+                    },
+                    "activeForm": item.active_form,
+                })
             })
-            .unwrap_or_default();
+            .collect::<Vec<_>>();
         let parsed_new = parse_todo_items(&todos);
         // Maps to: CC `todos.every(status === completed)` — empty array is allDone.
         let all_done = todos
             .iter()
             .all(|item| item.get("status").and_then(|v| v.as_str()) == Some("completed"));
-        if let Some(store) = context.app_store.session_store() {
-            // Maps to: CC TodoWriteTool `setAppState` writing `todos[todoKey]`.
-            // All-done → store `[]` (CC keeps the key with empty array).
-            // P4 identity: make_mut = CC's `{...prev.todos}` map spread.
-            store.replace_with(|state| {
-                let stored = if all_done {
-                    Vec::new()
-                } else {
-                    parsed_new.clone()
-                };
-                std::sync::Arc::make_mut(&mut state.todos).insert(todo_key.clone(), stored);
-            });
-        }
+        // Maps to: CC `TodoWriteTool.ts:88` `context.setAppState` writing
+        // `todos[todoKey]` (a no-op for an async subagent). All-done → store
+        // `[]` (CC keeps the key with empty array).
+        // P4 identity: make_mut = CC's `{...prev.todos}` map spread.
+        context.set_app_state(|state| {
+            let stored = if all_done {
+                Vec::new()
+            } else {
+                parsed_new.clone()
+            };
+            std::sync::Arc::make_mut(&mut state.todos).insert(todo_key.clone(), stored);
+        });
         // Maps to: CC TodoWriteTool.call verificationNudgeNeeded gate.
         let verification_nudge_needed =
             crate::tools::agent_tool::built_in_agents::is_verification_agent_enabled_readonly()
@@ -324,6 +318,32 @@ impl crate::tool::ToolCall for TodoWriteTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CC `TodoWriteTool.ts:88` writes through `context.setAppState`, which
+    /// `createSubagentContext` makes a no-op for an async subagent
+    /// (`forkedAgent.ts:410-412`); the read goes through `getAppState`.
+    #[test]
+    fn todos_go_through_the_contexts_set_app_state() {
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let args = serde_json::json!({
+            "todos": [{"content": "ship", "status": "pending", "activeForm": "Shipping"}]
+        });
+        let mut context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        context.agent_id = Some("agent-todos".to_string());
+
+        context.app_store.writable = false;
+        TodoWriteOutput::from_input(&args, &context);
+        assert!(store.get().todos.get("agent-todos").is_none());
+
+        context.app_store.writable = true;
+        TodoWriteOutput::from_input(&args, &context);
+        assert_eq!(store.get().todos.get("agent-todos").map(Vec::len), Some(1));
+        let output = TodoWriteOutput::from_input(&args, &context);
+        assert_eq!(output.old_todos.len(), 1, "the old todos are read back");
+    }
 
     #[test]
     fn todo_write_tool_call_returns_official_output_schema_and_model_copy() {

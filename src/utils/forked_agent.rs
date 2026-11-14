@@ -128,7 +128,10 @@ pub fn create_subagent_context(
         child.messages = messages;
     }
     child.abort_controller = abort_controller;
-    child.app_store.writable = share_set_app_state;
+    // CC `forkedAgent.ts:410-412` `shareSetAppState ? parentContext.setAppState
+    // : () => {}`: sharing a parent whose setAppState is already a no-op shares
+    // the no-op.
+    child.app_store.writable = share_set_app_state && parent.app_store.writable;
     child.app_store.avoid_permission_prompts_overlay = avoid_prompts;
     child.app_store.tasks_store = root_store;
     if let Some(get_app_state) = get_app_state {
@@ -1017,6 +1020,36 @@ mod tests {
                 .unwrap()
                 .same_identity(&override_handle)
         );
+    }
+
+    #[test]
+    fn sharing_a_no_op_set_app_state_shares_the_no_op() {
+        // CC `forkedAgent.ts:410-412`: `shareSetAppState ?
+        // parentContext.setAppState : () => {}` — a sync agent started by an
+        // async one (an in-process teammate, `inProcessRunner.ts:1193`) gets
+        // the parent's no-op.
+        let mut parent = ToolUseContext::default();
+        parent.app_store.writable = false;
+        let shared = create_subagent_context(
+            &parent,
+            SubagentContextOverrides {
+                share_set_app_state: true,
+                ..Default::default()
+            },
+        );
+        assert!(!shared.app_store.writable);
+
+        parent.app_store.writable = true;
+        let shared = create_subagent_context(
+            &parent,
+            SubagentContextOverrides {
+                share_set_app_state: true,
+                ..Default::default()
+            },
+        );
+        assert!(shared.app_store.writable);
+        let isolated = create_subagent_context(&parent, SubagentContextOverrides::default());
+        assert!(!isolated.app_store.writable);
     }
 
     #[test]

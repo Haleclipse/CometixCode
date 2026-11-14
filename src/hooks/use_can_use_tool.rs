@@ -382,8 +382,9 @@ pub struct CanUseToolParams<'a> {
     /// Conversation history for auto-mode classifier.
     /// Maps to: CC `ToolUseContext.messages` → `classifyYoloAction(context.messages, ...)`.
     pub(super) messages: &'a [crate::types::message::Message],
-    /// Optional AppStore for persisting `denialTracking` (CC `context.setAppState`).
-    pub(super) app_store: Option<&'a crate::state::store::AppStore>,
+    /// The context's `getAppState`/`setAppState` for `denialTracking`
+    /// (CC `appState.denialTracking`, `context.setAppState`).
+    pub(super) app_store: Option<&'a crate::tool::AppStoreRef>,
     /// Maps to CC `ToolUseContext.localDenialTracking` for isolated subagents.
     /// The context's shared handle, mirroring CC's in-place `Object.assign`
     /// write (`permissions.ts:967-968`).
@@ -417,7 +418,7 @@ impl<'a> CanUseToolParams<'a> {
             tool_use_id,
             force_decision,
             messages: &context.messages,
-            app_store: context.app_store.session_store(),
+            app_store: Some(&context.app_store),
             local_denial_tracking: context.local_denial_tracking.clone(),
             abort_signal: Some(context.abort_controller.signal()),
         }
@@ -835,7 +836,7 @@ pub fn check_can_use_tool(
     context: &ToolPermissionContext,
     tool_use_context: Option<&crate::tool::ToolUseContext>,
     messages: &[crate::types::message::Message],
-    app_store: Option<&crate::state::store::AppStore>,
+    app_store: Option<&crate::tool::AppStoreRef>,
     local_denial_tracking: Option<crate::tool::SharedDenialTracking>,
     abort_signal: Option<anthropic_sdk::AbortSignal>,
 ) -> CanUseToolResult {
@@ -890,11 +891,12 @@ pub fn can_use_tool_or_queue_permission_for_params(
 
 /// Like [`can_use_tool_or_queue_permission_for_params`], but when running as a
 /// swarm worker forwards Ask to the leader (CC `handleSwarmWorkerPermission`)
-/// and writes `AppState.pendingWorkerRequest` for the waiting indicator.
+/// and writes `AppState.pendingWorkerRequest` for the waiting indicator
+/// through the asker's `setAppState` (`swarmWorkerHandler.ts:62`, `:126`).
 pub fn can_use_tool_or_queue_permission_for_params_with_store(
     params: CanUseToolParams<'_>,
     queue: &mut Vec<ToolUseConfirm>,
-    app_store: Option<&crate::state::store::AppStore>,
+    app_store: Option<&crate::tool::AppStoreRef>,
 ) -> CanUseToolResult {
     let abort_controller = params
         .tool_use_context
@@ -1093,7 +1095,9 @@ async fn ask_through_the_repl_dialog(
             &request.description,
             &request.input,
             &[],
-            context.app_store.session_store(),
+            // `swarmWorkerHandler.ts:62`, `:126` `ctx.toolUseContext.setAppState`:
+            // the asker's handle, a no-op for an async subagent.
+            Some(&context.app_store),
             wait_timeout,
             // `swarmWorkerHandler.ts:135-145`: the worker's abort settles it.
             || context.abort_controller.is_aborted(),

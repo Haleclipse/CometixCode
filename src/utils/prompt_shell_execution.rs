@@ -114,8 +114,10 @@ fn execute_prompt_shell_command(
                 context: &effective_context.get_app_state().tool_permission_context,
                 // Maps to CC classifyYoloAction(context.messages, ...).
                 messages: &effective_context.messages,
-                app_store: None,
-                local_denial_tracking: None,
+                // CC `promptShellExecution.ts:98-104` passes the whole
+                // `context`, its denial counter included.
+                app_store: Some(&effective_context.app_store),
+                local_denial_tracking: effective_context.local_denial_tracking.clone(),
                 // Maps to: CC `context.abortController.signal` → classifyYoloAction / sideQuery.
                 abort_signal: Some(effective_context.abort_controller.signal()),
             },

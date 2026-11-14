@@ -29,10 +29,6 @@ pub async fn call(context: &ToolUseContext, args: &str) -> anyhow::Result<String
     if RESET_ALIASES.contains(&color_arg.as_str()) {
         let session_id = crate::bootstrap::state::get_session_id();
         let full_path = get_transcript_path(None);
-        let app_store = context
-            .app_store
-            .session_store()
-            .ok_or_else(|| anyhow::anyhow!("Cannot set color: app state is unavailable."))?;
 
         // CC :51 awaits saveAgentColor. The existing synchronous transcript
         // writer must run on the blocking pool, never on the retained frame.
@@ -41,7 +37,8 @@ pub async fn call(context: &ToolUseContext, args: &str) -> anyhow::Result<String
         })
         .await??;
 
-        app_store.replace_with(|state| {
+        // CC :53 `context.setAppState`.
+        context.set_app_state(|state| {
             let standalone = state.standalone_agent_context.get_or_insert_with(|| {
                 crate::utils::session_restore::RestoredStandaloneAgentContext {
                     name: String::new(),
@@ -62,17 +59,14 @@ pub async fn call(context: &ToolUseContext, args: &str) -> anyhow::Result<String
 
     let session_id = crate::bootstrap::state::get_session_id();
     let full_path = get_transcript_path(None);
-    let app_store = context
-        .app_store
-        .session_store()
-        .ok_or_else(|| anyhow::anyhow!("Cannot set color: app state is unavailable."))?;
     let saved_color = color_arg.clone();
     tokio::task::spawn_blocking(move || {
         save_agent_color(&session_id, &saved_color, Some(&full_path))
     })
     .await??;
 
-    app_store.replace_with(|state| {
+    // CC :82 `context.setAppState`.
+    context.set_app_state(|state| {
         let standalone = state.standalone_agent_context.get_or_insert_with(|| {
             crate::utils::session_restore::RestoredStandaloneAgentContext {
                 name: String::new(),

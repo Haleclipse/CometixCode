@@ -245,19 +245,19 @@ impl crate::tool::ToolCall for TaskCreateTool {
             }
             // Maps to: CC `TaskCreateTool.ts:115-119` — creating a task
             // auto-expands the tasks panel unless it already is expanded
-            // (`if (prev.expandedView === 'tasks') return prev`).
-            if let Some(store) = context
-                .app_store
-                .tasks_store
-                .as_ref()
-                .or(context.app_store.session_store())
-            {
-                if store.get().expanded_view != crate::state::app_state_store::ExpandedView::Tasks {
-                    store.replace_with(|state| {
-                        state.expanded_view = crate::state::app_state_store::ExpandedView::Tasks;
-                    });
+            // (`if (prev.expandedView === 'tasks') return prev`), through
+            // `context.setAppState` (a no-op for an async subagent).
+            context.set_app_state_decided(|prev| {
+                if prev.expanded_view == crate::state::app_state_store::ExpandedView::Tasks {
+                    return crate::state::store::UpdateDecision::Same(());
                 }
-            }
+                let mut next = (**prev).clone();
+                next.expanded_view = crate::state::app_state_store::ExpandedView::Tasks;
+                crate::state::store::UpdateDecision::Replace {
+                    next: std::sync::Arc::new(next),
+                    result: (),
+                }
+            });
             crate::tool::ToolResult {
                 data: crate::tool::ToolOutput::TaskCreate(output),
                 new_messages: Vec::new(),

@@ -180,40 +180,38 @@ impl McpAuthTool {
                     )
                     .await;
                     let tool_count = result.tools.len();
-                    if background_app_store.writable {
-                        if let Some(store) = background_app_store.session_store() {
-                            store.replace_with(|app| {
-                                let mut mcp = (*app.mcp).clone();
-                                // Maps to: CC McpAuthTool.ts:146-168, whose
-                                // updater intentionally differs from the hook:
-                                // map existing clients only; use prefix-only
-                                // command removal; retain absent resources.
-                                let prefix = format!(
-                                    "mcp__{}__",
-                                    crate::services::mcp::normalization::normalize_name_for_mcp(
-                                        &background_server_name
-                                    )
-                                );
-                                if let Some(existing) = mcp
-                                    .clients
-                                    .iter_mut()
-                                    .find(|client| client.name() == background_server_name)
-                                {
-                                    *existing = result.server;
-                                }
-                                mcp.tools.retain(|tool| !tool.name.starts_with(&prefix));
-                                mcp.tools.extend(result.tools);
-                                mcp.commands
-                                    .retain(|command| !command.name.starts_with(&prefix));
-                                mcp.commands.extend(result.commands);
-                                if let Some(resources) = result.resources {
-                                    mcp.resources
-                                        .insert(background_server_name.clone(), resources);
-                                }
-                                app.mcp = std::sync::Arc::new(mcp);
-                            });
+                    // CC `:142` — the `setAppState` taken off the context at
+                    // `:124`, a no-op for an async subagent.
+                    background_app_store.set_app_state(|app| {
+                        let mut mcp = (*app.mcp).clone();
+                        // Maps to: CC McpAuthTool.ts:146-168, whose updater
+                        // intentionally differs from the hook: map existing
+                        // clients only; use prefix-only command removal;
+                        // retain absent resources.
+                        let prefix = format!(
+                            "mcp__{}__",
+                            crate::services::mcp::normalization::normalize_name_for_mcp(
+                                &background_server_name
+                            )
+                        );
+                        if let Some(existing) = mcp
+                            .clients
+                            .iter_mut()
+                            .find(|client| client.name() == background_server_name)
+                        {
+                            *existing = result.server;
                         }
-                    }
+                        mcp.tools.retain(|tool| !tool.name.starts_with(&prefix));
+                        mcp.tools.extend(result.tools);
+                        mcp.commands
+                            .retain(|command| !command.name.starts_with(&prefix));
+                        mcp.commands.extend(result.commands);
+                        if let Some(resources) = result.resources {
+                            mcp.resources
+                                .insert(background_server_name.clone(), resources);
+                        }
+                        app.mcp = std::sync::Arc::new(mcp);
+                    });
                     tracing::debug!(
                         server = %background_server_name,
                         "OAuth complete, reconnected with {tool_count} tool(s)"

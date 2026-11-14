@@ -138,10 +138,10 @@ pub struct AppStoreRef {
     /// Whether [`Self::store`] is a session's store (`true`) or the private one
     /// a context starts with.
     ///
-    /// Transitional. Bookkeeping that is skipped when no session store is
-    /// attached reads it through [`Self::session_store`] and
-    /// [`ToolUseContext::session_app_state`]; it goes away with them
-    /// (`docs/STATE_MODEL_FIDELITY_CENSUS.md` §6.6).
+    /// Transitional. File history, task registration and task reads that are
+    /// skipped when no session store is attached read it through
+    /// [`Self::session_store`]; it goes away with it
+    /// (`docs/research/sm6-store-handles-2026-11-14.md` §三).
     pub attached: bool,
     /// Maps to: CC `shareSetAppState` (default true).
     pub writable: bool,
@@ -186,7 +186,8 @@ impl AppStoreRef {
     ///
     /// Transitional, like [`Self::attached`]: the callers are the ones that
     /// reach into the store directly for session bookkeeping (file history,
-    /// todos, task registration) instead of going through `setAppState`, and
+    /// task registration, task reads) instead of going through CC's handles
+    /// (`updateFileHistoryState`, `setAppStateForTasks`, `getAppState`), and
     /// that skipped it for a context with no session behind it.
     pub fn session_store(&self) -> Option<&crate::state::store::AppStore> {
         self.attached.then_some(&self.store)
@@ -227,6 +228,22 @@ impl AppStoreRef {
             return;
         }
         self.store.replace_with(f);
+    }
+
+    /// The handle-only body of [`ToolUseContext::set_app_state_decided`]: a
+    /// `setAppState` whose CC updater has a `return prev` branch, so the
+    /// closure observes the current root and returns `Same`/`Replace`. Same
+    /// `writable` gate as [`Self::set_app_state`].
+    pub fn set_app_state_decided(
+        &self,
+        updater: impl FnOnce(
+            &crate::state::store::AppStateRoot,
+        ) -> crate::state::store::UpdateDecision<()>,
+    ) {
+        if !self.writable {
+            return;
+        }
+        self.store.set_state(updater);
     }
 }
 
@@ -1538,16 +1555,6 @@ impl ToolUseContext {
         self.app_store.get_app_state()
     }
 
-    /// [`Self::get_app_state`], but only when a session's store is attached.
-    ///
-    /// Transitional, like [`AppStoreRef::session_store`]: for the readers that
-    /// skip their work, or fall back to a context option, when no session is
-    /// behind the context. See [`AppStoreRef::attached`].
-    pub fn session_app_state(
-        &self,
-    ) -> Option<std::sync::Arc<crate::state::app_state_store::AppState>> {
-        self.app_store.attached.then(|| self.get_app_state())
-    }
 
     /// Maps to: CC wrapping `getAppState` on a context copy —
     ///
@@ -1597,10 +1604,7 @@ impl ToolUseContext {
             &crate::state::store::AppStateRoot,
         ) -> crate::state::store::UpdateDecision<()>,
     ) {
-        if !self.app_store.writable {
-            return;
-        }
-        self.app_store.store.set_state(updater);
+        self.app_store.set_app_state_decided(updater);
     }
 
     /// Maps to: CC `ToolUseContext.setAppStateForTasks`.

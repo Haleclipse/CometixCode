@@ -424,7 +424,7 @@ pub async fn apply_required_can_use_tool_after_hooks(
                 force_decision,
             ),
             &mut Vec::new(),
-            context.app_store.session_store(),
+            Some(&context.app_store),
         )
         .into_decision()?
     };
@@ -916,7 +916,7 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
             callback_decision,
         ),
         permission_queue,
-        context.app_store.session_store(),
+        Some(&context.app_store),
     );
     if let CanUseToolResult::Aborted(error) = &result {
         return permission_check_error_result(

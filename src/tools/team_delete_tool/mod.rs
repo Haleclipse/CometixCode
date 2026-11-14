@@ -58,19 +58,12 @@ pub(crate) fn team_delete_output(
     use crate::utils::swarm::team_helpers::{TEAM_TOOL_STATE, cleanup_team_directories};
 
     // CC reads the team name from AppState (`appState.teamContext?.teamName`,
-    // :73-74); the in-memory record store is the Rust carrier behind it.
-    let store = context
-        .app_store
-        .session_store()
-        .or(context.app_store.tasks_store.as_ref());
-    let team_name = store
-        .and_then(|store| {
-            store
-                .get()
-                .team_context
-                .as_ref()
-                .map(|tc| tc.team_name.clone())
-        })
+    // :72-74); the in-memory record store is the Rust carrier behind it.
+    let team_name = context
+        .get_app_state()
+        .team_context
+        .as_ref()
+        .map(|tc| tc.team_name.clone())
         .or_else(|| {
             TEAM_TOOL_STATE
                 .lock()
@@ -111,14 +104,12 @@ pub(crate) fn team_delete_output(
     }
 
     // CC clears teamContext and the inbox unconditionally (:118-124), even
-    // when no team name was found.
-    if let Some(store) = store {
-        store.replace_with(|state| {
-            state.team_context = None;
-            state.inbox =
-                std::sync::Arc::new(crate::hooks::use_inbox_poller::InboxState::default());
-        });
-    }
+    // when no team name was found, through `context.setAppState` (a no-op for
+    // an async subagent).
+    context.set_app_state(|state| {
+        state.team_context = None;
+        state.inbox = std::sync::Arc::new(crate::hooks::use_inbox_poller::InboxState::default());
+    });
 
     Ok(match team_name {
         Some(team_name) => TeamDeleteOutput {

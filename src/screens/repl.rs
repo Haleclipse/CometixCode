@@ -272,14 +272,14 @@ fn apply_repl_tool_use_context_options(
     // closure (`AgentTool.tsx:399` → `runAgent.ts:753`).
     context.can_use_tool = can_use_tool.clone();
     // Maps to CC REPL.tsx:3246 getToolUseContext.addNotification. This is
-    // the REPL producer; an arbitrary AppStore elsewhere does not supply it.
-    context.add_notification =
-        crate::tool::AddNotification(context.app_store.session_store().cloned().map(|store| {
-            Arc::new(move |notification| {
-                crate::context::notifications::NotificationsWriter::new(store.clone())
-                    .add_notification(notification);
-            }) as Arc<dyn Fn(crate::context::notifications::Notification) + Send + Sync>
-        }));
+    // the REPL producer, over the REPL's own store, which is this context's;
+    // a context built elsewhere does not get one.
+    let store = context.app_store.store.clone();
+    context.add_notification = crate::tool::AddNotification(Some(Arc::new(move |notification| {
+        crate::context::notifications::NotificationsWriter::new(store.clone())
+            .add_notification(notification);
+    })
+        as Arc<dyn Fn(crate::context::notifications::Notification) + Send + Sync>));
     // Maps to: CC REPL.tsx
     //   thinkingConfig: s.thinkingEnabled !== false ? thinkingConfig : { type: 'disabled' }
     context.thinking_config = Some(if thinking_enabled == Some(false) {

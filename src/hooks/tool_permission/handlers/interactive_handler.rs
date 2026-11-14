@@ -608,6 +608,16 @@ pub async fn recheck_permission(
         .unwrap_or(&state)
         .tool_permission_context
         .as_ref();
+    // The asker's `getAppState`/`setAppState` for the denial counter, as the
+    // asker's context carries them into `hasPermissionsToUseTool`.
+    let repl_handles;
+    let asking_app_store = match entry.asking_app_store.as_ref() {
+        Some(asking_app_store) => asking_app_store,
+        None => {
+            repl_handles = crate::tool::AppStoreRef::new(app_store.clone());
+            &repl_handles
+        }
+    };
     let fresh = crate::utils::permissions::permissions::has_permissions_to_use_tool_async(
         crate::utils::permissions::permissions::HasPermissionsToUseToolParams {
             tool_use_id: &request.tool_use_id,
@@ -617,7 +627,7 @@ pub async fn recheck_permission(
             input: &request.input,
             context: asking_context,
             messages: &[],
-            app_store: Some(app_store),
+            app_store: Some(asking_app_store),
             local_denial_tracking: None,
             abort_signal: None,
         },

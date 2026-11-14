@@ -566,12 +566,11 @@ where
     let pipeline_messages = messages.clone();
     let pipeline_cache = cache_safe_params.clone();
     tokio::spawn(async move {
-        if pipeline_context.session_app_state().is_some_and(|state| {
-            crate::services::prompt_suggestion::prompt_suggestion::get_suggestion_suppress_reason(
-                &state,
-            )
-            .is_some()
-        }) {
+        if crate::services::prompt_suggestion::prompt_suggestion::get_suggestion_suppress_reason(
+            &pipeline_context.get_app_state(),
+        )
+        .is_some()
+        {
             return;
         }
         let speculated = pipeline_messages
@@ -658,7 +657,7 @@ pub async fn accept_speculation(
     context: &ToolUseContext,
     clean_message_count: usize,
 ) -> Option<SpeculationResult> {
-    let state = context.session_app_state()?.speculation.clone();
+    let state = context.get_app_state().speculation.clone();
     let SpeculationState::Active(active) = state else {
         return None;
     };
@@ -691,12 +690,10 @@ pub async fn accept_active_speculation(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let boundary = context
-        .session_app_state()
-        .and_then(|state| match &state.speculation {
-            SpeculationState::Active(latest) if latest.id == active.id => latest.boundary.clone(),
-            _ => active.boundary.clone(),
-        });
+    let boundary = match &context.get_app_state().speculation {
+        SpeculationState::Active(latest) if latest.id == active.id => latest.boundary.clone(),
+        _ => active.boundary.clone(),
+    };
     let completed_at = boundary
         .as_ref()
         .map(boundary_completed_at)
@@ -839,31 +836,15 @@ pub fn abort_speculation_for_store(store: &crate::state::store::AppStore) -> boo
     true
 }
 
+/// Maps to CC `abortSpeculation(setAppState)` (`speculation.ts:802-833`): its
+/// callers pass the REPL's `setAppState` (`PromptInput.tsx:1162`, `:2245`,
+/// `:2480`, `usePromptSuggestion.ts:67`, `speculation.ts:412`), which is the
+/// store of the context they hand here.
 pub async fn abort_speculation(context: &ToolUseContext) {
-    if let Some(store) = context
-        .app_store
-        .session_store()
-        .or(context.app_store.tasks_store.as_ref())
-    {
-        if let Some(active) = take_active_speculation_from_store(store) {
-            active.abort_controller.abort();
-            safe_remove_overlay(&overlay_path(&active.id)).await;
-        }
-        return;
+    if let Some(active) = take_active_speculation_from_store(&context.app_store.store) {
+        active.abort_controller.abort();
+        safe_remove_overlay(&overlay_path(&active.id)).await;
     }
-
-    let active = context
-        .session_app_state()
-        .and_then(|state| match &state.speculation {
-            SpeculationState::Active(active) => Some(active.clone()),
-            SpeculationState::Idle => None,
-        });
-    let Some(active) = active else {
-        return;
-    };
-    active.abort_controller.abort();
-    safe_remove_overlay(&overlay_path(&active.id)).await;
-    reset_speculation_state(context);
 }
 
 /// Maps to CC `prepareMessagesForInjection(...)`.

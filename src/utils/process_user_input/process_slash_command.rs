@@ -1031,8 +1031,11 @@ pub(crate) fn call_fast(
     let arg = args.js_trim().to_lowercase();
     // A headless session never reaches this: its command table holds no
     // local-jsx command (`main.tsx:3691-3699`, `main::headless_commands`).
-    if let (Some(store), "on" | "off") = (context.app_store.session_store(), arg.as_str()) {
-        let result = commands::fast::handle_fast_mode_shortcut(arg == "on", store);
+    if matches!(arg.as_str(), "on" | "off") {
+        // The command's context is the main thread's; its store is the
+        // `getAppState`/`setAppState` CC hands `handleFastModeShortcut`.
+        let result =
+            commands::fast::handle_fast_mode_shortcut(arg == "on", &context.app_store.store);
         return local_command_ui_done_messages(
             uuid,
             invocation(command, args),
@@ -1257,8 +1260,8 @@ pub(crate) fn call_model(
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
 ) -> ProcessUserInputBaseResult {
-    let state = context.session_app_state();
-    match commands::model::call(args, state.as_deref()) {
+    let state = context.get_app_state();
+    match commands::model::call(args, Some(&state)) {
         commands::model::ModelCall::Done(done) => {
             local_command_ui_done_messages(uuid, invocation(command, args), done)
         }
@@ -3099,8 +3102,30 @@ mod tests {
 
     #[test]
     fn rename_failed_call_matches_official_empty_local_jsx_result() {
-        // processSlashCommand.tsx:844-858 catches a failed call before onDone;
-        // this native missing-AppStore boundary exercises that error carrier.
+        // processSlashCommand.tsx:844-858 catches a failed call before onDone.
+        // A directory where the transcript should be makes the title write
+        // (`rename.ts:57` `saveCustomTitle`) fail.
+        let _env_lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _write_enabled =
+            crate::utils::test_env::EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let root =
+            std::env::temp_dir().join(format!("cometix-rename-fail-{}", uuid::Uuid::new_v4()));
+        struct RestoreSession(String, Option<std::path::PathBuf>, std::path::PathBuf);
+        impl Drop for RestoreSession {
+            fn drop(&mut self) {
+                crate::utils::session_storage::clear_session_metadata();
+                crate::bootstrap::state::switch_session(self.0.clone(), self.1.clone());
+                let _ = std::fs::remove_dir_all(&self.2);
+            }
+        }
+        let _session = RestoreSession(
+            crate::bootstrap::state::get_session_id(),
+            crate::bootstrap::state::get_session_project_dir(),
+            root.clone(),
+        );
+        crate::bootstrap::state::switch_session("rename-fail-session", Some(root));
+        std::fs::create_dir_all(crate::utils::session_storage::get_transcript_path(None)).unwrap();
+
         let result = process_slash_command_with_context(
             "/rename unavailable",
             None,
@@ -3108,6 +3133,7 @@ mod tests {
             &crate::tool::ToolUseContext::default(),
             Vec::new(),
         );
+
         assert!(result.messages.is_empty());
         assert!(!result.should_query);
         assert!(result.local_action.is_none());
