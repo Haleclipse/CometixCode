@@ -1690,11 +1690,8 @@ fn launch_background_agent(
             selected_agent: agent_definition.clone(),
             tool_use_id: parent_tool_use_id.map(ToOwned::to_owned),
         },
-        context
-            .app_store
-            .tasks_store
-            .clone()
-            .or_else(|| context.app_store.session_store().cloned()),
+        // CC `AgentTool.tsx:409-412` `setAppStateForTasks ?? setAppState`.
+        Some(context.app_store.store_for_tasks().clone()),
     );
 
     let mut background_context = context.clone();
@@ -2400,11 +2397,8 @@ impl crate::tool::ToolCall for AgentTool {
                                 auto_background_ms: get_auto_background_ms_for_agent_tool(),
                                 tool_use_id: Some(request.tool_use_id.clone()),
                             },
-                            context
-                                .app_store
-                                .tasks_store
-                                .clone()
-                                .or_else(|| context.app_store.session_store().cloned()),
+                            // CC `AgentTool.tsx:409-412`.
+                            Some(context.app_store.store_for_tasks().clone()),
                         )
                     });
                     // Maps to CC `:1114` `foregroundTaskId = registration.taskId`, which

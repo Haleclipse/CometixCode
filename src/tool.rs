@@ -138,10 +138,9 @@ pub struct AppStoreRef {
     /// Whether [`Self::store`] is a session's store (`true`) or the private one
     /// a context starts with.
     ///
-    /// Transitional. Task registration and task reads that are skipped when
-    /// no session store is attached read it through
-    /// [`Self::session_store`]; it goes away with it
-    /// (`docs/research/sm6-store-handles-2026-11-14.md` §三).
+    /// Transitional. Task reads that are skipped when no session store is
+    /// attached read it through [`Self::session_store`]; it goes away with
+    /// it (`docs/research/sm6-store-handles-2026-11-14.md` §三).
     pub attached: bool,
     /// Maps to: CC `shareSetAppState` (default true).
     pub writable: bool,
@@ -182,13 +181,22 @@ impl AppStoreRef {
         }
     }
 
+    /// The store CC's `toolUseContext.setAppStateForTasks ??
+    /// toolUseContext.setAppState` writes (`BashTool.tsx:886`,
+    /// `AgentTool.tsx:409-412`, `runAgent.ts:338`, `resumeAgent.ts:57-60`,
+    /// `forkedAgent.ts:416-417`): the root store a subagent was given, else
+    /// this context's own. It ignores [`Self::writable`]: a subagent whose
+    /// `setAppState` is a no-op still registers its tasks in the root store.
+    pub fn store_for_tasks(&self) -> &crate::state::store::AppStore {
+        self.tasks_store.as_ref().unwrap_or(&self.store)
+    }
+
     /// [`Self::store`] when it is a session's store.
     ///
-    /// Transitional, like [`Self::attached`]: the callers are the ones that
-    /// reach into the store directly for session bookkeeping (task
-    /// registration, task reads) instead of going through CC's handles
-    /// (`setAppStateForTasks`, `getAppState`), and that skipped it for a
-    /// context with no session behind it.
+    /// Transitional, like [`Self::attached`]: the callers are the task reads
+    /// that reach into the store directly instead of going through CC's
+    /// `getAppState`/`setAppState`, and that skip it for a context with no
+    /// session behind it.
     pub fn session_store(&self) -> Option<&crate::state::store::AppStore> {
         self.attached.then_some(&self.store)
     }
@@ -1699,11 +1707,7 @@ impl ToolUseContext {
     ) {
         // B2/B3: same deal as `set_app_state` — always-Replace until the
         // per-caller Same audit at the flip.
-        self.app_store
-            .tasks_store
-            .as_ref()
-            .unwrap_or(&self.app_store.store)
-            .replace_with(f);
+        self.app_store.store_for_tasks().replace_with(f);
     }
 
     /// Maps to CC reading/writing `ToolUseContext.options` as one object in

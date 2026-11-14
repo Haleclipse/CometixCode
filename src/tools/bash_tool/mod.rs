@@ -582,14 +582,6 @@ pub(crate) struct BashProgressData {
     timeout_ms: Option<u64>,
 }
 
-fn task_store(context: &crate::tool::ToolUseContext) -> Option<crate::state::store::AppStore> {
-    context
-        .app_store
-        .tasks_store
-        .clone()
-        .or_else(|| context.app_store.session_store().cloned())
-}
-
 enum BackgroundStart {
     Started(String),
     AlreadySettled,
@@ -603,8 +595,6 @@ fn spawn_background_task(
     context: &crate::tool::ToolUseContext,
     tool_use_id: Option<&str>,
 ) -> Result<String, String> {
-    let store = task_store(context)
-        .ok_or_else(|| "Background command requires an AppState task store".to_string())?;
     crate::tasks::local_shell_task::spawn_shell_task(
         crate::tasks::local_shell_task::LocalShellSpawnInput {
             command: command.to_string(),
@@ -614,7 +604,11 @@ fn spawn_background_task(
             agent_id: context.agent_id.clone(),
             kind: None,
         },
-        &store,
+        // CC `BashTool.tsx:884-886`: `setAppState:
+        // toolUseContext.setAppStateForTasks ?? setAppState` — "the
+        // always-shared task channel so async agents' background bash tasks
+        // are actually registered (and killable on agent exit)".
+        context.app_store.store_for_tasks(),
     )
 }
 
@@ -679,7 +673,6 @@ fn run_shell_command(
     let background_disabled = *IS_BACKGROUND_TASKS_DISABLED;
     let should_auto_background = !background_disabled
         && is_auto_backgrounding_allowed(command)
-        && task_store(context).is_some()
         && crate::utils::session_storage::is_session_write_enabled();
     let dangerously_disable_sandbox = args
         .get("dangerouslyDisableSandbox")
@@ -841,21 +834,19 @@ fn run_shell_command(
                 && crate::utils::session_storage::is_session_write_enabled()
             {
                 if foreground_task_id.lock().is_ok_and(|id| id.is_none()) {
-                    if let Some(store) = task_store(context) {
-                        let id = crate::tasks::local_shell_task::register_foreground(
-                            crate::tasks::local_shell_task::LocalShellSpawnInput {
-                                command: command.to_string(),
-                                description: description.to_string(),
-                                shell_command: shell_command.clone(),
-                                tool_use_id: tool_use_id.map(ToOwned::to_owned),
-                                agent_id: context.agent_id.clone(),
-                                kind: None,
-                            },
-                            &store,
-                        );
-                        if let Ok(mut slot) = foreground_task_id.lock() {
-                            *slot = Some(id);
-                        }
+                    let id = crate::tasks::local_shell_task::register_foreground(
+                        crate::tasks::local_shell_task::LocalShellSpawnInput {
+                            command: command.to_string(),
+                            description: description.to_string(),
+                            shell_command: shell_command.clone(),
+                            tool_use_id: tool_use_id.map(ToOwned::to_owned),
+                            agent_id: context.agent_id.clone(),
+                            kind: None,
+                        },
+                        context.app_store.store_for_tasks(),
+                    );
+                    if let Ok(mut slot) = foreground_task_id.lock() {
+                        *slot = Some(id);
                     }
                 }
                 context.set_local_ui.call(Some(crate::tool::LocalUiArgs {
@@ -2447,6 +2438,52 @@ mod tests {
                 if task.status == "killed" && task.notified
         ));
         assert!(crate::utils::task::disk_output::get_task_output_path(&task_id).exists());
+        let _ = std::fs::remove_file(crate::utils::task::disk_output::get_task_output_path(
+            &task_id,
+        ));
+        crate::utils::message_queue_manager::dequeue_all_matching(|queued| {
+            queued.value.contains(&task_id)
+        });
+    }
+
+    #[test]
+    fn a_context_with_no_session_store_registers_its_background_task_in_its_own_store() {
+        // CC `BashTool.tsx:884-886`: `setAppStateForTasks ?? setAppState` —
+        // a main-thread context has no for-tasks handle and writes through
+        // its own `setAppState`; there is no "no store" branch.
+        struct TaskStateGuard;
+        impl Drop for TaskStateGuard {
+            fn drop(&mut self) {
+                crate::tasks::local_shell_task::kill_shell_tasks::kill_all_shell_tasks();
+                crate::tasks::local_shell_task::clear_for_test();
+            }
+        }
+
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _tasks = TaskStateGuard;
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        crate::tasks::local_shell_task::clear_for_test();
+        let context = crate::tool::ToolUseContext::default();
+        assert!(!context.app_store.attached);
+        let output = bash_output(
+            &serde_json::json!({
+                "command": "sleep 30",
+                "run_in_background": true
+            }),
+            &context,
+            Some("toolu_unattached_background"),
+            None,
+        )
+        .expect("explicit background command starts");
+        let task_id = output.background_task_id.expect("background task ID");
+        assert!(matches!(
+            context.app_store.store.get().tasks.get(&task_id).map(|task| task.as_ref()),
+            Some(crate::state::app_state_store::TaskState::LocalShell(task))
+                if task.status == "running" && task.is_backgrounded
+        ));
+
+        crate::tasks::local_shell_task::kill_shell_tasks::kill_all_shell_tasks();
         let _ = std::fs::remove_file(crate::utils::task::disk_output::get_task_output_path(
             &task_id,
         ));

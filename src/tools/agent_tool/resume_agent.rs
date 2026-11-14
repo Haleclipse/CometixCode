@@ -180,12 +180,8 @@ pub async fn resume_agent_background(
             // which tool_use row launched it.
             tool_use_id: params.tool_use_context.tool_use_id.clone(),
         },
-        params
-            .tool_use_context
-            .app_store
-            .tasks_store
-            .clone()
-            .or_else(|| params.tool_use_context.app_store.session_store().cloned()),
+        // CC `resumeAgent.ts:57-60` `setAppStateForTasks ?? setAppState`.
+        Some(params.tool_use_context.app_store.store_for_tasks().clone()),
     );
 
     let mut background_context = params.tool_use_context.clone();

@@ -84,11 +84,9 @@ pub fn create_subagent_context(
         critical_system_reminder_experimental,
         avoid_permission_prompts_overlay,
     } = overrides;
-    let root_store = parent
-        .app_store
-        .tasks_store
-        .clone()
-        .or_else(|| parent.app_store.session_store().cloned());
+    // CC `forkedAgent.ts:416-417` `setAppStateForTasks:
+    // parentContext.setAppStateForTasks ?? parentContext.setAppState`.
+    let root_store = Some(parent.app_store.store_for_tasks().clone());
     let has_get_app_state_override = get_app_state.is_some();
     let avoid_prompts = avoid_permission_prompts_overlay
         .unwrap_or(!has_get_app_state_override && !share_abort_controller);
@@ -1024,6 +1022,35 @@ mod tests {
                 .unwrap()
                 .same_identity(&override_handle)
         );
+    }
+
+    #[test]
+    fn task_registration_reaches_the_root_even_when_set_app_state_is_a_no_op() {
+        // CC `forkedAgent.ts:413-417`: "Task registration/kill must always
+        // reach the root store, even when setAppState is a no-op";
+        // `setAppStateForTasks ?? setAppState` (`BashTool.tsx:886`).
+        // A subagent shares its parent's store and is fenced by `writable`,
+        // so the assertions read the for-tasks handle itself.
+        let root_handle = |context: &ToolUseContext| context.app_store.tasks_store.clone();
+
+        // A context with no session store behind it: its own store is the
+        // root, and its subagents are given it.
+        let own = ToolUseContext::default();
+        assert!(!own.app_store.attached);
+        assert!(own.app_store.store_for_tasks().same_instance(&own.app_store.store));
+        let child = create_subagent_context(&own, SubagentContextOverrides::default());
+        assert!(root_handle(&child).is_some_and(|store| store.same_instance(&own.app_store.store)));
+
+        let root = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let parent = ToolUseContext::default().with_app_store(root.clone());
+        let isolated = create_subagent_context(&parent, SubagentContextOverrides::default());
+        assert!(!isolated.app_store.writable);
+        assert!(root_handle(&isolated).is_some_and(|store| store.same_instance(&root)));
+        let nested = create_subagent_context(&isolated, SubagentContextOverrides::default());
+        assert!(root_handle(&nested).is_some_and(|store| store.same_instance(&root)));
     }
 
     #[test]
