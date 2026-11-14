@@ -763,9 +763,10 @@ pub fn matching_rules_for_input(
 /// trimmed `command` (`:995`) is only for the deny message and the suggestion;
 /// matching takes `input` and the allow returns `updatedInput: input`.
 pub fn bash_tool_check_exact_match_permission(
-    input_command: &str,
+    input: &serde_json::Value,
     tool_permission_context: &ToolPermissionContext,
 ) -> PermissionResult {
+    let input_command = input["command"].as_str().unwrap_or_default();
     let command = input_command.js_trim();
     let matching = matching_rules_for_input(
         input_command,
@@ -795,7 +796,7 @@ pub fn bash_tool_check_exact_match_permission(
     }
     if let Some(rule) = matching.matching_allow_rules.first() {
         return PermissionResult::Allow {
-            updated_input: Some(serde_json::json!({ "command": input_command })),
+            updated_input: Some(input.clone()),
             user_modified: None,
             decision_reason: Some(PermissionDecisionReason::Rule { rule: rule.clone() }),
             tool_use_id: None,
@@ -819,12 +820,13 @@ pub fn bash_tool_check_exact_match_permission(
 /// the too-complex ask of `bashToolHasPermission` (`:1741-1768`). The caller
 /// passes the answer through [`with_segment_rules`].
 pub(super) fn ast_security_result(
-    command: &str,
+    input: &serde_json::Value,
     tool_permission_context: &ToolPermissionContext,
     reason: &str,
     subcommands: &[crate::utils::bash::ast::SimpleCommand],
 ) -> PermissionResult {
-    let exact = bash_tool_check_exact_match_permission(command, tool_permission_context);
+    let command = input["command"].as_str().unwrap_or_default();
+    let exact = bash_tool_check_exact_match_permission(input, tool_permission_context);
     if !matches!(exact, PermissionResult::Passthrough { .. }) {
         return exact;
     }
@@ -1375,15 +1377,15 @@ fn strip_leading_reserved_words(segment: &str) -> &str {
 /// prefix rules skip the compound re-split (`:1077-1080`) and the path check
 /// takes its argv and redirects (`:1112-1119`).
 fn bash_tool_check_permission(
-    input_command: &str,
+    input: &serde_json::Value,
     tool_permission_context: &ToolPermissionContext,
     compound_command_has_cd: bool,
     ast_command: Option<&crate::utils::bash::ast::SimpleCommand>,
     cwd: &std::path::Path,
 ) -> PermissionResult {
+    let input_command = input["command"].as_str().unwrap_or_default();
     let command = input_command.js_trim();
-    let exact_match =
-        bash_tool_check_exact_match_permission(input_command, tool_permission_context);
+    let exact_match = bash_tool_check_exact_match_permission(input, tool_permission_context);
     if matches!(
         exact_match,
         PermissionResult::Deny { .. } | PermissionResult::Ask { .. }
@@ -1442,7 +1444,7 @@ fn bash_tool_check_permission(
     }
     if let Some(rule) = matching.matching_allow_rules.first() {
         return PermissionResult::Allow {
-            updated_input: Some(serde_json::json!({ "command": input_command })),
+            updated_input: Some(input.clone()),
             user_modified: None,
             decision_reason: Some(PermissionDecisionReason::Rule { rule: rule.clone() }),
             tool_use_id: None,
@@ -1465,7 +1467,7 @@ fn bash_tool_check_permission(
 
     if super::read_only_validation::check_read_only_constraints(input_command, cwd) {
         return PermissionResult::Allow {
-            updated_input: Some(serde_json::json!({ "command": input_command })),
+            updated_input: Some(input.clone()),
             user_modified: None,
             decision_reason: Some(PermissionDecisionReason::Other {
                 reason: "Read-only command is allowed".to_string(),
@@ -1490,14 +1492,15 @@ fn bash_tool_check_permission(
 
 /// Maps to: CC `checkCommandAndSuggestRules(...)` (`:1183-1255`).
 fn check_command_and_suggest_rules(
-    command: &str,
+    input: &serde_json::Value,
     tool_permission_context: &ToolPermissionContext,
     command_prefix: Option<&str>,
     compound_command_has_cd: bool,
     ast_parse_succeeded: bool,
     cwd: &std::path::Path,
 ) -> PermissionResult {
-    let exact_match = bash_tool_check_exact_match_permission(command, tool_permission_context);
+    let command = input["command"].as_str().unwrap_or_default();
+    let exact_match = bash_tool_check_exact_match_permission(input, tool_permission_context);
     if matches!(
         exact_match,
         PermissionResult::Deny { .. } | PermissionResult::Ask { .. }
@@ -1507,7 +1510,7 @@ fn check_command_and_suggest_rules(
 
     // CC `:1200-1204` passes no AST command here.
     let permission_result = bash_tool_check_permission(
-        command,
+        input,
         tool_permission_context,
         compound_command_has_cd,
         None,
@@ -1581,10 +1584,10 @@ fn check_command_and_suggest_rules(
 /// explicit deny wins across the full command and every `splitCommand`
 /// subcommand, ask is next, otherwise OS-sandbox execution is auto-allowed.
 pub fn check_sandbox_auto_allow(
-    command: &str,
+    input: &serde_json::Value,
     tool_permission_context: &ToolPermissionContext,
 ) -> PermissionResult {
-    check_sandbox_auto_allow_with_subcommands(command, tool_permission_context, None)
+    check_sandbox_auto_allow_with_subcommands(input, tool_permission_context, None)
 }
 
 /// The same CC `checkSandboxAutoAllow`, called where the AST parse
@@ -1601,7 +1604,7 @@ pub fn check_sandbox_auto_allow(
 /// and auto give `Auto-allowed with sandbox`). The AST spans (`rm -rf x`)
 /// still hit the rule, so Rust denies. Without the pass Rust follows CC.
 pub fn check_sandbox_auto_allow_from_ast(
-    command: &str,
+    input: &serde_json::Value,
     commands: &[crate::utils::bash::ast::SimpleCommand],
     tool_permission_context: &ToolPermissionContext,
 ) -> PermissionResult {
@@ -1609,16 +1612,16 @@ pub fn check_sandbox_auto_allow_from_ast(
         .iter()
         .map(|command| command.text.as_str())
         .collect::<Vec<_>>();
-    check_sandbox_auto_allow_with_subcommands(command, tool_permission_context, Some(&spans))
+    check_sandbox_auto_allow_with_subcommands(input, tool_permission_context, Some(&spans))
 }
 
 fn check_sandbox_auto_allow_with_subcommands(
-    input_command: &str,
+    input: &serde_json::Value,
     tool_permission_context: &ToolPermissionContext,
     ast_spans: Option<&[&str]>,
 ) -> PermissionResult {
     // CC `:1274` `input.command.trim()`.
-    let command = input_command.js_trim();
+    let command = input["command"].as_str().unwrap_or_default().js_trim();
     let full = matching_rules_for_input(
         command,
         tool_permission_context,
@@ -1677,7 +1680,7 @@ fn check_sandbox_auto_allow_with_subcommands(
 
     // CC `:1351-1358` `updatedInput: input`, not the trimmed command.
     PermissionResult::Allow {
-        updated_input: Some(serde_json::json!({ "command": input_command })),
+        updated_input: Some(input.clone()),
         user_modified: None,
         decision_reason: Some(PermissionDecisionReason::Other {
             reason: "Auto-allowed with sandbox (autoAllowBashIfSandboxed enabled)".to_string(),
@@ -1733,7 +1736,15 @@ fn filter_cd_cwd_subcommands<'a>(
 }
 
 /// Maps to: CC `bashToolHasPermission(...)` (`bashPermissions.ts:1663-2557`),
-/// all of `BashTool.checkPermissions` (`BashTool.tsx:755-757`). `command` is
+/// all of `BashTool.checkPermissions` (`BashTool.tsx:755-757`). `input` is
+/// the whole (parsed) tool input. The allows built at this level hand it back
+/// as `updatedInput` (`:2374`, `:2464`, and the exact-match, sandbox and
+/// pipe-segment allows passed through), so that `run_in_background`, `timeout`
+/// and `dangerouslyDisableSandbox` survive the permission decision. Two CC
+/// answers carry only `command`, and stay that way here: the
+/// single-subcommand result (`:2406-2432`, checked with
+/// `{ command: subcommands[0] }`) and acceptEdits mode validation
+/// (`modeValidation.ts:44`). `command` is
 /// `input.command` as the tool received it: CC trims nowhere on the way in, so
 /// the security validators see the leading and trailing characters too. The
 /// AST parse (CC's `bashParser.ts`, `utils/bash/bash_parser.rs`) runs in
@@ -1741,11 +1752,15 @@ fn filter_cd_cwd_subcommands<'a>(
 /// external builds take the legacy path. The Bash prompt-rule classifiers
 /// (`:1859-1971`) are disabled in both.
 pub fn bash_tool_has_permission(
-    command: &str,
-    dangerously_disable_sandbox: bool,
+    input: &serde_json::Value,
     tool_permission_context: &ToolPermissionContext,
     cwd: &std::path::Path,
 ) -> PermissionResult {
+    let command = input["command"].as_str().unwrap_or_default();
+    // CC `shouldUseSandbox(input)` (`:1834`) reads it off the input.
+    let dangerously_disable_sandbox = input["dangerouslyDisableSandbox"]
+        .as_bool()
+        .unwrap_or(false);
     let injection_check_disabled = crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_DISABLE_COMMAND_INJECTION_CHECK").as_deref(),
     );
@@ -1778,7 +1793,7 @@ pub fn bash_tool_has_permission(
         match parsed {
             crate::utils::bash::ast::ParseForSecurityResult::TooComplex { reason, .. } => {
                 return with_segment_rules(
-                    ast_security_result(command, tool_permission_context, &reason, &[]),
+                    ast_security_result(input, tool_permission_context, &reason, &[]),
                     command,
                     &ast_root,
                     None,
@@ -1790,7 +1805,7 @@ pub fn bash_tool_has_permission(
                     crate::utils::bash::ast::check_semantics(&commands)
                 {
                     return with_segment_rules(
-                        ast_security_result(command, tool_permission_context, &reason, &commands),
+                        ast_security_result(input, tool_permission_context, &reason, &commands),
                         command,
                         &ast_root,
                         Some(&commands),
@@ -1846,9 +1861,9 @@ pub fn bash_tool_has_permission(
     {
         let sandbox_auto_allow_result = match ast_commands {
             Some(commands) => {
-                check_sandbox_auto_allow_from_ast(command, commands, tool_permission_context)
+                check_sandbox_auto_allow_from_ast(input, commands, tool_permission_context)
             }
-            None => check_sandbox_auto_allow(command, tool_permission_context),
+            None => check_sandbox_auto_allow(input, tool_permission_context),
         };
         // `has_obscured_command_names`: its deny or ask stands as in CC; only
         // its allow gives way to the checks below.
@@ -1861,8 +1876,7 @@ pub fn bash_tool_has_permission(
 
     // CC `:1846-1854`: only an exact deny returns here; an exact ask rule
     // takes effect where a subcommand matches it (`:1065-1070`).
-    let exact_match_result =
-        bash_tool_check_exact_match_permission(command, tool_permission_context);
+    let exact_match_result = bash_tool_check_exact_match_permission(input, tool_permission_context);
     if matches!(exact_match_result, PermissionResult::Deny { .. }) {
         return exact_match_result;
     }
@@ -1876,14 +1890,9 @@ pub fn bash_tool_has_permission(
         // simple result: the other results returned above.
         let mut command_operator_result =
             super::bash_command_helpers::check_command_operator_permissions(
-                command,
-                |segment| {
-                    bash_tool_has_permission(
-                        segment,
-                        dangerously_disable_sandbox,
-                        tool_permission_context,
-                        cwd,
-                    )
+                input,
+                |segment_input| {
+                    bash_tool_has_permission(segment_input, tool_permission_context, cwd)
                 },
                 super::bash_command_helpers::CommandIdentityCheckers::default(),
                 match &ast_root {
@@ -2064,13 +2073,13 @@ pub fn bash_tool_has_permission(
             );
         }
 
-        // CC `:2239-2246`.
+        // CC `:2239-2246`: `{ command }`, the subcommand alone.
         let subcommand_permission_decisions = subcommands
             .iter()
             .zip(&ast_commands_by_index)
             .map(|(subcommand, ast_command)| {
                 bash_tool_check_permission(
-                    subcommand,
+                    &serde_json::json!({ "command": subcommand }),
                     tool_permission_context,
                     compound_command_has_cd,
                     *ast_command,
@@ -2179,7 +2188,7 @@ pub fn bash_tool_has_permission(
                 .all(|decision| matches!(decision, PermissionResult::Allow { .. }))
         {
             break 'checks PermissionResult::Allow {
-                updated_input: Some(serde_json::json!({ "command": command })),
+                updated_input: Some(input.clone()),
                 user_modified: None,
                 decision_reason: Some(PermissionDecisionReason::SubcommandResults {
                     reasons: decision_reasons(),
@@ -2192,10 +2201,10 @@ pub fn bash_tool_has_permission(
 
         // CC `:2390-2402` asks a prefix function only when a test injects one;
         // the prefix stays null.
-        // CC `:2406-2432`.
+        // CC `:2406-2432`: `{ command: subcommands[0] }`.
         if subcommands.len() == 1 {
             let mut result = check_command_and_suggest_rules(
-                &subcommands[0],
+                &serde_json::json!({ "command": subcommands[0] }),
                 tool_permission_context,
                 None,
                 compound_command_has_cd,
@@ -2218,13 +2227,19 @@ pub fn bash_tool_has_permission(
         }
 
         // CC `:2435-2451`: a `Map` keyed by subcommand, so a repeated
-        // subcommand keeps its first position and its last result.
+        // subcommand keeps its first position and its last result. Each
+        // check gets `{ ...input, command: subcommand }` ("Pass through input
+        // params like `sandbox`").
         let mut subcommand_results = indexmap::IndexMap::new();
         for subcommand in &subcommands {
+            let mut subcommand_input = input.clone();
+            if let Some(fields) = subcommand_input.as_object_mut() {
+                fields.insert("command".to_string(), subcommand.clone().into());
+            }
             subcommand_results.insert(
                 subcommand.clone(),
                 check_command_and_suggest_rules(
-                    subcommand,
+                    &subcommand_input,
                     tool_permission_context,
                     None,
                     compound_command_has_cd,
@@ -2240,7 +2255,7 @@ pub fn bash_tool_has_permission(
             .all(|result| matches!(result, PermissionResult::Allow { .. }))
         {
             break 'checks PermissionResult::Allow {
-                updated_input: Some(serde_json::json!({ "command": command })),
+                updated_input: Some(input.clone()),
                 user_modified: None,
                 decision_reason: Some(PermissionDecisionReason::SubcommandResults {
                     reasons: subcommand_results
@@ -2684,7 +2699,8 @@ mod tests {
         let unicode = "Command contains Unicode whitespace characters that could cause parsing inconsistencies";
         let substitution = "Command contains $() command substitution";
         let outcome = |command: &'static str| {
-            let label = match bash_tool_has_permission(command, false, &context, &cwd) {
+            let input = serde_json::json!({ "command": command });
+            let label = match bash_tool_has_permission(&input, &context, &cwd) {
                 PermissionResult::Ask {
                     message,
                     decision_reason: Some(PermissionDecisionReason::Other { reason }),
@@ -2757,8 +2773,9 @@ mod tests {
         let outcome = |command: &'static str| {
             let read_only =
                 super::super::read_only_validation::check_read_only_constraints(command, &cwd);
+            let input = serde_json::json!({ "command": command });
             let (behavior, message, reason) =
-                match bash_tool_has_permission(command, false, &context, &cwd) {
+                match bash_tool_has_permission(&input, &context, &cwd) {
                     PermissionResult::Ask {
                         message,
                         decision_reason: Some(PermissionDecisionReason::Other { reason }),
@@ -2832,7 +2849,9 @@ mod tests {
         );
         let cwd = crate::utils::cwd::get_cwd();
         let outcome = |command: &'static str| match bash_tool_has_permission(
-            command, false, &context, &cwd,
+            &serde_json::json!({ "command": command }),
+            &context,
+            &cwd,
         ) {
             PermissionResult::Allow {
                 updated_input,
@@ -2969,12 +2988,24 @@ mod tests {
         );
 
         assert!(matches!(
-            bash_tool_check_permission("FOO=a=b rm -rf target", &context, false, None, &std::env::current_dir().unwrap()),
+            bash_tool_check_permission(
+                &serde_json::json!({ "command": "FOO=a=b rm -rf target" }),
+                &context,
+                false,
+                None,
+                &std::env::current_dir().unwrap()
+            ),
             PermissionResult::Deny { decision_reason: PermissionDecisionReason::Rule { ref rule }, .. }
                 if rule.rule_behavior == PermissionBehavior::Deny
         ));
         assert!(matches!(
-            bash_tool_check_permission("NODE_ENV=test timeout 10 npm run build", &context, false, None, &std::env::current_dir().unwrap()),
+            bash_tool_check_permission(
+                &serde_json::json!({ "command": "NODE_ENV=test timeout 10 npm run build" }),
+                &context,
+                false,
+                None,
+                &std::env::current_dir().unwrap()
+            ),
             PermissionResult::Allow { decision_reason: Some(PermissionDecisionReason::Rule { ref rule }), .. }
                 if rule.rule_behavior == PermissionBehavior::Allow
         ));
@@ -2995,11 +3026,17 @@ mod tests {
             vec![PermissionRuleValue::new("Bash", Some("rm:*".to_string()))],
         );
         assert!(matches!(
-            check_sandbox_auto_allow("printf x | git push origin main", &context),
+            check_sandbox_auto_allow(
+                &serde_json::json!({ "command": "printf x | git push origin main" }),
+                &context
+            ),
             PermissionResult::Deny { .. }
         ));
         assert!(matches!(
-            check_sandbox_auto_allow("printf x & rm -f file", &context),
+            check_sandbox_auto_allow(
+                &serde_json::json!({ "command": "printf x & rm -f file" }),
+                &context
+            ),
             PermissionResult::Ask { .. }
         ));
         assert_eq!(split_command_deprecated("printf 'x|y' && echo ok").len(), 2);
@@ -3013,7 +3050,7 @@ mod tests {
         };
         assert!(matches!(
             check_sandbox_auto_allow_from_ast(
-                "if true; then git push origin main; fi",
+                &serde_json::json!({ "command": "if true; then git push origin main; fi" }),
                 &commands,
                 &context,
             ),
@@ -3049,11 +3086,19 @@ mod tests {
         );
 
         assert!(matches!(
-            bash_tool_has_permission("cat ../allowed/file", false, &context, &child),
+            bash_tool_has_permission(
+                &serde_json::json!({ "command": "cat ../allowed/file" }),
+                &context,
+                &child
+            ),
             PermissionResult::Allow { .. }
         ));
         assert!(!matches!(
-            bash_tool_has_permission("cat ../allowed/file", false, &context, &unrelated),
+            bash_tool_has_permission(
+                &serde_json::json!({ "command": "cat ../allowed/file" }),
+                &context,
+                &unrelated
+            ),
             PermissionResult::Allow { .. }
         ));
         let _ = std::fs::remove_dir_all(root);
@@ -3066,12 +3111,24 @@ mod tests {
         let _project_dir = PinnedProjectDir::at_manifest_root();
         let default_context = ToolPermissionContext::default();
         assert!(matches!(
-            bash_tool_check_permission("git status", &default_context, false, None, &std::env::current_dir().unwrap()),
+            bash_tool_check_permission(
+                &serde_json::json!({ "command": "git status" }),
+                &default_context,
+                false,
+                None,
+                &std::env::current_dir().unwrap()
+            ),
             PermissionResult::Allow { decision_reason: Some(PermissionDecisionReason::Other { ref reason }), .. }
                 if reason == "Read-only command is allowed"
         ));
         assert!(matches!(
-            bash_tool_check_permission("sed 's/a/b/w /tmp/out'", &default_context, false, None, &std::env::current_dir().unwrap()),
+            bash_tool_check_permission(
+                &serde_json::json!({ "command": "sed 's/a/b/w /tmp/out'" }),
+                &default_context,
+                false,
+                None,
+                &std::env::current_dir().unwrap()
+            ),
             PermissionResult::Ask { ref message, .. }
                 if message == "sed command requires approval (contains potentially dangerous operations)"
         ));
@@ -3081,7 +3138,7 @@ mod tests {
         };
         assert!(matches!(
             bash_tool_check_permission(
-                "mkdir target",
+                &serde_json::json!({ "command": "mkdir target" }),
                 &accept,
                 false,
                 None,
@@ -3133,11 +3190,19 @@ mod tests {
         let context = ToolPermissionContext::default();
         let cwd = std::env::current_dir().unwrap();
         assert!(matches!(
-            bash_tool_has_permission("if true; then echo hi; fi", false, &context, &cwd),
+            bash_tool_has_permission(
+                &serde_json::json!({ "command": "if true; then echo hi; fi" }),
+                &context,
+                &cwd
+            ),
             PermissionResult::Allow { .. }
         ));
         assert!(matches!(
-            bash_tool_has_permission("P=/etc/passwd && cat \"$P\"", false, &context, &cwd),
+            bash_tool_has_permission(
+                &serde_json::json!({ "command": "P=/etc/passwd && cat \"$P\"" }),
+                &context,
+                &cwd
+            ),
             PermissionResult::Ask {
                 blocked_path: Some(_),
                 ..
@@ -3150,7 +3215,11 @@ mod tests {
             vec![PermissionRuleValue::new("Bash", Some("echo:*".to_string()))],
         );
         assert!(matches!(
-            bash_tool_has_permission("if true; then echo hi; fi", false, &denied, &cwd),
+            bash_tool_has_permission(
+                &serde_json::json!({ "command": "if true; then echo hi; fi" }),
+                &denied,
+                &cwd
+            ),
             PermissionResult::Deny { .. }
         ));
     }
@@ -3166,7 +3235,11 @@ mod tests {
         let context = ToolPermissionContext::default();
         let cwd = crate::utils::cwd::get_cwd();
         assert!(matches!(
-            bash_tool_has_permission("find . -name x -exec echo {} \\;", false, &context, &cwd),
+            bash_tool_has_permission(
+                &serde_json::json!({ "command": "find . -name x -exec echo {} \\;" }),
+                &context,
+                &cwd
+            ),
             PermissionResult::Passthrough {
                 decision_reason: Some(PermissionDecisionReason::Other { ref reason }),
                 ..
@@ -3182,7 +3255,10 @@ mod tests {
     fn sandbox_auto_allow_keeps_untrimmed_input_as_official() {
         let context = ToolPermissionContext::default();
         let updated_command =
-            |command: &'static str| match check_sandbox_auto_allow(command, &context) {
+            |command: &'static str| match check_sandbox_auto_allow(
+                &serde_json::json!({ "command": command }),
+                &context,
+            ) {
                 PermissionResult::Allow {
                     updated_input: Some(input),
                     decision_reason: Some(PermissionDecisionReason::Other { reason }),
@@ -3203,6 +3279,12 @@ mod tests {
                 reason.to_string()
             ))
         );
+        // The whole input, not just its command.
+        let input = serde_json::json!({ "command": "echo hi", "timeout": 60000 });
+        assert!(matches!(
+            check_sandbox_auto_allow(&input, &context),
+            PermissionResult::Allow { updated_input: Some(ref updated), .. } if *updated == input
+        ));
     }
 
     /// CC checks each pipe segment through the whole of `bashToolHasPermission`
@@ -3238,7 +3320,11 @@ mod tests {
             };
             format!("{}:{}", result.behavior(), reason_type(&reason))
         };
-        let result = bash_tool_has_permission("echo x | tee .bashrc", false, &context, &cwd);
+        let result = bash_tool_has_permission(
+            &serde_json::json!({ "command": "echo x | tee .bashrc" }),
+            &context,
+            &cwd,
+        );
         let PermissionResult::Ask {
             decision_reason: Some(PermissionDecisionReason::SubcommandResults { ref reasons }),
             ..
@@ -3279,7 +3365,9 @@ mod tests {
         );
         let outcome =
             |command: &str, context: &ToolPermissionContext| match bash_tool_has_permission(
-                command, false, context, &cwd,
+                &serde_json::json!({ "command": command }),
+                context,
+                &cwd,
             ) {
                 PermissionResult::Ask {
                     decision_reason,
@@ -3325,7 +3413,11 @@ mod tests {
         // CC's `Map` keeps the subcommands in order, and the prompt lists them
         // so (`types/permissions.ts:281-282`).
         assert!(matches!(
-            bash_tool_has_permission("npm test && cargo test", false, &plain, &cwd),
+            bash_tool_has_permission(
+                &serde_json::json!({ "command": "npm test && cargo test" }),
+                &plain,
+                &cwd
+            ),
             PermissionResult::Passthrough { ref message, .. }
                 if message == "This Bash command contains multiple operations. The following parts require approval: npm test, cargo test"
         ));
@@ -3444,7 +3536,11 @@ mod tests {
             ["", "   "].map(|command| (
                 command,
                 matches!(
-                    bash_tool_has_permission(command, false, &context, &cwd),
+                    bash_tool_has_permission(
+                        &serde_json::json!({ "command": command }),
+                        &context,
+                        &cwd
+                    ),
                     PermissionResult::Allow {
                         decision_reason: Some(PermissionDecisionReason::SubcommandResults { reasons }),
                         ..
@@ -3466,8 +3562,7 @@ mod tests {
         let context = ToolPermissionContext::default();
         assert!(matches!(
             bash_tool_has_permission(
-                "echo hi && cargo test",
-                false,
+                &serde_json::json!({ "command": "echo hi && cargo test" }),
                 &context,
                 &std::env::current_dir().unwrap()
             ),
@@ -3478,14 +3573,59 @@ mod tests {
         ));
         assert!(matches!(
             bash_tool_has_permission(
-                "echo $(id)",
-                false,
+                &serde_json::json!({ "command": "echo $(id)" }),
                 &context,
                 &std::env::current_dir().unwrap()
             ),
             PermissionResult::Ask { ref message, ref suggestions, .. }
                 if message == "Command contains $() command substitution" && suggestions.is_empty()
         ));
+    }
+
+    /// CC hands the whole tool input back as `updatedInput` on its allows
+    /// (`:1027`, `:1133`, `:1157`, `:1353`, `:2374`, `:2464`,
+    /// `bashCommandHelpers.ts:125`; the single-subcommand result and
+    /// `modeValidation.ts:44` carry only `command`), and tool execution runs
+    /// the call with it: an allow that kept only `command` would run a
+    /// `run_in_background` command in the foreground with the default
+    /// timeout.
+    #[test]
+    fn an_allow_hands_back_the_whole_input() {
+        let cwd = crate::utils::cwd::get_cwd();
+        let input = |command: &str| {
+            serde_json::json!({
+                "command": command,
+                "description": "probe",
+                "timeout": 60000,
+                "run_in_background": true
+            })
+        };
+        let updated_input = |result: PermissionResult| match result {
+            PermissionResult::Allow { updated_input, .. } => updated_input,
+            other => panic!("expected allow, got {other:?}"),
+        };
+        let plain = ToolPermissionContext::default();
+        // A read-only command, a compound one, and a pipeline.
+        for command in ["ls", "ls; pwd", "ls | head -1"] {
+            assert_eq!(
+                updated_input(bash_tool_has_permission(&input(command), &plain, &cwd)),
+                Some(input(command)),
+                "{command}"
+            );
+        }
+        // An exact allow rule.
+        let mut allowed = ToolPermissionContext::default();
+        allowed.always_allow_rules.insert(
+            crate::types::permissions::PermissionRuleSource::Session,
+            vec![crate::types::permissions::PermissionRuleValue::new(
+                "Bash",
+                Some("npm test".to_string()),
+            )],
+        );
+        assert_eq!(
+            updated_input(bash_tool_has_permission(&input("npm test"), &allowed, &cwd)),
+            Some(input("npm test"))
+        );
     }
 
     /// What [`with_segment_rules`] does to each kind of answer: a deny
@@ -3735,7 +3875,11 @@ mod tests {
                     .entry(PermissionRuleSource::Session)
                     .or_default()
                     .push(PermissionRuleValue::new("Bash", Some(rule.to_string())));
-                let result = bash_tool_has_permission(command, false, &context, &cwd);
+                let result = bash_tool_has_permission(
+                    &serde_json::json!({ "command": command }),
+                    &context,
+                    &cwd,
+                );
                 // An ask rule leaves a safety-check ask as it is, which
                 // bypassPermissions prompts for too.
                 let held = match behavior {
@@ -3874,12 +4018,20 @@ mod tests {
             assert_eq!(
                 denied
                     .iter()
-                    .map(|command| shape(bash_tool_has_permission(command, false, &deny, &cwd)))
-                    .chain(
-                        asked.iter().map(|command| shape(bash_tool_has_permission(
-                            command, false, &ask, &cwd
-                        )))
-                    )
+                    .map(|command| {
+                        shape(bash_tool_has_permission(
+                            &serde_json::json!({ "command": command }),
+                            &deny,
+                            &cwd,
+                        ))
+                    })
+                    .chain(asked.iter().map(|command| {
+                        shape(bash_tool_has_permission(
+                            &serde_json::json!({ "command": command }),
+                            &ask,
+                            &cwd,
+                        ))
+                    }))
                     .collect::<Vec<_>>(),
                 denied
                     .iter()
@@ -3992,8 +4144,7 @@ mod tests {
                 let asked = context(mode, PermissionBehavior::Ask, "git push:*");
                 [
                     shape(bash_tool_has_permission(
-                        &command,
-                        false,
+                        &serde_json::json!({ "command": command }),
                         &context(mode, PermissionBehavior::Deny, "rm:*"),
                         &cwd,
                     )),
@@ -4007,7 +4158,11 @@ mod tests {
                         )
                         .map(|(behavior, rule)| (behavior, rule.rule_value.rule_content))
                     ),
-                    shape(bash_tool_has_permission(&pushed, false, &asked, &cwd)),
+                    shape(bash_tool_has_permission(
+                        &serde_json::json!({ "command": pushed }),
+                        &asked,
+                        &cwd,
+                    )),
                 ]
             }),
             modes.map(|_| [

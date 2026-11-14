@@ -11651,6 +11651,49 @@ rl.on('line', line => {
     }
 
     #[tokio::test]
+    async fn a_bash_allow_keeps_run_in_background_through_the_permission_decision() {
+        // CC `bashPermissions.ts:2374`: Bash's own allow hands the whole input
+        // back as `updatedInput`, which becomes the input the call runs with
+        // (`toolExecution.ts:1130-1132`), so `run_in_background` and
+        // `timeout` survive the permission decision.
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let context = crate::tool::ToolUseContext::default();
+        let input = serde_json::json!({
+            // Read-only, so Bash's own check allows it without a prompt.
+            "command": "echo gate-background",
+            "timeout": 60000,
+            "run_in_background": true
+        });
+        let tool_use = ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu-bash-gate-background".to_string()),
+            name: "Bash".to_string(),
+            input: input.clone(),
+        };
+        let assistant = AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![crate::types::message::AssistantContent::ToolUse(
+                tool_use.clone(),
+            )],
+            model: None,
+            stop_reason: Some(crate::types::message::StopReason::ToolUse),
+            usage: None,
+        };
+        let gate = run_tool_use(&tool_use, &assistant, &context, &mut Vec::new());
+        let required = apply_required_can_use_tool_after_hooks(
+            gate.request.expect("parsed request"),
+            &context,
+            Some(&assistant),
+            None,
+            false,
+        )
+        .await
+        .expect("permission check should not abort");
+        assert_eq!(required.response.choice, PermissionPromptChoice::AllowOnce);
+        assert_eq!(required.request.input, input);
+    }
+
+    #[tokio::test]
     async fn local_tool_executor_runs_background_bash_and_task_output() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");

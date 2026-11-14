@@ -1190,18 +1190,11 @@ impl crate::tool::ToolCall for BashTool {
         context: &crate::tool::ToolUseContext,
     ) -> crate::utils::permissions::permission_result::PermissionResult {
         // CC `BashTool.tsx:755-757` `return bashToolHasPermission(input, context)`.
-        let command = args
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
         // CC `bashToolHasPermission` reads `getCwd()` where it needs the
         // working directory (e.g. `bashPermissions.ts:2278`); `cwd` stands
         // for those reads.
         bash_permissions::bash_tool_has_permission(
-            command,
-            args.get("dangerouslyDisableSandbox")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
+            args,
             &context.get_app_state().tool_permission_context,
             &crate::utils::cwd::get_cwd(),
         )

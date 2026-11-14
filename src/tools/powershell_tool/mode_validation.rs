@@ -120,12 +120,15 @@ fn passthrough(message: &str) -> PermissionResult {
 /// Maps to: CC `modeValidation.ts:132-404#checkPermissionMode`.
 ///
 /// Returns `allow` when the current mode permits auto-approval, and
-/// `passthrough` when no mode-specific handling applies.
+/// `passthrough` when no mode-specific handling applies. The allow hands
+/// `input` back as `updatedInput` (`:396-403`).
 pub fn check_permission_mode(
-    command: &str,
+    input: &serde_json::Value,
     parsed: &ParsedPowerShellCommand,
     tool_permission_context: &ToolPermissionContext,
 ) -> PermissionResult {
+    // CC reads `input.command` untrimmed (`:329`, `:374`).
+    let command = input["command"].as_str().unwrap_or_default();
     // Skip bypass and dontAsk modes (handled in the main permission flow).
     if matches!(
         tool_permission_context.mode,
@@ -347,7 +350,7 @@ pub fn check_permission_mode(
     }
 
     PermissionResult::Allow {
-        updated_input: Some(serde_json::json!({ "command": command })),
+        updated_input: Some(input.clone()),
         user_modified: None,
         decision_reason: Some(PermissionDecisionReason::Mode {
             mode: PermissionMode::AcceptEdits,
@@ -447,7 +450,11 @@ mod tests {
             };
             assert!(
                 matches!(
-                    check_permission_mode(command, &parsed, &context),
+                    check_permission_mode(
+                        &serde_json::json!({ "command": command }),
+                        &parsed,
+                        &context
+                    ),
                     PermissionResult::Passthrough { ref message, .. } if message == message
                 ),
                 "mode={mode:?} expected {message}"
@@ -466,7 +473,11 @@ mod tests {
             )])])
         };
         assert!(matches!(
-            check_permission_mode("Set-Content ./a.txt", &invalid, &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({ "command": "Set-Content ./a.txt" }),
+                &invalid,
+                &accept_edits()
+            ),
             PermissionResult::Passthrough { ref message, .. }
                 if message == "Cannot validate mode for unparsed command"
         ));
@@ -484,7 +495,11 @@ mod tests {
             ..parsed(Vec::new())
         };
         assert!(matches!(
-            check_permission_mode("Remove-Item ./a.txt", &unavailable, &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({ "command": "Remove-Item ./a.txt" }),
+                &unavailable,
+                &accept_edits()
+            ),
             PermissionResult::Passthrough { .. }
         ));
     }
@@ -492,7 +507,11 @@ mod tests {
     #[test]
     fn empty_statement_lists_do_not_auto_allow() {
         assert!(matches!(
-            check_permission_mode("", &parsed(Vec::new()), &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({ "command": "" }),
+                &parsed(Vec::new()),
+                &accept_edits()
+            ),
             PermissionResult::Passthrough { ref message, .. }
                 if message == "No commands found to validate for acceptEdits mode"
         ));
@@ -509,14 +528,20 @@ mod tests {
                 CommandElementType::StringConstant,
             ],
         )])]);
+        // CC `:396-403` hands the whole input back as `updatedInput`.
+        let input = serde_json::json!({
+            "command": "Set-Content ./a.txt -Value hi",
+            "timeout": 60000
+        });
         assert!(matches!(
-            check_permission_mode("Set-Content ./a.txt -Value hi", &parsed, &accept_edits()),
+            check_permission_mode(&input, &parsed, &accept_edits()),
             PermissionResult::Allow {
+                updated_input: Some(ref updated),
                 decision_reason: Some(PermissionDecisionReason::Mode {
                     mode: PermissionMode::AcceptEdits
                 }),
                 ..
-            }
+            } if *updated == input
         ));
     }
 
@@ -526,7 +551,11 @@ mod tests {
             let parsed = parsed(vec![statement(vec![cmd(name, &["./a.txt"], &literals(1))])]);
             assert!(
                 matches!(
-                    check_permission_mode("x", &parsed, &accept_edits()),
+                    check_permission_mode(
+                        &serde_json::json!({ "command": "x" }),
+                        &parsed,
+                        &accept_edits()
+                    ),
                     PermissionResult::Passthrough { ref message, .. }
                         if message.starts_with("No mode-specific handling for")
                 ),
@@ -542,14 +571,18 @@ mod tests {
             cmd("Out-Null", &[], &[]),
         ])]);
         assert!(matches!(
-            check_permission_mode("Remove-Item ./a.txt | Out-Null", &parsed, &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({ "command": "Remove-Item ./a.txt | Out-Null" }),
+                &parsed,
+                &accept_edits()
+            ),
             PermissionResult::Allow { .. }
         ));
 
         let tail = parsed_with_tail();
         assert!(matches!(
             check_permission_mode(
-                "Set-Content ./a.txt hi | Format-Table",
+                &serde_json::json!({ "command": "Set-Content ./a.txt hi | Format-Table" }),
                 &tail,
                 &accept_edits()
             ),
@@ -572,7 +605,11 @@ mod tests {
             &[CommandElementType::Variable],
         )])]);
         assert!(matches!(
-            check_permission_mode("Remove-Item $env:PATH", &with_variable, &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({ "command": "Remove-Item $env:PATH" }),
+                &with_variable,
+                &accept_edits()
+            ),
             PermissionResult::Passthrough { ref message, .. }
                 if message.starts_with("Command argument has unvalidatable type (Variable)")
         ));
@@ -582,7 +619,11 @@ mod tests {
             CommandElementType::SubExpression,
         ]);
         assert!(matches!(
-            check_permission_mode("Remove-Item $(x)", &with_variable, &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({ "command": "Remove-Item $(x)" }),
+                &with_variable,
+                &accept_edits()
+            ),
             PermissionResult::Passthrough { ref message, .. }
                 if message == "Command contains subexpressions, script blocks, or member invocations that require approval"
         ));
@@ -596,7 +637,11 @@ mod tests {
             &[CommandElementType::Parameter],
         )])]);
         assert!(matches!(
-            check_permission_mode("Remove-Item -Path:(1 > /tmp/x)", &parsed, &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({ "command": "Remove-Item -Path:(1 > /tmp/x)" }),
+                &parsed,
+                &accept_edits()
+            ),
             PermissionResult::Passthrough { ref message, .. }
                 if message == "Colon-bound parameter contains an expression that cannot be statically validated"
         ));
@@ -608,7 +653,11 @@ mod tests {
         spoofed.name_type = Some(CommandNameType::Application);
         let parsed = parsed(vec![statement(vec![spoofed])]);
         assert!(matches!(
-            check_permission_mode("scripts\\Remove-Item ./a.txt", &parsed, &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({ "command": "scripts\\Remove-Item ./a.txt" }),
+                &parsed,
+                &accept_edits()
+            ),
             PermissionResult::Passthrough { ref message, .. }
                 if message == "Command 'Remove-Item' resolved from a path-like name and requires approval"
         ));
@@ -627,7 +676,11 @@ mod tests {
             cmd("Remove-Item", &[], &[]),
         ])]);
         assert!(matches!(
-            check_permission_mode("'/etc/passwd' | Remove-Item", &parsed, &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({ "command": "'/etc/passwd' | Remove-Item" }),
+                &parsed,
+                &accept_edits()
+            ),
             PermissionResult::Passthrough { ref message, .. }
                 if message == "Pipeline contains expression source (CommandExpressionAst) that cannot be statically validated"
         ));
@@ -640,7 +693,13 @@ mod tests {
             statement(vec![cmd("Set-Content", &["./settings.json"], &literals(1))]),
         ]);
         assert!(matches!(
-            check_permission_mode("Set-Location ./.claude; Set-Content ./settings.json", &parsed, &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({
+                    "command": "Set-Location ./.claude; Set-Content ./settings.json"
+                }),
+                &parsed,
+                &accept_edits()
+            ),
             PermissionResult::Passthrough { ref message, .. }
                 if message.starts_with("Compound command contains a directory-changing command")
         ));
@@ -662,7 +721,14 @@ mod tests {
             statement(vec![cmd("Get-Content", &["./link/passwd"], &literals(1))]),
         ]);
         assert!(matches!(
-            check_permission_mode("New-Item -ItemType SymbolicLink -Path ./link; Get-Content ./link/passwd", &parsed, &accept_edits()),
+            check_permission_mode(
+                &serde_json::json!({
+                    "command":
+                        "New-Item -ItemType SymbolicLink -Path ./link; Get-Content ./link/passwd"
+                }),
+                &parsed,
+                &accept_edits()
+            ),
             PermissionResult::Passthrough { ref message, .. }
                 if message.starts_with("Compound command creates a filesystem link")
         ));
@@ -717,7 +783,7 @@ mod tests {
         parsed.statements[0].commands[0].name = "Remove-Item".to_string();
         parsed.statements[0].nested_commands = Some(vec![cmd("Start-Process", &[], &[])]);
         assert!(matches!(
-            check_permission_mode("x", &parsed, &accept_edits()),
+            check_permission_mode(&serde_json::json!({ "command": "x" }), &parsed, &accept_edits()),
             PermissionResult::Passthrough { ref message, .. }
                 if message == "No mode-specific handling for 'Start-Process' in acceptEdits mode"
         ));

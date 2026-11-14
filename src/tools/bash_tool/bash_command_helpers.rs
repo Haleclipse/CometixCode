@@ -22,15 +22,17 @@ impl Default for CommandIdentityCheckers {
     }
 }
 
-/// Maps to CC local `segmentedCommandPermissionResult(...)`.
+/// Maps to CC local `segmentedCommandPermissionResult(...)`. Each segment is
+/// checked with `{ ...input, command: segment }` (`:91-94`), and the allow
+/// hands back the whole `input` (`:122-129`).
 pub fn segmented_command_permission_result<F>(
-    input_command: &str,
+    input: &serde_json::Value,
     segments: &[String],
     mut bash_tool_has_permission_fn: F,
     checkers: CommandIdentityCheckers,
 ) -> PermissionResult
 where
-    F: FnMut(&str) -> PermissionResult,
+    F: FnMut(&serde_json::Value) -> PermissionResult,
 {
     let cd_commands = segments
         .iter()
@@ -99,7 +101,11 @@ where
         if trimmed.is_empty() {
             continue;
         }
-        let result = bash_tool_has_permission_fn(trimmed);
+        let mut segment_input = input.clone();
+        if let Some(fields) = segment_input.as_object_mut() {
+            fields.insert("command".to_string(), trimmed.into());
+        }
+        let result = bash_tool_has_permission_fn(&segment_input);
         segment_results.insert(trimmed.to_string(), Box::new(result));
     }
 
@@ -126,7 +132,7 @@ where
             .all(|result| matches!(result.as_ref(), PermissionResult::Allow { .. }))
     {
         return PermissionResult::Allow {
-            updated_input: Some(serde_json::json!({ "command": input_command })),
+            updated_input: Some(input.clone()),
             user_modified: None,
             decision_reason: Some(PermissionDecisionReason::SubcommandResults {
                 reasons: segment_results,
@@ -185,14 +191,15 @@ pub fn build_segment_without_redirections(segment_command: &str) -> String {
 /// `ParsedCommand` parses. CC's `PARSE_ABORTED` never gets here, as its
 /// too-complex result returns first.
 pub fn check_command_operator_permissions<F>(
-    input_command: &str,
+    input: &serde_json::Value,
     bash_tool_has_permission_fn: F,
     checkers: CommandIdentityCheckers,
     ast_root: Option<&Node<'_>>,
 ) -> PermissionResult
 where
-    F: FnMut(&str) -> PermissionResult,
+    F: FnMut(&serde_json::Value) -> PermissionResult,
 {
+    let input_command = input["command"].as_str().unwrap_or_default();
     let parsed = match ast_root {
         Some(ast_root) => Some(
             crate::utils::bash::parsed_command::build_parsed_command_from_root(
@@ -212,7 +219,7 @@ where
         };
     };
     bash_tool_check_command_operator_permissions(
-        input_command,
+        input,
         bash_tool_has_permission_fn,
         checkers,
         parsed.as_ref(),
@@ -222,14 +229,15 @@ where
 /// Maps to: CC `bashCommandHelpers.ts:203-268`
 /// `bashToolCheckCommandOperatorPermissions`.
 fn bash_tool_check_command_operator_permissions<F>(
-    input_command: &str,
+    input: &serde_json::Value,
     bash_tool_has_permission_fn: F,
     checkers: CommandIdentityCheckers,
     parsed: &dyn crate::utils::bash::parsed_command::IParsedCommand,
 ) -> PermissionResult
 where
-    F: FnMut(&str) -> PermissionResult,
+    F: FnMut(&serde_json::Value) -> PermissionResult,
 {
+    let input_command = input["command"].as_str().unwrap_or_default();
     let ts_analysis = parsed.get_tree_sitter_analysis();
     let is_unsafe_compound = match ts_analysis {
         Some(ts_analysis) => {
@@ -282,7 +290,7 @@ where
         .map(|segment| build_segment_without_redirections(&segment))
         .collect::<Vec<_>>();
     segmented_command_permission_result(
-        input_command,
+        input,
         &segments,
         bash_tool_has_permission_fn,
         checkers,
@@ -311,7 +319,7 @@ mod tests {
     fn segmented_result_blocks_multiple_cd_and_cd_git_cross_segment() {
         let checkers = CommandIdentityCheckers::default();
         let result = segmented_command_permission_result(
-            "cd a | cd b",
+            &serde_json::json!({ "command": "cd a | cd b" }),
             &["cd a".to_string(), "cd b".to_string()],
             |_| allow_result(),
             checkers,
@@ -323,7 +331,7 @@ mod tests {
         ));
 
         let result = segmented_command_permission_result(
-            "cd repo | git status",
+            &serde_json::json!({ "command": "cd repo | git status" }),
             &["cd repo".to_string(), "git status".to_string()],
             |_| allow_result(),
             checkers,
@@ -338,25 +346,43 @@ mod tests {
     #[test]
     fn segmented_result_shapes_allow_deny_and_ask_like_official() {
         let checkers = CommandIdentityCheckers::default();
+        // CC `:91-94` checks each segment with `{ ...input, command }`, and
+        // `:122-129` hands the whole input back.
+        let input = serde_json::json!({
+            "command": "echo hi | grep hi",
+            "run_in_background": true
+        });
+        let mut segment_inputs = Vec::new();
         let allow = segmented_command_permission_result(
-            "echo hi | grep hi",
+            &input,
             &["echo hi".to_string(), "grep hi".to_string()],
-            |_| allow_result(),
+            |segment_input| {
+                segment_inputs.push(segment_input.clone());
+                allow_result()
+            },
             checkers,
+        );
+        assert_eq!(
+            segment_inputs,
+            [
+                serde_json::json!({ "command": "echo hi", "run_in_background": true }),
+                serde_json::json!({ "command": "grep hi", "run_in_background": true }),
+            ]
         );
         assert!(matches!(
             allow,
             PermissionResult::Allow {
+                updated_input: Some(ref updated),
                 decision_reason: Some(PermissionDecisionReason::SubcommandResults { .. }),
                 ..
-            }
+            } if *updated == input
         ));
 
         let deny = segmented_command_permission_result(
-            "echo hi | rm x",
+            &serde_json::json!({ "command": "echo hi | rm x" }),
             &["echo hi".to_string(), "rm x".to_string()],
-            |cmd| {
-                if cmd == "rm x" {
+            |segment_input| {
+                if segment_input["command"] == "rm x" {
                     PermissionResult::Deny {
                         message: "denied rm".to_string(),
                         decision_reason: PermissionDecisionReason::Other {
@@ -375,10 +401,10 @@ mod tests {
         );
 
         let ask = segmented_command_permission_result(
-            "echo hi | cargo test",
+            &serde_json::json!({ "command": "echo hi | cargo test" }),
             &["echo hi".to_string(), "cargo test".to_string()],
-            |cmd| {
-                if cmd == "cargo test" {
+            |segment_input| {
+                if segment_input["command"] == "cargo test" {
                     PermissionResult::Ask {
                         message: "ask cargo".to_string(),
                         updated_input: None,
@@ -413,9 +439,9 @@ mod tests {
             "grep foo file.txt"
         );
         let result = check_command_operator_permissions(
-            "echo hi | grep hi > out.txt",
-            |cmd| {
-                if cmd == "grep hi" {
+            &serde_json::json!({ "command": "echo hi | grep hi > out.txt" }),
+            |segment_input| {
+                if segment_input["command"] == "grep hi" {
                     PermissionResult::Ask {
                         message: "ask grep".to_string(),
                         updated_input: None,
@@ -445,7 +471,7 @@ mod tests {
     fn no_pipe_passthrough_and_compound_group_asks() {
         assert!(matches!(
             check_command_operator_permissions(
-                "echo hi",
+                &serde_json::json!({ "command": "echo hi" }),
                 |_| allow_result(),
                 CommandIdentityCheckers::default(),
                 None,
@@ -454,7 +480,7 @@ mod tests {
         ));
         assert!(matches!(
             check_command_operator_permissions(
-                "(echo hi)",
+                &serde_json::json!({ "command": "(echo hi)" }),
                 |_| allow_result(),
                 CommandIdentityCheckers::default(),
                 None,

@@ -1157,11 +1157,28 @@ fn has_permissions_to_use_tool_inner<'a>(
                 crate::tool::ToolUseContext::with_permission_context(params.context.clone());
             &fallback_context
         };
-        let result = crate::tool::ToolCall::check_permissions(
+        // CC `:1210-1222`: `checkPermissions` gets `tool.inputSchema.parse(input)`,
+        // and Bash's allows hand that parsed input back as `updatedInput`. A
+        // parse failure (an unknown key, a field the coercions cannot read)
+        // leaves the passthrough seed.
+        let result = match parse_tool_permission_input(
             &crate::tools::bash_tool::BashTool,
+            params.tool_name,
             params.input,
-            tool_context,
-        );
+        ) {
+            Some(parsed_input) => crate::tool::ToolCall::check_permissions(
+                &crate::tools::bash_tool::BashTool,
+                &parsed_input,
+                tool_context,
+            ),
+            None => PermissionResult::Passthrough {
+                message: request.message.clone(),
+                decision_reason: None,
+                suggestions: Vec::new(),
+                blocked_path: None,
+                pending_classifier_check: None,
+            },
+        };
         return process_tool_permission_result(params, result);
     }
 
@@ -2826,6 +2843,44 @@ mod tests {
         assert_eq!(decision.behavior, PermissionBehavior::Allow);
         assert!(decision.updates.is_empty());
         assert!(!has_in_memory_allow_rule(&ctx, &request.rule));
+    }
+
+    /// CC `permissions.ts:1210-1222`: Bash's `checkPermissions` gets
+    /// `tool.inputSchema.parse(input)`, so its allow hands back the coerced
+    /// input, and an input the schema rejects never reaches it. A hook's
+    /// `dangerouslyDisableSandbox: "true"` must not read as `false` while
+    /// deciding and as `true` when the call runs.
+    #[test]
+    fn bash_checks_permissions_on_its_parsed_input() {
+        let context = ToolPermissionContext::default();
+        let check = |input: &serde_json::Value| {
+            has_permissions_to_use_tool(HasPermissionsToUseToolParams {
+                tool_use_id: "toolu_bash_parse",
+                tool_name: "Bash",
+                mcp_info: None,
+                input_summary: input["command"].as_str().unwrap_or_default(),
+                input,
+                context: &context,
+                messages: &[],
+                app_store: None,
+                local_denial_tracking: None,
+                abort_signal: None,
+            })
+        };
+        let coerced = serde_json::json!({ "command": "echo hi", "run_in_background": "true" });
+        match check(&coerced) {
+            HasPermissionsToUseToolResult::Allow { updated_input, .. } => assert_eq!(
+                updated_input,
+                Some(serde_json::json!({ "command": "echo hi", "run_in_background": true }))
+            ),
+            other => panic!("expected allow, got {other:?}"),
+        }
+        // A key the strict schema does not know: the passthrough seed, so an ask.
+        let unknown = serde_json::json!({
+            "command": "echo hi",
+            "_simulatedSedEdit": { "filePath": "x", "newContent": "y" }
+        });
+        assert!(matches!(check(&unknown), HasPermissionsToUseToolResult::Ask(_)));
     }
 
     /// Maps to: CC `permissions.ts:1184-1203` (step 1b) vs `:1299-1310` (step

@@ -1046,8 +1046,9 @@ pub fn powershell_tool_has_permission(
         ));
     }
 
-    // Mode-specific handling (acceptEdits); only allow or passthrough.
-    let mode_result = check_permission_mode(command, &parsed, tool_permission_context);
+    // Mode-specific handling (acceptEdits); only allow or passthrough. CC
+    // `:1349` passes the whole input, which the allow hands back.
+    let mode_result = check_permission_mode(input, &parsed, tool_permission_context);
     if !matches!(mode_result, PermissionResult::Passthrough { .. }) {
         decisions.push(mode_result);
     }
@@ -1183,8 +1184,13 @@ pub fn powershell_tool_has_permission(
                 has_using_statements: false,
                 has_script_requirements: false,
             };
+            // CC `:1555-1556`: `{ command: subCmd }`.
             if matches!(
-                check_permission_mode(sub_cmd, &single, tool_permission_context),
+                check_permission_mode(
+                    &serde_json::json!({ "command": sub_cmd }),
+                    &single,
+                    tool_permission_context
+                ),
                 PermissionResult::Allow { .. }
             ) {
                 continue;
