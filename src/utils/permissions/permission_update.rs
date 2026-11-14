@@ -585,13 +585,14 @@ mod persistence_tests {
         assert!(
             crate::hooks::tool_permission::permission_context::persist_permissions(
                 &store,
+                |context| store.replace_with(|state| state.set_tool_permission_context(context)),
                 &[update]
             )
             .unwrap()
         );
         assert!(!fixture.root.join("settings.json").exists());
         assert_eq!(
-            store.tool_permission_context().always_allow_rules[&PermissionRuleSource::UserSettings],
+            store.get().tool_permission_context.always_allow_rules[&PermissionRuleSource::UserSettings],
             vec![PermissionRuleValue::new("Read", None)]
         );
     }
@@ -710,6 +711,7 @@ mod persistence_tests {
         assert_eq!(
             crate::hooks::tool_permission::permission_context::persist_permissions(
                 &store,
+                |context| store.replace_with(|state| state.set_tool_permission_context(context)),
                 &[update]
             )
             .unwrap_err()
@@ -719,7 +721,8 @@ mod persistence_tests {
         assert!(!fixture.root.join("settings.json").exists());
         assert!(
             store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .always_allow_rules
                 .is_empty()
         );
@@ -772,7 +775,9 @@ mod persistence_tests {
         ];
         assert!(
             crate::hooks::tool_permission::permission_context::persist_permissions(
-                &store, &updates
+                &store,
+                |context| store.replace_with(|state| state.set_tool_permission_context(context)),
+                &updates
             )
             .unwrap()
         );
@@ -785,7 +790,7 @@ mod persistence_tests {
         )
         .unwrap();
         assert_eq!(project["permissions"]["allow"], json!(["Read"]));
-        let live = store.tool_permission_context();
+        let live = store.get().tool_permission_context.clone();
         assert_eq!(
             live.mode,
             crate::types::permissions::PermissionMode::AcceptEdits

@@ -1862,6 +1862,11 @@ pub(crate) mod streaming_hook_decision_tests {
                         }
                     },
                 ),
+                // The REPL's setter, writing this context's store.
+                crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn::new({
+                    let store = context.app_store.store.clone();
+                    move |next, _| store.replace_with(|state| state.set_tool_permission_context(next))
+                }),
             );
             context
         }
@@ -2270,6 +2275,10 @@ pub(crate) mod streaming_hook_decision_tests {
                         *queue = updater(std::mem::take(&mut *queue));
                     },
                 ),
+                crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn::new({
+                    let store = context.app_store.store.clone();
+                    move |next, _| store.replace_with(|state| state.set_tool_permission_context(next))
+                }),
             );
             let block = ToolUseBlock {
                 id: crate::types::ids::ToolUseId("toolu_stream_hook_deny".into()),

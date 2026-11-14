@@ -172,7 +172,7 @@ mod tests {
                 should_query: true,
             } if output == "Enabled plan mode"
         ));
-        let stored = store.tool_permission_context();
+        let stored = (*store.get().tool_permission_context).clone();
         assert_eq!(stored.mode, PermissionMode::Plan);
         assert_eq!(stored.pre_plan_mode, Some(PermissionMode::Default));
     }

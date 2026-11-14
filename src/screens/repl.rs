@@ -1889,9 +1889,11 @@ fn schedule_pending_query_messages(
 }
 
 /// Rust/iocraft projection of CC
-/// `screens/REPL.tsx:3622-3649#onQueryImpl` command-scoped `allowedTools`
-/// update. Rust has multiple actor ingress paths, so they share this exact REPL
-/// state owner before the `shouldQuery` gate.
+/// `screens/REPL.tsx:3624-3653#onQueryImpl` command-scoped `allowedTools`
+/// update: a bare `store.setState` that keeps `prev` when the rules are
+/// unchanged (no queued-permission recheck). Rust has multiple actor ingress
+/// paths, so they share this exact REPL state owner before the `shouldQuery`
+/// gate.
 fn apply_repl_command_allowed_tools(
     store: &crate::state::store::AppStore,
     allowed_tools: &[String],
@@ -1904,19 +1906,27 @@ fn apply_repl_command_allowed_tools(
             )
         })
         .collect::<Vec<_>>();
-    let mut context = store.tool_permission_context();
-    if context
-        .always_allow_rules
-        .get(&crate::types::permissions::PermissionRuleSource::Command)
-        != Some(&rules)
-    {
+    store.set_state(|prev| {
+        let current = &prev.tool_permission_context;
+        if current
+            .always_allow_rules
+            .get(&crate::types::permissions::PermissionRuleSource::Command)
+            == Some(&rules)
+        {
+            return crate::state::store::UpdateDecision::Same((**current).clone());
+        }
+        let mut context = (**current).clone();
         context.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Command,
             rules,
         );
-        store.set_tool_permission_context(context.clone());
-    }
-    context
+        let mut next = (**prev).clone();
+        next.set_tool_permission_context(context.clone());
+        crate::state::store::UpdateDecision::Replace {
+            next: std::sync::Arc::new(next),
+            result: context,
+        }
+    })
 }
 
 /// Converts a REPL-produced transcript row into its single-history entry.
@@ -3408,6 +3418,13 @@ fn claim_permission_answer(
         // that order (#159 fail-closed).
         crate::hooks::tool_permission::permission_context::persist_permissions(
             app_store,
+            |context| {
+                set_tool_permission_context(
+                    app_store,
+                    context,
+                    crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextOptions::none(),
+                )
+            },
             &response.permission_updates,
         )
     };
@@ -3434,6 +3451,47 @@ fn claim_permission_answer(
             )
         }
     }
+}
+
+/// Maps to: CC `REPL.tsx:3096-3129` — the REPL's `setToolPermissionContext`
+/// callback: one `setAppState`, then a detached sweep that rechecks every
+/// queued permission prompt.
+///
+/// ```ts
+/// setAppState(prev => ({
+///   ...prev,
+///   toolPermissionContext: {
+///     ...context,
+///     mode: options?.preserveMode ? prev.toolPermissionContext.mode : context.mode,
+///   },
+/// }))
+/// setImmediate(...)  // recheck the queue, `:3114-3126`
+/// ```
+///
+/// CC's comment names what `preserveMode` is for: "Workers' getAppState()
+/// returns a transformed context with mode 'acceptEdits' that must not leak
+/// into the coordinator's actual state via permission-rule updates — those call
+/// sites pass `{ preserveMode: true }`. User-initiated mode changes (e.g.,
+/// selecting 'allow all edits') must NOT be overridden."
+///
+/// The REPL registers it for in-process teammates (`:3131-3135`), hands it to
+/// `useCanUseTool` (`:3137-3140`, where `persistPermissions` calls it) and to
+/// PromptInput (`:6821`). Other permission-context writes in CC are bare
+/// `setAppState`s and do not recheck the queue; the one exception,
+/// `useReplBridge.tsx:546-554`, runs its own sweep and is not ported.
+pub(crate) fn set_tool_permission_context(
+    app_store: &crate::state::store::AppStore,
+    context: crate::tool::ToolPermissionContext,
+    options: crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextOptions,
+) {
+    app_store.replace_with(|state| {
+        let mut next = context;
+        if options.preserve_mode {
+            next.mode = state.tool_permission_context.mode;
+        }
+        state.set_tool_permission_context(next);
+    });
+    crate::utils::swarm::leader_permission_bridge::recheck_queued_permissions(app_store);
 }
 
 /// The context write-back half of an answered row, run after
@@ -3507,10 +3565,10 @@ fn apply_permission_answer_to_leader_context(
     }
     let _turn = crate::state::store::enter_store_turn_segment();
     let next_context = crate::utils::permissions::permission_update::apply_permission_updates(
-        &app_store.tool_permission_context(),
+        &app_store.get().tool_permission_context,
         &decision.updates,
     );
-    crate::utils::swarm::leader_permission_bridge::set_leader_tool_permission_context(
+    set_tool_permission_context(
         app_store,
         next_context,
         if preserve_mode {
@@ -4516,19 +4574,38 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             )
         }
     });
+    // Maps to: CC `REPL.tsx:3096-3129` — the one `setToolPermissionContext`
+    // the REPL registers for teammates (`:3133`) and hands to `useCanUseTool`
+    // (`:3137-3140`).
+    let set_tool_permission_context_fn = hooks.use_const({
+        let app_store = app_store.clone();
+        move || {
+            crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn::new(
+                move |context, options| {
+                    set_tool_permission_context(&app_store, context, options);
+                },
+            )
+        }
+    });
     // Maps to: CC `REPL.tsx:3137` `const canUseTool =
     // useCanUseTool(setToolUseConfirmQueue, setToolPermissionContext)`.
     let can_use_tool = hooks.use_const({
         let set_tool_use_confirm_queue = set_tool_use_confirm_queue.clone();
-        move || crate::hooks::use_can_use_tool::use_can_use_tool(set_tool_use_confirm_queue)
+        let set_tool_permission_context_fn = set_tool_permission_context_fn.clone();
+        move || {
+            crate::hooks::use_can_use_tool::use_can_use_tool(
+                set_tool_use_confirm_queue,
+                set_tool_permission_context_fn,
+            )
+        }
     });
     let _leader_permission_bridge_registration = hooks.use_state({
         let set_tool_use_confirm_queue = set_tool_use_confirm_queue.clone();
-        let app_store_for_bridge = app_store.clone();
+        let set_tool_permission_context_fn = set_tool_permission_context_fn.clone();
         move || {
             crate::utils::swarm::leader_permission_bridge::LeaderPermissionBridgeRegistration::register(
                 set_tool_use_confirm_queue,
-                app_store_for_bridge,
+                set_tool_permission_context_fn,
             )
         }
     });
@@ -6113,7 +6190,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
                         made_progress = true;
                         let mut tool_use_context = ToolUseContext::with_permission_context(
-                            permission_store.tool_permission_context(),
+                            (*permission_store.get().tool_permission_context).clone(),
                         )
                         .with_app_store(permission_store.clone());
                         tool_use_context.read_file_state = read_file_state.read().clone();
@@ -6159,14 +6236,25 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // intent.
     let permission_context_for_mode_cycle = permission_store.clone();
     let on_permission_mode_cycle = move |_: ()| {
+        // CC's read and two writes run back to back on its one thread; a
+        // query thread's write must not land between them and be overwritten.
+        let _turn = crate::state::store::enter_store_turn_segment();
         let (next_mode, mut next_context) =
             crate::utils::permissions::get_next_permission_mode::cycle_permission_mode(
-                &permission_context_for_mode_cycle.tool_permission_context(),
+                &permission_context_for_mode_cycle.get().tool_permission_context,
             );
-        // Maps to: CC PromptInput.tsx:1969-1996: the caller installs the
-        // selected mode after cyclePermissionMode prepares the context.
+        // Maps to: CC PromptInput.tsx:1969-2000: the caller installs the
+        // selected mode after cyclePermissionMode prepares the context —
+        // "via setAppState directly", then through `setToolPermissionContext`
+        // "to trigger recheck of queued permission prompts".
         next_context.mode = next_mode;
-        permission_context_for_mode_cycle.set_tool_permission_context(next_context);
+        permission_context_for_mode_cycle
+            .replace_with(|state| state.set_tool_permission_context(next_context.clone()));
+        set_tool_permission_context(
+            &permission_context_for_mode_cycle,
+            next_context,
+            crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextOptions::none(),
+        );
     };
 
     // Maps to: CC `commands/copy/copy.tsx::copyOrWriteToFile`. Keep OSC/file
@@ -6872,7 +6960,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // before processUserInput dispatches them.
                 let command_context = (!is_mcp_prompt).then(|| {
                     build_repl_process_user_input_context(
-                        app_store_for_submit.tool_permission_context(),
+                        (*app_store_for_submit.get().tool_permission_context).clone(),
                         &app_store_for_submit,
                         history_model_messages(&history_state.read()),
                         read_file_state.read().clone(),
@@ -6952,7 +7040,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 first_command.value.clone(),
                                 turn_id,
                                 processed,
-                                app_store_for_submit.tool_permission_context(),
+                                (*app_store_for_submit.get().tool_permission_context).clone(),
                             )
                         }
                         Err(error) => {
@@ -7979,7 +8067,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     );
                 let mut team_context =
                     crate::hooks::use_inbox_poller::current_team_context_from_team_record();
-                let mut permission_context = permission_store.tool_permission_context();
+                let mut permission_context =
+                    (*permission_store.get().tool_permission_context).clone();
 
                 let delivered = crate::hooks::use_inbox_poller::deliver_pending_messages_when_idle(
                     &mut state,
@@ -8001,8 +8090,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     },
                 );
 
-                if permission_context != permission_store.tool_permission_context() {
-                    permission_store.set_tool_permission_context(permission_context);
+                // CC writes these with bare `setAppState` (`useInboxPoller.ts:171`,
+                // `:531`, `:578`): no queued-permission recheck.
+                if permission_context != *permission_store.get().tool_permission_context {
+                    permission_store
+                        .replace_with(|state| state.set_tool_permission_context(permission_context));
                 }
                 if !state.poller.permission_queue.is_empty() {
                     let mut queue = permission_queue.read().clone();
@@ -8082,7 +8174,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
                 let main_thread_agent_for_input = main_thread_agent_definition.read().clone();
                 let input_context = build_repl_process_user_input_context(
-                    permission_store.tool_permission_context(),
+                    (*permission_store.get().tool_permission_context).clone(),
                     &app_store_for_inbox,
                     history_model_messages(&history_state.read()),
                     read_file_state.read().clone(),
@@ -8516,7 +8608,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
 
             let context = ToolUseContext::with_permission_context(
-                permission_context_state.tool_permission_context(),
+                (*permission_context_state.get().tool_permission_context).clone(),
             )
             .with_app_store(permission_context_state.clone());
             let result = check_permissions_and_call_tool_with_response(
@@ -8593,7 +8685,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             pending_responses_state.set(Vec::new());
 
             let context = ToolUseContext::with_permission_context(
-                permission_context_state.tool_permission_context(),
+                (*permission_context_state.get().tool_permission_context).clone(),
             )
             .with_app_store(permission_context_state.clone());
             let result =
@@ -8644,12 +8736,36 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     Some(format!("domain:{}", current_request.host)),
                 )],
             };
-            let current_context = permission_context_for_sandbox.tool_permission_context();
-            let next_context = crate::utils::permissions::permission_update::apply_permission_update(
-                &current_context,
-                &update,
-            );
-            permission_context_for_sandbox.set_tool_permission_context(next_context.clone());
+            // CC `REPL.tsx:6437-6443`: a bare `setAppState` applying the
+            // update to `prev` (no queued-permission recheck).
+            permission_context_for_sandbox.replace_with(|state| {
+                let next_context =
+                    crate::utils::permissions::permission_update::apply_permission_update(
+                        &state.tool_permission_context,
+                        &update,
+                    );
+                state.set_tool_permission_context(next_context);
+            });
+            // CC `:6445` `persistPermissionUpdate(update)` — fire-and-forget,
+            // as on the local path.
+            if let Err(error) = crate::utils::permissions::permission_update::persist_permission_updates(
+                std::slice::from_ref(&update),
+            ) {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Could not persist sandbox network permission: {error:#}"
+                ));
+            }
+            // CC `:6446` `SandboxManager.refreshConfig()`.
+            let settings = crate::utils::settings::get_initial_settings();
+            let runtime_config =
+                crate::utils::sandbox::sandbox_adapter::convert_to_sandbox_runtime_config(&settings);
+            if let Err(error) =
+                crate::utils::sandbox::network_proxy::ensure_network_proxy(&runtime_config.network)
+            {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Could not refresh sandbox network policy: {error:#}"
+                ));
+            }
         }
         app_store_for_sandbox.replace_with(|app| {
             if !app.worker_sandbox_permissions.queue.is_empty() {
@@ -8986,7 +9102,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // `useMemo` guards only re-derivation.
     //
     // Both store reads take the `Arc`s off ONE `AppState` snapshot rather than
-    // `tool_permission_context()` / `McpWriter::current()`, whose deep clones
+    // deep-copying the permission context or calling `McpWriter::current()`,
+    // whose deep clones
     // would land on every frame ahead of the memo that exists to avoid exactly
     // that. `McpWriter::current` is `(*store.get().mcp).clone()`
     // (`app_state_store.rs:334-336`), so this is the same value.
@@ -9152,12 +9269,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )],
                     };
                     // CC REPL.tsx:6317-6323: apply to the live permission
-                    // context first (setAppState + applyPermissionUpdate).
-                    let next = crate::utils::permissions::permission_update::apply_permission_updates(
-                        &permission_store_for_local_sandbox.tool_permission_context(),
-                        std::slice::from_ref(&update),
-                    );
-                    permission_store_for_local_sandbox.set_tool_permission_context(next);
+                    // context first — a bare `setAppState` applying the update
+                    // to `prev` (no queued-permission recheck).
+                    permission_store_for_local_sandbox.replace_with(|state| {
+                        let next = crate::utils::permissions::permission_update::apply_permission_update(
+                            &state.tool_permission_context,
+                            &update,
+                        );
+                        state.set_tool_permission_context(next);
+                    });
                     // CC REPL.tsx:6325 `persistPermissionUpdate(update)` —
                     // fire-and-forget: CC logs and swallows persistence
                     // failures (addPermissionRulesToSettings catch), and the
@@ -9204,7 +9324,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     if let Some(confirm) = focused_tool_permission {
         let worker_badge = confirm.worker_badge.map(permission_worker_badge_to_ui);
         let request = confirm.request;
-        let permission_context_snapshot = permission_store.tool_permission_context();
+        let permission_context_snapshot = (*permission_store.get().tool_permission_context).clone();
         // Maps to: CC `screens/REPL.tsx:6034-6035` permission overlay remount key.
         let permission_request_key = request.tool_use_id.clone();
         // Maps to: CC `toolPermissionOverlay` (REPL.tsx:6032-6051), handed to
@@ -9390,7 +9510,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .as_ref()
         .is_some_and(|active| matches!(active.panel, LocalCommandPanel::Agents))
     {
-        crate::tools::get_tools(&permission_store.tool_permission_context())
+        crate::tools::get_tools(&permission_store.get().tool_permission_context)
             .into_iter()
             .map(|tool| crate::components::agents::tool_selector::AgentToolOption::new(tool.name))
             .collect::<Vec<_>>()
@@ -9401,7 +9521,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .as_ref()
         .is_some_and(|active| matches!(active.panel, LocalCommandPanel::Hooks))
     {
-        crate::tools::get_tools(&permission_store.tool_permission_context())
+        crate::tools::get_tools(&permission_store.get().tool_permission_context)
             .into_iter()
             .map(|tool| tool.name)
             .collect::<Vec<_>>()
@@ -10273,7 +10393,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         is_local_command_ui_active: is_local_command_ui_active_for_prompt,
                         is_loading: is_loading,
                         has_assistant_messages: messages.iter().any(|message| matches!(message.kind, RenderableMessageKind::Assistant { .. })),
-                        permission_mode: permission_store.tool_permission_context().mode,
+                        permission_mode: permission_store.get().tool_permission_context.mode,
                         swarm_banner_input: swarm_banner_input.clone(),
                         on_permission_mode_cycle: on_permission_mode_cycle,
                         has_suppressed_dialogs: has_suppressed_dialogs,
@@ -10684,14 +10804,14 @@ mod tests {
         // What answering some OTHER prompt with "don't ask again" leaves
         // behind, and what makes the sweep's `hasPermissionsToUseTool` flip to
         // `allow` (CC REPL.tsx:3114-3116).
-        let mut granted = store.tool_permission_context();
+        let mut granted = (*store.get().tool_permission_context).clone();
         granted.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![crate::types::permissions::PermissionRuleValue::new(
                 "Bash", None,
             )],
         );
-        store.set_tool_permission_context(granted);
+        store.replace_with(|state| state.set_tool_permission_context(granted));
 
         let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
         let (response_tx, _waiter) = async_channel::bounded(1);
@@ -10723,7 +10843,8 @@ mod tests {
     fn live_context_has_local_rules(fixture: &RacingPermissionFixture) -> bool {
         fixture
             .store
-            .tool_permission_context()
+            .get()
+            .tool_permission_context
             .always_allow_rules
             .get(&crate::types::permissions::PermissionRuleSource::LocalSettings)
             .is_some_and(|rules| !rules.is_empty())
@@ -10917,7 +11038,7 @@ mod tests {
     /// `claim_permission_answer` (the disk write) then
     /// `apply_permission_answer_to_leader_context` (the context write) — because
     /// the bug this pins lives BETWEEN them. A test that drove
-    /// `set_leader_tool_permission_context` directly cannot see it: the setter
+    /// `set_tool_permission_context` directly cannot see it: the setter
     /// is correct in isolation
     /// (`preserve_mode_keeps_the_leaders_mode_and_takes_every_other_field`).
     ///
@@ -10932,7 +11053,7 @@ mod tests {
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let fixture = racing_permission_fixture("preserve-mode");
         assert_eq!(
-            fixture.store.tool_permission_context().mode,
+            fixture.store.get().tool_permission_context.mode,
             crate::types::permissions::PermissionMode::Default
         );
 
@@ -10970,7 +11091,7 @@ mod tests {
         );
 
         assert_eq!(
-            fixture.store.tool_permission_context().mode,
+            fixture.store.get().tool_permission_context.mode,
             crate::types::permissions::PermissionMode::Default,
             "CC `:277-279` `{{ preserveMode: true }}` — a teammate's setMode must not \
              move the coordinator"
@@ -11008,7 +11129,7 @@ mod tests {
             &response,
         );
         assert_eq!(
-            fixture.store.tool_permission_context().mode,
+            fixture.store.get().tool_permission_context.mode,
             crate::types::permissions::PermissionMode::AcceptEdits,
             "`PermissionContext.ts:143-145` passes no options, so the incoming mode wins"
         );
@@ -11038,7 +11159,8 @@ mod tests {
         let rules = |source: crate::types::permissions::PermissionRuleSource| {
             fixture
                 .store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .always_allow_rules
                 .get(&source)
                 .cloned()
@@ -11473,14 +11595,14 @@ mod tests {
                 crate::types::permissions::PermissionRuleValue::new("Grep", None),
             ]
         );
-        assert_eq!(store.tool_permission_context(), allowed);
+        assert_eq!(*store.get().tool_permission_context, allowed);
 
         let reset = apply_repl_command_allowed_tools(&store, &[]);
         assert!(
             reset.always_allow_rules[&crate::types::permissions::PermissionRuleSource::Command]
                 .is_empty()
         );
-        assert_eq!(store.tool_permission_context(), reset);
+        assert_eq!(*store.get().tool_permission_context, reset);
     }
 
     /// The converter is a carrier hop, not a filter. CC keeps every forwarded
@@ -20732,7 +20854,8 @@ mod tests {
             ));
         let command_rules = || {
             store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .always_allow_rules
                 .get(&crate::types::permissions::PermissionRuleSource::Command)
                 .cloned()
@@ -20960,7 +21083,8 @@ mod tests {
         assert!(probe.started_queries.lock().unwrap().is_empty());
         assert_eq!(
             store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .always_allow_rules
                 .get(&crate::types::permissions::PermissionRuleSource::Command)
                 .map(Vec::len),
@@ -21182,7 +21306,8 @@ mod tests {
         assert!(probe.started_queries.lock().unwrap().is_empty());
         assert_eq!(
             store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .always_allow_rules
                 .get(&crate::types::permissions::PermissionRuleSource::Command)
                 .cloned()

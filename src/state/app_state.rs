@@ -232,7 +232,7 @@ pub fn AppStateProvider(
     hooks.use_state({
         let store = store.clone();
         move || {
-            let context = store.tool_permission_context();
+            let context = store.get().tool_permission_context.clone();
             if context.is_bypass_permissions_mode_available
                 && crate::utils::permissions::permission_setup::is_bypass_permissions_mode_disabled(
                 )

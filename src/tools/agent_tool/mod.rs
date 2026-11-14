@@ -4585,7 +4585,7 @@ mod tests {
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0].permission_mode, PermissionMode::Plan);
         assert_eq!(
-            store.tool_permission_context().mode,
+            store.get().tool_permission_context.mode,
             PermissionMode::Default
         );
     }
@@ -6379,14 +6379,18 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        store.set_tool_permission_context(crate::tool::ToolPermissionContext {
-            mode: query_start_mode,
-            ..Default::default()
+        store.replace_with(|state| {
+            state.set_tool_permission_context(crate::tool::ToolPermissionContext {
+                mode: query_start_mode,
+                ..Default::default()
+            })
         });
         let mut context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
-        store.set_tool_permission_context(crate::tool::ToolPermissionContext {
-            mode: store_mode,
-            ..Default::default()
+        store.replace_with(|state| {
+            state.set_tool_permission_context(crate::tool::ToolPermissionContext {
+                mode: store_mode,
+                ..Default::default()
+            })
         });
         let (_, tools) = handoff_classifier_fixture();
         context.tools = tools;

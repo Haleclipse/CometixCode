@@ -2173,7 +2173,13 @@ mod tests {
         context: &mut ToolUseContext,
         confirm_tx: async_channel::Sender<crate::types::permissions::ToolUseConfirm>,
     ) {
-        context.can_use_tool = crate::hooks::use_can_use_tool::use_can_use_tool(confirm_tx.into());
+        let store = context.app_store.store.clone();
+        context.can_use_tool = crate::hooks::use_can_use_tool::use_can_use_tool(
+            confirm_tx.into(),
+            crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn::new(
+                move |next, _| store.replace_with(|state| state.set_tool_permission_context(next)),
+            ),
+        );
     }
 
     /// The context's `canUseTool` asked about `request`'s tool use.
@@ -3828,7 +3834,7 @@ mod tests {
         // follow the session's (`query.ts:671-673`).
         assert!(read.fast_mode);
         // None of it is in the parent's state.
-        assert_eq!(store.tool_permission_context(), parent_permission);
+        assert_eq!(*store.get().tool_permission_context, parent_permission);
         assert_eq!(
             store.get().effort_value,
             Some(crate::utils::effort::EffortValue::Named("high".into()))
@@ -3890,7 +3896,8 @@ mod tests {
         assert!(!read.tool_permission_context.await_automated_checks_before_dialog);
         assert!(
             !store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .should_avoid_permission_prompts
         );
 

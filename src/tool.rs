@@ -1620,31 +1620,6 @@ impl ToolUseContext {
             .replace_with(f);
     }
 
-    /// The context half of CC `persistPermissions`
-    /// (`hooks/toolPermission/PermissionContext.ts:142-145`) for a caller that
-    /// holds a tool-use context rather than the REPL's setter: an interactive
-    /// PermissionRequest hook allow (`:319-335` `handleHookAllow`), which this
-    /// port resolves on the asking query's own thread.
-    ///
-    /// CC reads `toolUseContext.getAppState()` there and hands the result to
-    /// the REPL's `setToolPermissionContext`. For a subagent that read is the
-    /// agent's transformed view (`runAgent.ts:416-497`), and after a skill ran
-    /// it is the skill's wrapped view (`SkillTool.ts:779-799`), so CC writes
-    /// the agent's mode and rule map, or the skill's command rules, into the
-    /// session's state. This applies the updates to the store's own value
-    /// (`permission_context::apply_permission_updates_to_store`) and does not
-    /// reproduce that. Like the REPL's setter, the write is not behind
-    /// `writable`.
-    pub fn apply_permission_updates(
-        &self,
-        updates: &[crate::types::permissions::PermissionUpdate],
-    ) {
-        crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
-            &self.app_store.store,
-            updates,
-        );
-    }
-
     /// Maps to CC reading/writing `ToolUseContext.options` as one object in
     /// `createSubagentContext`.
     pub fn options(&self) -> ToolUseContextOptions {
@@ -3021,6 +2996,20 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// The live-context half of `persistPermissions` with a setter that
+    /// writes the context's own store.
+    fn apply_permission_updates(
+        context: &ToolUseContext,
+        updates: &[crate::types::permissions::PermissionUpdate],
+    ) {
+        let store = &context.app_store.store;
+        crate::hooks::tool_permission::permission_context::apply_permission_updates_to_live_context(
+            store,
+            |next| store.replace_with(|state| state.set_tool_permission_context(next)),
+            updates,
+        );
+    }
+
     /// CC `PermissionContext.ts:142-145`, run where another thread can write
     /// the same context: the updates land on what the store holds when they
     /// are applied, and the context reads the result back.
@@ -3040,9 +3029,9 @@ mod tests {
             state.set_tool_permission_context(permission);
         });
 
-        context.apply_permission_updates(&[session_allow_rule("Bash")]);
+        apply_permission_updates(&context, &[session_allow_rule("Bash")]);
 
-        let stored = store.tool_permission_context();
+        let stored = (*store.get().tool_permission_context).clone();
         assert_eq!(stored.mode, PermissionMode::AcceptEdits);
         assert_eq!(
             session_allow_rules(&stored),
@@ -3054,7 +3043,7 @@ mod tests {
 
         // No updates is no write (`PermissionContext.ts:140`).
         let revision = store.revision();
-        context.apply_permission_updates(&[]);
+        apply_permission_updates(&context, &[]);
         assert_eq!(store.revision(), revision);
     }
 
@@ -3076,7 +3065,7 @@ mod tests {
         );
 
         let copy = context.clone();
-        copy.apply_permission_updates(&[session_allow_rule("Bash")]);
+        apply_permission_updates(&copy, &[session_allow_rule("Bash")]);
 
         assert_eq!(
             session_allow_rules(&context.get_app_state().tool_permission_context),

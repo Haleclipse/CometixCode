@@ -14601,7 +14601,7 @@ mod tests {
             events.push(event);
         }
         assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let after = store.tool_permission_context();
+        let after = store.get().tool_permission_context.clone();
         assert_eq!(after.mode, crate::types::permissions::PermissionMode::Plan);
         assert_eq!(
             after.pre_plan_mode,
@@ -14879,10 +14879,16 @@ mod tests {
             let response = PermissionPromptResponse::new(PermissionPromptChoice::AlwaysAllow);
             let decision =
                 crate::utils::permissions::permissions::decision_for_response(request, &response);
-            crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
-                &answer_store,
-                &decision.updates,
-            );
+            if !decision.updates.is_empty() {
+                crate::screens::repl::set_tool_permission_context(
+                    &answer_store,
+                    crate::utils::permissions::permission_update::apply_permission_updates(
+                        &answer_store.get().tool_permission_context,
+                        &decision.updates,
+                    ),
+                    crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextOptions::none(),
+                );
+            }
             response
         });
         tool_use_context.can_use_tool = prompt_sink;
@@ -14958,7 +14964,8 @@ mod tests {
         // What the answer wrote, so the count above is the rule's doing.
         assert!(
             answering_store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .always_allow_rules
                 .values()
                 .any(|rules| rules.iter().any(|rule| {
@@ -15046,10 +15053,16 @@ mod tests {
                 let decision = crate::utils::permissions::permissions::decision_for_response(
                     request, &response,
                 );
-                crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
-                    &answering_store,
-                    &decision.updates,
-                );
+                if !decision.updates.is_empty() {
+                    crate::screens::repl::set_tool_permission_context(
+                        &answering_store,
+                        crate::utils::permissions::permission_update::apply_permission_updates(
+                            &answering_store.get().tool_permission_context,
+                            &decision.updates,
+                        ),
+                        crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextOptions::none(),
+                    );
+                }
                 response
             });
             let params = QueryParams {
@@ -15820,7 +15833,7 @@ mod tests {
             "{seen:?}"
         );
         assert_eq!(
-            store.tool_permission_context(),
+            *store.get().tool_permission_context,
             ToolPermissionContext::default()
         );
         assert!(modes.lock().unwrap().is_empty());
@@ -15947,7 +15960,7 @@ mod tests {
         assert_eq!(run.prompts, 0, "acceptEdits was live when the Write was checked");
         assert!(written);
         assert_eq!(
-            store.tool_permission_context().mode,
+            store.get().tool_permission_context.mode,
             PermissionMode::AcceptEdits
         );
         assert_eq!(*modes.lock().unwrap(), vec![PermissionMode::AcceptEdits]);
@@ -15990,7 +16003,7 @@ mod tests {
 
         assert_eq!(run.terminal.reason, "completed");
         assert_eq!(run.prompts, 1);
-        let after = store.tool_permission_context();
+        let after = store.get().tool_permission_context.clone();
         assert_eq!(after.mode, PermissionMode::AcceptEdits);
         assert_eq!(after.pre_plan_mode, None);
         assert_eq!(*modes.lock().unwrap(), vec![PermissionMode::AcceptEdits]);
@@ -16053,9 +16066,13 @@ mod tests {
             scripted_params("turn-answer-updates", QuerySource::Prompt, context),
             deps,
             move |_request| {
-                crate::hooks::tool_permission::permission_context::apply_permission_updates_to_store(
+                crate::screens::repl::set_tool_permission_context(
                     &answering_store,
-                    &updates,
+                    crate::utils::permissions::permission_update::apply_permission_updates(
+                        &answering_store.get().tool_permission_context,
+                        &updates,
+                    ),
+                    crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextOptions::none(),
                 );
                 PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
                     .with_permission_updates(updates.clone())
@@ -16068,7 +16085,7 @@ mod tests {
         assert_eq!(run.prompts, 1);
         assert_eq!(written, (true, true));
         assert_eq!(
-            store.tool_permission_context().mode,
+            store.get().tool_permission_context.mode,
             PermissionMode::AcceptEdits
         );
         assert_eq!(*modes.lock().unwrap(), vec![PermissionMode::AcceptEdits]);

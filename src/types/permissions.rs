@@ -515,9 +515,11 @@ impl Eq for PermissionPromptResponder {}
 ///   NOT agree on what they resolve with, so the difference is parameterised
 ///   off [`PermissionRowSource`]). Its CONSUMER is
 ///   `leader_permission_bridge.rs#recheck_queued_permissions`, CC's
-///   `REPL.tsx:3114-3126` / `useReplBridge.tsx:546-554` sweep, fired from
-///   `AppStore::set_tool_permission_context` (`state/store.rs`) — the single
-///   choke point every in-session context write goes through here.
+///   `REPL.tsx:3114-3126` / `useReplBridge.tsx:546-554` sweep, fired from the
+///   REPL's `setToolPermissionContext` (`screens/repl.rs`
+///   `set_tool_permission_context`) — not from bare permission-context writes,
+///   as in CC (whose other sweep, after a bridge-driven mode change in
+///   `useReplBridge.tsx`, is not ported).
 ///
 /// - **The resolve-once claim.** [`PermissionPromptResponder`] is CC's
 ///   `createResolveOnce` object (`PermissionContext.ts:63-94`), so every racer

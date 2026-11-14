@@ -183,12 +183,13 @@ mod tests {
         reset_bypass_permissions_check();
         check_and_disable_bypass_permissions_if_needed(&stale, &store).await;
         assert_eq!(
-            store.tool_permission_context().mode,
+            store.get().tool_permission_context.mode,
             PermissionMode::AcceptEdits
         );
         assert!(
             !store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .is_bypass_permissions_mode_available
         );
         let revision = store.revision();
@@ -229,7 +230,8 @@ mod tests {
         });
         let store = AppStore::new(state, None);
         reset_auto_mode_gate_check();
-        check_and_disable_auto_mode_if_needed(&store.tool_permission_context(), &store, None).await;
+        check_and_disable_auto_mode_if_needed(&store.get().tool_permission_context, &store, None)
+            .await;
         assert_eq!(store.revision(), 0);
         reset_auto_mode_gate_check();
         let stale = ToolPermissionContext {
@@ -238,7 +240,7 @@ mod tests {
         };
         check_and_disable_auto_mode_if_needed(&stale, &store, None).await;
         assert_eq!(
-            store.tool_permission_context().mode,
+            store.get().tool_permission_context.mode,
             PermissionMode::Default
         );
         assert_eq!(store.get().notifications.queue.len(), 1);

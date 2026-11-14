@@ -69,50 +69,23 @@ pub fn update_queue_item(
     }
 }
 
-/// The context half of CC `persistPermissions`
-/// (`PermissionContext.ts:142-145`): `setToolPermissionContext(
-/// applyPermissionUpdates(appState.toolPermissionContext, updates))`.
-///
-/// CC's two statements run back to back on its one thread, so the value it
-/// reads is the value it replaces. Here the query that asked runs on another
-/// thread and can write the same context (a hook's `updatedPermissions`, a
-/// tool's `setAppState`), so the read and the write are one store updater: the
-/// updates land on whatever the context is at that moment.
-///
-/// The queued-permission recheck follows, as it does after every permission
-/// context change (`state/store.rs` `set_tool_permission_context`, CC
-/// `REPL.tsx:3114-3126`).
-pub fn apply_permission_updates_to_store(
-    app_store: &crate::state::store::AppStore,
-    updates: &[PermissionUpdate],
-) {
-    if updates.is_empty() {
-        return;
-    }
-    app_store.replace_with(|state| {
-        let next = crate::utils::permissions::permission_update::apply_permission_updates(
-            &state.tool_permission_context,
-            updates,
-        );
-        state.set_tool_permission_context(next);
-    });
-    crate::utils::swarm::leader_permission_bridge::recheck_queued_permissions(app_store);
-}
-
-/// Maps to CC `PermissionContext.ts#createPermissionContext(...).persistPermissions`.
-/// Persist editable destinations before projecting every update into the live
-/// permission context. CC ignores ordinary settings-writer failures, so those
-/// still publish live updates. Only an actual propagated error (the explicit
-/// Cometix no-write gate) leaves the context unchanged.
+/// Maps to CC `PermissionContext.ts#createPermissionContext(...).persistPermissions`
+/// (`:139-147`). Persist editable destinations before projecting every update
+/// into the live permission context through `set_tool_permission_context` —
+/// the REPL's callback, which `useCanUseTool` hands to `createPermissionContext`
+/// (`REPL.tsx:3137-3140`). CC ignores ordinary settings-writer failures, so
+/// those still publish live updates. Only an actual propagated error (the
+/// explicit Cometix no-write gate) leaves the context unchanged.
 pub fn persist_permissions(
     app_store: &crate::state::store::AppStore,
+    set_tool_permission_context: impl FnOnce(crate::tool::ToolPermissionContext),
     updates: &[PermissionUpdate],
 ) -> anyhow::Result<bool> {
     if updates.is_empty() {
         return Ok(false);
     }
     crate::utils::permissions::permission_update::persist_permission_updates(updates)?;
-    apply_permission_updates_to_store(app_store, updates);
+    apply_permission_updates_to_live_context(app_store, set_tool_permission_context, updates);
     Ok(updates.iter().any(|update| {
         let destination = match update {
             PermissionUpdate::SetMode { destination, .. }
@@ -124,6 +97,40 @@ pub fn persist_permissions(
         };
         crate::utils::permissions::permission_update::supports_persistence(destination)
     }))
+}
+
+/// The live-context half of `persistPermissions` (`PermissionContext.ts:142-145`):
+/// `setToolPermissionContext(applyPermissionUpdates(appState.toolPermissionContext,
+/// updates))`. [`persist_permissions`] runs it after the disk write; an
+/// allowing PermissionRequest hook (`handleHookAllow`, `:319-335`) runs it
+/// after [`run_hooks_on_disk`] already wrote the disk half.
+///
+/// CC reads `toolUseContext.getAppState()` here. For a subagent that read is
+/// the agent's transformed view (`runAgent.ts:416-497`), and after a skill ran
+/// it is the skill's wrapped view (`SkillTool.ts:779-799`), so CC writes the
+/// agent's mode and rule map, or the skill's command rules, into the session's
+/// state. This reads the store's own value and does not reproduce that.
+///
+/// CC's read and the setter's write run back to back on its one thread, so the
+/// value it reads is the value it replaces. Here the query that asked runs on
+/// another thread and can write the same context (a hook's
+/// `updatedPermissions`, a tool's `setAppState`), so the two share one store
+/// turn: the updates land on whatever the context is at that moment.
+pub(crate) fn apply_permission_updates_to_live_context(
+    app_store: &crate::state::store::AppStore,
+    set_tool_permission_context: impl FnOnce(crate::tool::ToolPermissionContext),
+    updates: &[PermissionUpdate],
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let _turn = crate::state::store::enter_store_turn_segment();
+    set_tool_permission_context(
+        crate::utils::permissions::permission_update::apply_permission_updates(
+            &app_store.get().tool_permission_context,
+            updates,
+        ),
+    );
 }
 
 /// Maps to: CC `PermissionContext.ts:154-173`
@@ -280,16 +287,26 @@ impl<T> ResolveOnce<T> {
 ///
 /// An allowing hook's `updatedPermissions` are persisted
 /// (`handleHookAllow` → `persistPermissions`, `:319-335`): to disk inside
-/// `prepare_permission_prompt_hooks`, then to the live context here. What the
-/// hooks yield besides `permissionRequestResult` does not reach the
-/// conversation.
+/// `prepare_permission_prompt_hooks`, then to the live context here through
+/// the REPL's `setToolPermissionContext`. What the hooks yield besides
+/// `permissionRequestResult` does not reach the conversation.
 pub(crate) async fn run_hooks(
     request: &PermissionRequest,
     context: &crate::tool::ToolUseContext,
+    set_tool_permission_context: &crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn,
 ) -> Option<crate::types::permissions::PermissionDecision> {
     let prepared = run_hooks_on_disk(request, context).await;
     if !prepared.permission_updates.is_empty() {
-        context.apply_permission_updates(&prepared.permission_updates);
+        apply_permission_updates_to_live_context(
+            &context.app_store.store,
+            |next| {
+                set_tool_permission_context.call(
+                    next,
+                    crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextOptions::none(),
+                )
+            },
+            &prepared.permission_updates,
+        );
     }
     hook_decision(&prepared)
 }
@@ -458,16 +475,20 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
+        let set = |context: crate::tool::ToolPermissionContext| {
+            store.replace_with(|state| state.set_tool_permission_context(context))
+        };
         let session_rule = PermissionRuleValue::new("Bash", Some("git status".to_string()));
         let session = PermissionUpdate::AddRules {
             destination: PermissionUpdateDestination::Session,
             behavior: PermissionBehavior::Allow,
             rules: vec![session_rule.clone()],
         };
-        assert!(!persist_permissions(&store, &[session]).unwrap());
+        assert!(!persist_permissions(&store, set, &[session]).unwrap());
         assert!(
             store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .always_allow_rules
                 .get(&PermissionRuleSource::Session)
                 .is_some_and(|rules| rules.contains(&session_rule))
@@ -479,14 +500,15 @@ mod tests {
             behavior: PermissionBehavior::Allow,
             rules: vec![local_rule],
         };
-        let error = persist_permissions(&store, &[local]).unwrap_err();
+        let error = persist_permissions(&store, set, &[local]).unwrap_err();
         assert_eq!(
             error.to_string(),
             crate::tools::shared::write_gate::PERMISSION_PERSISTENCE_DISABLED_ERROR
         );
         assert!(
             !store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .always_allow_rules
                 .contains_key(&PermissionRuleSource::LocalSettings)
         );
@@ -499,10 +521,11 @@ mod tests {
             rules: vec![persisted_rule.clone()],
         };
         let settings_before_persist = store.get().settings.clone();
-        assert!(persist_permissions(&store, &[persisted]).unwrap());
+        assert!(persist_permissions(&store, set, &[persisted]).unwrap());
         assert!(
             store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .always_allow_rules
                 .get(&PermissionRuleSource::LocalSettings)
                 .is_some_and(|rules| rules.contains(&persisted_rule))
@@ -531,15 +554,53 @@ mod tests {
         // CC PermissionContext.ts:141-145 and PermissionUpdate.ts:235-242:
         // addPermissionRulesToSettings catches the directory/write failure and
         // returns false; its caller ignores that boolean before live projection.
-        assert!(persist_permissions(&store, &[disk_failure]).unwrap());
+        assert!(persist_permissions(&store, set, &[disk_failure]).unwrap());
         assert!(
             store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .always_allow_rules
                 .get(&PermissionRuleSource::LocalSettings)
                 .is_some_and(|rules| rules.contains(&failed_rule))
         );
         assert!(std::path::Path::new(".claude/settings.local.json").is_dir());
+    }
+
+    /// CC `PermissionContext.ts:142-145`: the updates are applied to the
+    /// current context and handed to the setter the caller was given (the
+    /// REPL's `setToolPermissionContext`), which does the writing; no updates,
+    /// no call (`:140`).
+    #[test]
+    fn the_live_context_half_hands_the_applied_context_to_the_given_setter() {
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let rule = PermissionRuleValue::new("Bash", None);
+        let updates = [PermissionUpdate::AddRules {
+            destination: PermissionUpdateDestination::Session,
+            behavior: PermissionBehavior::Allow,
+            rules: vec![rule.clone()],
+        }];
+        let mut received = Vec::new();
+
+        apply_permission_updates_to_live_context(&store, |next| received.push(next), &[]);
+        assert!(received.is_empty());
+
+        apply_permission_updates_to_live_context(&store, |next| received.push(next), &updates);
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            received[0].always_allow_rules.get(&PermissionRuleSource::Session),
+            Some(&vec![rule])
+        );
+        assert!(
+            !store
+                .get()
+                .tool_permission_context
+                .always_allow_rules
+                .contains_key(&PermissionRuleSource::Session),
+            "the setter, not this function, writes the store"
+        );
     }
 
     fn context_for(agent_id: Option<&str>) -> crate::tool::ToolUseContext {

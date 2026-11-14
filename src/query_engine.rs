@@ -1349,7 +1349,8 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     }
     // Maps to CC `QueryEngine.ts:476-486`: every processed headless turn
     // replaces the command-scoped allow bucket, including the empty reset on a
-    // normal prompt or non-querying local command.
+    // normal prompt or non-querying local command — a bare `setAppState` on
+    // `prev`.
     let command_rules = submitted
         .allowed_tools
         .iter()
@@ -1359,12 +1360,14 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             )
         })
         .collect::<Vec<_>>();
-    let mut command_permission_context = command_permission_store.tool_permission_context();
-    command_permission_context.always_allow_rules.insert(
-        crate::types::permissions::PermissionRuleSource::Command,
-        command_rules,
-    );
-    command_permission_store.set_tool_permission_context(command_permission_context);
+    command_permission_store.replace_with(|state| {
+        let mut command_permission_context = (*state.tool_permission_context).clone();
+        command_permission_context.always_allow_rules.insert(
+            crate::types::permissions::PermissionRuleSource::Command,
+            command_rules,
+        );
+        state.set_tool_permission_context(command_permission_context);
+    });
     // CC `QueryEngine.ts:488`: a prompt command's own model runs this ask
     // (the system prompt was built with the initial one).
     let main_loop_model = submitted
@@ -3671,7 +3674,7 @@ mod tests {
 
         assert_eq!(result, Ok(()), "a local command ends in a success result");
         assert_eq!(
-            store.tool_permission_context().always_allow_rules
+            store.get().tool_permission_context.always_allow_rules
                 [&crate::types::permissions::PermissionRuleSource::Command],
             Vec::new()
         );
@@ -4270,14 +4273,16 @@ mod tests {
                     .app_store
                     .as_ref()
                     .unwrap()
-                    .tool_permission_context()
+                    .get()
+                    .tool_permission_context
                     .additional_working_directories,
                 permission.additional_working_directories
             );
         }
         assert_eq!(
             store
-                .tool_permission_context()
+                .get()
+                .tool_permission_context
                 .additional_working_directories,
             permission.additional_working_directories
         );

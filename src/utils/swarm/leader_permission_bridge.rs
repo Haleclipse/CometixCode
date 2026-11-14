@@ -285,16 +285,13 @@ pub struct LeaderPermissionBridgeRegistration {
 }
 
 impl LeaderPermissionBridgeRegistration {
+    /// `set_tool_permission_context` is the REPL's own callback (CC
+    /// `REPL.tsx:3096-3129`, `screens/repl.rs` `set_tool_permission_context`),
+    /// which is what `:3133` registers.
     pub fn register(
         set_tool_use_confirm_queue: SetToolUseConfirmQueueFn,
-        app_store: crate::state::store::AppStore,
+        set_tool_permission_context: SetToolPermissionContextFn,
     ) -> Self {
-        // CC `REPL.tsx:3096-3129` — the leader's `setToolPermissionContext`
-        // callback, which is what `:3133` registers.
-        let set_tool_permission_context =
-            SetToolPermissionContextFn::new(move |context, options| {
-                set_leader_tool_permission_context(&app_store, context, options);
-            });
         register_leader_tool_use_confirm_queue(set_tool_use_confirm_queue.clone());
         register_leader_set_tool_permission_context(set_tool_permission_context.clone());
         Self {
@@ -334,42 +331,6 @@ impl Drop for LeaderPermissionBridgeRegistration {
     }
 }
 
-/// Maps to: CC `REPL.tsx:3096-3112` — the body of the leader's
-/// `setToolPermissionContext` useCallback, the function
-/// [`register_leader_set_tool_permission_context`] registers:
-///
-/// ```ts
-/// setAppState(prev => ({
-///   ...prev,
-///   toolPermissionContext: {
-///     ...context,
-///     mode: options?.preserveMode ? prev.toolPermissionContext.mode : context.mode,
-///   },
-/// }))
-/// ```
-///
-/// CC's comment names what `preserveMode` is for: "Workers' getAppState()
-/// returns a transformed context with mode 'acceptEdits' that must not leak
-/// into the coordinator's actual state via permission-rule updates — those call
-/// sites pass `{ preserveMode: true }`. User-initiated mode changes (e.g.,
-/// selecting 'allow all edits') must NOT be overridden."
-///
-/// The sweep half of that callback (`:3114-3126`) is NOT here: this port fires
-/// it from `AppStore::set_tool_permission_context` (`state/store.rs`), the
-/// single choke point every in-session context write goes through, so a write
-/// that did not come through this function still rechecks the queue.
-pub fn set_leader_tool_permission_context(
-    app_store: &crate::state::store::AppStore,
-    context: crate::tool::ToolPermissionContext,
-    options: SetToolPermissionContextOptions,
-) {
-    let mut next = context;
-    if options.preserve_mode {
-        next.mode = app_store.get().tool_permission_context.mode;
-    }
-    app_store.set_tool_permission_context(next);
-}
-
 /// Maps to: CC `REPL.tsx:3114-3126` and `useReplBridge.tsx:546-554` — the two
 /// byte-identical sweeps CC runs after the permission context changes:
 ///
@@ -398,6 +359,10 @@ pub fn set_leader_tool_permission_context(
 ///   callers with no process runtime published — those simply do not sweep,
 ///   the same no-op CC gets from `getLeaderToolUseConfirmQueue()?.` being null
 ///   outside the REPL.
+///
+/// Its one caller is the REPL's `setToolPermissionContext`
+/// (`screens/repl.rs` `set_tool_permission_context`); `useReplBridge` is not
+/// ported.
 pub fn recheck_queued_permissions(app_store: &crate::state::store::AppStore) {
     let Some(setter) = get_leader_tool_use_confirm_queue() else {
         return;
@@ -571,7 +536,7 @@ mod tests {
     /// `hasPermissionsToUseTool` now says `allow`
     /// (`inProcessRunner.ts:305-330` body).
     ///
-    /// OLD SHAPE: `AppStore::set_tool_permission_context` was a bare
+    /// OLD SHAPE: `AppStore::set_tool_permission_context` (since deleted) was a bare
     /// `replace_with`, the bridge did not exist, and `ToolUseConfirm` had no
     /// recheck at all — so the granted rule reached the store and the queued
     /// row just sat there. That failure is a HANG (the asking query waits on a
@@ -601,19 +566,27 @@ mod tests {
         // A context write that grants nothing sweeps too, and must leave the
         // row parked — otherwise the assertion below would pass on a request
         // that was never really an ask.
-        store.set_tool_permission_context(store.tool_permission_context());
+        crate::screens::repl::set_tool_permission_context(
+            &store,
+            (*store.get().tool_permission_context).clone(),
+            SetToolPermissionContextOptions::none(),
+        );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(response_rx.try_recv().is_err());
         assert_eq!(leader.queue.lock().unwrap().len(), 1);
 
         // The context change: a whole-tool session allow for Bash, i.e. what
         // answering some OTHER prompt with "don't ask again" leaves behind.
-        let mut granted = store.tool_permission_context();
+        let mut granted = (*store.get().tool_permission_context).clone();
         granted.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![PermissionRuleValue::new("Bash", None)],
         );
-        store.set_tool_permission_context(granted);
+        crate::screens::repl::set_tool_permission_context(
+            &store,
+            granted,
+            SetToolPermissionContextOptions::none(),
+        );
 
         let response = tokio::time::timeout(std::time::Duration::from_secs(5), response_rx.recv())
             .await
@@ -649,12 +622,16 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let mut granted = store.tool_permission_context();
+        let mut granted = (*store.get().tool_permission_context).clone();
         granted.mode = PermissionMode::AcceptEdits;
-        store.set_tool_permission_context(granted);
+        crate::screens::repl::set_tool_permission_context(
+            &store,
+            granted,
+            SetToolPermissionContextOptions::none(),
+        );
 
         assert_eq!(
-            store.tool_permission_context().mode,
+            store.get().tool_permission_context.mode,
             PermissionMode::AcceptEdits
         );
     }
@@ -669,13 +646,13 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let mut leader = store.tool_permission_context();
+        let mut leader = (*store.get().tool_permission_context).clone();
         leader.mode = PermissionMode::Plan;
-        store.set_tool_permission_context(leader);
+        store.replace_with(|state| state.set_tool_permission_context(leader));
 
         // What a worker's transformed context looks like coming back:
         // acceptEdits mode plus the rule the user just granted.
-        let mut worker = store.tool_permission_context();
+        let mut worker = (*store.get().tool_permission_context).clone();
         worker.mode = PermissionMode::AcceptEdits;
         worker.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
@@ -685,21 +662,25 @@ mod tests {
             )],
         );
 
-        set_leader_tool_permission_context(
+        crate::screens::repl::set_tool_permission_context(
             &store,
             worker.clone(),
             SetToolPermissionContextOptions::preserve_mode(),
         );
-        let after_preserve = store.tool_permission_context();
+        let after_preserve = store.get().tool_permission_context.clone();
         assert_eq!(after_preserve.mode, PermissionMode::Plan);
         assert_eq!(
             after_preserve.always_allow_rules, worker.always_allow_rules,
             "preserveMode guards the mode only; the rules still land"
         );
 
-        set_leader_tool_permission_context(&store, worker, SetToolPermissionContextOptions::none());
+        crate::screens::repl::set_tool_permission_context(
+            &store,
+            worker,
+            SetToolPermissionContextOptions::none(),
+        );
         assert_eq!(
-            store.tool_permission_context().mode,
+            store.get().tool_permission_context.mode,
             PermissionMode::AcceptEdits,
             "without the option CC adopts the incoming mode (user-initiated changes)"
         );

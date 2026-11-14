@@ -669,17 +669,17 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let mut opening_permission = store.tool_permission_context();
+        let mut opening_permission = (*store.get().tool_permission_context).clone();
         opening_permission.mode = crate::types::permissions::PermissionMode::Auto;
-        store.set_tool_permission_context(opening_permission);
+        store.replace_with(|state| state.set_tool_permission_context(opening_permission));
         context = context.with_app_store(store.clone());
         // What `processUserInput.ts:151` reads at dispatch.
         let dispatched_mode = context.get_app_state().tool_permission_context.mode;
         // Live state changes while the dialog is mounted; the hook must still
         // receive the source's captured appState permission mode.
-        let mut live_permission = store.tool_permission_context();
+        let mut live_permission = (*store.get().tool_permission_context).clone();
         live_permission.mode = crate::types::permissions::PermissionMode::Default;
-        store.set_tool_permission_context(live_permission);
+        store.replace_with(|state| state.set_tool_permission_context(live_permission));
         context.debug = true;
         context.custom_system_prompt = Some("retained full context".into());
         context.agent_id = Some(session.into());

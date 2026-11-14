@@ -318,64 +318,6 @@ impl AppStore {
             .clone()
     }
 
-    /// Owned snapshot of the current permission context.
-    ///
-    /// KNOWN DEVIATION (#39, 2026-08-09) — this and `set_tool_permission_context`
-    /// below are the only two `AppStore` entries with no CC counterpart and no
-    /// L1 contract behind them. CC's `Store<T>` (`state/store.ts:4-8`) is
-    /// generic and therefore *cannot* know about any field: its ignorance is a
-    /// type-level rule that forces every access through `getState`/`setState`.
-    /// Writing `AppState` into `AppStore` removed that rule, and these two are
-    /// what grew in the gap. Both are pure forwarding — `get()` and
-    /// `replace_with` express them exactly — so they buy convenience, not
-    /// capability.
-    ///
-    /// Kept rather than removed: ~15 call sites across repl/query_engine/tool
-    /// already route through them, and churning those to uphold a rule the
-    /// codebase does not otherwise enforce is not worth the diff today.
-    ///
-    /// **The rule this records: do not add a third.** Any new per-field
-    /// accessor on `AppStore` must go through `get()` / `set_state` /
-    /// `replace_with` instead.
-    ///
-    /// **Known obstacle**: CC instantiates `createStore` with four different
-    /// `T` (`AppState`, `VoiceState` at `context/voice.tsx:36`, `boolean` at
-    /// `services/compact/compactWarningState.ts:8`, and the headless store at
-    /// `main.tsx:3728`). Only the `AppState` one is ported, which is why the
-    /// concrete `AppStore` is currently correct rather than a deviation. When
-    /// the second `T` lands, `AppStore` must be generified rather than copied —
-    /// and these two accessors are exactly what has to be deleted first,
-    /// because a generic store cannot carry `AppState`-specific methods.
-    pub fn tool_permission_context(&self) -> crate::tool::ToolPermissionContext {
-        (*self.get().tool_permission_context).clone()
-    }
-
-    /// Replace permission context (flows through `on_change_app_state`).
-    ///
-    /// KNOWN DEVIATION — see `tool_permission_context` above.
-    ///
-    /// The tail is CC `REPL.tsx:3114-3126`: the leader's
-    /// `setToolPermissionContext` follows its `setAppState` with a
-    /// `setImmediate` sweep that rechecks every queued `ToolUseConfirm`,
-    /// "handl[ing] the case where approving item1 with 'don't ask again' should
-    /// auto-approve other queued items that now match the updated rules"
-    /// (`:3114-3116`), and `useReplBridge.tsx:546-554` repeats it verbatim
-    /// after a bridge-driven mode change. CC attaches it to the REPL callback
-    /// because in CC that callback IS the write path (`useCanUseTool` and every
-    /// `PermissionContext` consumer receive it as an argument). This port has
-    /// no such argument — every in-session write lands here — so the sweep
-    /// hangs off the choke point instead, which also covers writers CC reaches
-    /// through the same callback.
-    ///
-    /// It is detached and null-guarded on both sides (no registered leader
-    /// queue, or no process runtime to detach onto → no-op), so headless and
-    /// test callers behave exactly as CC's `getLeaderToolUseConfirmQueue()?.`
-    /// does outside the REPL.
-    pub fn set_tool_permission_context(&self, context: crate::tool::ToolPermissionContext) {
-        self.replace_with(|state| state.set_tool_permission_context(context));
-        crate::utils::swarm::leader_permission_bridge::recheck_queued_permissions(self);
-    }
-
     /// Maps to: CC `store.setState(updater)` — the root-identity form
     /// (Contract A `Cross-thread synchronous AppStore turn carrier`).
     ///

@@ -200,6 +200,7 @@ fn push_permission_row(
 /// `result.updatedInput ?? ctx.input` (`:84`).
 pub(crate) async fn handle_interactive_permission(
     set_tool_use_confirm_queue: &crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
+    set_tool_permission_context: &crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn,
     request: PermissionRequest,
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
@@ -256,6 +257,7 @@ pub(crate) async fn handle_interactive_permission(
         request.clone(),
         context.clone(),
         claim.clone(),
+        set_tool_permission_context.clone(),
     );
     let mut relayed = std::pin::pin!(relayed);
     let mut hooked = std::pin::pin!(hooked);
@@ -329,6 +331,7 @@ fn run_permission_request_hooks_detached(
     request: PermissionRequest,
     mut context: crate::tool::ToolUseContext,
     claim: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    set_tool_permission_context: crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn,
 ) -> impl std::future::Future<Output = Option<crate::types::permissions::PermissionDecision>> {
     let (decided_tx, decided_rx) = async_channel::bounded(1);
     if run {
@@ -336,12 +339,21 @@ fn run_permission_request_hooks_detached(
         // tools; the conversation is not theirs to keep alive.
         context.messages = Vec::new();
         let hooks = async move {
-            use crate::hooks::tool_permission::permission_context::{hook_decision, run_hooks_on_disk};
+            use crate::hooks::tool_permission::permission_context::{
+                apply_permission_updates_to_live_context, hook_decision, run_hooks_on_disk,
+            };
             let prepared = run_hooks_on_disk(&request, &context).await;
             let decision = hook_decision(&prepared).filter(|_| claim());
-            if !prepared.permission_updates.is_empty() {
-                context.apply_permission_updates(&prepared.permission_updates);
-            }
+            apply_permission_updates_to_live_context(
+                &context.app_store.store,
+                |next| {
+                    set_tool_permission_context.call(
+                        next,
+                        crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextOptions::none(),
+                    )
+                },
+                &prepared.permission_updates,
+            );
             let _ = decided_tx.send(decision).await;
         };
         let hooks = crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(hooks);
@@ -986,11 +998,18 @@ mod tests {
             crate::types::permissions::PermissionMode::Default,
         );
 
+        // The REPL's setter, writing this context's store.
+        let set_tool_permission_context =
+            crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn::new({
+                let store = context.app_store.store.clone();
+                move |next, _| store.replace_with(|state| state.set_tool_permission_context(next))
+            });
         let lost = run_permission_request_hooks_detached(
             true,
             request.clone(),
             context.clone(),
             std::sync::Arc::new(|| false),
+            set_tool_permission_context.clone(),
         )
         .await;
         assert!(lost.is_none(), "the user's claim stands");
@@ -1011,6 +1030,7 @@ mod tests {
             request,
             context,
             std::sync::Arc::new(|| true),
+            set_tool_permission_context,
         )
         .await;
         assert!(matches!(
@@ -1164,12 +1184,12 @@ mod tests {
         assert_eq!(leader.queue.lock().unwrap().len(), 1);
         assert!(response_rx.try_recv().is_err());
 
-        let mut granted = store.tool_permission_context();
+        let mut granted = (*store.get().tool_permission_context).clone();
         granted.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![PermissionRuleValue::new("Bash", None)],
         );
-        store.set_tool_permission_context(granted);
+        store.replace_with(|state| state.set_tool_permission_context(granted));
 
         assert!(recheck_permission(&entry, &store, Some(leader.setter.clone())).await);
         assert_eq!(
@@ -1187,12 +1207,12 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let mut granted = store.tool_permission_context();
+        let mut granted = (*store.get().tool_permission_context).clone();
         granted.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![PermissionRuleValue::new("Bash", None)],
         );
-        store.set_tool_permission_context(granted);
+        store.replace_with(|state| state.set_tool_permission_context(granted));
         store
     }
 
@@ -1408,12 +1428,12 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let mut granted = store.tool_permission_context();
+        let mut granted = (*store.get().tool_permission_context).clone();
         granted.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![PermissionRuleValue::new("Agent", None)],
         );
-        store.set_tool_permission_context(granted);
+        store.replace_with(|state| state.set_tool_permission_context(granted));
 
         // The input as the row carries it, with a key Agent's schema does not
         // declare — what the parse in front of `checkPermissions` strips.
@@ -1483,12 +1503,12 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let mut granted = store.tool_permission_context();
+        let mut granted = (*store.get().tool_permission_context).clone();
         granted.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Session,
             vec![PermissionRuleValue::new("Bash", None)],
         );
-        store.set_tool_permission_context(granted);
+        store.replace_with(|state| state.set_tool_permission_context(granted));
 
         let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
         let entry = ToolUseConfirm::new(asking_bash_request("toolu_repl_owned"));

@@ -25,6 +25,12 @@ pub enum AutomatedPermissionCheck {
 pub(crate) async fn handle_coordinator_permission(
     request: &crate::types::permissions::PermissionRequest,
     context: &crate::tool::ToolUseContext,
+    set_tool_permission_context: &crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn,
 ) -> Option<crate::types::permissions::PermissionDecision> {
-    crate::hooks::tool_permission::permission_context::run_hooks(request, context).await
+    crate::hooks::tool_permission::permission_context::run_hooks(
+        request,
+        context,
+        set_tool_permission_context,
+    )
+    .await
 }

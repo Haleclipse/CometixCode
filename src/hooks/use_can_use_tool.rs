@@ -970,13 +970,18 @@ pub fn can_use_tool_or_queue_permission_for_params_with_store(
 /// `create_subagent_context`'s clone carries it to a subagent.
 ///
 /// The decision half is [`can_use_tool_async`]; an `ask` goes to
-/// [`ask_through_the_repl_dialog`].
+/// [`ask_through_the_repl_dialog`]. `set_tool_permission_context` is the
+/// REPL's callback (`screens/repl.rs` `set_tool_permission_context`), which
+/// CC hands on to `createPermissionContext` (`:71-77`) for the hooks'
+/// `persistPermissions`.
 pub fn use_can_use_tool(
     set_tool_use_confirm_queue: crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
+    set_tool_permission_context: crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn,
 ) -> CanUseToolCallback {
     CanUseToolCallback::new_async_fallible(
         move |tool, input, context, assistant_message, tool_use_id, force_decision| {
             let set_tool_use_confirm_queue = set_tool_use_confirm_queue.clone();
+            let set_tool_permission_context = set_tool_permission_context.clone();
             Box::pin(async move {
                 // `:81` and `:114`/`:145` `ctx.resolveIfAborted(resolve)`, and
                 // the catch at `:330-343`: whatever asks — an async agent
@@ -1022,7 +1027,14 @@ pub fn use_can_use_tool(
                     }
                     result => return result.into_decision(),
                 };
-                Ok(ask_through_the_repl_dialog(request, input, context, &set_tool_use_confirm_queue).await)
+                Ok(ask_through_the_repl_dialog(
+                    request,
+                    input,
+                    context,
+                    &set_tool_use_confirm_queue,
+                    &set_tool_permission_context,
+                )
+                .await)
             })
         },
     )
@@ -1041,6 +1053,7 @@ async fn ask_through_the_repl_dialog(
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
     set_tool_use_confirm_queue: &crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
+    set_tool_permission_context: &crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn,
 ) -> PermissionDecision {
     // `:137` `const appState = toolUseContext.getAppState()`.
     let await_automated_checks_before_dialog = context
@@ -1056,7 +1069,9 @@ async fn ask_through_the_repl_dialog(
     if await_automated_checks_before_dialog
         && let Some(decision) =
             crate::hooks::tool_permission::handlers::coordinator_handler::handle_coordinator_permission(
-                &request, context,
+                &request,
+                context,
+                set_tool_permission_context,
             )
             .await
     {
@@ -1102,6 +1117,7 @@ async fn ask_through_the_repl_dialog(
     // relay and — unless they already ran — the PermissionRequest hooks.
     crate::hooks::tool_permission::handlers::interactive_handler::handle_interactive_permission(
         set_tool_use_confirm_queue,
+        set_tool_permission_context,
         request,
         input,
         context,
