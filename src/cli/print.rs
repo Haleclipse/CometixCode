@@ -5405,6 +5405,50 @@ mod tests {
         assert!(resumed.to_string().contains("partial"), "{resumed:#}");
     }
 
+    /// CC `QueryEngine.ts:682`: the ask's query takes `--fallback-model` as
+    /// its `fallbackModel` parameter. After `MAX_529_RETRIES` overloads
+    /// (`withRetry.ts:326-351`) the query switches to it (`query.ts:894-896`).
+    #[test]
+    fn an_overloaded_model_falls_back_to_the_asks_fallback_model_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("overloaded-fallback");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _all_models = EnvVarGuard::set("FALLBACK_FOR_ALL_PRIMARY_MODELS", "1");
+        const FALLBACK: &str = "claude-haiku-4-5-20251001";
+        let models = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let emitted = run_scripted_ask(
+            CliConfig {
+                fallback_model: Some(FALLBACK.to_string()),
+                ..CliConfig::default()
+            },
+            move |request| {
+                let model = request["model"].as_str().unwrap_or_default().to_string();
+                seen.lock().unwrap().push(model.clone());
+                if model == FALLBACK {
+                    ApiReply::Text("Done.".to_string())
+                } else {
+                    ApiReply::Status(529)
+                }
+            },
+        );
+
+        let models = models.lock().unwrap().clone();
+        assert_eq!(models.len(), 4, "{models:?}");
+        assert!(
+            models[..3].iter().all(|model| model != FALLBACK),
+            "{models:?}"
+        );
+        assert_eq!(models[3], FALLBACK, "{models:?}");
+        let result = emitted.last().unwrap();
+        assert_eq!(result["type"], "result", "{emitted:#?}");
+        assert_eq!(result["is_error"], false, "{result:#}");
+        assert_eq!(result["result"], "Done.", "{result:#}");
+    }
+
     /// CC `query.ts:1223-1255`: three recoveries (`tengu_otk_slot_v1` off by
     /// default, so no escalation), then the withheld error is surfaced.
     #[test]

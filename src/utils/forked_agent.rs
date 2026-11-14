@@ -548,8 +548,6 @@ where
         )
     });
     isolated.can_use_tool = can_use_tool;
-    isolated.skip_cache_write = skip_cache_write;
-    isolated.max_output_tokens_override = max_output_tokens;
 
     let mut initial_messages = std::sync::Arc::unwrap_or_clone(cache.fork_context_messages);
     initial_messages.extend(prompt_messages);
@@ -574,6 +572,10 @@ where
         token_budget: None,
         task_budget: None,
         max_turns,
+        fallback_model: None,
+        // CC `forkedAgent.ts:553-555`.
+        max_output_tokens_override: max_output_tokens,
+        skip_cache_write,
         tool_use_context: isolated,
     };
 

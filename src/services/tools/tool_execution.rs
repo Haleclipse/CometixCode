@@ -3122,9 +3122,8 @@ pub async fn check_permissions_and_call_tool_with_response_async(
     let context_modifier = execution_result.context_modifier.map(|operation| {
         ToolContextModifier::from_operation(effective_request.tool_use_id.clone(), operation)
     });
-    if let Some(output) = execution_result.structured_output_update {
+    if let Some(output) = execution_result.structured_output {
         push_structured_output_attachment(&mut new_messages, &output);
-        new_context.structured_output = Some(output);
     }
     append_inline_skill_attachments(&effective_request, &mut new_context, &mut new_messages).await;
     // This compatibility path has no HooksConfig; configured actor execution
@@ -3384,9 +3383,8 @@ async fn check_permissions_and_call_tool_with_config_inner(
     let context_modifier = execution_result.context_modifier.map(|operation| {
         ToolContextModifier::from_operation(effective_request.tool_use_id.clone(), operation)
     });
-    if let Some(output) = execution_result.structured_output_update {
+    if let Some(output) = execution_result.structured_output {
         push_structured_output_attachment(&mut new_messages, &output);
-        new_context.structured_output = Some(output);
     }
     append_inline_skill_attachments(&effective_request, &mut new_context, &mut new_messages).await;
     let post_hook_result = if matches!(
@@ -3507,9 +3505,8 @@ async fn check_permissions_and_call_tool_with_config_inner(
 /// Maps to: CC `toolExecution.ts:1272-1279` — a tool result carrying
 /// `structured_output` also lands in the stream as a `structured_output`
 /// attachment message (transcript-visible, null-rendered, normalized to []
-/// for the API). The `ToolUseContext.structured_output` copy stays the
-/// print/SDK result carrier until the event/context/attachment tracks
-/// converge on the attachment (separate batch).
+/// for the API). The engine reads the result's `structured_output` from this
+/// attachment (`QueryEngine.ts:837-840`).
 fn push_structured_output_attachment(new_messages: &mut Vec<Message>, output: &serde_json::Value) {
     new_messages.push(Message::Attachment(
         crate::types::message::AttachmentMessage::new(
@@ -10024,8 +10021,10 @@ pub struct LocalToolExecutionMessageResult {
     /// Maps to CC `ToolResult.newMessages` yielded by `runToolUse(...)` after
     /// the primary tool_result.
     pub new_messages: Vec<Message>,
-    /// Validated headless/SDK StructuredOutput payload.
-    pub structured_output_update: Option<serde_json::Value>,
+    /// Validated headless/SDK StructuredOutput payload: CC
+    /// `result.structured_output` (`toolExecution.ts:1272-1279`), yielded as
+    /// a `structured_output` attachment.
+    pub structured_output: Option<serde_json::Value>,
     /// Canonical `ToolResult.data` JSON passed to PostToolUse hooks before UI
     /// projection/truncation.
     pub hook_tool_response: Option<serde_json::Value>,
@@ -10597,7 +10596,7 @@ impl LocalToolExecutor {
                             // Read is projected exactly once here. Its call-owned state,
                             // trigger, listener, and message effects are already committed.
                             let mut new_messages = result.new_messages.clone();
-                            let structured_output_update = match &result.data {
+                            let structured_output = match &result.data {
                                 crate::tool::ToolOutput::SyntheticOutput(output) => {
                                     Some(output.structured_output.clone())
                                 }
@@ -10719,7 +10718,7 @@ impl LocalToolExecutor {
                                     .with_tool_use_result(tool_use_result),
                                 ),
                                 new_messages,
-                                structured_output_update,
+                                structured_output,
                                 hook_tool_response,
                                 model_content_blocks,
                                 context_modifier,

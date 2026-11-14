@@ -613,6 +613,9 @@ mod tests {
                 token_budget: None,
                 task_budget: None,
                 max_turns: None,
+                fallback_model: None,
+                max_output_tokens_override: None,
+                skip_cache_write: false,
                 tool_use_context: crate::tool::ToolUseContext {
                     agent_id: Some("hook-agent-diagnostics".into()),
                     ..Default::default()

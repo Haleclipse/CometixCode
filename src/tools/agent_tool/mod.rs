@@ -1101,7 +1101,7 @@ fn continue_backgrounded_agent(
             context: &background_context,
             // Maps to: CC `AgentTool.tsx:881-886`.
             query_source: background_context
-                .query_source_override
+                .query_source
                 .clone()
                 .unwrap_or_else(|| {
                     crate::utils::prompt_category::get_query_source_for_agent(
@@ -1428,7 +1428,7 @@ fn selected_agent_definition(
         // which no compaction touches.
         let is_fork_child_query_source =
             context
-                .query_source_override
+                .query_source
                 .as_ref()
                 .is_some_and(|source| {
                     *source
@@ -1746,7 +1746,7 @@ fn launch_background_agent(
                     context: &background_context,
                     // Maps to: CC `AgentTool.tsx:881-886`.
                     query_source: background_context
-                        .query_source_override
+                        .query_source
                         .clone()
                         .unwrap_or_else(|| {
                             crate::utils::prompt_category::get_query_source_for_agent(
@@ -2465,7 +2465,7 @@ impl crate::tool::ToolCall for AgentTool {
                         model_override: sync_model_override.as_deref(),
                         context,
                         // Maps to: CC `AgentTool.tsx:881-886`.
-                        query_source: context.query_source_override.clone().unwrap_or_else(|| {
+                        query_source: context.query_source.clone().unwrap_or_else(|| {
                             crate::utils::prompt_category::get_query_source_for_agent(
                                 Some(agent_definition.agent_type.as_str()),
                                 load_agents_dir::is_built_in_agent(&agent_definition),
@@ -5513,7 +5513,7 @@ mod tests {
             crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent(),
         ]);
         // What `runAgent` writes onto a fork child's options (`:694`).
-        context.query_source_override =
+        context.query_source =
             Some(crate::constants::query_source::QuerySource::agent_builtin(
                 fork_subagent::FORK_SUBAGENT_TYPE,
             ));
@@ -5591,7 +5591,7 @@ mod tests {
             crate::constants::query_source::QuerySource::AgentCustom,
             crate::constants::query_source::QuerySource::Prompt,
         ] {
-            context.query_source_override = Some(source.clone());
+            context.query_source = Some(source.clone());
             assert_eq!(
                 selected_agent_definition(
                     &serde_json::json!({"description": "d", "prompt": "p"}),

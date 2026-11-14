@@ -4933,6 +4933,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         token_budget: None,
                         task_budget: None,
                         max_turns: None,
+                        fallback_model: None,
+                        max_output_tokens_override: None,
+                        skip_cache_write: false,
                         tool_use_context,
                     };
                     // `onQuery([])`: the accepted turn is already in history,
@@ -6010,9 +6013,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         Ok(QueryEvent::ApiError(_)) => {
                             // The paired QueryEvent::Message owns rendering;
                             // retain this typed payload for forked consumers.
-                        }
-                        Ok(QueryEvent::StructuredOutput(_)) => {
-                            // StructuredOutput is SDK/headless-only.
                         }
                         event @ (Ok(QueryEvent::Terminal(_)) | Err(_)) => {
                             // Maps to CC `QueryEngine.query()` eager/cowork
@@ -14347,6 +14347,9 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
+            fallback_model: None,
+            max_output_tokens_override: None,
+            skip_cache_write: false,
             tool_use_context: context,
         };
 
@@ -14596,6 +14599,9 @@ mod tests {
                 token_budget: None,
                 task_budget: None,
                 max_turns: None,
+                fallback_model: None,
+                max_output_tokens_override: None,
+                skip_cache_write: false,
                 tool_use_context: ToolUseContext::default(),
             };
             apply_repl_query_turn_context(
@@ -14699,6 +14705,9 @@ mod tests {
                     token_budget: None,
                     task_budget: None,
                     max_turns: None,
+                    fallback_model: None,
+                    max_output_tokens_override: None,
+                    skip_cache_write: false,
                     tool_use_context: ToolUseContext::with_permission_context(
                         ToolPermissionContext::default(),
                     ),
@@ -14832,6 +14841,9 @@ mod tests {
             token_budget: None,
             task_budget: None,
             max_turns: None,
+            fallback_model: None,
+            max_output_tokens_override: None,
+            skip_cache_write: false,
             tool_use_context: context,
         };
 

@@ -4,7 +4,8 @@
 //! execution, hooks, and permission checks. The full CC type carries
 //! model/tool options, app-state callbacks, abort controller, notifications,
 //! and file caches; this port carries the fields currently exercised by tool
-//! execution and terminal-notification planning.
+//! execution. `sendOSNotification` (Tool.ts:211) is not carried: its only
+//! callers are the computer-use modules, which are not ported.
 //!
 //! `ToolCall` below is the behavioral half of CC `Tool` (`call`, Tool.ts:379).
 //! The model/API-visible metadata half stays in `crate::types::tools::Tool`
@@ -15,12 +16,7 @@ use crate::types::permissions::{
     AdditionalWorkingDirectory, PermissionMode, ToolPermissionRulesBySource,
 };
 use crate::types::tools::Tool;
-use crate::utils::config::GlobalConfig;
 use crate::utils::query_helpers::ReadFileStateEntry;
-use crate::utils::terminal_notification::{
-    TerminalNotificationEnvironment, TerminalNotificationOptions, TerminalNotificationRequest,
-    TerminalNotificationServicePlan, terminal_notification_service_plan_from_config,
-};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -926,8 +922,6 @@ pub struct ToolUseContextOptions {
     pub agent_definitions:
         std::sync::Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult>,
     pub max_budget_usd: Option<f64>,
-    /// Maps to CC headless `fallbackModel` carried into API options.
-    pub fallback_model: Option<String>,
     pub custom_system_prompt: Option<String>,
     pub append_system_prompt: Option<String>,
     pub query_source: Option<crate::constants::query_source::QuerySource>,
@@ -1306,11 +1300,6 @@ pub struct ToolUseContext {
     /// Maps to: CC `ToolUseContext.handleElicitation` — see
     /// [`HandleElicitationCallback`].
     pub handle_elicitation: HandleElicitationCallback,
-    /// Maps to CC `QueryParams.skipCacheWrite`. This actor-transport field is
-    /// copied into API `Options.skip_cache_write` for every fork iteration.
-    pub skip_cache_write: bool,
-    /// Maps to CC `QueryParams.maxOutputTokensOverride` for fork consumers.
-    pub max_output_tokens_override: Option<u32>,
     /// Maps to official `ToolUseContext.messages`, updated by `query.ts` after
     /// compact/collapse and before `runTools(...)`.
     pub messages: Vec<Message>,
@@ -1322,11 +1311,10 @@ pub struct ToolUseContext {
     pub agent_definitions:
         std::sync::Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult>,
     pub max_budget_usd: Option<f64>,
-    /// Maps to CC `QueryEngine.ask(..., fallbackModel)` for SDK/headless turns.
-    pub fallback_model: Option<String>,
     pub custom_system_prompt: Option<String>,
     pub append_system_prompt: Option<String>,
-    pub query_source_override: Option<crate::constants::query_source::QuerySource>,
+    /// CC `Tool.ts:175-176` `options.querySource`.
+    pub query_source: Option<crate::constants::query_source::QuerySource>,
     pub refresh_tools: RefreshToolsCallback,
     /// Maps to official `ToolUseContext.options.tools`, the active tool
     /// definitions used by orchestration, permission checks, and execution.
@@ -1355,9 +1343,6 @@ pub struct ToolUseContext {
     pub agent_type: Option<String>,
     pub require_can_use_tool: bool,
     pub preserve_tool_use_results: bool,
-    /// Last successfully validated StructuredOutput payload for headless/SDK
-    /// result projection. Out-of-band: never enters Anthropic prompt content.
-    pub structured_output: Option<serde_json::Value>,
     /// Maps to official `ToolUseContext.queryTracking`, attached by
     /// `query.ts` once per query-loop iteration and carried into tool
     /// execution, hooks, and analytics.
@@ -1441,15 +1426,6 @@ pub struct ToolUseContext {
     /// by `utils/attachments.ts#getCriticalSystemReminderAttachment` for agents
     /// that re-inject short safety/task reminders at each continuation.
     pub critical_system_reminder_experimental: Option<String>,
-    /// UI-only counterpart of official `sendOSNotification`. These requests are
-    /// captured in memory so future tool ports can share the official boundary
-    /// without emitting terminal OSC/BEL side effects by default.
-    pub terminal_notification_requests: Vec<TerminalNotificationRequest>,
-    /// Service-level notification plans shaped after official
-    /// `services/notifier.ts#sendNotification`: readonly config channel,
-    /// Notification hook input, and method-used metadata. Hooks, analytics, and
-    /// raw terminal writes remain intentionally unexecuted in this safety phase.
-    pub terminal_notification_service_plans: Vec<TerminalNotificationServicePlan>,
 }
 
 impl Default for ToolUseContext {
@@ -1483,8 +1459,6 @@ impl ToolUseContext {
             set_local_ui: SetLocalUi::default(),
             can_use_tool: CanUseToolCallback::default(),
             handle_elicitation: HandleElicitationCallback::default(),
-            skip_cache_write: false,
-            max_output_tokens_override: None,
             commands: std::sync::Arc::new(Vec::new()),
             debug: false,
             verbose: false,
@@ -1492,10 +1466,9 @@ impl ToolUseContext {
                 crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default(),
             ),
             max_budget_usd: None,
-            fallback_model: None,
             custom_system_prompt: None,
             append_system_prompt: None,
-            query_source_override: None,
+            query_source: None,
             refresh_tools: RefreshToolsCallback::default(),
             tools,
             main_loop_model: None,
@@ -1507,7 +1480,6 @@ impl ToolUseContext {
             agent_type: None,
             require_can_use_tool: false,
             preserve_tool_use_results: false,
-            structured_output: None,
             query_tracking: None,
             messages: Vec::new(),
             in_progress_tool_use_ids: HashSet::new(),
@@ -1528,8 +1500,6 @@ impl ToolUseContext {
             content_replacement_state: None,
             rendered_system_prompt: None,
             critical_system_reminder_experimental: None,
-            terminal_notification_requests: Vec::new(),
-            terminal_notification_service_plans: Vec::new(),
         }
     }
 
@@ -1690,10 +1660,9 @@ impl ToolUseContext {
             is_non_interactive_session: self.is_non_interactive_session,
             agent_definitions: self.agent_definitions.clone(),
             max_budget_usd: self.max_budget_usd,
-            fallback_model: self.fallback_model.clone(),
             custom_system_prompt: self.custom_system_prompt.clone(),
             append_system_prompt: self.append_system_prompt.clone(),
-            query_source: self.query_source_override.clone(),
+            query_source: self.query_source.clone(),
             refresh_tools: self.refresh_tools.clone(),
         }
     }
@@ -1710,10 +1679,9 @@ impl ToolUseContext {
         self.is_non_interactive_session = options.is_non_interactive_session;
         self.agent_definitions = options.agent_definitions;
         self.max_budget_usd = options.max_budget_usd;
-        self.fallback_model = options.fallback_model;
         self.custom_system_prompt = options.custom_system_prompt;
         self.append_system_prompt = options.append_system_prompt;
-        self.query_source_override = options.query_source;
+        self.query_source = options.query_source;
         self.refresh_tools = options.refresh_tools;
     }
 
@@ -1729,11 +1697,6 @@ impl ToolUseContext {
 
     pub fn with_api_metrics_sink(mut self, sink: ApiMetricsSink) -> Self {
         self.api_metrics_sink = sink;
-        self
-    }
-
-    pub fn with_max_output_tokens_override(mut self, value: Option<u32>) -> Self {
-        self.max_output_tokens_override = value;
         self
     }
 
@@ -1856,29 +1819,6 @@ impl ToolUseContext {
         if let Some(set) = self.set_has_interruptible_tool_in_progress.0.as_ref() {
             set(value);
         }
-    }
-
-    pub fn record_terminal_notification_request(&mut self, request: TerminalNotificationRequest) {
-        self.terminal_notification_requests.push(request);
-    }
-
-    pub fn record_terminal_notification_service_plan(
-        &mut self,
-        plan: TerminalNotificationServicePlan,
-    ) {
-        self.terminal_notification_requests
-            .push(plan.request.clone());
-        self.terminal_notification_service_plans.push(plan);
-    }
-
-    pub fn record_terminal_notification_from_config(
-        &mut self,
-        options: TerminalNotificationOptions,
-        config: &GlobalConfig,
-        env: &TerminalNotificationEnvironment<'_>,
-    ) {
-        let plan = terminal_notification_service_plan_from_config(options, config, env);
-        self.record_terminal_notification_service_plan(plan);
     }
 }
 
@@ -2614,10 +2554,6 @@ impl ToolUseContext {
 mod tests {
     use super::*;
     use crate::utils::query_helpers::{ReadFileStateEntry, ReadFileStateSource};
-    use crate::utils::terminal_notification::{
-        TerminalNotificationChannel, TerminalNotificationMethod, TerminalNotificationOptions,
-        TerminalNotificationRequest,
-    };
 
     #[test]
     fn source_keyed_permission_context_serde_round_trips_all_eight_sources() {
@@ -3004,60 +2940,6 @@ mod tests {
         context.dynamic_skill_dir_triggers = None;
         assert!(context.clone().nested_memory_attachment_triggers.is_none());
         assert!(context.clone().dynamic_skill_dir_triggers.is_none());
-    }
-
-    #[test]
-    fn tool_use_context_records_terminal_notification_requests_without_side_effects() {
-        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
-        let request = TerminalNotificationRequest::plan(
-            TerminalNotificationOptions::new("task_complete", "Mock task complete"),
-            TerminalNotificationChannel::Kitty,
-            Some("kitty"),
-        );
-
-        context.record_terminal_notification_request(request);
-
-        assert_eq!(context.terminal_notification_requests.len(), 1);
-        assert_eq!(
-            context.terminal_notification_requests[0].method,
-            TerminalNotificationMethod::Kitty
-        );
-        assert_eq!(
-            context.terminal_notification_requests[0].options.message,
-            "Mock task complete"
-        );
-        assert!(context.terminal_notification_service_plans.is_empty());
-    }
-
-    #[test]
-    fn tool_use_context_records_terminal_notification_service_plan_without_side_effects() {
-        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default());
-        let mut config = GlobalConfig::default();
-        config.preferred_notif_channel = Some("terminal_bell".to_string());
-        let env = TerminalNotificationEnvironment {
-            terminal: Some("kitty"),
-            apple_terminal_bell_disabled: None,
-        };
-
-        context.record_terminal_notification_from_config(
-            TerminalNotificationOptions::new("idle_prompt", "Cometix is waiting"),
-            &config,
-            &env,
-        );
-
-        assert_eq!(context.terminal_notification_requests.len(), 1);
-        assert_eq!(context.terminal_notification_service_plans.len(), 1);
-        assert_eq!(
-            context.terminal_notification_requests[0].method,
-            TerminalNotificationMethod::TerminalBell
-        );
-
-        let plan = &context.terminal_notification_service_plans[0];
-        assert_eq!(plan.configured_channel, "terminal_bell");
-        assert_eq!(plan.method_used, "terminal_bell");
-        assert_eq!(plan.hook_input.hook_event_name, "Notification");
-        assert_eq!(plan.hook_input.notification_type, "idle_prompt");
-        assert_eq!(plan.hook_input.message, "Cometix is waiting");
     }
 
     #[test]

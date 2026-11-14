@@ -1064,7 +1064,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         .as_deref()
         .map(js_string_to_number)
         .filter(|amount| !amount.is_nan());
-    context.fallback_model = config.fallback_model.as_deref().map(|fallback| {
+    // CC `QueryEngine.ts:682`: the ask's query takes the engine's
+    // `fallbackModel` as a parameter; a subagent's query does not.
+    let fallback_model = config.fallback_model.as_deref().map(|fallback| {
         if fallback == "default" {
             crate::utils::model::model::get_default_main_loop_model()
         } else {
@@ -1614,6 +1616,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 }
                 None => base.max_turns,
             },
+            fallback_model: fallback_model.clone(),
+            max_output_tokens_override: None,
+            skip_cache_write: false,
             tool_use_context: context.clone(),
             system_prompt: system_prompt.clone(),
             user_context: user_context.clone(),
@@ -1740,7 +1745,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                         emit_output(output_sink, replay);
                     }
                     match attachment {
-                        // `:836-840`: the last StructuredOutput call wins.
+                        // `:837-840`: the last StructuredOutput call wins.
                         Some(crate::types::message::Attachment::StructuredOutput { data }) => {
                             structured_output_from_tool = Some(data);
                         }
