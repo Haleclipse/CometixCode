@@ -2494,7 +2494,7 @@ fn get_lsp_diagnostic_attachments(
     // port stands in with the query source (CC's `startsWith('agent:')` shape)
     // and excludes it without draining the pending registry. The two are not
     // interchangeable: `ToolUseContext.agent_id` is also set for in-process
-    // teammates (`query.rs:140`/`:4299` from `teammate::get_agent_id()`), whose
+    // teammates (`QueryParams::tool_use_context` from `teammate::get_agent_id()`), whose
     // query source is not an agent source — swapping the operand here would
     // change which turns lose LSP diagnostics, so it is a separate ruling.
     if query_source.is_agent() {

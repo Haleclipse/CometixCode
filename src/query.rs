@@ -2279,16 +2279,14 @@ where
         }
 
         schedule_post_sampling_hooks(
+            &params,
             &messages_for_query,
             &assistant_messages,
             &system_prompt,
             &user_context,
             &system_context,
-            permission_context.clone(),
-            params.query_source.clone(),
-            Some(query_tracking.clone()),
-            &params.tool_use_context.mcp_clients,
-            &params.tool_use_context.mcp_resources,
+            query_tracking.clone(),
+            &abort_controller,
         )
         .await;
 
@@ -3775,30 +3773,6 @@ fn loop_local_tool_use_context(
     context
 }
 
-fn query_tool_use_context(
-    permission_context: ToolPermissionContext,
-    messages: Vec<Message>,
-    query_tracking: Option<crate::tool::QueryChainTracking>,
-    mcp_clients: &[crate::services::mcp::types::McpServerConnection],
-    mcp_resources: &std::collections::BTreeMap<
-        String,
-        Vec<crate::services::mcp::types::ServerResource>,
-    >,
-) -> crate::tool::ToolUseContext {
-    // Legacy/test builder. Production prefers seeded `QueryParams::tool_use_context`.
-    let mut context = crate::tool::ToolUseContext::with_permission_context(permission_context)
-        .with_non_interactive_session(crate::bootstrap::state::get_is_non_interactive_session())
-        .with_main_loop_model(crate::utils::model::model::get_main_loop_model())
-        .with_query_tracking(query_tracking)
-        .with_messages(messages);
-    context.mcp_clients = mcp_clients.to_vec();
-    context.mcp_resources = mcp_resources.clone();
-    if context.agent_id.is_none() {
-        context.agent_id = crate::utils::teammate::get_agent_id();
-    }
-    context
-}
-
 fn build_call_model_request(
     messages: Vec<Message>,
     permission_context: ToolPermissionContext,
@@ -4255,22 +4229,19 @@ fn model_tool_result_tool_use_id(
 }
 
 async fn schedule_post_sampling_hooks(
+    params: &QueryParams,
     messages_for_query: &[Message],
     assistant_messages: &[crate::types::message::AssistantMessage],
     system_prompt: &[String],
     user_context: &std::collections::BTreeMap<String, String>,
     system_context: &std::collections::BTreeMap<String, String>,
-    permission_context: ToolPermissionContext,
-    query_source: QuerySource,
-    query_tracking: Option<crate::tool::QueryChainTracking>,
-    mcp_clients: &[crate::services::mcp::types::McpServerConnection],
-    mcp_resources: &std::collections::BTreeMap<
-        String,
-        Vec<crate::services::mcp::types::ServerResource>,
-    >,
+    query_tracking: crate::tool::QueryChainTracking,
+    abort_controller: &crate::tool::AbortController,
 ) {
-    // Maps to CC `query.ts` `void executePostSamplingHooks(...)`: execute
-    // after model sampling completes and before stop hooks / tool execution.
+    // Maps to CC `query.ts:999-1009` `void executePostSamplingHooks(
+    // [...messagesForQuery, ...assistantMessages], systemPrompt, userContext,
+    // systemContext, toolUseContext, querySource)`: after model sampling
+    // completes and before stop hooks / tool execution.
     if assistant_messages.is_empty() {
         return;
     }
@@ -4281,43 +4252,47 @@ async fn schedule_post_sampling_hooks(
             .cloned()
             .map(crate::types::message::Message::Assistant),
     );
-    let system_prompt = crate::utils::api::append_system_context(system_prompt, system_context);
-    let tool_use_context = query_tool_use_context(
-        permission_context,
+    // The loop's own context: the seed with this iteration's `queryTracking`
+    // (`:360-363`) and `messages: messagesForQuery` (`:546-549`).
+    let tool_use_context = loop_local_tool_use_context(
+        params,
         messages_for_query.to_vec(),
-        query_tracking,
-        mcp_clients,
-        mcp_resources,
+        Some(query_tracking),
+        abort_controller,
     );
+    // `systemPrompt` as the query received it; only the request appends the
+    // system context (`fullSystemPrompt`, `:449-451`).
+    let system_prompt = system_prompt.to_vec();
+    let query_source = params.query_source.clone();
     let user_context = user_context.clone();
     let system_context = system_context.clone();
+    let hooks = crate::utils::hooks::post_sampling_hooks::execute_post_sampling_hooks(
+        messages,
+        system_prompt,
+        user_context,
+        system_context,
+        tool_use_context,
+        Some(query_source),
+    );
 
+    // CC `void`s the call: detached work whose lifetime is the process, not
+    // this query. A task spawned on the per-query runtime is cancelled when
+    // the actor resolves, and may never be polled at all, so it goes to the
+    // process runtime with the async context it started in (PORTING.md
+    // § "Node-async → tokio" A3, A5). Tests await it inline.
     #[cfg(not(test))]
     {
-        tokio::spawn(async move {
-            crate::utils::hooks::post_sampling_hooks::execute_post_sampling_hooks(
-                messages,
-                system_prompt,
-                user_context,
-                system_context,
-                tool_use_context,
-                Some(query_source),
-            )
-            .await;
-        });
+        let hooks = crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(hooks);
+        if let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() {
+            runtime.spawn(hooks);
+        } else {
+            std::thread::spawn(move || {
+                let _ = crate::utils::process_runtime::block_on_from_sync(hooks);
+            });
+        }
     }
     #[cfg(test)]
-    {
-        crate::utils::hooks::post_sampling_hooks::execute_post_sampling_hooks(
-            messages,
-            system_prompt,
-            user_context,
-            system_context,
-            tool_use_context,
-            Some(query_source),
-        )
-        .await;
-    }
+    hooks.await;
 }
 
 fn terminal_reason_for_system_api_error(
@@ -5661,35 +5636,6 @@ mod tests {
     }
 
     #[test]
-    fn query_tool_use_context_inherits_dynamic_pane_teammate_agent_id() {
-        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
-            .lock()
-            .unwrap();
-        crate::utils::teammate::clear_dynamic_team_context();
-        crate::utils::teammate::set_dynamic_team_context(Some(
-            crate::utils::teammate::DynamicTeamContext {
-                agent_id: "reviewer@alpha".to_string(),
-                agent_name: "reviewer".to_string(),
-                team_name: "alpha".to_string(),
-                color: Some("green".to_string()),
-                plan_mode_required: false,
-                parent_session_id: Some("parent".to_string()),
-            },
-        ));
-
-        let context = query_tool_use_context(
-            ToolPermissionContext::default(),
-            Vec::new(),
-            None,
-            &[],
-            &std::collections::BTreeMap::new(),
-        );
-
-        assert_eq!(context.agent_id.as_deref(), Some("reviewer@alpha"));
-        crate::utils::teammate::clear_dynamic_team_context();
-    }
-
-    #[test]
     fn query_params_seed_carries_permission_context() {
         let mut permission = ToolPermissionContext::default();
         permission.should_avoid_permission_prompts = true;
@@ -5716,6 +5662,46 @@ mod tests {
                 .get_app_state().tool_permission_context
                 .should_avoid_permission_prompts
         );
+    }
+
+    #[test]
+    fn query_params_tool_use_context_inherits_dynamic_pane_teammate_agent_id() {
+        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::teammate::clear_dynamic_team_context();
+        crate::utils::teammate::set_dynamic_team_context(Some(
+            crate::utils::teammate::DynamicTeamContext {
+                agent_id: "reviewer@alpha".to_string(),
+                agent_name: "reviewer".to_string(),
+                team_name: "alpha".to_string(),
+                color: Some("green".to_string()),
+                plan_mode_required: false,
+                parent_session_id: Some("parent".to_string()),
+            },
+        ));
+        let params = QueryParams {
+            turn_id: "t1".into(),
+            input: "hi".into(),
+            messages: Vec::new(),
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: Default::default(),
+            system_context: Default::default(),
+            query_source: QuerySource::Prompt,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            fallback_model: None,
+            max_output_tokens_override: None,
+            skip_cache_write: false,
+            tool_use_context: crate::tool::ToolUseContext::default(),
+        };
+
+        let context = params.tool_use_context(Vec::new(), None);
+
+        assert_eq!(context.agent_id.as_deref(), Some("reviewer@alpha"));
+        crate::utils::teammate::clear_dynamic_team_context();
     }
 
     #[test]
@@ -9776,38 +9762,41 @@ mod tests {
 
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls_for_hook = calls.clone();
+        let received = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let received_for_hook = received.clone();
         crate::utils::hooks::post_sampling_hooks::register_post_sampling_hook(std::sync::Arc::new(
             move |context: crate::utils::hooks::post_sampling_hooks::REPLHookContext| {
                 let calls_for_hook = calls_for_hook.clone();
+                let received_for_hook = received_for_hook.clone();
                 Box::pin(async move {
                     calls_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    assert!(context.messages.iter().any(|message| matches!(
-                        message,
-                        crate::types::message::Message::Assistant(assistant)
-                            if assistant.content.iter().any(|content| matches!(
-                                content,
-                                crate::types::message::AssistantContent::Text(text)
-                                    if text == "post sampling done"
-                            ))
-                    )));
-                    let tracking = context
-                        .tool_use_context
-                        .query_tracking
-                        .expect("post-sampling hook should receive query tracking");
-                    assert_eq!(tracking.depth, 0);
-                    assert!(!tracking.chain_id.is_empty());
+                    *received_for_hook.lock().unwrap() = Some(context);
                 })
             },
         ));
 
+        // CC `query.ts:1001-1008` hands the hook the loop's own
+        // `toolUseContext`: the caller's, so its shared objects and agent id.
+        let seed = crate::tool::ToolUseContext {
+            agent_id: Some("agent-seed".to_string()),
+            ..Default::default()
+        };
+        let seed_read_file_state = seed.read_file_state.clone();
+        let seed_abort = seed.abort_controller.clone();
         let params = QueryParams {
             turn_id: "turn-post-sampling".to_string(),
             input: "hello".to_string(),
             messages: vec![RenderableMessage::user("u1", "hello")],
             model_messages: Vec::new(),
-            system_prompt: Vec::new(),
-            user_context: std::collections::BTreeMap::new(),
-            system_context: std::collections::BTreeMap::new(),
+            system_prompt: vec!["base prompt".to_string()],
+            user_context: std::collections::BTreeMap::from([(
+                "claudeMd".to_string(),
+                "memory".to_string(),
+            )]),
+            system_context: std::collections::BTreeMap::from([(
+                "gitStatus".to_string(),
+                "clean".to_string(),
+            )]),
             query_source: QuerySource::Prompt,
             token_budget: None,
             task_budget: None,
@@ -9815,20 +9804,80 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            tool_use_context: crate::tool::ToolUseContext::default(),
+            tool_use_context: seed,
         };
         let (event_tx, _event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
+        let loop_abort = crate::tool::AbortController::default();
 
         let terminal = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(run_query_actor(params, FinalTextDeps, event_tx, command_rx));
+            .block_on(run_query_actor_with_abort(
+                params,
+                FinalTextDeps,
+                event_tx,
+                command_rx,
+                loop_abort.clone(),
+            ));
 
         assert_eq!(terminal.reason, "completed");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         crate::utils::hooks::post_sampling_hooks::clear_post_sampling_hooks();
+        let context = received
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the hook received a context");
+        let is_answer = |message: &Message| {
+            matches!(
+                message,
+                Message::Assistant(assistant)
+                    if assistant.content.iter().any(|content| matches!(
+                        content,
+                        crate::types::message::AssistantContent::Text(text)
+                            if text == "post sampling done"
+                    ))
+            )
+        };
+        // `[...messagesForQuery, ...assistantMessages]`.
+        assert!(
+            context.messages.iter().any(is_answer),
+            "{:?}",
+            context.messages
+        );
+        // `systemPrompt` as received; the system context stays separate.
+        assert_eq!(context.system_prompt, vec!["base prompt".to_string()]);
+        assert_eq!(
+            context.system_context.get("gitStatus").map(String::as_str),
+            Some("clean")
+        );
+        assert_eq!(
+            context.user_context.get("claudeMd").map(String::as_str),
+            Some("memory")
+        );
+        assert_eq!(context.query_source, Some(QuerySource::Prompt));
+        let tool_use_context = &context.tool_use_context;
+        assert!(
+            tool_use_context
+                .read_file_state
+                .same_identity(&seed_read_file_state),
+            "the hook's context shares the caller's read cache"
+        );
+        assert_eq!(tool_use_context.agent_id.as_deref(), Some("agent-seed"));
+        // The query's one abort controller, not the seed's.
+        assert!(tool_use_context.abort_controller.same_identity(&loop_abort));
+        assert!(!tool_use_context.abort_controller.same_identity(&seed_abort));
+        // `toolUseContext.messages` is `messagesForQuery` (`:546-549`).
+        assert!(!tool_use_context.messages.is_empty());
+        assert!(!tool_use_context.messages.iter().any(is_answer));
+        let tracking = tool_use_context
+            .query_tracking
+            .clone()
+            .expect("post-sampling hook should receive query tracking");
+        assert_eq!(tracking.depth, 0);
+        assert!(!tracking.chain_id.is_empty());
     }
 
     fn typed_user_message(text: &str) -> crate::types::message::Message {

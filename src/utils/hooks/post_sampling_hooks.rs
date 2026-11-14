@@ -91,9 +91,10 @@ pub async fn execute_post_sampling_hooks(
     };
 
     for hook in hooks {
-        // CC logs and continues on post-sampling hook failures. Rust hook
-        // futures do not carry errors, so panics are isolated by task/test
-        // boundaries rather than propagated through the query loop.
+        // CC logs and continues on post-sampling hook failures
+        // (`postSamplingHooks.ts:62-69`). Rust hook futures do not carry
+        // errors; a panic ends the detached task (and the hooks after it) in
+        // production, and fails the test that awaits the hooks inline.
         hook(context.clone()).await;
     }
 }
