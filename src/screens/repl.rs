@@ -271,6 +271,10 @@ fn apply_repl_tool_use_context_options(
     // nested `AgentTool` call reaches it the way CC's subagent reaches the same
     // closure (`AgentTool.tsx:399` → `runAgent.ts:753`).
     context.can_use_tool = can_use_tool.clone();
+    // Maps to CC REPL.tsx:3217-3227 getToolUseContext.updateFileHistoryState,
+    // over the REPL's own store, which is this context's.
+    context.update_file_history_state =
+        crate::tool::UpdateFileHistoryState::from_set_app_state(context.app_store.store.clone());
     // Maps to CC REPL.tsx:3246 getToolUseContext.addNotification. This is
     // the REPL producer, over the REPL's own store, which is this context's;
     // a context built elsewhere does not get one.
@@ -1886,6 +1890,42 @@ fn schedule_pending_query_messages(
             }),
     );
     pending_responses.set(pending);
+}
+
+/// Maps to: CC `handlePromptSubmit.ts:525-537` — once `processUserInput` has
+/// returned, every selectable user message the submission produced
+/// (`newMessages`) is snapshotted under its own id, the id rewind looks it up
+/// by, through an updater over the REPL's `setAppState`. Only these: the
+/// history before them already has its snapshots, and a message delivered
+/// another way (`handleIncomingPrompt` → `onQuery`) gets none.
+///
+/// CC fires these and moves on; this awaits them before the query starts, so
+/// a fast Write's pre-edit backup always lands in the new snapshot.
+async fn make_file_history_snapshots(
+    app_store: &crate::state::store::AppStore,
+    new_messages: &[RenderableMessage],
+) {
+    if !crate::utils::env_utils::is_cometix_write_enabled()
+        || !crate::utils::file_history::file_history_enabled()
+    {
+        return;
+    }
+    let update_file_history_state =
+        crate::tool::UpdateFileHistoryState::from_set_app_state(app_store.clone());
+    for row in new_messages {
+        let RenderableMessageKind::User { message, .. } = &row.kind else {
+            continue;
+        };
+        if crate::components::message_selector::selectable_user_messages_filter(
+            &crate::types::message::Message::User(message.clone()),
+        ) {
+            crate::utils::file_history::file_history_make_snapshot(
+                &update_file_history_state,
+                &message.uuid,
+            )
+            .await;
+        }
+    }
 }
 
 /// Rust/iocraft projection of CC
@@ -7490,6 +7530,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         }
                         _ => {}
                     }
+                    // CC `handlePromptSubmit.ts:525-537`, ahead of the
+                    // `newMessages.length` check and `onQuery`.
+                    make_file_history_snapshots(&app_store_for_submit, &result.messages).await;
                     let query_params = result.query_params.clone();
                     // CC `executeUserInput` clears the UI once
                     // `processUserInput` has returned (`handlePromptSubmit.ts:
@@ -10272,9 +10315,18 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             Box::pin(async move { receiver.await.map_err(|error| error.to_string())? })
                         }) as crate::components::message_selector::SummarizeCallback),
                         on_restore_code: Some(Arc::new(move |uuid: String| -> futures::future::BoxFuture<'static, Result<(), String>> {
-                            let store = store_for_restore_code.clone();
+                            // CC `REPL.tsx:6881-6891`: an updater over the
+                            // REPL's `setAppState`.
+                            let update_file_history_state =
+                                crate::tool::UpdateFileHistoryState::from_set_app_state(
+                                    store_for_restore_code.clone(),
+                                );
                             Box::pin(async move {
-                                crate::utils::file_history::file_history_rewind(&store, &uuid).await
+                                crate::utils::file_history::file_history_rewind(
+                                    &update_file_history_state,
+                                    &uuid,
+                                )
+                                .await
                             })
                         }) as crate::components::message_selector::RestoreCodeCallback),
                         on_restore_message: Some(Arc::new(move |uuid: String| -> futures::future::BoxFuture<'static, Result<(), String>> {
@@ -10452,6 +10504,59 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::Duration;
+
+    /// CC `handlePromptSubmit.ts:525-537`: the submission's selectable user
+    /// messages are snapshotted under their own ids — a command's loading
+    /// metadata, not its meta prompt or its output.
+    #[tokio::test]
+    async fn a_submission_snapshots_its_selectable_user_messages() {
+        struct Restore {
+            interactive: bool,
+            persistence_disabled: bool,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::utils::config::set_test_global_config(None);
+                crate::bootstrap::state::set_is_interactive(self.interactive);
+                crate::bootstrap::state::set_session_persistence_disabled(
+                    self.persistence_disabled,
+                );
+            }
+        }
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _checkpointing = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING");
+        let _restore = Restore {
+            interactive: crate::bootstrap::state::get_is_interactive(),
+            persistence_disabled: crate::bootstrap::state::is_session_persistence_disabled(),
+        };
+        crate::bootstrap::state::set_is_interactive(true);
+        crate::bootstrap::state::set_session_persistence_disabled(true);
+        crate::utils::config::set_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        make_file_history_snapshots(
+            &store,
+            &[
+                RenderableMessage::user("submitted-row", "hello"),
+                RenderableMessage::user_block("meta-row", UserContent::MetaText("body".into())),
+                RenderableMessage::user(
+                    "stdout-row",
+                    "<local-command-stdout>out</local-command-stdout>",
+                ),
+            ],
+        )
+        .await;
+
+        let state = store.get();
+        assert_eq!(state.file_history.snapshots.len(), 1);
+        assert_eq!(state.file_history.snapshots[0].message_id, "submitted-row");
+    }
 
     #[derive(Clone)]
     pub(super) struct ReplActiveQueryProbe {
@@ -14081,6 +14186,9 @@ mod tests {
             context.thinking_config,
             Some(crate::utils::thinking::ThinkingConfig::Adaptive)
         );
+        // `REPL.tsx:3217-3227`: the REPL's context carries the main thread's
+        // `updateFileHistoryState`.
+        assert!(context.update_file_history_state.0.is_some());
 
         let mut context = crate::tool::ToolUseContext::default();
         apply_repl_tool_use_context_options(

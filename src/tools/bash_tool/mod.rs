@@ -523,10 +523,12 @@ async fn apply_simulated_sed_edit(
         Err(error) => return Err(format!("Error running command: {error}")),
     };
 
-    if let (Some(parent), Some(store)) = (parent_message, context.app_store.session_store()) {
+    // CC `BashTool.tsx:571`, `:608`: the context's `updateFileHistoryState`,
+    // a no-op for a subagent.
+    if let Some(parent) = parent_message {
         if crate::utils::file_history::file_history_enabled() {
             crate::utils::file_history::file_history_track_edit(
-                store,
+                &context.update_file_history_state,
                 &path.display().to_string(),
                 // The ENVELOPE uuid. CC passes `parentMessage.uuid`
                 // (`FileWriteTool.ts:261`, `NotebookEditTool.ts:315`), and

@@ -675,19 +675,19 @@ impl crate::tool::ToolCall for FileEditTool {
             }
 
             if crate::utils::file_history::file_history_enabled() {
-                if let Some(store) = context.app_store.session_store() {
-                    crate::utils::file_history::file_history_track_edit(
-                        store,
-                        &full_path.display().to_string(),
-                        // The ENVELOPE uuid — CC passes `parentMessage.uuid`
-                        // (`FileWriteTool.ts:261`), which is what
-                        // `fileHistoryRewind` matches on (`fileHistory.ts:367`).
-                        parent_message
-                            .map(|message| message.uuid.as_str())
-                            .unwrap_or_default(),
-                    )
-                    .await;
-                }
+                // CC `FileEditTool.ts:392`, `:435`: the context's
+                // `updateFileHistoryState`, a no-op for a subagent.
+                crate::utils::file_history::file_history_track_edit(
+                    &context.update_file_history_state,
+                    &full_path.display().to_string(),
+                    // The ENVELOPE uuid — CC passes `parentMessage.uuid`
+                    // (`FileWriteTool.ts:261`), which is what
+                    // `fileHistoryRewind` matches on (`fileHistory.ts:367`).
+                    parent_message
+                        .map(|message| message.uuid.as_str())
+                        .unwrap_or_default(),
+                )
+                .await;
             }
 
             // Final await above. Do not yield between this re-resolution,
@@ -1673,6 +1673,9 @@ mod tests {
             });
         let store = crate::state::store::AppStore::new(app_state, None);
         let mut context = ToolUseContext::default().with_app_store(store.clone());
+        // The main thread's `updateFileHistoryState` (`REPL.tsx:3217-3227`).
+        context.update_file_history_state =
+            crate::tool::UpdateFileHistoryState::from_set_app_state(store.clone());
         seed_read_state(&mut context, &path, "old history\n");
         let request = request(&path, "old history", "new history");
         let parent_message = crate::types::message::AssistantMessage {

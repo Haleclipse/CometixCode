@@ -658,38 +658,10 @@ where
         .map_err(|_| anyhow::anyhow!("query worker thread panicked"))?
 }
 
-async fn maybe_make_file_history_snapshot(params: &QueryParams) {
-    // Maps to CC `handlePromptSubmit.ts:525-537`: every selectable user
-    // message the submission produced is snapshotted under its own id — the
-    // id rewind looks it up by. The source fire-and-forgets this before
-    // starting the query; awaiting at the query boundary guarantees the
-    // initial snapshot exists before a fast Write tool result can attempt to
-    // attach its pre-edit backup.
-    if matches!(params.query_source, QuerySource::Prompt)
-        && crate::utils::env_utils::is_cometix_write_enabled()
-        && crate::utils::file_history::file_history_enabled()
-    {
-        if let Some(store) = params.tool_use_context.app_store.session_store() {
-            for row in &params.messages {
-                let RenderableMessageKind::User { message } = &row.kind else {
-                    continue;
-                };
-                if crate::components::message_selector::selectable_user_messages_filter(
-                    &Message::User(message.clone()),
-                ) {
-                    crate::utils::file_history::file_history_make_snapshot(store, &message.uuid)
-                        .await;
-                }
-            }
-        }
-    }
-}
-
 async fn run_query_once<D>(params: QueryParams, deps: D) -> anyhow::Result<Vec<PendingQueryEvent>>
 where
     D: crate::query::deps::QueryDeps,
 {
-    maybe_make_file_history_snapshot(&params).await;
     let initial_messages = if params.model_messages.is_empty() {
         legacy_model_messages_from_params(&params)
     } else {
@@ -739,8 +711,6 @@ async fn query_loop<D>(
 where
     D: crate::query::deps::QueryDeps,
 {
-    maybe_make_file_history_snapshot(&params).await;
-
     let mut model_messages = if params.model_messages.is_empty() {
         // Legacy-parameter shim: the REPL always passes accumulated typed
         // history in `QueryParams.model_messages` (C3c-3), so this only
@@ -5514,8 +5484,13 @@ mod tests {
         crate::utils::process_env::remove("NODE_ENV");
     }
 
+    /// CC snapshots at submission, over the messages it produced
+    /// (`handlePromptSubmit.ts:525-537`; `screens/repl.rs`
+    /// `make_file_history_snapshots`), never when a query starts: a query's
+    /// messages are the whole history, and snapshotting them again each turn
+    /// would hand rewind the newest copy of an old message's snapshot.
     #[tokio::test]
-    async fn prompt_query_creates_real_app_store_file_history_snapshot_before_model_call() {
+    async fn a_prompt_query_takes_no_file_history_snapshot() {
         #[derive(Clone)]
         struct EndTurnDeps;
         impl crate::query::deps::QueryDeps for EndTurnDeps {
@@ -5590,19 +5565,12 @@ mod tests {
         );
         let mut context = crate::tool::ToolUseContext::default();
         context.app_store = crate::tool::AppStoreRef::new(store.clone());
-        // CC `handlePromptSubmit.ts:525-537` snapshots the selectable user
-        // messages under their own ids: a command's loading metadata, not
-        // its meta prompt or its output, and not under any turn id.
         let params = QueryParams {
             turn_id: "user-file-history-turn".to_string(),
             input: "hello".to_string(),
             messages: vec![
+                RenderableMessage::user("earlier-row", "before"),
                 RenderableMessage::user("submitted-row", "hello"),
-                RenderableMessage::user_block("meta-row", UserContent::MetaText("body".into())),
-                RenderableMessage::user(
-                    "stdout-row",
-                    "<local-command-stdout>out</local-command-stdout>",
-                ),
             ],
             model_messages: Vec::new(),
             query_source: QuerySource::Prompt,
@@ -5618,10 +5586,11 @@ mod tests {
             system_context: Default::default(),
         };
 
-        let _ = run_query_once(params, EndTurnDeps).await.unwrap();
-        let state = store.get();
-        assert_eq!(state.file_history.snapshots.len(), 1);
-        assert_eq!(state.file_history.snapshots[0].message_id, "submitted-row");
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        let terminal = run_query_actor(params, EndTurnDeps, event_tx, command_rx).await;
+        assert_eq!(terminal.reason, "completed");
+        assert!(store.get().file_history.snapshots.is_empty());
     }
 
     /// CC's `setToolJSX` is the caller's: a query never makes one up, so a

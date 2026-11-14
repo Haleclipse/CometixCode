@@ -3,16 +3,16 @@
 //! Backups live under `{configDir}/file-history/{sessionId}/{sha256[..16]}@vN`
 //! and are recorded per user-message snapshot; rewinding applies a snapshot
 //! back onto disk. State lives in `AppState.file_history` (CC
-//! `AppState.fileHistory`); CC's injected `updateFileHistoryState` updater is
-//! represented by passing `&AppStore` — capture uses `store.get()` (CC's
-//! no-op updater phase) and commits go through `store.set_state` with an
-//! explicit unchanged→Same guard (CC's same-ref no-op semantics).
+//! `AppState.fileHistory`), reached only through CC's injected
+//! `updateFileHistoryState` callback (`crate::tool::UpdateFileHistoryState`):
+//! capture runs an identity updater (CC's no-op updater phase), commits run a
+//! clone-mutate updater that hands `prev` back when nothing changed. A no-op
+//! callback — a subagent's — captures nothing, and the functions return.
 //!
 //! Session-storage `recordFileHistorySnapshot` linkage is preserved here;
 //! analytics and VS Code rewind notifications remain non-semantic seams.
 
 use crate::bootstrap::state::{get_is_non_interactive_session, get_original_cwd, get_session_id};
-use crate::state::store::AppStore;
 use crate::utils::config::load_global_config;
 use crate::utils::env_utils::get_claude_config_home_dir;
 use chrono::{DateTime, Utc};
@@ -92,29 +92,38 @@ fn file_history_enabled_sdk() -> bool {
 }
 
 /// CC phase-1 capture (`updateFileHistoryState(state => { captured = state;
-/// return state })`) — a lock-free snapshot read here.
-fn capture_state(store: &AppStore) -> Arc<FileHistoryState> {
-    Arc::clone(&store.get().file_history)
+/// return state })`). `None` when the callback is a no-op — a subagent's
+/// (`forkedAgent.ts:432`) — and CC returns (`if (!captured) return`).
+fn capture_state(
+    update_file_history_state: &crate::tool::UpdateFileHistoryState,
+) -> Option<Arc<FileHistoryState>> {
+    let mut captured = None;
+    update_file_history_state.update(&mut |state| {
+        captured = Some(Arc::clone(state));
+        Arc::clone(state)
+    });
+    captured
 }
 
-/// CC commit phase — clone-mutate-swap the Arc field.
-///
-/// P3 §3a: unchanged commits must stay side-effect free after the B3 flip;
-/// the equality check `AppStore::update` used to provide globally is now
-/// explicit at this site (CC's updater returns `prev` when the mutation
-/// left the history untouched).
-fn commit_state(store: &AppStore, mutate: impl FnOnce(&mut FileHistoryState)) {
-    store.set_state(|prev| {
-        let mut history = (*prev.file_history).clone();
+/// CC commit phase — clone-mutate-swap, through the callback. The updater
+/// returns `prev` itself when the mutation left the history untouched, which
+/// the main thread's callback turns into no store write
+/// (`REPL.tsx:3223-3226`).
+fn commit_state(
+    update_file_history_state: &crate::tool::UpdateFileHistoryState,
+    mutate: impl FnOnce(&mut FileHistoryState),
+) {
+    let mut mutate = Some(mutate);
+    update_file_history_state.update(&mut |prev| {
+        let Some(mutate) = mutate.take() else {
+            return Arc::clone(prev);
+        };
+        let mut history = (**prev).clone();
         mutate(&mut history);
-        if history == *prev.file_history {
-            return crate::state::store::UpdateDecision::Same(());
-        }
-        let mut next = (**prev).clone();
-        next.file_history = Arc::new(history);
-        crate::state::store::UpdateDecision::Replace {
-            next: Arc::new(next),
-            result: (),
+        if history == **prev {
+            Arc::clone(prev)
+        } else {
+            Arc::new(history)
         }
     });
 }
@@ -122,7 +131,11 @@ fn commit_state(store: &AppStore, mutate: impl FnOnce(&mut FileHistoryState)) {
 /// Maps to: CC `fileHistoryTrackEdit` — tracks a file edit (or add) by
 /// backing up its current contents into the most recent snapshot. Must be
 /// called before the file is actually written.
-pub async fn file_history_track_edit(store: &AppStore, file_path: &str, message_id: &str) {
+pub async fn file_history_track_edit(
+    update_file_history_state: &crate::tool::UpdateFileHistoryState,
+    file_path: &str,
+    message_id: &str,
+) {
     if !file_history_enabled() {
         return;
     }
@@ -131,7 +144,9 @@ pub async fn file_history_track_edit(store: &AppStore, file_path: &str, message_
 
     // Phase 1: check if a backup is needed. Speculative writes would
     // overwrite the deterministic {hash}@v1 backup on every repeat call.
-    let captured = capture_state(store);
+    let Some(captured) = capture_state(update_file_history_state) else {
+        return;
+    };
     let Some(most_recent) = captured.snapshots.last() else {
         // CC: logError('FileHistory: Missing most recent snapshot') +
         // tengu_file_history_track_edit_failed.
@@ -157,7 +172,7 @@ pub async fn file_history_track_edit(store: &AppStore, file_path: &str, message_
 
     // Phase 3: commit. Re-check tracked (another trackEdit may have raced).
     let mut snapshot_to_record = None;
-    commit_state(store, |state| {
+    commit_state(update_file_history_state, |state| {
         let Some(most_recent) = state.snapshots.last_mut() else {
             return;
         };
@@ -183,13 +198,18 @@ pub async fn file_history_track_edit(store: &AppStore, file_path: &str, message_
 
 /// Maps to: CC `fileHistoryMakeSnapshot` — adds a snapshot and backs up any
 /// modified tracked files.
-pub async fn file_history_make_snapshot(store: &AppStore, message_id: &str) {
+pub async fn file_history_make_snapshot(
+    update_file_history_state: &crate::tool::UpdateFileHistoryState,
+    message_id: &str,
+) {
     if !file_history_enabled() {
         return;
     }
 
     // Phase 1: capture which files to back up.
-    let captured = capture_state(store);
+    let Some(captured) = capture_state(update_file_history_state) else {
+        return;
+    };
 
     // Phase 2: all IO async, outside the updater. (CC runs the per-file
     // backups through Promise.all; sequential awaits are semantically
@@ -251,7 +271,7 @@ pub async fn file_history_make_snapshot(store: &AppStore, message_id: &str) {
     // phase 2 wrote its backup into snapshots[-1]; inherit those entries so
     // the new snapshot covers every currently-tracked file.
     let mut snapshot_to_record = None;
-    commit_state(store, |state| {
+    commit_state(update_file_history_state, |state| {
         if let Some(last_snapshot) = state.snapshots.last() {
             for tracking_path in &state.tracked_files {
                 if tracked_file_backups.contains_key(tracking_path) {
@@ -288,12 +308,19 @@ pub async fn file_history_make_snapshot(store: &AppStore, message_id: &str) {
 /// Maps to: CC `fileHistoryRewind` — rewinds the file system to the snapshot
 /// recorded for `message_id`. Pure filesystem side effect; does not mutate
 /// FileHistoryState.
-pub async fn file_history_rewind(store: &AppStore, message_id: &str) -> Result<(), String> {
+pub async fn file_history_rewind(
+    update_file_history_state: &crate::tool::UpdateFileHistoryState,
+    message_id: &str,
+) -> Result<(), String> {
     if !file_history_enabled() {
         return Ok(());
     }
 
-    let captured = capture_state(store);
+    // CC `fileHistory.ts:359-364`: capture through the updater; a no-op
+    // callback leaves nothing to rewind.
+    let Some(captured) = capture_state(update_file_history_state) else {
+        return Ok(());
+    };
     let Some(target_snapshot) = captured
         .snapshots
         .iter()

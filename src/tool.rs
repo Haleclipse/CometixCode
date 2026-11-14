@@ -138,8 +138,8 @@ pub struct AppStoreRef {
     /// Whether [`Self::store`] is a session's store (`true`) or the private one
     /// a context starts with.
     ///
-    /// Transitional. File history, task registration and task reads that are
-    /// skipped when no session store is attached read it through
+    /// Transitional. Task registration and task reads that are skipped when
+    /// no session store is attached read it through
     /// [`Self::session_store`]; it goes away with it
     /// (`docs/research/sm6-store-handles-2026-11-14.md` §三).
     pub attached: bool,
@@ -185,10 +185,10 @@ impl AppStoreRef {
     /// [`Self::store`] when it is a session's store.
     ///
     /// Transitional, like [`Self::attached`]: the callers are the ones that
-    /// reach into the store directly for session bookkeeping (file history,
-    /// task registration, task reads) instead of going through CC's handles
-    /// (`updateFileHistoryState`, `setAppStateForTasks`, `getAppState`), and
-    /// that skipped it for a context with no session behind it.
+    /// reach into the store directly for session bookkeeping (task
+    /// registration, task reads) instead of going through CC's handles
+    /// (`setAppStateForTasks`, `getAppState`), and that skipped it for a
+    /// context with no session behind it.
     pub fn session_store(&self) -> Option<&crate::state::store::AppStore> {
         self.attached.then_some(&self.store)
     }
@@ -726,6 +726,84 @@ impl std::fmt::Debug for ResponseLengthSink {
 }
 
 impl PartialEq for ResponseLengthSink {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
+    }
+}
+
+/// Maps to CC `ToolUseContext.updateFileHistoryState: (updater: (prev:
+/// FileHistoryState) => FileHistoryState) => void` (`Tool.ts:238-240`).
+///
+/// Unset is CC's `() => {}`, what every subagent gets
+/// (`forkedAgent.ts:432`; also `queryContext.ts:168`, `mcp.ts:132`, whose
+/// hosts are not ported): the updater never runs, so the file-history
+/// functions capture nothing and return (`fileHistory.ts:103-108`, `:214-218`).
+///
+/// A set callback calls the updater at most once per call, as the store's
+/// `set_state` does: the file-history commit applies its mutation once.
+/// It is bound to the store it was built from, so install it after the
+/// context's store is attached.
+#[derive(Clone, Default)]
+pub struct UpdateFileHistoryState(
+    #[allow(clippy::type_complexity)]
+    pub  Option<
+        std::sync::Arc<
+            dyn Fn(
+                    &mut dyn FnMut(
+                        &std::sync::Arc<crate::utils::file_history::FileHistoryState>,
+                    )
+                        -> std::sync::Arc<crate::utils::file_history::FileHistoryState>,
+                ) + Send
+                + Sync,
+        >,
+    >,
+);
+
+impl UpdateFileHistoryState {
+    /// The main thread's: CC `REPL.tsx:3217-3227`, `QueryEngine.ts:376-384` —
+    /// `setAppState(prev => { const updated = updater(prev.fileHistory); if
+    /// (updated === prev.fileHistory) return prev; return {...prev,
+    /// fileHistory: updated} })`.
+    pub fn from_set_app_state(store: crate::state::store::AppStore) -> Self {
+        Self(Some(std::sync::Arc::new(move |updater| {
+            store.set_state(|prev| {
+                let updated = updater(&prev.file_history);
+                if std::sync::Arc::ptr_eq(&updated, &prev.file_history) {
+                    return crate::state::store::UpdateDecision::Same(());
+                }
+                let mut next = (**prev).clone();
+                next.file_history = updated;
+                crate::state::store::UpdateDecision::Replace {
+                    next: std::sync::Arc::new(next),
+                    result: (),
+                }
+            });
+        })))
+    }
+
+    pub fn update(
+        &self,
+        updater: &mut dyn FnMut(
+            &std::sync::Arc<crate::utils::file_history::FileHistoryState>,
+        ) -> std::sync::Arc<crate::utils::file_history::FileHistoryState>,
+    ) {
+        if let Some(callback) = &self.0 {
+            callback(updater);
+        }
+    }
+}
+
+impl std::fmt::Debug for UpdateFileHistoryState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "UpdateFileHistoryState(set)"
+        } else {
+            "UpdateFileHistoryState(unset)"
+        })
+    }
+}
+
+impl PartialEq for UpdateFileHistoryState {
     fn eq(&self, other: &Self) -> bool {
         self.0.is_some() == other.0.is_some()
     }
@@ -1298,6 +1376,9 @@ pub struct ToolUseContext {
     pub add_notification: AddNotification,
     /// Maps to CC `ToolUseContext.setResponseLength` / `pushApiMetricsEntry`.
     pub response_length_sink: ResponseLengthSink,
+    /// Maps to CC `ToolUseContext.updateFileHistoryState`: installed by the
+    /// main thread (REPL, engine), a no-op for every subagent.
+    pub update_file_history_state: UpdateFileHistoryState,
     pub stream_mode_sink: StreamModeSink,
     pub on_compact_progress: CompactProgressCallback,
     pub set_sdk_status: SetSdkStatus,
@@ -1469,6 +1550,7 @@ impl ToolUseContext {
             tool_progress_sink: ToolProgressSink::default(),
             add_notification: AddNotification::default(),
             response_length_sink: ResponseLengthSink::default(),
+            update_file_history_state: UpdateFileHistoryState::default(),
             stream_mode_sink: StreamModeSink::default(),
             on_compact_progress: CompactProgressCallback::default(),
             set_sdk_status: SetSdkStatus::default(),

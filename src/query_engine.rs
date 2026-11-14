@@ -1032,6 +1032,10 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             .unwrap_or(false);
     context.custom_system_prompt = custom_system_prompt;
     context.append_system_prompt = append_system_prompt;
+    // CC `QueryEngine.ts:376-384`, `:524`: the engine's
+    // `updateFileHistoryState`, over its `setAppState`.
+    context.update_file_history_state =
+        crate::tool::UpdateFileHistoryState::from_set_app_state(context.app_store.store.clone());
     // CC QueryEngine.ts:348/496 — the config's handleElicitation leg rides the
     // tool-use context so MCP URL-elicitation retries reach the SDK consumer.
     context.handle_elicitation = handle_elicitation;
@@ -1535,18 +1539,22 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         && crate::utils::file_history::file_history_enabled()
         && crate::utils::session_storage::is_session_write_enabled()
     {
-        if let Some(store) = context.app_store.session_store() {
-            for row in &base.messages {
-                let crate::types::message::RenderableMessageKind::User { message } = &row.kind
-                else {
-                    continue;
-                };
-                if crate::components::message_selector::selectable_user_messages_filter(
-                    &crate::types::message::Message::User(message.clone()),
-                ) {
-                    crate::utils::file_history::file_history_make_snapshot(store, &message.uuid)
-                        .await;
-                }
+        // CC `:645-652`: an updater over the engine's `setAppState`.
+        let update_file_history_state = crate::tool::UpdateFileHistoryState::from_set_app_state(
+            context.app_store.store.clone(),
+        );
+        for row in &base.messages {
+            let crate::types::message::RenderableMessageKind::User { message } = &row.kind else {
+                continue;
+            };
+            if crate::components::message_selector::selectable_user_messages_filter(
+                &crate::types::message::Message::User(message.clone()),
+            ) {
+                crate::utils::file_history::file_history_make_snapshot(
+                    &update_file_history_state,
+                    &message.uuid,
+                )
+                .await;
             }
         }
     }
@@ -3883,6 +3891,8 @@ mod tests {
             context.app_store.get_state_override,
             crate::tool::GetAppStateCallback::default()
         );
+        // `QueryEngine.ts:376-384`, `:524`: the engine's `updateFileHistoryState`.
+        assert!(context.update_file_history_state.0.is_some());
     }
 
     /// CC `QueryEngine.ts:191`, `:198`, `:369-373`, with a new engine per ask

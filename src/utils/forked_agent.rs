@@ -55,7 +55,9 @@ pub struct SubagentContextOverrides {
 ///
 /// Default isolation:
 /// - `read_file_state` cloned from the override when given, else from the parent
-/// - `setAppState` no-op unless `share_set_app_state`
+/// - `setAppState` no-op unless `share_set_app_state` (and the parent's
+///   is not itself a no-op)
+/// - `updateFileHistoryState` always a no-op
 /// - `setAppStateForTasks` always reaches the parent's root store
 /// - abort: override > share parent > `AbortController::child_of(parent)`
 /// - fresh `localDenialTracking` when setAppState is isolated
@@ -128,6 +130,8 @@ pub fn create_subagent_context(
         child.messages = messages;
     }
     child.abort_controller = abort_controller;
+    // CC `forkedAgent.ts:432` `updateFileHistoryState: () => {}`.
+    child.update_file_history_state = crate::tool::UpdateFileHistoryState::default();
     // CC `forkedAgent.ts:410-412` `shareSetAppState ? parentContext.setAppState
     // : () => {}`: sharing a parent whose setAppState is already a no-op shares
     // the no-op.
@@ -1020,6 +1024,69 @@ mod tests {
                 .unwrap()
                 .same_identity(&override_handle)
         );
+    }
+
+    #[test]
+    fn a_subagents_file_history_updates_are_a_no_op() {
+        // CC `forkedAgent.ts:432` `updateFileHistoryState: () => {}`: the
+        // subagent shares the parent's store, but its file-history functions
+        // capture nothing and return (`fileHistory.ts:214-218`).
+        struct Restore {
+            interactive: bool,
+            persistence_disabled: bool,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::utils::config::set_test_global_config(None);
+                crate::bootstrap::state::set_is_interactive(self.interactive);
+                crate::bootstrap::state::set_session_persistence_disabled(
+                    self.persistence_disabled,
+                );
+            }
+        }
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _checkpointing = crate::utils::test_env::EnvVarGuard::unset(
+            "CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING",
+        );
+        let _restore = Restore {
+            interactive: crate::bootstrap::state::get_is_interactive(),
+            persistence_disabled: crate::bootstrap::state::is_session_persistence_disabled(),
+        };
+        crate::bootstrap::state::set_is_interactive(true);
+        crate::bootstrap::state::set_session_persistence_disabled(true);
+        crate::utils::config::set_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let mut parent = ToolUseContext::default().with_app_store(store.clone());
+        parent.update_file_history_state =
+            crate::tool::UpdateFileHistoryState::from_set_app_state(store.clone());
+        let child = create_subagent_context(
+            &parent,
+            SubagentContextOverrides {
+                share_set_app_state: true,
+                ..Default::default()
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(crate::utils::file_history::file_history_make_snapshot(
+            &child.update_file_history_state,
+            "child-message",
+        ));
+        assert!(store.get().file_history.snapshots.is_empty());
+
+        runtime.block_on(crate::utils::file_history::file_history_make_snapshot(
+            &parent.update_file_history_state,
+            "parent-message",
+        ));
+        assert_eq!(store.get().file_history.snapshots.len(), 1);
     }
 
     #[test]
