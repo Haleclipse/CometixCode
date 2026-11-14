@@ -110,6 +110,8 @@ struct ShellCommandInner {
     forced_exit_code: AtomicI32,
     timeout_callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     timeout_callback_fired: AtomicBool,
+    /// See [`ShellCommand::claim_task_spawn`].
+    task_spawn_claimed: AtomicBool,
     result: Mutex<ResultState>,
     result_ready: Condvar,
     task_output: TaskOutput,
@@ -176,6 +178,17 @@ impl ShellCommand {
             self.inner.task_output.spill_to_disk();
         }
         true
+    }
+
+    /// Rust-only: whether this call is the first to spawn a background task
+    /// for this command. CC runs the explicit `run_in_background` spawn and
+    /// the auto-background spawn on one thread; the explicit one runs
+    /// synchronously first and its `background()` clears the timeout
+    /// (`ShellCommand.ts:349-353`), so a command is spawned at most once.
+    /// Here the timeout callback runs on the monitor thread and can race the
+    /// tool thread's spawn, so `spawnShellTask` claims the command first.
+    pub fn claim_task_spawn(&self) -> bool {
+        !self.inner.task_spawn_claimed.swap(true, Ordering::AcqRel)
     }
 
     pub fn mark_backgrounded_by_user(&self) {
@@ -297,6 +310,7 @@ pub fn wrap_spawn(
         forced_exit_code: AtomicI32::new(0),
         timeout_callback: Mutex::new(None),
         timeout_callback_fired: AtomicBool::new(false),
+        task_spawn_claimed: AtomicBool::new(false),
         result: Mutex::new(ResultState { value: None }),
         result_ready: Condvar::new(),
         task_output,
@@ -600,6 +614,7 @@ fn static_command(status: ShellCommandStatus, result: ExecResult) -> ShellComman
         forced_exit_code: AtomicI32::new(result.code),
         timeout_callback: Mutex::new(None),
         timeout_callback_fired: AtomicBool::new(false),
+        task_spawn_claimed: AtomicBool::new(false),
         result: Mutex::new(ResultState {
             value: Some(result),
         }),

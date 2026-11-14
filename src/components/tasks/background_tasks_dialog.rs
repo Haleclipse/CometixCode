@@ -310,7 +310,7 @@ fn dispatch_action(
         if let BackgroundTasksDialogAction::Stop(id) = &action {
             if crate::tasks::local_agent_task::task_identity_snapshot(id).is_some() {
                 crate::tasks::local_agent_task::kill_async_agent(id);
-            } else {
+            } else if let Some(store) = store {
                 crate::tasks::local_shell_task::kill_shell_tasks::kill_task(id, store);
             }
             return;
@@ -1320,6 +1320,7 @@ mod tests {
                 result: None,
                 notified: false,
                 shell_command: None,
+                unregister_cleanup: None,
                 last_reported_total_lines: 0,
                 is_backgrounded: true,
                 agent_id: None,

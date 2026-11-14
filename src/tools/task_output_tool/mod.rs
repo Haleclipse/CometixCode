@@ -98,7 +98,9 @@ fn task_output_snapshot(
     task_id: &str,
     app_store: Option<&crate::state::store::AppStore>,
 ) -> Option<TaskOutput> {
-    if let Some(task) = crate::tasks::local_shell_task::task_output_snapshot(task_id, app_store) {
+    if let Some(task) = app_store
+        .and_then(|store| crate::tasks::local_shell_task::task_output_snapshot(task_id, store))
+    {
         return Some(TaskOutput {
             task_id: task.id,
             task_type: "local_bash".to_string(),
@@ -186,9 +188,11 @@ fn is_pending_or_running(status: &str) -> bool {
     matches!(status, "pending" | "running")
 }
 
-fn mark_task_notified(task_id: &str) {
-    if crate::tasks::local_shell_task::task_identity_snapshot(task_id, None).is_some() {
-        crate::tasks::local_shell_task::mark_task_notified(task_id);
+fn mark_task_notified(task_id: &str, app_store: Option<&crate::state::store::AppStore>) {
+    if let Some(store) = app_store.filter(|store| {
+        crate::tasks::local_shell_task::task_identity_snapshot(task_id, store).is_some()
+    }) {
+        crate::tasks::local_shell_task::mark_task_notified(task_id, store);
     } else if crate::tasks::local_agent_task::task_identity_snapshot(task_id).is_some() {
         crate::tasks::local_agent_task::mark_agent_task_notified(task_id);
     } else {
@@ -232,7 +236,7 @@ pub(crate) async fn task_output_output(
     if !block {
         let terminal = !is_pending_or_running(&initial_task.status);
         if terminal {
-            mark_task_notified(task_id);
+            mark_task_notified(task_id, app_store);
         }
         return Ok(Output {
             retrieval_status: if terminal { "success" } else { "not_ready" }.to_string(),
@@ -262,7 +266,7 @@ pub(crate) async fn task_output_output(
             });
         };
         if !is_pending_or_running(&task.status) {
-            mark_task_notified(task_id);
+            mark_task_notified(task_id, app_store);
             return Ok(Output {
                 retrieval_status: "success".to_string(),
                 task: task_output_snapshot(task_id, app_store),
@@ -283,7 +287,7 @@ pub(crate) async fn task_output_output(
             task: task_output_snapshot(task_id, app_store),
         })
     } else {
-        mark_task_notified(task_id);
+        mark_task_notified(task_id, app_store);
         Ok(Output {
             retrieval_status: "success".to_string(),
             task: task_output_snapshot(task_id, app_store),

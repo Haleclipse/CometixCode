@@ -25,10 +25,11 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 static BASH_PROVIDER: LazyLock<Mutex<Option<Arc<bash_provider::BashShellProvider>>>> =
     LazyLock::new(|| Mutex::new(None));
+// CC `ShellSnapshot.ts:534`. Shell tasks register their own kill cleanups
+// (`LocalShellTask.tsx:246-248`).
 static SHELL_CLEANUP_REGISTRATION: LazyLock<crate::utils::cleanup_registry::CleanupRegistration> =
     LazyLock::new(|| {
         crate::utils::cleanup_registry::register_cleanup(|| async {
-            crate::tasks::local_shell_task::kill_shell_tasks::kill_all_shell_tasks();
             cleanup_shell_config();
         })
     });

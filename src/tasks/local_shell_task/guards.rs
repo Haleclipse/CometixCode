@@ -2,7 +2,9 @@
 //!
 //! Maps to: CC `tasks/LocalShellTask/guards.ts:1-42`.
 
+use crate::utils::cleanup_registry::CleanupRegistration;
 use crate::utils::shell_command::ShellCommand;
+use std::sync::Arc;
 
 pub type BashTaskKind = String;
 
@@ -23,6 +25,10 @@ pub struct LocalShellTaskState {
     pub result: Option<LocalShellTaskResult>,
     pub notified: bool,
     pub shell_command: Option<ShellCommand>,
+    /// Maps to CC `unregisterCleanup?: () => void`: the registration of the
+    /// `registerCleanup(() => killTask(taskId, setAppState))` made when the
+    /// task was created (`LocalShellTask.tsx:246-248`, `:337-339`).
+    pub unregister_cleanup: Option<Arc<CleanupRegistration>>,
     pub last_reported_total_lines: usize,
     pub is_backgrounded: bool,
     pub agent_id: Option<String>,
@@ -42,6 +48,11 @@ impl PartialEq for LocalShellTaskState {
             && self.result == other.result
             && self.notified == other.notified
             && self.shell_command == other.shell_command
+            && match (&self.unregister_cleanup, &other.unregister_cleanup) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
             && self.last_reported_total_lines == other.last_reported_total_lines
             && self.is_backgrounded == other.is_backgrounded
             && self.agent_id == other.agent_id

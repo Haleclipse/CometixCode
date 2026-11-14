@@ -63,7 +63,9 @@ pub struct TaskLookupSnapshot {
 /// Maps to CC reading `getAppState().tasks[taskId]` in
 /// `TaskOutputTool.tsx:135-164` and `tasks/stopTask.ts:43-53`.
 pub fn lookup_task(task_id: &str, app_store: Option<&AppStore>) -> Option<TaskLookupSnapshot> {
-    if let Some(task) = crate::tasks::local_shell_task::task_identity_snapshot(task_id, app_store) {
+    if let Some(task) = app_store
+        .and_then(|store| crate::tasks::local_shell_task::task_identity_snapshot(task_id, store))
+    {
         return Some(task);
     }
     if let Some(task) = crate::tasks::local_agent_task::task_identity_snapshot(task_id) {
@@ -136,9 +138,9 @@ pub async fn stop_task(
     }
 
     let killed = match task.task_type.as_str() {
-        "local_bash" => {
-            crate::tasks::local_shell_task::kill_shell_tasks::kill_task(task_id, app_store)
-        }
+        "local_bash" => app_store.is_some_and(|store| {
+            crate::tasks::local_shell_task::kill_shell_tasks::kill_task(task_id, store)
+        }),
         "local_agent" => crate::tasks::local_agent_task::kill_async_agent(task_id),
         "in_process_teammate" => {
             crate::tasks::in_process_teammate_task::kill_in_process_teammate(task_id)
@@ -199,6 +201,7 @@ mod tests {
                         result: None,
                         notified: false,
                         shell_command: None,
+                        unregister_cleanup: None,
                         last_reported_total_lines: 0,
                         is_backgrounded: true,
                         agent_id: None,

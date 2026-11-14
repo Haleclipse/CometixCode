@@ -623,8 +623,16 @@ fn start_backgrounding(
     by_user: bool,
 ) -> Result<BackgroundStart, String> {
     if let Some(id) = foreground_task_id.lock().ok().and_then(|id| id.clone()) {
+        // CC `BashTool.tsx:1217-1225`.
         return Ok(
-            if crate::tasks::local_shell_task::background_existing_foreground_task(&id, by_user) {
+            if crate::tasks::local_shell_task::background_existing_foreground_task(
+                &id,
+                shell_command,
+                description,
+                context.app_store.store_for_tasks(),
+                tool_use_id,
+                by_user,
+            ) {
                 BackgroundStart::Started(id)
             } else {
                 // A failed in-place transition means the command settled in the
@@ -757,7 +765,10 @@ fn run_shell_command(
         {
             if result.background_task_id.is_some() {
                 if let Some(id) = result.background_task_id.as_deref() {
-                    crate::tasks::local_shell_task::mark_task_notified(id);
+                    crate::tasks::local_shell_task::mark_task_notified(
+                        id,
+                        context.app_store.store_for_tasks(),
+                    );
                 }
                 result.background_task_id = None;
                 if shell_command.task_output().stdout_to_file()
@@ -769,7 +780,10 @@ fn run_shell_command(
                     result.output_task_id = Some(shell_command.task_output().task_id().to_string());
                 }
             } else if let Some(id) = foreground_task_id.lock().ok().and_then(|id| id.clone()) {
-                crate::tasks::local_shell_task::unregister_foreground(&id);
+                crate::tasks::local_shell_task::unregister_foreground(
+                    &id,
+                    context.app_store.store_for_tasks(),
+                );
             }
             shell_command.cleanup();
             return Ok(result);
@@ -2319,23 +2333,23 @@ mod tests {
 
     #[test]
     fn foreground_timeout_moves_command_to_canonical_background_task() {
-        struct TaskStateGuard;
+        struct TaskStateGuard(crate::state::store::AppStore);
         impl Drop for TaskStateGuard {
             fn drop(&mut self) {
-                crate::tasks::local_shell_task::kill_shell_tasks::kill_all_shell_tasks();
-                crate::tasks::local_shell_task::clear_for_test();
+                crate::tasks::local_shell_task::kill_shell_tasks::kill_running_shell_tasks_for_test(
+                    &self.0,
+                );
             }
         }
 
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let _tasks = TaskStateGuard;
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
-        crate::tasks::local_shell_task::clear_for_test();
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
         );
+        let _tasks = TaskStateGuard(store.clone());
         let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
         let _ = crate::utils::shell::get_shell_config().expect("shell provider warms up");
         let started = std::time::Instant::now();
@@ -2366,7 +2380,7 @@ mod tests {
         {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let snapshot = crate::tasks::local_shell_task::task_output_snapshot(&task_id, Some(&store))
+        let snapshot = crate::tasks::local_shell_task::task_output_snapshot(&task_id, &store)
             .expect("background task remains in AppState");
         assert_eq!(snapshot.status, "completed");
         assert!(snapshot.output.contains("timeout-background-done"));
@@ -2377,28 +2391,27 @@ mod tests {
         crate::utils::message_queue_manager::dequeue_all_matching(|queued| {
             queued.value.contains(&task_id)
         });
-        crate::tasks::local_shell_task::clear_for_test();
     }
 
     #[test]
     fn explicit_background_task_is_stoppable_through_canonical_task_state() {
-        struct TaskStateGuard;
+        struct TaskStateGuard(crate::state::store::AppStore);
         impl Drop for TaskStateGuard {
             fn drop(&mut self) {
-                crate::tasks::local_shell_task::kill_shell_tasks::kill_all_shell_tasks();
-                crate::tasks::local_shell_task::clear_for_test();
+                crate::tasks::local_shell_task::kill_shell_tasks::kill_running_shell_tasks_for_test(
+                    &self.0,
+                );
             }
         }
 
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let _tasks = TaskStateGuard;
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
-        crate::tasks::local_shell_task::clear_for_test();
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
         );
+        let _tasks = TaskStateGuard(store.clone());
         let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
         let output = bash_output(
             &serde_json::json!({
@@ -2444,20 +2457,20 @@ mod tests {
         // CC `BashTool.tsx:884-886`: `setAppStateForTasks ?? setAppState` —
         // a main-thread context has no for-tasks handle and writes through
         // its own `setAppState`; there is no "no store" branch.
-        struct TaskStateGuard;
+        struct TaskStateGuard(crate::state::store::AppStore);
         impl Drop for TaskStateGuard {
             fn drop(&mut self) {
-                crate::tasks::local_shell_task::kill_shell_tasks::kill_all_shell_tasks();
-                crate::tasks::local_shell_task::clear_for_test();
+                crate::tasks::local_shell_task::kill_shell_tasks::kill_running_shell_tasks_for_test(
+                    &self.0,
+                );
             }
         }
 
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let _tasks = TaskStateGuard;
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
-        crate::tasks::local_shell_task::clear_for_test();
         let context = crate::tool::ToolUseContext::default();
+        let _tasks = TaskStateGuard(context.app_store.store.clone());
         assert!(!context.app_store.attached);
         let output = bash_output(
             &serde_json::json!({
@@ -2476,7 +2489,9 @@ mod tests {
                 if task.status == "running" && task.is_backgrounded
         ));
 
-        crate::tasks::local_shell_task::kill_shell_tasks::kill_all_shell_tasks();
+        crate::tasks::local_shell_task::kill_shell_tasks::kill_running_shell_tasks_for_test(
+            &context.app_store.store,
+        );
         let _ = std::fs::remove_file(crate::utils::task::disk_output::get_task_output_path(
             &task_id,
         ));

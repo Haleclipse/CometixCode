@@ -3417,6 +3417,7 @@ mod tests {
             result: None,
             notified: false,
             shell_command: None,
+            unregister_cleanup: None,
             last_reported_total_lines: 0,
             is_backgrounded: false,
             agent_id: None,

@@ -1183,7 +1183,10 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
             sidechain.flush();
             agent_mcp.cleanup.run();
             release_agent_registrations(&agent_id, input.context);
-            crate::tasks::local_shell_task::kill_shell_tasks::kill_shell_tasks_for_agent(&agent_id);
+            crate::tasks::local_shell_task::kill_shell_tasks::kill_shell_tasks_for_agent(
+                &agent_id,
+                input.context.app_store.store_for_tasks(),
+            );
             return Err(anyhow::Error::new(AgentExecutionAborted { agent_messages }));
         }
 
@@ -1305,8 +1308,12 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     // clearAgentTranscriptSubdir → todos release → killShellTasksForAgent.
     release_agent_registrations(&agent_id, input.context);
     // Foreground/background-shell tasks owned by a completed subagent must
-    // not outlive that subagent.
-    crate::tasks::local_shell_task::kill_shell_tasks::kill_shell_tasks_for_agent(&agent_id);
+    // not outlive that subagent. CC `runAgent.ts:847` passes `rootSetAppState`
+    // (`setAppStateForTasks ?? setAppState`).
+    crate::tasks::local_shell_task::kill_shell_tasks::kill_shell_tasks_for_agent(
+        &agent_id,
+        input.context.app_store.store_for_tasks(),
+    );
 
     let completed = finalize_agent_tool_result_from_messages(
         &agent_messages,

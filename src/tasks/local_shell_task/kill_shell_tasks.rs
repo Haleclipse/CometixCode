@@ -1,78 +1,90 @@
 //! Pure LocalShellTask kill helpers.
 //!
-//! Maps to: CC `tasks/LocalShellTask/killShellTasks.ts:1-77`.
+//! Maps to: CC `tasks/LocalShellTask/killShellTasks.ts:1-76`.
 
+use super::guards::LocalShellTaskState;
+use crate::state::store::AppStore;
 use crate::tasks::types::TaskState;
-use crate::state::store::{AppStore, UpdateDecision};
 
-/// Maps to CC `killTask(taskId, setAppState)`.
-pub fn kill_task(task_id: &str, preferred: Option<&AppStore>) -> bool {
-    let Some(store) = super::task_store(task_id, preferred) else {
+/// Maps to CC `killTask(taskId, setAppState)` (`killShellTasks.ts:16-45`).
+/// CC kills the process and calls `unregisterCleanup` inside the updater;
+/// here the updater takes them out and they run after it, so it stays free of
+/// side effects. Returns whether a running task was killed.
+pub fn kill_task(task_id: &str, store: &AppStore) -> bool {
+    let mut handles = None;
+    super::update_task(task_id, store, |task| {
+        if task.status != "running" {
+            return None;
+        }
+        handles = Some((task.shell_command.clone(), task.unregister_cleanup.clone()));
+        Some(LocalShellTaskState {
+            status: "killed".to_string(),
+            notified: true,
+            shell_command: None,
+            unregister_cleanup: None,
+            end_time_ms: Some(chrono::Utc::now().timestamp_millis()),
+            ..task.clone()
+        })
+    });
+    let Some((shell_command, cleanup)) = handles else {
         return false;
     };
-    // P3 §3a: a missing or non-running task returns `prev` untouched in CC;
-    // Same carries the (None, false) result (former out-params).
-    let (shell_command, killed) = store.set_state(|prev| {
-        match prev.tasks.get(task_id).map(|task| task.as_ref()) {
-            Some(TaskState::LocalShell(task)) if task.status == "running" => {}
-            _ => return UpdateDecision::Same((None, false)),
-        }
-        let mut next = (**prev).clone();
-        // P4 identity: make_mut(map) + make_mut(task Arc) = CC's double
-        // spread (fresh map + fresh per-task reference).
-        let shell_command = match std::sync::Arc::make_mut(&mut next.tasks).get_mut(task_id) {
-            Some(entry) => match std::sync::Arc::make_mut(entry) {
-                TaskState::LocalShell(task) => {
-                    task.status = "killed".to_string();
-                    task.notified = true;
-                    task.end_time_ms = Some(chrono::Utc::now().timestamp_millis());
-                    task.shell_command.take()
-                }
-                _ => None,
-            },
-            None => None,
-        };
-        UpdateDecision::Replace {
-            next: std::sync::Arc::new(next),
-            result: (shell_command, true),
-        }
-    });
+    crate::utils::debug::log_for_debugging(&format!("LocalShellTask {task_id} kill requested"));
     if let Some(shell_command) = shell_command {
         shell_command.kill();
         shell_command.cleanup();
     }
-    killed
+    if let Some(cleanup) = cleanup {
+        cleanup.unregister();
+    }
+    // CC `:45` `void evictTaskOutput(taskId)` not performed: the Rust
+    // `evict_task_output` is a no-op stub (`utils/task/disk_output.rs`).
+    // Revisit when it gains a body.
+    true
 }
 
-/// Process-shutdown equivalent of each LocalShellTask cleanup-registry entry.
-pub fn kill_all_shell_tasks() -> usize {
-    let ids = super::TASK_STORES
-        .lock()
-        .map(|stores| stores.keys().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    ids.into_iter().filter(|id| kill_task(id, None)).count()
-}
-
-/// Maps to CC `killShellTasksForAgent(agentId, getAppState, setAppState)`.
-pub fn kill_shell_tasks_for_agent(agent_id: &str) -> usize {
-    let ids = super::TASK_STORES
-        .lock()
-        .map(|stores| stores.keys().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let mut killed = 0;
-    for id in ids {
-        let Some(task) = super::task_state(&id, None) else {
-            continue;
-        };
-        if task.agent_id.as_deref() == Some(agent_id)
-            && task.status == "running"
-            && kill_task(&id, None)
-        {
-            killed += 1;
-        }
+/// Maps to CC `killShellTasksForAgent(agentId, getAppState, setAppState)`
+/// (`killShellTasks.ts:53-76`): `store` stands for both handles, as the
+/// caller (`runAgent.ts:847`) reads the same store it writes.
+pub fn kill_shell_tasks_for_agent(agent_id: &str, store: &AppStore) {
+    let running = store
+        .get()
+        .tasks
+        .values()
+        .filter_map(|task| match task.as_ref() {
+            TaskState::LocalShell(shell)
+                if shell.agent_id.as_deref() == Some(agent_id) && shell.status == "running" =>
+            {
+                Some(shell.id.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for task_id in running {
+        crate::utils::debug::log_for_debugging(&format!(
+            "killShellTasksForAgent: killing orphaned shell task {task_id} (agent {agent_id} exiting)"
+        ));
+        kill_task(&task_id, store);
     }
     crate::utils::message_queue_manager::dequeue_all_matching(|command| {
         command.agent_id.as_deref() == Some(agent_id)
     });
-    killed
+}
+
+/// Kills every running shell task in `store`: the test-side stand-in for the
+/// per-task cleanup registrations a process exit would run.
+#[cfg(test)]
+pub fn kill_running_shell_tasks_for_test(store: &AppStore) {
+    let running = store
+        .get()
+        .tasks
+        .values()
+        .filter_map(|task| match task.as_ref() {
+            TaskState::LocalShell(shell) if shell.status == "running" => Some(shell.id.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for task_id in running {
+        kill_task(&task_id, store);
+    }
 }

@@ -114,10 +114,16 @@ fn kill_partitioned_tasks(killed: Vec<(String, Arc<TaskState>)>) {
     for (task_id, task) in killed {
         match task.as_ref() {
             TaskState::LocalShell(shell) => {
-                // CC :148-153 — kill + cleanup the shell command.
-                if let Some(command) = &shell.shell_command {
-                    command.kill();
-                    command.cleanup();
+                // CC :147-160 — a running task: kill + cleanup the shell
+                // command, then `unregisterCleanup`.
+                if shell.status == "running" {
+                    if let Some(command) = &shell.shell_command {
+                        command.kill();
+                        command.cleanup();
+                    }
+                    if let Some(cleanup) = &shell.unregister_cleanup {
+                        cleanup.unregister();
+                    }
                 }
             }
             TaskState::Other(other) if other.task_type == "local_agent" => {
@@ -288,6 +294,35 @@ mod tests {
     use crate::tasks::types::TaskStateOther;
     use crate::utils::session_restore::RestoredStandaloneAgentContext;
     use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `conversation.ts:147-160`: a running foreground shell task the
+    /// clear drops has its kill cleanup unregistered, as nobody else will.
+    #[test]
+    fn clearing_a_running_shell_task_unregisters_its_kill_cleanup() {
+        let registration = Arc::new(crate::utils::cleanup_registry::register_cleanup(|| async {}));
+        let task = Arc::new(TaskState::LocalShell(
+            crate::tasks::local_shell_task::guards::LocalShellTaskState {
+                id: "b-clear".to_string(),
+                task_type: "local_bash".to_string(),
+                status: "running".to_string(),
+                description: "sleep".to_string(),
+                command: "sleep 30".to_string(),
+                result: None,
+                notified: false,
+                shell_command: None,
+                unregister_cleanup: Some(Arc::clone(&registration)),
+                last_reported_total_lines: 0,
+                is_backgrounded: false,
+                agent_id: None,
+                tool_use_id: None,
+                kind: None,
+                start_time_ms: 0,
+                end_time_ms: None,
+            },
+        ));
+        kill_partitioned_tasks(vec![("b-clear".to_string(), task)]);
+        assert!(!registration.unregister(), "the clear unregistered it");
+    }
 
     #[test]
     fn collect_preserved_agent_ids_keeps_teammates_and_local_agents() {
