@@ -85,7 +85,7 @@ pub fn lookup_task(task_id: &str, app_store: Option<&AppStore>) -> Option<TaskLo
 
     let state = app_store?.get();
     match state.tasks.get(task_id)?.as_ref() {
-        crate::state::app_state_store::TaskState::InProcessTeammate(task) => {
+        crate::tasks::types::TaskState::InProcessTeammate(task) => {
             Some(TaskLookupSnapshot {
                 status: task.status.clone(),
                 task_type: task.task_type.clone(),
@@ -93,7 +93,7 @@ pub fn lookup_task(task_id: &str, app_store: Option<&AppStore>) -> Option<TaskLo
                 command: Some(task.agent_name.clone()),
             })
         }
-        crate::state::app_state_store::TaskState::LocalShell(task) => Some(TaskLookupSnapshot {
+        crate::tasks::types::TaskState::LocalShell(task) => Some(TaskLookupSnapshot {
             status: task.status.clone(),
             task_type: task.task_type.clone(),
             description: task.description.clone(),
@@ -101,13 +101,13 @@ pub fn lookup_task(task_id: &str, app_store: Option<&AppStore>) -> Option<TaskLo
         }),
         // CC stopTask.ts reads the same TaskStateBase fields off any union
         // member; dream carries no command (`:97` falls back to description).
-        crate::state::app_state_store::TaskState::Dream(task) => Some(TaskLookupSnapshot {
+        crate::tasks::types::TaskState::Dream(task) => Some(TaskLookupSnapshot {
             status: task.status.clone(),
             task_type: task.task_type.clone(),
             description: task.description.clone(),
             command: Some(task.description.clone()),
         }),
-        crate::state::app_state_store::TaskState::Other(task) => Some(TaskLookupSnapshot {
+        crate::tasks::types::TaskState::Other(task) => Some(TaskLookupSnapshot {
             status: task.status.clone(),
             task_type: task.task_type.clone(),
             description: task.description.clone(),
@@ -189,7 +189,7 @@ mod tests {
         store.replace_with(|state| {
             std::sync::Arc::make_mut(&mut state.tasks).insert(
                 task_id.clone(),
-                std::sync::Arc::new(crate::state::app_state_store::TaskState::LocalShell(
+                std::sync::Arc::new(crate::tasks::types::TaskState::LocalShell(
                     crate::tasks::local_shell_task::guards::LocalShellTaskState {
                         id: task_id.clone(),
                         task_type: "local_bash".to_string(),
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(result.task_type, "local_bash");
         assert_eq!(result.command.as_deref(), Some("sleep 30"));
         let state = store.get();
-        let crate::state::app_state_store::TaskState::LocalShell(task) =
+        let crate::tasks::types::TaskState::LocalShell(task) =
             state.tasks.get(&task_id).unwrap().as_ref()
         else {
             panic!("expected local shell task");

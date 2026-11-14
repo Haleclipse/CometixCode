@@ -227,7 +227,7 @@ pub fn foreground_main_session_task(
     task_id: &str,
     store: &AppStore,
 ) -> Option<Vec<crate::types::message::Message>> {
-    use crate::state::app_state_store::TaskState;
+    use crate::tasks::types::TaskState;
 
     // CC `:282` — capture the accumulated messages before the flip.
     let messages = local_agent_task::get_local_agent_task(task_id).map(|task| task.messages);
@@ -308,7 +308,8 @@ pub fn is_main_session_task(task: &LocalAgentTaskState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::app_state_store::{AppState, TaskState};
+    use crate::state::app_state_store::AppState;
+    use crate::tasks::types::TaskState;
     use crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK;
 
     fn store() -> AppStore {
@@ -318,7 +319,7 @@ mod tests {
     fn mirror_entry(
         store: &AppStore,
         task_id: &str,
-    ) -> crate::state::app_state_store::TaskStateOther {
+    ) -> crate::tasks::types::TaskStateOther {
         let state = store.get();
         match state.tasks.get(task_id).map(|task| task.as_ref().clone()) {
             Some(TaskState::Other(other)) => other,

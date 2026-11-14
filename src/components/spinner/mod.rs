@@ -1477,7 +1477,7 @@ mod tests {
         for snapshot in snapshots {
             std::sync::Arc::make_mut(&mut initial.tasks).insert(
                 snapshot.id.clone(),
-                std::sync::Arc::new(crate::state::app_state_store::TaskState::InProcessTeammate(
+                std::sync::Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
                     snapshot,
                 )),
             );

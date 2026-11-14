@@ -15853,7 +15853,7 @@ mod tests {
             };
             Arc::make_mut(&mut state.tasks).insert(
                 task.id.clone(),
-                Arc::new(crate::state::app_state_store::TaskState::InProcessTeammate(
+                Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
                     task,
                 )),
             );

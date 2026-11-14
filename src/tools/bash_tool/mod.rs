@@ -2355,13 +2355,13 @@ mod tests {
             .expect("timeout returns a background task ID");
         assert!(matches!(
             store.get().tasks.get(&task_id).map(|task| task.as_ref()),
-            Some(crate::state::app_state_store::TaskState::LocalShell(task)) if task.is_backgrounded
+            Some(crate::tasks::types::TaskState::LocalShell(task)) if task.is_backgrounded
         ));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline
             && store.get().tasks.get(&task_id).is_some_and(|task| {
-                matches!(task.as_ref(), crate::state::app_state_store::TaskState::LocalShell(task) if task.status == "running")
+                matches!(task.as_ref(), crate::tasks::types::TaskState::LocalShell(task) if task.status == "running")
             })
         {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2413,7 +2413,7 @@ mod tests {
         let task_id = output.background_task_id.expect("background task ID");
         assert!(matches!(
             store.get().tasks.get(&task_id).map(|task| task.as_ref()),
-            Some(crate::state::app_state_store::TaskState::LocalShell(task))
+            Some(crate::tasks::types::TaskState::LocalShell(task))
                 if task.status == "running" && task.is_backgrounded
         ));
 
@@ -2427,7 +2427,7 @@ mod tests {
         assert_eq!(stopped.command.as_deref(), Some("sleep 30"));
         assert!(matches!(
             store.get().tasks.get(&task_id).map(|task| task.as_ref()),
-            Some(crate::state::app_state_store::TaskState::LocalShell(task))
+            Some(crate::tasks::types::TaskState::LocalShell(task))
                 if task.status == "killed" && task.notified
         ));
         assert!(crate::utils::task::disk_output::get_task_output_path(&task_id).exists());
@@ -2472,7 +2472,7 @@ mod tests {
         let task_id = output.background_task_id.expect("background task ID");
         assert!(matches!(
             context.app_store.store.get().tasks.get(&task_id).map(|task| task.as_ref()),
-            Some(crate::state::app_state_store::TaskState::LocalShell(task))
+            Some(crate::tasks::types::TaskState::LocalShell(task))
                 if task.status == "running" && task.is_backgrounded
         ));
 

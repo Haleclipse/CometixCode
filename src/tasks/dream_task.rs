@@ -20,7 +20,7 @@
 //!   the lock mtime on kill via services/autoDream/consolidationLock.ts:91;
 //!   `prior_mtime` is carried for that wiring but no lock file exists yet.
 
-use crate::state::app_state_store::TaskState;
+use crate::tasks::types::TaskState;
 use crate::state::store::AppStore;
 use crate::task::{TaskType, generate_task_id};
 use crate::tool::AbortController;

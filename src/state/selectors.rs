@@ -2,7 +2,8 @@
 //!
 //! Pure derived views over [`AppState`]. Keep side-effect free.
 
-use super::app_state_store::{AppState, TaskState, TaskStateOther};
+use super::app_state_store::AppState;
+use crate::tasks::types::{TaskState, TaskStateOther};
 use crate::components::spinner::teammate_tree::TeammateTaskSnapshot;
 
 /// Maps to: CC `getViewedTeammateTask`.
@@ -43,7 +44,8 @@ pub fn get_active_agent_for_input(app_state: &AppState) -> ActiveAgentForInput<'
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::app_state_store::{AppState, TaskState, TaskStateOther};
+    use crate::state::app_state_store::AppState;
+    use crate::tasks::types::{TaskState, TaskStateOther};
 
     fn teammate(id: &str, name: &str) -> TeammateTaskSnapshot {
         TeammateTaskSnapshot {

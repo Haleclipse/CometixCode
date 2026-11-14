@@ -5,7 +5,7 @@
 pub mod guards;
 pub mod kill_shell_tasks;
 
-use crate::state::app_state_store::{TaskState, TaskStateOther};
+use crate::tasks::types::{TaskState, TaskStateOther};
 use crate::state::store::{AppStore, UpdateDecision};
 use crate::utils::shell_command::{ExecResult, ShellCommand};
 use guards::{LocalShellTaskResult, LocalShellTaskState};

@@ -11,7 +11,8 @@
 //! `log_event` in this tree yet; the call sites are marked below so they can be
 //! filled in one pass when analytics lands.
 
-use crate::state::app_state_store::{TaskState, TaskStateOther, ViewSelectionMode};
+use crate::state::app_state_store::ViewSelectionMode;
+use crate::tasks::types::{TaskState, TaskStateOther};
 use crate::state::store::{AppStore, UpdateDecision};
 use crate::tasks::in_process_teammate_task::is_terminal_task_status;
 use crate::utils::task::framework::{PANEL_GRACE_MS, now_ms};

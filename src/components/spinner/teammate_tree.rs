@@ -84,7 +84,7 @@ pub struct TeammateMessageSnapshot {
 }
 
 /// Spinner/UI snapshot of an in-process teammate task.
-/// Stored in `AppState.tasks` as [`crate::state::app_state_store::TaskState::InProcessTeammate`].
+/// Stored in `AppState.tasks` as [`crate::tasks::types::TaskState::InProcessTeammate`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TeammateTaskSnapshot {
     pub id: String,
@@ -156,7 +156,7 @@ pub fn running_teammate_spinner_tasks_from_snapshots(
 pub fn running_teammate_spinner_tasks_from_app_tasks(
     tasks: &std::collections::BTreeMap<
         String,
-        std::sync::Arc<crate::state::app_state_store::TaskState>,
+        std::sync::Arc<crate::tasks::types::TaskState>,
     >,
 ) -> Vec<TeammateSpinnerTask> {
     let snapshots = tasks

@@ -2,7 +2,7 @@
 //!
 //! Maps to: CC `tasks/LocalShellTask/killShellTasks.ts:1-77`.
 
-use crate::state::app_state_store::TaskState;
+use crate::tasks::types::TaskState;
 use crate::state::store::{AppStore, UpdateDecision};
 
 /// Maps to CC `killTask(taskId, setAppState)`.

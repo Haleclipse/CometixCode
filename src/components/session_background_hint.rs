@@ -413,7 +413,7 @@ mod tests {
             let task = Arc::make_mut(&mut state.tasks)
                 .get_mut(&current_id)
                 .unwrap();
-            if let crate::state::app_state_store::TaskState::Other(agent) = Arc::make_mut(task) {
+            if let crate::tasks::types::TaskState::Other(agent) = Arc::make_mut(task) {
                 agent.is_backgrounded = None;
             }
         });

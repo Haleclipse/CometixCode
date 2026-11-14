@@ -144,25 +144,25 @@ fn task_output_snapshot(
     }
     let state = app_store?.get();
     let (task_id, task_type, status, description) = match state.tasks.get(task_id)?.as_ref() {
-        crate::state::app_state_store::TaskState::InProcessTeammate(task) => (
+        crate::tasks::types::TaskState::InProcessTeammate(task) => (
             task.id.clone(),
             task.task_type.clone(),
             task.status.clone(),
             task.agent_name.clone(),
         ),
-        crate::state::app_state_store::TaskState::LocalShell(task) => (
+        crate::tasks::types::TaskState::LocalShell(task) => (
             task.id.clone(),
             task.task_type.clone(),
             task.status.clone(),
             task.description.clone(),
         ),
-        crate::state::app_state_store::TaskState::Dream(task) => (
+        crate::tasks::types::TaskState::Dream(task) => (
             task.id.clone(),
             task.task_type.clone(),
             task.status.clone(),
             task.description.clone(),
         ),
-        crate::state::app_state_store::TaskState::Other(task) => (
+        crate::tasks::types::TaskState::Other(task) => (
             task.id.clone(),
             task.task_type.clone(),
             task.status.clone(),

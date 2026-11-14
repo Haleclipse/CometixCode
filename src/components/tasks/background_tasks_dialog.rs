@@ -38,7 +38,7 @@ fn task_status_from_runtime(value: &str) -> TaskStatus {
 pub(crate) fn background_task_items(
     tasks: &std::collections::BTreeMap<
         String,
-        std::sync::Arc<crate::state::app_state_store::TaskState>,
+        std::sync::Arc<crate::tasks::types::TaskState>,
     >,
 ) -> Vec<BackgroundTasksDialogItem> {
     // CC BackgroundTaskStatus.tsx:49-57 and BackgroundTasksDialog.tsx:225-228
@@ -1309,8 +1309,8 @@ mod tests {
         }
         crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
-    fn live_shell(id: &str) -> crate::state::app_state_store::TaskState {
-        crate::state::app_state_store::TaskState::LocalShell(
+    fn live_shell(id: &str) -> crate::tasks::types::TaskState {
+        crate::tasks::types::TaskState::LocalShell(
             crate::tasks::local_shell_task::guards::LocalShellTaskState {
                 id: id.into(),
                 task_type: "local_bash".into(),
@@ -1382,7 +1382,7 @@ mod tests {
                 .unwrap();
                 wait_probe_frame(&mut frames, "1 active shell").await;
                 let killed = store.get().tasks.values().filter(|task| {
-                    matches!(task.as_ref(), crate::state::app_state_store::TaskState::LocalShell(shell) if shell.status == "killed")
+                    matches!(task.as_ref(), crate::tasks::types::TaskState::LocalShell(shell) if shell.status == "killed")
                 }).count();
                 assert_eq!(killed, 1, "stop must reach the live task actor");
                 tx.try_send(TerminalEvent::Key(KeyEvent::new(
@@ -1398,7 +1398,7 @@ mod tests {
                 .unwrap();
                 wait_probe_frame(&mut frames, "No tasks currently running").await;
                 assert!(store.get().tasks.values().all(|task| {
-                    matches!(task.as_ref(), crate::state::app_state_store::TaskState::LocalShell(shell) if shell.status == "killed")
+                    matches!(task.as_ref(), crate::tasks::types::TaskState::LocalShell(shell) if shell.status == "killed")
                 }));
                 tx.try_send(TerminalEvent::Key(KeyEvent::new(
                     KeyEventKind::Press,

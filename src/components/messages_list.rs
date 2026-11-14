@@ -2790,8 +2790,8 @@ mod tests {
         store.replace_with(|state| {
             Arc::make_mut(&mut state.tasks).insert(
                 "agent-1".to_string(),
-                Arc::new(crate::state::app_state_store::TaskState::Other(
-                    crate::state::app_state_store::TaskStateOther {
+                Arc::new(crate::tasks::types::TaskState::Other(
+                    crate::tasks::types::TaskStateOther {
                         id: "agent-1".to_string(),
                         task_type: "local_agent".to_string(),
                         status: "running".to_string(),

@@ -218,86 +218,9 @@ pub enum SpeculationState {
 // `utils/todo/types.ts` rather than declaring it. Imported, not re-exported —
 // CC re-exports nothing here, so consumers name the owner.
 use crate::utils::todo::types::TodoItem;
-
-/// Read-only stub for non-teammate task types until registries dissolve into a
-/// unified `TaskState` (CC `tasks/types.ts`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskStateOther {
-    pub id: String,
-    /// `"local_bash"` | `"local_agent"` | …
-    pub task_type: String,
-    pub status: String,
-    pub description: String,
-    /// Maps to: CC `TaskStateBase.isBackgrounded`.
-    /// - `None` — field absent → never kill on `/clear` (CC `'isBackgrounded' in task`)
-    /// - `Some(false)` — foreground → kill+remove on `/clear`
-    /// - `Some(true)` — background → preserve
-    pub is_backgrounded: Option<bool>,
-    /// Maps to: CC `TaskStateBase.notified` — set once the model has consumed
-    /// the terminal result; eviction guard (`utils/task/framework.ts:133`).
-    /// P4 (2026-08-02): added for `evict_terminal_task` guard parity.
-    pub notified: bool,
-    /// Maps to: CC `LocalAgentTaskState.retain` — `None` = field absent, so
-    /// CC's `'retain' in task` narrowing (utils/task/framework.ts:138) is
-    /// false and the panel grace window does not apply.
-    /// P4 (2026-08-02): added for `evict_terminal_task` guard parity.
-    /// Producer: the local_agent registry mirror
-    /// (`tasks/local_agent_task.rs::mirror_task_to_app_state`) always writes
-    /// `Some(_)` — CC `LocalAgentTask.tsx:191` declares `retain: boolean` as
-    /// a required field (created `retain: false`), so a mirrored local_agent
-    /// task always has the field present.
-    pub retain: Option<bool>,
-    /// Maps to: CC `LocalAgentTaskState.evictAfter` (epoch ms) — panel grace
-    /// deadline; `None` = unset (CC `task.evictAfter ?? Infinity`,
-    /// utils/task/framework.ts:138).
-    /// P4 (2026-08-02): added for `evict_terminal_task` guard parity.
-    /// Producer: the local_agent registry mirror projects the registry's
-    /// terminal-transition deadline (CC `LocalAgentTask.tsx:379/:526/:556`).
-    pub evict_after: Option<u64>,
-    /// Maps to: CC `LocalAgentTaskState.progress` (`LocalAgentTask.tsx:178`)
-    /// — two-field projection (`progress.toolUseCount`); SEAM: the full
-    /// progress object (activities, summary) lands with a future
-    /// `TaskState::LocalAgent` variant.
-    pub progress_tool_uses: Option<usize>,
-    /// Maps to: CC `LocalAgentTaskState.progress` (`LocalAgentTask.tsx:178`)
-    /// — two-field projection (`progress.tokenCount`); same SEAM as
-    /// [`Self::progress_tool_uses`].
-    pub progress_tokens: Option<u64>,
-}
-
-/// Maps to: CC `AppState.tasks[taskId]` — unified task map.
-/// In-process teammate entries carry the spinner/UI snapshot subset until the
-/// full `InProcessTeammateTaskState` (with abort controllers / messages) lives
-/// here.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TaskState {
-    InProcessTeammate(crate::components::spinner::teammate_tree::TeammateTaskSnapshot),
-    /// Maps to CC `tasks/LocalShellTask/guards.ts::LocalShellTaskState`.
-    LocalShell(crate::tasks::local_shell_task::guards::LocalShellTaskState),
-    /// Maps to CC `tasks/DreamTask/DreamTask.ts::DreamTaskState`.
-    Dream(crate::tasks::dream_task::DreamTaskState),
-    Other(TaskStateOther),
-}
-
-impl TaskState {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::InProcessTeammate(task) => task.id.as_str(),
-            Self::LocalShell(task) => task.id.as_str(),
-            Self::Dream(task) => task.id.as_str(),
-            Self::Other(task) => task.id.as_str(),
-        }
-    }
-
-    pub fn as_in_process_teammate(
-        &self,
-    ) -> Option<&crate::components::spinner::teammate_tree::TeammateTaskSnapshot> {
-        match self {
-            Self::InProcessTeammate(task) => Some(task),
-            Self::LocalShell(_) | Self::Dream(_) | Self::Other(_) => None,
-        }
-    }
-}
+// `TaskState` is owned by `tasks/types.rs`, as `AppStateStore.ts:17` imports
+// it from `tasks/types.ts`; imported here, not re-exported.
+use crate::tasks::types::TaskState;
 
 /// Maps to CC `AppState.mcp` (`AppStateStore.ts:173-183`), which declares the
 /// bag inline in the `AppState` type rather than naming it — hence a struct

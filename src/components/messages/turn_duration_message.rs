@@ -12,7 +12,7 @@ use iocraft::prelude::*;
 /// by `isBackgroundTask` and fed to `getPillLabel`; the projection enum stands
 /// in for CC's `BackgroundTaskState` union (`tasks/pill_label.rs`).
 fn pill_tasks_from_app_state(state: &crate::state::app_state_store::AppState) -> Vec<PillTask> {
-    use crate::state::app_state_store::TaskState;
+    use crate::tasks::types::TaskState;
     state
         .tasks
         .values()
@@ -264,9 +264,9 @@ mod tests {
         task_type: &str,
         status: &str,
         is_backgrounded: Option<bool>,
-    ) -> crate::state::app_state_store::TaskState {
-        crate::state::app_state_store::TaskState::Other(
-            crate::state::app_state_store::TaskStateOther {
+    ) -> crate::tasks::types::TaskState {
+        crate::tasks::types::TaskState::Other(
+            crate::tasks::types::TaskStateOther {
                 id: id.to_string(),
                 task_type: task_type.to_string(),
                 status: status.to_string(),

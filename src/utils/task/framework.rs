@@ -11,7 +11,7 @@
 //! `register_task` mirror, which carries CC's `updateTaskState` call surface.
 //! `update_task_on_bound_store` remains caller-less (future wiring).
 
-use crate::state::app_state_store::TaskState;
+use crate::tasks::types::TaskState;
 use crate::state::store::{AppStore, UpdateDecision};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -223,7 +223,8 @@ pub fn remove_task_on_bound_store(task_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::app_state_store::{AppState, TaskStateOther};
+    use crate::state::app_state_store::AppState;
+    use crate::tasks::types::TaskStateOther;
 
     fn other_task(id: &str, status: &str, notified: bool) -> TaskState {
         TaskState::Other(TaskStateOther {

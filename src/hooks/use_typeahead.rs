@@ -1270,7 +1270,7 @@ fn direct_agent_suggestions(
     cursor_offset: usize,
     team_context: Option<&crate::hooks::use_inbox_poller::InboxPollerTeamContext>,
     active_tasks: Option<
-        &std::collections::BTreeMap<String, Arc<crate::state::app_state_store::TaskState>>,
+        &std::collections::BTreeMap<String, Arc<crate::tasks::types::TaskState>>,
     >,
 ) -> Vec<SuggestionItem> {
     if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {

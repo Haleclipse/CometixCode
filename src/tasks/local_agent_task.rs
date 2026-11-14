@@ -259,8 +259,8 @@ fn mirror_task_to_app_state(task_id: &str) {
         return;
     };
     crate::utils::task::framework::register_task(
-        crate::state::app_state_store::TaskState::Other(
-            crate::state::app_state_store::TaskStateOther {
+        crate::tasks::types::TaskState::Other(
+            crate::tasks::types::TaskStateOther {
                 id: task.task_id.clone(),
                 task_type: task.task_type.clone(),
                 status: task.status,
@@ -1536,10 +1536,10 @@ mod tests {
     fn app_state_other(
         store: &crate::state::store::AppStore,
         task_id: &str,
-    ) -> crate::state::app_state_store::TaskStateOther {
+    ) -> crate::tasks::types::TaskStateOther {
         let state = store.get();
         match state.tasks.get(task_id).map(|task| task.as_ref().clone()) {
-            Some(crate::state::app_state_store::TaskState::Other(other)) => other,
+            Some(crate::tasks::types::TaskState::Other(other)) => other,
             other => panic!("expected an Other mirror entry for {task_id}, got {other:?}"),
         }
     }

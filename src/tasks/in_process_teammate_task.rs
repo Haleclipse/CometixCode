@@ -208,7 +208,7 @@ fn mirror_teammate_task_to_app_state(task_id: &str) {
     };
     let snapshot = teammate_task_snapshot_from(&task);
     crate::utils::task::framework::register_task_on_bound_store(
-        crate::state::app_state_store::TaskState::InProcessTeammate(snapshot),
+        crate::tasks::types::TaskState::InProcessTeammate(snapshot),
     );
     if is_terminal_task_status(&task.status) {
         // Maps to: CC `utils/swarm/inProcessRunner.ts:1422-1453 / :1476-1506`
@@ -293,7 +293,7 @@ pub fn register_in_process_teammate_task(
         .insert(state.task_id.clone(), Arc::new(Mutex::new(state.clone())));
     // Maps to: CC `registerTask(taskState, setAppState)`.
     crate::utils::task::framework::register_task_on_bound_store(
-        crate::state::app_state_store::TaskState::InProcessTeammate(teammate_task_snapshot_from(
+        crate::tasks::types::TaskState::InProcessTeammate(teammate_task_snapshot_from(
             &state,
         )),
     );
@@ -727,7 +727,7 @@ pub fn complete_in_process_teammate_tasks_for_agent(agent_id: &str) -> usize {
         // CC :759 `updatedTasks[tid] = {...task, status, endTime}` — fresh
         // per-task reference installed into a fresh tasks map.
         crate::utils::task::framework::register_task_on_bound_store(
-            crate::state::app_state_store::TaskState::InProcessTeammate(snapshot),
+            crate::tasks::types::TaskState::InProcessTeammate(snapshot),
         );
         completed += 1;
     }
