@@ -48,7 +48,8 @@ use crate::utils::settings::SettingSource;
 use crate::utils::settings::get_settings_for_source;
 use crate::utils::status_notice_definitions::{MemoryFileInfo, StatusNoticeContext};
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 use crate::components::claude_in_chrome_onboarding::ClaudeInChromeOnboarding;
 use crate::components::mcp_server_approval_dialog::{
@@ -233,17 +234,19 @@ struct SetupScreensHostProps<'a> {
 ///
 /// The returned element completes through `on_done`, which is the retained-mode
 /// equivalent of resolving CC's awaited setup promise.
-/// Maps to: CC `interactiveHelpers.tsx` `exitWithError(root, message)`.
+/// Maps to: CC `interactiveHelpers.tsx` `exitWithError(root, message)` →
+/// `exitWithMessage` (`:82-115`): render the message, unmount, then
+/// `process.exit(1)` — the `'exit'` listeners, no cleanup registry.
 ///
 /// iocraft paints the current frame before honoring `SystemContext::exit()`;
-/// `main::run` then performs the registered persistence cleanup and exits with
-/// this code, matching Ink render → unmount → process exit ordering.
+/// the exit after the render loop then ends the process with code 1.
 pub fn exit_with_error(
     system_context: &mut SystemContext,
-    exit_code: &AtomicI32,
     message: impl Into<String>,
 ) -> AnyElement<'static> {
-    exit_code.store(1, Ordering::SeqCst);
+    crate::utils::graceful_shutdown::set_render_exit(
+        crate::utils::graceful_shutdown::RenderExit::ProcessExit(1),
+    );
     system_context.exit();
     element! {
         ExitMessage(message: message.into())

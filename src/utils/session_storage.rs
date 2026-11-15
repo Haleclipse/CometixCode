@@ -201,11 +201,12 @@ impl Project {
 
 /// Maps to: CC `getProject()` (`sessionStorage.ts:443-467`): the first call
 /// creates the Project and registers its exit cleanup, once. Exits run the
-/// registry (`cleanup_registry::exit_process`, the process entry's final
-/// `run_cleanup_functions_sync`, and `graceful_shutdown` for SIGTERM, SIGHUP
-/// and print's SIGINT), so neither the REPL nor print flushes on its own way
-/// out. As in CC, an interactive session's SIGINT exits without it
-/// (`main.tsx:887-895`).
+/// registry (`cleanup_registry::exit_process`, and `graceful_shutdown` for
+/// SIGTERM, SIGHUP, print's SIGINT and the end of the interactive UI), so
+/// neither the REPL nor print flushes on its own way out. As in CC, an
+/// interactive session's SIGINT and the UI's `process.exit` paths (the resume
+/// picker, `exitWithError`) exit without it (`main.tsx:887-895`,
+/// `graceful_shutdown::RenderExit::ProcessExit`).
 static PROJECT: LazyLock<Project> = LazyLock::new(|| {
     let project = Project::new();
     crate::utils::cleanup_registry::register_cleanup(|| async {

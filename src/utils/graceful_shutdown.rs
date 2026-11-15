@@ -1,9 +1,11 @@
-//! Shutdown on SIGTERM, SIGHUP and SIGINT.
+//! Shutdown on SIGTERM, SIGHUP and SIGINT, and after the interactive UI.
 //!
 //! Maps to: CC `utils/gracefulShutdown.ts`: the terminal-mode resets
 //! (`cleanupTerminalModes`, :59-136), the resume hint (`printResumeHint`,
 //! :144-184), `forceExit` (:193-232), the signal half of
-//! `setupGracefulShutdown` (:237-297) and `gracefulShutdown` (:391-523).
+//! `setupGracefulShutdown` (:237-297) and `gracefulShutdown` (:391-523), which
+//! the signals and the end of the interactive UI ([`exit_after_render_loop`])
+//! reach.
 //!
 //! Every Rust exit point defers to a shutdown in progress
 //! ([`wait_if_shutting_down`]), as CC's do: they all reach `gracefulShutdown`,
@@ -20,8 +22,9 @@
 //!   `logForDiagnosticsNoPII`, the startup profile report, the
 //!   `tengu_cache_eviction_hint` event (no `lastMainRequestId` here) and the
 //!   analytics flush (analytics is out of scope);
-//! - `gracefulShutdownSync` and the callers that are not signal handlers
-//!   (`/exit`, print's error exits, …): they still leave through
+//! - `gracefulShutdownSync` and the remaining callers that are neither signal
+//!   handlers nor the interactive UI's exit (print's error exits, the trust
+//!   dialog's decline, …): they still leave through
 //!   `cleanup_registry::exit_process`, which runs the cleanup registry and
 //!   the `'exit'` listeners without the rest of this sequence;
 //! - the Ink instance steps of `cleanupTerminalModes` other than its render
@@ -224,6 +227,63 @@ pub fn setup_graceful_shutdown() {
     });
 }
 
+/// How the process ends once the interactive UI has exited.
+///
+/// CC ends it where the UI exits. The REPL's `handleExit` — `/exit`, `/quit`,
+/// the prompt's double Ctrl+C / Ctrl+D, `ExitFlow` — calls
+/// `gracefulShutdown(0, 'prompt_input_exit')` with Ink still mounted
+/// (`commands/exit/exit.tsx:41-42`), Ink being detached first by
+/// `cleanupTerminalModes`; the resume picker and `exitWithMessage` call
+/// `process.exit(code)` (`ResumeConversation.tsx:213-216`, `:431-432`,
+/// `:452-453`, `interactiveHelpers.tsx:111-114`); any other unmount reaches
+/// `renderAndRun`'s `gracefulShutdown(0)` (`interactiveHelpers.tsx:143-144`).
+/// An iocraft render loop cannot be detached from outside, so the exit ends
+/// the loop first and leaves this for [`exit_after_render_loop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderExit {
+    /// CC `gracefulShutdown(0, reason)`.
+    GracefulShutdown(&'static str),
+    /// CC `process.exit(code)`: the `'exit'` listeners, then the exit.
+    ProcessExit(i32),
+}
+
+static RENDER_EXIT: std::sync::Mutex<Option<RenderExit>> = std::sync::Mutex::new(None);
+
+/// Records how the process ends once the render loop is over.
+pub fn set_render_exit(exit: RenderExit) {
+    *RENDER_EXIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(exit);
+}
+
+/// The recorded exit, or `renderAndRun`'s `gracefulShutdown(0)` with the
+/// default reason `'other'`.
+pub fn take_render_exit() -> RenderExit {
+    RENDER_EXIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .unwrap_or(RenderExit::GracefulShutdown("other"))
+}
+
+/// Maps to: what follows CC's interactive UI — `renderAndRun`'s
+/// `await gracefulShutdown(0)` after the unmount (`interactiveHelpers.tsx:
+/// 143-144`), or the shutdown or exit the UI's own exit asked for (see
+/// [`RenderExit`]). A shutdown already under way (a signal's) decides a
+/// graceful exit instead, as `gracefulShutdown` returns while one runs
+/// (`gracefulShutdown.ts:401-404`); `process.exit` does not wait for it.
+pub fn exit_after_render_loop() -> ! {
+    match take_render_exit() {
+        RenderExit::ProcessExit(code) => force_exit(code),
+        RenderExit::GracefulShutdown(reason) => {
+            graceful_shutdown(0, reason);
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+}
+
 static SHUTDOWN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 /// Maps to: CC `isShuttingDown()` (`gracefulShutdown.ts:366-368`).
@@ -232,12 +292,13 @@ pub fn is_shutting_down() -> bool {
 }
 
 /// Maps to: CC `void gracefulShutdown(exitCode, reason)` (`gracefulShutdown.ts:
-/// 391-523`), the way every signal listener calls it: the shutdown is marked
+/// 391-523`), the way the signal listeners call it: the shutdown is marked
 /// in progress before this returns (CC sets `shutdownInProgress` ahead of its
 /// first `await`), and the rest runs on its own thread, so the caller — a
 /// signal listener — returns and later signals are still handled (an
 /// interactive SIGINT during a SIGTERM shutdown still exits at once,
-/// `main.tsx:887-895`). Does nothing when a shutdown is already in progress.
+/// `main.tsx:887-895`); [`exit_after_render_loop`] parks after calling it.
+/// Does nothing when a shutdown is already in progress.
 pub fn graceful_shutdown(exit_code: i32, reason: &str) {
     if SHUTDOWN_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         return;
@@ -305,9 +366,10 @@ fn shutdown(exit_code: i32, reason: &str) -> ! {
     }
 
     // SessionEnd hooks, one budget for each hook's default timeout and for
-    // the whole run. A signal shutdown passes no `getAppState`, so only the
-    // settings and registered hooks run (`executeHooksOutsideREPL`).
-    // Exceptions, the timeout included, are ignored.
+    // the whole run. No caller of CC's `gracefulShutdown` passes
+    // `getAppState` (signals, `/exit`, `renderAndRun`), so only the settings
+    // and registered hooks run (`executeHooksOutsideREPL`). Exceptions, the
+    // timeout included, are ignored.
     let hooks = crate::services::hooks::load_hooks_config().config;
     let reason = reason.to_string();
     crate::services::hooks::block_on_hook_future(async move {
@@ -430,17 +492,151 @@ mod tests {
         );
     }
 
+    /// `renderAndRun`'s `gracefulShutdown(0)` with the default `'other'`
+    /// unless the UI's exit asked otherwise, once.
+    #[test]
+    fn the_render_exit_defaults_to_a_graceful_other_and_is_taken_once() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = super::take_render_exit();
+        assert_eq!(
+            super::take_render_exit(),
+            super::RenderExit::GracefulShutdown("other")
+        );
+        super::set_render_exit(super::RenderExit::ProcessExit(1));
+        assert_eq!(super::take_render_exit(), super::RenderExit::ProcessExit(1));
+        assert_eq!(
+            super::take_render_exit(),
+            super::RenderExit::GracefulShutdown("other")
+        );
+    }
+
+    const RENDER_EXIT_CHILD: &str = "COMETIX_RENDER_EXIT_CHILD";
+
+    /// Runs `test` alone in a child process with the session of
+    /// [`prepare_child_session`] under a fresh root, and returns its output,
+    /// its transcript and the SessionEnd hook inputs it recorded.
+    fn render_exit_child_output(test: &str) -> (std::process::Output, String, String) {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root =
+            std::env::temp_dir().join(format!("cometix-render-exit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut child = ChildGuard(Some(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(RENDER_EXIT_CHILD, &root)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        let output = child.0.take().unwrap().wait_with_output().unwrap();
+        let transcript = std::fs::read_to_string(root.join("session.jsonl")).unwrap_or_default();
+        let hook_inputs =
+            std::fs::read_to_string(root.join("session-end.jsonl")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&root);
+        (output, transcript, hook_inputs)
+    }
+
+    /// The REPL's `handleExit` → `gracefulShutdown(0, 'prompt_input_exit')`
+    /// (`exit.tsx:41-42`), reached after the render loop: the cleanup
+    /// registry runs (the queued message is drained, the metadata re-appended
+    /// after it), the SessionEnd hooks get the reason, and the code is 0.
+    #[test]
+    fn a_graceful_render_exit_runs_the_cleanup_and_session_end_with_its_reason() {
+        if let Some(root) = crate::utils::process_env::var(RENDER_EXIT_CHILD) {
+            prepare_child_session(std::path::Path::new(&root));
+            super::set_render_exit(super::RenderExit::GracefulShutdown("prompt_input_exit"));
+            super::exit_after_render_loop();
+        }
+        let (output, transcript, hook_inputs) = render_exit_child_output(
+            "utils::graceful_shutdown::tests::a_graceful_render_exit_runs_the_cleanup_and_session_end_with_its_reason",
+        );
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rows = transcript
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let message = rows
+            .iter()
+            .position(|row| row["uuid"] == "queued-before-the-signal")
+            .unwrap_or_else(|| panic!("the queued message is drained: {transcript}"));
+        assert!(
+            rows.iter()
+                .rposition(|row| row["type"] == "custom-title")
+                .is_some_and(|title| title > message),
+            "{transcript}"
+        );
+        let hook_input: serde_json::Value =
+            serde_json::from_str(hook_inputs.lines().next().unwrap_or("null")).unwrap();
+        assert_eq!(
+            (&hook_input["hook_event_name"], &hook_input["reason"]),
+            (
+                &serde_json::json!("SessionEnd"),
+                &serde_json::json!("prompt_input_exit")
+            )
+        );
+    }
+
+    /// The resume picker's and `exitWithMessage`'s `process.exit(code)`: the
+    /// code, and no shutdown — no SessionEnd hooks.
+    #[test]
+    fn a_process_exit_render_exit_ends_with_its_code_and_no_shutdown() {
+        if let Some(root) = crate::utils::process_env::var(RENDER_EXIT_CHILD) {
+            prepare_child_session(std::path::Path::new(&root));
+            super::set_render_exit(super::RenderExit::ProcessExit(1));
+            super::exit_after_render_loop();
+        }
+        let (output, _, hook_inputs) = render_exit_child_output(
+            "utils::graceful_shutdown::tests::a_process_exit_render_exit_ends_with_its_code_and_no_shutdown",
+        );
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(hook_inputs, "");
+    }
+
     /// The child: a recorded message, a SessionEnd hook that records its
     /// input, the signal handlers; once the signal's shutdown is under way,
     /// an exit of its own.
     fn child_until_signalled(root: &std::path::Path) -> ! {
-        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        prepare_child_session(root);
+        super::setup_graceful_shutdown();
+        println!("{READY}");
+        while !super::is_shutting_down() {
+            std::thread::yield_now();
+        }
+        crate::utils::cleanup_registry::exit_process(7)
+    }
+
+    /// A session under `root` with one queued message and a custom title, a
+    /// SessionEnd hook that appends its input to `root/session-end.jsonl`,
+    /// and trust accepted. Process-wide: only for a child process.
+    fn prepare_child_session(root: &std::path::Path) {
+        // The guards stay in force until the child exits.
+        std::mem::forget(EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"));
+        std::mem::forget(EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY"));
         // `CLAUDE_CODE_SIMPLE` turns hooks off; a loaded host must not cut
         // the hook short either.
-        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
-        let _budget = EnvVarGuard::set("CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS", "30000");
-        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        std::mem::forget(EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"));
+        std::mem::forget(EnvVarGuard::set(
+            "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS",
+            "30000",
+        ));
+        std::mem::forget(crate::services::hooks::test_support::SessionTrustGuard::accepted());
         crate::bootstrap::state::set_session_persistence_disabled(false);
         crate::bootstrap::state::switch_session("session".to_string(), Some(root.to_path_buf()));
         crate::utils::session_storage::reset_session_file_pointer();
@@ -474,11 +670,5 @@ mod tests {
             None,
         )
         .unwrap();
-        super::setup_graceful_shutdown();
-        println!("{READY}");
-        while !super::is_shutting_down() {
-            std::thread::yield_now();
-        }
-        crate::utils::cleanup_registry::exit_process(7)
     }
 }

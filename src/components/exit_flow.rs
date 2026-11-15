@@ -1,10 +1,9 @@
 //! Maps to: CC `components/ExitFlow.tsx`.
 //!
-//! Safety boundary: official `ExitFlow` calls `gracefulShutdown(0,
-//! 'prompt_input_exit')` after invoking `onDone`. Cometix preserves the
-//! WorktreeExitDialog delegation, goodbye fallback, and callback shape, but it
-//! never exits the process. The App/REPL exit runtime must perform actual
-//! shutdown when that slice is explicitly allowed.
+//! Official `ExitFlow` calls `gracefulShutdown(0, 'prompt_input_exit')` after
+//! invoking `onDone`. Cometix preserves the WorktreeExitDialog delegation,
+//! goodbye fallback, and callback shape; the REPL's exit then ends the render
+//! loop and the shutdown follows it (`graceful_shutdown::exit_after_render_loop`).
 
 use crate::components::worktree_exit_dialog::{WorktreeExitDialog, WorktreeExitStatus};
 use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};

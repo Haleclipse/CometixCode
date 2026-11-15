@@ -5307,9 +5307,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         crate::state::app_state::use_app_state(&mut hooks, |state| state.show_remote_callout);
     // Maps to CC `REPL.tsx` `showDesktopUpsellStartup` local state.
     let mut show_desktop_upsell_startup = hooks.use_state(move || initial_show_desktop_upsell);
-    // Maps to CC `REPL.tsx` `exitFlow` state. The safe Rust path renders
-    // `ExitFlow` and lets the app loop exit, but never calls
-    // `gracefulShutdown` or `process.exit` directly.
+    // Maps to CC `REPL.tsx` `exitFlow` state. The Rust path renders
+    // `ExitFlow` and lets the app loop exit; CC's `gracefulShutdown(0,
+    // 'prompt_input_exit')` runs once the loop is over
+    // (`graceful_shutdown::exit_after_render_loop`).
     let mut exit_flow_active = hooks.use_state(|| false);
     // Maps to: CC REPL.tsx:2011 `isMessageSelectorVisible`. The option list
     // itself is derived inside MessageSelector via use_memo keyed on the
@@ -8827,12 +8828,16 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
     if should_exit.get() {
         // Maps to: CC REPL.tsx:4860-4886 handleExit -> commands/exit/exit.tsx:42
-        // and ExitFlow.tsx:23-25 -> gracefulShutdown(0, 'prompt_input_exit').
-        // Explicit normal exit overrides process.exitCode left by commands.
-        // Other render-loop exits retain the existing Main status carrier.
+        // and ExitFlow.tsx:23-25 -> gracefulShutdown(0, 'prompt_input_exit'),
+        // which sets process.exitCode to 0 over what commands left
+        // (gracefulShutdown.ts:429); the shutdown itself runs once the render
+        // loop is over (graceful_shutdown::exit_after_render_loop).
         if let Some(code) = process_exit_code.as_ref() {
             code.store(0, std::sync::atomic::Ordering::SeqCst);
         }
+        crate::utils::graceful_shutdown::set_render_exit(
+            crate::utils::graceful_shutdown::RenderExit::GracefulShutdown("prompt_input_exit"),
+        );
         hooks.use_context_mut::<SystemContext>().exit();
     }
 
@@ -16908,6 +16913,12 @@ mod tests {
                 "safe callback metadata should not leak into UI:\n{text}"
             );
         }
+        // CC `/exit` → `gracefulShutdown(0, 'prompt_input_exit')`
+        // (`commands/exit/exit.tsx:41-42`), run once the render loop is over.
+        assert_eq!(
+            crate::utils::graceful_shutdown::take_render_exit(),
+            crate::utils::graceful_shutdown::RenderExit::GracefulShutdown("prompt_input_exit")
+        );
     }
 
     #[test]
@@ -17364,7 +17375,26 @@ mod tests {
                 0,
                 "explicit source gracefulShutdown(0) overrides default process status"
             );
+            // The prompt's double Ctrl-D reaches `handleExit` too
+            // (`useTextInput.ts:155-167` → `onExit`), hence its reason.
+            assert_eq!(
+                crate::utils::graceful_shutdown::take_render_exit(),
+                crate::utils::graceful_shutdown::RenderExit::GracefulShutdown("prompt_input_exit")
+            );
         });
+    }
+
+    /// An exit that does not go through `handleExit` leaves `renderAndRun`'s
+    /// `gracefulShutdown(0)` with the default `'other'`.
+    #[test]
+    fn an_exit_outside_handle_exit_leaves_the_default_render_exit() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _ = crate::utils::graceful_shutdown::take_render_exit();
+        run_repl_script_to_exit(element!(ReplHarness).into_any(), Vec::new());
+        assert_eq!(
+            crate::utils::graceful_shutdown::take_render_exit(),
+            crate::utils::graceful_shutdown::RenderExit::GracefulShutdown("other")
+        );
     }
 
     #[test]

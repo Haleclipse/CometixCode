@@ -47,7 +47,7 @@ use crate::utils::thinking::{ThinkingConfig, should_enable_thinking_by_default};
 use iocraft::prelude::*;
 #[cfg(test)]
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex};
 
 /// Rust-owned launch aggregate for CC `main.tsx`'s `initialState` and the
@@ -1378,13 +1378,9 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         )
                     } else if let Some(error) = resume_error.read().clone() {
                         // Maps to CC `exitWithError(root, message)`: paint the
-                        // fatal message in this frame, then unmount. `run()`
-                        // performs graceful persistence cleanup before exit(1).
-                        exit_with_error(
-                            &mut hooks.use_context_mut::<SystemContext>(),
-                            &props.exit_code,
-                            error,
-                        )
+                        // fatal message in this frame, unmount, then
+                        // `process.exit(1)` after the render loop.
+                        exit_with_error(&mut hooks.use_context_mut::<SystemContext>(), error)
                     } else {
                         if !resume_started.get() {
                             resume_started.set(true);
@@ -1626,7 +1622,7 @@ pub(crate) fn reset_cursor() {
     };
 }
 
-pub fn run(config: crate::cli::CliConfig) {
+pub fn run(config: crate::cli::CliConfig) -> ! {
     let argv = config.argv.clone();
     utils::tls_provider::install_crypto_provider();
 
@@ -2046,18 +2042,15 @@ pub fn run(config: crate::cli::CliConfig) {
         });
         utils::asciicast::dispose_asciicast_recorder();
         if render_result.is_err() {
-            // The panic below ends the process (release builds abort) past the
-            // process entry's exit run, so that run happens here — unless a
-            // shutdown in progress is the one to exit.
+            // The panic below ends the process (release builds abort) before
+            // the exit after the render loop, so the cleanup registry and the
+            // `'exit'` listeners run here — unless a shutdown in progress is
+            // the one to exit.
             utils::graceful_shutdown::wait_if_shutting_down();
             utils::cleanup_registry::run_cleanup_functions_sync();
             utils::process_signals::emit_exit();
         }
         render_result.unwrap();
-        let requested_exit_code = exit_code.load(Ordering::SeqCst);
-        if requested_exit_code != 0 {
-            utils::cleanup_registry::exit_process(requested_exit_code);
-        }
 
         let stats = stats.lock().unwrap();
         eprintln!(
@@ -2088,19 +2081,22 @@ pub fn run(config: crate::cli::CliConfig) {
         });
         utils::asciicast::dispose_asciicast_recorder();
         if render_result.is_err() {
-            // The panic below ends the process (release builds abort) past the
-            // process entry's exit run, so that run happens here — unless a
-            // shutdown in progress is the one to exit.
+            // The panic below ends the process (release builds abort) before
+            // the exit after the render loop, so the cleanup registry and the
+            // `'exit'` listeners run here — unless a shutdown in progress is
+            // the one to exit.
             utils::graceful_shutdown::wait_if_shutting_down();
             utils::cleanup_registry::run_cleanup_functions_sync();
             utils::process_signals::emit_exit();
         }
         render_result.unwrap();
-        let requested_exit_code = exit_code.load(Ordering::SeqCst);
-        if requested_exit_code != 0 {
-            utils::cleanup_registry::exit_process(requested_exit_code);
-        }
     }
+    // Maps to: CC `renderAndRun` (`interactiveHelpers.tsx:143-144`): once the
+    // UI has unmounted, `await gracefulShutdown(0)`, or whichever shutdown or
+    // `process.exit` the UI's exit asked for. `process.exitCode` (the
+    // `exit_code` carrier) does not decide it: `gracefulShutdown(0)` resets it
+    // to 0 (`gracefulShutdown.ts:429`).
+    utils::graceful_shutdown::exit_after_render_loop()
 }
 
 #[cfg(test)]
@@ -2759,36 +2755,21 @@ mod tests {
             )
         };
 
+        // `exitWithError` unmounts: the frames end with the loop.
+        let _ = utils::graceful_shutdown::take_render_exit();
         let frames = futures::executor::block_on(async {
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+            app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(stream::empty()).with_size(120, 20),
-            ));
-            let mut frames = Vec::new();
-            for _ in 0..30 {
-                match crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(150)).await;
-                    None
-                })
-                .await
-                {
-                    Some(canvas) => frames.push(canvas.to_string()),
-                    None if exit_code.load(Ordering::SeqCst) == 1 => break,
-                    None => {}
-                }
-                if exit_code.load(Ordering::SeqCst) == 1
-                    && frames.last().is_some_and(|frame| {
-                        frame.contains("No conversation found with session ID:")
-                    })
-                {
-                    break;
-                }
-            }
-            frames
+            )
+            .map(|canvas| canvas.to_string())
+            .collect::<Vec<_>>()
+            .await
         });
 
+        // CC `exitWithMessage` → `process.exit(1)` (`interactiveHelpers.tsx:111-114`).
         assert_eq!(
-            exit_code.load(Ordering::SeqCst),
-            1,
+            utils::graceful_shutdown::take_render_exit(),
+            utils::graceful_shutdown::RenderExit::ProcessExit(1),
             "frames=\n{}",
             frames.join("\n--- frame ---\n")
         );

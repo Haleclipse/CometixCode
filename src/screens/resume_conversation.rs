@@ -135,6 +135,10 @@ fn NoConversationsMessage(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         || true,
     );
     if pending_exit.get() {
+        // CC `process.exit(1)` (`ResumeConversation.tsx:431-432`).
+        crate::utils::graceful_shutdown::set_render_exit(
+            crate::utils::graceful_shutdown::RenderExit::ProcessExit(1),
+        );
         app.exit();
     }
 
@@ -163,6 +167,10 @@ fn CrossProjectMessage(
     let mut app = hooks.use_app();
     hooks.use_future(async move {
         futures_timer::Delay::new(std::time::Duration::from_millis(100)).await;
+        // CC `process.exit(0)` (`ResumeConversation.tsx:452-453`).
+        crate::utils::graceful_shutdown::set_render_exit(
+            crate::utils::graceful_shutdown::RenderExit::ProcessExit(0),
+        );
         app.exit();
     });
 
@@ -188,8 +196,8 @@ struct ResumeFailedMessageProps {
 /// backported from CC 2.1.280's resume-failure message. 2.1.88 logs the
 /// error, rethrows, and stays on "Resuming conversation…" with no way out.
 ///
-/// Like `CrossProjectMessage`, it exits shortly after rendering. 2.1.280
-/// exits with code 1; iocraft has no process exit-code channel on `App`.
+/// Like `CrossProjectMessage`, it exits shortly after rendering, with 2.1.280's
+/// code 1 (a direct `process.exit`, as for the other picker exits).
 #[component]
 fn ResumeFailedMessage(
     props: &ResumeFailedMessageProps,
@@ -198,6 +206,9 @@ fn ResumeFailedMessage(
     let mut app = hooks.use_app();
     hooks.use_future(async move {
         futures_timer::Delay::new(std::time::Duration::from_millis(100)).await;
+        crate::utils::graceful_shutdown::set_render_exit(
+            crate::utils::graceful_shutdown::RenderExit::ProcessExit(1),
+        );
         app.exit();
     });
 
@@ -496,7 +507,13 @@ pub fn ResumeConversation(
             show_all_projects: show_all_projects.get(),
             is_loading: loading.get() || loading_more.get(),
             reload_generation: load_generation.get(),
-            on_cancel: move |_| app.exit(),
+            // CC `onCancel` → `process.exit(1)` (`ResumeConversation.tsx:213-216`).
+            on_cancel: move |_| {
+                crate::utils::graceful_shutdown::set_render_exit(
+                    crate::utils::graceful_shutdown::RenderExit::ProcessExit(1),
+                );
+                app.exit();
+            },
             on_logs_changed: move |_| {
                 let generation = load_generation.get().wrapping_add(1);
                 load_generation.set(generation);

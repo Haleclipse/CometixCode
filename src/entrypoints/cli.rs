@@ -97,8 +97,9 @@ pub fn try_version_fast_path(args: &[String]) -> Option<i32> {
     None
 }
 
-/// Maps to: CC `entrypoints/cli.tsx` `void main()`.
-pub fn run() {
+/// Maps to: CC `entrypoints/cli.tsx` `void main()`. Every path ends the
+/// process: an early exit, or [`crate::main::run`].
+pub fn run() -> ! {
     apply_cli_bootstrap_env();
 
     let argv: Vec<String> = std::env::args().collect();

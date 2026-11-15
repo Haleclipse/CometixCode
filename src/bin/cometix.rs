@@ -9,10 +9,6 @@ fn main() {
     {
         cometix_code::utils::cleanup_registry::exit_process(code);
     }
-    cometix_code::entrypoints::cli::run();
-    // A shutdown in progress decides the exit; otherwise the registry and the
-    // `'exit'` listeners run before the process ends with 0.
-    cometix_code::utils::graceful_shutdown::wait_if_shutting_down();
-    cometix_code::utils::cleanup_registry::run_cleanup_functions_sync();
-    cometix_code::utils::process_signals::emit_exit();
+    // Ends the process on every path; see `entrypoints::cli::run`.
+    cometix_code::entrypoints::cli::run()
 }

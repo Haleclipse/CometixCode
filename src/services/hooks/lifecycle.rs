@@ -418,7 +418,7 @@ pub async fn execute_session_end_hooks(
     // `:3380`): one slow hook does not use up the budget of the others.
     let input_str = &input_str;
     let base_env = &base_env;
-    futures::future::join_all(matched.iter().map(|hook| async move {
+    let outcomes = futures::future::join_all(matched.iter().map(|hook| async move {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         match &hook.hook {
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
@@ -432,7 +432,7 @@ pub async fn execute_session_end_hooks(
                     Some(uuid::Uuid::new_v4().to_string()),
                 )
                 .await;
-                process_hook_json_output(&json, "callback")
+                (process_hook_json_output(&json, "callback"), None)
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
                 // Every CC caller passes `timeoutMs: getSessionEndHookTimeoutMs()`.
@@ -449,18 +449,54 @@ pub async fn execute_session_end_hooks(
                 )
                 .await;
 
-                let mut result = match parse_hook_output(&exec_result.stdout) {
+                let parsed = parse_hook_output(&exec_result.stdout);
+                let failure = session_end_failure(&command.command, &exec_result, &parsed);
+                let mut result = match parsed {
                     ParsedHookOutput::Json(json) => {
                         process_hook_json_output(&json, &command.command)
                     }
                     _ => HookResult::default(),
                 };
                 attach_hook_execution_metadata(&mut result, &command.command, start, &exec_result);
-                result
+                (result, failure)
             }
         }
     }))
-    .await
+    .await;
+    // Maps to: CC `hooks.ts:4127-4134` — each failed hook, in hook order,
+    // written to stderr.
+    let mut results = Vec::with_capacity(outcomes.len());
+    for (result, failure) in outcomes {
+        if let Some(line) = failure {
+            use std::io::Write as _;
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
+        results.push(result);
+    }
+    results
+}
+
+/// The line CC's `executeSessionEndHooks` writes for a failed command hook
+/// (`hooks.ts:4127-4134`: `!result.succeeded && result.output`), where the
+/// failure and its output are `executeHooksOutsideREPL`'s: a cancelled hook
+/// (`:3300-3307`), the validation error it throws for invalid hook JSON
+/// (`:3316-3320`, caught at `:3359-3374`), or a non-zero exit with its
+/// stderr (`:3335-3352`).
+fn session_end_failure(
+    command: &str,
+    exec_result: &CommandExecResult,
+    parsed: &ParsedHookOutput,
+) -> Option<String> {
+    let output = if exec_result.aborted {
+        "Hook cancelled".to_string()
+    } else if let ParsedHookOutput::ValidationError { error, .. } = parsed {
+        error.clone()
+    } else if exec_result.status != 0 {
+        exec_result.stderr.clone()
+    } else {
+        return None;
+    };
+    (!output.is_empty()).then(|| format!("SessionEnd hook [{command}] failed: {output}\n"))
 }
 
 /// The one loop every lifecycle event below runs through, standing in for both
@@ -2033,6 +2069,53 @@ mod tests {
             ids.len(),
             1,
             "CC's progress messages all carry the batch's one toolUseID (hooks.ts:2110-2111)"
+        );
+    }
+
+    /// CC `executeSessionEndHooks` writes `SessionEnd hook [cmd] failed:
+    /// <output>` for each result with `!succeeded && output`
+    /// (`hooks.ts:4127-4134`), the output being `executeHooksOutsideREPL`'s.
+    #[test]
+    fn session_end_failure_lines_follow_the_outside_repl_results() {
+        let exec = |status: i32, stderr: &str, aborted: bool| CommandExecResult {
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            status,
+            aborted,
+        };
+        assert_eq!(
+            session_end_failure("a", &exec(1, "boom", true), &ParsedHookOutput::Empty).as_deref(),
+            Some("SessionEnd hook [a] failed: Hook cancelled\n")
+        );
+        assert_eq!(
+            session_end_failure(
+                "b",
+                &exec(0, "", false),
+                &ParsedHookOutput::ValidationError {
+                    plain_text: String::new(),
+                    error: "invalid".to_string(),
+                },
+            )
+            .as_deref(),
+            Some("SessionEnd hook [b] failed: invalid\n")
+        );
+        assert_eq!(
+            session_end_failure(
+                "c",
+                &exec(2, "no such file", false),
+                &ParsedHookOutput::Empty
+            )
+            .as_deref(),
+            Some("SessionEnd hook [c] failed: no such file\n")
+        );
+        // Succeeded, or failed with nothing to say: no line.
+        assert_eq!(
+            session_end_failure("d", &exec(0, "warning", false), &ParsedHookOutput::Empty),
+            None
+        );
+        assert_eq!(
+            session_end_failure("e", &exec(1, "", false), &ParsedHookOutput::Empty),
+            None
         );
     }
 }
