@@ -28,7 +28,7 @@ pub fn use_global_keybindings(
             Box::new(move || {
                 store_for_todos.replace_with(|state| {
                     let has_running_teammates = state.tasks.values().any(|task| {
-                        task.as_in_process_teammate()
+                        crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task)
                             .is_some_and(|task| task.status == "running")
                     });
                     state.expanded_view = if has_running_teammates {

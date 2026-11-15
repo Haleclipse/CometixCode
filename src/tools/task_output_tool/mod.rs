@@ -131,31 +131,33 @@ fn task_output_snapshot(
             result: task.result,
         });
     }
-    if let Some(task) =
-        crate::tasks::in_process_teammate_task::get_in_process_teammate_task(task_id)
+    let state = app_store?.get();
+    if let Some(task) = state
+        .tasks
+        .get(task_id)
+        .and_then(|task| crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task))
     {
         return Some(TaskOutput {
             task_id: task.task_id.clone(),
-            task_type: task.task_type,
-            status: task.status,
-            description: task.description,
+            task_type: task.task_type.clone(),
+            status: task.status.clone(),
+            description: task.description.clone(),
             output: crate::utils::task::disk_output::get_task_output(
                 &task.task_id,
                 8 * 1024 * 1024,
             ),
             exit_code: None,
-            error: task.error,
+            error: task.error.clone(),
             prompt: None,
             result: None,
         });
     }
-    let state = app_store?.get();
     let (task_id, task_type, status, description) = match state.tasks.get(task_id)?.as_ref() {
         crate::tasks::types::TaskState::InProcessTeammate(task) => (
-            task.id.clone(),
+            task.task_id.clone(),
             task.task_type.clone(),
             task.status.clone(),
-            task.agent_name.clone(),
+            task.description.clone(),
         ),
         crate::tasks::types::TaskState::LocalShell(task) => (
             task.id.clone(),

@@ -21,12 +21,9 @@ fn pill_tasks_from_app_state(state: &crate::state::app_state_store::AppState) ->
             TaskState::LocalShell(shell) => Some(PillTask::LocalBash {
                 is_monitor: shell.kind.as_deref() == Some("monitor"),
             }),
-            TaskState::InProcessTeammate(_) => Some(PillTask::InProcessTeammate {
-                // TeammateTaskSnapshot does not project identity.teamName; all
-                // in-process teammates share one team per session today, so the
-                // empty-string key still dedupes to CC's "1 team"
-                // (pillLabel.ts:29-36).
-                team_name: String::new(),
+            // CC `pillLabel.ts:29-36` dedupes by `identity.teamName`.
+            TaskState::InProcessTeammate(teammate) => Some(PillTask::InProcessTeammate {
+                team_name: teammate.identity.team_name.clone(),
             }),
             TaskState::LocalAgent(_) => Some(PillTask::LocalAgent),
             TaskState::Dream(_) => Some(PillTask::Dream),
@@ -266,6 +263,29 @@ mod tests {
                 ..crate::tasks::local_agent_task::local_agent_task_state_for_test(id, status)
             },
         )
+    }
+
+    /// CC `pillLabel.ts:29-36` — teammates count by distinct
+    /// `identity.teamName`.
+    #[test]
+    fn teammate_pills_carry_their_team_name() {
+        let mut state = crate::state::app_state_store::AppState::default();
+        for (id, name, team) in [
+            ("t1", "a", "alpha"),
+            ("t2", "b", "alpha"),
+            ("t3", "c", "beta"),
+        ] {
+            std::sync::Arc::make_mut(&mut state.tasks).insert(
+                id.to_string(),
+                std::sync::Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
+                    crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                        id, name, team,
+                    ),
+                )),
+            );
+        }
+        let pills = pill_tasks_from_app_state(&state);
+        assert_eq!(crate::tasks::pill_label::get_pill_label(&pills), "2 teams");
     }
 
     #[test]

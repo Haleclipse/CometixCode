@@ -1609,10 +1609,6 @@ mod tests {
     /// `tmux kill-pane`, which a unit test must not execute.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn killing_an_out_of_process_teammate_wakes_the_pane_kill_listener() {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
@@ -1633,8 +1629,9 @@ mod tests {
             tool_use_id: Some("toolu_spawn"),
         });
 
-        let task = crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
-            .expect("task registered");
+        let task =
+            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id, &store)
+                .expect("task registered");
         assert!(
             task.unregister_cleanup.is_none(),
             "CC `:786-819` registers no exit cleanup for a pane-backed teammate"
@@ -1650,8 +1647,6 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), listener.aborted())
             .await
             .expect("the abort must wake a listener subscribed to this controller");
-
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
     }
 
     #[test]
@@ -1760,13 +1755,9 @@ mod tests {
         crate::utils::swarm::backends::teammate_mode_snapshot::set_cli_teammate_mode_override(
             crate::utils::swarm::backends::teammate_mode_snapshot::TeammateMode::InProcess,
         );
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
         let _team_state_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
             .lock()
             .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _guards = reset_team("alpha");
 
@@ -1824,10 +1815,12 @@ mod tests {
         );
         assert_ne!(member.cwd, "/tmp/project");
 
+        let state = store.get();
         let task = crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(
             "reviewer-east@alpha",
+            &state.tasks,
         )
-        .unwrap();
+        .expect("registered through the spawning context's store");
         assert_eq!(task.tool_use_id.as_deref(), Some("toolu_spawn"));
 
         // CC `:940-986` — `setAppState(... teamContext ...)` runs synchronously

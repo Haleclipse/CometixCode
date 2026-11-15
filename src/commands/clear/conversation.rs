@@ -47,15 +47,9 @@ pub fn collect_preserved_agent_ids(tasks: &BTreeMap<String, Arc<TaskState>>) -> 
             continue;
         }
         match task.as_ref() {
+            // CC `:103-104` — `preservedAgentIds.add(task.identity.agentId)`.
             TaskState::InProcessTeammate(teammate) => {
-                let agent_id = if teammate.id.is_empty() {
-                    teammate.agent_name.clone()
-                } else {
-                    teammate.id.clone()
-                };
-                if !agent_id.is_empty() {
-                    preserved.insert(agent_id);
-                }
+                preserved.insert(teammate.identity.agent_id.clone());
             }
             // CC `:100-102` — `preservedAgentIds.add(task.agentId)`.
             TaskState::LocalAgent(agent) => {
@@ -280,7 +274,6 @@ pub fn clear_conversation(store: &AppStore) -> ClearConversationOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::spinner::teammate_tree::TeammateTaskSnapshot;
     use crate::hooks::use_swarm_permission_poller::{
         PermissionResponseCallback, TEST_PENDING_CALLBACKS_LOCK, clear_pending_callbacks_for_test,
         has_permission_callback, register_permission_callback,
@@ -323,11 +316,11 @@ mod tests {
         let mut tasks = BTreeMap::new();
         tasks.insert(
             "t1".to_string(),
-            Arc::new(TaskState::InProcessTeammate(TeammateTaskSnapshot {
-                id: "agent-1".into(),
-                agent_name: "worker".into(),
-                ..TeammateTaskSnapshot::default()
-            })),
+            Arc::new(TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "t1", "worker", "team",
+                ),
+            )),
         );
         tasks.insert(
             "t2".to_string(),
@@ -349,7 +342,9 @@ mod tests {
             })),
         );
         let preserved = collect_preserved_agent_ids(&tasks);
-        assert!(preserved.contains("agent-1"));
+        // CC `:103-104` — the teammate's `identity.agentId`, not its task id.
+        assert!(preserved.contains("worker@team"));
+        assert!(!preserved.contains("t1"));
         assert!(preserved.contains("agent-2"));
         assert!(!preserved.contains("shell-1"));
         assert!(should_kill_task(tasks.get("t3").unwrap()));
@@ -597,11 +592,11 @@ mod tests {
             state.auth_version = 3;
             Arc::make_mut(&mut state.tasks).insert(
                 "t1".to_string(),
-                Arc::new(TaskState::InProcessTeammate(TeammateTaskSnapshot {
-                    id: "agent-keep".into(),
-                    agent_name: "worker".into(),
-                    ..TeammateTaskSnapshot::default()
-                })),
+                Arc::new(TaskState::InProcessTeammate(
+                    crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                        "t1", "keep", "team",
+                    ),
+                )),
             );
             state.pending_worker_request = Some(Arc::new(
                 crate::hooks::use_inbox_poller::PendingWorkerRequest {
@@ -633,7 +628,7 @@ mod tests {
             crate::bootstrap::state::get_parent_session_id().as_deref(),
             Some(before.as_str())
         );
-        assert!(outcome.preserved_agent_ids.contains("agent-keep"));
+        assert!(outcome.preserved_agent_ids.contains("keep@team"));
         assert!(has_permission_callback("perm-keep"));
         assert!(store.get().pending_worker_request.is_none());
         assert!(store.get().standalone_agent_context.is_none());

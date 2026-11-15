@@ -19,8 +19,7 @@ pub mod utils;
 
 pub use spinner_glyph::SpinnerGlyph;
 pub use teammate_tree::{
-    TeammateMessageBlockSnapshot, TeammateMessageSnapshot, TeammateRecentActivity,
-    TeammateSpinnerColor, TeammateSpinnerTask, TeammateSpinnerTree, TeammateTaskSnapshot,
+    TeammateRecentActivity, TeammateSpinnerColor, TeammateSpinnerTask, TeammateSpinnerTree,
 };
 
 use crate::components::message_response::MessageResponse;
@@ -32,7 +31,7 @@ use crate::utils::theme::{Theme, ThemeColorKey};
 use glimmer_message::GlimmerMessage;
 use iocraft::prelude::*;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use teammate_tree::running_teammate_spinner_tasks_from_app_tasks;
+use teammate_tree::teammate_spinner_task;
 use unicode_width::UnicodeWidthStr;
 
 const THINKING_DELAY_MS: u64 = 3_000;
@@ -668,8 +667,8 @@ fn spinner_tasks_snapshot_from_store() -> SpinnerTasksSnapshot {
 
 /// Row-level spinner used while a turn is in flight.
 /// Maps to CC `SpinnerWithVerb` + `SpinnerAnimationRow` for the main-screen
-/// path. App/task data remains mocked/read-only; this component only renders
-/// visible chrome from explicit props and runtime display settings.
+/// path: props plus the AppState reads CC's spinner makes (settings, tasks,
+/// teammate view and selection); it writes nothing.
 #[component]
 pub fn SpinnerWithVerb(
     props: &SpinnerWithVerbProps,
@@ -705,9 +704,9 @@ pub fn SpinnerWithVerb(
     let runtime_settings_for_spinner_verb = runtime_settings_snapshot.clone();
     let spinner_verb =
         hooks.use_state(move || choose_spinner_verb(Some(&runtime_settings_for_spinner_verb)));
-    let teammate_tasks = crate::state::app_state::use_app_state(&mut hooks, |state| {
-        running_teammate_spinner_tasks_from_app_tasks(&state.tasks)
-    });
+    // CC `Spinner.tsx:138` `useAppState(s => s.tasks)`; everything teammate
+    // below is derived from it at render, as CC's spinner, tree and lines do.
+    let tasks = crate::state::app_state::use_app_state(&mut hooks, |state| state.tasks.clone());
     // Maps to: CC TeammateSpinnerTree / Spinner reading selection + focus from
     // AppState (`selectedIPAgentIndex`, `viewSelectionMode`,
     // `viewingAgentTaskId`, `showTeammateMessagePreview`, `expandedView`).
@@ -740,32 +739,46 @@ pub fn SpinnerWithVerb(
     let (columns, _) = hooks.use_terminal_size();
     let is_in_selection_mode = view_selection_mode.is_selecting();
     let selected_index = is_in_selection_mode.then_some(selected_ip_agent_index);
-    let has_running_teammates = !teammate_tasks.is_empty();
+    // CC `Spinner.tsx:231-236`.
+    let running_teammates =
+        crate::tasks::in_process_teammate_task::get_running_teammates_sorted(&tasks);
+    let has_running_teammates = !running_teammates.is_empty();
     let all_teammates_idle =
-        has_running_teammates && teammate_tasks.iter().all(|task| task.is_idle);
+        has_running_teammates && running_teammates.iter().all(|task| task.is_idle);
     // Maps to: CC `showSpinnerTree = expandedView === 'teammates'`.
     let show_teammate_tree = matches!(
         expanded_view,
         crate::state::app_state_store::ExpandedView::Teammates
     ) && has_running_teammates;
+    let now_ms = crate::utils::task::framework::now_ms();
+    // The tree's rows, projected only while the tree is shown — CC's lines
+    // exist only inside a mounted `TeammateSpinnerTree`.
+    let teammate_tasks = if show_teammate_tree {
+        running_teammates
+            .iter()
+            .map(|task| teammate_spinner_task(task))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    // CC `Spinner.tsx:146-148` — `getViewedTeammateTask`, whatever its status.
     let foregrounded_teammate = viewing_agent_task_id
         .as_deref()
-        .and_then(|id| teammate_tasks.iter().find(|task| task.id == id))
-        .cloned();
-    let foregrounded_idle_teammate = foregrounded_teammate
-        .as_ref()
-        .filter(|task| task.is_idle)
-        .cloned();
+        .and_then(|id| tasks.get(id))
+        .and_then(|task| crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task));
+    let foregrounded_idle_teammate = foregrounded_teammate.filter(|task| task.is_idle);
     let foregrounded_active_teammate = foregrounded_teammate
-        .as_ref()
         .filter(|task| !task.is_idle)
-        .cloned();
+        .map(teammate_spinner_task);
+    // CC `Spinner.tsx:238-248` — the running teammates' `progress.tokenCount`,
+    // left out in tree mode, where each line shows its own.
     let teammate_token_count = if show_teammate_tree {
         0
     } else {
-        teammate_tasks
+        running_teammates
             .iter()
-            .map(|task| task.token_count)
+            .filter_map(|task| task.progress.as_ref())
+            .map(|progress| progress.token_count as usize)
             .sum::<usize>()
     };
     let task_snapshot = spinner_tasks_snapshot_from_store();
@@ -807,10 +820,18 @@ pub fn SpinnerWithVerb(
     // preview coalesced at 100ms this is what puts streaming near CC's
     // ~9 frames/s. 280's `glimmerParked` prop (defaults to false) has no
     // 2.1.88 counterpart and is treated as false.
+    // CC `Spinner.tsx:288` — the leader idle with teammates running, and no
+    // teammate being viewed.
+    let leader_idle_row =
+        leader_is_idle && has_running_teammates && foregrounded_teammate.is_none();
+    // The two idle rows (`:288-331`) return before `SpinnerAnimationRow`
+    // mounts, and the row clock is that component's: nothing ticks while
+    // they show.
+    let idle_row = leader_idle_row || foregrounded_idle_teammate.is_some();
     let frame_interval = spinner_row_interval(
         props.mode,
         reduced_motion,
-        props.time_ms_override.is_some() || props.disable_animation,
+        props.time_ms_override.is_some() || props.disable_animation || idle_row,
     );
     let frame = hooks.use_animation_frame(frame_interval);
     let loading_start = hooks.use_const(|| Instant::now());
@@ -876,40 +897,7 @@ pub fn SpinnerWithVerb(
         )
     };
 
-    if let Some(foregrounded_teammate) = foregrounded_idle_teammate {
-        let idle_text = if all_teammates_idle {
-            format!(
-                "{TEARDROP_ASTERISK} Worked for {}",
-                format_duration_ms(foregrounded_teammate.worked_for_ms.unwrap_or(0))
-            )
-        } else {
-            format!("{TEARDROP_ASTERISK} Idle")
-        };
-        return element! {
-            View(flex_direction: FlexDirection::Column, width: 100pct, align_items: AlignItems::FLEX_START) {
-                View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, margin_top: 1u32, width: 100pct) {
-                    Text(content: idle_text, color: theme.inactive, wrap: TextWrap::NoWrap)
-                }
-                #(if show_teammate_tree {
-                    Some(element! {
-                        TeammateSpinnerTree(
-                            tasks: teammate_tasks.clone(),
-                            selected_index: selected_index,
-                            is_in_selection_mode: is_in_selection_mode,
-                            all_idle: all_teammates_idle,
-                            viewing_teammate_id: viewing_agent_task_id.clone(),
-                            leader_verb: if leader_is_idle { None } else { tree_leader_verb.clone() },
-                            leader_token_count: Some(estimated_token_count_from_chars(current_response_length)),
-                            leader_idle_text: if leader_is_idle { Some("Idle".to_string()) } else { None },
-                            show_preview: show_teammate_message_preview,
-                        )
-                    })
-                } else { None })
-            }
-        };
-    }
-
-    if leader_is_idle && has_running_teammates && viewing_agent_task_id.is_none() {
+    if leader_idle_row {
         let idle_text = if all_teammates_idle {
             format!("{TEARDROP_ASTERISK} Idle")
         } else {
@@ -939,13 +927,47 @@ pub fn SpinnerWithVerb(
         };
     }
 
+    // CC `Spinner.tsx:311-315` — a viewed idle teammate: "Worked for" its
+    // whole run (`Date.now() - startTime`) once every teammate is idle.
+    if let Some(foregrounded_teammate) = foregrounded_idle_teammate {
+        let idle_text = if all_teammates_idle {
+            format!(
+                "{TEARDROP_ASTERISK} Worked for {}",
+                format_duration_ms(now_ms.saturating_sub(foregrounded_teammate.start_time_ms))
+            )
+        } else {
+            format!("{TEARDROP_ASTERISK} Idle")
+        };
+        return element! {
+            View(flex_direction: FlexDirection::Column, width: 100pct, align_items: AlignItems::FLEX_START) {
+                View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, margin_top: 1u32, width: 100pct) {
+                    Text(content: idle_text, color: theme.inactive, wrap: TextWrap::NoWrap)
+                }
+                #(if show_teammate_tree {
+                    Some(element! {
+                        TeammateSpinnerTree(
+                            tasks: teammate_tasks.clone(),
+                            selected_index: selected_index,
+                            is_in_selection_mode: is_in_selection_mode,
+                            all_idle: all_teammates_idle,
+                            viewing_teammate_id: viewing_agent_task_id.clone(),
+                            leader_verb: if leader_is_idle { None } else { tree_leader_verb.clone() },
+                            leader_token_count: Some(estimated_token_count_from_chars(current_response_length)),
+                            leader_idle_text: if leader_is_idle { Some("Idle".to_string()) } else { None },
+                            show_preview: show_teammate_message_preview,
+                        )
+                    })
+                } else { None })
+            }
+        };
+    }
+
     let bare_message = if let Some(foregrounded_task) = foregrounded_active_teammate.as_ref() {
+        // CC `Spinner.tsx:213-215` `foregroundedTeammate.spinnerVerb ??
+        // randomVerb` — the mount-stable random verb, not the leader verb.
         foregrounded_task
             .spinner_verb
-            .as_deref()
-            .and_then(|verb| non_empty_task_text(Some(verb)))
-            // Maps to CC `SpinnerWithVerbInner`: foregrounded active teammates
-            // fall back to the mount-stable random verb, not the leader verb.
+            .clone()
             .unwrap_or_else(|| random_spinner_verb.clone())
     } else {
         leader_verb.clone()
@@ -1472,17 +1494,45 @@ mod tests {
         assert_eq!(text, "● Reviewing… (0s)");
     }
 
+    type TeammateTask = crate::tasks::in_process_teammate_task::InProcessTeammateTaskState;
+
+    fn teammate(id: &str, name: &str) -> TeammateTask {
+        crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+            id, name, "team",
+        )
+    }
+
+    fn teammate_progress(
+        tool_use_count: usize,
+        token_count: u64,
+        activity: Option<&str>,
+    ) -> Option<crate::tasks::local_agent_task::AgentProgress> {
+        Some(crate::tasks::local_agent_task::AgentProgress {
+            tool_use_count,
+            token_count,
+            last_activity: activity.map(|description| {
+                crate::tasks::local_agent_task::ToolActivity {
+                    tool_name: "Read".to_string(),
+                    input: serde_json::Value::Null,
+                    activity_description: Some(description.to_string()),
+                    is_search: false,
+                    is_read: false,
+                }
+            }),
+            recent_activities: Vec::new(),
+            summary: None,
+        })
+    }
+
     fn seed_teammate_tasks(
         initial: &mut crate::state::app_state_store::AppState,
-        snapshots: Vec<TeammateTaskSnapshot>,
+        tasks: Vec<TeammateTask>,
         show_tree: bool,
     ) {
-        for snapshot in snapshots {
+        for task in tasks {
             std::sync::Arc::make_mut(&mut initial.tasks).insert(
-                snapshot.id.clone(),
-                std::sync::Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
-                    snapshot,
-                )),
+                task.task_id.clone(),
+                std::sync::Arc::new(crate::tasks::types::TaskState::InProcessTeammate(task)),
             );
         }
         if show_tree {
@@ -1492,23 +1542,22 @@ mod tests {
 
     #[component]
     fn TeammateSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let snapshots = vec![TeammateTaskSnapshot {
-            id: "task-alpha".to_string(),
-            task_type: teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
-            status: teammate_tree::RUNNING_TASK_STATUS.to_string(),
-            agent_name: "alpha".to_string(),
-            color: Some("purple".to_string()),
-            last_activity_description: Some("Reviewing session restore".to_string()),
-            tool_use_count: 2,
-            token_count: 1_200,
-            messages: vec![TeammateMessageSnapshot {
-                message_type: "assistant".to_string(),
-                blocks: vec![TeammateMessageBlockSnapshot::Text {
-                    text: "Checking preview line".to_string(),
-                }],
-            }],
-            ..TeammateTaskSnapshot::default()
-        }];
+        let mut alpha = teammate("task-alpha", "alpha");
+        alpha.identity.color = Some("purple".to_string());
+        alpha.progress = teammate_progress(2, 1_200, Some("Reviewing session restore"));
+        alpha.messages = vec![crate::types::message::Message::Assistant(
+            crate::types::message::AssistantMessage {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![crate::types::message::AssistantContent::Text(
+                    "Checking preview line".to_string(),
+                )],
+                model: None,
+                stop_reason: None,
+                usage: None,
+            },
+        )];
+        let snapshots = vec![alpha];
         let test_store = hooks.use_const(move || {
             let mut initial = crate::state::app_state_store::AppState::default();
             seed_teammate_tasks(&mut initial, snapshots, true);
@@ -1550,14 +1599,9 @@ mod tests {
 
     #[component]
     fn TeammateTokenSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let snapshots = vec![TeammateTaskSnapshot {
-            id: "task-beta".to_string(),
-            task_type: teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
-            status: teammate_tree::RUNNING_TASK_STATUS.to_string(),
-            agent_name: "beta".to_string(),
-            token_count: 1_200,
-            ..TeammateTaskSnapshot::default()
-        }];
+        let mut beta = teammate("task-beta", "beta");
+        beta.progress = teammate_progress(0, 1_200, None);
+        let snapshots = vec![beta];
         let test_store = hooks.use_const(move || {
             let mut initial = crate::state::app_state_store::AppState::default();
             seed_teammate_tasks(&mut initial, snapshots, false);
@@ -1590,15 +1634,9 @@ mod tests {
 
     #[component]
     fn LeaderIdleTeammateSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let snapshots = vec![TeammateTaskSnapshot {
-            id: "task-gamma".to_string(),
-            task_type: teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
-            status: teammate_tree::RUNNING_TASK_STATUS.to_string(),
-            agent_name: "gamma".to_string(),
-            last_activity_description: Some("Checking worker state".to_string()),
-            token_count: 900,
-            ..TeammateTaskSnapshot::default()
-        }];
+        let mut gamma = teammate("task-gamma", "gamma");
+        gamma.progress = teammate_progress(0, 900, Some("Checking worker state"));
+        let snapshots = vec![gamma];
         let test_store = hooks.use_const(move || {
             let mut initial = crate::state::app_state_store::AppState::default();
             seed_teammate_tasks(&mut initial, snapshots, true);
@@ -1636,6 +1674,53 @@ mod tests {
         assert!(!text.contains("Thinking…"), "canvas=\n{text}");
     }
 
+    #[component]
+    fn LeaderIdleViewingLocalAgentHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let test_store = hooks.use_const(|| {
+            let mut initial = crate::state::app_state_store::AppState::default();
+            seed_teammate_tasks(&mut initial, vec![teammate("task-gamma", "gamma")], false);
+            std::sync::Arc::make_mut(&mut initial.tasks).insert(
+                "agent-1".to_string(),
+                std::sync::Arc::new(crate::tasks::types::TaskState::LocalAgent(
+                    crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                        "agent-1", "running",
+                    ),
+                )),
+            );
+            initial.viewing_agent_task_id = Some("agent-1".to_string());
+            crate::state::store::AppStore::new(initial, None)
+        });
+
+        element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    prebuilt_store: Some(test_store.clone()),
+                    children: crate::state::app_state::ProviderChildren::new(|| element! {
+                        SpinnerWithVerb(
+                            message: "Thinking".to_string(),
+                            reduced_motion: true,
+                            leader_is_idle: true,
+                        )
+                    }.into_any()),
+                )
+            }
+        }
+    }
+
+    /// CC `Spinner.tsx:288` keys the leader-idle row on `!foregroundedTeammate`
+    /// (`getViewedTeammateTask`): viewing a local agent is not viewing a
+    /// teammate, so the idle row still shows.
+    #[test]
+    fn spinner_with_verb_shows_leader_idle_while_viewing_a_local_agent() {
+        let text = render_text(element!(LeaderIdleViewingLocalAgentHarness));
+
+        assert!(
+            text.contains("✻ Idle · teammates running"),
+            "canvas=\n{text}"
+        );
+        assert!(!text.contains("Thinking…"), "canvas=\n{text}");
+    }
+
     /// A spinner first mounted on the leader-idle early return, then switched
     /// to the verb row when the last teammate leaves. Every hook has to run on
     /// both renders: one after the return used to panic iocraft with
@@ -1645,17 +1730,7 @@ mod tests {
         use futures::StreamExt;
 
         let mut initial = crate::state::app_state_store::AppState::default();
-        seed_teammate_tasks(
-            &mut initial,
-            vec![TeammateTaskSnapshot {
-                id: "task-gamma".to_string(),
-                task_type: teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
-                status: teammate_tree::RUNNING_TASK_STATUS.to_string(),
-                agent_name: "gamma".to_string(),
-                ..TeammateTaskSnapshot::default()
-            }],
-            false,
-        );
+        seed_teammate_tasks(&mut initial, vec![teammate("task-gamma", "gamma")], false);
         let store = crate::state::store::AppStore::new(initial, None);
         let store_for_tree = store.clone();
 
@@ -1700,29 +1775,17 @@ mod tests {
 
     #[component]
     fn ForegroundedIdleTeammateSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let snapshots = vec![
-            TeammateTaskSnapshot {
-                id: "task-delta".to_string(),
-                task_type: teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
-                status: teammate_tree::RUNNING_TASK_STATUS.to_string(),
-                agent_name: "delta".to_string(),
-                is_idle: true,
-                idle_text: Some("Idle".to_string()),
-                worked_for_ms: Some(125_000),
-                token_count: 300,
-                ..TeammateTaskSnapshot::default()
-            },
-            TeammateTaskSnapshot {
-                id: "task-epsilon".to_string(),
-                task_type: teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
-                status: teammate_tree::RUNNING_TASK_STATUS.to_string(),
-                agent_name: "epsilon".to_string(),
-                is_idle: true,
-                idle_text: Some("Idle".to_string()),
-                token_count: 450,
-                ..TeammateTaskSnapshot::default()
-            },
-        ];
+        let mut delta = teammate("task-delta", "delta");
+        delta.is_idle = true;
+        // CC `Spinner.tsx:313` `Date.now() - startTime`: started 2m 5s ago.
+        delta.start_time_ms = crate::utils::task::framework::now_ms() - 125_000;
+        // Paused time is not taken off here (the tree's lines take it off).
+        delta.total_paused_ms = Some(60_000);
+        delta.progress = teammate_progress(0, 300, None);
+        let mut epsilon = teammate("task-epsilon", "epsilon");
+        epsilon.is_idle = true;
+        epsilon.progress = teammate_progress(0, 450, None);
+        let snapshots = vec![delta, epsilon];
         let test_store = hooks.use_const(move || {
             let mut initial = crate::state::app_state_store::AppState::default();
             seed_teammate_tasks(&mut initial, snapshots, true);
@@ -1751,7 +1814,7 @@ mod tests {
     fn spinner_with_verb_shows_static_foregrounded_idle_teammate() {
         let text = render_text(element!(ForegroundedIdleTeammateSpinnerHarness));
 
-        assert!(text.contains("✻ Worked for 2m 5s"), "canvas=\n{text}");
+        assert!(text.contains("✻ Worked for 2m"), "canvas=\n{text}");
         assert!(text.contains("team-lead: Idle"), "canvas=\n{text}");
         assert!(text.contains("@delta"), "canvas=\n{text}");
         assert!(text.contains("@epsilon"), "canvas=\n{text}");
@@ -1762,27 +1825,12 @@ mod tests {
     fn ForegroundedActiveTeammateSpinnerHarness(
         mut hooks: Hooks,
     ) -> impl Into<AnyElement<'static>> {
-        let snapshots = vec![
-            TeammateTaskSnapshot {
-                id: "task-zeta".to_string(),
-                task_type: teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
-                status: teammate_tree::RUNNING_TASK_STATUS.to_string(),
-                agent_name: "zeta".to_string(),
-                last_activity_description: Some("Hidden foreground activity".to_string()),
-                spinner_verb: Some("Auditing teammate work".to_string()),
-                token_count: 700,
-                ..TeammateTaskSnapshot::default()
-            },
-            TeammateTaskSnapshot {
-                id: "task-eta".to_string(),
-                task_type: teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
-                status: teammate_tree::RUNNING_TASK_STATUS.to_string(),
-                agent_name: "eta".to_string(),
-                last_activity_description: Some("Checking parallel work".to_string()),
-                token_count: 450,
-                ..TeammateTaskSnapshot::default()
-            },
-        ];
+        let mut zeta = teammate("task-zeta", "zeta");
+        zeta.progress = teammate_progress(0, 700, Some("Hidden foreground activity"));
+        zeta.spinner_verb = Some("Auditing teammate work".to_string());
+        let mut eta = teammate("task-eta", "eta");
+        eta.progress = teammate_progress(0, 450, Some("Checking parallel work"));
+        let snapshots = vec![zeta, eta];
         let test_store = hooks.use_const(move || {
             let mut initial = crate::state::app_state_store::AppState::default();
             seed_teammate_tasks(&mut initial, snapshots, true);
@@ -1830,15 +1878,9 @@ mod tests {
     fn ForegroundedActiveTeammateWithoutVerbSpinnerHarness(
         mut hooks: Hooks,
     ) -> impl Into<AnyElement<'static>> {
-        let snapshots = vec![TeammateTaskSnapshot {
-            id: "task-theta".to_string(),
-            task_type: teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
-            status: teammate_tree::RUNNING_TASK_STATUS.to_string(),
-            agent_name: "theta".to_string(),
-            last_activity_description: Some("Activity belongs in the tree".to_string()),
-            token_count: 300,
-            ..TeammateTaskSnapshot::default()
-        }];
+        let mut theta = teammate("task-theta", "theta");
+        theta.progress = teammate_progress(0, 300, Some("Activity belongs in the tree"));
+        let snapshots = vec![theta];
         let test_store = hooks.use_const(move || {
             let mut settings = SettingsJson::default();
             settings.spinner_verbs = Some(crate::utils::settings::types::SpinnerVerbsSettings {

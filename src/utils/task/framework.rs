@@ -1,9 +1,7 @@
 //! Maps to: CC `utils/task/framework.ts` — AppState.tasks register/update/evict.
 //!
-//! Shell, local_agent and dream tasks live whole in `AppState.tasks` and are
-//! written through these helpers. The in-process teammate registry remains
-//! for abort handles and non-UI state and mirrors into the store its caller
-//! passes through `register_task`.
+//! Every task lives whole in `AppState.tasks` and is written through these
+//! helpers, on the store its caller passes (CC's `setAppState`).
 
 use crate::tasks::types::TaskState;
 use crate::state::store::{AppStore, UpdateDecision};

@@ -68,25 +68,15 @@ pub fn lookup_task(task_id: &str, app_store: Option<&AppStore>) -> Option<TaskLo
     {
         return Some(task);
     }
-    if let Some(task) = crate::tasks::in_process_teammate_task::task_identity_snapshot(task_id) {
-        return Some(TaskLookupSnapshot {
-            status: task.status,
-            task_type: task.task_type,
-            command: Some(task.description.clone()),
-            description: task.description,
-        });
-    }
-
     let state = app_store?.get();
     match state.tasks.get(task_id)?.as_ref() {
-        crate::tasks::types::TaskState::InProcessTeammate(task) => {
-            Some(TaskLookupSnapshot {
-                status: task.status.clone(),
-                task_type: task.task_type.clone(),
-                description: task.agent_name.clone(),
-                command: Some(task.agent_name.clone()),
-            })
-        }
+        // CC `stopTask.ts:97` — a non-shell task reports its description.
+        crate::tasks::types::TaskState::InProcessTeammate(task) => Some(TaskLookupSnapshot {
+            status: task.status.clone(),
+            task_type: task.task_type.clone(),
+            description: task.description.clone(),
+            command: Some(task.description.clone()),
+        }),
         crate::tasks::types::TaskState::LocalShell(task) => Some(TaskLookupSnapshot {
             status: task.status.clone(),
             task_type: task.task_type.clone(),
@@ -265,10 +255,6 @@ mod tests {
 
     #[tokio::test]
     async fn stop_task_dispatches_in_process_teammate_kill_like_official_union() {
-        let _lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
         let task_id = format!("teammate-{}", uuid::Uuid::new_v4());
         let abort_controller = crate::tool::AbortController::default();
@@ -299,9 +285,9 @@ mod tests {
         assert_eq!(result.task_type, "in_process_teammate");
         assert_eq!(result.command.as_deref(), Some("review changes"));
         let task =
-            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id).unwrap();
+            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id, &store)
+                .unwrap();
         assert_eq!(task.status, "killed");
         assert!(abort_controller.is_aborted());
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
     }
 }

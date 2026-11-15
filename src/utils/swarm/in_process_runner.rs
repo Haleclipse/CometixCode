@@ -577,9 +577,10 @@ fn teammate_run_failed(
     );
 }
 
-/// Maps to: CC `utils/swarm/inProcessRunner.ts` per-message body inside
-/// `for await (const message of runAgent(...))`: append the live message,
-/// update progress counters, and maintain in-progress tool-use IDs.
+/// Maps to: CC `utils/swarm/inProcessRunner.ts:1222-1272` — the per-message
+/// body inside `for await (const message of runAgent(...))`: step the
+/// progress tracker, then one `updateTaskState` that appends the message,
+/// writes the progress and maintains the in-progress tool-use ids.
 pub(crate) fn mirror_teammate_live_message(
     task_id: &str,
     message: Message,
@@ -588,9 +589,7 @@ pub(crate) fn mirror_teammate_live_message(
 ) -> bool {
     crate::tasks::local_agent_task::update_progress_from_message(progress_tracker, &message);
     let progress = crate::tasks::local_agent_task::get_progress_update(progress_tracker);
-    let appended = append_teammate_message(task_id, message.clone(), store);
-    let updated = update_teammate_progress_from_message(task_id, &message, progress, store);
-    appended || updated
+    update_teammate_progress_from_message(task_id, &message, progress, store)
 }
 
 /// Maps to: CC `utils/swarm/inProcessRunner.ts#findAvailableTask`.
@@ -892,8 +891,16 @@ fn teammate_iteration_agent_definition(
     ));
     definition.tools = Some(teammate_allowed_tools(custom_agent));
     definition.model = custom_agent.and_then(|agent| agent.model.clone());
+    // CC `:1145-1151` — the teammate task's current `permissionMode` from
+    // `toolUseContext.getAppState()`, `'default'` when it is not there.
     definition.permission_mode = Some(
-        crate::tasks::in_process_teammate_task::get_in_process_teammate_task(task_id)
+        tool_use_context
+            .get_app_state()
+            .tasks
+            .get(task_id)
+            .and_then(|task| {
+                crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task)
+            })
             .map(|task| task.permission_mode)
             .unwrap_or(PermissionMode::Default),
     );
@@ -1593,16 +1600,21 @@ mod tests {
         }
     }
 
-    /// A store for the teammate writes to mirror into; the assertions read the
-    /// registry, which still holds the state.
     fn test_store() -> crate::state::store::AppStore {
         crate::state::store::AppStore::new(crate::state::app_state_store::AppState::default(), None)
     }
 
-    fn register_task(name: &str) -> String {
-        register_task_in(name, &test_store())
+    /// The teammate task `task_id` as the runner left it in `store`.
+    fn task_in(
+        task_id: &str,
+        store: &crate::state::store::AppStore,
+    ) -> Option<crate::tasks::in_process_teammate_task::InProcessTeammateTaskState> {
+        crate::tasks::in_process_teammate_task::get_in_process_teammate_task(task_id, store)
     }
 
+    /// Registers the teammate in `store`, which must be the store the code
+    /// under test writes — the tool context's `app_store.store` when it takes
+    /// a context.
     fn register_task_in(name: &str, store: &crate::state::store::AppStore) -> String {
         let task_id = format!("task-{name}-{}", uuid::Uuid::new_v4());
         crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
@@ -1699,13 +1711,9 @@ mod tests {
 
     #[test]
     fn teammate_iteration_agent_definition_matches_official_default_and_custom_shape() {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         let identity = identity("reviewer");
-        let task_id = register_task("reviewer");
         let context = ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
+        let task_id = register_task_in("reviewer", &context.app_store.store);
 
         let default_definition =
             teammate_iteration_agent_definition(&identity, &task_id, &context, None, None);
@@ -1724,6 +1732,25 @@ mod tests {
         assert_eq!(
             default_definition.permission_mode,
             Some(PermissionMode::Default)
+        );
+        // CC `:1145-1151` — the task's current mode, read through the
+        // context's `getAppState()`.
+        crate::tasks::in_process_teammate_task::update_task_state(
+            &task_id,
+            &context.app_store.store,
+            |task| {
+                Some(
+                    crate::tasks::in_process_teammate_task::InProcessTeammateTaskState {
+                        permission_mode: PermissionMode::AcceptEdits,
+                        ..task.clone()
+                    },
+                )
+            },
+        );
+        assert_eq!(
+            teammate_iteration_agent_definition(&identity, &task_id, &context, None, None)
+                .permission_mode,
+            Some(PermissionMode::AcceptEdits)
         );
 
         let mut custom = AgentDefinition::new(
@@ -1763,7 +1790,8 @@ mod tests {
 
     #[test]
     fn mirror_teammate_live_message_updates_task_during_agent_iteration() {
-        let task_id = register_task("live-progress");
+        let store = test_store();
+        let task_id = register_task_in("live-progress", &store);
         let message = Message::Assistant(crate::types::message::AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
@@ -1786,15 +1814,17 @@ mod tests {
         });
         let mut tracker = crate::tasks::local_agent_task::create_progress_tracker();
 
+        let revision = store.revision();
         assert!(mirror_teammate_live_message(
             &task_id,
             message.clone(),
             &mut tracker,
-            &test_store(),
+            &store,
         ));
+        // CC `:1232-1272` — one `updateTaskState` per streamed message.
+        assert_eq!(store.revision(), revision + 1, "one write per message");
 
-        let state = crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
-            .expect("task registered");
+        let state = task_in(&task_id, &store).expect("task registered");
         assert_eq!(state.messages, vec![message]);
         assert_eq!(state.progress.as_ref().unwrap().tool_use_count, 1);
         assert_eq!(state.progress.as_ref().unwrap().token_count, 17);
@@ -1811,13 +1841,8 @@ mod tests {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _base_url = EnvVarGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         crate::utils::process_env::set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1");
 
-        let task_id = register_task("compact");
         let identity = identity("compact");
         let mut all_messages = (0..6)
             .map(|index| teammate_user_message(format!("older teammate turn {index}")))
@@ -1834,6 +1859,7 @@ mod tests {
             .with_state(|state| state.seen_ids.insert("toolu_old".to_string()));
         let mut context = ToolUseContext::default()
             .with_main_loop_model(crate::utils::model::model::get_main_loop_model());
+        let task_id = register_task_in("compact", &context.app_store.store);
         context.abort_controller.abort();
         let original_messages = all_messages.clone();
 
@@ -1876,13 +1902,8 @@ mod tests {
     #[tokio::test]
     async fn teammate_compaction_leaves_the_leaders_spinner_alone_like_official() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         crate::utils::process_env::set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1");
 
-        let task_id = register_task("compact-progress");
         let identity = identity("compact-progress");
         let mut all_messages = (0..6)
             .map(|index| teammate_user_message(format!("older teammate turn {index}")))
@@ -1892,6 +1913,7 @@ mod tests {
         let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let mut context = ToolUseContext::default()
             .with_main_loop_model(crate::utils::model::model::get_main_loop_model());
+        let task_id = register_task_in("compact-progress", &context.app_store.store);
         let progress = reported.clone();
         context.on_compact_progress = crate::tool::CompactProgressCallback::new(move |event| {
             progress.lock().unwrap().push(format!("{event:?}"));
@@ -1950,10 +1972,6 @@ mod tests {
     async fn teammate_compaction_keeps_the_leaders_read_cache_like_official() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         crate::utils::tls_provider::install_crypto_provider();
         let _project = crate::utils::test_env::IsolatedProjectSettings::pin();
         let _window = EnvVarGuard::set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1");
@@ -2026,7 +2044,6 @@ mod tests {
             }
         });
 
-        let task_id = register_task("compact-reads");
         let identity = identity("compact-reads");
         let mut all_messages = (0..6)
             .map(|index| teammate_user_message(format!("older teammate turn {index}")))
@@ -2039,6 +2056,8 @@ mod tests {
         before.with_state(|state| state.seen_ids.insert("toolu_before".to_string()));
         let mut replacement_state = Some(before.clone());
         let leader = ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
+        // The teammate's task lives in the store the spawn site's copy shares.
+        let task_id = register_task_in("compact-reads", &leader.app_store.store);
         // A file the leader read that no longer exists: a compaction that
         // cleared the cache could not read it back.
         let leader_read = std::env::temp_dir()
@@ -2077,6 +2096,13 @@ mod tests {
         .expect("the compaction finishes")
         .expect("the compaction succeeds");
         server.abort();
+        // CC `:1116-1124` — the compacted history replaces the task's messages.
+        assert!(
+            !task_in(&task_id, &leader.app_store.store)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
 
         assert!(
             all_messages.iter().any(|message| matches!(
@@ -2111,6 +2137,7 @@ mod tests {
     fn escaped_turn(
         task_id: &str,
         agent_messages: Vec<Message>,
+        store: &crate::state::store::AppStore,
     ) -> (
         AbortController,
         AbortController,
@@ -2118,7 +2145,7 @@ mod tests {
     ) {
         let lifecycle = AbortController::default();
         let current_work = AbortController::child_of(lifecycle.clone());
-        mark_teammate_running(task_id, Some(current_work.clone()), &test_store());
+        mark_teammate_running(task_id, Some(current_work.clone()), store);
         current_work.abort();
         let result = Err(anyhow::Error::new(
             crate::tools::agent_tool::run_agent::AgentExecutionAborted { agent_messages },
@@ -2142,20 +2169,18 @@ mod tests {
     /// assert; nothing here awaits, so it cannot hang.
     #[test]
     fn escaped_teammate_turn_goes_idle_alive_and_still_takes_the_next_prompt() {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
             .lock()
             .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
 
+        let store = test_store();
         let identity = identity("reviewer");
-        let task_id = register_task("reviewer");
+        let task_id = register_task_in("reviewer", &store);
         let (lifecycle, current_work, result) = escaped_turn(
             &task_id,
             vec![assistant_text("got halfway through the review")],
+            &store,
         );
 
         let mut all_messages = vec![teammate_user_message("review this".to_string())];
@@ -2166,7 +2191,7 @@ mod tests {
             &current_work,
             result,
             &mut all_messages,
-            &test_store(),
+            &store,
         )
         .expect("a turn-only abort is CC's `break`, not the `:1465` catch");
 
@@ -2176,8 +2201,7 @@ mod tests {
             "CC falls through from `:1347` into `waitForNextPromptOrShutdown`"
         );
 
-        let task = crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
-            .expect("task still registered");
+        let task = task_in(&task_id, &store).expect("task still registered");
         assert_eq!(
             task.status, "running",
             "CC `:1318-1326` writes only `isIdle`; the teammate is idle, not terminal"
@@ -2209,14 +2233,13 @@ mod tests {
             crate::tasks::in_process_teammate_task::inject_user_message_to_teammate(
                 &task_id,
                 "ok, try the other file",
-                &test_store(),
+                &store,
             ),
             "a live teammate accepts the leader's next prompt"
         );
         assert_eq!(
             crate::tasks::in_process_teammate_task::pop_pending_user_message_from_teammate(
-                &task_id,
-                &test_store(),
+                &task_id, &store,
             )
             .as_deref(),
             Some("ok, try the other file"),
@@ -2243,18 +2266,15 @@ mod tests {
     /// failure reason. Fails on the message assert.
     #[test]
     fn escaped_teammate_turn_lands_cc_user_abort_row_and_an_interrupted_idle_reason() {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
             .lock()
             .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
 
+        let store = test_store();
         let identity = identity("reviewer");
-        let task_id = register_task("reviewer");
-        let (lifecycle, current_work, result) = escaped_turn(&task_id, Vec::new());
+        let task_id = register_task_in("reviewer", &store);
+        let (lifecycle, current_work, result) = escaped_turn(&task_id, Vec::new(), &store);
 
         let mut all_messages = vec![teammate_user_message("review this".to_string())];
         finish_teammate_turn(
@@ -2264,12 +2284,11 @@ mod tests {
             &current_work,
             result,
             &mut all_messages,
-            &test_store(),
+            &store,
         )
         .expect("a turn-only abort is CC's `break`");
 
-        let task = crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
-            .expect("task still registered");
+        let task = task_in(&task_id, &store).expect("task still registered");
         let last = task.messages.last().expect("the interrupt row is appended");
         assert_eq!(
             message_text(last),
@@ -2309,13 +2328,9 @@ mod tests {
     /// teammate execution aborted".
     #[test]
     fn a_lifecycle_abort_ends_the_loop_and_the_exit_completes_the_teammate() {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
             .lock()
             .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
 
         let store = test_store();
@@ -2342,24 +2357,19 @@ mod tests {
         .expect("a lifecycle abort is CC's `break`");
         assert!(matches!(verdict, TeammateTurnVerdict::Ended));
         assert_eq!(
-            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
-                .unwrap()
-                .status,
+            task_in(&task_id, &store).unwrap().status,
             "running",
             "the break itself writes no terminal state"
         );
 
+        let (states, _unsubscribe) =
+            crate::tasks::in_process_teammate_task::record_teammate_states(&store, &task_id);
         assert!(
             crate::tasks::in_process_teammate_task::complete_in_process_teammate_task(
                 &task_id, &store
             )
         );
-        assert_eq!(
-            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
-                .unwrap()
-                .status,
-            "completed"
-        );
+        assert_eq!(states.lock().unwrap().last().unwrap().status, "completed");
         assert!(!store.get().tasks.contains_key(&task_id));
     }
 
@@ -2369,20 +2379,19 @@ mod tests {
     /// `idleReason: 'failed'` (`:1516-1525`) and returns.
     #[test]
     fn a_teammate_turn_that_fails_for_any_other_reason_still_ends_the_teammate() {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
             .lock()
             .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
 
+        let store = test_store();
         let identity = identity("reviewer");
-        let task_id = register_task("reviewer");
+        let task_id = register_task_in("reviewer", &store);
         let lifecycle = AbortController::default();
         let current_work = AbortController::child_of(lifecycle.clone());
-        mark_teammate_running(&task_id, Some(current_work.clone()), &test_store());
+        mark_teammate_running(&task_id, Some(current_work.clone()), &store);
+        let (states, _unsubscribe) =
+            crate::tasks::in_process_teammate_task::record_teammate_states(&store, &task_id);
 
         let mut all_messages = Vec::new();
         let error = finish_teammate_turn(
@@ -2392,13 +2401,20 @@ mod tests {
             &current_work,
             Err(anyhow::anyhow!("upstream connection reset")),
             &mut all_messages,
-            &test_store(),
+            &store,
         )
         .expect_err("a non-abort error is CC's throw, not its break");
         assert!(error.to_string().contains("upstream connection reset"));
 
-        let task = crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
-            .expect("task still registered");
+        // CC `:1506` evicts at once; the recorded write is what `:1487-1498`
+        // put there.
+        assert!(!store.get().tasks.contains_key(&task_id));
+        let task = states
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the failure was written");
         assert_eq!(task.status, "failed");
         assert_eq!(task.error.as_deref(), Some("upstream connection reset"));
         let inbox = crate::utils::teammate_mailbox::read_mailbox(
@@ -2487,9 +2503,10 @@ mod tests {
         abort: &AbortController,
         task_id: &str,
         tool_use_id: &str,
+        store: &crate::state::store::AppStore,
     ) -> crate::types::permissions::PermissionDecision {
         let can_use_tool =
-            create_in_process_can_use_tool(abort.clone(), task_id.to_string(), test_store());
+            create_in_process_can_use_tool(abort.clone(), task_id.to_string(), store.clone());
         let mut context = ToolUseContext::default();
         context.tools = vec![crate::tools::bash_tool::bash_tool_schema()];
         context.agent_id = Some("reviewer@alpha".to_string());
@@ -2521,15 +2538,12 @@ mod tests {
     /// allow) → `totalPausedMs` (`:1182-1191`).
     #[test]
     fn teammate_dialog_ask_reports_its_wait_into_total_paused_ms() {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
         let _bridge_lock =
             crate::utils::swarm::leader_permission_bridge::TEST_LEADER_PERMISSION_BRIDGE_LOCK
                 .lock()
                 .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
-        let task_id = register_task("reviewer");
+        let store = test_store();
+        let task_id = register_task_in("reviewer", &store);
 
         let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
         crate::utils::swarm::leader_permission_bridge::register_leader_tool_use_confirm_queue(
@@ -2554,7 +2568,7 @@ mod tests {
             queue[0].clone()
         });
 
-        let decision = teammate_can_use_tool_ask(&abort, &task_id, "toolu_dialog");
+        let decision = teammate_can_use_tool_ask(&abort, &task_id, "toolu_dialog", &store);
         let queued = answerer.join().expect("answerer panicked");
         crate::utils::swarm::leader_permission_bridge::unregister_leader_tool_use_confirm_queue();
 
@@ -2574,7 +2588,7 @@ mod tests {
                 .map(|badge| badge.name.as_str()),
             Some("reviewer")
         );
-        let paused = crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
+        let paused = task_in(&task_id, &store)
             .expect("task registered")
             .total_paused_ms
             .expect("the resolved ask reports its wait");
@@ -2592,15 +2606,12 @@ mod tests {
     /// dialog nobody is parked on.
     #[test]
     fn teammate_dialog_ask_withdraws_its_row_and_stops_waiting_when_the_turn_aborts() {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
         let _bridge_lock =
             crate::utils::swarm::leader_permission_bridge::TEST_LEADER_PERMISSION_BRIDGE_LOCK
                 .lock()
                 .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
-        let task_id = register_task("reviewer");
+        let store = test_store();
+        let task_id = register_task_in("reviewer", &store);
 
         let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
         // CC `:195` reads the setter off the bridge the REPL registered
@@ -2625,7 +2636,7 @@ mod tests {
             })
         };
 
-        let decision = teammate_can_use_tool_ask(&abort, &task_id, "toolu_dialog_abort");
+        let decision = teammate_can_use_tool_ask(&abort, &task_id, "toolu_dialog_abort", &store);
         aborter.join().expect("aborter panicked");
 
         assert!(matches!(
@@ -2638,7 +2649,7 @@ mod tests {
             "CC `:214-216` withdraws the row the aborted ask owned"
         );
         assert!(
-            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
+            task_in(&task_id, &store)
                 .expect("task registered")
                 .total_paused_ms
                 .is_some(),
@@ -2653,15 +2664,12 @@ mod tests {
     /// and `reportPermissionWait` is never reached.
     #[test]
     fn teammate_dialog_ask_queues_nothing_when_already_aborted() {
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
         let _bridge_lock =
             crate::utils::swarm::leader_permission_bridge::TEST_LEADER_PERMISSION_BRIDGE_LOCK
                 .lock()
                 .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
-        let task_id = register_task("reviewer");
+        let store = test_store();
+        let task_id = register_task_in("reviewer", &store);
 
         let leader = crate::utils::swarm::leader_permission_bridge::test_leader_queue();
         crate::utils::swarm::leader_permission_bridge::register_leader_tool_use_confirm_queue(
@@ -2670,7 +2678,8 @@ mod tests {
         let abort = AbortController::default();
         abort.abort();
 
-        let decision = teammate_can_use_tool_ask(&abort, &task_id, "toolu_dialog_pre_abort");
+        let decision =
+            teammate_can_use_tool_ask(&abort, &task_id, "toolu_dialog_pre_abort", &store);
         crate::utils::swarm::leader_permission_bridge::unregister_leader_tool_use_confirm_queue();
 
         assert!(matches!(
@@ -2683,7 +2692,7 @@ mod tests {
             "no dialog may be queued"
         );
         assert!(
-            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
+            task_in(&task_id, &store)
                 .expect("task registered")
                 .total_paused_ms
                 .is_none(),
@@ -2929,10 +2938,6 @@ mod tests {
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
             .lock()
             .unwrap();
-        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         // Official waitForNextPromptOrShutdown receives the leader's
@@ -2951,7 +2956,8 @@ mod tests {
                 metadata: None,
             },
         );
-        let task_id = register_task("reviewer");
+        let store = test_store();
+        let task_id = register_task_in("reviewer", &store);
 
         let result = tokio::time::timeout(
             Duration::from_secs(1),
@@ -2959,7 +2965,7 @@ mod tests {
                 &identity("reviewer"),
                 &AbortController::default(),
                 &task_id,
-                &test_store(),
+                &store,
                 Duration::from_millis(1),
             ),
         )
@@ -2981,16 +2987,13 @@ mod tests {
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
             .lock()
             .unwrap();
-        let _lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
-        let task_id = register_task("reviewer");
+        let store = test_store();
+        let task_id = register_task_in("reviewer", &store);
         crate::tasks::in_process_teammate_task::inject_user_message_to_teammate(
             &task_id,
             "user wakeup",
-            &test_store(),
+            &store,
         );
         crate::utils::teammate_mailbox::write_to_mailbox(
             "reviewer",
@@ -3009,7 +3012,7 @@ mod tests {
             &identity("reviewer"),
             &AbortController::default(),
             &task_id,
-            &test_store(),
+            &store,
             Duration::from_millis(1),
         )
         .await;
@@ -3019,7 +3022,7 @@ mod tests {
                 if message == "user wakeup" && from == "user"
         ));
         assert!(
-            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
+            task_in(&task_id, &store)
                 .unwrap()
                 .pending_user_messages
                 .is_empty()
@@ -3031,12 +3034,9 @@ mod tests {
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
             .lock()
             .unwrap();
-        let _lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
-        let task_id = register_task("reviewer");
+        let store = test_store();
+        let task_id = register_task_in("reviewer", &store);
         let reviewer = identity("reviewer");
 
         crate::utils::teammate_mailbox::write_to_mailbox(
@@ -3073,7 +3073,7 @@ mod tests {
             &reviewer,
             &AbortController::default(),
             &task_id,
-            &test_store(),
+            &store,
             Duration::from_millis(1),
         )
         .await;
@@ -3102,7 +3102,7 @@ mod tests {
             &reviewer,
             &AbortController::default(),
             &task_id,
-            &test_store(),
+            &store,
             Duration::from_millis(1),
         )
         .await;

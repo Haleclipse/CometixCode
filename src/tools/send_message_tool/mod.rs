@@ -470,28 +470,19 @@ fn send_message_output_for_context(
                 );
             }
             if approved {
-                if own_backend_type.as_deref() == Some("in-process") {
-                    if let Some(agent_id) = agent_id.as_deref() {
-                        if let Some(task) =
-                            crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(
-                                agent_id,
-                            )
-                        {
-                            if let Some(abort) = task.abort_controller {
-                                abort.abort();
-                            }
-                        }
-                    }
-                } else if let Some(agent_id) = agent_id.as_deref() {
-                    if let Some(task) =
+                // CC `:353-355`, `:368-370` — both branches look the task up in
+                // `context.getAppState().tasks`.
+                let app_state = context.map(|context| context.get_app_state());
+                let task = agent_id.as_deref().zip(app_state.as_ref()).and_then(
+                    |(agent_id, app_state)| {
                         crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(
                             agent_id,
+                            &app_state.tasks,
                         )
-                    {
-                        if let Some(abort) = task.abort_controller {
-                            abort.abort();
-                        }
-                    }
+                    },
+                );
+                if let Some(abort) = task.and_then(|task| task.abort_controller.as_ref()) {
+                    abort.abort();
                 }
             }
             SendMessageOutput {

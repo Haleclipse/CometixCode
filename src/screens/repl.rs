@@ -9020,11 +9020,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // `showSpinner` (`REPL.tsx:2245-2263`).
     let is_loading = query_is_loading;
     let spinner_app_snapshot = app_store.get();
+    // CC `REPL.tsx:2132-2135`.
     let has_running_teammates =
-        !crate::components::spinner::teammate_tree::running_teammate_spinner_tasks_from_app_tasks(
+        crate::tasks::in_process_teammate_task::get_all_in_process_teammate_tasks(
             &spinner_app_snapshot.tasks,
         )
-        .is_empty();
+        .iter()
+        .any(|task| task.status == "running");
     let pending_worker_request = spinner_app_snapshot.pending_worker_request.is_some();
     let is_brief_only = spinner_app_snapshot.is_brief_only;
     let in_progress_tool_use_ids_value = in_progress_tool_use_ids.read().clone();
@@ -15842,16 +15844,14 @@ mod tests {
             settings.prefers_reduced_motion = Some(true);
             let mut state = crate::state::app_state_store::AppState::default();
             state.settings = Arc::new(settings);
-            let task = crate::components::spinner::teammate_tree::TeammateTaskSnapshot {
-                id: "task-reviewer".to_string(),
-                task_type: crate::components::spinner::teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE
-                    .to_string(),
-                status: crate::components::spinner::teammate_tree::RUNNING_TASK_STATUS.to_string(),
-                agent_name: "reviewer".to_string(),
-                ..Default::default()
-            };
+            let task =
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-reviewer",
+                    "reviewer",
+                    "team",
+                );
             Arc::make_mut(&mut state.tasks).insert(
-                task.id.clone(),
+                task.task_id.clone(),
                 Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
                     task,
                 )),

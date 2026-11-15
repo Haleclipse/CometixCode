@@ -3,24 +3,30 @@
 //! Pure derived views over [`AppState`]. Keep side-effect free.
 
 use super::app_state_store::AppState;
-use crate::components::spinner::teammate_tree::TeammateTaskSnapshot;
+use crate::tasks::in_process_teammate_task::{
+    InProcessTeammateTaskState, is_in_process_teammate_task,
+};
 use crate::tasks::local_agent_task::{LocalAgentTaskState, is_local_agent_task};
 
 /// Maps to: CC `getViewedTeammateTask`.
-pub fn get_viewed_teammate_task(app_state: &AppState) -> Option<&TeammateTaskSnapshot> {
+pub fn get_viewed_teammate_task(app_state: &AppState) -> Option<&InProcessTeammateTaskState> {
     let task_id = app_state.viewing_agent_task_id.as_deref()?;
     app_state
         .tasks
         .get(task_id)
-        .and_then(|task| task.as_in_process_teammate())
+        .and_then(|task| is_in_process_teammate_task(task))
 }
 
 /// Maps to: CC `ActiveAgentForInput`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveAgentForInput<'a> {
     Leader,
-    Viewed { task: &'a TeammateTaskSnapshot },
-    NamedAgent { task: &'a LocalAgentTaskState },
+    Viewed {
+        task: &'a InProcessTeammateTaskState,
+    },
+    NamedAgent {
+        task: &'a LocalAgentTaskState,
+    },
 }
 
 /// Maps to: CC `getActiveAgentForInput`.
@@ -48,14 +54,10 @@ mod tests {
     use crate::tasks::local_agent_task::local_agent_task_state_for_test;
     use crate::tasks::types::TaskState;
 
-    fn teammate(id: &str, name: &str) -> TeammateTaskSnapshot {
-        TeammateTaskSnapshot {
-            id: id.to_string(),
-            agent_name: name.to_string(),
-            task_type: "in_process_teammate".to_string(),
-            status: "running".to_string(),
-            ..TeammateTaskSnapshot::default()
-        }
+    fn teammate(id: &str, name: &str) -> InProcessTeammateTaskState {
+        crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+            id, name, "team",
+        )
     }
 
     fn insert_task(state: &mut AppState, id: &str, task: TaskState) {
@@ -75,7 +77,7 @@ mod tests {
             TaskState::InProcessTeammate(teammate("t1", "worker")),
         );
         assert_eq!(
-            get_viewed_teammate_task(&state).map(|t| t.agent_name.as_str()),
+            get_viewed_teammate_task(&state).map(|t| t.identity.agent_name.as_str()),
             Some("worker")
         );
 

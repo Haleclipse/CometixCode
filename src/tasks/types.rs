@@ -22,16 +22,14 @@ pub struct TaskStateOther {
 
 /// Maps to: CC `tasks/types.ts:12-19` `TaskState`, the union `AppState.tasks`
 /// holds (`AppStateStore.ts:17` imports it from here).
-/// In-process teammate entries carry the spinner/UI snapshot subset until the
-/// full `InProcessTeammateTaskState` (with abort controllers / messages) lives
-/// here.
 ///
 /// `Eq` matters beyond comparisons: `Arc<T>: PartialEq` checks pointer
 /// identity first only when `T: Eq`, and the AppState selectors compare the
 /// whole task map on every store revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskState {
-    InProcessTeammate(crate::components::spinner::teammate_tree::TeammateTaskSnapshot),
+    /// Maps to CC `tasks/InProcessTeammateTask/types.ts::InProcessTeammateTaskState`.
+    InProcessTeammate(crate::tasks::in_process_teammate_task::InProcessTeammateTaskState),
     /// Maps to CC `tasks/LocalShellTask/guards.ts::LocalShellTaskState`.
     LocalShell(crate::tasks::local_shell_task::guards::LocalShellTaskState),
     /// Maps to CC `tasks/LocalAgentTask/LocalAgentTask.tsx::LocalAgentTaskState`
@@ -45,20 +43,11 @@ pub enum TaskState {
 impl TaskState {
     pub fn id(&self) -> &str {
         match self {
-            Self::InProcessTeammate(task) => task.id.as_str(),
+            Self::InProcessTeammate(task) => task.task_id.as_str(),
             Self::LocalShell(task) => task.id.as_str(),
             Self::LocalAgent(task) => task.task_id.as_str(),
             Self::Dream(task) => task.id.as_str(),
             Self::Other(task) => task.id.as_str(),
-        }
-    }
-
-    pub fn as_in_process_teammate(
-        &self,
-    ) -> Option<&crate::components::spinner::teammate_tree::TeammateTaskSnapshot> {
-        match self {
-            Self::InProcessTeammate(task) => Some(task),
-            Self::LocalShell(_) | Self::LocalAgent(_) | Self::Dream(_) | Self::Other(_) => None,
         }
     }
 }

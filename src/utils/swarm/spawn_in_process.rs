@@ -154,10 +154,6 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_in_process_teammate_registers_task_and_context_like_official() {
-        let _lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
-            .lock()
-            .unwrap();
-        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
@@ -181,17 +177,12 @@ mod tests {
         .await;
 
         assert!(output.success);
-        assert!(
-            store
-                .get()
-                .tasks
-                .contains_key(output.task_id.as_deref().unwrap()),
-            "CC `:191` registers through the spawn context's `setAppState`"
-        );
         assert_eq!(output.agent_id, "researcher@alpha");
         let task_id = output.task_id.clone().unwrap();
-        let task = crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
-            .expect("task registered");
+        // CC `:191` registers through the spawn context's `setAppState`.
+        let task =
+            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id, &store)
+                .expect("task registered");
         assert_eq!(task.task_type, "in_process_teammate");
         assert_eq!(task.status, "running");
         assert_eq!(task.identity.agent_id, "researcher@alpha");

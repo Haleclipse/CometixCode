@@ -754,7 +754,7 @@ pub fn kill_async_agent(task_id: &str, store: &AppStore) -> bool {
 /// Atomically mark a local-agent task notified after TaskOutput retrieves a
 /// terminal result. The Agent abort catch can still win this CAS and enqueue
 /// its partial-result notification.
-/// Maps to CC `TaskOutputTool.tsx:259-263,314-318` over TaskStateBase.notified,
+/// Maps to CC `TaskOutputTool.tsx:259-262,319-322` over TaskStateBase.notified,
 /// and to `LocalAgentTask.tsx#markAgentsNotified` (`:410-423`).
 pub fn mark_agent_task_notified(task_id: &str, store: &AppStore) -> bool {
     let mut marked = false;

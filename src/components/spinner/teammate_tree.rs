@@ -1,12 +1,15 @@
 //! Maps to CC `components/Spinner/TeammateSpinnerTree.tsx` and
 //! `TeammateSpinnerLine.tsx` for the main-screen-safe subset.
 //!
-//! Cometix does not have live in-process teammate tasks yet, so this component
-//! accepts explicit task data. That keeps the official tree/line renderer seam
-//! available without introducing model, task, tool, fullscreen, or session I/O.
+//! The tree takes its rows as props: [`TeammateSpinnerTask`] is what a CC
+//! line reads off its `teammate: InProcessTeammateTaskState`, projected at
+//! render time by [`teammate_spinner_task`] from the task in `AppState.tasks`.
 
 use crate::constants::figures::figures;
+use crate::tasks::in_process_teammate_task::InProcessTeammateTaskState;
+use crate::types::message::{AssistantContent, Message};
 use crate::utils::format::format_number;
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -53,118 +56,48 @@ pub struct TeammateSpinnerTask {
     pub awaiting_plan_approval: bool,
     pub tool_use_count: usize,
     pub token_count: usize,
-    /// Explicit frozen work duration used by the foregrounded-idle spinner row.
-    pub worked_for_ms: Option<u64>,
     pub preview_lines: Vec<String>,
 }
 
-pub const IN_PROCESS_TEAMMATE_TASK_TYPE: &str = "in_process_teammate";
-pub const RUNNING_TASK_STATUS: &str = "running";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TeammateMessageBlockSnapshot {
-    Text {
-        text: String,
-    },
-    ToolUse {
-        name: String,
-        description: Option<String>,
-        prompt: Option<String>,
-        command: Option<String>,
-        query: Option<String>,
-        pattern: Option<String>,
-    },
-    Other,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TeammateMessageSnapshot {
-    pub message_type: String,
-    pub blocks: Vec<TeammateMessageBlockSnapshot>,
-}
-
-/// Spinner/UI snapshot of an in-process teammate task.
-/// Stored in `AppState.tasks` as [`crate::tasks::types::TaskState::InProcessTeammate`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TeammateTaskSnapshot {
-    pub id: String,
-    pub task_type: String,
-    pub status: String,
-    /// Maps to: CC `TaskStateBase.notified` — projected from the in-process
-    /// teammate registry so `evict_terminal_task` can apply CC's guard
-    /// (utils/task/framework.ts:133). P4 (2026-08-02).
-    pub notified: bool,
-    pub agent_name: String,
-    pub color: Option<String>,
-    pub is_idle: bool,
-    pub idle_text: Option<String>,
-    pub past_tense_status: Option<String>,
-    pub shutdown_requested: bool,
-    pub awaiting_plan_approval: bool,
-    pub tool_use_count: usize,
-    pub token_count: usize,
-    /// Frozen work duration from the readonly task snapshot. This substitutes
-    /// for official `Date.now() - startTime - totalPausedMs` without a live task.
-    pub worked_for_ms: Option<u64>,
-    pub last_activity_description: Option<String>,
-    /// Official `spinnerVerb` snapshot for the foregrounded teammate row.
-    pub spinner_verb: Option<String>,
-    pub recent_activities: Vec<TeammateRecentActivity>,
-    pub messages: Vec<TeammateMessageSnapshot>,
-}
-
-/// Pure counterpart of official `getRunningTeammatesSorted(tasks)` plus the
-/// `TeammateSpinnerLine` prop projection. It accepts an explicit task snapshot
-/// instead of reading AppState, so the main-screen renderer keeps the task-store
-/// seam without starting teammate execution or mutating runtime state.
-pub fn running_teammate_spinner_tasks_from_snapshots(
-    snapshots: &[TeammateTaskSnapshot],
-) -> Vec<TeammateSpinnerTask> {
-    let mut running = snapshots
-        .iter()
-        .filter(|snapshot| {
-            snapshot.task_type == IN_PROCESS_TEAMMATE_TASK_TYPE
-                && snapshot.status == RUNNING_TASK_STATUS
-        })
-        .collect::<Vec<_>>();
-    running.sort_by(|a, b| a.agent_name.cmp(&b.agent_name));
-
-    running
-        .into_iter()
-        .map(|snapshot| TeammateSpinnerTask {
-            id: snapshot.id.clone(),
-            agent_name: snapshot.agent_name.clone(),
-            color: parse_teammate_spinner_color(snapshot.color.as_deref()),
-            activity: snapshot.last_activity_description.clone(),
-            spinner_verb: snapshot.spinner_verb.clone(),
-            recent_activities: snapshot.recent_activities.clone(),
-            is_idle: snapshot.is_idle,
-            idle_text: snapshot.idle_text.clone(),
-            past_tense_status: snapshot.past_tense_status.clone(),
-            shutdown_requested: snapshot.shutdown_requested,
-            awaiting_plan_approval: snapshot.awaiting_plan_approval,
-            tool_use_count: snapshot.tool_use_count,
-            token_count: snapshot.token_count,
-            worked_for_ms: snapshot.worked_for_ms,
-            preview_lines: teammate_message_preview_lines(&snapshot.messages),
-        })
-        .collect()
-}
-
-/// Maps to: CC `getAllInProcessTeammateTasks(tasks)` filtered to running,
-/// then projected for `TeammateSpinnerTree`.
-pub fn running_teammate_spinner_tasks_from_app_tasks(
-    tasks: &std::collections::BTreeMap<
-        String,
-        std::sync::Arc<crate::tasks::types::TaskState>,
-    >,
-) -> Vec<TeammateSpinnerTask> {
-    let snapshots = tasks
-        .values()
-        .filter_map(|task| task.as_in_process_teammate())
-        .cloned()
-        .collect::<Vec<_>>();
-    running_teammate_spinner_tasks_from_snapshots(&snapshots)
+/// Maps to: CC `TeammateSpinnerLine.tsx:95-223` — what one tree row reads off
+/// `teammate: InProcessTeammateTaskState`, derived at render the way the line
+/// derives it: the stats from `progress` (`:165-167`), the activity from
+/// `progress.recentActivities`, then `progress.lastActivity` (`:213-223`),
+/// the preview from `messages` ([`teammate_message_preview_lines`]).
+pub fn teammate_spinner_task(task: &InProcessTeammateTaskState) -> TeammateSpinnerTask {
+    let progress = task.progress.as_ref();
+    TeammateSpinnerTask {
+        id: task.task_id.clone(),
+        agent_name: task.identity.agent_name.clone(),
+        color: parse_teammate_spinner_color(task.identity.color.as_deref()),
+        // CC `:220-221` — `if (desc)`: an empty description falls through.
+        activity: progress
+            .and_then(|progress| progress.last_activity.as_ref())
+            .and_then(|activity| activity.activity_description.clone())
+            .filter(|description| !description.is_empty()),
+        spinner_verb: task.spinner_verb.clone(),
+        recent_activities: progress
+            .map(|progress| {
+                progress
+                    .recent_activities
+                    .iter()
+                    .map(|activity| TeammateRecentActivity {
+                        activity_description: activity.activity_description.clone(),
+                        is_search: activity.is_search,
+                        is_read: activity.is_read,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        is_idle: task.is_idle,
+        idle_text: task.is_idle.then(|| "Idle".to_string()),
+        past_tense_status: task.past_tense_verb.clone(),
+        shutdown_requested: task.shutdown_requested,
+        awaiting_plan_approval: task.awaiting_plan_approval,
+        tool_use_count: progress.map_or(0, |progress| progress.tool_use_count),
+        token_count: progress.map_or(0, |progress| progress.token_count as usize),
+        preview_lines: teammate_message_preview_lines(&task.messages),
+    }
 }
 
 fn parse_teammate_spinner_color(value: Option<&str>) -> TeammateSpinnerColor {
@@ -181,59 +114,74 @@ fn parse_teammate_spinner_color(value: Option<&str>) -> TeammateSpinnerColor {
     }
 }
 
-/// Pure counterpart of official `TeammateSpinnerLine.tsx#getMessagePreview`.
-pub fn teammate_message_preview_lines(messages: &[TeammateMessageSnapshot]) -> Vec<String> {
+/// Maps to: CC `TeammateSpinnerLine.tsx:34-92` `getMessagePreview` — up to
+/// three lines from the newest messages, oldest first.
+///
+/// User messages are skipped whole. CC only reads blocks of a user message
+/// whose `content` is an array: a string `content` is walked character by
+/// character and no character is an object block (`:55-57`). Rust's
+/// `UserMessage` keeps no record of that shape, and the teammate's string
+/// user messages — its prompts, injected and mailbox messages — are the
+/// common case. The cost is the rare array-content user text block (an
+/// interruption marker), which CC would show.
+pub fn teammate_message_preview_lines(messages: &[Message]) -> Vec<String> {
+    const MAX_LINE_LENGTH: usize = 80;
     let mut lines = Vec::new();
 
     for message in messages.iter().rev() {
         if lines.len() >= 3 {
             break;
         }
-        if message.message_type != "user" && message.message_type != "assistant" {
+        let Message::Assistant(assistant) = message else {
             continue;
-        }
-
-        for block in &message.blocks {
+        };
+        for block in &assistant.content {
             if lines.len() >= 3 {
                 break;
             }
             match block {
-                TeammateMessageBlockSnapshot::ToolUse {
-                    name,
-                    description,
-                    prompt,
-                    command,
-                    query,
-                    pattern,
-                } => {
-                    let fallback = format!("Using {name}…");
-                    let tool_line = [
-                        description.as_deref(),
-                        prompt.as_deref(),
-                        command.as_deref(),
-                        query.as_deref(),
-                        pattern.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .find(|text| !text.trim().is_empty())
-                    .and_then(|text| text.lines().next())
-                    .unwrap_or(fallback.as_str());
-                    lines.push(truncate_to_width(tool_line, 80));
+                AssistantContent::ToolUse(tool_use) => {
+                    let mut tool_line = format!("Using {}…", tool_use.name);
+                    // CC `:66-74` — the first truthy of the five input fields,
+                    // then its first line.
+                    let description = ["description", "prompt", "command", "query", "pattern"]
+                        .into_iter()
+                        .find_map(|key| {
+                            tool_use
+                                .input
+                                .get(key)
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|text| !text.is_empty())
+                        });
+                    if let Some(description) = description {
+                        tool_line = description
+                            .split('\n')
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                    }
+                    lines.push(crate::utils::truncate::truncate_to_width(
+                        &tool_line,
+                        MAX_LINE_LENGTH,
+                    ));
                 }
-                TeammateMessageBlockSnapshot::Text { text } => {
+                AssistantContent::Text(text) => {
+                    // CC `:78-86` — non-blank lines, newest first.
                     let text_lines = text
-                        .lines()
-                        .filter(|line| !line.trim().is_empty())
+                        .split('\n')
+                        .filter(|line| !line.js_trim().is_empty())
                         .collect::<Vec<_>>();
                     for line in text_lines.iter().rev() {
                         if lines.len() >= 3 {
                             break;
                         }
-                        lines.push(truncate_to_width(line, 80));
+                        lines.push(crate::utils::truncate::truncate_to_width(
+                            line,
+                            MAX_LINE_LENGTH,
+                        ));
                     }
                 }
-                TeammateMessageBlockSnapshot::Other => {}
+                _ => {}
             }
         }
     }
@@ -536,6 +484,9 @@ pub fn TeammateSpinnerTree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::types::TaskState;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     fn render_tree(props: TeammateSpinnerTreeProps) -> String {
         element! {
@@ -572,100 +523,149 @@ mod tests {
         }
     }
 
-    fn teammate_snapshot(id: &str, name: &str, status: &str) -> TeammateTaskSnapshot {
-        TeammateTaskSnapshot {
-            id: id.to_string(),
-            task_type: IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
-            status: status.to_string(),
-            agent_name: name.to_string(),
-            ..Default::default()
+    fn teammate(id: &str, name: &str, status: &str) -> InProcessTeammateTaskState {
+        let mut task =
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                id, name, "team",
+            );
+        task.status = status.to_string();
+        task
+    }
+
+    fn assistant(content: Vec<AssistantContent>) -> Message {
+        Message::Assistant(crate::types::message::AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content,
+            model: None,
+            stop_reason: None,
+            usage: None,
+        })
+    }
+
+    fn tool_use(name: &str, input: serde_json::Value) -> AssistantContent {
+        AssistantContent::ToolUse(crate::types::message::ToolUseBlock {
+            id: crate::types::ids::ToolUseId(format!("toolu_{name}")),
+            name: name.to_string(),
+            input,
+        })
+    }
+
+    fn activity(description: &str, is_read: bool) -> crate::tasks::local_agent_task::ToolActivity {
+        crate::tasks::local_agent_task::ToolActivity {
+            tool_name: "Read".to_string(),
+            input: serde_json::Value::Null,
+            activity_description: Some(description.to_string()),
+            is_search: false,
+            is_read,
         }
     }
 
     #[test]
     fn running_teammate_spinner_tasks_filter_sort_and_project_official_task_store_shape() {
-        let mut zebra = teammate_snapshot("z", "zebra", RUNNING_TASK_STATUS);
-        zebra.color = Some("purple".to_string());
-        zebra.tool_use_count = 3;
-        zebra.token_count = 12_345;
-        zebra.last_activity_description = Some("Reviewing patch".to_string());
+        let mut zebra = teammate("z", "zebra", "running");
+        zebra.identity.color = Some("purple".to_string());
+        zebra.progress = Some(crate::tasks::local_agent_task::AgentProgress {
+            tool_use_count: 3,
+            token_count: 12_345,
+            last_activity: Some(activity("Reviewing patch", false)),
+            recent_activities: vec![activity("Reading files", true)],
+            summary: None,
+        });
         zebra.spinner_verb = Some("Reviewing teammate work".to_string());
-        zebra.recent_activities = vec![TeammateRecentActivity {
-            activity_description: Some("Reading files".to_string()),
-            is_read: true,
-            ..Default::default()
-        }];
-        let mut alpha = teammate_snapshot("a", "alpha", RUNNING_TASK_STATUS);
-        alpha.color = Some("orange".to_string());
+        let mut alpha = teammate("a", "alpha", "running");
+        alpha.identity.color = Some("orange".to_string());
         alpha.awaiting_plan_approval = true;
-        alpha.messages = vec![TeammateMessageSnapshot {
-            message_type: "assistant".to_string(),
-            blocks: vec![TeammateMessageBlockSnapshot::Text {
-                text: "First\nSecond".to_string(),
-            }],
-        }];
-        let stopped = teammate_snapshot("s", "stopped", "completed");
-        let non_teammate = TeammateTaskSnapshot {
-            id: "other".to_string(),
-            task_type: "local_agent".to_string(),
-            status: RUNNING_TASK_STATUS.to_string(),
-            agent_name: "other".to_string(),
-            ..Default::default()
-        };
+        alpha.messages = vec![assistant(vec![AssistantContent::Text(
+            "First\nSecond".to_string(),
+        )])];
+        let stopped = teammate("s", "stopped", "completed");
+        let tasks = [zebra, stopped, alpha]
+            .into_iter()
+            .map(|task| {
+                (
+                    task.task_id.clone(),
+                    Arc::new(TaskState::InProcessTeammate(task)),
+                )
+            })
+            .chain([(
+                "other".to_string(),
+                Arc::new(TaskState::LocalAgent(
+                    crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                        "other", "running",
+                    ),
+                )),
+            )])
+            .collect::<BTreeMap<_, _>>();
 
-        let tasks =
-            running_teammate_spinner_tasks_from_snapshots(&[zebra, stopped, alpha, non_teammate]);
+        // CC `TeammateSpinnerTree.tsx` — `getRunningTeammatesSorted(tasks)`,
+        // one line per teammate.
+        let rows = crate::tasks::in_process_teammate_task::get_running_teammates_sorted(&tasks)
+            .into_iter()
+            .map(teammate_spinner_task)
+            .collect::<Vec<_>>();
 
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].agent_name, "alpha");
-        assert_eq!(tasks[0].color, TeammateSpinnerColor::Orange);
-        assert!(tasks[0].awaiting_plan_approval);
-        assert_eq!(tasks[0].preview_lines, vec!["First", "Second"]);
-        assert_eq!(tasks[1].agent_name, "zebra");
-        assert_eq!(tasks[1].color, TeammateSpinnerColor::Purple);
-        assert_eq!(tasks[1].tool_use_count, 3);
-        assert_eq!(tasks[1].token_count, 12_345);
-        assert_eq!(tasks[1].activity.as_deref(), Some("Reviewing patch"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].agent_name, "alpha");
+        assert_eq!(rows[0].color, TeammateSpinnerColor::Orange);
+        assert!(rows[0].awaiting_plan_approval);
+        assert_eq!(rows[0].preview_lines, vec!["First", "Second"]);
         assert_eq!(
-            tasks[1].spinner_verb.as_deref(),
+            rows[0].tool_use_count, 0,
+            "CC `progress?.toolUseCount ?? 0`"
+        );
+        assert_eq!(rows[1].agent_name, "zebra");
+        assert_eq!(rows[1].color, TeammateSpinnerColor::Purple);
+        assert_eq!(rows[1].tool_use_count, 3);
+        assert_eq!(rows[1].token_count, 12_345);
+        assert_eq!(rows[1].activity.as_deref(), Some("Reviewing patch"));
+        assert_eq!(
+            rows[1].spinner_verb.as_deref(),
             Some("Reviewing teammate work")
         );
-        assert_eq!(tasks[1].recent_activities.len(), 1);
+        assert_eq!(
+            rows[1].recent_activities,
+            vec![TeammateRecentActivity {
+                activity_description: Some("Reading files".to_string()),
+                is_search: false,
+                is_read: true,
+            }]
+        );
     }
 
     #[test]
     fn teammate_message_preview_lines_match_official_recent_message_rules() {
+        let user = Message::User(crate::types::message::UserMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![crate::types::message::UserContent::Text(
+                "a prompt the teammate received".to_string(),
+            )],
+            is_compact_summary: false,
+            plan_content: None,
+            image_paste_ids: None,
+            is_visible_in_transcript_only: false,
+            mcp_meta: None,
+            source_tool_assistant_uuid: None,
+            permission_mode: None,
+            origin: None,
+            summarize_metadata: None,
+        });
         let messages = vec![
-            TeammateMessageSnapshot {
-                message_type: "system".to_string(),
-                blocks: vec![TeammateMessageBlockSnapshot::Text {
-                    text: "Ignored".to_string(),
-                }],
-            },
-            TeammateMessageSnapshot {
-                message_type: "user".to_string(),
-                blocks: vec![TeammateMessageBlockSnapshot::Text {
-                    text: "older line".to_string(),
-                }],
-            },
-            TeammateMessageSnapshot {
-                message_type: "assistant".to_string(),
-                blocks: vec![
-                    TeammateMessageBlockSnapshot::ToolUse {
-                        name: "Bash".to_string(),
-                        description: None,
-                        prompt: None,
-                        command: Some("cargo test\n--nocapture".to_string()),
-                        query: None,
-                        pattern: None,
-                    },
-                    TeammateMessageBlockSnapshot::Text {
-                        text: "\nnewer one\nnewer two".to_string(),
-                    },
-                ],
-            },
+            assistant(vec![AssistantContent::Text("older line".to_string())]),
+            user,
+            assistant(vec![
+                tool_use(
+                    "Bash",
+                    serde_json::json!({"description": "", "command": "cargo test\n--nocapture"}),
+                ),
+                AssistantContent::Text("\nnewer one\n   \nnewer two".to_string()),
+            ]),
         ];
 
+        // CC `:67-71` skips the empty description (`||`), takes the command's
+        // first line; the blank text lines are filtered; the user message
+        // (string content in CC) contributes nothing.
         assert_eq!(
             teammate_message_preview_lines(&messages),
             vec!["newer one", "newer two", "cargo test"]
@@ -674,22 +674,10 @@ mod tests {
 
     #[test]
     fn teammate_message_preview_lines_use_tool_fallback_and_cap_to_three() {
-        let messages = vec![TeammateMessageSnapshot {
-            message_type: "assistant".to_string(),
-            blocks: vec![
-                TeammateMessageBlockSnapshot::ToolUse {
-                    name: "Read".to_string(),
-                    description: None,
-                    prompt: None,
-                    command: None,
-                    query: None,
-                    pattern: None,
-                },
-                TeammateMessageBlockSnapshot::Text {
-                    text: "one\ntwo\nthree\nfour".to_string(),
-                },
-            ],
-        }];
+        let messages = vec![assistant(vec![
+            tool_use("Read", serde_json::json!({"file_path": "/tmp/a"})),
+            AssistantContent::Text("one\ntwo\nthree\nfour".to_string()),
+        ])];
 
         assert_eq!(
             teammate_message_preview_lines(&messages),

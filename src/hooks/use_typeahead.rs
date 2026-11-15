@@ -1326,18 +1326,21 @@ fn direct_agent_suggestions(
             push(&teammate.name, "send message".to_string());
         }
     }
-    // CC's second source is `state.agentNameRegistry`. Cometix exposes the
-    // same live names through the AppState task projection; preserve its
-    // status suffix while avoiding a second registry or suggestion owner.
+    // CC's second source is `state.agentNameRegistry`. Cometix reads the
+    // same live names off the teammate tasks in `AppState.tasks`; preserve
+    // their status suffix while avoiding a second registry or suggestion
+    // owner.
     if let Some(active_tasks) = active_tasks {
         for task in active_tasks.values() {
-            if let Some(teammate) = task.as_in_process_teammate() {
+            if let Some(teammate) =
+                crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task)
+            {
                 let description = if teammate.status.is_empty() {
                     "send message".to_string()
                 } else {
                     format!("send message · {}", teammate.status)
                 };
-                push(&teammate.agent_name, description);
+                push(&teammate.identity.agent_name, description);
             }
         }
     }
