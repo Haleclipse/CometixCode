@@ -61,6 +61,58 @@ pub fn WorktreeExitDialog<'a>(
     let mut pending_action = hooks.use_state(|| Option::<WorktreeExitAction>::None);
     let mut pending_cancel = hooks.use_state(|| false);
 
+    // CC calls every hook of this dialog above its early returns
+    // (`WorktreeExitDialog.tsx:106-114`, `:203-219`); the keys below belong to
+    // the `<Select>` it renders only with a session and while asking
+    // (`:287-298`). The handler is registered on every render so the hook
+    // sequence never changes, and stays inert whenever that Select would not
+    // be mounted.
+    let changed_file_count = props.changes.len();
+    let commit_count = props.commit_count;
+    let select_mounted = props.status == WorktreeExitStatus::Asking && props.session.is_some();
+    let (options, default_value) = match props.session.as_ref() {
+        Some(session) if select_mounted => {
+            let (worktree_options, default_value) =
+                worktree_exit_options(session, changed_file_count, commit_count);
+            (option_data(&worktree_options), default_value)
+        }
+        _ => (Vec::new(), String::new()),
+    };
+
+    hooks.use_terminal_events({
+        let mut focused_index = focused_index;
+        let mut pending_action = pending_action;
+        let options = options.clone();
+        move |event| {
+            if !select_mounted {
+                return;
+            }
+            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
+                return;
+            };
+            if kind == KeyEventKind::Release {
+                return;
+            }
+            match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    focused_index.set(focused_index.get().saturating_sub(1));
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                    focused_index
+                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
+                }
+                KeyCode::Enter => {
+                    if let Some(option) = options.get(focused_index.get()) {
+                        if let Some(action) = worktree_exit_action_from_value(&option.value) {
+                            pending_action.set(Some(action));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
     let Some(session) = props.session.clone() else {
         if !reported_no_session.get() {
             reported_no_session.set(true);
@@ -98,12 +150,7 @@ pub fn WorktreeExitDialog<'a>(
         WorktreeExitStatus::Asking => {}
     }
 
-    let changed_file_count = props.changes.len();
-    let commit_count = props.commit_count;
     let subtitle = worktree_exit_subtitle(&session, changed_file_count, commit_count);
-    let (worktree_options, default_value) =
-        worktree_exit_options(&session, changed_file_count, commit_count);
-    let options = option_data(&worktree_options);
     let option_count = options.len().max(1);
     let default_index = options
         .iter()
@@ -112,37 +159,6 @@ pub fn WorktreeExitDialog<'a>(
     if focused_index.get() >= options.len() && !options.is_empty() {
         focused_index.set(default_index);
     }
-
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_action = pending_action;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
-                }
-                KeyCode::Enter => {
-                    if let Some(option) = options.get(focused_index.get()) {
-                        if let Some(action) = worktree_exit_action_from_value(&option.value) {
-                            pending_action.set(Some(action));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    });
 
     let action = { pending_action.read().clone() };
     if let Some(action) = action {
@@ -484,5 +500,45 @@ mod tests {
         });
 
         assert_eq!(*cancelled.lock().expect("cancelled mutex"), 1);
+    }
+
+    /// Mounts the dialog while loading and moves it to asking on the same
+    /// instance, the way CC's own `status` state moves
+    /// (`WorktreeExitDialog.tsx:42-99`).
+    #[component]
+    fn LoadingThenAskingHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let mut status = hooks.use_state(|| WorktreeExitStatus::Loading);
+        hooks.use_effect(move || status.set(WorktreeExitStatus::Asking), ());
+        element! {
+            WorktreeExitDialog(session: Some(session(false)), status: status.get())
+        }
+    }
+
+    /// The key hook used to sit after the loading return, so the asking render
+    /// called one hook more than the first and iocraft panicked "Unexpected
+    /// hook type!".
+    #[test]
+    fn worktree_exit_dialog_survives_loading_then_asking_on_one_instance() {
+        let saw_options = futures::executor::block_on(async {
+            let mut app = element! {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    LoadingThenAskingHarness
+                }
+            };
+            let mut frames = Box::pin(
+                app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(120, 24)),
+            );
+            for _ in 0..8 {
+                let Some(canvas) = frames.next().await else {
+                    break;
+                };
+                if canvas.to_string().contains("Keep worktree") {
+                    return true;
+                }
+            }
+            false
+        });
+
+        assert!(saw_options, "the asking render never showed the options");
     }
 }

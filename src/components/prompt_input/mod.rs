@@ -2514,342 +2514,16 @@ pub fn PromptInput<'a>(
         text_input.escape.clear();
     }
 
-    if show_quick_open.get() {
-        let mut show_quick_open_for_done = show_quick_open;
-        let input_for_insert = input;
-        let cursor_for_insert = cursor_offset;
-        return element! {
-            QuickOpenDialog(
-                on_done: move |_| show_quick_open_for_done.set(false),
-                on_insert: move |text: String| insert_search_dialog_text(input_for_insert, cursor_for_insert, text),
-                results: Vec::<String>::new(),
-                previews: Vec::new(),
-            )
-        }
-        .into_any();
-    }
-
-    if show_global_search.get() {
-        let mut show_global_search_for_done = show_global_search;
-        let input_for_insert = input;
-        let cursor_for_insert = cursor_offset;
-        return element! {
-            GlobalSearchDialog(
-                on_done: move |_| show_global_search_for_done.set(false),
-                on_insert: move |text: String| insert_search_dialog_text(input_for_insert, cursor_for_insert, text),
-                matches: Vec::new(),
-                previews: Vec::new(),
-            )
-        }
-        .into_any();
-    }
-
-    if show_history_picker.get() {
-        let mut show_history_picker_for_cancel = show_history_picker;
-        let mut show_history_picker_for_select = show_history_picker;
-        let mut input_for_select = input;
-        let mut cursor_for_select = cursor_offset;
-        let initial_query = input.read().clone();
-        return element! {
-            HistorySearchDialog(
-                initial_query: Some(initial_query),
-                entries: Some(
-                    prompt_history::get_history()
-                        .into_iter()
-                        .map(|entry| crate::components::history_search_dialog::TimestampedHistoryEntry::new(entry.display, entry.timestamp_ms).with_pasted_contents(entry.pasted_contents))
-                        .collect(),
-                ),
-                on_select: move |entry: crate::utils::prompt_history::HistoryEntry| {
-                    let history_mode = input_modes::get_mode_from_input(&entry.display);
-                    let text = input_modes::get_value_from_input(&entry.display);
-                    input_mode.set(match history_mode {
-                        input_modes::HistoryMode::Prompt => PromptInputMode::Prompt,
-                        input_modes::HistoryMode::Bash => PromptInputMode::Bash,
-                    });
-                    cursor_for_select.set(text.len());
-                    input_for_select.set(text);
-                    pasted_contents.set(entry.pasted_contents);
-                    show_history_picker_for_select.set(false);
-                },
-                on_cancel: move |_| show_history_picker_for_cancel.set(false),
-            )
-        }
-        .into_any();
-    }
-
-    if show_background_tasks.get() {
-        let mut show_for_done = show_background_tasks;
-        let app_store_for_tasks = hooks
-            .try_use_context::<crate::state::store::AppStore>()
-            .map(|store| store.clone());
-        return element! {
-            BackgroundTasksDialog(
-                app_store: app_store_for_tasks,
-                on_done: move |_| show_for_done.set(false),
-            )
-        }
-        .into_any();
-    }
-
-    if show_teams_dialog.get() {
-        let mut show_for_done = show_teams_dialog;
-        // CC TeamsDialog's `setAppState` is the REPL's.
-        let teams_store = app_store.clone();
-        return element! {
-            TeamsDialog(
-                data: teams_dialog_data,
-                on_done: move |_| show_for_done.set(false),
-                on_action: move |action: TeamsDialogAction| {
-                    let agent_id = match action {
-                        TeamsDialogAction::Kill(agent_id) => Some((agent_id, false)),
-                        TeamsDialogAction::Shutdown(agent_id) => Some((agent_id, true)),
-                        _ => None,
-                    };
-                    if let (Some((agent_id, shutdown)), Some(store)) = (agent_id, teams_store.as_ref()) {
-                        let state = store.get();
-                        if let Some(task) = crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(&agent_id, &state.tasks) {
-                            if shutdown {
-                                crate::tasks::in_process_teammate_task::request_teammate_shutdown(&task.task_id, store);
-                            } else {
-                                crate::tasks::in_process_teammate_task::kill_in_process_teammate(&task.task_id, store);
-                            }
-                        }
-                    }
-                },
-            )
-        }
-        .into_any();
-    }
-
-    if show_bridge_dialog.get() {
-        let mut show_for_done = show_bridge_dialog;
-        let bridge_store = app_store.clone();
-        return element! {
-            BridgeDialog(
-                snapshot: bridge_dialog_snapshot,
-                on_done: move |_| show_for_done.set(false),
-                on_disconnect: move |_forget: bool| {
-                    if let Some(store) = bridge_store.as_ref() {
-                        // Maps to: CC bridge.tsx:163-172 handleDisconnect —
-                        // writes exactly enabled/explicit/outbound_only =
-                        // false (config/analytics writes stay deferred
-                        // seams). The extra connected/session_active/
-                        // reconnecting + footer_selection clears are the
-                        // Cometix stand-in for the unported useReplBridge
-                        // transport teardown, which in CC clears those flags
-                        // when the poll loop stops.
-                        // B3 flip-audit: CC bridge.tsx:164-171 —
-                        // `if (!prev.replBridgeEnabled) return prev` before
-                        // the disconnecting spread.
-                        store.set_state(|prev| {
-                            if !prev.repl_bridge_enabled {
-                                return crate::state::store::UpdateDecision::Same(());
-                            }
-                            let mut next = (**prev).clone();
-                            next.repl_bridge_enabled = false;
-                            next.repl_bridge_explicit = false;
-                            next.repl_bridge_outbound_only = false;
-                            next.repl_bridge_connected = false;
-                            next.repl_bridge_session_active = false;
-                            next.repl_bridge_reconnecting = false;
-                            next.footer_selection = None;
-                            crate::state::store::UpdateDecision::Replace {
-                                next: std::sync::Arc::new(next),
-                                result: (),
-                            }
-                        });
-                    }
-                    show_for_done.set(false);
-                },
-            )
-        }
-        .into_any();
-    }
-
-    if is_external_editor_active.get() {
-        let theme = hooks.use_context::<Theme>();
-        return element! {
-            View(
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::CENTER,
-                justify_content: JustifyContent::CENTER,
-                border_style: BorderStyle::Round,
-                border_color: prompt_border_color(input_mode.get(), &theme),
-                border_left: false,
-                border_right: false,
-                width: 100pct,
-            ) {
-                Text(content: "Save and close editor to continue...".to_string(), dim: true, italic: true)
-            }
-        }
-        .into_any();
-    }
-
-    if show_fast_mode_picker.get() {
-        let mut show_for_done = show_fast_mode_picker;
-        let mut notifications_for_done = notifications.clone();
-        return element! {
-            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                FastModePicker(
-                    unavailable_reason: crate::utils::fast_mode::get_fast_mode_unavailable_reason(),
-                    // Maps to: CC `PromptInput.tsx:2684-2697`
-                    // `handleFastModeSelect`. The picker applied the choice;
-                    // any result, the cancels' included, becomes the toggle
-                    // notification. It is a `jsx: <Text>{result}</Text>`
-                    // notification, drawn without the text kind's dimColor
-                    // (`Notifications.tsx:286-289`): the plain text color.
-                    on_done: move |done: crate::types::command::LocalCommandUiDone| {
-                        show_for_done.set(false);
-                        if let Some(result) = done.result.filter(|result| !result.is_empty()) {
-                            notifications_for_done.add_notification(
-                                crate::context::notifications::Notification::text(
-                                    "fast-mode-toggled",
-                                    result,
-                                    crate::context::notifications::NotificationPriority::Immediate,
-                                )
-                                .with_color(crate::context::notifications::NotificationColor::Text)
-                                .with_timeout_ms(3000),
-                            );
-                        }
-                    },
-                )
-            }
-        }
-        .into_any();
-    }
-
-    if show_model_picker.get() {
-        let mut notifications_for_model = notifications.clone();
-        let store_for_model = app_store.clone();
-        // CC :462-464.
-        let is_fast_mode = fast_mode_feature_enabled && fast_mode_on;
-        let main_loop_model_for_session = initial_app_state
-            .as_ref()
-            .and_then(|state| state.main_loop_model_for_session.clone());
-        // Maps to: CC `PromptInput.tsx:2610-2649` `handleModelSelect`.
-        let handle_model_select =
-            move |(model, _effort): (Option<String>, Option<ModelEffortLevel>)| {
-                let mut was_fast_mode_disabled = false;
-                if let Some(store) = store_for_model.as_ref() {
-                    was_fast_mode_disabled = store.replace_with(|prev| {
-                        let disabled = crate::utils::fast_mode::is_fast_mode_enabled()
-                            && !crate::utils::fast_mode::is_fast_mode_supported_by_model(
-                                model.as_deref(),
-                            )
-                            && prev.fast_mode;
-                        prev.main_loop_model = model.clone();
-                        prev.main_loop_model_for_session = None;
-                        // Turn off fast mode if switching to a model that
-                        // doesn't support it.
-                        if disabled {
-                            prev.fast_mode = false;
-                        }
-                        disabled
-                    });
-                }
-                let mut show_model_picker = show_model_picker;
-                show_model_picker.set(false);
-                let effective_fast_mode = is_fast_mode && !was_fast_mode_disabled;
-                let mut message = format!(
-                    "Model set to {}",
-                    crate::utils::model::model::model_display_string(model.as_deref())
-                );
-                if crate::utils::extra_usage::is_billed_as_extra_usage(
-                    model.as_deref(),
-                    effective_fast_mode,
-                    crate::utils::model::model::is_opus_1m_merge_enabled(),
-                ) {
-                    message.push_str(" · Billed as extra usage");
-                }
-                if was_fast_mode_disabled {
-                    message.push_str(" · Fast mode OFF");
-                }
-                notifications_for_model.add_notification(
-                    crate::context::notifications::Notification::text(
-                        "model-switched",
-                        message,
-                        crate::context::notifications::NotificationPriority::Immediate,
-                    )
-                    .with_timeout_ms(3000),
-                );
-                crate::services::analytics::log_event(
-                    "tengu_model_picker_hotkey",
-                    serde_json::json!({"model": model}),
-                );
-            };
-        // Maps to: CC `PromptInput.tsx:2651-2653` `handleModelCancel`.
-        let handle_model_cancel = move |()| {
-            let mut show_model_picker = show_model_picker;
-            show_model_picker.set(false);
-        };
-        // Maps to: CC `PromptInput.tsx:2657-2675`.
-        return element! {
-            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                ModelPicker(
-                    initial: initial_model.clone(),
-                    session_model: main_loop_model_for_session,
-                    on_select: handle_model_select,
-                    on_cancel: handle_model_cancel,
-                    is_standalone_command: true,
-                    show_fast_mode_notice: is_fast_mode
-                        && crate::utils::fast_mode::is_fast_mode_supported_by_model(
-                            initial_model.as_deref(),
-                        )
-                        && crate::utils::fast_mode::is_fast_mode_available(),
-                )
-            }
-        }
-        .into_any();
-    }
-
-    // CC :2740-2758, returned in place of the input (:2856-2858). The toggle
-    // owns its keys; this only handles the result.
-    if show_thinking_toggle.get() {
-        let current = app_store
-            .as_ref()
-            .and_then(|store| store.get().thinking_enabled)
-            .unwrap_or(true);
-        let select_store = app_store.clone();
-        let mut select_notifications = notifications.clone();
-        return element! {
-            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                ThinkingToggle(
-                    current_value: current,
-                    is_mid_conversation: props.has_assistant_messages,
-                    // CC :2713-2733 `handleThinkingSelect`.
-                    on_select: move |enabled: bool| {
-                        if let Some(store) = select_store.as_ref() {
-                            store.replace_with(|state| state.thinking_enabled = Some(enabled));
-                        }
-                        show_thinking_toggle.set(false);
-                        crate::services::analytics::log_event(
-                            "tengu_thinking_toggled_hotkey",
-                            serde_json::json!({ "enabled": enabled }),
-                        );
-                        // `<Text color={enabled ? 'suggestion' : undefined}
-                        // dimColor={!enabled}>`: no colour renders inactive.
-                        let notification = crate::context::notifications::Notification::text(
-                            "thinking-toggled-hotkey",
-                            format!("Thinking {}", if enabled { "on" } else { "off" }),
-                            crate::context::notifications::NotificationPriority::Immediate,
-                        )
-                        .with_timeout_ms(3000);
-                        select_notifications.add_notification(if enabled {
-                            notification.with_color(
-                                crate::context::notifications::NotificationColor::Suggestion,
-                            )
-                        } else {
-                            notification
-                        });
-                    },
-                    // CC :2735-2737 `handleThinkingCancel`.
-                    on_cancel: move |_| show_thinking_toggle.set(false),
-                )
-            }
-        }
-        .into_any();
-    }
-
+    // iocraft needs one hook sequence on every render, so the input's hooks
+    // sit above the dialog returns below. CC's own last hook
+    // (`PromptInput.tsx:2774`) and its render-body suggestion writes
+    // (`:1515-1544`) also come before its dialog returns (`:2778-2966`), so
+    // those run with a dialog open too. Some of the hooks here belong to
+    // children CC does not render while a dialog shows (the Footer and
+    // `Notifications.tsx:80-166`): their subscriptions and memos are side
+    // effect free, and the one effect among them is held off while
+    // `input_child_unmounted`, like an unmounted child, then runs once more
+    // when the dialog closes, like a remount.
     let theme = hooks.use_context::<Theme>();
     let exit_hint = text_input.exit_hint().map(|s| s.to_string());
     let input_is_empty = input.read().is_empty();
@@ -2893,13 +2567,16 @@ pub fn PromptInput<'a>(
             example_command: Some(example_command.as_str()),
         },
     );
+    // CC `showPromptSuggestion` (`:1515-1519`) and the placeholder
+    // (`:2599-2602`) gate on `!viewingAgentTaskId`, any viewed task, not only
+    // a teammate with a name.
     let prompt_suggestion = visible_prompt_suggestion(
         &prompt_suggestion_state,
         &input_for_placeholder,
         props.is_loading,
         input_mode.get() == PromptInputMode::Prompt,
         has_suggestions,
-        effective_viewing_agent_name.is_some(),
+        prompt_suggestion_viewing_agent,
     );
     if prompt_suggestion_state.text.is_some()
         && prompt_suggestion_state.shown_at == 0
@@ -3089,6 +2766,9 @@ pub fn PromptInput<'a>(
     let mut external_editor_hint_signature_for_effect = external_editor_hint_signature;
     hooks.use_effect(
         move || {
+            if input_child_unmounted {
+                return;
+            }
             if let Some(notification) = external_editor_hint {
                 if external_editor_hint_signature_for_effect.read().as_deref()
                     != Some(notification.text.as_str())
@@ -3106,8 +2786,348 @@ pub fn PromptInput<'a>(
                 external_editor_hint_signature_for_effect.set(None);
             }
         },
-        (should_reset_external_editor_hint, external_editor_hint_text),
+        (
+            should_reset_external_editor_hint,
+            external_editor_hint_text,
+            input_child_unmounted,
+        ),
     );
+
+    if show_quick_open.get() {
+        let mut show_quick_open_for_done = show_quick_open;
+        let input_for_insert = input;
+        let cursor_for_insert = cursor_offset;
+        return element! {
+            QuickOpenDialog(
+                on_done: move |_| show_quick_open_for_done.set(false),
+                on_insert: move |text: String| insert_search_dialog_text(input_for_insert, cursor_for_insert, text),
+                results: Vec::<String>::new(),
+                previews: Vec::new(),
+            )
+        }
+        .into_any();
+    }
+
+    if show_global_search.get() {
+        let mut show_global_search_for_done = show_global_search;
+        let input_for_insert = input;
+        let cursor_for_insert = cursor_offset;
+        return element! {
+            GlobalSearchDialog(
+                on_done: move |_| show_global_search_for_done.set(false),
+                on_insert: move |text: String| insert_search_dialog_text(input_for_insert, cursor_for_insert, text),
+                matches: Vec::new(),
+                previews: Vec::new(),
+            )
+        }
+        .into_any();
+    }
+
+    if show_history_picker.get() {
+        let mut show_history_picker_for_cancel = show_history_picker;
+        let mut show_history_picker_for_select = show_history_picker;
+        let mut input_for_select = input;
+        let mut cursor_for_select = cursor_offset;
+        let initial_query = input.read().clone();
+        return element! {
+            HistorySearchDialog(
+                initial_query: Some(initial_query),
+                entries: Some(
+                    prompt_history::get_history()
+                        .into_iter()
+                        .map(|entry| crate::components::history_search_dialog::TimestampedHistoryEntry::new(entry.display, entry.timestamp_ms).with_pasted_contents(entry.pasted_contents))
+                        .collect(),
+                ),
+                on_select: move |entry: crate::utils::prompt_history::HistoryEntry| {
+                    let history_mode = input_modes::get_mode_from_input(&entry.display);
+                    let text = input_modes::get_value_from_input(&entry.display);
+                    input_mode.set(match history_mode {
+                        input_modes::HistoryMode::Prompt => PromptInputMode::Prompt,
+                        input_modes::HistoryMode::Bash => PromptInputMode::Bash,
+                    });
+                    cursor_for_select.set(text.len());
+                    input_for_select.set(text);
+                    pasted_contents.set(entry.pasted_contents);
+                    show_history_picker_for_select.set(false);
+                },
+                on_cancel: move |_| show_history_picker_for_cancel.set(false),
+            )
+        }
+        .into_any();
+    }
+
+    if show_background_tasks.get() {
+        let mut show_for_done = show_background_tasks;
+        let app_store_for_tasks = hooks
+            .try_use_context::<crate::state::store::AppStore>()
+            .map(|store| store.clone());
+        return element! {
+            BackgroundTasksDialog(
+                app_store: app_store_for_tasks,
+                on_done: move |_| show_for_done.set(false),
+            )
+        }
+        .into_any();
+    }
+
+    if show_teams_dialog.get() {
+        let mut show_for_done = show_teams_dialog;
+        // CC TeamsDialog's `setAppState` is the REPL's.
+        let teams_store = app_store.clone();
+        return element! {
+            TeamsDialog(
+                data: teams_dialog_data,
+                on_done: move |_| show_for_done.set(false),
+                on_action: move |action: TeamsDialogAction| {
+                    let agent_id = match action {
+                        TeamsDialogAction::Kill(agent_id) => Some((agent_id, false)),
+                        TeamsDialogAction::Shutdown(agent_id) => Some((agent_id, true)),
+                        _ => None,
+                    };
+                    if let (Some((agent_id, shutdown)), Some(store)) = (agent_id, teams_store.as_ref()) {
+                        let state = store.get();
+                        if let Some(task) = crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(&agent_id, &state.tasks) {
+                            if shutdown {
+                                crate::tasks::in_process_teammate_task::request_teammate_shutdown(&task.task_id, store);
+                            } else {
+                                crate::tasks::in_process_teammate_task::kill_in_process_teammate(&task.task_id, store);
+                            }
+                        }
+                    }
+                },
+            )
+        }
+        .into_any();
+    }
+
+    if show_bridge_dialog.get() {
+        let mut show_for_done = show_bridge_dialog;
+        let bridge_store = app_store.clone();
+        return element! {
+            BridgeDialog(
+                snapshot: bridge_dialog_snapshot,
+                on_done: move |_| show_for_done.set(false),
+                on_disconnect: move |_forget: bool| {
+                    if let Some(store) = bridge_store.as_ref() {
+                        // Maps to: CC bridge.tsx:163-172 handleDisconnect —
+                        // writes exactly enabled/explicit/outbound_only =
+                        // false (config/analytics writes stay deferred
+                        // seams). The extra connected/session_active/
+                        // reconnecting + footer_selection clears are the
+                        // Cometix stand-in for the unported useReplBridge
+                        // transport teardown, which in CC clears those flags
+                        // when the poll loop stops.
+                        // B3 flip-audit: CC bridge.tsx:164-171 —
+                        // `if (!prev.replBridgeEnabled) return prev` before
+                        // the disconnecting spread.
+                        store.set_state(|prev| {
+                            if !prev.repl_bridge_enabled {
+                                return crate::state::store::UpdateDecision::Same(());
+                            }
+                            let mut next = (**prev).clone();
+                            next.repl_bridge_enabled = false;
+                            next.repl_bridge_explicit = false;
+                            next.repl_bridge_outbound_only = false;
+                            next.repl_bridge_connected = false;
+                            next.repl_bridge_session_active = false;
+                            next.repl_bridge_reconnecting = false;
+                            next.footer_selection = None;
+                            crate::state::store::UpdateDecision::Replace {
+                                next: std::sync::Arc::new(next),
+                                result: (),
+                            }
+                        });
+                    }
+                    show_for_done.set(false);
+                },
+            )
+        }
+        .into_any();
+    }
+
+    if is_external_editor_active.get() {
+        return element! {
+            View(
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::CENTER,
+                border_style: BorderStyle::Round,
+                border_color: prompt_border_color(input_mode.get(), &theme),
+                border_left: false,
+                border_right: false,
+                width: 100pct,
+            ) {
+                Text(content: "Save and close editor to continue...".to_string(), dim: true, italic: true)
+            }
+        }
+        .into_any();
+    }
+
+    if show_fast_mode_picker.get() {
+        let mut show_for_done = show_fast_mode_picker;
+        let mut notifications_for_done = notifications.clone();
+        return element! {
+            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                FastModePicker(
+                    unavailable_reason: crate::utils::fast_mode::get_fast_mode_unavailable_reason(),
+                    // Maps to: CC `PromptInput.tsx:2684-2697`
+                    // `handleFastModeSelect`. The picker applied the choice;
+                    // any result, the cancels' included, becomes the toggle
+                    // notification. It is a `jsx: <Text>{result}</Text>`
+                    // notification, drawn without the text kind's dimColor
+                    // (`Notifications.tsx:286-289`): the plain text color.
+                    on_done: move |done: crate::types::command::LocalCommandUiDone| {
+                        show_for_done.set(false);
+                        if let Some(result) = done.result.filter(|result| !result.is_empty()) {
+                            notifications_for_done.add_notification(
+                                crate::context::notifications::Notification::text(
+                                    "fast-mode-toggled",
+                                    result,
+                                    crate::context::notifications::NotificationPriority::Immediate,
+                                )
+                                .with_color(crate::context::notifications::NotificationColor::Text)
+                                .with_timeout_ms(3000),
+                            );
+                        }
+                    },
+                )
+            }
+        }
+        .into_any();
+    }
+
+    if show_model_picker.get() {
+        let mut notifications_for_model = notifications.clone();
+        let store_for_model = app_store.clone();
+        // CC :462-464.
+        let is_fast_mode = fast_mode_feature_enabled && fast_mode_on;
+        let main_loop_model_for_session = initial_app_state
+            .as_ref()
+            .and_then(|state| state.main_loop_model_for_session.clone());
+        // Maps to: CC `PromptInput.tsx:2610-2649` `handleModelSelect`.
+        let handle_model_select =
+            move |(model, _effort): (Option<String>, Option<ModelEffortLevel>)| {
+                let mut was_fast_mode_disabled = false;
+                if let Some(store) = store_for_model.as_ref() {
+                    was_fast_mode_disabled = store.replace_with(|prev| {
+                        let disabled = crate::utils::fast_mode::is_fast_mode_enabled()
+                            && !crate::utils::fast_mode::is_fast_mode_supported_by_model(
+                                model.as_deref(),
+                            )
+                            && prev.fast_mode;
+                        prev.main_loop_model = model.clone();
+                        prev.main_loop_model_for_session = None;
+                        // Turn off fast mode if switching to a model that
+                        // doesn't support it.
+                        if disabled {
+                            prev.fast_mode = false;
+                        }
+                        disabled
+                    });
+                }
+                let mut show_model_picker = show_model_picker;
+                show_model_picker.set(false);
+                let effective_fast_mode = is_fast_mode && !was_fast_mode_disabled;
+                let mut message = format!(
+                    "Model set to {}",
+                    crate::utils::model::model::model_display_string(model.as_deref())
+                );
+                if crate::utils::extra_usage::is_billed_as_extra_usage(
+                    model.as_deref(),
+                    effective_fast_mode,
+                    crate::utils::model::model::is_opus_1m_merge_enabled(),
+                ) {
+                    message.push_str(" · Billed as extra usage");
+                }
+                if was_fast_mode_disabled {
+                    message.push_str(" · Fast mode OFF");
+                }
+                notifications_for_model.add_notification(
+                    crate::context::notifications::Notification::text(
+                        "model-switched",
+                        message,
+                        crate::context::notifications::NotificationPriority::Immediate,
+                    )
+                    .with_timeout_ms(3000),
+                );
+                crate::services::analytics::log_event(
+                    "tengu_model_picker_hotkey",
+                    serde_json::json!({"model": model}),
+                );
+            };
+        // Maps to: CC `PromptInput.tsx:2651-2653` `handleModelCancel`.
+        let handle_model_cancel = move |()| {
+            let mut show_model_picker = show_model_picker;
+            show_model_picker.set(false);
+        };
+        // Maps to: CC `PromptInput.tsx:2657-2675`.
+        return element! {
+            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                ModelPicker(
+                    initial: initial_model.clone(),
+                    session_model: main_loop_model_for_session,
+                    on_select: handle_model_select,
+                    on_cancel: handle_model_cancel,
+                    is_standalone_command: true,
+                    show_fast_mode_notice: is_fast_mode
+                        && crate::utils::fast_mode::is_fast_mode_supported_by_model(
+                            initial_model.as_deref(),
+                        )
+                        && crate::utils::fast_mode::is_fast_mode_available(),
+                )
+            }
+        }
+        .into_any();
+    }
+
+    // CC :2740-2758, returned in place of the input (:2856-2858). The toggle
+    // owns its keys; this only handles the result.
+    if show_thinking_toggle.get() {
+        let current = app_store
+            .as_ref()
+            .and_then(|store| store.get().thinking_enabled)
+            .unwrap_or(true);
+        let select_store = app_store.clone();
+        let mut select_notifications = notifications.clone();
+        return element! {
+            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                ThinkingToggle(
+                    current_value: current,
+                    is_mid_conversation: props.has_assistant_messages,
+                    // CC :2713-2733 `handleThinkingSelect`.
+                    on_select: move |enabled: bool| {
+                        if let Some(store) = select_store.as_ref() {
+                            store.replace_with(|state| state.thinking_enabled = Some(enabled));
+                        }
+                        show_thinking_toggle.set(false);
+                        crate::services::analytics::log_event(
+                            "tengu_thinking_toggled_hotkey",
+                            serde_json::json!({ "enabled": enabled }),
+                        );
+                        // `<Text color={enabled ? 'suggestion' : undefined}
+                        // dimColor={!enabled}>`: no colour renders inactive.
+                        let notification = crate::context::notifications::Notification::text(
+                            "thinking-toggled-hotkey",
+                            format!("Thinking {}", if enabled { "on" } else { "off" }),
+                            crate::context::notifications::NotificationPriority::Immediate,
+                        )
+                        .with_timeout_ms(3000);
+                        select_notifications.add_notification(if enabled {
+                            notification.with_color(
+                                crate::context::notifications::NotificationColor::Suggestion,
+                            )
+                        } else {
+                            notification
+                        });
+                    },
+                    // CC :2735-2737 `handleThinkingCancel`.
+                    on_cancel: move |_| show_thinking_toggle.set(false),
+                )
+            }
+        }
+        .into_any();
+    }
+
     let show_vim_insert_footer =
         vim_enabled && vim_mode.get() == VimMode::Insert && !history_search_active;
     let footer_height = if render_has_suggestions {
@@ -4331,6 +4351,85 @@ mod tests {
             notification(&store).map(|(_, text, _)| text),
             Some("Model set to haiku (claude-haiku-4-5-20251001) · Fast mode OFF".to_string())
         );
+    }
+
+    /// CC runs its render-body suggestion writes (`PromptInput.tsx:1515-1544`)
+    /// above every dialog return (`:2778-2966`): a suggestion that arrives
+    /// while the model picker is open, over a non-empty input, is suppressed
+    /// then, not once the picker closes.
+    #[test]
+    fn prompt_suggestion_is_suppressed_while_the_model_picker_is_open() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _isolated = IsolatedModelOptions::locked();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let store_for_tree = store.clone();
+        let suggestion = futures::executor::block_on(async move {
+            let (keys, key_events) = async_channel::unbounded();
+            let mut app = element! {
+                ContextProvider(value: Context::owned(
+                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                )) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        crate::state::app_state::AppStateProvider(
+                            prebuilt_store: Some(store_for_tree),
+                            children: crate::state::app_state::ProviderChildren::new(|| element! {
+                                PromptInput(
+                                    on_submit: move |_| {},
+                                    on_exit: move |_| {},
+                                )
+                            }.into_any()),
+                        )
+                    }
+                }
+            };
+            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(key_events).with_size(90, 24),
+            ));
+            let mut text = render_loop.next().await.expect("mount frame").to_string();
+            // A non-empty input is what makes the suggestion unshowable.
+            keys.try_send(key(KeyCode::Char('x')))
+                .expect("event channel open");
+            while !text.contains("❯ x") {
+                text = render_loop
+                    .next()
+                    .await
+                    .expect("the prompt ended")
+                    .to_string();
+            }
+            keys.try_send(key_with_modifiers(KeyCode::Char('p'), KeyModifiers::ALT))
+                .expect("event channel open");
+            while !text.contains("Select model") {
+                text = render_loop
+                    .next()
+                    .await
+                    .expect("the prompt ended")
+                    .to_string();
+            }
+            store.replace_with(|state| {
+                state.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState {
+                    text: Some("run the tests".to_string()),
+                    prompt_id: Some("user_intent".to_string()),
+                    ..Default::default()
+                };
+            });
+            // The picker does not redraw for the suggestion; moving its focus
+            // gives a frame rendered after the store change.
+            keys.try_send(key(KeyCode::Down))
+                .expect("event channel open");
+            while !text.contains("❯ 2.") {
+                text = render_loop
+                    .next()
+                    .await
+                    .expect("the prompt ended")
+                    .to_string();
+            }
+            store.get().prompt_suggestion.text.clone()
+        });
+
+        assert_eq!(suggestion, None);
     }
 
     #[test]

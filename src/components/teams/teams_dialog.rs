@@ -85,9 +85,11 @@ pub fn TeamsDialog<'a>(
     props: &mut TeamsDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let Some(data) = props.data.clone() else {
-        return element! { Fragment }.into_any();
-    };
+    // CC `initialTeams` is optional and the dialog has no early return
+    // (`TeamsDialog.tsx:81-89` `initialTeams?.[0]?.name ?? ''`): with no team
+    // it renders an empty "Team " list that Esc closes, and every hook runs
+    // on every render.
+    let data = props.data.clone().unwrap_or_default();
     let mut level = hooks.use_state(|| Level::List);
     let mut selected = hooks.use_state(|| 0usize);
     let mut prompt_expanded = hooks.use_state(|| false);
@@ -416,5 +418,53 @@ mod tests {
         assert!(text.contains("[hidden] [idle] ⏸ @reviewer (opus)"));
         assert!(text.contains("k kill"));
         assert!(text.contains("H hide/show all"));
+    }
+
+    /// CC `TeamsDialog.tsx:89` `initialTeams?.[0]?.name ?? ''` and
+    /// `TeamDetailView` (`:372-422`): no team still renders the list dialog.
+    #[test]
+    fn no_team_renders_an_empty_team_list_like_official() {
+        let text = element! { ContextProvider(value: Context::owned(*crate::utils::theme::current())) { TeamsDialog(data: None) } }.render(Some(140)).to_string();
+        assert!(text.contains("Team"), "canvas=\n{text}");
+        assert!(text.contains("0 teammates"), "canvas=\n{text}");
+        assert!(text.contains("No teammates"), "canvas=\n{text}");
+    }
+
+    /// Mounts the dialog with no team and gives it one on the same instance.
+    #[component]
+    fn TeamAppearsHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let mut team = hooks.use_state(|| None::<TeamsDialogData>);
+        hooks.use_effect(move || team.set(Some(data())), ());
+        element! { TeamsDialog(data: team.read().clone()) }
+    }
+
+    /// The dialog used to return before its hooks when it had no team, so a
+    /// team appearing afterwards called every hook for the first time and
+    /// iocraft panicked "Unexpected hook type!".
+    #[test]
+    fn survives_a_team_appearing_on_one_instance() {
+        use futures::StreamExt;
+
+        let saw_teammate = futures::executor::block_on(async {
+            let mut app = element! {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    TeamAppearsHarness
+                }
+            };
+            let mut frames = Box::pin(
+                app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(140, 30)),
+            );
+            for _ in 0..8 {
+                let Some(canvas) = frames.next().await else {
+                    break;
+                };
+                if canvas.to_string().contains("@reviewer") {
+                    return true;
+                }
+            }
+            false
+        });
+
+        assert!(saw_teammate, "the team never rendered");
     }
 }

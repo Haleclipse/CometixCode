@@ -145,21 +145,22 @@ pub fn TrustDialog<'a>(
     let focused_index = hooks.use_state(|| props.focused_index.min(option_count - 1));
     let mut pending_choice = hooks.use_state(|| Option::<TrustDialogChoice>::None);
 
-    if props.snapshot.has_trust_dialog_accepted {
-        (props.on_done)(TrustDialogAcceptResult {
-            is_home_dir: props.snapshot.is_home_dir,
-            would_set_session_trust_accepted: false,
-            would_persist_project_trust: false,
-            risk_snapshot: props.snapshot.clone(),
-        });
-        return element! { View(width: 0u32, height: 0u32) }.into_any();
-    }
-
+    // CC binds its keys above the accepted early return (Ctrl+C/D at
+    // `TrustDialog.tsx:167`, `confirm:no` at `:172`, before `:181`), so the
+    // hook sequence is the same on every render. CC's `onDone` only settles
+    // the setup-screen promise and leaves those bindings live until the next
+    // `root.render`; Cometix never mounts this dialog already accepted (the
+    // snapshot is fixed at mount and only an unaccepted one is shown), so the
+    // accepted branch and its inert handler are unreachable in production.
+    let accepted = props.snapshot.has_trust_dialog_accepted;
     hooks.use_terminal_events({
         let mut focused_index = focused_index;
         let mut pending_choice = pending_choice;
         let options = options.clone();
         move |event| {
+            if accepted {
+                return;
+            }
             let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
                 return;
             };
@@ -186,6 +187,16 @@ pub fn TrustDialog<'a>(
             }
         }
     });
+
+    if accepted {
+        (props.on_done)(TrustDialogAcceptResult {
+            is_home_dir: props.snapshot.is_home_dir,
+            would_set_session_trust_accepted: false,
+            would_persist_project_trust: false,
+            risk_snapshot: props.snapshot.clone(),
+        });
+        return element! { View(width: 0u32, height: 0u32) }.into_any();
+    }
 
     let pending = { pending_choice.read().clone() };
     if let Some(choice) = pending {
