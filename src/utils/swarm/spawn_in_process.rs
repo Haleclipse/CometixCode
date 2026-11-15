@@ -16,9 +16,11 @@ use crate::types::permissions::PermissionMode;
 use crate::utils::agent_id::format_agent_id;
 use crate::utils::teammate_context::{CreateTeammateContextConfig, create_teammate_context};
 
-/// Maps to: CC `utils/swarm/spawnInProcess.ts#SpawnContext`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Maps to: CC `utils/swarm/spawnInProcess.ts#SpawnContext` (`:51-54`).
+#[derive(Clone)]
 pub struct SpawnContext {
+    /// CC `setAppState`.
+    pub store: crate::state::store::AppStore,
     pub tool_use_id: Option<String>,
 }
 
@@ -78,25 +80,41 @@ pub async fn spawn_in_process_teammate(
         parent_session_id: parent_session_id.clone(),
     };
 
-    let task_state = register_in_process_teammate_task(RegisterInProcessTeammateParams {
-        task_id: task_id.clone(),
-        identity: identity.clone(),
-        description: teammate_description(&config.name, &config.prompt),
-        prompt: config.prompt.clone(),
-        selected_agent: None,
-        model: config.model.clone(),
-        permission_mode: if config.plan_mode_required {
-            PermissionMode::Plan
-        } else {
-            PermissionMode::Default
+    // CC `:120-122` — independent of the leader's query.
+    let abort_controller = AbortController::default();
+    // CC `:182-186` — on process exit the teammate is aborted; "task state
+    // will be updated by the execution loop when it detects abort".
+    let unregister_cleanup = {
+        let abort_controller = abort_controller.clone();
+        std::sync::Arc::new(crate::utils::cleanup_registry::register_cleanup(
+            move || {
+                let abort_controller = abort_controller.clone();
+                async move {
+                    abort_controller.abort();
+                }
+            },
+        ))
+    };
+    let task_state = register_in_process_teammate_task(
+        RegisterInProcessTeammateParams {
+            task_id: task_id.clone(),
+            identity: identity.clone(),
+            description: teammate_description(&config.name, &config.prompt),
+            prompt: config.prompt.clone(),
+            selected_agent: None,
+            model: config.model.clone(),
+            permission_mode: if config.plan_mode_required {
+                PermissionMode::Plan
+            } else {
+                PermissionMode::Default
+            },
+            tool_use_id: context.tool_use_id,
+            abort_controller: abort_controller.clone(),
+            unregister_cleanup: Some(unregister_cleanup),
         },
-        tool_use_id: context.tool_use_id,
-    });
+        &context.store,
+    );
 
-    let abort_controller = task_state
-        .abort_controller
-        .clone()
-        .unwrap_or_else(AbortController::default);
     let teammate_context = create_teammate_context(CreateTeammateContextConfig {
         agent_id: agent_id.clone(),
         agent_name: config.name,
@@ -140,6 +158,10 @@ mod tests {
             .lock()
             .unwrap();
         crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
 
         let output = spawn_in_process_teammate(
             InProcessSpawnConfig {
@@ -152,12 +174,20 @@ mod tests {
                 model: Some("sonnet".to_string()),
             },
             SpawnContext {
+                store: store.clone(),
                 tool_use_id: Some("toolu_spawn".to_string()),
             },
         )
         .await;
 
         assert!(output.success);
+        assert!(
+            store
+                .get()
+                .tasks
+                .contains_key(output.task_id.as_deref().unwrap()),
+            "CC `:191` registers through the spawn context's `setAppState`"
+        );
         assert_eq!(output.agent_id, "researcher@alpha");
         let task_id = output.task_id.clone().unwrap();
         let task = crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
@@ -174,8 +204,10 @@ mod tests {
         let teammate_context = output.teammate_context.unwrap();
         assert!(teammate_context.is_in_process);
         assert_eq!(teammate_context.agent_id, "researcher@alpha");
-        let abort = output.abort_controller.unwrap();
-        abort.abort();
+        // CC `:182-186` — the exit cleanup aborts the teammate.
+        assert!(task.unregister_cleanup.is_some());
+        crate::utils::cleanup_registry::run_cleanup_functions_sync();
         assert!(teammate_context.abort_controller.is_aborted());
+        assert!(output.abort_controller.unwrap().is_aborted());
     }
 }

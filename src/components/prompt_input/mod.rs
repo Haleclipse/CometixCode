@@ -2553,6 +2553,8 @@ pub fn PromptInput<'a>(
 
     if show_teams_dialog.get() {
         let mut show_for_done = show_teams_dialog;
+        // CC TeamsDialog's `setAppState` is the REPL's.
+        let teams_store = app_store.clone();
         return element! {
             TeamsDialog(
                 data: teams_dialog_data,
@@ -2563,12 +2565,12 @@ pub fn PromptInput<'a>(
                         TeamsDialogAction::Shutdown(agent_id) => Some((agent_id, true)),
                         _ => None,
                     };
-                    if let Some((agent_id, shutdown)) = agent_id {
+                    if let (Some((agent_id, shutdown)), Some(store)) = (agent_id, teams_store.as_ref()) {
                         if let Some(task) = crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(&agent_id) {
                             if shutdown {
-                                crate::tasks::in_process_teammate_task::request_teammate_shutdown(&task.task_id);
+                                crate::tasks::in_process_teammate_task::request_teammate_shutdown(&task.task_id, store);
                             } else {
-                                crate::tasks::in_process_teammate_task::kill_in_process_teammate(&task.task_id);
+                                crate::tasks::in_process_teammate_task::kill_in_process_teammate(&task.task_id, store);
                             }
                         }
                     }

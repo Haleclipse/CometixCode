@@ -4581,8 +4581,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             });
         }
     });
-    // Maps to: CC passing `setAppState` into task framework helpers.
-    crate::utils::task::framework::bind_task_app_store(Some(app_store.clone()));
     // Maps to: CC `useCanUseTool.tsx:55-79` — `useCanUseTool` closes over
     // `setToolUseConfirmQueue`, and the REPL passes the resulting `canUseTool`
     // into `query(...)` (`REPL.tsx:3137`, `:3409`), which is how a subagent's
@@ -8131,6 +8129,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         focused_input_dialog: focused_input_dialog.clone(),
                         idle_submit_accepted,
                     },
+                    &app_store_for_inbox,
                 );
 
                 // CC writes these with bare `setAppState` (`useInboxPoller.ts:171`,

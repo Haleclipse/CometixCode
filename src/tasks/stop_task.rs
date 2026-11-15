@@ -142,9 +142,9 @@ pub async fn stop_task(
         }),
         "local_agent" => app_store
             .is_some_and(|store| crate::tasks::local_agent_task::kill_async_agent(task_id, store)),
-        "in_process_teammate" => {
-            crate::tasks::in_process_teammate_task::kill_in_process_teammate(task_id)
-        }
+        "in_process_teammate" => app_store.is_some_and(|store| {
+            crate::tasks::in_process_teammate_task::kill_in_process_teammate(task_id, store)
+        }),
         // CC stopTask.ts:57-64 dispatches through getTaskByType, which covers
         // DreamTask.kill (`DreamTask.ts:132-157`).
         "dream" => app_store
@@ -269,7 +269,9 @@ mod tests {
             .lock()
             .unwrap();
         crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
+        let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
         let task_id = format!("teammate-{}", uuid::Uuid::new_v4());
+        let abort_controller = crate::tool::AbortController::default();
         crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
             crate::tasks::in_process_teammate_task::RegisterInProcessTeammateParams {
                 task_id: task_id.clone(),
@@ -287,16 +289,19 @@ mod tests {
                 model: None,
                 permission_mode: crate::types::permissions::PermissionMode::Default,
                 tool_use_id: Some("toolu_teammate".to_string()),
+                abort_controller: abort_controller.clone(),
+                unregister_cleanup: None,
             },
+            &store,
         );
 
-        let result = stop_task(&task_id, None).await.unwrap();
+        let result = stop_task(&task_id, Some(&store)).await.unwrap();
         assert_eq!(result.task_type, "in_process_teammate");
         assert_eq!(result.command.as_deref(), Some("review changes"));
         let task =
             crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id).unwrap();
         assert_eq!(task.status, "killed");
-        assert!(task.abort_controller.unwrap().is_aborted());
+        assert!(abort_controller.is_aborted());
         crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
     }
 }

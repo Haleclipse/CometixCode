@@ -149,11 +149,13 @@ fn teammate_user_message(content: String) -> Message {
 pub(crate) fn create_in_process_can_use_tool(
     abort_controller: AbortController,
     task_id: String,
+    store: crate::state::store::AppStore,
 ) -> crate::tool::CanUseToolCallback {
     crate::tool::CanUseToolCallback::new_async_fallible(
         move |tool, input, context, assistant_message, tool_use_id, force_decision| {
             let abort_controller = abort_controller.clone();
             let task_id = task_id.clone();
+            let store = store.clone();
             Box::pin(async move {
                 use crate::hooks::use_can_use_tool::CanUseToolResult;
                 use crate::types::permissions::{PermissionPromptChoice, PermissionPromptResponse};
@@ -220,6 +222,7 @@ pub(crate) fn create_in_process_can_use_tool(
                         crate::tasks::in_process_teammate_task::record_teammate_permission_wait_ms(
                             &task_id,
                             permission_start.elapsed().as_millis() as u64,
+                            &store,
                         );
                         response
                     }
@@ -530,23 +533,48 @@ fn send_message_to_leader(from: &str, text: String, color: Option<&str>, team_na
     }
 }
 
-/// Maps to: CC `utils/swarm/inProcessRunner.ts#sendIdleNotification`.
+/// Maps to: CC `utils/swarm/inProcessRunner.ts#sendIdleNotification` and its
+/// options object (`idleReason`, `summary`, `completedStatus`,
+/// `failureReason`).
 fn send_idle_notification(
     agent_name: &str,
     agent_color: Option<&str>,
     team_name: &str,
     idle_reason: Option<&str>,
     summary: Option<&str>,
+    completed_status: Option<&str>,
+    failure_reason: Option<&str>,
 ) {
     let notification = crate::utils::teammate_mailbox::create_idle_notification(
         agent_name,
         idle_reason,
         summary,
         None,
-        None,
-        None,
+        completed_status,
+        failure_reason,
     );
     send_message_to_leader(agent_name, notification.to_string(), agent_color, team_name);
+}
+
+/// Maps to: CC `utils/swarm/inProcessRunner.ts:1465-1532` — the catch around
+/// the teammate's loop: the failure transition (which evicts), then a
+/// `failed` idle notification carrying the error.
+fn teammate_run_failed(
+    identity: &TeammateIdentity,
+    task_id: &str,
+    error_message: &str,
+    store: &crate::state::store::AppStore,
+) {
+    fail_in_process_teammate_task(task_id, error_message, store);
+    send_idle_notification(
+        &identity.agent_name,
+        identity.color.as_deref(),
+        &identity.team_name,
+        Some("failed"),
+        None,
+        Some("failed"),
+        Some(error_message),
+    );
 }
 
 /// Maps to: CC `utils/swarm/inProcessRunner.ts` per-message body inside
@@ -556,11 +584,12 @@ pub(crate) fn mirror_teammate_live_message(
     task_id: &str,
     message: Message,
     progress_tracker: &mut crate::tasks::local_agent_task::ProgressTracker,
+    store: &crate::state::store::AppStore,
 ) -> bool {
     crate::tasks::local_agent_task::update_progress_from_message(progress_tracker, &message);
     let progress = crate::tasks::local_agent_task::get_progress_update(progress_tracker);
-    let appended = append_teammate_message(task_id, message.clone());
-    let updated = update_teammate_progress_from_message(task_id, &message, progress);
+    let appended = append_teammate_message(task_id, message.clone(), store);
+    let updated = update_teammate_progress_from_message(task_id, &message, progress, store);
     appended || updated
 }
 
@@ -628,11 +657,12 @@ async fn wait_for_next_prompt_or_shutdown_with_interval(
     identity: &TeammateIdentity,
     abort_controller: &AbortController,
     task_id: &str,
+    store: &crate::state::store::AppStore,
     poll_interval: Duration,
 ) -> WaitResult {
     let mut poll_count = 0usize;
     while !abort_controller.is_aborted() {
-        if let Some(message) = pop_pending_user_message_from_teammate(task_id) {
+        if let Some(message) = pop_pending_user_message_from_teammate(task_id, store) {
             return WaitResult::NewMessage {
                 message,
                 from: "user".to_string(),
@@ -715,16 +745,19 @@ async fn wait_for_next_prompt_or_shutdown_with_interval(
     WaitResult::Aborted
 }
 
-/// Maps to: CC `utils/swarm/inProcessRunner.ts#waitForNextPromptOrShutdown`.
+/// Maps to: CC `utils/swarm/inProcessRunner.ts#waitForNextPromptOrShutdown`
+/// (`:689-868`); `store` stands for its `getAppState`/`setAppState`.
 pub async fn wait_for_next_prompt_or_shutdown(
     identity: &TeammateIdentity,
     abort_controller: &AbortController,
     task_id: &str,
+    store: &crate::state::store::AppStore,
 ) -> WaitResult {
     wait_for_next_prompt_or_shutdown_with_interval(
         identity,
         abort_controller,
         task_id,
+        store,
         Duration::from_millis(MAILBOX_POLL_INTERVAL_MS),
     )
     .await
@@ -954,7 +987,8 @@ async fn maybe_compact_teammate_history(
 
     let mut task_messages = context_messages;
     task_messages.push(current_user_message.clone());
-    replace_teammate_messages(task_id, task_messages);
+    // CC `:1120-1124` — through the runner's `setAppState` (`:902`).
+    replace_teammate_messages(task_id, task_messages, &tool_use_context.app_store.store);
     Ok(())
 }
 
@@ -1095,13 +1129,14 @@ fn finish_teammate_turn(
     current_work: &AbortController,
     result: anyhow::Result<crate::tools::agent_tool::run_agent::RunAgentOutcome>,
     all_messages: &mut Vec<Message>,
+    store: &crate::state::store::AppStore,
 ) -> anyhow::Result<TeammateTurnVerdict> {
     // Maps to: CC `:1279-1289` — clear the turn controller ("it's no longer
     // valid"), then check the LIFECYCLE controller FIRST, because that one
-    // kills the whole teammate.
-    clear_teammate_current_work(task_id);
+    // kills the whole teammate: `break`, and the completion after the loop
+    // (`:1419-1453`) is the terminal write.
+    clear_teammate_current_work(task_id, store);
     if abort_controller.is_aborted() {
-        fail_in_process_teammate_task(task_id, "In-process teammate execution aborted");
         return Ok(TeammateTurnVerdict::Ended);
     }
 
@@ -1132,6 +1167,7 @@ fn finish_teammate_turn(
             fail_in_process_teammate_task(
                 task_id,
                 "In-process teammate unexpectedly requested foreground background transfer",
+                store,
             );
             return Ok(TeammateTurnVerdict::Ended);
         }
@@ -1170,14 +1206,7 @@ fn finish_teammate_turn(
                     all_messages.extend(aborted.agent_messages);
                 }
                 Err(error) => {
-                    fail_in_process_teammate_task(task_id, error.to_string());
-                    send_idle_notification(
-                        &identity.agent_name,
-                        identity.color.as_deref(),
-                        &identity.team_name,
-                        Some("failed"),
-                        None,
-                    );
+                    teammate_run_failed(identity, task_id, &error.to_string(), store);
                     return Err(error);
                 }
             }
@@ -1212,11 +1241,12 @@ fn finish_teammate_turn(
                 None,
                 None,
             )),
+            store,
         );
     }
 
     // Maps to: CC `:1317-1326` — idle, NOT completed, and fire the waiters.
-    mark_teammate_idle(task_id);
+    mark_teammate_idle(task_id, store);
     let peer_summary = crate::utils::teammate_mailbox::get_last_peer_dm_summary(all_messages);
     send_idle_notification(
         &identity.agent_name,
@@ -1231,6 +1261,8 @@ fn finish_teammate_turn(
             "available"
         }),
         peer_summary.as_deref(),
+        None,
+        None,
     );
     Ok(TeammateTurnVerdict::Idle)
 }
@@ -1255,6 +1287,10 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         abort_controller,
         invoking_request_id,
     } = config;
+    // CC `:902` `const { setAppState } = toolUseContext` — the spawning
+    // context's (`spawnMultiAgent.ts:931` passes `{ ...context }`), which is
+    // the leader's.
+    let store = tool_use_context.app_store.store.clone();
 
     // Maps to CC `inProcessRunner.ts:908-921`: ONE AgentContext object for the
     // teammate's whole life. Every iteration enters this same object
@@ -1300,7 +1336,11 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
 
     while !abort_controller.is_aborted() {
         if should_append_prompt_to_task {
-            append_teammate_message(&task_id, teammate_user_message(current_prompt.clone()));
+            append_teammate_message(
+                &task_id,
+                teammate_user_message(current_prompt.clone()),
+                &store,
+            );
         }
 
         let user_message = teammate_user_message(current_prompt.clone());
@@ -1311,7 +1351,7 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         // below, which is the leg `runAgent.ts:370-373` runs
         // `filterIncompleteToolCalls` over.
         let prompt_messages = vec![user_message.clone()];
-        maybe_compact_teammate_history(
+        if let Err(error) = maybe_compact_teammate_history(
             &identity,
             &task_id,
             &mut all_messages,
@@ -1319,7 +1359,13 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
             &mut tool_use_context,
             &mut teammate_replacement_state,
         )
-        .await?;
+        .await
+        {
+            // CC compacts inside the `:1020` try, so a failure lands in the
+            // `:1465` catch.
+            teammate_run_failed(&identity, &task_id, &error.to_string(), &store);
+            return Err(error);
+        }
         // Maps to: CC `inProcessRunner.ts:1128-1135`, in this order — snapshot
         // FIRST, push after, so the turn's own user message is not sent twice
         // (once as context, once as the prompt).
@@ -1327,7 +1373,7 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         all_messages.push(user_message);
 
         let current_work = AbortController::child_of(abort_controller.clone());
-        mark_teammate_running(&task_id, Some(current_work.clone()));
+        mark_teammate_running(&task_id, Some(current_work.clone()), &store);
         tool_use_context.abort_controller = current_work.clone();
         // The teammate's LIFETIME identity, on the context the RUNNER owns —
         // not the run id. CC keeps that identity in
@@ -1358,15 +1404,22 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         tool_use_context.can_use_tool = create_in_process_can_use_tool(
             tool_use_context.abort_controller.clone(),
             task_id.clone(),
+            store.clone(),
         );
         let progress_tracker = Arc::new(Mutex::new(
             crate::tasks::local_agent_task::create_progress_tracker(),
         ));
         let live_task_id = task_id.clone();
         let live_progress_tracker = Arc::clone(&progress_tracker);
+        let live_store = store.clone();
         let on_agent_message = move |message: &Message| {
             if let Ok(mut tracker) = live_progress_tracker.lock() {
-                mirror_teammate_live_message(&live_task_id, message.clone(), &mut tracker);
+                mirror_teammate_live_message(
+                    &live_task_id,
+                    message.clone(),
+                    &mut tracker,
+                    &live_store,
+                );
             }
         };
 
@@ -1472,15 +1525,17 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
             &current_work,
             result,
             &mut all_messages,
+            &store,
         )? {
-            // CC `:1288` `break`, or the port-only backgrounded case: the
-            // teammate is over and the loop's terminal write already happened.
-            TeammateTurnVerdict::Ended => return Ok(()),
+            // CC `:1288` `break`, or the port-only backgrounded case (already
+            // failed, so the completion below leaves it alone).
+            TeammateTurnVerdict::Ended => break,
             // CC falls through from `:1347` to `waitForNextPromptOrShutdown`.
             TeammateTurnVerdict::Idle => {}
         }
 
-        match wait_for_next_prompt_or_shutdown(&identity, &abort_controller, &task_id).await {
+        match wait_for_next_prompt_or_shutdown(&identity, &abort_controller, &task_id, &store).await
+        {
             WaitResult::ShutdownRequest {
                 request,
                 original_message,
@@ -1516,9 +1571,9 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         }
     }
 
-    if abort_controller.is_aborted() {
-        fail_in_process_teammate_task(&task_id, "In-process teammate execution aborted");
-    }
+    // CC `:1419-1453` — leaving the loop marks a still-running teammate
+    // completed; a kill already wrote `killed`.
+    crate::tasks::in_process_teammate_task::complete_in_process_teammate_task(&task_id, &store);
     Ok(())
 }
 
@@ -1538,7 +1593,17 @@ mod tests {
         }
     }
 
+    /// A store for the teammate writes to mirror into; the assertions read the
+    /// registry, which still holds the state.
+    fn test_store() -> crate::state::store::AppStore {
+        crate::state::store::AppStore::new(crate::state::app_state_store::AppState::default(), None)
+    }
+
     fn register_task(name: &str) -> String {
+        register_task_in(name, &test_store())
+    }
+
+    fn register_task_in(name: &str, store: &crate::state::store::AppStore) -> String {
         let task_id = format!("task-{name}-{}", uuid::Uuid::new_v4());
         crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
             crate::tasks::in_process_teammate_task::RegisterInProcessTeammateParams {
@@ -1550,7 +1615,10 @@ mod tests {
                 model: None,
                 permission_mode: crate::types::permissions::PermissionMode::Default,
                 tool_use_id: None,
+                abort_controller: AbortController::default(),
+                unregister_cleanup: None,
             },
+            store,
         );
         task_id
     }
@@ -1722,6 +1790,7 @@ mod tests {
             &task_id,
             message.clone(),
             &mut tracker,
+            &test_store(),
         ));
 
         let state = crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
@@ -2049,7 +2118,7 @@ mod tests {
     ) {
         let lifecycle = AbortController::default();
         let current_work = AbortController::child_of(lifecycle.clone());
-        mark_teammate_running(task_id, Some(current_work.clone()));
+        mark_teammate_running(task_id, Some(current_work.clone()), &test_store());
         current_work.abort();
         let result = Err(anyhow::Error::new(
             crate::tools::agent_tool::run_agent::AgentExecutionAborted { agent_messages },
@@ -2097,6 +2166,7 @@ mod tests {
             &current_work,
             result,
             &mut all_messages,
+            &test_store(),
         )
         .expect("a turn-only abort is CC's `break`, not the `:1465` catch");
 
@@ -2138,13 +2208,15 @@ mod tests {
         assert!(
             crate::tasks::in_process_teammate_task::inject_user_message_to_teammate(
                 &task_id,
-                "ok, try the other file"
+                "ok, try the other file",
+                &test_store(),
             ),
             "a live teammate accepts the leader's next prompt"
         );
         assert_eq!(
             crate::tasks::in_process_teammate_task::pop_pending_user_message_from_teammate(
-                &task_id
+                &task_id,
+                &test_store(),
             )
             .as_deref(),
             Some("ok, try the other file"),
@@ -2192,6 +2264,7 @@ mod tests {
             &current_work,
             result,
             &mut all_messages,
+            &test_store(),
         )
         .expect("a turn-only abort is CC's `break`");
 
@@ -2228,6 +2301,68 @@ mod tests {
         );
     }
 
+    /// Maps to: CC `inProcessRunner.ts:1287-1289` then `:1419-1453` — a
+    /// lifecycle abort during the turn is a `break`, not a failure; the loop's
+    /// exit then marks the teammate completed and evicts it.
+    ///
+    /// Old shape: `finish_teammate_turn` wrote `failed` with "In-process
+    /// teammate execution aborted".
+    #[test]
+    fn a_lifecycle_abort_ends_the_loop_and_the_exit_completes_the_teammate() {
+        let _task_lock = crate::tasks::in_process_teammate_task::TEST_IN_PROCESS_TEAMMATE_TASK_LOCK
+            .lock()
+            .unwrap();
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+
+        let store = test_store();
+        let identity = identity("reviewer");
+        let task_id = register_task_in("reviewer", &store);
+        let lifecycle = AbortController::default();
+        let current_work = AbortController::child_of(lifecycle.clone());
+        mark_teammate_running(&task_id, Some(current_work.clone()), &store);
+        lifecycle.abort();
+
+        let verdict = finish_teammate_turn(
+            &identity,
+            &task_id,
+            &lifecycle,
+            &current_work,
+            Err(anyhow::Error::new(
+                crate::tools::agent_tool::run_agent::AgentExecutionAborted {
+                    agent_messages: Vec::new(),
+                },
+            )),
+            &mut Vec::new(),
+            &store,
+        )
+        .expect("a lifecycle abort is CC's `break`");
+        assert!(matches!(verdict, TeammateTurnVerdict::Ended));
+        assert_eq!(
+            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
+                .unwrap()
+                .status,
+            "running",
+            "the break itself writes no terminal state"
+        );
+
+        assert!(
+            crate::tasks::in_process_teammate_task::complete_in_process_teammate_task(
+                &task_id, &store
+            )
+        );
+        assert_eq!(
+            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
+                .unwrap()
+                .status,
+            "completed"
+        );
+        assert!(!store.get().tasks.contains_key(&task_id));
+    }
+
     /// The fence on the other side of the same split: CC only swallows the turn
     /// abort. An exception that escapes the `runAgent` generator still reaches
     /// the `inProcessRunner.ts:1465` catch, which marks the task `failed`, sends
@@ -2247,7 +2382,7 @@ mod tests {
         let task_id = register_task("reviewer");
         let lifecycle = AbortController::default();
         let current_work = AbortController::child_of(lifecycle.clone());
-        mark_teammate_running(&task_id, Some(current_work.clone()));
+        mark_teammate_running(&task_id, Some(current_work.clone()), &test_store());
 
         let mut all_messages = Vec::new();
         let error = finish_teammate_turn(
@@ -2257,6 +2392,7 @@ mod tests {
             &current_work,
             Err(anyhow::anyhow!("upstream connection reset")),
             &mut all_messages,
+            &test_store(),
         )
         .expect_err("a non-abort error is CC's throw, not its break");
         assert!(error.to_string().contains("upstream connection reset"));
@@ -2273,6 +2409,19 @@ mod tests {
         assert_eq!(
             parsed.get("idleReason").and_then(serde_json::Value::as_str),
             Some("failed")
+        );
+        // CC `:1524-1528`.
+        assert_eq!(
+            parsed
+                .get("completedStatus")
+                .and_then(serde_json::Value::as_str),
+            Some("failed")
+        );
+        assert_eq!(
+            parsed
+                .get("failureReason")
+                .and_then(serde_json::Value::as_str),
+            Some("upstream connection reset")
         );
     }
 
@@ -2339,7 +2488,8 @@ mod tests {
         task_id: &str,
         tool_use_id: &str,
     ) -> crate::types::permissions::PermissionDecision {
-        let can_use_tool = create_in_process_can_use_tool(abort.clone(), task_id.to_string());
+        let can_use_tool =
+            create_in_process_can_use_tool(abort.clone(), task_id.to_string(), test_store());
         let mut context = ToolUseContext::default();
         context.tools = vec![crate::tools::bash_tool::bash_tool_schema()];
         context.agent_id = Some("reviewer@alpha".to_string());
@@ -2714,6 +2864,8 @@ mod tests {
             "alpha",
             Some("available"),
             Some("[to tester] logs"),
+            None,
+            None,
         );
         let inbox = crate::utils::teammate_mailbox::read_mailbox(
             crate::utils::swarm::constants::TEAM_LEAD_NAME,
@@ -2807,6 +2959,7 @@ mod tests {
                 &identity("reviewer"),
                 &AbortController::default(),
                 &task_id,
+                &test_store(),
                 Duration::from_millis(1),
             ),
         )
@@ -2837,6 +2990,7 @@ mod tests {
         crate::tasks::in_process_teammate_task::inject_user_message_to_teammate(
             &task_id,
             "user wakeup",
+            &test_store(),
         );
         crate::utils::teammate_mailbox::write_to_mailbox(
             "reviewer",
@@ -2855,6 +3009,7 @@ mod tests {
             &identity("reviewer"),
             &AbortController::default(),
             &task_id,
+            &test_store(),
             Duration::from_millis(1),
         )
         .await;
@@ -2918,6 +3073,7 @@ mod tests {
             &reviewer,
             &AbortController::default(),
             &task_id,
+            &test_store(),
             Duration::from_millis(1),
         )
         .await;
@@ -2946,6 +3102,7 @@ mod tests {
             &reviewer,
             &AbortController::default(),
             &task_id,
+            &test_store(),
             Duration::from_millis(1),
         )
         .await;

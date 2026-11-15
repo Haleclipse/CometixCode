@@ -4,11 +4,11 @@
 //! - CC `tasks/InProcessTeammateTask/types.ts`
 //! - CC `tasks/InProcessTeammateTask/InProcessTeammateTask.tsx`
 //!
-//! This slice ports the official task-state boundary used by teammate/swarm
-//! runtime. The `utils/swarm/spawnInProcess.ts` port creates this state; the
-//! actual in-process runner remains in the future `utils/swarm/inProcessRunner.ts`
-//! slice.
+//! The full state lives in a process registry and every write mirrors the
+//! UI subset into the store its caller passes — CC's `setAppState`, which
+//! every task function receives.
 
+use crate::state::store::AppStore;
 use crate::tool::AbortController;
 use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
 use crate::types::message::{AssistantContent, Message, UserContent, UserMessage};
@@ -59,6 +59,9 @@ pub struct InProcessTeammateTaskState {
     pub selected_agent: Option<AgentDefinition>,
     pub abort_controller: Option<AbortController>,
     pub current_work_abort_controller: Option<AbortController>,
+    /// Maps to CC `unregisterCleanup?: () => void` (`types.ts:38`): the
+    /// process-exit cleanup registered at spawn (`spawnInProcess.ts:182-186`).
+    pub unregister_cleanup: Option<Arc<crate::utils::cleanup_registry::CleanupRegistration>>,
     pub awaiting_plan_approval: bool,
     pub permission_mode: PermissionMode,
     pub error: Option<String>,
@@ -75,9 +78,11 @@ pub struct InProcessTeammateTaskState {
     pub last_reported_token_count: u64,
 }
 
-/// Minimal registration shape used by the `spawnInProcessTeammate` port.
-/// Maps to CC `utils/swarm/spawnInProcess.ts` task-state construction.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The task-state construction shared by CC's two creators: in-process
+/// (`utils/swarm/spawnInProcess.ts:157-186`) and pane-backed
+/// (`tools/shared/spawnMultiAgent.ts:786-817`). Each creates its own abort
+/// controller; only the in-process one registers an exit cleanup.
+#[derive(Clone, Debug)]
 pub struct RegisterInProcessTeammateParams {
     pub task_id: String,
     pub identity: TeammateIdentity,
@@ -87,6 +92,8 @@ pub struct RegisterInProcessTeammateParams {
     pub model: Option<String>,
     pub permission_mode: PermissionMode,
     pub tool_use_id: Option<String>,
+    pub abort_controller: AbortController,
+    pub unregister_cleanup: Option<Arc<crate::utils::cleanup_registry::CleanupRegistration>>,
 }
 
 static IN_PROCESS_TEAMMATE_TASKS: LazyLock<
@@ -199,26 +206,50 @@ pub fn teammate_task_snapshot_from(
     }
 }
 
-fn mirror_teammate_task_to_app_state(task_id: &str) {
-    let Some(task) = get_in_process_teammate_task(task_id) else {
-        // Rust-only desync (registry entry vanished under its AppState
-        // snapshot): thin direct removal; CC cannot express this state.
-        crate::utils::task::framework::remove_task_on_bound_store(task_id);
-        return;
+/// Write `snapshot` over the existing entry for `task_id` in `store` — the
+/// write half of CC's `updateTaskState(taskId, updater, setAppState)`, which
+/// leaves a task no longer in `AppState.tasks` alone (`framework.ts:54-57`):
+/// an evicted teammate is never written back. Eviction itself is the
+/// caller's: right after the runner's terminal updates
+/// (`inProcessRunner.ts:1453`, `:1506`), `STOPPED_DISPLAY_MS` after a kill
+/// (`spawnInProcess.ts:316-319`).
+fn write_existing_task(
+    task_id: &str,
+    snapshot: crate::components::spinner::teammate_tree::TeammateTaskSnapshot,
+    store: &AppStore,
+) {
+    crate::utils::task::framework::update_task_state(task_id, store, |_| {
+        Arc::new(crate::tasks::types::TaskState::InProcessTeammate(snapshot))
+    });
+}
+
+/// The registry entry for `task_id`, if any.
+fn registry_task(task_id: &str) -> Option<Arc<Mutex<InProcessTeammateTaskState>>> {
+    IN_PROCESS_TEAMMATE_TASKS
+        .lock()
+        .unwrap()
+        .get(task_id)
+        .cloned()
+}
+
+/// Apply `update` to the registry entry and, when it reports a change, write
+/// the result over the task's existing `store` entry; `None` when the task is
+/// unknown. The snapshot is taken under the task lock, with the update.
+fn update_and_mirror<R>(
+    task_id: &str,
+    store: &AppStore,
+    update: impl FnOnce(&mut InProcessTeammateTaskState) -> (bool, R),
+) -> Option<R> {
+    let task = registry_task(task_id)?;
+    let (snapshot, result) = {
+        let mut task = task.lock().unwrap();
+        let (changed, result) = update(&mut task);
+        (changed.then(|| teammate_task_snapshot_from(&task)), result)
     };
-    let snapshot = teammate_task_snapshot_from(&task);
-    crate::utils::task::framework::register_task_on_bound_store(
-        crate::tasks::types::TaskState::InProcessTeammate(snapshot),
-    );
-    if is_terminal_task_status(&task.status) {
-        // Maps to: CC `utils/swarm/inProcessRunner.ts:1422-1453 / :1476-1506`
-        // shape — updateTaskState (terminal transition with notified:true
-        // pre-set) followed by `evictTerminalTask(taskId, setAppState)`. The
-        // register above is the visibility half; the evict guards
-        // (framework.ts:131-140) decide the removal. P4 (2026-08-02):
-        // replaced the former unconditional remove.
-        crate::utils::task::framework::evict_terminal_task_on_bound_store(task_id);
+    if let Some(snapshot) = snapshot {
+        write_existing_task(task_id, snapshot, store);
     }
+    Some(result)
 }
 
 /// Maps to CC `Task.ts#isTerminalTaskStatus`.
@@ -246,9 +277,12 @@ pub fn append_capped_message<T: Clone>(prev: &[T], item: T) -> Vec<T> {
     next
 }
 
-/// Maps to CC `utils/swarm/spawnInProcess.ts` registering a teammate task.
+/// Maps to CC `registerTask(taskState, setAppState)` for a teammate task built
+/// by either creator (`spawnInProcess.ts:191`, `spawnMultiAgent.ts:819`);
+/// `store` is that creator's `setAppState`.
 pub fn register_in_process_teammate_task(
     params: RegisterInProcessTeammateParams,
+    store: &AppStore,
 ) -> InProcessTeammateTaskState {
     let state = InProcessTeammateTaskState {
         task_id: params.task_id.clone(),
@@ -270,8 +304,9 @@ pub fn register_in_process_teammate_task(
         prompt: params.prompt,
         model: params.model,
         selected_agent: params.selected_agent,
-        abort_controller: Some(AbortController::default()),
+        abort_controller: Some(params.abort_controller),
         current_work_abort_controller: None,
+        unregister_cleanup: params.unregister_cleanup,
         awaiting_plan_approval: false,
         permission_mode: params.permission_mode,
         error: None,
@@ -291,106 +326,79 @@ pub fn register_in_process_teammate_task(
         .lock()
         .unwrap()
         .insert(state.task_id.clone(), Arc::new(Mutex::new(state.clone())));
-    // Maps to: CC `registerTask(taskState, setAppState)`.
-    crate::utils::task::framework::register_task_on_bound_store(
-        crate::tasks::types::TaskState::InProcessTeammate(teammate_task_snapshot_from(
-            &state,
-        )),
+    // CC `:191` `registerTask(taskState, setAppState)`.
+    crate::utils::task::framework::register_task(
+        crate::tasks::types::TaskState::InProcessTeammate(teammate_task_snapshot_from(&state)),
+        store,
     );
     state
 }
 
-/// Maps to CC `InProcessTeammateTask.tsx#requestTeammateShutdown`.
-pub fn request_teammate_shutdown(task_id: &str) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    if task.status != "running" || task.shutdown_requested {
-        return false;
-    }
-    task.shutdown_requested = true;
-    true
+/// Maps to CC `InProcessTeammateTask.tsx#requestTeammateShutdown(taskId,
+/// setAppState)` (`:40-54`).
+pub fn request_teammate_shutdown(task_id: &str, store: &AppStore) -> bool {
+    update_and_mirror(task_id, store, |task| {
+        if task.status != "running" || task.shutdown_requested {
+            return (false, false);
+        }
+        task.shutdown_requested = true;
+        (true, true)
+    })
+    .unwrap_or(false)
 }
 
 /// Maps to CC `utils/swarm/inProcessRunner.ts` compaction branch
 /// `updateTaskState(taskId, task => ({ ...task, messages: [...] }))`.
-pub fn replace_teammate_messages(task_id: &str, messages: Vec<Message>) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    if task.status != "running" {
-        return false;
-    }
-    task.messages = messages;
-    true
+pub fn replace_teammate_messages(task_id: &str, messages: Vec<Message>, store: &AppStore) -> bool {
+    update_and_mirror(task_id, store, |task| {
+        if task.status != "running" {
+            return (false, false);
+        }
+        task.messages = messages;
+        (true, true)
+    })
+    .unwrap_or(false)
 }
 
-/// Maps to CC `InProcessTeammateTask.tsx#appendTeammateMessage`.
-pub fn append_teammate_message(task_id: &str, message: Message) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    if task.status != "running" {
-        return false;
-    }
-    task.messages = append_capped_message(&task.messages, message);
-    true
+/// Maps to CC `InProcessTeammateTask.tsx#appendTeammateMessage(taskId, message,
+/// setAppState)` (`:60-75`).
+pub fn append_teammate_message(task_id: &str, message: Message, store: &AppStore) -> bool {
+    update_and_mirror(task_id, store, |task| {
+        if task.status != "running" {
+            return (false, false);
+        }
+        task.messages = append_capped_message(&task.messages, message);
+        (true, true)
+    })
+    .unwrap_or(false)
 }
 
 /// Maps to CC `utils/swarm/inProcessRunner.ts` per-turn running update.
-pub fn mark_teammate_running(task_id: &str, current_work: Option<AbortController>) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    if is_terminal_task_status(&task.status) {
-        return false;
-    }
-    task.status = "running".to_string();
-    task.is_idle = false;
-    task.current_work_abort_controller = current_work;
-    drop(task);
-    mirror_teammate_task_to_app_state(task_id);
-    true
+pub fn mark_teammate_running(
+    task_id: &str,
+    current_work: Option<AbortController>,
+    store: &AppStore,
+) -> bool {
+    update_and_mirror(task_id, store, |task| {
+        if is_terminal_task_status(&task.status) {
+            return (false, false);
+        }
+        task.status = "running".to_string();
+        task.is_idle = false;
+        task.current_work_abort_controller = current_work;
+        (true, true)
+    })
+    .unwrap_or(false)
 }
 
-/// Maps to CC `utils/swarm/inProcessRunner.ts` clearing
-/// `currentWorkAbortController` after an iteration.
-pub fn clear_teammate_current_work(task_id: &str) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    task.current_work_abort_controller = None;
-    true
+/// Maps to CC `utils/swarm/inProcessRunner.ts:1279-1284` — an unconditional
+/// `{ ...task, currentWorkAbortController: undefined }`.
+pub fn clear_teammate_current_work(task_id: &str, store: &AppStore) -> bool {
+    update_and_mirror(task_id, store, |task| {
+        task.current_work_abort_controller = None;
+        (true, true)
+    })
+    .unwrap_or(false)
 }
 
 /// Maps to CC `utils/swarm/inProcessRunner.ts` per-message progress mirror
@@ -400,43 +408,36 @@ pub fn update_teammate_progress_from_message(
     task_id: &str,
     message: &Message,
     progress: crate::tasks::local_agent_task::AgentProgress,
+    store: &AppStore,
 ) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    if is_terminal_task_status(&task.status) {
-        return false;
-    }
-    match message {
-        Message::Assistant(assistant) => {
-            for block in &assistant.content {
-                if let AssistantContent::ToolUse(tool_use) = block {
-                    task.in_progress_tool_use_ids.insert(tool_use.id.0.clone());
+    update_and_mirror(task_id, store, |task| {
+        if is_terminal_task_status(&task.status) {
+            return (false, false);
+        }
+        match message {
+            Message::Assistant(assistant) => {
+                for block in &assistant.content {
+                    if let AssistantContent::ToolUse(tool_use) = block {
+                        task.in_progress_tool_use_ids.insert(tool_use.id.0.clone());
+                    }
                 }
             }
-        }
-        Message::User(user) => {
-            for block in &user.content {
-                if let UserContent::ToolResult(tool_result) = block {
-                    task.in_progress_tool_use_ids
-                        .remove(&tool_result.tool_use_id.0);
+            Message::User(user) => {
+                for block in &user.content {
+                    if let UserContent::ToolResult(tool_result) = block {
+                        task.in_progress_tool_use_ids
+                            .remove(&tool_result.tool_use_id.0);
+                    }
                 }
             }
+            _ => {}
         }
-        _ => {}
-    }
-    task.last_reported_tool_count = progress.tool_use_count;
-    task.last_reported_token_count = progress.token_count;
-    task.progress = Some(progress);
-    drop(task);
-    mirror_teammate_task_to_app_state(task_id);
-    true
+        task.last_reported_tool_count = progress.tool_use_count;
+        task.last_reported_token_count = progress.token_count;
+        task.progress = Some(progress);
+        (true, true)
+    })
+    .unwrap_or(false)
 }
 
 /// Maps to: CC `utils/swarm/inProcessRunner.ts:1182-1191` — the
@@ -458,122 +459,147 @@ pub fn update_teammate_progress_from_message(
 /// Terminal tasks are not written: `updateTaskState` targets a live
 /// `in_process_teammate` entry, and the reporter only fires while the runner
 /// still owns the turn.
-pub fn record_teammate_permission_wait_ms(task_id: &str, wait_ms: u64) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    if is_terminal_task_status(&task.status) {
-        return false;
-    }
-    task.total_paused_ms = Some(task.total_paused_ms.unwrap_or(0).saturating_add(wait_ms));
-    drop(task);
-    mirror_teammate_task_to_app_state(task_id);
-    true
+pub fn record_teammate_permission_wait_ms(task_id: &str, wait_ms: u64, store: &AppStore) -> bool {
+    update_and_mirror(task_id, store, |task| {
+        if is_terminal_task_status(&task.status) {
+            return (false, false);
+        }
+        task.total_paused_ms = Some(task.total_paused_ms.unwrap_or(0).saturating_add(wait_ms));
+        (true, true)
+    })
+    .unwrap_or(false)
 }
 
 /// Maps to CC `utils/swarm/inProcessRunner.ts` idle transition after a prompt.
-pub fn mark_teammate_idle(task_id: &str) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    if is_terminal_task_status(&task.status) {
-        return false;
-    }
-    task.status = "running".to_string();
-    task.is_idle = true;
-    task.current_work_abort_controller = None;
-    drop(task);
-    mirror_teammate_task_to_app_state(task_id);
-    true
+pub fn mark_teammate_idle(task_id: &str, store: &AppStore) -> bool {
+    update_and_mirror(task_id, store, |task| {
+        if is_terminal_task_status(&task.status) {
+            return (false, false);
+        }
+        task.status = "running".to_string();
+        task.is_idle = true;
+        task.current_work_abort_controller = None;
+        (true, true)
+    })
+    .unwrap_or(false)
 }
 
-/// Maps to CC `utils/swarm/inProcessRunner.ts` failure path for teammate task state.
-pub fn fail_in_process_teammate_task(task_id: &str, error: impl Into<String>) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    if is_terminal_task_status(&task.status) {
-        return false;
-    }
-    task.status = "failed".to_string();
-    // Maps to: CC `utils/swarm/inProcessRunner.ts:1489` — the failure
-    // transition pre-sets `notified: true` (no XML notification; the SDK
-    // bookend is emitted directly), which lets evictTerminalTask pass its
-    // framework.ts:133 guard. P4 (2026-08-02).
-    task.notified = true;
-    task.error = Some(error.into());
-    task.end_time_ms = Some(now_ms());
+/// The fields every terminal teammate transition clears (CC
+/// `inProcessRunner.ts:1440-1445`, `:1494-1499`, `spawnInProcess.ts:288-295`):
+/// messages down to the last one, the pending queue, the in-flight tool ids,
+/// both abort controllers and the cleanup registration, which is returned for
+/// the caller to unregister once the update is installed.
+fn clear_for_terminal_state(
+    task: &mut InProcessTeammateTaskState,
+) -> Option<Arc<crate::utils::cleanup_registry::CleanupRegistration>> {
+    task.messages = task.messages.last().cloned().into_iter().collect();
+    task.pending_user_messages.clear();
+    task.in_progress_tool_use_ids.clear();
+    task.abort_controller = None;
     task.current_work_abort_controller = None;
-    drop(task);
-    mirror_teammate_task_to_app_state(task_id);
-    true
+    task.unregister_cleanup.take()
 }
 
-/// Maps to CC `InProcessTeammateTask.tsx#injectUserMessageToTeammate`.
-pub fn inject_user_message_to_teammate(task_id: &str, message: impl Into<String>) -> bool {
-    let message = message.into();
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    if is_terminal_task_status(&task.status) {
-        return false;
-    }
-    task.pending_user_messages.push(message.clone());
-    let user_message = Message::User(UserMessage {
-        uuid: uuid::Uuid::new_v4().to_string(),
-        timestamp: chrono::Utc::now(),
-        content: vec![UserContent::Text(message)],
-        is_compact_summary: false,
-        plan_content: None,
-        image_paste_ids: None,
-        is_visible_in_transcript_only: false,
-        mcp_meta: None,
-        source_tool_assistant_uuid: None,
-        permission_mode: None,
-        origin: None,
-        summarize_metadata: None,
+/// Maps to CC `utils/swarm/inProcessRunner.ts:1419-1453` — when the teammate's
+/// loop exits, a still-running task is marked completed (`notified: true`
+/// pre-set: no XML notification); a task the kill already moved keeps the
+/// kill's fields. Either way the task is then evicted: CC's
+/// `evictTerminalTask` (`:1453`) is outside the updater and unconditional, so
+/// a killed in-process teammate leaves as soon as its runner exits, not after
+/// `STOPPED_DISPLAY_MS`. Returns whether this call made the transition.
+pub fn complete_in_process_teammate_task(task_id: &str, store: &AppStore) -> bool {
+    let outcome = update_and_mirror(task_id, store, |task| {
+        if task.status != "running" {
+            return (false, None);
+        }
+        task.status = "completed".to_string();
+        task.notified = true;
+        task.end_time_ms = Some(now_ms());
+        (true, Some(clear_for_terminal_state(task)))
     });
-    task.messages = append_capped_message(&task.messages, user_message);
-    true
+    let completed = matches!(outcome, Some(Some(_)));
+    // CC `:1434`.
+    if let Some(Some(Some(cleanup))) = outcome {
+        cleanup.unregister();
+    }
+    // CC `:1453`.
+    crate::utils::task::framework::evict_terminal_task(task_id, store);
+    completed
+}
+
+/// Maps to CC `utils/swarm/inProcessRunner.ts:1474-1506` — the failure
+/// transition: `notified: true` pre-set, `isIdle: true`, the terminal clears,
+/// then an immediate `evictTerminalTask`.
+pub fn fail_in_process_teammate_task(
+    task_id: &str,
+    error: impl Into<String>,
+    store: &AppStore,
+) -> bool {
+    let error = error.into();
+    let outcome = update_and_mirror(task_id, store, |task| {
+        if task.status != "running" {
+            return (false, None);
+        }
+        task.status = "failed".to_string();
+        task.notified = true;
+        task.error = Some(error);
+        task.is_idle = true;
+        task.end_time_ms = Some(now_ms());
+        (true, Some(clear_for_terminal_state(task)))
+    });
+    let failed = matches!(outcome, Some(Some(_)));
+    // CC `:1485`.
+    if let Some(Some(Some(cleanup))) = outcome {
+        cleanup.unregister();
+    }
+    // CC `:1506` — outside the updater, unconditional.
+    crate::utils::task::framework::evict_terminal_task(task_id, store);
+    failed
+}
+
+/// Maps to CC `InProcessTeammateTask.tsx#injectUserMessageToTeammate(taskId,
+/// message, setAppState)` (`:82-104`).
+pub fn inject_user_message_to_teammate(
+    task_id: &str,
+    message: impl Into<String>,
+    store: &AppStore,
+) -> bool {
+    let message = message.into();
+    update_and_mirror(task_id, store, |task| {
+        if is_terminal_task_status(&task.status) {
+            return (false, false);
+        }
+        task.pending_user_messages.push(message.clone());
+        let user_message = Message::User(UserMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![UserContent::Text(message)],
+            is_compact_summary: false,
+            plan_content: None,
+            image_paste_ids: None,
+            is_visible_in_transcript_only: false,
+            mcp_meta: None,
+            source_tool_assistant_uuid: None,
+            permission_mode: None,
+            origin: None,
+            summarize_metadata: None,
+        });
+        task.messages = append_capped_message(&task.messages, user_message);
+        (true, true)
+    })
+    .unwrap_or(false)
 }
 
 /// Maps to CC `utils/swarm/inProcessRunner.ts#waitForNextPromptOrShutdown`
-/// popping `pendingUserMessages[0]` from `InProcessTeammateTaskState`.
-pub fn pop_pending_user_message_from_teammate(task_id: &str) -> Option<String> {
-    let task = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()?;
-    let mut task = task.lock().unwrap();
-    if is_terminal_task_status(&task.status) || task.pending_user_messages.is_empty() {
-        return None;
-    }
-    Some(task.pending_user_messages.remove(0))
+/// popping `pendingUserMessages[0]` (`:706-725`) through `setAppState`.
+pub fn pop_pending_user_message_from_teammate(task_id: &str, store: &AppStore) -> Option<String> {
+    update_and_mirror(task_id, store, |task| {
+        if is_terminal_task_status(&task.status) || task.pending_user_messages.is_empty() {
+            return (false, None);
+        }
+        (true, Some(task.pending_user_messages.remove(0)))
+    })
+    .flatten()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -636,36 +662,76 @@ pub fn get_running_teammates_sorted() -> Vec<InProcessTeammateTaskState> {
     tasks
 }
 
-/// Maps to CC `killInProcessTeammate(...)` task-state termination side effect;
-/// full runner abort lives in the future `utils/swarm/spawnInProcess.ts` port.
-pub fn kill_in_process_teammate(task_id: &str) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
+/// Maps to CC `utils/swarm/spawnInProcess.ts:227-328`
+/// `killInProcessTeammate(taskId, setAppState)`.
+pub fn kill_in_process_teammate(task_id: &str, store: &AppStore) -> bool {
+    let Some(task) = registry_task(task_id) else {
         return false;
     };
-    let mut task = task.lock().unwrap();
-    if is_terminal_task_status(&task.status) {
-        return false;
+    let (snapshot, cleanup, team_name, agent_id) = {
+        let mut task = task.lock().unwrap();
+        // CC `:245-247`.
+        if task.status != "running" {
+            return false;
+        }
+        // CC `:256` — the lifecycle controller; the turn controller is its
+        // child (`in_process_runner.rs` creates it with `child_of`).
+        if let Some(abort) = &task.abort_controller {
+            abort.abort();
+        }
+        // CC `:283-296` — `notified: true` pre-set: no XML notification.
+        task.status = "killed".to_string();
+        task.notified = true;
+        task.end_time_ms = Some(now_ms());
+        let cleanup = clear_for_terminal_state(&mut task);
+        (
+            teammate_task_snapshot_from(&task),
+            cleanup,
+            task.identity.team_name.clone(),
+            task.identity.agent_id.clone(),
+        )
+    };
+    // CC `:237-299` — the task update and the `teamContext.teammates` removal
+    // are one `setAppState`; a task missing from `AppState.tasks` is left
+    // alone (`:239-241`).
+    store.set_state(|prev| {
+        if !prev.tasks.contains_key(task_id) {
+            return crate::state::store::UpdateDecision::Same(());
+        }
+        let mut next = (**prev).clone();
+        Arc::make_mut(&mut next.tasks).insert(
+            task_id.to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(snapshot)),
+        );
+        if let Some(team_context) = next.team_context.as_mut() {
+            if team_context.teammates.contains_key(&agent_id) {
+                Arc::make_mut(team_context).teammates.remove(&agent_id);
+            }
+        }
+        crate::state::store::UpdateDecision::Replace {
+            next: Arc::new(next),
+            result: (),
+        }
+    });
+    // CC `:259`, called inside the updater there.
+    if let Some(cleanup) = cleanup {
+        cleanup.unregister();
     }
-    if let Some(abort) = &task.abort_controller {
-        abort.abort();
+    // CC `:302-304` — outside the updater (file I/O).
+    if !team_name.is_empty() && !agent_id.is_empty() {
+        crate::utils::swarm::team_helpers::remove_member_by_agent_id(&team_name, &agent_id);
     }
-    if let Some(abort) = &task.current_work_abort_controller {
-        abort.abort();
-    }
-    task.status = "killed".to_string();
-    // Maps to: CC `utils/swarm/spawnInProcess.ts:284-286` — the kill
-    // transition writes `status: 'killed', notified: true, endTime`, so the
-    // eager eviction path (evictTerminalTask, framework.ts:133) passes its
-    // notified guard. P4 (2026-08-02).
-    task.notified = true;
-    task.end_time_ms = Some(now_ms());
-    drop(task);
-    mirror_teammate_task_to_app_state(task_id);
+    // CC `:316-319` `setTimeout(evictTerminalTask.bind(null, taskId,
+    // setAppState), STOPPED_DISPLAY_MS)` — what removes a pane-backed
+    // teammate, which has no runner to evict it on exit.
+    let task_id = task_id.to_string();
+    let store = store.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(
+            crate::utils::task::framework::STOPPED_DISPLAY_MS,
+        ));
+        crate::utils::task::framework::evict_terminal_task(&task_id, &store);
+    });
     true
 }
 
@@ -675,26 +741,20 @@ pub fn kill_in_process_teammate(task_id: &str) -> bool {
 /// `status: 'completed'` + `endTime` (no `notified`) for every task with
 /// `isInProcessTeammateTask(task) && task.identity.agentId === teammateId`,
 /// inside the same setAppState that removes the teammate from teamContext.
-/// Rust wiring note: the poll core is by-value with no store access, so the
-/// task half runs here and mirrors into `AppState.tasks` via the bound store
-/// (register only — CC's :753-765 write does not evict; the un-notified
-/// snapshot stays in the map exactly like CC's completed-but-not-notified
-/// task). Membership comes from the bound store's AppState.tasks (CC
-/// :753-754 iterates `{...prev.tasks}` entries); the registry only supplies
-/// the snapshot data. P4 (2026-08-02).
-pub fn complete_in_process_teammate_tasks_for_agent(agent_id: &str) -> usize {
+/// Rust wiring note: the poll core works on by-value copies of the AppState
+/// bags, so the task half runs here against `store` — the poller's
+/// `setAppState` — before the poll's write-back (register only: CC's
+/// :753-765 write does not evict; the un-notified snapshot stays in the map
+/// exactly like CC's completed-but-not-notified task). Membership comes from
+/// `store`'s AppState.tasks (CC :753-754 iterates `{...prev.tasks}`
+/// entries); the registry only supplies the snapshot data.
+pub fn complete_in_process_teammate_tasks_for_agent(agent_id: &str, store: &AppStore) -> usize {
     // CC useInboxPoller.ts:753-754 — `const updatedTasks = {...prev.tasks}`
     // + `Object.entries(updatedTasks)`: the write iterates only entries that
-    // currently exist in AppState.tasks. Membership therefore comes from the
-    // bound store's AppState.tasks; the never-pruned registry is only the
+    // currently exist in AppState.tasks; the never-pruned registry is only the
     // snapshot data source (agent identity + full state). A task already
-    // evicted from AppState.tasks must NOT be resurrected here. P4 review
-    // fix (2026-08-02).
-    let Some(app_tasks) =
-        crate::utils::task::framework::with_bound_task_app_store(|store| store.get().tasks.clone())
-    else {
-        return 0;
-    };
+    // evicted from AppState.tasks must NOT be resurrected here.
+    let app_tasks = store.get().tasks.clone();
     let mut completed = 0usize;
     for (task_id, app_task) in app_tasks.iter() {
         // CC :756-757 — `isInProcessTeammateTask(task)`.
@@ -725,10 +785,9 @@ pub fn complete_in_process_teammate_tasks_for_agent(agent_id: &str) -> usize {
             teammate_task_snapshot_from(&task)
         };
         // CC :759 `updatedTasks[tid] = {...task, status, endTime}` — fresh
-        // per-task reference installed into a fresh tasks map.
-        crate::utils::task::framework::register_task_on_bound_store(
-            crate::tasks::types::TaskState::InProcessTeammate(snapshot),
-        );
+        // per-task reference installed into a fresh tasks map, over the entry
+        // the snapshot above found (an eviction since then is not undone).
+        write_existing_task(task_id, snapshot, store);
         completed += 1;
     }
     completed
@@ -736,21 +795,15 @@ pub fn complete_in_process_teammate_tasks_for_agent(agent_id: &str) -> usize {
 
 /// Atomically mark a teammate task notified after TaskOutput retrieves a
 /// terminal result. Maps to CC `TaskOutputTool.tsx:259-263,314-318`.
-pub fn mark_in_process_teammate_notified(task_id: &str) -> bool {
-    let Some(task) = IN_PROCESS_TEAMMATE_TASKS
-        .lock()
-        .unwrap()
-        .get(task_id)
-        .cloned()
-    else {
-        return false;
-    };
-    let mut task = task.lock().unwrap();
-    if task.notified {
-        return false;
-    }
-    task.notified = true;
-    true
+pub fn mark_in_process_teammate_notified(task_id: &str, store: &AppStore) -> bool {
+    update_and_mirror(task_id, store, |task| {
+        if task.notified {
+            return (false, false);
+        }
+        task.notified = true;
+        (true, true)
+    })
+    .unwrap_or(false)
 }
 
 pub fn get_in_process_teammate_task(task_id: &str) -> Option<InProcessTeammateTaskState> {
@@ -782,18 +835,27 @@ mod tests {
         }
     }
 
-    fn register(name: &str, status: Option<&str>) -> String {
+    fn test_store() -> AppStore {
+        AppStore::new(crate::state::app_state_store::AppState::default(), None)
+    }
+
+    fn register(name: &str, status: Option<&str>, store: &AppStore) -> String {
         let task_id = format!("task-{name}-{}", uuid::Uuid::new_v4());
-        register_in_process_teammate_task(RegisterInProcessTeammateParams {
-            task_id: task_id.clone(),
-            identity: identity(name),
-            description: format!("{name} teammate"),
-            prompt: "help".to_string(),
-            selected_agent: None,
-            model: None,
-            permission_mode: PermissionMode::Default,
-            tool_use_id: None,
-        });
+        register_in_process_teammate_task(
+            RegisterInProcessTeammateParams {
+                task_id: task_id.clone(),
+                identity: identity(name),
+                description: format!("{name} teammate"),
+                prompt: "help".to_string(),
+                selected_agent: None,
+                model: None,
+                permission_mode: PermissionMode::Default,
+                tool_use_id: None,
+                abort_controller: AbortController::default(),
+                unregister_cleanup: None,
+            },
+            store,
+        );
         if let Some(status) = status {
             let task = IN_PROCESS_TEAMMATE_TASKS
                 .lock()
@@ -813,22 +875,18 @@ mod tests {
         // must not be re-registered by the shutdown-approval path.
         let _lock = TEST_IN_PROCESS_TEAMMATE_TASK_LOCK.lock().unwrap();
         clear_in_process_teammate_tasks_for_test();
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        crate::utils::task::framework::bind_task_app_store(Some(store.clone()));
+        let store = test_store();
 
-        let evicted_task = register("carol", None);
-        let live_task = register("carol", None);
+        let evicted_task = register("carol", None, &store);
+        let live_task = register("carol", None, &store);
         assert!(store.get().tasks.contains_key(&evicted_task));
         assert!(store.get().tasks.contains_key(&live_task));
         // Simulate a prior eviction of the first task from AppState.tasks
         // (the registry keeps its entry — it is never pruned).
-        crate::utils::task::framework::remove_task_on_bound_store(&evicted_task);
+        crate::utils::task::framework::remove_task(&evicted_task, &store);
         assert!(!store.get().tasks.contains_key(&evicted_task));
 
-        let completed = complete_in_process_teammate_tasks_for_agent("carol@team");
+        let completed = complete_in_process_teammate_tasks_for_agent("carol@team", &store);
         assert_eq!(completed, 1, "only the AppState-present entry is rewritten");
         // The evicted task stays evicted.
         assert!(!store.get().tasks.contains_key(&evicted_task));
@@ -845,8 +903,6 @@ mod tests {
             get_in_process_teammate_task(&evicted_task).unwrap().status,
             "running"
         );
-
-        crate::utils::task::framework::bind_task_app_store(None);
     }
 
     /// Maps to: CC `inProcessRunner.ts:1182-1191` (`totalPausedMs:
@@ -856,7 +912,8 @@ mod tests {
     fn permission_wait_accumulates_and_is_subtracted_from_worked_duration() {
         let _lock = TEST_IN_PROCESS_TEAMMATE_TASK_LOCK.lock().unwrap();
         clear_in_process_teammate_tasks_for_test();
-        let task_id = register("paused", None);
+        let store = test_store();
+        let task_id = register("paused", None, &store);
         assert!(
             get_in_process_teammate_task(&task_id)
                 .unwrap()
@@ -866,8 +923,8 @@ mod tests {
 
         // Two prompts in one turn accumulate; CC's `?? 0` makes the first write
         // identical to starting from zero.
-        assert!(record_teammate_permission_wait_ms(&task_id, 1_200));
-        assert!(record_teammate_permission_wait_ms(&task_id, 800));
+        assert!(record_teammate_permission_wait_ms(&task_id, 1_200, &store));
+        assert!(record_teammate_permission_wait_ms(&task_id, 800, &store));
         let state = get_in_process_teammate_task(&task_id).unwrap();
         assert_eq!(state.total_paused_ms, Some(2_000));
 
@@ -883,8 +940,8 @@ mod tests {
         assert_eq!(teammate_task_snapshot_from(&ended).worked_for_ms, Some(0));
 
         // `updateTaskState` targets a live entry; a terminal task is not written.
-        assert!(fail_in_process_teammate_task(&task_id, "boom"));
-        assert!(!record_teammate_permission_wait_ms(&task_id, 500));
+        assert!(fail_in_process_teammate_task(&task_id, "boom", &store));
+        assert!(!record_teammate_permission_wait_ms(&task_id, 500, &store));
         assert_eq!(
             get_in_process_teammate_task(&task_id)
                 .unwrap()
@@ -908,7 +965,8 @@ mod tests {
     fn teammate_progress_updates_track_tool_use_ids_like_official_runner() {
         let _lock = TEST_IN_PROCESS_TEAMMATE_TASK_LOCK.lock().unwrap();
         clear_in_process_teammate_tasks_for_test();
-        let task_id = register("progress", None);
+        let store = test_store();
+        let task_id = register("progress", None, &store);
         let assistant_tool_use = Message::Assistant(crate::types::message::AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
@@ -938,7 +996,8 @@ mod tests {
         assert!(update_teammate_progress_from_message(
             &task_id,
             &assistant_tool_use,
-            progress
+            progress,
+            &store
         ));
         let state = get_in_process_teammate_task(&task_id).unwrap();
         assert_eq!(state.progress.as_ref().unwrap().tool_use_count, 1);
@@ -971,7 +1030,8 @@ mod tests {
         assert!(update_teammate_progress_from_message(
             &task_id,
             &tool_result,
-            progress
+            progress,
+            &store
         ));
         assert!(
             get_in_process_teammate_task(&task_id)
@@ -985,24 +1045,29 @@ mod tests {
     fn teammate_message_injection_shutdown_and_lookup_follow_official_state_rules() {
         let _lock = TEST_IN_PROCESS_TEAMMATE_TASK_LOCK.lock().unwrap();
         clear_in_process_teammate_tasks_for_test();
-        let alice_task = register("alice", None);
-        let _old_alice = register("alice", Some("killed"));
-        let bob_task = register("bob", None);
+        let store = test_store();
+        let alice_task = register("alice", None, &store);
+        let _old_alice = register("alice", Some("killed"), &store);
+        let bob_task = register("bob", None, &store);
 
-        assert!(request_teammate_shutdown(&alice_task));
-        assert!(!request_teammate_shutdown(&alice_task));
+        assert!(request_teammate_shutdown(&alice_task, &store));
+        assert!(!request_teammate_shutdown(&alice_task, &store));
         assert!(
             get_in_process_teammate_task(&alice_task)
                 .unwrap()
                 .shutdown_requested
         );
 
-        assert!(inject_user_message_to_teammate(&alice_task, "hello alice"));
+        assert!(inject_user_message_to_teammate(
+            &alice_task,
+            "hello alice",
+            &store
+        ));
         let alice = get_in_process_teammate_task(&alice_task).unwrap();
         assert_eq!(alice.pending_user_messages, vec!["hello alice".to_string()]);
         assert_eq!(alice.messages.len(), 1);
         assert_eq!(
-            pop_pending_user_message_from_teammate(&alice_task).as_deref(),
+            pop_pending_user_message_from_teammate(&alice_task, &store).as_deref(),
             Some("hello alice")
         );
         assert!(
@@ -1018,8 +1083,12 @@ mod tests {
             alice_task
         );
 
-        kill_in_process_teammate(&alice_task);
-        assert!(!inject_user_message_to_teammate(&alice_task, "too late"));
+        kill_in_process_teammate(&alice_task, &store);
+        assert!(!inject_user_message_to_teammate(
+            &alice_task,
+            "too late",
+            &store
+        ));
         assert_eq!(
             find_teammate_task_by_agent_id("alice@team")
                 .unwrap()
@@ -1038,6 +1107,150 @@ mod tests {
         assert_eq!(
             get_in_process_teammate_task(&bob_task).unwrap().status,
             "running"
+        );
+    }
+
+    /// A teammate registered the way `spawnInProcessTeammate` does: with an
+    /// exit cleanup (`spawnInProcess.ts:182-186`).
+    fn register_with_cleanup(
+        name: &str,
+        store: &AppStore,
+    ) -> (
+        String,
+        Arc<crate::utils::cleanup_registry::CleanupRegistration>,
+    ) {
+        let task_id = register(name, None, store);
+        let registration = Arc::new(crate::utils::cleanup_registry::register_cleanup(|| async {}));
+        registry_task(&task_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .unregister_cleanup = Some(Arc::clone(&registration));
+        (task_id, registration)
+    }
+
+    /// CC `spawnInProcess.ts:237-320`: the kill writes `killed` + `notified`
+    /// with the terminal clears and drops the teammate from
+    /// `teamContext.teammates` in the same update, unregisters the exit
+    /// cleanup, and leaves eviction to the `STOPPED_DISPLAY_MS` timer.
+    #[test]
+    fn kill_clears_the_task_drops_the_teammate_and_defers_eviction() {
+        let _lock = TEST_IN_PROCESS_TEAMMATE_TASK_LOCK.lock().unwrap();
+        clear_in_process_teammate_tasks_for_test();
+        let store = test_store();
+        let (task_id, registration) = register_with_cleanup("dana", &store);
+        assert!(inject_user_message_to_teammate(&task_id, "one", &store));
+        assert!(inject_user_message_to_teammate(&task_id, "two", &store));
+        store.replace_with(|state| {
+            let mut team_context = crate::hooks::use_inbox_poller::InboxPollerTeamContext {
+                team_name: "team".to_string(),
+                team_file_path: String::new(),
+                lead_agent_id: "team-lead@team".to_string(),
+                self_agent_id: None,
+                self_agent_name: None,
+                is_leader: Some(true),
+                self_agent_color: None,
+                teammates: Default::default(),
+            };
+            team_context
+                .teammates
+                .insert("dana@team".to_string(), Default::default());
+            state.team_context = Some(Arc::new(team_context));
+        });
+
+        assert!(kill_in_process_teammate(&task_id, &store));
+        assert!(
+            !kill_in_process_teammate(&task_id, &store),
+            "only a running task"
+        );
+
+        let task = get_in_process_teammate_task(&task_id).unwrap();
+        assert_eq!(task.status, "killed");
+        assert!(task.notified);
+        assert_eq!(task.messages.len(), 1, "messages down to the last one");
+        assert!(task.pending_user_messages.is_empty());
+        assert!(task.abort_controller.is_none());
+        assert!(
+            !registration.unregister(),
+            "the kill unregistered the cleanup"
+        );
+        let state = store.get();
+        assert!(
+            !state
+                .team_context
+                .as_ref()
+                .unwrap()
+                .teammates
+                .contains_key("dana@team")
+        );
+        let entry = state.tasks.get(&task_id).expect("not evicted yet");
+        assert_eq!(entry.as_in_process_teammate().unwrap().status, "killed");
+    }
+
+    /// CC `inProcessRunner.ts:1419-1453` and `:1474-1506`: leaving the loop
+    /// completes a running teammate, a thrown error fails it; both pre-set
+    /// `notified`, unregister the exit cleanup and evict at once. A killed
+    /// teammate keeps the kill's fields but is evicted all the same — CC's
+    /// `evictTerminalTask` there is unconditional.
+    #[test]
+    fn runner_terminal_transitions_unregister_the_cleanup_and_evict() {
+        let _lock = TEST_IN_PROCESS_TEAMMATE_TASK_LOCK.lock().unwrap();
+        clear_in_process_teammate_tasks_for_test();
+        let store = test_store();
+
+        let (completed, registration) = register_with_cleanup("erin", &store);
+        assert!(complete_in_process_teammate_task(&completed, &store));
+        let task = get_in_process_teammate_task(&completed).unwrap();
+        assert_eq!(task.status, "completed");
+        assert!(task.notified);
+        assert!(!registration.unregister());
+        assert!(
+            !store.get().tasks.contains_key(&completed),
+            "evicted at once"
+        );
+
+        let (failed, registration) = register_with_cleanup("finn", &store);
+        assert!(fail_in_process_teammate_task(&failed, "boom", &store));
+        let task = get_in_process_teammate_task(&failed).unwrap();
+        assert_eq!(task.status, "failed");
+        assert!(task.is_idle);
+        assert!(!registration.unregister());
+        assert!(!store.get().tasks.contains_key(&failed));
+
+        let killed = register("gwen", None, &store);
+        assert!(kill_in_process_teammate(&killed, &store));
+        assert!(store.get().tasks.contains_key(&killed));
+        assert!(!complete_in_process_teammate_task(&killed, &store));
+        assert_eq!(
+            get_in_process_teammate_task(&killed).unwrap().status,
+            "killed"
+        );
+        assert!(
+            !store.get().tasks.contains_key(&killed),
+            "the runner's exit evicts the killed teammate (CC `:1453`)"
+        );
+    }
+
+    /// CC `framework.ts:54-57`: `updateTaskState` leaves a task missing from
+    /// `AppState.tasks` alone, so a write landing after an eviction — the
+    /// runner clearing its turn controller after the kill's timer evicted the
+    /// task — does not bring it back.
+    #[test]
+    fn writes_after_an_eviction_do_not_bring_the_task_back() {
+        let _lock = TEST_IN_PROCESS_TEAMMATE_TASK_LOCK.lock().unwrap();
+        clear_in_process_teammate_tasks_for_test();
+        let store = test_store();
+        let task_id = register("hana", None, &store);
+        assert!(kill_in_process_teammate(&task_id, &store));
+        // The `STOPPED_DISPLAY_MS` timer firing.
+        crate::utils::task::framework::evict_terminal_task(&task_id, &store);
+        assert!(!store.get().tasks.contains_key(&task_id));
+
+        assert!(clear_teammate_current_work(&task_id, &store));
+        assert!(!complete_in_process_teammate_task(&task_id, &store));
+        assert!(
+            !store.get().tasks.contains_key(&task_id),
+            "no write puts an evicted teammate back"
         );
     }
 }

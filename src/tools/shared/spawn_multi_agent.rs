@@ -515,7 +515,9 @@ pub async fn handle_spawn_in_process(
             plan_mode_required,
             model: Some(model.clone()),
         },
+        // CC `:899` passes the tool's `context`; its `setAppState`.
         crate::utils::swarm::spawn_in_process::SpawnContext {
+            store: context.app_store.store.clone(),
             tool_use_id: tool_use_id.map(ToOwned::to_owned),
         },
     )
@@ -755,8 +757,9 @@ fn track_teammate_in_app_state(
 }
 
 /// Maps to: CC `spawnMultiAgent.ts:760-834#registerOutOfProcessTeammateTask`
-/// parameter object (`:773-784`).
+/// parameters: `setAppState` (`:761`) and the object (`:773-784`).
 struct RegisterOutOfProcessTeammateTask<'a> {
+    store: &'a crate::state::store::AppStore,
     teammate_id: &'a str,
     sanitized_name: &'a str,
     team_name: &'a str,
@@ -783,7 +786,10 @@ fn register_out_of_process_teammate_task(params: RegisterOutOfProcessTeammateTas
             ""
         }
     );
-    let state = crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
+    // CC `:789` — no exit cleanup for a pane-backed teammate.
+    let abort_controller = crate::tool::AbortController::default();
+    // CC `:819` `registerTask(taskState, setAppState)`.
+    crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
         crate::tasks::in_process_teammate_task::RegisterInProcessTeammateParams {
             task_id: task_id.clone(),
             identity: crate::tasks::in_process_teammate_task::TeammateIdentity {
@@ -804,7 +810,10 @@ fn register_out_of_process_teammate_task(params: RegisterOutOfProcessTeammateTas
                 crate::types::permissions::PermissionMode::Default
             },
             tool_use_id: params.tool_use_id.map(ToOwned::to_owned),
+            abort_controller: abort_controller.clone(),
+            unregister_cleanup: None,
         },
+        params.store,
     );
 
     // CC `:821-833` — when abort is signaled, kill the pane using the backend
@@ -812,14 +821,12 @@ fn register_out_of_process_teammate_task(params: RegisterOutOfProcessTeammateTas
     // `kill_in_process_teammate` (the target of TaskStop and the prompt-input
     // kill) flipped the task status while the `cometix` process kept running in
     // an orphan pane.
-    if let Some(abort_controller) = state.abort_controller {
-        let _ = register_pane_kill_on_abort(
-            abort_controller,
-            params.pane_id,
-            params.inside_tmux,
-            params.backend_type,
-        );
-    }
+    let _ = register_pane_kill_on_abort(
+        abort_controller,
+        params.pane_id,
+        params.inside_tmux,
+        params.backend_type,
+    );
 
     task_id
 }
@@ -1009,6 +1016,7 @@ pub async fn handle_spawn_pane(
 
     // CC `:475-486`.
     register_out_of_process_teammate_task(RegisterOutOfProcessTeammateTask {
+        store: &context.app_store.store,
         teammate_id: &teammate_id,
         sanitized_name: &sanitized_name,
         team_name: &team_name,
@@ -1192,6 +1200,7 @@ pub async fn handle_spawn_separate_window(
     // swarm session), so `insideTmux: false` / `backendType: 'tmux'` are
     // hard-coded there too.
     register_out_of_process_teammate_task(RegisterOutOfProcessTeammateTask {
+        store: &context.app_store.store,
         teammate_id: &teammate_id,
         sanitized_name: &sanitized_name,
         team_name: &team_name,
@@ -1604,8 +1613,13 @@ mod tests {
             .lock()
             .unwrap();
         crate::tasks::in_process_teammate_task::clear_in_process_teammate_tasks_for_test();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
 
         let task_id = register_out_of_process_teammate_task(RegisterOutOfProcessTeammateTask {
+            store: &store,
             teammate_id: "reviewer@alpha",
             sanitized_name: "reviewer",
             team_name: "alpha",
@@ -1619,15 +1633,19 @@ mod tests {
             tool_use_id: Some("toolu_spawn"),
         });
 
-        let controller =
-            crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
-                .expect("task registered")
-                .abort_controller
-                .expect("out-of-process teammates carry an abort controller");
+        let task = crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id)
+            .expect("task registered");
+        assert!(
+            task.unregister_cleanup.is_none(),
+            "CC `:786-819` registers no exit cleanup for a pane-backed teammate"
+        );
+        let controller = task
+            .abort_controller
+            .expect("out-of-process teammates carry an abort controller");
         let mut listener = controller.signal();
         assert!(!controller.is_aborted());
 
-        assert!(crate::tasks::in_process_teammate_task::kill_in_process_teammate(&task_id));
+        assert!(crate::tasks::in_process_teammate_task::kill_in_process_teammate(&task_id, &store));
         assert!(controller.is_aborted());
         tokio::time::timeout(std::time::Duration::from_secs(5), listener.aborted())
             .await

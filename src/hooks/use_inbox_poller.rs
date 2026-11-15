@@ -476,6 +476,7 @@ pub fn poll_inbox_once(
     team_context: &mut Option<InboxPollerTeamContext>,
     permission_context: &mut ToolPermissionContext,
     config: &InboxPollerConfig,
+    store: &crate::state::store::AppStore,
 ) -> InboxPollOutcome {
     if !config.enabled {
         return InboxPollOutcome::default();
@@ -543,6 +544,7 @@ pub fn poll_inbox_once(
         &groups.shutdown_approvals,
         is_team_lead,
         &mut groups.regular_messages,
+        store,
     );
 
     let mut outcome = InboxPollOutcome {
@@ -1018,6 +1020,7 @@ fn handle_shutdown_approvals(
     messages: &[TeammateMessage],
     is_team_lead: bool,
     regular_messages: &mut Vec<TeammateMessage>,
+    store: &crate::state::store::AppStore,
 ) {
     if !is_team_lead {
         return;
@@ -1065,12 +1068,13 @@ fn handle_shutdown_approvals(
                 // setAppState that drops the teammate from teamContext, mark
                 // the teammate's in-process task completed so
                 // hasRunningTeammates flips false and the spinner stops.
-                // Wiring deviation (recorded): the Rust poll core is
-                // by-value with no store access, so the tasks half runs
-                // through the in-process registry + bound task store instead
-                // of this poll's write-back transaction.
+                // Wiring deviation (recorded): the Rust poll core works on
+                // by-value copies, so the tasks half writes `store` (the
+                // poller's `setAppState`) directly instead of riding this
+                // poll's write-back transaction.
                 crate::tasks::in_process_teammate_task::complete_in_process_teammate_tasks_for_agent(
                     &teammate_id,
+                    store,
                 );
                 state.inbox.messages.push(InboxQueuedMessage {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -1098,6 +1102,10 @@ mod tests {
     use crate::utils::teammate::{
         DynamicTeamContext, clear_dynamic_team_context, set_dynamic_team_context,
     };
+
+    fn test_store() -> crate::state::store::AppStore {
+        crate::state::store::AppStore::new(crate::state::app_state_store::AppState::default(), None)
+    }
 
     fn base_team_context() -> InboxPollerTeamContext {
         let mut teammates = BTreeMap::new();
@@ -1280,6 +1288,7 @@ mod tests {
                 is_loading: true,
                 ..InboxPollerConfig::default()
             },
+            &test_store(),
         );
         assert_eq!(outcome.unread_count, 1);
         assert_eq!(outcome.queued_count, 1);
@@ -1343,6 +1352,7 @@ mod tests {
                 idle_submit_accepted: false,
                 ..InboxPollerConfig::default()
             },
+            &test_store(),
         );
         assert_eq!(outcome.permission_request_count, 1);
         assert!(outcome.submitted.is_none());
@@ -1387,6 +1397,7 @@ mod tests {
             &mut team_context,
             &mut permission_context,
             &InboxPollerConfig::default(),
+            &test_store(),
         );
         assert_eq!(outcome.permission_request_count, 1);
         assert!(outcome.marked_read);
@@ -1449,6 +1460,7 @@ mod tests {
             &mut team_context,
             &mut permission_context,
             &InboxPollerConfig::default(),
+            &test_store(),
         );
         assert_eq!(outcome.shutdown_approval_count, 1);
         assert!(
@@ -1499,6 +1511,7 @@ mod tests {
             &mut team_context,
             &mut permission_context,
             &InboxPollerConfig::default(),
+            &test_store(),
         );
         assert_eq!(outcome.plan_approval_request_count, 1);
         assert!(outcome.submitted.as_deref().is_some_and(|formatted| {
@@ -1566,6 +1579,7 @@ mod tests {
             &mut team_context,
             &mut permission_context,
             &InboxPollerConfig::default(),
+            &test_store(),
         );
         assert_eq!(outcome.mode_set_request_count, 1);
         assert_eq!(outcome.team_permission_update_count, 1);

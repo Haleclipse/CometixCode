@@ -212,8 +212,8 @@ fn mark_task_notified(task_id: &str, app_store: Option<&crate::state::store::App
         })
     {
         crate::tasks::local_agent_task::mark_agent_task_notified(task_id, store);
-    } else {
-        crate::tasks::in_process_teammate_task::mark_in_process_teammate_notified(task_id);
+    } else if let Some(store) = app_store {
+        crate::tasks::in_process_teammate_task::mark_in_process_teammate_notified(task_id, store);
     }
 }
 

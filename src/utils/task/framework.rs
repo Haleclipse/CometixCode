@@ -2,23 +2,20 @@
 //!
 //! Shell, local_agent and dream tasks live whole in `AppState.tasks` and are
 //! written through these helpers. The in-process teammate registry remains
-//! for abort handles and non-UI state and mirrors into AppState through
-//! `register_task`. `update_task_on_bound_store` remains caller-less (future
-//! wiring).
+//! for abort handles and non-UI state and mirrors into the store its caller
+//! passes through `register_task`.
 
 use crate::tasks::types::TaskState;
 use crate::state::store::{AppStore, UpdateDecision};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+
+/// Maps to: CC `utils/task/framework.ts:25` — how long a killed task stays
+/// visible before eviction (`STOPPED_DISPLAY_MS = 3_000`).
+pub const STOPPED_DISPLAY_MS: u64 = 3_000;
 
 /// Maps to: CC `utils/task/framework.ts:28` — grace period for terminal
 /// local_agent tasks in the coordinator panel (`PANEL_GRACE_MS = 30_000`).
 pub const PANEL_GRACE_MS: u64 = 30_000;
-
-static BOUND_TASK_APP_STORE: OnceLock<Mutex<Option<AppStore>>> = OnceLock::new();
-
-fn bound_store() -> &'static Mutex<Option<AppStore>> {
-    BOUND_TASK_APP_STORE.get_or_init(|| Mutex::new(None))
-}
 
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -50,17 +47,6 @@ fn task_notified(task: &TaskState) -> bool {
         TaskState::Dream(task) => task.notified,
         TaskState::Other(task) => task.notified,
     }
-}
-
-/// Bind the UI AppStore so registry mutations can mirror into `AppState.tasks`.
-/// Maps to: CC passing `setAppState` into task helpers.
-pub fn bind_task_app_store(store: Option<AppStore>) {
-    *bound_store().lock().unwrap() = store;
-}
-
-pub fn with_bound_task_app_store<R>(f: impl FnOnce(&AppStore) -> R) -> Option<R> {
-    let guard = bound_store().lock().unwrap();
-    guard.as_ref().map(f)
 }
 
 /// Maps to: CC `utils/task/framework.ts:77-117` `registerTask` — the
@@ -190,26 +176,6 @@ pub fn remove_task(task_id: &str, app_store: &AppStore) {
             result: (),
         }
     });
-}
-
-/// Mirror helper used when only the bound UI store is available.
-pub fn register_task_on_bound_store(task: TaskState) {
-    with_bound_task_app_store(|store| register_task(task, store));
-}
-
-pub fn update_task_on_bound_store(
-    task_id: &str,
-    updater: impl FnOnce(&Arc<TaskState>) -> Arc<TaskState>,
-) {
-    with_bound_task_app_store(|store| update_task_state(task_id, store, updater));
-}
-
-pub fn evict_terminal_task_on_bound_store(task_id: &str) {
-    with_bound_task_app_store(|store| evict_terminal_task(task_id, store));
-}
-
-pub fn remove_task_on_bound_store(task_id: &str) {
-    with_bound_task_app_store(|store| remove_task(task_id, store));
 }
 
 #[cfg(test)]
