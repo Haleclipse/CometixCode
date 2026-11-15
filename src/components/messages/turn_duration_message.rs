@@ -28,9 +28,9 @@ fn pill_tasks_from_app_state(state: &crate::state::app_state_store::AppState) ->
                 // (pillLabel.ts:29-36).
                 team_name: String::new(),
             }),
+            TaskState::LocalAgent(_) => Some(PillTask::LocalAgent),
             TaskState::Dream(_) => Some(PillTask::Dream),
             TaskState::Other(other) => match other.task_type.as_str() {
-                "local_agent" => Some(PillTask::LocalAgent),
                 "local_workflow" => Some(PillTask::LocalWorkflow),
                 "monitor_mcp" => Some(PillTask::MonitorMcp),
                 // SEAM (producer missing): the Other stub carries no
@@ -259,24 +259,11 @@ mod tests {
         assert!(exhausted.contains("4.2K used (4K min ✓) · 2 nudges"));
     }
 
-    fn other_task(
-        id: &str,
-        task_type: &str,
-        status: &str,
-        is_backgrounded: Option<bool>,
-    ) -> crate::tasks::types::TaskState {
-        crate::tasks::types::TaskState::Other(
-            crate::tasks::types::TaskStateOther {
-                id: id.to_string(),
-                task_type: task_type.to_string(),
-                status: status.to_string(),
-                description: String::new(),
+    fn agent_task(id: &str, status: &str, is_backgrounded: bool) -> crate::tasks::types::TaskState {
+        crate::tasks::types::TaskState::LocalAgent(
+            crate::tasks::local_agent_task::LocalAgentTaskState {
                 is_backgrounded,
-                notified: false,
-                retain: Some(false),
-                evict_after: None,
-                progress_tool_uses: None,
-                progress_tokens: None,
+                ..crate::tasks::local_agent_task::local_agent_task_state_for_test(id, status)
             },
         )
     }
@@ -293,16 +280,13 @@ mod tests {
             for (id, task) in [
                 (
                     "agent-running",
-                    other_task("agent-running", "local_agent", "running", Some(true)),
+                    agent_task("agent-running", "running", true),
                 ),
                 (
                     "agent-foreground",
-                    other_task("agent-foreground", "local_agent", "running", Some(false)),
+                    agent_task("agent-foreground", "running", false),
                 ),
-                (
-                    "agent-done",
-                    other_task("agent-done", "local_agent", "completed", Some(true)),
-                ),
+                ("agent-done", agent_task("agent-done", "completed", true)),
             ] {
                 tasks.insert(id.to_string(), std::sync::Arc::new(task));
             }
@@ -322,7 +306,7 @@ mod tests {
         store.replace_with(|state| {
             std::sync::Arc::make_mut(&mut state.tasks).insert(
                 "agent-1".to_string(),
-                std::sync::Arc::new(other_task("agent-1", "local_agent", "running", Some(true))),
+                std::sync::Arc::new(agent_task("agent-1", "running", true)),
             );
         });
         let rendered = element! {

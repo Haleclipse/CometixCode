@@ -2790,19 +2790,10 @@ mod tests {
         store.replace_with(|state| {
             Arc::make_mut(&mut state.tasks).insert(
                 "agent-1".to_string(),
-                Arc::new(crate::tasks::types::TaskState::Other(
-                    crate::tasks::types::TaskStateOther {
-                        id: "agent-1".to_string(),
-                        task_type: "local_agent".to_string(),
-                        status: "running".to_string(),
-                        description: String::new(),
-                        is_backgrounded: Some(true),
-                        notified: false,
-                        retain: Some(false),
-                        evict_after: None,
-                        progress_tool_uses: None,
-                        progress_tokens: None,
-                    },
+                Arc::new(crate::tasks::types::TaskState::LocalAgent(
+                    crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                        "agent-1", "running",
+                    ),
                 )),
             );
         });

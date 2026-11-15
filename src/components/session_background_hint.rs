@@ -375,7 +375,6 @@ mod tests {
             fn drop(&mut self) {
                 for (id, owner) in &self.0 {
                     agents::unregister_agent_foreground(id, owner);
-                    agents::remove_local_agent_task_entry(id);
                 }
             }
         }
@@ -398,26 +397,16 @@ mod tests {
         assert!(background_all(&store));
         assert!(!has_foreground_tasks(&store.get()));
         assert!(
-            agents::get_local_agent_task(&current_id)
+            agents::get_local_agent_task(&current_id, &store)
                 .unwrap()
                 .is_backgrounded
         );
-        for id in [&foreign_id, &removed_id] {
-            assert!(!agents::get_local_agent_task(id).unwrap().is_backgrounded);
-        }
-
-        // JS !undefined is true. A missing richer registry entry does not
-        // make an AppState member ineligible; the registry only supplies type.
-        agents::remove_local_agent_task_entry(&current_id);
-        store.replace_with(|state| {
-            let task = Arc::make_mut(&mut state.tasks)
-                .get_mut(&current_id)
-                .unwrap();
-            if let crate::tasks::types::TaskState::Other(agent) = Arc::make_mut(task) {
-                agent.is_backgrounded = None;
-            }
-        });
-        assert!(has_foreground_tasks(&store.get()));
+        assert!(
+            !agents::get_local_agent_task(&foreign_id, &outside)
+                .unwrap()
+                .is_backgrounded,
+            "a task in another store is not backgrounded"
+        );
     }
 
     #[test]

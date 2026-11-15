@@ -135,9 +135,13 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
         ContextName::Chat,
         || true,
         move || {
-            let running = crate::tasks::local_agent_task::running_local_agent_tasks();
+            // CC `:225-228` — reads the tasks from the store directly.
+            let has_running_agents = app_store.get().tasks.values().any(|task| {
+                crate::tasks::local_agent_task::is_local_agent_task(task)
+                    .is_some_and(|task| task.status == "running")
+            });
             let mut notifications = notifications.clone();
-            if running.is_empty() {
+            if !has_running_agents {
                 notifications.add_notification(
                     crate::context::notifications::Notification::text(
                         "kill-agents-none",
@@ -161,6 +165,10 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
                 // setAppState)`.
                 let killed =
                     crate::tasks::local_agent_task::kill_all_running_agent_tasks(&app_store);
+                // CC `:177` — nothing running by now: no summary.
+                if killed.is_empty() {
+                    return true;
+                }
                 let descriptions = killed
                     .iter()
                     .map(|task| format!("\"{}\"", task.description))

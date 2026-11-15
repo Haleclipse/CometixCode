@@ -2,24 +2,18 @@
 //!
 //! Maps to CC `tasks/LocalAgentTask/LocalAgentTask.tsx`.
 //!
-//! This module owns the local-agent task registry, output-file initialization,
-//! progress snapshots, completion/failure transitions, and task-notification XML
-//! assembly. The rich state (abort handles, messages, progress) lives in the
-//! in-memory registry; every lifecycle transition mirrors the UI-visible subset
-//! into `AppState.tasks` (`mirror_task_to_app_state`). Until the registry
-//! dissolves into `AppState.tasks`, the mirror's actual consumers are: the
-//! `/clear` partition (`commands/clear/conversation.rs`), the turn-duration
-//! line (`components/messages/turn_duration_message.rs`), the
-//! stop/evict lookups (`tasks/stop_task.rs`,
-//! `utils/task/framework.rs::evict_terminal_task`), and change notification
-//! (PromptInput's `s.tasks` subscription schedules the frame on which the
-//! footer pill / ↓ tasks dialog re-read the registry snapshot — the items
-//! themselves still come from the registry, not from AppState).
+//! The task state lives whole in `AppState.tasks` as `TaskState::LocalAgent`.
+//! Every function takes the write handle its CC twin takes (`setAppState`)
+//! and writes through `utils/task/framework.rs`; a check-and-write that CC
+//! splits across `getAppState()` and `setAppState()` runs inside one updater
+//! here, since another thread can write between the two.
 
 use crate::constants::xml::{
     OUTPUT_FILE_TAG, STATUS_TAG, SUMMARY_TAG, TASK_ID_TAG, TASK_NOTIFICATION_TAG, TOOL_USE_ID_TAG,
     WORKTREE_BRANCH_TAG, WORKTREE_PATH_TAG, WORKTREE_TAG,
 };
+use crate::state::store::{AppStore, UpdateDecision};
+use crate::tasks::types::TaskState;
 use crate::tool::AbortController;
 use crate::tools::agent_tool::agent_tool_utils::CompletedAgentRun;
 use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
@@ -125,7 +119,7 @@ pub fn get_progress_update(tracker: &ProgressTracker) -> AgentProgress {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LocalAgentTaskState {
     pub task_id: String,
     pub task_type: String,
@@ -162,6 +156,74 @@ pub struct LocalAgentTaskState {
     /// the terminal transitions (`:379`, `:526`, `:556`).
     pub evict_after: Option<u64>,
 }
+
+/// The abort controller compares by handle identity, so the state is `Eq` and
+/// `Arc<TaskState>` keeps its pointer fast path in the AppState selectors
+/// (same shape as `LocalShellTaskState`'s handles).
+impl PartialEq for LocalAgentTaskState {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            task_id,
+            task_type,
+            status,
+            agent_id,
+            prompt,
+            selected_agent,
+            agent_type,
+            description,
+            model,
+            error,
+            result,
+            progress,
+            retrieved,
+            messages,
+            last_reported_tool_count,
+            last_reported_token_count,
+            is_backgrounded,
+            pending_messages,
+            retain,
+            disk_loaded,
+            start_time_ms,
+            end_time_ms,
+            tool_use_id,
+            output_file,
+            abort_controller,
+            unregister_cleanup,
+            notified,
+            evict_after,
+        } = self;
+        *task_id == other.task_id
+            && *task_type == other.task_type
+            && *status == other.status
+            && *agent_id == other.agent_id
+            && *prompt == other.prompt
+            && *selected_agent == other.selected_agent
+            && *agent_type == other.agent_type
+            && *description == other.description
+            && *model == other.model
+            && *error == other.error
+            && *result == other.result
+            && *progress == other.progress
+            && *retrieved == other.retrieved
+            && *messages == other.messages
+            && *last_reported_tool_count == other.last_reported_tool_count
+            && *last_reported_token_count == other.last_reported_token_count
+            && *is_backgrounded == other.is_backgrounded
+            && *pending_messages == other.pending_messages
+            && *retain == other.retain
+            && *disk_loaded == other.disk_loaded
+            && *start_time_ms == other.start_time_ms
+            && *end_time_ms == other.end_time_ms
+            && *tool_use_id == other.tool_use_id
+            && *output_file == other.output_file
+            && abort_controller.same_identity(&other.abort_controller)
+            && *unregister_cleanup == other.unregister_cleanup
+            && *notified == other.notified
+            && *evict_after == other.evict_after
+    }
+}
+
+impl Eq for LocalAgentTaskState {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalAgentTaskOutputSnapshot {
@@ -214,12 +276,14 @@ pub struct ForegroundAgentRegistration {
     pub cancel_auto_background: Option<AutoBackgroundCancel>,
 }
 
-static LOCAL_AGENT_TASKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<LocalAgentTaskState>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Maps to CC `backgroundSignalResolvers` (`LocalAgentTask.tsx:634`).
 static BACKGROUND_SIGNAL_RESOLVERS: LazyLock<
     Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Serializes tests over the process-wide state agent tasks still touch:
+/// `BACKGROUND_SIGNAL_RESOLVERS`, the task-output directory and the cleanup
+/// registry. The task state itself lives in each test's own store.
 #[cfg(test)]
 pub static TEST_LOCAL_AGENT_TASK_LOCK: LazyLock<TestStateLock> = LazyLock::new(TestStateLock::new);
 
@@ -227,103 +291,39 @@ fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
-/// Maps to CC `LocalAgentTask.tsx#isLocalAgentTask`.
-pub fn is_local_agent_task(task_type: &str) -> bool {
-    task_type == "local_agent"
-}
-
-/// Mirror the registry snapshot for `task_id` into `AppState.tasks` as a
-/// `TaskState::Other` stub so the footer pill, the ↓ tasks dialog, and the
-/// `/clear` partition see local_agent tasks.
-///
-/// Maps to: CC `tasks/LocalAgentTask/LocalAgentTask.tsx` writing every
-/// lifecycle transition into `AppState.tasks` through
-/// `registerTask`/`updateTaskState`/`setAppState` (`:627`, `:699`, `:708-717`,
-/// `:752-764` and the terminal transitions at `:379`/`:526`/`:556`). Rust
-/// keeps the rich state (abort handles, messages, progress) in
-/// `LOCAL_AGENT_TASKS` and projects the UI-visible subset into `store`, the
-/// `setAppState` the caller was handed.
-///
-/// Lock ordering: registry locks are taken and RELEASED before the store
-/// write — never call this while holding a task's Mutex guard.
-fn mirror_task_to_app_state(task_id: &str, store: &crate::state::store::AppStore) {
-    let Some(task) = get_local_agent_task(task_id) else {
-        return;
-    };
-    crate::utils::task::framework::register_task(
-        crate::tasks::types::TaskState::Other(
-            crate::tasks::types::TaskStateOther {
-                id: task.task_id.clone(),
-                task_type: task.task_type.clone(),
-                status: task.status,
-                description: task.description,
-                is_backgrounded: Some(task.is_backgrounded),
-                // CC `LocalAgentTask.tsx:191` declares `retain: boolean`
-                // required, so the field is always present on the mirror.
-                retain: Some(task.retain),
-                notified: task.notified,
-                evict_after: task.evict_after,
-                // CC `LocalAgentTask.tsx:178` `progress` — the two-field
-                // projection the `Other` stub carries.
-                progress_tool_uses: task
-                    .progress
-                    .as_ref()
-                    .map(|progress| progress.tool_use_count),
-                progress_tokens: task.progress.as_ref().map(|progress| progress.token_count),
-            },
-        ),
-        store,
-    );
-}
-
-/// Registry-side `registerTask` for a pre-built local_agent-family state.
-/// Main-session tasks reuse `LocalAgentTaskState` (CC
-/// `LocalMainSessionTask.ts:54-57`), and the registry statics are
-/// module-private — this is the insert seam `local_main_session_task` builds
-/// on. Maps to CC `utils/task/framework.ts` `registerTask(taskState,
-/// setAppState)` applied to that state.
-pub(crate) fn insert_task_state(state: LocalAgentTaskState, store: &crate::state::store::AppStore) {
-    let task_id = state.task_id.clone();
-    LOCAL_AGENT_TASKS
-        .lock()
-        .unwrap()
-        .insert(task_id.clone(), Arc::new(Mutex::new(state)));
-    mirror_task_to_app_state(&task_id, store);
-}
-
-/// Registry-side `updateTaskState` + AppState mirror for local_agent-family
-/// entries. Returns `None` when the task is unknown. Maps to CC
-/// `utils/task/framework.ts` `updateTaskState` applied to the registry copy.
-///
-/// CC framework.ts:59-63 — an updater that returns the same reference does
-/// NOT notify subscribers. The `&mut` closure cannot express reference
-/// identity, so the closest carrier is a value comparison: an update that
-/// changed nothing skips the mirror (and with it the store install/notify).
-/// Real progress changes still differ in value (the mirror projects
-/// `progress_tool_uses`/`progress_tokens`), so they notify as before.
-pub(crate) fn update_task_state_and_mirror<R>(
-    task_id: &str,
-    store: &crate::state::store::AppStore,
-    update: impl FnOnce(&mut LocalAgentTaskState) -> R,
-) -> Option<R> {
-    let task = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned()?;
-    let (result, changed) = {
-        let mut task = task.lock().unwrap();
-        let before = task.clone();
-        let result = update(&mut task);
-        (result, *task != before)
-    };
-    if changed {
-        mirror_task_to_app_state(task_id, store);
+/// Maps to CC `LocalAgentTask.tsx#isLocalAgentTask` (`:201-208`); the enum
+/// discriminant is the runtime guard, as in
+/// `local_shell_task::guards::is_local_shell_task`.
+pub fn is_local_agent_task(task: &TaskState) -> Option<&LocalAgentTaskState> {
+    match task {
+        TaskState::LocalAgent(task) => Some(task),
+        _ => None,
     }
-    Some(result)
+}
+
+/// Maps to CC `updateTaskState<LocalAgentTaskState>(taskId, setAppState,
+/// updater)` (`utils/task/framework.ts:48-72`). The updater receives the
+/// stored state and returns `None` for CC's `return task` — the same
+/// reference, so nothing is written and nobody is notified. A non-local_agent
+/// entry under the id is left alone.
+pub(crate) fn update_task_state(
+    task_id: &str,
+    store: &AppStore,
+    updater: impl FnOnce(&LocalAgentTaskState) -> Option<LocalAgentTaskState>,
+) {
+    crate::utils::task::framework::update_task_state(task_id, store, |task| {
+        match is_local_agent_task(task).and_then(updater) {
+            Some(next) => Arc::new(TaskState::LocalAgent(next)),
+            None => Arc::clone(task),
+        }
+    });
 }
 
 /// CC `registerCleanup(async () => { killAsyncAgent(agentId, setAppState) })`
 /// (`LocalAgentTask.tsx:620-622`, `:669-671`).
 fn register_kill_cleanup(
     task_id: &str,
-    store: &crate::state::store::AppStore,
+    store: &AppStore,
 ) -> Arc<crate::utils::cleanup_registry::CleanupRegistration> {
     let task_id = task_id.to_string();
     let store = store.clone();
@@ -338,43 +338,12 @@ fn register_kill_cleanup(
     ))
 }
 
-/// Maps to: CC `utils/task/framework.ts:87-97` — re-registering an existing
-/// task MERGES: the new state wins except `retain`, `startTime`
-/// (`start_time_ms`), `messages`, `diskLoaded` (`disk_loaded`) and
-/// `pendingMessages` (`pending_messages`), which are carried forward from the
-/// existing entry (CC's comment: the user's just-appended prompt lives in
-/// `messages` and isn't on disk yet). Registry-side twin of the AppState-side
-/// merge in `utils/task/framework.rs::register_task`.
-///
-/// Consequence for the resume path (`resume_agent.rs` re-registers a live
-/// agent id through `register_async_agent`): elapsed time stays
-/// continuous (`start_time_ms` survives the replace, keeping the panel sort
-/// stable), and messages queued via SendMessage plus the viewed transcript
-/// survive the re-registration instead of resetting.
-fn merge_reregistered_task_state(state: &mut LocalAgentTaskState) {
-    let existing = LOCAL_AGENT_TASKS
-        .lock()
-        .unwrap()
-        .get(&state.task_id)
-        .cloned();
-    let Some(existing) = existing else {
-        return;
-    };
-    let existing = existing.lock().unwrap();
-    // CC :91-95 — the five carried-forward fields; everything else (status,
-    // description, progress, …) comes from the new state.
-    state.retain = existing.retain;
-    state.start_time_ms = existing.start_time_ms;
-    state.messages = existing.messages.clone();
-    state.disk_loaded = existing.disk_loaded;
-    state.pending_messages = existing.pending_messages.clone();
-}
-
 /// Maps to CC `LocalAgentTask.tsx#registerAsyncAgent` (`:574-630`); `store` is
-/// its `setAppState`.
+/// its `setAppState`. Returns the state as built, before `registerTask`'s
+/// re-register merge (CC `:627-629`).
 pub fn register_async_agent(
     params: RegisterAsyncAgentParams,
-    store: &crate::state::store::AppStore,
+    store: &AppStore,
 ) -> LocalAgentTaskState {
     let transcript_path =
         crate::utils::session_storage::get_agent_transcript_path(&params.agent_id);
@@ -383,7 +352,7 @@ pub fn register_async_agent(
         .display()
         .to_string();
     let abort_controller = AbortController::default();
-    let mut state = LocalAgentTaskState {
+    let state = LocalAgentTaskState {
         task_id: params.agent_id.clone(),
         task_type: "local_agent".to_string(),
         status: "running".to_string(),
@@ -414,15 +383,8 @@ pub fn register_async_agent(
         notified: false,
         evict_after: None,
     };
-    // CC framework.ts:87-97 — the resume path re-registers a live id; carry
-    // forward the UI-held/merge-listed fields instead of resetting them.
-    merge_reregistered_task_state(&mut state);
-    LOCAL_AGENT_TASKS
-        .lock()
-        .unwrap()
-        .insert(state.task_id.clone(), Arc::new(Mutex::new(state.clone())));
-    // Maps to CC `LocalAgentTask.tsx:627` `registerTask(taskState, setAppState)`.
-    mirror_task_to_app_state(&state.task_id, store);
+    // CC `:627` `registerTask(taskState, setAppState)`.
+    crate::utils::task::framework::register_task(TaskState::LocalAgent(state.clone()), store);
     state
 }
 
@@ -430,7 +392,7 @@ pub fn register_async_agent(
 /// `store` is its `setAppState`.
 pub fn register_agent_foreground(
     params: RegisterAgentForegroundParams,
-    store: &crate::state::store::AppStore,
+    store: &AppStore,
 ) -> ForegroundAgentRegistration {
     let transcript_path =
         crate::utils::session_storage::get_agent_transcript_path(&params.agent_id);
@@ -439,7 +401,8 @@ pub fn register_agent_foreground(
         .display()
         .to_string();
     let abort_controller = AbortController::default();
-    let mut state = LocalAgentTaskState {
+    let task_id = params.agent_id.clone();
+    let state = LocalAgentTaskState {
         task_id: params.agent_id.clone(),
         task_type: "local_agent".to_string(),
         status: "running".to_string(),
@@ -470,29 +433,23 @@ pub fn register_agent_foreground(
         notified: false,
         evict_after: None,
     };
-    // CC framework.ts:87-97 — same re-register merge as the async path.
-    merge_reregistered_task_state(&mut state);
-    LOCAL_AGENT_TASKS
-        .lock()
-        .unwrap()
-        .insert(state.task_id.clone(), Arc::new(Mutex::new(state.clone())));
 
+    // CC `:693-697`.
     let (sender, background_signal) = tokio::sync::watch::channel(false);
     BACKGROUND_SIGNAL_RESOLVERS
         .lock()
         .unwrap()
-        .insert(state.task_id.clone(), sender);
+        .insert(task_id.clone(), sender);
 
-    // Maps to CC `LocalAgentTask.tsx:699` `registerTask(taskState, setAppState)`
-    // (after the backgroundSignal promise is created, before auto-background).
-    mirror_task_to_app_state(&state.task_id, store);
+    // CC `:699` `registerTask(taskState, setAppState)`.
+    crate::utils::task::framework::register_task(TaskState::LocalAgent(state), store);
 
     // CC `:702-731`: the timer captures `setAppState`.
     let cancel_auto_background = params.auto_background_ms.and_then(|milliseconds| {
         (milliseconds > 0).then(|| {
             let cancelled = Arc::new(AtomicBool::new(false));
             let cancelled_for_thread = cancelled.clone();
-            let task_id = state.task_id.clone();
+            let task_id = task_id.clone();
             let store = store.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(milliseconds));
@@ -505,7 +462,7 @@ pub fn register_agent_foreground(
     });
 
     ForegroundAgentRegistration {
-        task_id: state.task_id,
+        task_id,
         background_signal,
         cancel_auto_background,
     }
@@ -513,24 +470,25 @@ pub fn register_agent_foreground(
 
 /// Maps to CC `LocalAgentTask.tsx:740-774` `backgroundAgentTask(taskId,
 /// getAppState, setAppState)`; `store` stands for both.
-pub fn background_agent_task(task_id: &str, store: &crate::state::store::AppStore) -> bool {
-    let Some(task) = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned() else {
-        return false;
-    };
-    {
-        let mut task = task.lock().unwrap();
-        // CC `:747` — `if (!isLocalAgentTask(task) || task.isBackgrounded)
-        // return false`: the missing-entry arm above is the guard's first
-        // half; there is NO status condition (a terminal foreground task can
-        // still be flipped, exactly as in CC).
+pub fn background_agent_task(task_id: &str, store: &AppStore) -> bool {
+    // CC `:745-764`: the `isBackgrounded` check reads `getAppState()` and the
+    // flip is a separate `setAppState`; here both run in one updater. There is
+    // NO status condition — a terminal foreground task can still be flipped.
+    let mut backgrounded = false;
+    update_task_state(task_id, store, |task| {
         if task.is_backgrounded {
-            return false;
+            return None;
         }
-        task.is_backgrounded = true;
+        backgrounded = true;
+        Some(LocalAgentTaskState {
+            is_backgrounded: true,
+            ..task.clone()
+        })
+    });
+    if !backgrounded {
+        return false;
     }
-    // Maps to CC `:752-764` setAppState `{...prevTask, isBackgrounded: true}`,
-    // applied before the background-signal resolver fires (`:766-771`).
-    mirror_task_to_app_state(task_id, store);
+    // CC `:766-771`.
     if let Some(sender) = BACKGROUND_SIGNAL_RESOLVERS.lock().unwrap().remove(task_id) {
         let _ = sender.send(true);
     }
@@ -539,70 +497,65 @@ pub fn background_agent_task(task_id: &str, store: &crate::state::store::AppStor
 
 /// Maps to CC `LocalAgentTask.tsx#unregisterAgentForeground(taskId,
 /// setAppState)` (`:779-804`).
-pub fn unregister_agent_foreground(task_id: &str, store: &crate::state::store::AppStore) -> bool {
+pub fn unregister_agent_foreground(task_id: &str, store: &AppStore) -> bool {
     BACKGROUND_SIGNAL_RESOLVERS.lock().unwrap().remove(task_id);
-    // CC `:788-800` checks `isBackgrounded` and drops the entry in one
-    // updater; the registry lock spans both here so the auto-background
-    // thread cannot flip the flag in between.
-    let removed = {
-        let mut tasks = LOCAL_AGENT_TASKS.lock().unwrap();
-        let Some(task) = tasks.get(task_id) else {
-            return false;
+    let mut cleanup = None;
+    // CC `:788-800`.
+    let removed = store.set_state(|prev| {
+        let Some(task) = prev
+            .tasks
+            .get(task_id)
+            .and_then(|task| is_local_agent_task(task))
+        else {
+            return UpdateDecision::Same(false);
         };
-        if task.lock().unwrap().is_backgrounded {
-            return false;
+        if task.is_backgrounded {
+            return UpdateDecision::Same(false);
         }
-        tasks.remove(task_id)
-    };
-    let Some(removed) = removed else {
-        return false;
-    };
-    // Maps to CC `:788-799` — the AppState entry is dropped with the
-    // registration (`const {[taskId]: removed, ...rest} = prev.tasks`).
-    crate::utils::task::framework::remove_task(task_id, store);
-    // CC `:796`, `:803`: its `unregisterCleanup`, called outside the updater.
-    let cleanup = removed.lock().unwrap().unregister_cleanup.clone();
+        // CC `:796`.
+        cleanup = task.unregister_cleanup.clone();
+        let mut next = (**prev).clone();
+        Arc::make_mut(&mut next.tasks).remove(task_id);
+        UpdateDecision::Replace {
+            next: Arc::new(next),
+            result: true,
+        }
+    });
+    // CC `:803`: called outside the updater.
     if let Some(cleanup) = cleanup {
         cleanup.unregister();
     }
-    true
+    removed
 }
 
 /// CC `abortSpeculation(setAppState)` (`LocalAgentTask.tsx:317`).
-fn abort_speculation_for_task_notification(store: &crate::state::store::AppStore) -> bool {
+fn abort_speculation_for_task_notification(store: &AppStore) -> bool {
     crate::services::prompt_suggestion::speculation::abort_speculation_for_store(store)
 }
 
 /// Maps to CC `LocalAgentTask.tsx#updateAgentProgress(taskId, progress,
-/// setAppState)`.
-pub fn update_agent_progress(
-    task_id: &str,
-    progress: AgentProgress,
-    store: &crate::state::store::AppStore,
-) {
-    let Some(task) = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned() else {
-        return;
-    };
-    {
-        let mut task = task.lock().unwrap();
-        // CC `LocalAgentTask.tsx:436-438` — non-running updater returns the
-        // same reference (no notify), so the mirror below is skipped too.
+/// setAppState)` (`:430-448`).
+pub fn update_agent_progress(task_id: &str, progress: AgentProgress, store: &AppStore) {
+    update_task_state(task_id, store, |task| {
         if task.status != "running" {
-            return;
+            return None;
         }
+        // CC `:440-445` — a truthy existing summary survives the update.
+        use crate::utils::process_env::JsTruthy;
         let summary = task
             .progress
             .as_ref()
-            .and_then(|progress| progress.summary.clone());
-        task.progress = Some(AgentProgress {
-            summary,
-            ..progress
-        });
-    }
-    // CC `LocalAgentTask.tsx:430-448` — updateAgentProgress IS a setAppState
-    // (updateTaskState); mirror after releasing the task guard (lock
-    // ordering, see `mirror_task_to_app_state`).
-    mirror_task_to_app_state(task_id, store);
+            .and_then(|progress| progress.summary.clone())
+            .truthy()
+            .or(progress.summary);
+        Some(LocalAgentTaskState {
+            progress: Some(AgentProgress {
+                summary,
+                ..progress
+            }),
+            ..task.clone()
+        })
+    });
 }
 
 /// Maps to CC `LocalAgentTask.tsx:509-534` `completeAgentTask`.
@@ -612,66 +565,64 @@ pub fn update_agent_progress(
 /// enqueues separately so the classifier and worktree work the notification
 /// depends on cannot gate the transition
 /// (`AgentTool/agentToolUtils.ts:599-603`, gh-20236).
-pub fn complete_agent_task(result: &CompletedAgentRun, store: &crate::state::store::AppStore) {
+///
+/// The output path is a symlink to the sidechain JSONL when persistence is
+/// enabled. Never append clean answer text there: it would corrupt the
+/// transcript. TaskOutput reads the clean in-memory result, matching CC.
+///
+/// CC's `void evictTaskOutput(taskId)` after the update (`:532`, and `:562`,
+/// `:386` in fail/kill) is not called: the Rust `evict_task_output` is a no-op
+/// stub (`utils/task/disk_output.rs`).
+pub fn complete_agent_task(result: &CompletedAgentRun, store: &AppStore) {
     // CC `:513` `const taskId = result.agentId`.
-    let task_id = result.agent_id.as_str();
-    let Some(task) = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned() else {
-        return;
-    };
-    // The output path is a symlink to the sidechain JSONL when persistence is
-    // enabled. Never append clean answer text here: doing so would corrupt the
-    // transcript. TaskOutput reads the clean in-memory result, matching CC.
-    let cleanup = {
-        let mut task = task.lock().unwrap();
+    let mut cleanup = None;
+    update_task_state(&result.agent_id, store, |task| {
         if task.status != "running" {
-            return;
+            return None;
         }
-        task.status = "completed".to_string();
-        task.end_time_ms = Some(now_ms());
-        // CC `:526` — `evictAfter: task.retain ? undefined : Date.now() +
-        // PANEL_GRACE_MS`.
-        task.evict_after =
-            (!task.retain).then(|| now_ms() + crate::utils::task::framework::PANEL_GRACE_MS);
-        task.result = Some(result.clone());
-        task.selected_agent = None;
-        // CC `:519`, `:528`.
-        task.unregister_cleanup.take()
-    };
-    mirror_task_to_app_state(task_id, store);
+        // CC `:519`.
+        cleanup = task.unregister_cleanup.clone();
+        Some(LocalAgentTaskState {
+            status: "completed".to_string(),
+            result: Some(result.clone()),
+            end_time_ms: Some(now_ms()),
+            // CC `:526`.
+            evict_after: (!task.retain)
+                .then(|| now_ms() + crate::utils::task::framework::PANEL_GRACE_MS),
+            unregister_cleanup: None,
+            selected_agent: None,
+            ..task.clone()
+        })
+    });
     if let Some(cleanup) = cleanup {
         cleanup.unregister();
     }
 }
 
 /// Maps to CC `LocalAgentTask.tsx:539-564` `failAgentTask`. Status transition
-/// only, same seam as [`complete_agent_task`].
-pub fn fail_agent_task(
-    task_id: &str,
-    error: impl Into<String>,
-    store: &crate::state::store::AppStore,
-) {
+/// only, same seam as [`complete_agent_task`]; no ad-hoc error text goes to
+/// the sidechain-transcript symlink either.
+pub fn fail_agent_task(task_id: &str, error: impl Into<String>, store: &AppStore) {
     let error = error.into();
-    let Some(task) = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned() else {
-        return;
-    };
-    // Do not append ad-hoc error text to the sidechain-transcript symlink.
-    let cleanup = {
-        let mut task = task.lock().unwrap();
+    let mut cleanup = None;
+    update_task_state(task_id, store, |task| {
         if task.status != "running" {
-            return;
+            return None;
         }
-        task.status = "failed".to_string();
-        task.error = Some(error);
-        task.end_time_ms = Some(now_ms());
-        // CC `:556` — `evictAfter: task.retain ? undefined : Date.now() +
-        // PANEL_GRACE_MS`.
-        task.evict_after =
-            (!task.retain).then(|| now_ms() + crate::utils::task::framework::PANEL_GRACE_MS);
-        task.selected_agent = None;
-        // CC `:549`, `:558`.
-        task.unregister_cleanup.take()
-    };
-    mirror_task_to_app_state(task_id, store);
+        // CC `:549`.
+        cleanup = task.unregister_cleanup.clone();
+        Some(LocalAgentTaskState {
+            status: "failed".to_string(),
+            error: Some(error),
+            end_time_ms: Some(now_ms()),
+            // CC `:556`.
+            evict_after: (!task.retain)
+                .then(|| now_ms() + crate::utils::task::framework::PANEL_GRACE_MS),
+            unregister_cleanup: None,
+            selected_agent: None,
+            ..task.clone()
+        })
+    });
     if let Some(cleanup) = cleanup {
         cleanup.unregister();
     }
@@ -696,7 +647,7 @@ pub struct EnqueueAgentNotificationParams<'a> {
     /// whole section (`:334`).
     pub worktree: Option<(String, Option<String>)>,
     /// CC `:273` `setAppState`.
-    pub store: &'a crate::state::store::AppStore,
+    pub store: &'a AppStore,
 }
 
 /// Maps to CC `LocalAgentTask.tsx:268-346` `enqueueAgentNotification`.
@@ -707,133 +658,97 @@ pub struct EnqueueAgentNotificationParams<'a> {
 /// suppresses the now-redundant `<task-notification>` — CC's stated intent at
 /// `:296-298`.
 pub fn enqueue_agent_notification(params: EnqueueAgentNotificationParams<'_>) {
-    let Some(task) = LOCAL_AGENT_TASKS
-        .lock()
-        .unwrap()
-        .get(params.task_id)
-        .cloned()
-    else {
+    // CC `:295-308` — check and set `notified` atomically.
+    let mut enqueue = None;
+    update_task_state(params.task_id, params.store, |task| {
+        if task.notified {
+            return None;
+        }
+        enqueue = Some((task.description.clone(), task.tool_use_id.clone()));
+        Some(LocalAgentTaskState {
+            notified: true,
+            ..task.clone()
+        })
+    });
+    // CC `:310-312`.
+    let Some((description, tool_use_id)) = enqueue else {
         return;
     };
-    let notification = {
-        let mut task = task.lock().unwrap();
-        if task.notified {
-            return;
-        }
-        task.notified = true;
-        agent_notification_xml(
-            params.task_id,
-            &task.description,
-            params.status,
-            params.error,
-            params.final_message,
-            params.usage,
-            task.tool_use_id.as_deref(),
-            params
-                .worktree
-                .as_ref()
-                .map(|(path, branch)| (path.as_str(), branch.as_deref())),
-        )
-    };
-    // CC `:299-308` — the notified flip goes through updateTaskState (an
-    // AppState write) before abortSpeculation (`:317`).
-    mirror_task_to_app_state(params.task_id, params.store);
+    // CC `:317`.
     abort_speculation_for_task_notification(params.store);
+    let notification = agent_notification_xml(
+        params.task_id,
+        &description,
+        params.status,
+        params.error,
+        params.final_message,
+        params.usage,
+        tool_use_id.as_deref(),
+        params
+            .worktree
+            .as_ref()
+            .map(|(path, branch)| (path.as_str(), branch.as_deref())),
+    );
     enqueue_agent_notification_xml(notification);
-}
-
-/// Maps to: CC `LocalAgentTask.tsx#getAllRunningAgentTasks`.
-pub fn running_local_agent_tasks() -> Vec<LocalAgentTaskState> {
-    LOCAL_AGENT_TASKS
-        .lock()
-        .unwrap()
-        .values()
-        .filter_map(|task| {
-            let task = task.lock().unwrap();
-            (task.status == "running").then(|| task.clone())
-        })
-        .collect()
-}
-
-/// Snapshot all local-agent tasks for compact attachment regeneration.
-/// Maps to CC `compact.ts:1571-1575` reading `AppState.tasks` and filtering
-/// `type === 'local_agent'`.
-pub fn local_agent_tasks_snapshot() -> Vec<LocalAgentTaskState> {
-    LOCAL_AGENT_TASKS
-        .lock()
-        .unwrap()
-        .values()
-        .map(|task| task.lock().unwrap().clone())
-        .collect()
 }
 
 /// Maps to: CC `useCancelRequest.ts:172-181` `killAllAgentsAndNotify` —
 /// `killAllRunningAgentTasks(tasks, setAppState)` (`LocalAgentTask.tsx:394-403`)
-/// then `markAgentsNotified` (`:410-423`). Neither aborts speculation; the
-/// per-agent `enqueueAgentNotification` that would (`:317`) returns early at
-/// `:310` once the task is marked. Returns the pre-kill snapshots used for the
-/// aggregate model-facing notification.
-pub fn kill_all_running_agent_tasks(
-    store: &crate::state::store::AppStore,
-) -> Vec<LocalAgentTaskState> {
-    let running = running_local_agent_tasks();
-    for snapshot in &running {
+/// then `markAgentsNotified` (`:410-423`) over the running local_agent tasks
+/// of `store.getState().tasks`. Neither aborts speculation; the per-agent
+/// `enqueueAgentNotification` that would (`:317`) returns early at `:310`
+/// once the task is marked. Returns the running tasks as read before the
+/// kill, for the aggregate model-facing notification.
+pub fn kill_all_running_agent_tasks(store: &AppStore) -> Vec<LocalAgentTaskState> {
+    let running: Vec<LocalAgentTaskState> = store
+        .get()
+        .tasks
+        .values()
+        .filter_map(|task| is_local_agent_task(task))
+        .filter(|task| task.status == "running")
+        .cloned()
+        .collect();
+    for task in &running {
         // Kill and mark per task rather than CC's two passes: CC runs both
         // passes before any abort handler can enqueue, while here the agent
         // thread's notification CAS races the mark from the moment of the
         // kill.
-        if !kill_async_agent(&snapshot.task_id, store) {
+        if !kill_async_agent(&task.task_id, store) {
             continue;
         }
-        mark_agent_task_notified(&snapshot.task_id, store);
+        mark_agent_task_notified(&task.task_id, store);
     }
     running
 }
 
 /// Maps to CC `LocalAgentTask.tsx#killAsyncAgent(taskId, setAppState)`
 /// (`:366-388`).
-pub fn kill_async_agent(task_id: &str, store: &crate::state::store::AppStore) -> bool {
-    let Some(task) = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned() else {
-        return false;
-    };
-    let cleanup = {
-        let mut task = task.lock().unwrap();
+pub fn kill_async_agent(task_id: &str, store: &AppStore) -> bool {
+    let mut cleanup = None;
+    let mut killed = false;
+    update_task_state(task_id, store, |task| {
         if task.status != "running" {
-            return false;
+            return None;
         }
+        killed = true;
+        // CC `:373-374`.
         task.abort_controller.abort();
-        task.status = "killed".to_string();
-        task.end_time_ms = Some(now_ms());
-        // CC `:379` — `evictAfter: task.retain ? undefined : Date.now() +
-        // PANEL_GRACE_MS`.
-        task.evict_after =
-            (!task.retain).then(|| now_ms() + crate::utils::task::framework::PANEL_GRACE_MS);
-        task.selected_agent = None;
-        // CC `:374`, `:381`.
-        task.unregister_cleanup.take()
-    };
-    BACKGROUND_SIGNAL_RESOLVERS.lock().unwrap().remove(task_id);
-    mirror_task_to_app_state(task_id, store);
+        cleanup = task.unregister_cleanup.clone();
+        Some(LocalAgentTaskState {
+            status: "killed".to_string(),
+            end_time_ms: Some(now_ms()),
+            // CC `:379`.
+            evict_after: (!task.retain)
+                .then(|| now_ms() + crate::utils::task::framework::PANEL_GRACE_MS),
+            unregister_cleanup: None,
+            selected_agent: None,
+            ..task.clone()
+        })
+    });
     if let Some(cleanup) = cleanup {
         cleanup.unregister();
     }
-    true
-}
-
-/// Remove a local_agent registry entry outright, returning the live state
-/// handle so the caller can abort its controller. Rust-only carrier for the
-/// `/clear` foreground-kill partition: CC deletes the AppState entry inside
-/// the updater (commands/clear/conversation.ts:139-166) and every later
-/// `updateTaskState` on the deleted id — the abort catch's killAsyncAgent,
-/// the notification CAS (`LocalAgentTask.tsx:299-312`) — is then a no-op
-/// (framework.ts:55-56). Without this removal the Rust registry keeps
-/// answering for the id: the abort catch could CAS a ghost
-/// `<task-notification>` into the post-clear session, and any later mirror
-/// would resurrect the AppState entry the partition just dropped.
-pub(crate) fn remove_local_agent_task_entry(
-    task_id: &str,
-) -> Option<Arc<Mutex<LocalAgentTaskState>>> {
-    LOCAL_AGENT_TASKS.lock().unwrap().remove(task_id)
+    killed
 }
 
 /// Atomically mark a local-agent task notified after TaskOutput retrieves a
@@ -841,47 +756,66 @@ pub(crate) fn remove_local_agent_task_entry(
 /// its partial-result notification.
 /// Maps to CC `TaskOutputTool.tsx:259-263,314-318` over TaskStateBase.notified,
 /// and to `LocalAgentTask.tsx#markAgentsNotified` (`:410-423`).
-pub fn mark_agent_task_notified(task_id: &str, store: &crate::state::store::AppStore) -> bool {
-    let Some(task) = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned() else {
-        return false;
-    };
-    {
-        let mut task = task.lock().unwrap();
+pub fn mark_agent_task_notified(task_id: &str, store: &AppStore) -> bool {
+    let mut marked = false;
+    update_task_state(task_id, store, |task| {
         if task.notified {
-            return false;
+            return None;
         }
-        task.notified = true;
-    }
-    mirror_task_to_app_state(task_id, store);
-    true
+        marked = true;
+        Some(LocalAgentTaskState {
+            notified: true,
+            ..task.clone()
+        })
+    });
+    marked
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalAgentTaskIdentitySnapshot {
-    pub status: String,
-    pub task_type: String,
-    pub description: String,
-}
-
-/// Lightweight TaskOutput/TaskStop polling projection. This deliberately omits
-/// message history and result payloads so a 100ms status poll remains O(1).
-pub fn task_identity_snapshot(task_id: &str) -> Option<LocalAgentTaskIdentitySnapshot> {
-    let task = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned()?;
-    let task = task.lock().unwrap();
-    Some(LocalAgentTaskIdentitySnapshot {
-        status: task.status.clone(),
-        task_type: task.task_type.clone(),
-        description: task.description.clone(),
-    })
-}
-
-pub fn get_local_agent_task(task_id: &str) -> Option<LocalAgentTaskState> {
-    LOCAL_AGENT_TASKS
-        .lock()
-        .unwrap()
+/// A copy of the local_agent task under `task_id` in `store`.
+#[cfg(test)]
+pub(crate) fn get_local_agent_task(task_id: &str, store: &AppStore) -> Option<LocalAgentTaskState> {
+    store
+        .get()
+        .tasks
         .get(task_id)
+        .and_then(|task| is_local_agent_task(task))
         .cloned()
-        .map(|task| task.lock().unwrap().clone())
+}
+
+/// A backgrounded local_agent state for tests that place one in `AppState`
+/// directly; adjust fields with struct update syntax.
+#[cfg(test)]
+pub(crate) fn local_agent_task_state_for_test(task_id: &str, status: &str) -> LocalAgentTaskState {
+    LocalAgentTaskState {
+        task_id: task_id.to_string(),
+        task_type: "local_agent".to_string(),
+        status: status.to_string(),
+        agent_id: task_id.to_string(),
+        prompt: String::new(),
+        selected_agent: None,
+        agent_type: "general-purpose".to_string(),
+        description: String::new(),
+        model: None,
+        error: None,
+        result: None,
+        progress: None,
+        retrieved: false,
+        messages: Vec::new(),
+        last_reported_tool_count: 0,
+        last_reported_token_count: 0,
+        is_backgrounded: true,
+        pending_messages: Vec::new(),
+        retain: false,
+        disk_loaded: false,
+        start_time_ms: 0,
+        end_time_ms: None,
+        tool_use_id: None,
+        output_file: String::new(),
+        abort_controller: AbortController::default(),
+        unregister_cleanup: None,
+        notified: false,
+        evict_after: None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -892,93 +826,85 @@ pub enum QueuePendingMessageResult {
 }
 
 /// Maps to CC `LocalAgentTask.tsx#queuePendingMessage(taskId, msg,
-/// setAppState)` (`:220-229`).
+/// setAppState)` (`:220-229`). CC leaves the running check to its caller
+/// (`SendMessageTool.ts:810-813`); it runs inside the updater here so the
+/// task cannot finish between the check and the queueing.
 pub fn queue_pending_message(
     task_id: &str,
     message: impl Into<String>,
-    store: &crate::state::store::AppStore,
+    store: &AppStore,
 ) -> QueuePendingMessageResult {
-    let Some(task) = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned() else {
-        return QueuePendingMessageResult::NotFound;
-    };
-    {
-        let mut task = task.lock().unwrap();
+    let message = message.into();
+    let mut result = QueuePendingMessageResult::NotFound;
+    update_task_state(task_id, store, |task| {
         if task.status != "running" {
-            return QueuePendingMessageResult::NotRunning {
+            result = QueuePendingMessageResult::NotRunning {
                 status: task.status.clone(),
             };
+            return None;
         }
-        task.pending_messages.push(message.into());
-    }
-    mirror_task_to_app_state(task_id, store);
-    QueuePendingMessageResult::Queued
+        result = QueuePendingMessageResult::Queued;
+        let mut next = task.clone();
+        next.pending_messages.push(message);
+        Some(next)
+    });
+    result
 }
 
 /// Maps to CC `LocalAgentTask.tsx#appendMessageToLocalAgent(taskId, message,
-/// setAppState)` (`:237-246`).
-pub fn append_message_to_local_agent(
-    task_id: &str,
-    message: Message,
-    store: &crate::state::store::AppStore,
-) -> bool {
-    let Some(task) = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned() else {
-        return false;
-    };
-    task.lock().unwrap().messages.push(message);
-    mirror_task_to_app_state(task_id, store);
-    true
+/// setAppState)` (`:237-246`). Returns whether the task exists.
+pub fn append_message_to_local_agent(task_id: &str, message: Message, store: &AppStore) -> bool {
+    let mut found = false;
+    update_task_state(task_id, store, |task| {
+        found = true;
+        let mut next = task.clone();
+        next.messages.push(message);
+        Some(next)
+    });
+    found
 }
 
 /// Maps to CC `LocalAgentTask.tsx#drainPendingMessages(taskId, getAppState,
-/// setAppState)` (`:248-263`); `store` stands for both.
-pub fn drain_pending_messages(task_id: &str, store: &crate::state::store::AppStore) -> Vec<String> {
-    let Some(task) = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned() else {
-        return Vec::new();
-    };
-    let drained = {
-        let mut task = task.lock().unwrap();
+/// setAppState)` (`:248-263`); `store` stands for both. CC reads the queue
+/// with `getAppState()` and clears it with a separate update; both run in
+/// one updater here, so a message queued in between is not lost.
+pub fn drain_pending_messages(task_id: &str, store: &AppStore) -> Vec<String> {
+    let mut drained = Vec::new();
+    update_task_state(task_id, store, |task| {
         if task.pending_messages.is_empty() {
-            return Vec::new();
+            return None;
         }
-        std::mem::take(&mut task.pending_messages)
-    };
-    mirror_task_to_app_state(task_id, store);
+        drained = task.pending_messages.clone();
+        Some(LocalAgentTaskState {
+            pending_messages: Vec::new(),
+            ..task.clone()
+        })
+    });
     drained
 }
 
 /// Maps to CC `TaskOutputTool.tsx#getTaskOutputData` local-agent branch.
-pub fn task_output_snapshot(task_id: &str) -> Option<LocalAgentTaskOutputSnapshot> {
-    let task = LOCAL_AGENT_TASKS.lock().unwrap().get(task_id).cloned()?;
-    let (task_id, task_type, status, description, prompt, error, clean_result) = {
-        let task = task.lock().unwrap();
-        (
-            task.task_id.clone(),
-            task.task_type.clone(),
-            task.status.clone(),
-            task.description.clone(),
-            task.prompt.clone(),
-            task.error.clone(),
-            task.result
-                .as_ref()
-                .map(|result| result.content.join("\n"))
-                .filter(|result| !result.is_empty()),
-        )
-    };
-    let disk_output = disk_output::get_task_output(&task_id, 8 * 1024 * 1024);
+pub fn task_output_snapshot(task: &LocalAgentTaskState) -> LocalAgentTaskOutputSnapshot {
+    let clean_result = task
+        .result
+        .as_ref()
+        .map(|result| result.content.join("\n"))
+        .filter(|result| !result.is_empty());
+    let disk_output = disk_output::get_task_output(&task.task_id, 8 * 1024 * 1024);
     // CC prefers the clean in-memory final assistant answer over the sidechain
     // JSONL symlink for both `output` and `result`.
     let output = clean_result.unwrap_or(disk_output);
-    Some(LocalAgentTaskOutputSnapshot {
-        task_id,
-        task_type,
-        status,
-        description,
+    LocalAgentTaskOutputSnapshot {
+        task_id: task.task_id.clone(),
+        task_type: task.task_type.clone(),
+        status: task.status.clone(),
+        description: task.description.clone(),
         result: Some(output.clone()),
         output,
         exit_code: None,
-        error,
-        prompt: Some(prompt),
-    })
+        error: task.error.clone(),
+        prompt: Some(task.prompt.clone()),
+    }
 }
 
 /// Maps to CC `LocalAgentTask.tsx#enqueueAgentNotification` message assembly.
@@ -1044,12 +970,6 @@ pub fn enqueue_agent_notification_xml(notification: String) {
             skip_slash_commands: true,
         },
     );
-}
-
-#[cfg(test)]
-pub fn clear_local_agent_tasks_for_test() {
-    LOCAL_AGENT_TASKS.lock().unwrap().clear();
-    BACKGROUND_SIGNAL_RESOLVERS.lock().unwrap().clear();
 }
 
 #[cfg(test)]
@@ -1156,7 +1076,6 @@ mod tests {
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
-        clear_local_agent_tasks_for_test();
         crate::utils::message_queue_manager::clear_command_queue();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let agent = AgentDefinition::new(
@@ -1206,7 +1125,13 @@ mod tests {
             }),
             &store,
         ));
-        assert_eq!(get_local_agent_task(&task_id).unwrap().messages.len(), 1);
+        assert_eq!(
+            get_local_agent_task(&task_id, &store)
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
 
         // CC `agentToolUtils.ts:603` then `:624-637`: the status transition and
         // the notification are two calls, in that order.
@@ -1233,7 +1158,7 @@ mod tests {
             store: &store,
         });
 
-        let snapshot = task_output_snapshot(&task_id).unwrap();
+        let snapshot = task_output_snapshot(&get_local_agent_task(&task_id, &store).unwrap());
         assert_eq!(snapshot.task_type, "local_agent");
         assert_eq!(snapshot.status, "completed");
         assert_eq!(snapshot.result.as_deref(), Some("done"));
@@ -1261,7 +1186,6 @@ mod tests {
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
-        clear_local_agent_tasks_for_test();
         crate::utils::message_queue_manager::clear_command_queue();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let (store, speculation_abort) = store_with_active_speculation();
@@ -1351,7 +1275,6 @@ mod tests {
         );
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
         crate::utils::message_queue_manager::clear_command_queue();
-        clear_local_agent_tasks_for_test();
     }
 
     #[test]
@@ -1363,7 +1286,6 @@ mod tests {
         // depends on this for elapsed continuity and for queued pending
         // messages surviving the replace.
         let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
-        clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let agent = AgentDefinition::new(
             "general-purpose",
@@ -1411,15 +1333,18 @@ mod tests {
             queue_pending_message(&task_id, "queued prompt", &store),
             QueuePendingMessageResult::Queued
         );
-        update_task_state_and_mirror(&task_id, &store, |task| {
-            task.start_time_ms = 12_345;
-            task.retain = true;
-            task.disk_loaded = true;
+        update_task_state(&task_id, &store, |task| {
+            Some(LocalAgentTaskState {
+                start_time_ms: 12_345,
+                retain: true,
+                disk_loaded: true,
+                ..task.clone()
+            })
         });
         // Kill first so the status refresh on re-register is observable.
         assert!(kill_async_agent(&task_id, &store));
 
-        let resumed = register_async_agent(
+        let built = register_async_agent(
             RegisterAsyncAgentParams {
                 agent_id: task_id.clone(),
                 description: "resumed run".to_string(),
@@ -1429,35 +1354,33 @@ mod tests {
             },
             &store,
         );
+        // CC `:629` returns the state as built; the merge happens in the store.
+        assert_ne!(built.start_time_ms, 12_345);
 
+        let stored = get_local_agent_task(&task_id, &store).unwrap();
         // CC :91-95 — the five carried-forward fields…
         assert_eq!(
-            resumed.start_time_ms, 12_345,
+            stored.start_time_ms, 12_345,
             "startTime survives (elapsed continuity, stable panel sort)"
         );
-        assert_eq!(resumed.messages.len(), 1, "viewed transcript survives");
+        assert_eq!(stored.messages.len(), 1, "viewed transcript survives");
         assert_eq!(
-            resumed.pending_messages,
+            stored.pending_messages,
             vec!["queued prompt".to_string()],
             "queued pending messages survive the replace"
         );
-        assert!(resumed.retain, "UI-held retain survives");
-        assert!(resumed.disk_loaded);
+        assert!(stored.retain, "UI-held retain survives");
+        assert!(stored.disk_loaded);
         // …and the new state wins elsewhere (CC :87 `{...task, …}`).
-        assert_eq!(resumed.status, "running");
-        assert_eq!(resumed.description, "resumed run");
-        assert_eq!(resumed.prompt, "continue");
-        let stored = get_local_agent_task(&task_id).unwrap();
-        assert_eq!(stored.start_time_ms, 12_345);
+        assert_eq!(stored.status, "running");
         assert_eq!(stored.description, "resumed run");
+        assert_eq!(stored.prompt, "continue");
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        clear_local_agent_tasks_for_test();
     }
 
     #[test]
     fn foreground_registration_background_and_unregister_follow_official_lifecycle() {
         let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
-        clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let agent = AgentDefinition::new(
             "general-purpose",
@@ -1485,47 +1408,55 @@ mod tests {
         let registration = foreground(&task_id, agent.clone(), Some("toolu_agent"));
         assert_eq!(registration.task_id, task_id);
         assert!(!*registration.background_signal.borrow());
-        let task = get_local_agent_task(&task_id).unwrap();
+        let task = get_local_agent_task(&task_id, &store).unwrap();
         assert_eq!(task.status, "running");
         assert!(!task.is_backgrounded);
         assert!(background_agent_task(&task_id, &store));
         assert!(*registration.background_signal.borrow());
-        assert!(get_local_agent_task(&task_id).unwrap().is_backgrounded);
+        assert!(
+            get_local_agent_task(&task_id, &store)
+                .unwrap()
+                .is_backgrounded
+        );
         assert!(!unregister_agent_foreground(&task_id, &store));
-        assert!(get_local_agent_task(&task_id).is_some());
+        assert!(get_local_agent_task(&task_id, &store).is_some());
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        clear_local_agent_tasks_for_test();
 
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
         let registration = foreground(&task_id, agent.clone(), None);
         assert!(unregister_agent_foreground(&registration.task_id, &store));
-        assert!(get_local_agent_task(&task_id).is_none());
+        assert!(get_local_agent_task(&task_id, &store).is_none());
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
 
         // CC LocalAgentTask.tsx:747 — `!isLocalAgentTask(task) ||
         // task.isBackgrounded` is the WHOLE gate: no status condition, so a
         // terminal (killed) foreground task can still be flipped.
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
-        foreground(&task_id, agent, None);
+        let registration = foreground(&task_id, agent, None);
         assert!(kill_async_agent(&task_id, &store));
         assert!(
             background_agent_task(&task_id, &store),
             "terminal + not backgrounded still flips (CC has no status gate)"
         );
-        assert!(get_local_agent_task(&task_id).unwrap().is_backgrounded);
+        // CC `killAsyncAgent` (`:366-388`) leaves `backgroundSignalResolvers`
+        // alone, so the flip still resolves the signal (`:766-771`).
+        assert!(*registration.background_signal.borrow());
+        assert!(
+            get_local_agent_task(&task_id, &store)
+                .unwrap()
+                .is_backgrounded
+        );
         assert!(
             !background_agent_task(&task_id, &store),
             "already backgrounded"
         );
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        clear_local_agent_tasks_for_test();
     }
 
     #[test]
     fn bulk_kill_aborts_all_running_agents_and_marks_aggregate_notified() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
-        clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let agent = AgentDefinition::new(
             "general-purpose",
@@ -1555,34 +1486,25 @@ mod tests {
         ));
         assert_eq!(killed.len(), 2);
         for id in ["agent-one", "agent-two"] {
-            let task = get_local_agent_task(id).unwrap();
+            let task = get_local_agent_task(id, &store).unwrap();
             assert_eq!(task.status, "killed");
             assert!(task.notified);
             assert!(task.abort_controller.is_aborted());
             let _ = crate::utils::task::disk_output::cleanup_task_output(id);
         }
-        assert!(running_local_agent_tasks().is_empty());
-        clear_local_agent_tasks_for_test();
     }
 
-    fn app_state_other(
-        store: &crate::state::store::AppStore,
-        task_id: &str,
-    ) -> crate::tasks::types::TaskStateOther {
-        let state = store.get();
-        match state.tasks.get(task_id).map(|task| task.as_ref().clone()) {
-            Some(crate::tasks::types::TaskState::Other(other)) => other,
-            other => panic!("expected an Other mirror entry for {task_id}, got {other:?}"),
-        }
+    fn app_state_agent(store: &AppStore, task_id: &str) -> LocalAgentTaskState {
+        get_local_agent_task(task_id, store)
+            .unwrap_or_else(|| panic!("expected a local_agent entry for {task_id}"))
     }
 
     #[test]
-    fn async_lifecycle_mirrors_into_app_state_tasks() {
+    fn async_lifecycle_writes_app_state_tasks() {
         let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
-        clear_local_agent_tasks_for_test();
         crate::utils::message_queue_manager::clear_command_queue();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let store = crate::state::store::AppStore::new(
@@ -1595,8 +1517,7 @@ mod tests {
             AgentDefinitionSource::BuiltIn,
         );
 
-        // CC `:627` registerTask — mirrored immediately with the required
-        // `retain` field present.
+        // CC `:627` registerTask.
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
         register_async_agent(
             RegisterAsyncAgentParams {
@@ -1608,12 +1529,12 @@ mod tests {
             },
             &store,
         );
-        let entry = app_state_other(&store, &task_id);
+        let entry = app_state_agent(&store, &task_id);
         assert_eq!(entry.task_type, "local_agent");
         assert_eq!(entry.status, "running");
         assert_eq!(entry.description, "inspect");
-        assert_eq!(entry.is_backgrounded, Some(true));
-        assert_eq!(entry.retain, Some(false));
+        assert!(entry.is_backgrounded);
+        assert!(!entry.retain);
         assert!(!entry.notified);
         assert_eq!(entry.evict_after, None);
 
@@ -1631,15 +1552,15 @@ mod tests {
             },
             &store,
         );
-        let entry = app_state_other(&store, &task_id);
+        let entry = app_state_agent(&store, &task_id);
         assert_eq!(entry.status, "completed");
         assert!(
             entry.evict_after.is_some(),
             "non-retained terminal task gets the PANEL_GRACE_MS deadline (CC :526)"
         );
 
-        // CC `:299-308` enqueueAgentNotification — the notified flip reaches
-        // the mirror before the queue write.
+        // CC `:299-308` enqueueAgentNotification — the notified flip is written
+        // before the queue write.
         enqueue_agent_notification(EnqueueAgentNotificationParams {
             task_id: &task_id,
             status: "completed",
@@ -1649,20 +1570,17 @@ mod tests {
             worktree: None,
             store: &store,
         });
-        assert!(app_state_other(&store, &task_id).notified);
+        assert!(app_state_agent(&store, &task_id).notified);
 
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
         crate::utils::message_queue_manager::clear_command_queue();
-        clear_local_agent_tasks_for_test();
     }
 
     #[test]
-    fn update_and_mirror_skips_the_store_install_when_nothing_changed() {
-        // CC framework.ts:59-63 — an updater that changes nothing (CC: same
-        // reference) does not notify s.tasks subscribers; the Rust carrier is
-        // a value comparison that skips the mirror.
+    fn update_task_state_writes_nothing_when_the_updater_keeps_the_task() {
+        // CC framework.ts:59-63 — an updater that returns the same reference
+        // does not notify s.tasks subscribers.
         let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
-        clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
@@ -1684,25 +1602,26 @@ mod tests {
             &store,
         );
         let revision = store.revision();
-        update_task_state_and_mirror(&task_id, &store, |_task| {});
+        update_task_state(&task_id, &store, |_task| None);
         assert_eq!(
             store.revision(),
             revision,
-            "no-change updater → no mirror, no install/notify"
+            "same-reference updater → no install/notify"
         );
-        update_task_state_and_mirror(&task_id, &store, |task| {
-            task.description = "renamed".to_string();
+        update_task_state(&task_id, &store, |task| {
+            Some(LocalAgentTaskState {
+                description: "renamed".to_string(),
+                ..task.clone()
+            })
         });
-        assert!(store.revision() > revision, "real change still mirrors");
-        assert_eq!(app_state_other(&store, &task_id).description, "renamed");
+        assert!(store.revision() > revision, "a new state installs");
+        assert_eq!(app_state_agent(&store, &task_id).description, "renamed");
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        clear_local_agent_tasks_for_test();
     }
 
     #[test]
-    fn foreground_mirror_flips_backgrounded_kills_and_unregisters() {
+    fn foreground_lifecycle_flips_backgrounded_kills_and_unregisters() {
         let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
-        clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
@@ -1714,7 +1633,7 @@ mod tests {
             AgentDefinitionSource::BuiltIn,
         );
 
-        // CC `:699` registerTask — foreground registration mirrors
+        // CC `:699` registerTask — foreground registration writes
         // `isBackgrounded: false`.
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
         register_agent_foreground(
@@ -1728,28 +1647,20 @@ mod tests {
             },
             &store,
         );
-        assert_eq!(
-            app_state_other(&store, &task_id).is_backgrounded,
-            Some(false)
-        );
+        assert!(!app_state_agent(&store, &task_id).is_backgrounded);
 
-        // CC `:752-764` backgroundAgentTask — the flip reaches the mirror.
+        // CC `:752-764` backgroundAgentTask.
         assert!(background_agent_task(&task_id, &store));
-        assert_eq!(
-            app_state_other(&store, &task_id).is_backgrounded,
-            Some(true)
-        );
+        assert!(app_state_agent(&store, &task_id).is_backgrounded);
 
-        // CC `:379` killAsyncAgent — killed + grace deadline in the mirror.
+        // CC `:379` killAsyncAgent — killed + grace deadline.
         assert!(kill_async_agent(&task_id, &store));
-        let entry = app_state_other(&store, &task_id);
+        let entry = app_state_agent(&store, &task_id);
         assert_eq!(entry.status, "killed");
         assert!(entry.evict_after.is_some());
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        clear_local_agent_tasks_for_test();
 
-        // CC `:788-799` unregisterAgentForeground — the mirror entry is
-        // removed with the registration.
+        // CC `:788-799` unregisterAgentForeground — the entry is removed.
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
         register_agent_foreground(
             RegisterAgentForegroundParams {
@@ -1766,7 +1677,6 @@ mod tests {
         assert!(unregister_agent_foreground(&task_id, &store));
         assert!(!store.get().tasks.contains_key(&task_id));
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        clear_local_agent_tasks_for_test();
     }
 
     fn register_for_cleanup_test(
@@ -1796,7 +1706,6 @@ mod tests {
     #[test]
     fn shutdown_cleanups_kill_running_agents() {
         let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
-        clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
@@ -1805,12 +1714,10 @@ mod tests {
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
         register_for_cleanup_test(&task_id, &store);
         crate::utils::cleanup_registry::run_cleanup_functions_sync();
-        let task = get_local_agent_task(&task_id).unwrap();
+        let task = get_local_agent_task(&task_id, &store).unwrap();
         assert_eq!(task.status, "killed");
         assert!(task.abort_controller.is_aborted());
-        assert_eq!(app_state_other(&store, &task_id).status, "killed");
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        clear_local_agent_tasks_for_test();
     }
 
     /// CC unregisters the kill cleanup when the task completes (`:519`),
@@ -1819,7 +1726,6 @@ mod tests {
     #[test]
     fn terminal_transitions_and_foreground_unregister_drop_the_kill_cleanup() {
         let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
-        clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
@@ -1851,7 +1757,7 @@ mod tests {
             "completeAgentTask unregistered it"
         );
         assert!(
-            get_local_agent_task(&completed)
+            get_local_agent_task(&completed, &store)
                 .unwrap()
                 .unregister_cleanup
                 .is_none()
@@ -1883,7 +1789,7 @@ mod tests {
             },
             &store,
         );
-        let cleanup = get_local_agent_task(&registration.task_id)
+        let cleanup = get_local_agent_task(&registration.task_id, &store)
             .and_then(|task| task.unregister_cleanup)
             .expect("registered with a kill cleanup");
         assert!(unregister_agent_foreground(&foreground, &store));
@@ -1895,7 +1801,6 @@ mod tests {
         for task_id in [kept, completed, failed, killed, foreground] {
             let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
         }
-        clear_local_agent_tasks_for_test();
     }
 
     #[test]

@@ -1,15 +1,10 @@
 //! Maps to: CC `utils/task/framework.ts` — AppState.tasks register/update/evict.
 //!
-//! Live registries (in-process teammate / local agent / shell) remain for
-//! abort handles and non-UI state; UI consumers read `AppState.tasks`. Mutations
-//! that affect the spinner/footer must call these helpers (or the registry
-//! wrappers that mirror into AppState).
-//!
-//! `update_task_state` gained its first direct consumer with the Dream state
-//! machine (`tasks/dream_task.rs` add/complete/fail/kill); teammate and
-//! local_agent mutations still go through their registries + the
-//! `register_task` mirror, which carries CC's `updateTaskState` call surface.
-//! `update_task_on_bound_store` remains caller-less (future wiring).
+//! Shell, local_agent and dream tasks live whole in `AppState.tasks` and are
+//! written through these helpers. The in-process teammate registry remains
+//! for abort handles and non-UI state and mirrors into AppState through
+//! `register_task`. `update_task_on_bound_store` remains caller-less (future
+//! wiring).
 
 use crate::tasks::types::TaskState;
 use crate::state::store::{AppStore, UpdateDecision};
@@ -38,6 +33,7 @@ pub fn is_terminal_task_status(task: &TaskState) -> bool {
     let status = match task {
         TaskState::InProcessTeammate(task) => task.status.as_str(),
         TaskState::LocalShell(task) => task.status.as_str(),
+        TaskState::LocalAgent(task) => task.status.as_str(),
         TaskState::Dream(task) => task.status.as_str(),
         TaskState::Other(task) => task.status.as_str(),
     };
@@ -50,6 +46,7 @@ fn task_notified(task: &TaskState) -> bool {
     match task {
         TaskState::InProcessTeammate(task) => task.notified,
         TaskState::LocalShell(task) => task.notified,
+        TaskState::LocalAgent(task) => task.notified,
         TaskState::Dream(task) => task.notified,
         TaskState::Other(task) => task.notified,
     }
@@ -72,16 +69,12 @@ pub fn with_bound_task_app_store<R>(f: impl FnOnce(&AppStore) -> R) -> Option<R>
 /// `Arc::make_mut(map) + Arc::new(task)` (fresh map + fresh task identity).
 ///
 /// Re-register merge (CC :87-97): when the existing entry carries `retain`
-/// (CC `'retain' in existing` — only `LocalAgentTaskState` has the field; in
-/// the Rust union that is an `Other` stub with `retain: Some(_)`), the new
-/// state wins EXCEPT `retain`/`startTime`/`messages`/`diskLoaded`/
-/// `pendingMessages`, preserved from the existing entry. Of those five the
-/// Rust `Other` projection carries only `retain`; the registry-side twin
-/// (`tasks/local_agent_task.rs::merge_reregistered_task_state`) preserves
-/// all five. This is live, not a no-op: the local_agent mirror always writes
-/// `retain: Some(_)` and re-registers on every lifecycle transition, so
-/// without the merge a mirror write would clobber the UI-held `retain: true`
-/// set by enterTeammateView (`state/teammate_view_helpers.rs`).
+/// (CC `'retain' in existing` — only `LocalAgentTaskState` has the field),
+/// the new state wins EXCEPT `retain`/`startTime`/`messages`/`diskLoaded`/
+/// `pendingMessages`, preserved from the existing entry. The resume path
+/// depends on it: `resume_agent.rs` re-registers a live agent id, and the
+/// elapsed time, the viewed transcript and messages queued via SendMessage
+/// survive the replace.
 ///
 /// The `task_started` SDK event (:104-116, the `enqueueSdkEvent` call)
 /// remains the SDK-queue owner's seam.
@@ -90,12 +83,14 @@ pub fn register_task(task: TaskState, app_store: &AppStore) {
     app_store.replace_with(|state| {
         let map = Arc::make_mut(&mut state.tasks);
         let merged = match (map.get(&id).map(|existing| existing.as_ref()), task) {
-            // CC :87-97 — `'retain' in existing` (`Some` = field present).
-            (Some(TaskState::Other(existing)), TaskState::Other(mut incoming))
-                if existing.retain.is_some() =>
-            {
+            // CC :87-97 — `'retain' in existing`.
+            (Some(TaskState::LocalAgent(existing)), TaskState::LocalAgent(mut incoming)) => {
                 incoming.retain = existing.retain;
-                TaskState::Other(incoming)
+                incoming.start_time_ms = existing.start_time_ms;
+                incoming.messages = existing.messages.clone();
+                incoming.disk_loaded = existing.disk_loaded;
+                incoming.pending_messages = existing.pending_messages.clone();
+                TaskState::LocalAgent(incoming)
             }
             (_, task) => task,
         };
@@ -159,14 +154,11 @@ pub fn evict_terminal_task(task_id: &str, app_store: &AppStore) {
             return UpdateDecision::Same(());
         }
         // CC :138-140 — `'retain' in task && (task.evictAfter ?? Infinity) >
-        // Date.now()`. `retain` only exists on LocalAgentTaskState; in the
-        // Rust union that is the `Other` stub with `retain: Some(_)`
-        // (`None` = field absent → CC's `in` narrowing is false).
-        if let TaskState::Other(other) = task.as_ref() {
-            if other.retain.is_some()
-                && other
-                    .evict_after
-                    .map_or(true, |deadline| deadline > now_ms())
+        // Date.now()`. `retain` only exists on LocalAgentTaskState.
+        if let TaskState::LocalAgent(agent) = task.as_ref() {
+            if agent
+                .evict_after
+                .map_or(true, |deadline| deadline > now_ms())
             {
                 return UpdateDecision::Same(());
             }
@@ -181,11 +173,11 @@ pub fn evict_terminal_task(task_id: &str, app_store: &AppStore) {
     });
 }
 
-/// Rust-only thin direct removal — no CC framework counterpart symbol. Used
-/// only by the registry→AppState mirror when the live registry entry has
-/// vanished out from under its AppState snapshot (a Rust-only desync CC
-/// cannot express: CC keeps the full TaskState in AppState). Terminal-path
-/// eviction must go through [`evict_terminal_task`] (P4, 2026-08-02).
+/// Unconditional removal of `task_id` from `AppState.tasks` — no CC framework
+/// counterpart symbol; it carries CC's inline
+/// `const {[taskId]: removed, ...rest} = prev.tasks` updater for the
+/// main-session exit cleanup (`LocalMainSessionTask.ts:117-120`).
+/// Terminal-path eviction must go through [`evict_terminal_task`].
 pub fn remove_task(task_id: &str, app_store: &AppStore) {
     app_store.set_state(|prev| {
         if !prev.tasks.contains_key(task_id) {
@@ -224,20 +216,17 @@ pub fn remove_task_on_bound_store(task_id: &str) {
 mod tests {
     use super::*;
     use crate::state::app_state_store::AppState;
+    use crate::tasks::local_agent_task::{LocalAgentTaskState, local_agent_task_state_for_test};
     use crate::tasks::types::TaskStateOther;
 
     fn other_task(id: &str, status: &str, notified: bool) -> TaskState {
         TaskState::Other(TaskStateOther {
             id: id.to_string(),
-            task_type: "local_agent".to_string(),
+            task_type: "remote_agent".to_string(),
             status: status.to_string(),
             description: "test".to_string(),
             is_backgrounded: Some(true),
             notified,
-            retain: None,
-            evict_after: None,
-            progress_tool_uses: None,
-            progress_tokens: None,
         })
     }
 
@@ -307,51 +296,60 @@ mod tests {
     }
 
     #[test]
-    fn register_task_reregister_preserves_existing_retain_like_cc_87_to_97() {
-        // CC framework.ts:87-97 — the merge carries forward the UI-held
-        // fields; of the five, the Rust Other stub carries only `retain`.
-        let mut retained = other_task("t1", "running", false);
-        if let TaskState::Other(other) = &mut retained {
-            other.retain = Some(true);
-        }
-        let store = store_with(vec![("t1", retained)]);
-
-        // A mirror re-register with retain: Some(false) must NOT clobber the
-        // UI-held Some(true); everything else takes the new value.
-        let mut incoming = other_task("t1", "completed", true);
-        if let TaskState::Other(other) = &mut incoming {
-            other.retain = Some(false);
-            other.progress_tool_uses = Some(3);
-        }
-        register_task(incoming, &store);
-        let state = store.get();
-        let TaskState::Other(other) = state.tasks.get("t1").unwrap().as_ref() else {
-            panic!("expected Other");
+    fn register_task_reregister_preserves_ui_held_fields_like_cc_87_to_97() {
+        // CC framework.ts:87-97 — the merge carries forward retain, startTime,
+        // messages, diskLoaded and pendingMessages; the new state wins
+        // elsewhere.
+        let existing = LocalAgentTaskState {
+            retain: true,
+            start_time_ms: 5,
+            disk_loaded: true,
+            pending_messages: vec!["queued".to_string()],
+            messages: vec![crate::types::message::Message::User(
+                crate::utils::messages::create_user_message("seen".to_string()),
+            )],
+            ..local_agent_task_state_for_test("t1", "running")
         };
-        assert_eq!(other.retain, Some(true), "merge-listed field preserved");
-        assert_eq!(other.status, "completed", "new state wins elsewhere");
-        assert!(other.notified);
+        let store = store_with(vec![("t1", TaskState::LocalAgent(existing))]);
+
+        let incoming = LocalAgentTaskState {
+            notified: true,
+            start_time_ms: 99,
+            progress: Some(crate::tasks::local_agent_task::AgentProgress {
+                tool_use_count: 3,
+                ..Default::default()
+            }),
+            ..local_agent_task_state_for_test("t1", "completed")
+        };
+        register_task(TaskState::LocalAgent(incoming), &store);
+        let state = store.get();
+        let TaskState::LocalAgent(merged) = state.tasks.get("t1").unwrap().as_ref() else {
+            panic!("expected LocalAgent");
+        };
+        assert!(merged.retain, "merge-listed field preserved");
+        assert_eq!(merged.start_time_ms, 5);
+        assert!(merged.disk_loaded);
+        assert_eq!(merged.pending_messages, vec!["queued".to_string()]);
+        assert_eq!(merged.messages.len(), 1);
+        assert_eq!(merged.status, "completed", "new state wins elsewhere");
+        assert!(merged.notified);
         assert_eq!(
-            other.progress_tool_uses,
+            merged
+                .progress
+                .as_ref()
+                .map(|progress| progress.tool_use_count),
             Some(3),
             "progress is NOT merge-listed — the new value wins"
         );
 
-        // CC :88 — `'retain' in existing` false (None = field absent): the
-        // new state replaces wholesale.
+        // CC :88 — `'retain' in existing` false: the new state replaces
+        // wholesale.
         let store = store_with(vec![("t2", other_task("t2", "running", false))]);
-        let mut incoming = other_task("t2", "running", false);
-        if let TaskState::Other(other) = &mut incoming {
-            other.retain = Some(false);
-        }
-        register_task(incoming, &store);
-        let TaskState::Other(other) = store.get().tasks.get("t2").unwrap().as_ref().clone() else {
-            panic!("expected Other");
-        };
+        register_task(other_task("t2", "completed", true), &store);
         assert_eq!(
-            other.retain,
-            Some(false),
-            "no merge without existing retain"
+            *store.get().tasks.get("t2").unwrap().as_ref(),
+            other_task("t2", "completed", true),
+            "no merge without an existing retain field"
         );
     }
 
@@ -381,12 +379,11 @@ mod tests {
     #[test]
     fn evict_terminal_task_honors_retain_grace_window_like_cc_138() {
         let make = |evict_after: Option<u64>| {
-            let mut task = other_task("t1", "killed", true);
-            if let TaskState::Other(other) = &mut task {
-                other.retain = Some(false);
-                other.evict_after = evict_after;
-            }
-            task
+            TaskState::LocalAgent(LocalAgentTaskState {
+                notified: true,
+                evict_after,
+                ..local_agent_task_state_for_test("t1", "killed")
+            })
         };
         // `evictAfter ?? Infinity` — retain present, no deadline → blocked.
         let store = store_with(vec![("t1", make(None))]);

@@ -1043,7 +1043,13 @@ fn continue_backgrounded_agent(
             "Agent background execution requires an active async runtime; no background agent was continued.",
         );
     };
-    let Some(task) = crate::tasks::local_agent_task::get_local_agent_task(&backgrounded.agent_id)
+    // CC `AgentTool.tsx:1201-1203` reads the task off `toolUseContext.getAppState()`.
+    let Some((task_abort_controller, task_output_file)) = context
+        .get_app_state()
+        .tasks
+        .get(&backgrounded.agent_id)
+        .and_then(|task| crate::tasks::local_agent_task::is_local_agent_task(task))
+        .map(|task| (task.abort_controller.clone(), task.output_file.clone()))
     else {
         let _ = cleanup_worktree_if_needed(worktree_info, cleanup_metadata);
         return agent_tool_error(format!(
@@ -1053,7 +1059,7 @@ fn continue_backgrounded_agent(
     };
 
     let mut background_context = context.clone();
-    background_context.abort_controller = task.abort_controller.clone();
+    background_context.abort_controller = task_abort_controller;
     let background_agent = agent_definition.clone();
     let prompt_owned = prompt.to_string();
     let description_owned = description.to_string();
@@ -1177,7 +1183,7 @@ fn continue_backgrounded_agent(
         agent_definition,
         description,
         prompt,
-        task.output_file,
+        task_output_file,
         can_read_agent_output_file(context),
     )
 }
@@ -3948,15 +3954,14 @@ mod tests {
     ///   worktree path;
     /// - todos (`run_agent.rs:420-430`) and shell tasks (`:1009`, `:1160`)
     ///   would be released under an id nothing registered, leaking both;
-    /// - `continue_backgrounded_agent`'s own `get_local_agent_task` lookup
-    ///   (`mod.rs:912-919`) would miss and return
+    /// - `continue_backgrounded_agent`'s own task lookup would miss and return
     ///   "Backgrounded agent task was not found".
     ///
     /// Old shape: passes. The `foreground_registration.map(task_id)
     /// .unwrap_or(early_agent_id)` re-derivation this replaces computed the
     /// same string — `register_agent_foreground` returns
-    /// `task_id: params.agent_id` and `merge_reregistered_task_state` never
-    /// touches `task_id`. This is a fence, not a bug reproduction; it fails the
+    /// `task_id: params.agent_id` and the `register_task` merge never
+    /// touches the id. This is a fence, not a bug reproduction; it fails the
     /// moment either side stops minting one id. Nothing here awaits, so it
     /// cannot hang.
     #[test]
@@ -3964,10 +3969,13 @@ mod tests {
         let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
 
         // CC `:1046` — the sync branch names the run before it registers it.
         let sync_agent_id = run_agent::create_agent_id(None);
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
         let registration = crate::tasks::local_agent_task::register_agent_foreground(
             crate::tasks::local_agent_task::RegisterAgentForegroundParams {
                 // CC `:1106` `agentId: syncAgentId`.
@@ -3982,10 +3990,7 @@ mod tests {
                 auto_background_ms: None,
                 tool_use_id: None,
             },
-            &crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(),
-                None,
-            ),
+            &store,
         );
 
         assert_eq!(
@@ -4008,8 +4013,9 @@ mod tests {
         // The first thing `continue_backgrounded_agent` does with that id
         // (`mod.rs:912-919`): a divergence here is an outright
         // "Backgrounded agent task was not found".
-        let task = crate::tasks::local_agent_task::get_local_agent_task(&backgrounded.agent_id)
-            .expect("the continuation looks the foreground task up by the run id");
+        let task =
+            crate::tasks::local_agent_task::get_local_agent_task(&backgrounded.agent_id, &store)
+                .expect("the continuation looks the foreground task up by the run id");
         assert_eq!(task.task_id, sync_agent_id);
         assert_eq!(
             task.agent_id, sync_agent_id,
@@ -4026,7 +4032,6 @@ mod tests {
             "one id → one `subagents/<id>.jsonl` and one `<id>.meta.json`"
         );
 
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     // ─── Agent cwd end-to-end fixtures ───────────────────────────────────────
@@ -5858,9 +5863,12 @@ mod tests {
         assert!(events.lock().unwrap().is_empty());
     }
 
-    /// Registers a running background task and returns its id.
-    fn register_background_task_for_lifecycle_test() -> String {
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
+    /// Registers a running background task through `context`'s task store —
+    /// the store `finish_async_agent_run(…, context, …)` writes — and returns
+    /// its id.
+    fn register_background_task_for_lifecycle_test(
+        context: &crate::tool::ToolUseContext,
+    ) -> String {
         crate::utils::message_queue_manager::clear_command_queue();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
@@ -5876,12 +5884,22 @@ mod tests {
                 ),
                 tool_use_id: None,
             },
-            &crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(),
-                None,
-            ),
+            context.app_store.store_for_tasks(),
         );
         task_id
+    }
+
+    /// The status of the local_agent task `task_id` in the context's task
+    /// store.
+    fn lifecycle_task_status(
+        task_id: &str,
+        context: &crate::tool::ToolUseContext,
+    ) -> Option<String> {
+        crate::tasks::local_agent_task::get_local_agent_task(
+            task_id,
+            context.app_store.store_for_tasks(),
+        )
+        .map(|task| task.status)
     }
 
     /// Watches `task_id` from a real OS thread until it leaves `running`, then
@@ -5890,15 +5908,17 @@ mod tests {
     /// instead of hanging the suite.
     fn observe_status_then_release(
         task_id: &str,
+        context: &crate::tool::ToolUseContext,
         release: std::sync::mpsc::Sender<()>,
     ) -> std::thread::JoinHandle<Option<String>> {
         let task_id = task_id.to_string();
+        let store = context.app_store.store_for_tasks().clone();
         std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut observed = None;
             while std::time::Instant::now() < deadline {
-                let status = crate::tasks::local_agent_task::task_identity_snapshot(&task_id)
-                    .map(|snapshot| snapshot.status);
+                let status = crate::tasks::local_agent_task::get_local_agent_task(&task_id, &store)
+                    .map(|task| task.status);
                 if status.as_deref() != Some("running") {
                     observed = status;
                     break;
@@ -5939,17 +5959,18 @@ mod tests {
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
-        let task_id = register_background_task_for_lifecycle_test();
+        let context = crate::tool::ToolUseContext::default();
+        let task_id = register_background_task_for_lifecycle_test(&context);
 
         let (release, stalled) = std::sync::mpsc::channel::<()>();
-        let observer = observe_status_then_release(&task_id, release);
+        let observer = observe_status_then_release(&task_id, &context, release);
 
         finish_async_agent_run(
             &task_id,
             Ok(run_agent::RunAgentOutcome::Completed(
                 completed_run_for_lifecycle_test(&task_id),
             )),
-            &crate::tool::ToolUseContext::default(),
+            &context,
             "unreachable in this arm",
             move || {
                 let _ = stalled.recv();
@@ -5979,7 +6000,6 @@ mod tests {
         ));
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
         crate::utils::message_queue_manager::clear_command_queue();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     /// Puts a real `dumpState` entry on the process-global map through the
@@ -6048,7 +6068,8 @@ mod tests {
         crate::bootstrap::state::clear_invoked_skills(None);
         crate::services::api::dump_prompts::clear_all_dump_state();
 
-        let task_id = register_background_task_for_lifecycle_test();
+        let context = crate::tool::ToolUseContext::default();
+        let task_id = register_background_task_for_lifecycle_test(&context);
         let sibling_id = "asibling0000000f";
         crate::bootstrap::state::add_invoked_skill(
             "audit",
@@ -6070,7 +6091,7 @@ mod tests {
             Ok(run_agent::RunAgentOutcome::Completed(
                 completed_run_for_lifecycle_test(&task_id),
             )),
-            &crate::tool::ToolUseContext::default(),
+            &context,
             "unreachable in this arm",
             WorktreeCleanupResult::default,
         )
@@ -6099,7 +6120,6 @@ mod tests {
         crate::bootstrap::state::clear_invoked_skills(None);
         crate::services::api::dump_prompts::clear_all_dump_state();
         crate::utils::message_queue_manager::clear_command_queue();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         let _ = std::fs::remove_dir_all(&config_home);
     }
 
@@ -6133,7 +6153,8 @@ mod tests {
             // CC `:670-681` — every other error.
             Err(anyhow::anyhow!("agent blew up")),
         ] {
-            let task_id = register_background_task_for_lifecycle_test();
+            let context = crate::tool::ToolUseContext::default();
+            let task_id = register_background_task_for_lifecycle_test(&context);
             crate::bootstrap::state::add_invoked_skill(
                 "audit",
                 "/skills/audit/SKILL.md",
@@ -6144,7 +6165,7 @@ mod tests {
             finish_async_agent_run(
                 &task_id,
                 result,
-                &crate::tool::ToolUseContext::default(),
+                &context,
                 "unreachable in this arm",
                 WorktreeCleanupResult::default,
             )
@@ -6158,7 +6179,6 @@ mod tests {
 
         crate::bootstrap::state::clear_invoked_skills(None);
         crate::utils::message_queue_manager::clear_command_queue();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     /// CC `agentToolUtils.ts:643-645`: "Transition status BEFORE worktree
@@ -6173,22 +6193,20 @@ mod tests {
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
-        let task_id = register_background_task_for_lifecycle_test();
+        let context = crate::tool::ToolUseContext::default();
+        let task_id = register_background_task_for_lifecycle_test(&context);
 
         // Aborted by something other than TaskStop, so the task is still
         // `running` when the run returns — CC's `killAsyncAgent` is what moves
         // it, and it must move it before the worktree work.
-        let context = crate::tool::ToolUseContext::default();
         context.abort_controller.abort();
         assert_eq!(
-            crate::tasks::local_agent_task::task_identity_snapshot(&task_id)
-                .map(|snapshot| snapshot.status)
-                .as_deref(),
+            lifecycle_task_status(&task_id, &context).as_deref(),
             Some("running")
         );
 
         let (release, stalled) = std::sync::mpsc::channel::<()>();
-        let observer = observe_status_then_release(&task_id, release);
+        let observer = observe_status_then_release(&task_id, &context, release);
 
         finish_async_agent_run(
             &task_id,
@@ -6227,7 +6245,6 @@ mod tests {
         );
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
         crate::utils::message_queue_manager::clear_command_queue();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     /// CC `agentToolUtils.ts:658-667` / `AgentTool.tsx:1355-1365` — the killed
@@ -6242,9 +6259,9 @@ mod tests {
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
-        let task_id = register_background_task_for_lifecycle_test();
-
         let context = crate::tool::ToolUseContext::default();
+        let task_id = register_background_task_for_lifecycle_test(&context);
+
         context.abort_controller.abort();
 
         finish_async_agent_run(
@@ -6262,9 +6279,7 @@ mod tests {
         .await;
 
         assert_eq!(
-            crate::tasks::local_agent_task::task_identity_snapshot(&task_id)
-                .map(|snapshot| snapshot.status)
-                .as_deref(),
+            lifecycle_task_status(&task_id, &context).as_deref(),
             Some("killed"),
             "CC `:645` `killAsyncAgent(taskId, ...)` still runs on the abort arm"
         );
@@ -6281,7 +6296,6 @@ mod tests {
         );
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
         crate::utils::message_queue_manager::clear_command_queue();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     /// CC `LocalAgentTask.tsx:296-298`: the `notified` CAS lives in
@@ -6297,23 +6311,24 @@ mod tests {
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
-        let task_id = register_background_task_for_lifecycle_test();
+        let context = crate::tool::ToolUseContext::default();
+        let task_id = register_background_task_for_lifecycle_test(&context);
 
         let (release, stalled) = std::sync::mpsc::channel::<()>();
         let notifier_task_id = task_id.clone();
+        let notifier_store = context.app_store.store_for_tasks().clone();
         let notifier = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while std::time::Instant::now() < deadline {
-                let terminal =
-                    crate::tasks::local_agent_task::task_identity_snapshot(&notifier_task_id)
-                        .is_some_and(|snapshot| snapshot.status != "running");
+                let terminal = crate::tasks::local_agent_task::get_local_agent_task(
+                    &notifier_task_id,
+                    &notifier_store,
+                )
+                .is_some_and(|task| task.status != "running");
                 if terminal {
                     crate::tasks::local_agent_task::mark_agent_task_notified(
                         &notifier_task_id,
-                        &crate::state::store::AppStore::new(
-                            crate::state::app_state_store::AppState::default(),
-                            None,
-                        ),
+                        &notifier_store,
                     );
                     break;
                 }
@@ -6327,7 +6342,7 @@ mod tests {
             Ok(run_agent::RunAgentOutcome::Completed(
                 completed_run_for_lifecycle_test(&task_id),
             )),
-            &crate::tool::ToolUseContext::default(),
+            &context,
             "unreachable in this arm",
             move || {
                 let _ = stalled.recv();
@@ -6338,9 +6353,7 @@ mod tests {
         notifier.join().unwrap();
 
         assert_eq!(
-            crate::tasks::local_agent_task::task_identity_snapshot(&task_id)
-                .map(|snapshot| snapshot.status)
-                .as_deref(),
+            lifecycle_task_status(&task_id, &context).as_deref(),
             Some("completed")
         );
         assert_eq!(
@@ -6349,7 +6362,6 @@ mod tests {
             "TaskOutput already delivered the result; CC skips the redundant notification"
         );
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     /// An assistant turn whose Bash tool_use projects to a non-empty
@@ -6494,12 +6506,11 @@ mod tests {
             .lock()
             .unwrap();
         let _force = EnvVarGuard::set("COMETIX_AUTO_CLASSIFIER_FORCE", "block");
-        let task_id = register_background_task_for_lifecycle_test();
-
         let context = handoff_classifier_context(
             crate::types::permissions::PermissionMode::Default,
             crate::types::permissions::PermissionMode::Auto,
         );
+        let task_id = register_background_task_for_lifecycle_test(&context);
         let (messages, _) = handoff_classifier_fixture();
         let mut completed = completed_run_for_lifecycle_test(&task_id);
         completed.messages = messages;
@@ -6523,13 +6534,15 @@ mod tests {
         assert!(queued.value.contains("done"), "{}", queued.value);
         // `completeAsyncAgent` stored the result BEFORE the classifier ran, so
         // what TaskOutput reads never carries the warning.
-        let stored = crate::tasks::local_agent_task::get_local_agent_task(&task_id)
-            .and_then(|task| task.result)
-            .expect("completed task must store its result");
+        let stored = crate::tasks::local_agent_task::get_local_agent_task(
+            &task_id,
+            context.app_store.store_for_tasks(),
+        )
+        .and_then(|task| task.result)
+        .expect("completed task must store its result");
         assert_eq!(stored.content, vec!["done".to_string()]);
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
         crate::utils::message_queue_manager::clear_command_queue();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     /// Pin every input to the four gate sites EXCEPT the one under test, then

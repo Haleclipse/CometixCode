@@ -31,6 +31,7 @@ pub struct ClearConversationOutcome {
 pub fn should_kill_task(task: &TaskState) -> bool {
     match task {
         TaskState::LocalShell(task) => !task.is_backgrounded,
+        TaskState::LocalAgent(task) => !task.is_backgrounded,
         TaskState::Other(other) => other.is_backgrounded == Some(false),
         // Neither carries `isBackgrounded`, so CC's `'isBackgrounded' in task`
         // narrowing is false.
@@ -56,9 +57,10 @@ pub fn collect_preserved_agent_ids(tasks: &BTreeMap<String, Arc<TaskState>>) -> 
                     preserved.insert(agent_id);
                 }
             }
-            TaskState::Other(other) if other.task_type == "local_agent" => {
-                if !other.id.is_empty() {
-                    preserved.insert(other.id.clone());
+            // CC `:100-102` — `preservedAgentIds.add(task.agentId)`.
+            TaskState::LocalAgent(agent) => {
+                if !agent.agent_id.is_empty() {
+                    preserved.insert(agent.agent_id.clone());
                 }
             }
             TaskState::LocalShell(_) | TaskState::Dream(_) | TaskState::Other(_) => {}
@@ -68,23 +70,18 @@ pub fn collect_preserved_agent_ids(tasks: &BTreeMap<String, Arc<TaskState>>) -> 
 }
 
 /// Running preserved `local_agent` tasks whose TaskOutput symlink should be
-/// re-pointed after session id regeneration.
+/// re-pointed after session id regeneration, as `(task id, agent id)`.
+/// Maps to CC `conversation.ts:218-224`.
 fn collect_running_local_agent_repoints(
     tasks: &BTreeMap<String, Arc<TaskState>>,
 ) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for task in tasks.values() {
-        if should_kill_task(task) {
-            continue;
-        }
-        if let TaskState::Other(other) = task.as_ref() {
-            if other.task_type == "local_agent" && other.status == "running" && !other.id.is_empty()
-            {
-                out.push((other.id.clone(), other.id.clone()));
-            }
-        }
-    }
-    out
+    tasks
+        .values()
+        .filter(|task| !should_kill_task(task))
+        .filter_map(|task| crate::tasks::local_agent_task::is_local_agent_task(task))
+        .filter(|agent| agent.status == "running" && !agent.task_id.is_empty())
+        .map(|agent| (agent.task_id.clone(), agent.agent_id.clone()))
+        .collect()
 }
 
 /// Partition the tasks map on `/clear`: remove foreground-task entries and
@@ -107,9 +104,8 @@ fn partition_tasks_on_clear(
 
 /// Kill the foreground tasks the partition dropped. Maps to: CC
 /// `commands/clear/conversation.ts:146-165` — the abort/cleanup block. CC
-/// runs it inside the updater, but its aborts are plain side effects that
-/// never write state; the Rust local_agent kill mirrors into `AppState.tasks`
-/// (a nested `set_state`), so the kills run AFTER the store install instead.
+/// runs it inside the updater; its aborts are plain side effects that never
+/// write state, so running them after the store install is equivalent.
 fn kill_partitioned_tasks(killed: Vec<(String, Arc<TaskState>)>) {
     for (task_id, task) in killed {
         match task.as_ref() {
@@ -126,31 +122,18 @@ fn kill_partitioned_tasks(killed: Vec<(String, Arc<TaskState>)>) {
                     }
                 }
             }
-            TaskState::Other(other) if other.task_type == "local_agent" => {
-                // CC :155-159 — the updater aborts the controller directly
-                // (`'abortController' in task`); it does NOT run
-                // killAsyncAgent, and the AppState entry is already gone.
-                // Remove the registry entry too, so every later
-                // updateTaskState equivalent on this id (the abort catch's
-                // killAsyncAgent, the notification CAS at
-                // LocalAgentTask.tsx:299-312, any mirror) is a no-op exactly
-                // as CC's framework.ts:55-56 makes it on a deleted id — no
-                // ghost `<task-notification>` in the post-clear session, no
-                // resurrected AppState entry. Backgrounded agents were never
-                // partitioned out and stay untouched.
-                if let Some(registry_task) =
-                    crate::tasks::local_agent_task::remove_local_agent_task_entry(&task_id)
-                {
-                    // CC :147-160 — a running task: abort, then
-                    // `unregisterCleanup`.
-                    let cleanup = {
-                        let task = registry_task.lock().unwrap();
-                        (task.status == "running").then(|| {
-                            task.abort_controller.abort();
-                            task.unregister_cleanup.clone()
-                        })
-                    };
-                    if let Some(cleanup) = cleanup.flatten() {
+            TaskState::LocalAgent(agent) => {
+                // CC :147-160 — a running task: the updater aborts the
+                // controller directly (`'abortController' in task`), then
+                // `unregisterCleanup`; it does NOT run killAsyncAgent. The
+                // AppState entry is already gone, so the abort catch's
+                // killAsyncAgent and its notification CAS
+                // (LocalAgentTask.tsx:299-312) are no-ops on the deleted id
+                // (framework.ts:55-56) — no ghost `<task-notification>` in
+                // the post-clear session.
+                if agent.status == "running" {
+                    agent.abort_controller.abort();
+                    if let Some(cleanup) = &agent.unregister_cleanup {
                         cleanup.unregister();
                     }
                 }
@@ -348,18 +331,11 @@ mod tests {
         );
         tasks.insert(
             "t2".to_string(),
-            Arc::new(TaskState::Other(TaskStateOther {
-                id: "agent-2".into(),
-                task_type: "local_agent".into(),
-                status: "running".into(),
-                description: "bg".into(),
-                is_backgrounded: Some(true),
-                notified: false,
-                retain: None,
-                evict_after: None,
-                progress_tool_uses: None,
-                progress_tokens: None,
-            })),
+            Arc::new(TaskState::LocalAgent(
+                crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                    "agent-2", "running",
+                ),
+            )),
         );
         tasks.insert(
             "t3".to_string(),
@@ -370,10 +346,6 @@ mod tests {
                 description: "fg".into(),
                 is_backgrounded: Some(false),
                 notified: false,
-                retain: None,
-                evict_after: None,
-                progress_tool_uses: None,
-                progress_tokens: None,
             })),
         );
         let preserved = collect_preserved_agent_ids(&tasks);
@@ -382,6 +354,42 @@ mod tests {
         assert!(!preserved.contains("shell-1"));
         assert!(should_kill_task(tasks.get("t3").unwrap()));
         assert!(!should_kill_task(tasks.get("t2").unwrap()));
+    }
+
+    /// CC `conversation.ts:218-224` re-links `task.id`'s output to the
+    /// transcript of `task.agentId`, for running preserved agents only.
+    #[test]
+    fn repoints_pair_the_task_id_with_the_agent_id_of_running_preserved_agents() {
+        use crate::tasks::local_agent_task::{
+            LocalAgentTaskState, local_agent_task_state_for_test,
+        };
+        let mut tasks = BTreeMap::new();
+        for (key, state) in [
+            (
+                "running",
+                LocalAgentTaskState {
+                    agent_id: "agent-of-running".to_string(),
+                    ..local_agent_task_state_for_test("task-running", "running")
+                },
+            ),
+            (
+                "done",
+                local_agent_task_state_for_test("task-done", "completed"),
+            ),
+            (
+                "foreground",
+                LocalAgentTaskState {
+                    is_backgrounded: false,
+                    ..local_agent_task_state_for_test("task-foreground", "running")
+                },
+            ),
+        ] {
+            tasks.insert(key.to_string(), Arc::new(TaskState::LocalAgent(state)));
+        }
+        assert_eq!(
+            collect_running_local_agent_repoints(&tasks),
+            vec![("task-running".to_string(), "agent-of-running".to_string())]
+        );
     }
 
     #[test]
@@ -401,26 +409,15 @@ mod tests {
                     description: "fg shell".into(),
                     is_backgrounded: Some(false),
                     notified: false,
-                    retain: None,
-                    evict_after: None,
-                    progress_tool_uses: None,
-                    progress_tokens: None,
                 })),
             );
             tasks.insert(
                 "bg".to_string(),
-                Arc::new(TaskState::Other(TaskStateOther {
-                    id: "bg".into(),
-                    task_type: "local_agent".into(),
-                    status: "running".into(),
-                    description: "bg agent".into(),
-                    is_backgrounded: Some(true),
-                    notified: false,
-                    retain: None,
-                    evict_after: None,
-                    progress_tool_uses: None,
-                    progress_tokens: None,
-                })),
+                Arc::new(TaskState::LocalAgent(
+                    crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                        "bg", "running",
+                    ),
+                )),
             );
         });
         let _ = clear_conversation(&store);
@@ -430,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_kills_foreground_agent_without_ghost_notification_or_registry_entry() {
+    fn clear_kills_foreground_agent_without_ghost_notification() {
         // CC conversation.ts:146-165 aborts inside the updater and DROPS the
         // entry; afterwards every updateTaskState on the id is a no-op
         // (framework.ts:55-56), so the abort catch's killAsyncAgent and the
@@ -448,7 +445,6 @@ mod tests {
         let _callbacks_lock = TEST_PENDING_CALLBACKS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         crate::utils::message_queue_manager::clear_command_queue();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let store = AppStore::new(AppState::default(), None);
@@ -496,29 +492,29 @@ mod tests {
             &store,
         );
         assert!(store.get().tasks.contains_key(&foreground));
-        // The controller is shared with the registry entry (clone of the same
-        // abort flag), so it observes the /clear abort.
+        // The controller is a clone of the stored one (same abort flag), so it
+        // observes the /clear abort.
         let foreground_task =
-            crate::tasks::local_agent_task::get_local_agent_task(&foreground).unwrap();
+            crate::tasks::local_agent_task::get_local_agent_task(&foreground, &store).unwrap();
         let foreground_abort = foreground_task.abort_controller;
         let foreground_cleanup = foreground_task
             .unregister_cleanup
             .expect("a foreground agent registers its kill cleanup");
-        let failed_abort = crate::tasks::local_agent_task::get_local_agent_task(&failed)
+        let failed_abort = crate::tasks::local_agent_task::get_local_agent_task(&failed, &store)
             .unwrap()
             .abort_controller;
-        let background_cleanup = crate::tasks::local_agent_task::get_local_agent_task(&background)
-            .unwrap()
-            .unregister_cleanup
-            .expect("an async agent registers its kill cleanup");
+        let background_cleanup =
+            crate::tasks::local_agent_task::get_local_agent_task(&background, &store)
+                .unwrap()
+                .unregister_cleanup
+                .expect("an async agent registers its kill cleanup");
         drop(registration);
         drop(failed_registration);
 
         apply_clear_conversation_app_state(&store);
 
         // The foreground agent: aborted (CC :155-157), kill cleanup
-        // unregistered (CC :158-160), AppState entry gone, registry entry
-        // gone.
+        // unregistered (CC :158-160), AppState entry gone.
         assert!(
             foreground_abort.is_aborted(),
             "CC conversation.ts:155-157 — the partition aborts the controller"
@@ -527,25 +523,19 @@ mod tests {
             !foreground_cleanup.unregister(),
             "CC conversation.ts:158-160 — the partition unregisters the kill cleanup"
         );
+        assert!(
+            !store.get().tasks.contains_key(&foreground),
+            "AppState entry dropped by the partition"
+        );
         // The failed foreground agent: dropped without an abort.
         assert!(
             !failed_abort.is_aborted(),
             "CC :147 — only a running task is aborted"
         );
         assert!(!store.get().tasks.contains_key(&failed));
-        assert!(crate::tasks::local_agent_task::get_local_agent_task(&failed).is_none());
-        assert!(
-            !store.get().tasks.contains_key(&foreground),
-            "AppState entry dropped by the partition"
-        );
-        assert!(
-            crate::tasks::local_agent_task::get_local_agent_task(&foreground).is_none(),
-            "registry entry removed with the partition"
-        );
         // Backgrounded agents are preserved, not killed (CC shouldKillTask).
-        assert!(store.get().tasks.contains_key(&background));
         assert_eq!(
-            crate::tasks::local_agent_task::get_local_agent_task(&background)
+            crate::tasks::local_agent_task::get_local_agent_task(&background, &store)
                 .unwrap()
                 .status,
             "running"
@@ -579,14 +569,13 @@ mod tests {
         );
         assert!(
             !store.get().tasks.contains_key(&foreground),
-            "no mirror resurrects the entry"
+            "nothing resurrects the entry"
         );
 
         for id in [&foreground, &failed, &background] {
             let _ = crate::utils::task::disk_output::cleanup_task_output(id);
         }
         crate::utils::message_queue_manager::clear_command_queue();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     #[test]

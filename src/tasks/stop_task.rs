@@ -68,14 +68,6 @@ pub fn lookup_task(task_id: &str, app_store: Option<&AppStore>) -> Option<TaskLo
     {
         return Some(task);
     }
-    if let Some(task) = crate::tasks::local_agent_task::task_identity_snapshot(task_id) {
-        return Some(TaskLookupSnapshot {
-            status: task.status,
-            task_type: task.task_type,
-            command: Some(task.description.clone()),
-            description: task.description,
-        });
-    }
     if let Some(task) = crate::tasks::in_process_teammate_task::task_identity_snapshot(task_id) {
         return Some(TaskLookupSnapshot {
             status: task.status,
@@ -100,6 +92,13 @@ pub fn lookup_task(task_id: &str, app_store: Option<&AppStore>) -> Option<TaskLo
             task_type: task.task_type.clone(),
             description: task.description.clone(),
             command: Some(task.command.clone()),
+        }),
+        // CC `stopTask.ts:97` — a non-shell task reports its description.
+        crate::tasks::types::TaskState::LocalAgent(task) => Some(TaskLookupSnapshot {
+            status: task.status.clone(),
+            task_type: task.task_type.clone(),
+            description: task.description.clone(),
+            command: Some(task.description.clone()),
         }),
         // CC stopTask.ts reads the same TaskStateBase fields off any union
         // member; dream carries no command (`:97` falls back to description).
@@ -233,7 +232,6 @@ mod tests {
         let _lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
@@ -254,7 +252,7 @@ mod tests {
 
         let result = stop_task(&task_id, Some(&store)).await.unwrap();
         assert_eq!(result.task_type, "local_agent");
-        let task = crate::tasks::local_agent_task::get_local_agent_task(&task_id).unwrap();
+        let task = crate::tasks::local_agent_task::get_local_agent_task(&task_id, &store).unwrap();
         assert_eq!(task.status, "killed");
         assert!(task.abort_controller.is_aborted());
         assert!(
@@ -263,7 +261,6 @@ mod tests {
         );
 
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     #[tokio::test]

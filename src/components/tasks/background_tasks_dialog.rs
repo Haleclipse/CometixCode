@@ -33,7 +33,6 @@ fn task_status_from_runtime(value: &str) -> TaskStatus {
 }
 
 /// Maps to CC `BackgroundTasksDialog.tsx:225-279,872-938`: native task projection.
-/// Local agents retain the established registry-data / AppStore-notification adapter.
 /// Remote, teammate, workflow, monitor-MCP and dream task projections remain unported.
 pub(crate) fn background_task_items(
     tasks: &std::collections::BTreeMap<
@@ -85,19 +84,15 @@ pub(crate) fn background_task_items(
     // local_agent entries (running|pending only; foreground agents with
     // `isBackgrounded === false` excluded) + CC
     // `BackgroundTasksDialog.tsx:885-892` `toListItem` for the local_agent
-    // shape. The Rust items source is the registry snapshot, which carries the
-    // same fields the AppState mirror projects.
-    let mut agent_tasks: Vec<_> = crate::tasks::local_agent_task::local_agent_tasks_snapshot()
-        .into_iter()
-        .filter(|task| {
-            matches!(task.status.as_str(), "running" | "pending") && task.is_backgrounded
-        })
+    // shape.
+    let mut agent_tasks: Vec<_> = tasks
+        .values()
+        .filter(|task| crate::tasks::types::is_background_task(task))
+        .filter_map(|task| crate::tasks::local_agent_task::is_local_agent_task(task))
         .collect();
     // Maps to: CC `BackgroundTasksDialog.tsx:229-236` — running first, then
-    // startTime desc. The registry snapshot comes from HashMap::values()
-    // (nondeterministic), so the trailing id tiebreak is determinism-only:
-    // CC's sort is stable over object insertion order, which a HashMap
-    // cannot supply.
+    // startTime desc. The trailing id tiebreak stands in for CC's stable sort
+    // over object insertion order, which the id-ordered map does not keep.
     agent_tasks.sort_by(|a, b| {
         let a_running = a.status == "running";
         let b_running = b.status == "running";
@@ -163,14 +158,14 @@ pub(crate) fn background_task_items(
             }),
             detail: BackgroundTaskDetailData::Agent(AsyncAgentDetailData {
                 agent_type: Some(task.agent_type.clone()),
-                description: task.description,
-                prompt: task.prompt,
+                description: task.description.clone(),
+                prompt: task.prompt.clone(),
                 status,
                 elapsed,
                 token_count,
                 tool_use_count,
                 recent_activities,
-                error: task.error,
+                error: task.error.clone(),
             }),
             team_name: None,
         });
@@ -309,7 +304,10 @@ fn dispatch_action(
     if props.tool_use_context.is_some() || props.app_store.is_some() {
         if let BackgroundTasksDialogAction::Stop(id) = &action {
             if let Some(store) = store {
-                if crate::tasks::local_agent_task::task_identity_snapshot(id).is_some() {
+                let is_agent = store.get().tasks.get(id).is_some_and(|task| {
+                    crate::tasks::local_agent_task::is_local_agent_task(task).is_some()
+                });
+                if is_agent {
                     crate::tasks::local_agent_task::kill_async_agent(id, store);
                 } else {
                     crate::tasks::local_shell_task::kill_shell_tasks::kill_task(id, store);
@@ -335,8 +333,8 @@ pub fn BackgroundTasksDialog<'a>(
         crate::keybindings::types::ContextName::Chat,
         "ctrl+x ctrl+k",
     );
-    // Source useAppState selectors subscribe to the mirror; local-agent data
-    // retains the existing registry adapter. No filesystem I/O in this snapshot.
+    // CC's useAppState selectors read `AppState.tasks`, as the items below do.
+    // No filesystem I/O in this snapshot.
     let live_store = props
         .tool_use_context
         .as_ref()
@@ -1137,7 +1135,6 @@ mod tests {
         let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let agent = crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
             "general-purpose",
@@ -1198,7 +1195,7 @@ mod tests {
         );
 
         let items = crate::components::tasks::background_tasks_dialog::background_task_items(
-            &Default::default(),
+            &store.get().tasks,
         );
         let entry = items
             .iter()
@@ -1232,7 +1229,7 @@ mod tests {
         );
 
         // The new slash/footer owner dispatch must reach LocalAgentTask.kill,
-        // not merely emit a UI event. The registry is the existing native actor.
+        // not merely emit a UI event.
         let mut props = BackgroundTasksDialogProps {
             tool_use_context: Some(Arc::new(crate::tool::ToolUseContext::default())),
             ..Default::default()
@@ -1242,13 +1239,14 @@ mod tests {
             BackgroundTasksDialogAction::Stop(backgrounded.clone()),
             Some(&store),
         );
-        assert!(
-            crate::tasks::local_agent_task::local_agent_tasks_snapshot()
-                .iter()
-                .any(|task| task.task_id == backgrounded && task.status == "killed")
+        assert_eq!(
+            crate::tasks::local_agent_task::get_local_agent_task(&backgrounded, &store)
+                .unwrap()
+                .status,
+            "killed"
         );
         assert!(
-            background_task_items(&Default::default())
+            background_task_items(&store.get().tasks)
                 .iter()
                 .all(|item| item.id != backgrounded)
         );
@@ -1256,18 +1254,16 @@ mod tests {
         for id in [&backgrounded, &foreground, &completed] {
             let _ = crate::utils::task::disk_output::cleanup_task_output(id);
         }
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     #[test]
     fn background_task_agent_items_sort_running_first_then_start_time_desc() {
         // CC BackgroundTasksDialog.tsx:229-236 — running first, startTime
-        // desc; the trailing id-asc tiebreak is Rust-only determinism over
-        // the registry HashMap's iteration order.
+        // desc; the trailing id-asc tiebreak stands in for CC's insertion
+        // order.
         let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let agent = crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
             "general-purpose",
@@ -1295,14 +1291,17 @@ mod tests {
                 },
                 &store,
             );
-            crate::tasks::local_agent_task::update_task_state_and_mirror(id, &store, |task| {
-                task.start_time_ms = start;
-                task.status = status.to_string();
+            crate::tasks::local_agent_task::update_task_state(id, &store, |task| {
+                Some(crate::tasks::local_agent_task::LocalAgentTaskState {
+                    start_time_ms: start,
+                    status: status.to_string(),
+                    ..task.clone()
+                })
             });
         }
         let agent_ids: Vec<String> =
             crate::components::tasks::background_tasks_dialog::background_task_items(
-                &Default::default(),
+                &store.get().tasks,
             )
             .into_iter()
             .filter(|item| item.category == BackgroundTaskCategory::LocalAgent)
@@ -1322,7 +1321,6 @@ mod tests {
         for (id, _, _) in fixtures {
             let _ = crate::utils::task::disk_output::cleanup_task_output(id);
         }
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
     fn live_shell(id: &str) -> crate::tasks::types::TaskState {
         crate::tasks::types::TaskState::LocalShell(

@@ -1249,22 +1249,18 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                     // CC `:559-568` — the message joins the task's transcript
                     // only while the UI holds the task (`retain`); otherwise
                     // the updater returns `prev` and nothing is written.
-                    let retained = root_store.get().tasks.get(task_id).is_some_and(|task| {
-                        matches!(
-                            task.as_ref(),
-                            crate::tasks::types::TaskState::Other(task)
-                                if crate::tasks::local_agent_task::is_local_agent_task(
-                                    &task.task_type,
-                                ) && task.retain == Some(true)
-                        )
-                    });
-                    if retained {
-                        crate::tasks::local_agent_task::append_message_to_local_agent(
-                            task_id,
-                            message.clone(),
-                            root_store,
-                        );
-                    }
+                    crate::tasks::local_agent_task::update_task_state(
+                        task_id,
+                        root_store,
+                        |task| {
+                            if !task.retain {
+                                return None;
+                            }
+                            let mut next = task.clone();
+                            next.messages.push(message.clone());
+                            Some(next)
+                        },
+                    );
                     crate::tasks::local_agent_task::update_progress_from_message(tracker, &message);
                     crate::tasks::local_agent_task::update_agent_progress(
                         task_id,

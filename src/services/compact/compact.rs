@@ -450,7 +450,14 @@ pub fn create_plan_mode_attachment_if_needed(
 pub fn create_async_agent_attachments_if_needed(
     context: &crate::tool::ToolUseContext,
 ) -> Vec<AttachmentMessage> {
-    let mut agents = crate::tasks::local_agent_task::local_agent_tasks_snapshot();
+    // CC `:1570-1573` — the local_agent entries of `context.getAppState().tasks`.
+    let app_state = context.get_app_state();
+    let mut agents: Vec<_> = app_state
+        .tasks
+        .values()
+        .filter_map(|task| crate::tasks::local_agent_task::is_local_agent_task(task))
+        .collect();
+    // Start time, then id, stands in for CC's object insertion order.
     agents.sort_by(|left, right| {
         left.start_time_ms
             .cmp(&right.start_time_ms)
@@ -465,9 +472,12 @@ pub fn create_async_agent_attachments_if_needed(
         })
         .map(|agent| {
             let delta_summary = if agent.status == "running" {
-                agent.progress.and_then(|progress| progress.summary)
+                agent
+                    .progress
+                    .as_ref()
+                    .and_then(|progress| progress.summary.clone())
             } else {
-                agent.error
+                agent.error.clone()
             };
             AttachmentMessage::new(serde_json::json!({
                 "type": "task_status",
@@ -2013,13 +2023,17 @@ mod tests {
         let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
+        let mut permission = crate::tool::ToolPermissionContext::default();
+        permission.mode = crate::types::permissions::PermissionMode::Plan;
+        let context = crate::tool::ToolUseContext::with_permission_context(permission);
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
         let agent = crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
             "general-purpose",
             "Use for general tasks",
             crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
         );
+        // Registered in the store compaction reads (CC `compact.ts:1570`
+        // `context.getAppState()`).
         crate::tasks::local_agent_task::register_async_agent(
             crate::tasks::local_agent_task::RegisterAsyncAgentParams {
                 agent_id: task_id.clone(),
@@ -2028,14 +2042,8 @@ mod tests {
                 selected_agent: agent,
                 tool_use_id: None,
             },
-            &crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(),
-                None,
-            ),
+            context.app_store.store_for_tasks(),
         );
-        let mut permission = crate::tool::ToolPermissionContext::default();
-        permission.mode = crate::types::permissions::PermissionMode::Plan;
-        let context = crate::tool::ToolUseContext::with_permission_context(permission);
 
         let plan = create_plan_mode_attachment_if_needed(&context).expect("plan mode");
         assert_eq!(plan.attachment_type(), "plan_mode");
@@ -2058,7 +2066,6 @@ mod tests {
             Some(task_id.as_str())
         );
 
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
     }
     #[tokio::test]

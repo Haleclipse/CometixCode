@@ -514,15 +514,10 @@ pub fn background_existing_foreground_task(
 pub fn has_foreground_tasks(state: &crate::state::app_state_store::AppState) -> bool {
     state.tasks.values().any(|task| match task.as_ref() {
         TaskState::LocalShell(shell) => !shell.is_backgrounded && shell.shell_command.is_some(),
-        TaskState::Other(agent)
-            if crate::tasks::local_agent_task::is_local_agent_task(&agent.task_type) =>
-        {
-            // The frame owns membership/background state. Only agentType is
-            // absent from the existing Other projection and needs its registry.
-            agent.is_backgrounded != Some(true)
-                && !crate::tasks::local_agent_task::get_local_agent_task(&agent.id).is_some_and(
-                    |task| crate::tasks::local_main_session_task::is_main_session_task(&task),
-                )
+        // CC `:476-482` — main-session tasks show in the main view instead.
+        TaskState::LocalAgent(agent) => {
+            !agent.is_backgrounded
+                && !crate::tasks::local_main_session_task::is_main_session_task(agent)
         }
         _ => false,
     })
@@ -549,12 +544,7 @@ pub fn background_all(store: &AppStore) -> bool {
         .tasks
         .values()
         .filter_map(|task| match task.as_ref() {
-            TaskState::Other(agent)
-                if crate::tasks::local_agent_task::is_local_agent_task(&agent.task_type)
-                    && agent.is_backgrounded != Some(true) =>
-            {
-                Some(agent.id.clone())
-            }
+            TaskState::LocalAgent(agent) if !agent.is_backgrounded => Some(agent.task_id.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();

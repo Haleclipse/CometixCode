@@ -2,12 +2,11 @@
 //!
 //! Maps to: CC `tasks/types.ts`.
 
-/// Read-only stub for non-teammate task types until registries dissolve into a
-/// unified `TaskState` (CC `tasks/types.ts`).
+/// Read-only stub for the task types not yet ported to their own variant
+/// (CC `tasks/types.ts`: remote agent, workflow, monitor MCP).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskStateOther {
     pub id: String,
-    /// `"local_bash"` | `"local_agent"` | …
     pub task_type: String,
     pub status: String,
     pub description: String,
@@ -18,34 +17,7 @@ pub struct TaskStateOther {
     pub is_backgrounded: Option<bool>,
     /// Maps to: CC `TaskStateBase.notified` — set once the model has consumed
     /// the terminal result; eviction guard (`utils/task/framework.ts:133`).
-    /// P4 (2026-08-02): added for `evict_terminal_task` guard parity.
     pub notified: bool,
-    /// Maps to: CC `LocalAgentTaskState.retain` — `None` = field absent, so
-    /// CC's `'retain' in task` narrowing (utils/task/framework.ts:138) is
-    /// false and the panel grace window does not apply.
-    /// P4 (2026-08-02): added for `evict_terminal_task` guard parity.
-    /// Producer: the local_agent registry mirror
-    /// (`tasks/local_agent_task.rs::mirror_task_to_app_state`) always writes
-    /// `Some(_)` — CC `LocalAgentTask.tsx:191` declares `retain: boolean` as
-    /// a required field (created `retain: false`), so a mirrored local_agent
-    /// task always has the field present.
-    pub retain: Option<bool>,
-    /// Maps to: CC `LocalAgentTaskState.evictAfter` (epoch ms) — panel grace
-    /// deadline; `None` = unset (CC `task.evictAfter ?? Infinity`,
-    /// utils/task/framework.ts:138).
-    /// P4 (2026-08-02): added for `evict_terminal_task` guard parity.
-    /// Producer: the local_agent registry mirror projects the registry's
-    /// terminal-transition deadline (CC `LocalAgentTask.tsx:379/:526/:556`).
-    pub evict_after: Option<u64>,
-    /// Maps to: CC `LocalAgentTaskState.progress` (`LocalAgentTask.tsx:178`)
-    /// — two-field projection (`progress.toolUseCount`); SEAM: the full
-    /// progress object (activities, summary) lands with a future
-    /// `TaskState::LocalAgent` variant.
-    pub progress_tool_uses: Option<usize>,
-    /// Maps to: CC `LocalAgentTaskState.progress` (`LocalAgentTask.tsx:178`)
-    /// — two-field projection (`progress.tokenCount`); same SEAM as
-    /// [`Self::progress_tool_uses`].
-    pub progress_tokens: Option<u64>,
 }
 
 /// Maps to: CC `tasks/types.ts:12-19` `TaskState`, the union `AppState.tasks`
@@ -53,11 +25,18 @@ pub struct TaskStateOther {
 /// In-process teammate entries carry the spinner/UI snapshot subset until the
 /// full `InProcessTeammateTaskState` (with abort controllers / messages) lives
 /// here.
+///
+/// `Eq` matters beyond comparisons: `Arc<T>: PartialEq` checks pointer
+/// identity first only when `T: Eq`, and the AppState selectors compare the
+/// whole task map on every store revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskState {
     InProcessTeammate(crate::components::spinner::teammate_tree::TeammateTaskSnapshot),
     /// Maps to CC `tasks/LocalShellTask/guards.ts::LocalShellTaskState`.
     LocalShell(crate::tasks::local_shell_task::guards::LocalShellTaskState),
+    /// Maps to CC `tasks/LocalAgentTask/LocalAgentTask.tsx::LocalAgentTaskState`
+    /// (main-session tasks included, `LocalMainSessionTask.ts:54-57`).
+    LocalAgent(crate::tasks::local_agent_task::LocalAgentTaskState),
     /// Maps to CC `tasks/DreamTask/DreamTask.ts::DreamTaskState`.
     Dream(crate::tasks::dream_task::DreamTaskState),
     Other(TaskStateOther),
@@ -68,6 +47,7 @@ impl TaskState {
         match self {
             Self::InProcessTeammate(task) => task.id.as_str(),
             Self::LocalShell(task) => task.id.as_str(),
+            Self::LocalAgent(task) => task.task_id.as_str(),
             Self::Dream(task) => task.id.as_str(),
             Self::Other(task) => task.id.as_str(),
         }
@@ -78,7 +58,7 @@ impl TaskState {
     ) -> Option<&crate::components::spinner::teammate_tree::TeammateTaskSnapshot> {
         match self {
             Self::InProcessTeammate(task) => Some(task),
-            Self::LocalShell(_) | Self::Dream(_) | Self::Other(_) => None,
+            Self::LocalShell(_) | Self::LocalAgent(_) | Self::Dream(_) | Self::Other(_) => None,
         }
     }
 }
@@ -93,6 +73,7 @@ pub fn is_background_task(task: &TaskState) -> bool {
     let status = match task {
         TaskState::InProcessTeammate(task) => task.status.as_str(),
         TaskState::LocalShell(task) => task.status.as_str(),
+        TaskState::LocalAgent(task) => task.status.as_str(),
         TaskState::Dream(task) => task.status.as_str(),
         TaskState::Other(task) => task.status.as_str(),
     };
@@ -100,11 +81,12 @@ pub fn is_background_task(task: &TaskState) -> bool {
         return false;
     }
     // CC `:42` — `'isBackgrounded' in task && task.isBackgrounded === false`.
-    // The field always exists on LocalShell (plain bool), is optional on the
-    // `Other` stub (`None` = field absent), and never exists on the teammate
-    // or dream states.
+    // The field always exists on LocalShell and LocalAgent (plain bool), is
+    // optional on the `Other` stub (`None` = field absent), and never exists
+    // on the teammate or dream states.
     match task {
         TaskState::LocalShell(task) => task.is_backgrounded,
+        TaskState::LocalAgent(task) => task.is_backgrounded,
         TaskState::Other(task) => task.is_backgrounded != Some(false),
         TaskState::InProcessTeammate(_) | TaskState::Dream(_) => true,
     }
@@ -117,16 +99,20 @@ mod tests {
     fn other(status: &str, is_backgrounded: Option<bool>) -> TaskState {
         TaskState::Other(TaskStateOther {
             id: "t1".to_string(),
-            task_type: "local_agent".to_string(),
+            task_type: "remote_agent".to_string(),
             status: status.to_string(),
             description: String::new(),
             is_backgrounded,
             notified: false,
-            retain: Some(false),
-            evict_after: None,
-            progress_tool_uses: None,
-            progress_tokens: None,
         })
+    }
+
+    /// Dropping `Eq` from any variant compiles everywhere else but silently
+    /// turns every `Arc<TaskState>` comparison into a deep one.
+    #[test]
+    fn task_state_is_eq_so_arc_comparisons_check_identity_first() {
+        fn assert_eq<T: Eq>() {}
+        assert_eq::<TaskState>();
     }
 
     #[test]

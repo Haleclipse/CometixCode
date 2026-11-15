@@ -3978,7 +3978,6 @@ mod tests {
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
         let agent = crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
             "general-purpose",

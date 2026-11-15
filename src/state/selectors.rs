@@ -3,8 +3,8 @@
 //! Pure derived views over [`AppState`]. Keep side-effect free.
 
 use super::app_state_store::AppState;
-use crate::tasks::types::{TaskState, TaskStateOther};
 use crate::components::spinner::teammate_tree::TeammateTaskSnapshot;
+use crate::tasks::local_agent_task::{LocalAgentTaskState, is_local_agent_task};
 
 /// Maps to: CC `getViewedTeammateTask`.
 pub fn get_viewed_teammate_task(app_state: &AppState) -> Option<&TeammateTaskSnapshot> {
@@ -20,7 +20,7 @@ pub fn get_viewed_teammate_task(app_state: &AppState) -> Option<&TeammateTaskSna
 pub enum ActiveAgentForInput<'a> {
     Leader,
     Viewed { task: &'a TeammateTaskSnapshot },
-    NamedAgent { task: &'a TaskStateOther },
+    NamedAgent { task: &'a LocalAgentTaskState },
 }
 
 /// Maps to: CC `getActiveAgentForInput`.
@@ -29,13 +29,13 @@ pub fn get_active_agent_for_input(app_state: &AppState) -> ActiveAgentForInput<'
         return ActiveAgentForInput::Viewed { task };
     }
 
-    if let Some(task_id) = app_state.viewing_agent_task_id.as_deref() {
-        if let Some(TaskState::Other(task)) = app_state.tasks.get(task_id).map(|task| task.as_ref())
-        {
-            if task.task_type == "local_agent" {
-                return ActiveAgentForInput::NamedAgent { task };
-            }
-        }
+    if let Some(task) = app_state
+        .viewing_agent_task_id
+        .as_deref()
+        .and_then(|task_id| app_state.tasks.get(task_id))
+        .and_then(|task| is_local_agent_task(task))
+    {
+        return ActiveAgentForInput::NamedAgent { task };
     }
 
     ActiveAgentForInput::Leader
@@ -45,7 +45,8 @@ pub fn get_active_agent_for_input(app_state: &AppState) -> ActiveAgentForInput<'
 mod tests {
     use super::*;
     use crate::state::app_state_store::AppState;
-    use crate::tasks::types::{TaskState, TaskStateOther};
+    use crate::tasks::local_agent_task::local_agent_task_state_for_test;
+    use crate::tasks::types::TaskState;
 
     fn teammate(id: &str, name: &str) -> TeammateTaskSnapshot {
         TeammateTaskSnapshot {
@@ -81,18 +82,7 @@ mod tests {
         insert_task(
             &mut state,
             "t1",
-            TaskState::Other(TaskStateOther {
-                id: "t1".into(),
-                task_type: "local_agent".into(),
-                status: "running".into(),
-                description: "agent".into(),
-                is_backgrounded: None,
-                notified: false,
-                retain: None,
-                evict_after: None,
-                progress_tool_uses: None,
-                progress_tokens: None,
-            }),
+            TaskState::LocalAgent(local_agent_task_state_for_test("t1", "running")),
         );
         assert!(get_viewed_teammate_task(&state).is_none());
     }
@@ -119,18 +109,7 @@ mod tests {
         insert_task(
             &mut state,
             "t1",
-            TaskState::Other(TaskStateOther {
-                id: "t1".into(),
-                task_type: "local_agent".into(),
-                status: "running".into(),
-                description: "named".into(),
-                is_backgrounded: None,
-                notified: false,
-                retain: None,
-                evict_after: None,
-                progress_tool_uses: None,
-                progress_tokens: None,
-            }),
+            TaskState::LocalAgent(local_agent_task_state_for_test("t1", "running")),
         );
         assert!(matches!(
             get_active_agent_for_input(&state),

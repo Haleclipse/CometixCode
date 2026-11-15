@@ -113,7 +113,12 @@ fn task_output_snapshot(
             result: None,
         });
     }
-    if let Some(task) = crate::tasks::local_agent_task::task_output_snapshot(task_id) {
+    if let Some(task) = app_store
+        .and_then(|store| store.get().tasks.get(task_id).cloned())
+        .as_deref()
+        .and_then(crate::tasks::local_agent_task::is_local_agent_task)
+        .map(crate::tasks::local_agent_task::task_output_snapshot)
+    {
         return Some(TaskOutput {
             task_id: task.task_id,
             task_type: task.task_type,
@@ -158,6 +163,12 @@ fn task_output_snapshot(
             task.status.clone(),
             task.description.clone(),
         ),
+        crate::tasks::types::TaskState::LocalAgent(task) => (
+            task.task_id.clone(),
+            task.task_type.clone(),
+            task.status.clone(),
+            task.description.clone(),
+        ),
         crate::tasks::types::TaskState::Dream(task) => (
             task.id.clone(),
             task.task_type.clone(),
@@ -193,10 +204,14 @@ fn mark_task_notified(task_id: &str, app_store: Option<&crate::state::store::App
         crate::tasks::local_shell_task::task_identity_snapshot(task_id, store).is_some()
     }) {
         crate::tasks::local_shell_task::mark_task_notified(task_id, store);
-    } else if crate::tasks::local_agent_task::task_identity_snapshot(task_id).is_some() {
-        if let Some(store) = app_store {
-            crate::tasks::local_agent_task::mark_agent_task_notified(task_id, store);
-        }
+    } else if let Some(store) =
+        app_store.filter(|store| {
+            store.get().tasks.get(task_id).is_some_and(|task| {
+                crate::tasks::local_agent_task::is_local_agent_task(task).is_some()
+            })
+        })
+    {
+        crate::tasks::local_agent_task::mark_agent_task_notified(task_id, store);
     } else {
         crate::tasks::in_process_teammate_task::mark_in_process_teammate_notified(task_id);
     }
@@ -562,7 +577,6 @@ mod tests {
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
             .unwrap();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         crate::utils::message_queue_manager::clear_command_queue();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
@@ -622,7 +636,6 @@ mod tests {
         let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
         let store = crate::state::store::AppStore::new(
@@ -674,7 +687,7 @@ mod tests {
             &task_id, &store
         ));
         assert!(
-            !crate::tasks::local_agent_task::get_local_agent_task(&task_id)
+            !crate::tasks::local_agent_task::get_local_agent_task(&task_id, &store)
                 .unwrap()
                 .notified
         );
@@ -690,13 +703,12 @@ mod tests {
         assert_eq!(output.retrieval_status, "success");
         assert_eq!(output.task.unwrap().status, "killed");
         assert!(
-            crate::tasks::local_agent_task::get_local_agent_task(&task_id)
+            crate::tasks::local_agent_task::get_local_agent_task(&task_id, &store)
                 .unwrap()
                 .notified
         );
 
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     #[tokio::test]
@@ -704,7 +716,6 @@ mod tests {
         let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let task_id = format!("agent-{}", uuid::Uuid::new_v4());
         let store = crate::state::store::AppStore::new(
@@ -743,7 +754,6 @@ mod tests {
         assert_eq!(output.task.unwrap().status, "killed");
 
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-        crate::tasks::local_agent_task::clear_local_agent_tasks_for_test();
     }
 
     #[test]

@@ -916,8 +916,7 @@ pub fn PromptInput<'a>(
     let search_dialog_active =
         show_quick_open.get() || show_global_search.get() || show_history_picker.get();
     // CC BackgroundTaskStatus.tsx:46 and BackgroundTasksDialog.tsx:176 share
-    // AppState.tasks. Shell items now read this same subscribed snapshot;
-    // local-agent data still uses its established registry projection.
+    // AppState.tasks; the shell and local-agent items read this snapshot.
     let tasks = use_app_state(&mut hooks, |state| state.tasks.clone());
     // Maps to: CC `useAppState(s => s.mcp.resources)` and
     // `useAppState(s => s.agentDefinitions.activeAgents)` consumed by

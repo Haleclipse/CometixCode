@@ -797,7 +797,6 @@ mod tests {
         impl Drop for TestAgent {
             fn drop(&mut self) {
                 agents::unregister_agent_foreground(&self.0, &self.1);
-                agents::remove_local_agent_task_entry(&self.0);
             }
         }
 
