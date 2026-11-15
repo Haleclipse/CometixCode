@@ -730,6 +730,14 @@ pub fn SpinnerWithVerb(
         });
     let expanded_view =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.expanded_view);
+    // Maps to: CC Spinner `spinnerTip` from AppState, with prop override for
+    // tests / static message rows.
+    let app_spinner_tip =
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.spinner_tip.clone());
+    // CC `Spinner.tsx:149`. Every hook runs above the idle early returns
+    // below: like React, iocraft requires the same hook sequence on every
+    // render, and a hook after a return panics once the branch flips.
+    let (columns, _) = hooks.use_terminal_size();
     let is_in_selection_mode = view_selection_mode.is_selecting();
     let selected_index = is_in_selection_mode.then_some(selected_ip_agent_index);
     let has_running_teammates = !teammate_tasks.is_empty();
@@ -948,10 +956,6 @@ pub fn SpinnerWithVerb(
     let message = format!("{bare_message}…");
     let live_tip_scheduler_enabled =
         time_based_tips_enabled && !props.disable_animation && props.time_ms_override.is_none();
-    // Maps to: CC Spinner `spinnerTip` from AppState, with prop override for
-    // tests / static message rows.
-    let app_spinner_tip =
-        crate::state::app_state::use_app_state(&mut hooks, |state| state.spinner_tip.clone());
     let tip_from_app_or_prop = props.spinner_tip.clone().or(app_spinner_tip);
     let spinner_tip = spinner_tip_fallback_from_settings(
         Some(&runtime_settings_snapshot),
@@ -986,7 +990,6 @@ pub fn SpinnerWithVerb(
         (((anim_ms as f32 / 1000.0) * std::f32::consts::PI).sin() + 1.0) / 2.0
     };
 
-    let (columns, _) = hooks.use_terminal_size();
     // Maps to CC `SpinnerAnimationRow` progressive width gating:
     // messageWidth = glimmerMessageWidth + 2, availableSpace = columns - messageWidth - 5.
     let available_width = (columns as usize).saturating_sub(message_width + 7);
@@ -1631,6 +1634,68 @@ mod tests {
         assert!(text.contains("@gamma"), "canvas=\n{text}");
         assert!(text.contains("Checking worker state"), "canvas=\n{text}");
         assert!(!text.contains("Thinking…"), "canvas=\n{text}");
+    }
+
+    /// A spinner first mounted on the leader-idle early return, then switched
+    /// to the verb row when the last teammate leaves. Every hook has to run on
+    /// both renders: one after the return used to panic iocraft with
+    /// "Unexpected hook type!" on the switch.
+    #[test]
+    fn spinner_with_verb_survives_leaving_the_leader_idle_branch() {
+        use futures::StreamExt;
+
+        let mut initial = crate::state::app_state_store::AppState::default();
+        seed_teammate_tasks(
+            &mut initial,
+            vec![TeammateTaskSnapshot {
+                id: "task-gamma".to_string(),
+                task_type: teammate_tree::IN_PROCESS_TEAMMATE_TASK_TYPE.to_string(),
+                status: teammate_tree::RUNNING_TASK_STATUS.to_string(),
+                agent_name: "gamma".to_string(),
+                ..TeammateTaskSnapshot::default()
+            }],
+            false,
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let store_for_tree = store.clone();
+
+        let saw_verb_row = futures::executor::block_on(async move {
+            let mut app = element! {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store_for_tree),
+                        children: crate::state::app_state::ProviderChildren::new(|| element! {
+                            SpinnerWithVerb(
+                                message: "Thinking".to_string(),
+                                reduced_motion: true,
+                                leader_is_idle: true,
+                            )
+                        }.into_any()),
+                    )
+                }
+            };
+            let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
+            let mut cleared = false;
+            for _ in 0..8 {
+                let Some(canvas) = frames.next().await else {
+                    break;
+                };
+                let text = canvas.to_string();
+                if !cleared {
+                    assert!(
+                        text.contains("✻ Idle · teammates running"),
+                        "canvas=\n{text}"
+                    );
+                    store.replace_with(|state| std::sync::Arc::make_mut(&mut state.tasks).clear());
+                    cleared = true;
+                } else if text.contains("Thinking…") {
+                    return true;
+                }
+            }
+            false
+        });
+
+        assert!(saw_verb_row, "the verb row never replaced the idle row");
     }
 
     #[component]
