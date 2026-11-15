@@ -262,10 +262,12 @@ pub struct QueryChainTracking {
 
 /// Cooperative cancellation handle for tool execution.
 /// Maps to: CC `Tool.ts` `ToolUseContext.abortController` (:180) —
-/// `AbortController`/`AbortSignal` semantics reduced to atomic flags;
-/// tools poll `is_aborted()` (CC listeners/`signal.aborted`). Child
-/// controllers mirror CC `createChildAbortController(...)`: aborting a parent
-/// is visible to children, while aborting a child is local.
+/// `AbortController`/`AbortSignal` semantics on atomic flags: most tools poll
+/// `is_aborted()` (CC `signal.aborted`), and code that must act at the moment
+/// of the abort registers [`AbortController::add_abort_listener`] (CC's
+/// `'abort'` listeners). Child controllers mirror CC
+/// `createChildAbortController(...)`: aborting a parent is visible to
+/// children and runs their listeners, while aborting a child is local.
 ///
 /// Also bridges to SDK `AbortSignal` for `side_query` / classifier
 /// (`classifyYoloAction(..., signal)`). One SDK pair is cached per controller
@@ -285,6 +287,64 @@ pub struct AbortController {
     /// Handles that must abort when this controller aborts: own handle +
     /// descendants that registered via parent fan-out.
     linked_handles: std::sync::Arc<std::sync::Mutex<Vec<anthropic_sdk::AbortHandle>>>,
+    /// Abort listeners that this controller's abort runs: its own and its
+    /// descendants' (see [`AbortController::add_abort_listener`]).
+    listeners: AbortListenerRegistry,
+}
+
+type AbortListenerSlots = std::sync::Mutex<Vec<(u64, std::sync::Arc<AbortListenerEntry>)>>;
+type AbortListenerRegistry = std::sync::Arc<AbortListenerSlots>;
+
+struct AbortListenerEntry {
+    fired: std::sync::atomic::AtomicBool,
+    callback: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl AbortListenerEntry {
+    fn fire(&self, reason: &str) {
+        if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            (self.callback)(reason);
+        }
+    }
+}
+
+impl std::fmt::Debug for AbortListenerEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbortListenerEntry")
+            .field("fired", &self.fired)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A registration from [`AbortController::add_abort_listener`]; dropping it
+/// removes the listener, like CC's `signal.removeEventListener('abort', …)`.
+#[derive(Debug)]
+pub struct AbortListener {
+    id: u64,
+    registries: Vec<std::sync::Weak<AbortListenerSlots>>,
+}
+
+impl Drop for AbortListener {
+    fn drop(&mut self) {
+        for registry in &self.registries {
+            let Some(registry) = registry.upgrade() else {
+                continue;
+            };
+            // Released after the lock: dropping a listener may drop what it
+            // captured, and that may unregister another listener here.
+            let removed: Vec<_> = {
+                let mut slots = registry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (removed, kept) = std::mem::take(&mut *slots)
+                    .into_iter()
+                    .partition(|(id, _)| *id == self.id);
+                *slots = kept;
+                removed
+            };
+            drop(removed);
+        }
+    }
 }
 
 impl Default for AbortController {
@@ -295,6 +355,7 @@ impl Default for AbortController {
             parents: std::sync::Arc::new(Vec::new()),
             own_sdk: std::sync::Arc::new(std::sync::Mutex::new(None)),
             linked_handles: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            listeners: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -307,6 +368,69 @@ impl AbortController {
             parents: std::sync::Arc::new(vec![parent]),
             own_sdk: std::sync::Arc::new(std::sync::Mutex::new(None)),
             linked_handles: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            listeners: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Maps to: CC `signal.addEventListener('abort', listener, { once: true })`
+    /// on a signal whose ancestors propagate their abort into it the moment
+    /// they abort (`createChildAbortController`, `utils/abortController.ts`).
+    /// The listener runs once, inside the `abort()` of this controller or of
+    /// whichever ancestor aborts first, and gets that abort's reason (CC's
+    /// propagated `signal.reason`).
+    ///
+    /// Like the DOM, a signal that has already aborted does not run a
+    /// listener added afterwards; an abort that races the registration does.
+    /// Unlike the DOM, a listener removed while an abort is running its
+    /// listeners still runs: the abort took them all before calling any.
+    pub fn add_abort_listener(
+        &self,
+        listener: impl Fn(&str) + Send + Sync + 'static,
+    ) -> AbortListener {
+        static NEXT_LISTENER_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_LISTENER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut registration = AbortListener {
+            id,
+            registries: Vec::new(),
+        };
+        if self.is_aborted() {
+            return registration;
+        }
+        let entry = std::sync::Arc::new(AbortListenerEntry {
+            fired: std::sync::atomic::AtomicBool::new(false),
+            callback: Box::new(listener),
+        });
+        self.for_each_in_chain(&mut |controller| {
+            let slots = std::sync::Arc::as_ptr(&controller.listeners);
+            if registration
+                .registries
+                .iter()
+                .any(|registry| std::ptr::eq(registry.as_ptr(), slots))
+            {
+                return;
+            }
+            controller
+                .listeners
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((id, std::sync::Arc::clone(&entry)));
+            registration
+                .registries
+                .push(std::sync::Arc::downgrade(&controller.listeners));
+        });
+        // JavaScript cannot abort between the two steps above; another
+        // thread can, and that abort must still reach this listener.
+        if self.is_aborted() {
+            entry.fire(self.reason().as_deref().unwrap_or("abort"));
+        }
+        registration
+    }
+
+    fn for_each_in_chain(&self, visit: &mut dyn FnMut(&AbortController)) {
+        visit(self);
+        for parent in self.parents.iter() {
+            parent.for_each_in_chain(visit);
         }
     }
 
@@ -325,12 +449,27 @@ impl AbortController {
         self.aborted
             .store(true, std::sync::atomic::Ordering::SeqCst);
         // Poisoned mutex still carries handles we must cancel (Escape mid-classify).
-        let handles = self
-            .linked_handles
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for handle in handles.iter() {
-            handle.abort();
+        {
+            let handles = self
+                .linked_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for handle in handles.iter() {
+                handle.abort();
+            }
+        }
+        // The `abort` event: this controller's listeners and its
+        // descendants', run outside the lock since a listener may register
+        // or drop others. Each runs once (`{ once: true }`).
+        let listeners = std::mem::take(
+            &mut *self
+                .listeners
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let reason = self.reason().unwrap_or_else(|| "abort".to_string());
+        for (_, listener) in listeners {
+            listener.fire(&reason);
         }
     }
 
@@ -2692,6 +2831,74 @@ mod tests {
         parent.abort();
         assert!(signal.is_aborted());
         assert!(child.is_aborted());
+    }
+
+    fn recording_listener(
+        controller: &AbortController,
+    ) -> (AbortListener, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&heard);
+        let listener = controller
+            .add_abort_listener(move |reason| sink.lock().unwrap().push(reason.to_string()));
+        (listener, heard)
+    }
+
+    /// CC `createChildAbortController` propagates a parent's abort into its
+    /// children while the parent's `abort()` runs, so a grandchild signal's
+    /// `'abort'` listener has run by the time that call returns — once.
+    #[test]
+    fn abort_listener_on_a_grandchild_runs_inside_the_root_abort_once() {
+        let root = AbortController::default();
+        let child = AbortController::child_of(root.clone());
+        let grandchild = AbortController::child_of(child.clone());
+        let (_listener, heard) = recording_listener(&grandchild);
+
+        root.abort_with_reason("user-cancel");
+        assert_eq!(*heard.lock().unwrap(), ["user-cancel"]);
+
+        child.abort();
+        grandchild.abort();
+        assert_eq!(heard.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn abort_listener_runs_for_the_nearest_abort_with_its_reason() {
+        let root = AbortController::default();
+        let child = AbortController::child_of(root.clone());
+        let grandchild = AbortController::child_of(child.clone());
+        let (_listener, heard) = recording_listener(&grandchild);
+
+        child.abort_with_reason("interrupt");
+        root.abort();
+        assert_eq!(*heard.lock().unwrap(), ["interrupt"]);
+    }
+
+    /// DOM: a listener added to a signal that has already aborted never runs.
+    #[test]
+    fn abort_listener_added_after_the_abort_does_not_run() {
+        let root = AbortController::default();
+        let child = AbortController::child_of(root.clone());
+        root.abort();
+        let (_listener, heard) = recording_listener(&child);
+        child.abort();
+        assert!(heard.lock().unwrap().is_empty());
+    }
+
+    /// CC `removeEventListener`: dropping the registration takes the listener
+    /// off every controller it was registered on.
+    #[test]
+    fn dropped_abort_listener_leaves_no_entry_behind() {
+        let root = AbortController::default();
+        let child = AbortController::child_of(root.clone());
+        let (listener, heard) = recording_listener(&child);
+        assert_eq!(root.listeners.lock().unwrap().len(), 1);
+        assert_eq!(child.listeners.lock().unwrap().len(), 1);
+
+        drop(listener);
+        assert!(root.listeners.lock().unwrap().is_empty());
+        assert!(child.listeners.lock().unwrap().is_empty());
+        root.abort();
+        assert!(heard.lock().unwrap().is_empty());
     }
 
     #[test]

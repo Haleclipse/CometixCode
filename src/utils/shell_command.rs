@@ -115,6 +115,22 @@ struct ShellCommandInner {
     result: Mutex<ResultState>,
     result_ready: Condvar,
     task_output: TaskOutput,
+    /// The spawned process, so a kill signals it from whichever thread calls
+    /// it, as CC's `#doKill` calls `treeKill` on the spot. `None` for the
+    /// static (aborted or failed) commands.
+    process: Mutex<Option<SpawnedProcess>>,
+    /// CC `#boundAbortHandler`, removed by `#cleanupListeners`.
+    abort_listener: Mutex<Option<crate::tool::AbortListener>>,
+    /// Signals sent by [`signal_process_tree`].
+    #[cfg(test)]
+    kill_signals_sent: std::sync::atomic::AtomicUsize,
+}
+
+struct SpawnedProcess {
+    pid: u32,
+    /// Set once the monitor has collected the exit status: the pid may then
+    /// belong to another process, so nothing signals it any more.
+    reaped: bool,
 }
 
 /// Cloneable equivalent of CC's Promise-backed `ShellCommand` object.
@@ -174,6 +190,9 @@ impl ShellCommand {
         }
         *status = ShellCommandStatus::Backgrounded;
         drop(status);
+        // CC `#cleanupListeners()` (`ShellCommand.ts:353`): the turn's abort
+        // no longer kills a backgrounded command.
+        remove_abort_listener(&self.inner);
         if !self.inner.task_output.stdout_to_file() {
             self.inner.task_output.spill_to_disk();
         }
@@ -213,7 +232,11 @@ impl ShellCommand {
             .load(Ordering::Acquire)
     }
 
-    /// Maps to CC `kill()`.
+    /// Maps to CC `kill()` → `#doKill()` (`ShellCommand.ts:337-347`): marks
+    /// the command killed, settles it as SIGKILL, and signals it — before
+    /// returning, where CC's tree-kill signals later (see
+    /// [`signal_process_tree`]). The monitor thread collects the exit and the
+    /// result.
     pub fn kill(&self) {
         if let Ok(mut status) = self.inner.status.lock() {
             *status = ShellCommandStatus::Killed;
@@ -222,6 +245,7 @@ impl ShellCommand {
             .forced_exit_code
             .store(SIGKILL_EXIT, Ordering::Release);
         self.inner.kill_requested.store(true, Ordering::Release);
+        signal_process_tree(&self.inner);
     }
 
     /// Wait for the official result promise without consuming it.
@@ -265,6 +289,7 @@ impl ShellCommand {
         if let Ok(mut callback) = self.inner.timeout_callback.lock() {
             *callback = None;
         }
+        remove_abort_listener(&self.inner);
     }
 }
 
@@ -314,16 +339,53 @@ pub fn wrap_spawn(
         result: Mutex::new(ResultState { value: None }),
         result_ready: Condvar::new(),
         task_output,
+        process: Mutex::new(Some(SpawnedProcess {
+            pid: child.id(),
+            reaped: false,
+        })),
+        abort_listener: Mutex::new(None),
+        #[cfg(test)]
+        kill_signals_sent: std::sync::atomic::AtomicUsize::new(0),
     });
     let command = ShellCommand {
         inner: Arc::clone(&inner),
     };
 
+    // Maps to: CC `#createResultPromise` registering `#abortHandler` on the
+    // abort signal (`ShellCommand.ts:264-267`), and the handler (`:186-193`):
+    // an `'interrupt'` abort (a new message submitted) leaves the command
+    // for the caller to background; any other abort kills it. The listener
+    // runs inside the `abort()` of whichever ancestor controller aborts, so
+    // the process group has its signal before that call returns.
+    let listener = {
+        let weak = Arc::downgrade(&inner);
+        abort_signal.add_abort_listener(move |reason| {
+            if reason == "interrupt" {
+                return;
+            }
+            if let Some(inner) = weak.upgrade() {
+                kill_running(&inner);
+            }
+        })
+    };
+    *inner
+        .abort_listener
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(listener);
+    // Deliberate deviation: CC checks the signal well before this point
+    // (`Shell.ts:240-242`) and awaits several times before `wrapSpawn` (`:339`);
+    // an abort in between lands on a signal that has already aborted, which
+    // never runs the listener, so CC leaves that command running until its
+    // timeout. Killing it here instead closes that window (Rust also has
+    // other threads to abort in it).
+    if abort_signal.is_aborted() && abort_signal.reason().as_deref() != Some("interrupt") {
+        kill_running(&inner);
+    }
+
     std::thread::spawn(move || {
         monitor_child(
             &mut child,
             &inner,
-            &abort_signal,
             timeout,
             should_auto_background,
             &active_readers,
@@ -346,7 +408,6 @@ fn drain_pipe(mut pipe: impl std::io::Read, mut on_chunk: impl FnMut(&[u8])) {
 fn monitor_child(
     child: &mut Child,
     inner: &Arc<ShellCommandInner>,
-    abort_signal: &crate::tool::AbortController,
     timeout: Duration,
     should_auto_background: bool,
     active_readers: &std::sync::atomic::AtomicUsize,
@@ -356,7 +417,7 @@ fn monitor_child(
     let mut last_size_watch = started;
     let mut killed_for_size = false;
     let status = loop {
-        match child.try_wait() {
+        match try_reap(child, inner) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(_) => break synthetic_exit_status(1),
@@ -370,9 +431,7 @@ fn monitor_child(
         if inner.kill_requested.load(Ordering::Acquire) {
             mark_status_killed(inner);
             terminate_process_tree(child);
-            break child
-                .wait()
-                .unwrap_or_else(|_| synthetic_exit_status(SIGKILL_EXIT));
+            break wait_reaped(child, inner, SIGKILL_EXIT);
         }
 
         if state == ShellCommandStatus::Backgrounded && inner.task_output.stdout_to_file() {
@@ -387,22 +446,10 @@ fn monitor_child(
                         .store(SIGKILL_EXIT, Ordering::Release);
                     mark_status_killed(inner);
                     terminate_process_tree(child);
-                    break child
-                        .wait()
-                        .unwrap_or_else(|_| synthetic_exit_status(SIGKILL_EXIT));
+                    break wait_reaped(child, inner, SIGKILL_EXIT);
                 }
             }
         } else if state == ShellCommandStatus::Running {
-            if abort_signal.is_aborted() && abort_signal.reason().as_deref() != Some("interrupt") {
-                inner
-                    .forced_exit_code
-                    .store(SIGKILL_EXIT, Ordering::Release);
-                mark_status_killed(inner);
-                terminate_process_tree(child);
-                break child
-                    .wait()
-                    .unwrap_or_else(|_| synthetic_exit_status(SIGKILL_EXIT));
-            }
             if started.elapsed() >= timeout {
                 if should_auto_background {
                     let callback = inner
@@ -420,9 +467,7 @@ fn monitor_child(
                             .store(SIGTERM_EXIT, Ordering::Release);
                         mark_status_killed(inner);
                         terminate_process_tree(child);
-                        break child
-                            .wait()
-                            .unwrap_or_else(|_| synthetic_exit_status(SIGTERM_EXIT));
+                        break wait_reaped(child, inner, SIGTERM_EXIT);
                     }
                 } else {
                     inner
@@ -430,14 +475,30 @@ fn monitor_child(
                         .store(SIGTERM_EXIT, Ordering::Release);
                     mark_status_killed(inner);
                     terminate_process_tree(child);
-                    break child
-                        .wait()
-                        .unwrap_or_else(|_| synthetic_exit_status(SIGTERM_EXIT));
+                    break wait_reaped(child, inner, SIGTERM_EXIT);
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+
+    // Maps to: CC `#handleExit` (`ShellCommand.ts:290-295`), which runs on
+    // the exit event before any output is read: `#cleanupListeners()`, then
+    // a running or backgrounded command is completed. So an abort after the
+    // exit kills nothing, and a `background()` racing the exit fails rather
+    // than recording a background id the result would not carry (the cwd
+    // finalizer would then still update the cwd for a command the caller
+    // treats as backgrounded). `background()` sets the id under the same
+    // status lock, so the id read after this is final.
+    remove_abort_listener(inner);
+    if let Ok(mut status) = inner.status.lock() {
+        if matches!(
+            *status,
+            ShellCommandStatus::Running | ShellCommandStatus::Backgrounded
+        ) {
+            *status = ShellCommandStatus::Completed;
+        }
+    }
 
     // Pipe mode waits briefly for final buffered chunks but never waits for a
     // grandchild that inherited the descriptors, matching CC's `exit` event.
@@ -455,6 +516,108 @@ fn mark_status_killed(inner: &ShellCommandInner) {
     }
 }
 
+/// `try_wait` under the process lock, so [`signal_process_tree`] never
+/// signals a pid this collected.
+fn try_reap(child: &mut Child, inner: &ShellCommandInner) -> std::io::Result<Option<ExitStatus>> {
+    let mut process = inner
+        .process
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let polled = child.try_wait();
+    if !matches!(polled, Ok(None)) {
+        if let Some(process) = process.as_mut() {
+            process.reaped = true;
+        }
+    }
+    polled
+}
+
+/// The exit after a kill; `fallback` stands in when it cannot be read.
+fn wait_reaped(child: &mut Child, inner: &ShellCommandInner, fallback: i32) -> ExitStatus {
+    loop {
+        match try_reap(child, inner) {
+            Ok(Some(status)) => return status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => return synthetic_exit_status(fallback),
+        }
+    }
+}
+
+/// Maps to: CC `#doKill`'s `treeKill(pid, 'SIGKILL')` (`ShellCommand.ts:
+/// 337-343`), from the calling thread.
+///
+/// Deliberate deviation in timing: tree-kill first walks the PPID tree with
+/// `pgrep -P` / `ps --ppid` child processes and signals only once they report
+/// back, so CC's kill lands some event-loop turns later; this signals before
+/// returning, so exit cleanup has signalled every shell when it ends.
+///
+/// Unix signals the process group the shell leads (`detached` providers) and
+/// the shell itself, as [`terminate_process_tree`] does — the group, not
+/// tree-kill's PPID tree: a descendant that left the group with `setsid`
+/// survives, one reparented but still in it does not, and a non-detached
+/// shell (PowerShell) loses only itself. Windows starts `taskkill` without
+/// waiting for it, as tree-kill's `exec` does.
+fn signal_process_tree(inner: &ShellCommandInner) {
+    let process = inner
+        .process
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(process) = process.as_ref().filter(|process| !process.reaped) else {
+        return;
+    };
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(process.pid as i32), libc::SIGKILL);
+        libc::kill(process.pid as i32, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let mut command = std::process::Command::new("taskkill");
+        crate::utils::subprocess_env::apply_process_env_std(&mut command);
+        let _ = command
+            .args(["/PID", &process.pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(test)]
+    inner.kill_signals_sent.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The kill of CC's `#abortHandler` (`ShellCommand.ts:186-193`). CC's
+/// `background()` and `#handleExit` remove that handler on the spot
+/// (`:353`, `:291`), so it only ever kills a running command; here the
+/// abort may run on another thread at that very moment, so the check and the
+/// switch to killed share the status lock that `background()` and the exit
+/// take.
+fn kill_running(inner: &ShellCommandInner) {
+    {
+        let mut status = inner
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *status != ShellCommandStatus::Running {
+            return;
+        }
+        *status = ShellCommandStatus::Killed;
+    }
+    inner
+        .forced_exit_code
+        .store(SIGKILL_EXIT, Ordering::Release);
+    inner.kill_requested.store(true, Ordering::Release);
+    signal_process_tree(inner);
+}
+
+/// Maps to: CC `#cleanupListeners()`'s `removeEventListener('abort', …)`.
+fn remove_abort_listener(inner: &ShellCommandInner) {
+    let listener = inner
+        .abort_listener
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    drop(listener);
+}
+
 fn finish_result(
     inner: &Arc<ShellCommandInner>,
     exit_status: ExitStatus,
@@ -462,20 +625,6 @@ fn finish_result(
     timeout: Duration,
     result_finalizer: Option<ResultFinalizer>,
 ) {
-    // Maps to: CC `ShellCommand.ts:291-295` — `#handleExit` marks the command
-    // completed first, so a `background()` racing the exit fails rather than
-    // recording a background id the result below would not carry (the cwd
-    // finalizer would then still update the cwd for a command the caller
-    // treats as backgrounded). `background()` sets the id under the same
-    // status lock, so the id read after this is final.
-    if let Ok(mut status) = inner.status.lock() {
-        if matches!(
-            *status,
-            ShellCommandStatus::Running | ShellCommandStatus::Backgrounded
-        ) {
-            *status = ShellCommandStatus::Completed;
-        }
-    }
     let forced = inner.forced_exit_code.load(Ordering::Acquire);
     let code = if forced != 0 {
         forced
@@ -620,6 +769,10 @@ fn static_command(status: ShellCommandStatus, result: ExecResult) -> ShellComman
         }),
         result_ready: Condvar::new(),
         task_output,
+        process: Mutex::new(None),
+        abort_listener: Mutex::new(None),
+        #[cfg(test)]
+        kill_signals_sent: std::sync::atomic::AtomicUsize::new(0),
     });
     ShellCommand { inner }
 }
@@ -792,6 +945,156 @@ mod tests {
         let result = command.wait_result();
         assert_eq!(result.code, 0);
         assert_eq!(result.stdout, "survived");
+    }
+
+    /// A command the test kills if it is still live when the test ends, so a
+    /// failing assertion does not leave its shell group running.
+    struct KillOnDrop(ShellCommand);
+
+    impl std::ops::Deref for KillOnDrop {
+        type Target = ShellCommand;
+        fn deref(&self) -> &ShellCommand {
+            &self.0
+        }
+    }
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if matches!(
+                self.0.status(),
+                ShellCommandStatus::Running | ShellCommandStatus::Backgrounded
+            ) {
+                self.0.kill();
+            }
+        }
+    }
+
+    fn spawned_under(script: &str, abort: crate::tool::AbortController) -> KillOnDrop {
+        let task_id = crate::task::generate_task_id(crate::task::TaskType::LocalBash);
+        let output = TaskOutput::new(&task_id, false);
+        let mut process = Command::new("bash");
+        process
+            .args(["-lc", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            process.process_group(0);
+        }
+        KillOnDrop(wrap_spawn(
+            process.spawn().unwrap(),
+            abort,
+            Duration::from_secs(60),
+            output,
+            false,
+            None,
+        ))
+    }
+
+    /// CC `#abortHandler` runs inside the abort that reaches the signal
+    /// through `createChildAbortController`, and `#doKill` calls `treeKill`
+    /// there: an agent's abort two levels up has signalled the shell when it
+    /// returns. Exit cleanup relies on this — the process ends right after
+    /// the cleanup functions return.
+    #[test]
+    fn an_ancestor_abort_has_signalled_the_shell_when_it_returns() {
+        let agent = crate::tool::AbortController::default();
+        let turn = crate::tool::AbortController::child_of(agent.clone());
+        let tool_call = crate::tool::AbortController::child_of(turn);
+        let command = spawned_under("sleep 30", tool_call);
+
+        agent.abort();
+        assert!(command.inner.kill_signals_sent.load(Ordering::SeqCst) >= 1);
+        assert_eq!(command.status(), ShellCommandStatus::Killed);
+
+        let result = command.wait_result();
+        assert_eq!(result.code, SIGKILL_EXIT);
+        assert!(result.interrupted);
+    }
+
+    /// CC `kill()` → `#doKill()` signals before returning; a task's exit
+    /// cleanup (`killTask`) is this call.
+    #[test]
+    fn kill_has_signalled_the_shell_when_it_returns() {
+        let command = spawned_under("sleep 30", crate::tool::AbortController::default());
+
+        command.kill();
+        assert!(command.inner.kill_signals_sent.load(Ordering::SeqCst) >= 1);
+
+        assert_eq!(command.wait_result().code, SIGKILL_EXIT);
+    }
+
+    /// CC `background()` runs `#cleanupListeners()`: the turn's abort no
+    /// longer reaches a backgrounded command.
+    #[test]
+    fn a_backgrounded_command_outlives_the_turn_abort() {
+        let abort = crate::tool::AbortController::default();
+        let command = spawned_under("sleep 30", abort.clone());
+
+        assert!(command.background("task-1"));
+        abort.abort();
+        assert_eq!(command.inner.kill_signals_sent.load(Ordering::SeqCst), 0);
+        assert_eq!(command.status(), ShellCommandStatus::Backgrounded);
+
+        command.kill();
+        assert_eq!(command.wait_result().code, SIGKILL_EXIT);
+    }
+
+    /// CC `#handleExit` runs `#cleanupListeners()` first: a later abort of the
+    /// turn does nothing to a settled command.
+    #[test]
+    fn a_settled_command_does_not_hear_a_later_abort() {
+        let abort = crate::tool::AbortController::default();
+        let command = spawned_under("true", abort.clone());
+        assert_eq!(command.wait_result().code, 0);
+
+        abort.abort();
+        assert_eq!(command.status(), ShellCommandStatus::Completed);
+        assert_eq!(command.inner.kill_signals_sent.load(Ordering::SeqCst), 0);
+    }
+
+    /// Once the monitor has collected the exit the pid may name another
+    /// process: a later kill must not signal it.
+    #[test]
+    fn a_kill_after_the_exit_was_collected_signals_nothing() {
+        let command = spawned_under("true", crate::tool::AbortController::default());
+        assert_eq!(command.wait_result().code, 0);
+
+        command.kill();
+        assert_eq!(command.inner.kill_signals_sent.load(Ordering::SeqCst), 0);
+    }
+
+    /// An abort that came before the listener existed still kills the
+    /// command; an interrupt still does not.
+    #[test]
+    fn a_signal_aborted_before_the_spawn_settles_as_the_abort_says() {
+        let aborted = crate::tool::AbortController::default();
+        aborted.abort();
+        let killed = spawned_under("sleep 30", aborted);
+        assert!(killed.inner.kill_signals_sent.load(Ordering::SeqCst) >= 1);
+        assert_eq!(killed.wait_result().code, SIGKILL_EXIT);
+
+        let interrupted = crate::tool::AbortController::default();
+        interrupted.abort_with_reason("interrupt");
+        let survived = spawned_under("printf survived", interrupted);
+        let result = survived.wait_result();
+        assert_eq!((result.code, result.stdout.as_str()), (0, "survived"));
+        assert_eq!(survived.inner.kill_signals_sent.load(Ordering::SeqCst), 0);
+    }
+
+    /// The abort kill only takes a running command: an abort racing
+    /// `background()` on another thread loses once the command is
+    /// backgrounded, as it would in CC where `background()` has already
+    /// removed the listener.
+    #[test]
+    fn the_abort_kill_leaves_a_backgrounded_command_alone() {
+        let command = spawned_under("sleep 30", crate::tool::AbortController::default());
+        assert!(command.background("task-1"));
+
+        kill_running(&command.inner);
+        assert_eq!(command.status(), ShellCommandStatus::Backgrounded);
+        assert_eq!(command.inner.kill_signals_sent.load(Ordering::SeqCst), 0);
     }
 
     #[test]

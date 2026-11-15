@@ -1044,10 +1044,13 @@ fn teammate_fork_context_messages(context_messages: &[Message]) -> Option<Vec<Me
 /// override: { abortController: currentWorkAbortController },
 /// ```
 ///
-/// The WHOLE literal. The controller carrier is why Escape stops this turn only
-/// while the lifecycle controller it descends from still kills the whole
-/// teammate; without it `runAgent.ts:524-528` would park an async agent under an
-/// UNLINKED controller that ignores both.
+/// The WHOLE literal. The controller carrier is why Escape stops this turn
+/// only; without it `runAgent.ts:524-528` would park an async agent under an
+/// UNLINKED controller that ignores both. That the lifecycle controller still
+/// kills the whole teammate comes, in CC, from breaking out of `runAgent`'s
+/// iterator (`inProcessRunner.ts:1205-1210`), the turn's controller being
+/// independent (`:1056`); here the turn's controller descends from the
+/// lifecycle one instead — see the deviation where `current_work` is created.
 ///
 /// **No `agentId`.** Census —
 /// `ast-grep run --lang ts --pattern '({ override: $A })' --selector pair`,
@@ -1154,8 +1157,8 @@ fn finish_teammate_turn(
     // (kills teammate)".
     //
     // Read AFTER the lifecycle check: `AbortController::is_aborted` walks
-    // parents (`tool.rs:300-303`) and this controller is a child of the
-    // lifecycle one, so surviving that check is what makes the flag mean "the
+    // parents and this controller is a child of the lifecycle one (a Rust-only
+    // link, see `current_work`), so surviving that check is what makes the flag mean "the
     // TURN was aborted" and nothing else — the same discrimination CC gets
     // from testing `abortController` at `:1287` before `workWasAborted` at
     // `:1292`.
@@ -1379,6 +1382,14 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         let fork_context_messages = teammate_fork_context_messages(&all_messages);
         all_messages.push(user_message);
 
+        // Deliberate deviation: CC creates this turn's controller unlinked
+        // (`inProcessRunner.ts:1056` `createAbortController()`) and ends the
+        // turn on a lifecycle abort by breaking out of `runAgent`'s iterator
+        // (`:1205-1210`). A tool call in flight keeps the turn's signal, so a
+        // foreground Bash outlives the teammate's kill and the process's exit.
+        // `run_agent` here is awaited to its end, so the turn's controller
+        // descends from the lifecycle one: a lifecycle abort (a kill, the
+        // exit cleanup) reaches the turn's tools and their shells.
         let current_work = AbortController::child_of(abort_controller.clone());
         mark_teammate_running(&task_id, Some(current_work.clone()), &store);
         tool_use_context.abort_controller = current_work.clone();
