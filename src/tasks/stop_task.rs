@@ -1,11 +1,14 @@
 //! Shared task stopping logic.
 //!
-//! Maps to CC `tasks/stopTask.ts:10-73`.
+//! Maps to CC `tasks/stopTask.ts`.
 //! TaskStopTool and the SDK `stop_task` control both delegate here so lookup,
 //! status validation, kill dispatch, and shell-notification suppression have a
 //! single production owner.
 
+use crate::state::app_state_store::AppState;
 use crate::state::store::AppStore;
+use crate::tasks::types::TaskState;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopTaskErrorCode {
@@ -51,119 +54,100 @@ fn not_running(task_id: &str, status: &str) -> StopTaskError {
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskLookupSnapshot {
-    pub status: String,
-    pub task_type: String,
-    pub description: String,
-    pub command: Option<String>,
-}
-
-/// Unified lightweight lookup for TaskOutput validation/polling and stopTask.
-/// Maps to CC reading `getAppState().tasks[taskId]` in
-/// `TaskOutputTool.tsx:135-164` and `tasks/stopTask.ts:43-53`.
-pub fn lookup_task(task_id: &str, app_store: Option<&AppStore>) -> Option<TaskLookupSnapshot> {
-    if let Some(task) = app_store
-        .and_then(|store| crate::tasks::local_shell_task::task_identity_snapshot(task_id, store))
-    {
-        return Some(task);
-    }
-    let state = app_store?.get();
-    match state.tasks.get(task_id)?.as_ref() {
-        // CC `stopTask.ts:97` — a non-shell task reports its description.
-        crate::tasks::types::TaskState::InProcessTeammate(task) => Some(TaskLookupSnapshot {
-            status: task.status.clone(),
-            task_type: task.task_type.clone(),
-            description: task.description.clone(),
-            command: Some(task.description.clone()),
-        }),
-        crate::tasks::types::TaskState::LocalShell(task) => Some(TaskLookupSnapshot {
-            status: task.status.clone(),
-            task_type: task.task_type.clone(),
-            description: task.description.clone(),
-            command: Some(task.command.clone()),
-        }),
-        // CC `stopTask.ts:97` — a non-shell task reports its description.
-        crate::tasks::types::TaskState::LocalAgent(task) => Some(TaskLookupSnapshot {
-            status: task.status.clone(),
-            task_type: task.task_type.clone(),
-            description: task.description.clone(),
-            command: Some(task.description.clone()),
-        }),
-        // CC stopTask.ts reads the same TaskStateBase fields off any union
-        // member; dream carries no command (`:97` falls back to description).
-        crate::tasks::types::TaskState::Dream(task) => Some(TaskLookupSnapshot {
-            status: task.status.clone(),
-            task_type: task.task_type.clone(),
-            description: task.description.clone(),
-            command: Some(task.description.clone()),
-        }),
-        crate::tasks::types::TaskState::Other(task) => Some(TaskLookupSnapshot {
-            status: task.status.clone(),
-            task_type: task.task_type.clone(),
-            description: task.description.clone(),
-            command: Some(task.description.clone()),
-        }),
-    }
-}
-
 /// Look up a task, validate it is running, dispatch its concrete kill
 /// implementation, and preserve the official shell-only notification
 /// suppression rule.
 ///
-/// Maps to CC `tasks/stopTask.ts:38-73`.
+/// Maps to CC `tasks/stopTask.ts:38-100`. `app_state` is what the context's
+/// `getAppState()` returns (`:43`); `set_app_state` is its `setAppState`, and
+/// `None` is one that writes nothing — an async subagent's — so the kill's
+/// updater never runs and nothing is killed, while the stop still reports
+/// success, as in CC.
 pub async fn stop_task(
     task_id: &str,
-    app_store: Option<&AppStore>,
+    app_state: &AppState,
+    set_app_state: Option<&AppStore>,
 ) -> Result<StopTaskResult, StopTaskError> {
-    let Some(task) = lookup_task(task_id, app_store) else {
+    // CC `:44-48`.
+    let Some(task) = app_state.tasks.get(task_id) else {
         return Err(StopTaskError::new(
             format!("No task found with ID: {task_id}"),
             StopTaskErrorCode::NotFound,
         ));
     };
-    if task.status != "running" {
-        return Err(not_running(task_id, &task.status));
+    let (status, task_type, description) = (task.status(), task.task_type(), task.description());
+    // CC `:50-55`.
+    if status != "running" {
+        return Err(not_running(task_id, status));
     }
 
-    let killed = match task.task_type.as_str() {
-        "local_bash" => app_store.is_some_and(|store| {
-            crate::tasks::local_shell_task::kill_shell_tasks::kill_task(task_id, store)
-        }),
-        "local_agent" => app_store
-            .is_some_and(|store| crate::tasks::local_agent_task::kill_async_agent(task_id, store)),
-        "in_process_teammate" => app_store.is_some_and(|store| {
-            crate::tasks::in_process_teammate_task::kill_in_process_teammate(task_id, store)
-        }),
-        // CC stopTask.ts:57-64 dispatches through getTaskByType, which covers
-        // DreamTask.kill (`DreamTask.ts:132-157`).
-        "dream" => app_store
-            .map(|store| crate::tasks::dream_task::kill_dream_task(task_id, store))
-            .unwrap_or(false),
+    // CC `:57-65` — `getTaskByType(task.type)` (`tasks.ts:22-39`): local
+    // shell, local agent, remote agent and dream, plus the workflow and
+    // monitor tasks behind features this build does not carry. In-process
+    // teammates are not in that list. The kill's result is not looked at.
+    match task_type {
+        // `killShellTasks.ts:16-45`. Its `void evictTaskOutput(taskId)` sits
+        // outside the updater and runs even with a writer that writes
+        // nothing; Rust's is a no-op stub, so the branch skips it with the
+        // kill. Revisit when it gains a body.
+        "local_bash" => {
+            if let Some(store) = set_app_state {
+                crate::tasks::local_shell_task::kill_shell_tasks::kill_task(task_id, store);
+            }
+        }
+        "local_agent" => {
+            if let Some(store) = set_app_state {
+                crate::tasks::local_agent_task::kill_async_agent(task_id, store);
+            }
+        }
+        // `DreamTask.ts:132-157`.
+        "dream" => {
+            if let Some(store) = set_app_state {
+                crate::tasks::dream_task::kill_dream_task(task_id, store);
+            }
+        }
+        // `remote_agent` is in CC's list, but no Rust site creates remote
+        // agent tasks and `RemoteAgentTask.kill` is not ported.
         _ => {
             return Err(StopTaskError::new(
-                format!("Unsupported task type: {}", task.task_type),
+                format!("Unsupported task type: {task_type}"),
                 StopTaskErrorCode::UnsupportedType,
             ));
         }
-    };
-
-    if !killed {
-        if let Some(current) = lookup_task(task_id, app_store) {
-            if current.status != "running" {
-                return Err(not_running(task_id, &current.status));
-            }
-        }
-        return Err(StopTaskError::new(
-            format!("Unsupported task type: {}", task.task_type),
-            StopTaskErrorCode::UnsupportedType,
-        ));
     }
 
+    // CC `:70-95` — a shell task not already marked by the kill is marked
+    // notified, so its "exit code 137" notification is suppressed. CC's
+    // updater checks only `!prevTask || prevTask.notified`; the variant
+    // match here is the same test, as a task id never changes type. The
+    // `emitTaskTerminatedSdk` that follows when this writes is the SDK event
+    // queue's (not ported).
+    let shell = crate::tasks::local_shell_task::guards::is_local_shell_task(task);
+    if let (Some(_), Some(store)) = (shell, set_app_state) {
+        crate::utils::task::framework::update_task_state(task_id, store, |current| {
+            match current.as_ref() {
+                TaskState::LocalShell(current) if !current.notified => {
+                    Arc::new(TaskState::LocalShell(
+                        crate::tasks::local_shell_task::guards::LocalShellTaskState {
+                            notified: true,
+                            ..current.clone()
+                        },
+                    ))
+                }
+                _ => Arc::clone(current),
+            }
+        });
+    }
+
+    // CC `:97`.
+    let command = match shell {
+        Some(shell) => shell.command.clone(),
+        None => description.to_string(),
+    };
     Ok(StopTaskResult {
         task_id: task_id.to_string(),
-        task_type: task.task_type,
-        command: task.command,
+        task_type: task_type.to_string(),
+        command: Some(command),
     })
 }
 
@@ -204,7 +188,9 @@ mod tests {
             );
         });
 
-        let result = stop_task(&task_id, Some(&store)).await.unwrap();
+        let result = stop_task(&task_id, &store.get(), Some(&store))
+            .await
+            .unwrap();
         assert_eq!(result.task_type, "local_bash");
         assert_eq!(result.command.as_deref(), Some("sleep 30"));
         let state = store.get();
@@ -240,7 +226,9 @@ mod tests {
             &store,
         );
 
-        let result = stop_task(&task_id, Some(&store)).await.unwrap();
+        let result = stop_task(&task_id, &store.get(), Some(&store))
+            .await
+            .unwrap();
         assert_eq!(result.task_type, "local_agent");
         let task = crate::tasks::local_agent_task::get_local_agent_task(&task_id, &store).unwrap();
         assert_eq!(task.status, "killed");
@@ -253,8 +241,11 @@ mod tests {
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
     }
 
+    /// CC `stopTask.ts:57-63` — `getTaskByType` (`tasks.ts:22-39`) has no
+    /// in-process teammate task, so the stop is refused and the teammate keeps
+    /// running.
     #[tokio::test]
-    async fn stop_task_dispatches_in_process_teammate_kill_like_official_union() {
+    async fn stop_task_refuses_an_in_process_teammate_like_official_task_list() {
         let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
         let task_id = format!("teammate-{}", uuid::Uuid::new_v4());
         let abort_controller = crate::tool::AbortController::default();
@@ -281,13 +272,111 @@ mod tests {
             &store,
         );
 
-        let result = stop_task(&task_id, Some(&store)).await.unwrap();
-        assert_eq!(result.task_type, "in_process_teammate");
-        assert_eq!(result.command.as_deref(), Some("review changes"));
+        let error = stop_task(&task_id, &store.get(), Some(&store))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, StopTaskErrorCode::UnsupportedType);
+        assert_eq!(
+            error.to_string(),
+            "Unsupported task type: in_process_teammate"
+        );
         let task =
             crate::tasks::in_process_teammate_task::get_in_process_teammate_task(&task_id, &store)
                 .unwrap();
-        assert_eq!(task.status, "killed");
-        assert!(abort_controller.is_aborted());
+        assert_eq!(task.status, "running");
+        assert!(!abort_controller.is_aborted());
+    }
+
+    /// CC `stopTask.ts:65-95`: the kill's result is not looked at, and a
+    /// shell the kill left unmarked — here one that finished between the
+    /// `getAppState()` read and the kill — is marked notified afterwards.
+    #[tokio::test]
+    async fn stop_task_marks_a_shell_the_kill_left_unmarked() {
+        let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
+        let shell = |status: &str| {
+            Arc::new(TaskState::LocalShell(
+                crate::tasks::local_shell_task::guards::LocalShellTaskState {
+                    id: task_id.clone(),
+                    task_type: "local_bash".to_string(),
+                    command: "sleep 30".to_string(),
+                    description: "wait".to_string(),
+                    status: status.to_string(),
+                    result: None,
+                    notified: false,
+                    shell_command: None,
+                    unregister_cleanup: None,
+                    last_reported_total_lines: 0,
+                    is_backgrounded: true,
+                    agent_id: None,
+                    tool_use_id: None,
+                    kind: None,
+                    start_time_ms: 0,
+                    end_time_ms: None,
+                },
+            ))
+        };
+        let read_while_running = {
+            let mut state = AppState::default();
+            Arc::make_mut(&mut state.tasks).insert(task_id.clone(), shell("running"));
+            state
+        };
+        let store = AppStore::new(AppState::default(), None);
+        store.replace_with(|state| {
+            Arc::make_mut(&mut state.tasks).insert(task_id.clone(), shell("completed"));
+        });
+
+        let result = stop_task(&task_id, &read_while_running, Some(&store))
+            .await
+            .expect("CC does not look at the kill's result");
+        assert_eq!(result.command.as_deref(), Some("sleep 30"));
+        let state = store.get();
+        let TaskState::LocalShell(task) = state.tasks.get(&task_id).unwrap().as_ref() else {
+            panic!("expected local shell task");
+        };
+        assert_eq!(task.status, "completed", "the kill left it alone");
+        assert!(task.notified, "the suppression write marked it");
+    }
+
+    /// CC `TaskStopTool.ts:109-120` passes the context's `setAppState`, which
+    /// writes nothing in an async subagent: the kill's updater never runs,
+    /// the shell keeps running, and the stop still reports success.
+    #[tokio::test]
+    async fn stop_task_without_a_writer_kills_nothing_and_still_succeeds() {
+        let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
+        let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
+        store.replace_with(|state| {
+            std::sync::Arc::make_mut(&mut state.tasks).insert(
+                task_id.clone(),
+                std::sync::Arc::new(TaskState::LocalShell(
+                    crate::tasks::local_shell_task::guards::LocalShellTaskState {
+                        id: task_id.clone(),
+                        task_type: "local_bash".to_string(),
+                        command: "sleep 30".to_string(),
+                        description: "wait".to_string(),
+                        status: "running".to_string(),
+                        result: None,
+                        notified: false,
+                        shell_command: None,
+                        unregister_cleanup: None,
+                        last_reported_total_lines: 0,
+                        is_backgrounded: true,
+                        agent_id: None,
+                        tool_use_id: None,
+                        kind: None,
+                        start_time_ms: 0,
+                        end_time_ms: None,
+                    },
+                )),
+            );
+        });
+
+        let result = stop_task(&task_id, &store.get(), None).await.unwrap();
+        assert_eq!(result.command.as_deref(), Some("sleep 30"));
+        let state = store.get();
+        let TaskState::LocalShell(task) = state.tasks.get(&task_id).unwrap().as_ref() else {
+            panic!("expected local shell task");
+        };
+        assert_eq!(task.status, "running");
+        assert!(!task.notified);
     }
 }

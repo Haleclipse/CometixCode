@@ -846,23 +846,6 @@ pub fn complete_in_process_teammate_tasks_for_agent(agent_id: &str, store: &AppS
     })
 }
 
-/// Atomically mark a teammate task notified after TaskOutput retrieves a
-/// terminal result. Maps to CC `TaskOutputTool.tsx:259-262,319-322`.
-pub fn mark_in_process_teammate_notified(task_id: &str, store: &AppStore) -> bool {
-    let mut marked = false;
-    update_task_state(task_id, store, |task| {
-        if task.notified {
-            return None;
-        }
-        marked = true;
-        Some(InProcessTeammateTaskState {
-            notified: true,
-            ..task.clone()
-        })
-    });
-    marked
-}
-
 /// The teammate task `task_id` in `store`, for tests that drive a write and
 /// read the result back.
 #[cfg(test)]

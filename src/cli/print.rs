@@ -1833,7 +1833,12 @@ async fn handle_control_request(
             };
             // CC `print.ts:3775-3778`: print's own `getAppState`/`setAppState`.
             let app_store = engine.app_store().cloned();
-            match crate::tasks::stop_task::stop_task(task_id, app_store.as_ref()).await {
+            let app_state = app_store
+                .as_ref()
+                .map(|store| store.get())
+                .unwrap_or_default();
+            match crate::tasks::stop_task::stop_task(task_id, &app_state, app_store.as_ref()).await
+            {
                 Ok(_) => control_success(
                     &control.request_id,
                     Some(serde_json::Value::Object(Default::default())),

@@ -25,14 +25,7 @@ pub(crate) fn now_ms() -> u64 {
 /// Maps to: CC `Task.ts:27-29` `isTerminalTaskStatus`, applied over the
 /// unified `TaskState` variants (each carries its own `status` string).
 pub fn is_terminal_task_status(task: &TaskState) -> bool {
-    let status = match task {
-        TaskState::InProcessTeammate(task) => task.status.as_str(),
-        TaskState::LocalShell(task) => task.status.as_str(),
-        TaskState::LocalAgent(task) => task.status.as_str(),
-        TaskState::Dream(task) => task.status.as_str(),
-        TaskState::Other(task) => task.status.as_str(),
-    };
-    matches!(status, "completed" | "failed" | "killed")
+    matches!(task.status(), "completed" | "failed" | "killed")
 }
 
 /// Maps to: CC `TaskStateBase.notified` read in `evictTerminalTask`

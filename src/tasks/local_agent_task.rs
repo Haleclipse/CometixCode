@@ -226,19 +226,6 @@ impl PartialEq for LocalAgentTaskState {
 impl Eq for LocalAgentTaskState {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalAgentTaskOutputSnapshot {
-    pub task_id: String,
-    pub task_type: String,
-    pub status: String,
-    pub description: String,
-    pub output: String,
-    pub exit_code: Option<i32>,
-    pub error: Option<String>,
-    pub prompt: Option<String>,
-    pub result: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisterAsyncAgentParams {
     pub agent_id: String,
     pub description: String,
@@ -751,11 +738,10 @@ pub fn kill_async_agent(task_id: &str, store: &AppStore) -> bool {
     killed
 }
 
-/// Atomically mark a local-agent task notified after TaskOutput retrieves a
-/// terminal result. The Agent abort catch can still win this CAS and enqueue
-/// its partial-result notification.
-/// Maps to CC `TaskOutputTool.tsx:259-262,319-322` over TaskStateBase.notified,
-/// and to `LocalAgentTask.tsx#markAgentsNotified` (`:410-423`).
+/// Atomically mark a local-agent task notified; returns whether this call did.
+/// Maps to the per-task write of `LocalAgentTask.tsx#markAgentsNotified`
+/// (`:410-423`). TaskOutput marks through its own `{ ...t, notified: true }`
+/// updater (`task_output_tool::mark_task_notified`).
 pub fn mark_agent_task_notified(task_id: &str, store: &AppStore) -> bool {
     let mut marked = false;
     update_task_state(task_id, store, |task| {
@@ -881,30 +867,6 @@ pub fn drain_pending_messages(task_id: &str, store: &AppStore) -> Vec<String> {
         })
     });
     drained
-}
-
-/// Maps to CC `TaskOutputTool.tsx#getTaskOutputData` local-agent branch.
-pub fn task_output_snapshot(task: &LocalAgentTaskState) -> LocalAgentTaskOutputSnapshot {
-    let clean_result = task
-        .result
-        .as_ref()
-        .map(|result| result.content.join("\n"))
-        .filter(|result| !result.is_empty());
-    let disk_output = disk_output::get_task_output(&task.task_id, 8 * 1024 * 1024);
-    // CC prefers the clean in-memory final assistant answer over the sidechain
-    // JSONL symlink for both `output` and `result`.
-    let output = clean_result.unwrap_or(disk_output);
-    LocalAgentTaskOutputSnapshot {
-        task_id: task.task_id.clone(),
-        task_type: task.task_type.clone(),
-        status: task.status.clone(),
-        description: task.description.clone(),
-        result: Some(output.clone()),
-        output,
-        exit_code: None,
-        error: task.error.clone(),
-        prompt: Some(task.prompt.clone()),
-    }
 }
 
 /// Maps to CC `LocalAgentTask.tsx#enqueueAgentNotification` message assembly.
@@ -1071,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn register_complete_and_task_output_snapshot_follow_local_agent_lifecycle() {
+    fn register_complete_and_task_output_data_follow_local_agent_lifecycle() {
         let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
         let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
             .lock()
@@ -1158,7 +1120,9 @@ mod tests {
             store: &store,
         });
 
-        let snapshot = task_output_snapshot(&get_local_agent_task(&task_id, &store).unwrap());
+        let snapshot = crate::tools::task_output_tool::get_task_output_data(
+            store.get().tasks.get(&task_id).unwrap(),
+        );
         assert_eq!(snapshot.task_type, "local_agent");
         assert_eq!(snapshot.status, "completed");
         assert_eq!(snapshot.result.as_deref(), Some("done"));

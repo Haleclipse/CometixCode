@@ -28,19 +28,6 @@ pub struct LocalShellSpawnInput {
     pub kind: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalShellTaskSnapshot {
-    pub id: String,
-    pub command: String,
-    pub description: String,
-    pub agent_id: Option<String>,
-    pub status: String,
-    pub output: String,
-    pub exit_code: Option<i32>,
-    pub notified: bool,
-    pub is_backgrounded: bool,
-}
-
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -593,35 +580,6 @@ pub fn unregister_foreground(task_id: &str, store: &AppStore) {
     if let Some(cleanup) = cleanup {
         cleanup.unregister();
     }
-}
-
-pub fn task_identity_snapshot(
-    task_id: &str,
-    store: &AppStore,
-) -> Option<crate::tasks::stop_task::TaskLookupSnapshot> {
-    let task = task_state(task_id, store)?;
-    Some(crate::tasks::stop_task::TaskLookupSnapshot {
-        status: task.status,
-        task_type: task.task_type,
-        description: task.description,
-        command: Some(task.command),
-    })
-}
-
-pub fn task_output_snapshot(task_id: &str, store: &AppStore) -> Option<LocalShellTaskSnapshot> {
-    let task = task_state(task_id, store)?;
-    let output = crate::utils::task::disk_output::get_task_output(task_id, 8 * 1024 * 1024);
-    Some(LocalShellTaskSnapshot {
-        id: task.id,
-        command: task.command,
-        description: task.description,
-        agent_id: task.agent_id,
-        status: task.status,
-        output,
-        exit_code: task.result.map(|result| result.code),
-        notified: task.notified,
-        is_backgrounded: task.is_backgrounded,
-    })
 }
 
 #[cfg(test)]

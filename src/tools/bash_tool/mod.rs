@@ -2380,8 +2380,13 @@ mod tests {
         {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let snapshot = crate::tasks::local_shell_task::task_output_snapshot(&task_id, &store)
-            .expect("background task remains in AppState");
+        let state = store.get();
+        let snapshot = crate::tools::task_output_tool::get_task_output_data(
+            state
+                .tasks
+                .get(&task_id)
+                .expect("background task remains in AppState"),
+        );
         assert_eq!(snapshot.status, "completed");
         assert!(snapshot.output.contains("timeout-background-done"));
 
@@ -2432,6 +2437,7 @@ mod tests {
 
         let stopped = futures::executor::block_on(crate::tools::task_stop_tool::task_stop_output(
             &serde_json::json!({"task_id": task_id}),
+            &store.get(),
             Some(&store),
         ))
         .expect("TaskStop stops explicit Bash background task");

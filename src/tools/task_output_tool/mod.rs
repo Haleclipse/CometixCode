@@ -10,6 +10,11 @@
 pub mod constants;
 pub mod ui;
 
+use crate::state::app_state_store::AppState;
+use crate::tasks::local_shell_task::guards::LocalShellTaskState;
+use crate::tasks::types::TaskState;
+use std::sync::Arc;
+
 /// Maps to CC `TaskOutputTool.tsx:194-196` external-distribution gate.
 pub fn is_task_output_tool_enabled() -> bool {
     !crate::utils::build_profile::has_internal_capability(
@@ -87,153 +92,143 @@ pub struct Output {
     pub(crate) task: Option<TaskOutput>,
 }
 
-fn task_identity_snapshot(
-    task_id: &str,
-    app_store: Option<&crate::state::store::AppStore>,
-) -> Option<crate::tasks::stop_task::TaskLookupSnapshot> {
-    crate::tasks::stop_task::lookup_task(task_id, app_store)
-}
-
-fn task_output_snapshot(
-    task_id: &str,
-    app_store: Option<&crate::state::store::AppStore>,
-) -> Option<TaskOutput> {
-    if let Some(task) = app_store
-        .and_then(|store| crate::tasks::local_shell_task::task_output_snapshot(task_id, store))
-    {
-        return Some(TaskOutput {
-            task_id: task.id,
-            task_type: "local_bash".to_string(),
-            status: task.status,
-            description: task.description,
-            output: task.output,
-            exit_code: task.exit_code,
-            error: None,
-            prompt: None,
-            result: None,
-        });
-    }
-    if let Some(task) = app_store
-        .and_then(|store| store.get().tasks.get(task_id).cloned())
-        .as_deref()
-        .and_then(crate::tasks::local_agent_task::is_local_agent_task)
-        .map(crate::tasks::local_agent_task::task_output_snapshot)
-    {
-        return Some(TaskOutput {
-            task_id: task.task_id,
-            task_type: task.task_type,
-            status: task.status,
-            description: task.description,
-            output: task.output,
-            exit_code: task.exit_code,
-            error: task.error,
-            prompt: task.prompt,
-            result: task.result,
-        });
-    }
-    let state = app_store?.get();
-    if let Some(task) = state
-        .tasks
-        .get(task_id)
-        .and_then(|task| crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task))
-    {
-        return Some(TaskOutput {
-            task_id: task.task_id.clone(),
-            task_type: task.task_type.clone(),
-            status: task.status.clone(),
-            description: task.description.clone(),
-            output: crate::utils::task::disk_output::get_task_output(
-                &task.task_id,
-                8 * 1024 * 1024,
-            ),
-            exit_code: None,
-            error: task.error.clone(),
-            prompt: None,
-            result: None,
-        });
-    }
-    let (task_id, task_type, status, description) = match state.tasks.get(task_id)?.as_ref() {
-        crate::tasks::types::TaskState::InProcessTeammate(task) => (
-            task.task_id.clone(),
-            task.task_type.clone(),
-            task.status.clone(),
-            task.description.clone(),
-        ),
-        crate::tasks::types::TaskState::LocalShell(task) => (
-            task.id.clone(),
-            task.task_type.clone(),
-            task.status.clone(),
-            task.description.clone(),
-        ),
-        crate::tasks::types::TaskState::LocalAgent(task) => (
-            task.task_id.clone(),
-            task.task_type.clone(),
-            task.status.clone(),
-            task.description.clone(),
-        ),
-        crate::tasks::types::TaskState::Dream(task) => (
-            task.id.clone(),
-            task.task_type.clone(),
-            task.status.clone(),
-            task.description.clone(),
-        ),
-        crate::tasks::types::TaskState::Other(task) => (
-            task.id.clone(),
-            task.task_type.clone(),
-            task.status.clone(),
-            task.description.clone(),
-        ),
+/// Maps to CC `TaskOutputTool.tsx:71-132` `getTaskOutputData(task)`: the
+/// output of the task object the caller already holds — the one the status
+/// check looked at — never a second read of the store.
+pub(crate) fn get_task_output_data(task: &TaskState) -> TaskOutput {
+    const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+    // CC `:72-85` — a shell with a live command reads its in-memory output
+    // (stdout, then stderr, the empty ones dropped); anything else reads the
+    // task's output file.
+    let output = match task {
+        TaskState::LocalShell(LocalShellTaskState {
+            shell_command: Some(shell_command),
+            ..
+        }) => {
+            let task_output = shell_command.task_output();
+            [task_output.get_stdout(), task_output.get_stderr()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        _ => crate::utils::task::disk_output::get_task_output(task.id(), MAX_OUTPUT_BYTES),
     };
-    Some(TaskOutput {
-        output: crate::utils::task::disk_output::get_task_output(&task_id, 8 * 1024 * 1024),
-        task_id,
-        task_type,
-        status,
-        description,
+    // CC `:87-93`.
+    let base = TaskOutput {
+        task_id: task.id().to_string(),
+        task_type: task.task_type().to_string(),
+        status: task.status().to_string(),
+        description: task.description().to_string(),
+        output,
         exit_code: None,
         error: None,
         prompt: None,
         result: None,
-    })
+    };
+    match task {
+        // CC `:96-102` — `exitCode: result?.code ?? null`.
+        TaskState::LocalShell(shell) => TaskOutput {
+            exit_code: shell.result.as_ref().map(|result| result.code),
+            ..base
+        },
+        // CC `:104-121` — the clean final answer from the in-memory result
+        // wins over the raw transcript on disk, for `result` and `output`.
+        TaskState::LocalAgent(agent) => {
+            let clean_result = agent
+                .result
+                .as_ref()
+                .map(|result| result.content.join("\n"))
+                .filter(|result| !result.is_empty());
+            let output = clean_result.unwrap_or(base.output.clone());
+            TaskOutput {
+                prompt: Some(agent.prompt.clone()),
+                result: Some(output.clone()),
+                output,
+                error: agent.error.clone(),
+                ..base
+            }
+        }
+        // CC `:123-129` adds `prompt: command` for a remote agent; no Rust
+        // site creates remote agent tasks, and the `Other` stub carries no
+        // command.
+        _ => base,
+    }
 }
 
 fn is_pending_or_running(status: &str) -> bool {
     matches!(status, "pending" | "running")
 }
 
-fn mark_task_notified(task_id: &str, app_store: Option<&crate::state::store::AppStore>) {
-    if let Some(store) = app_store.filter(|store| {
-        crate::tasks::local_shell_task::task_identity_snapshot(task_id, store).is_some()
-    }) {
-        crate::tasks::local_shell_task::mark_task_notified(task_id, store);
-    } else if let Some(store) =
-        app_store.filter(|store| {
-            store.get().tasks.get(task_id).is_some_and(|task| {
-                crate::tasks::local_agent_task::is_local_agent_task(task).is_some()
-            })
-        })
-    {
-        crate::tasks::local_agent_task::mark_agent_task_notified(task_id, store);
-    } else if let Some(store) = app_store {
-        crate::tasks::in_process_teammate_task::mark_in_process_teammate_notified(task_id, store);
+/// CC `:260-263`, `:320-323` — `updateTaskState(task_id,
+/// toolUseContext.setAppState, t => ({ ...t, notified: true }))`, whatever
+/// the task's type. `None` is a `setAppState` that writes nothing (an async
+/// subagent's).
+fn mark_task_notified(task_id: &str, set_app_state: Option<&crate::state::store::AppStore>) {
+    let Some(store) = set_app_state else {
+        return;
+    };
+    crate::utils::task::framework::update_task_state(task_id, store, |task| {
+        let mut next = TaskState::clone(task);
+        match &mut next {
+            TaskState::InProcessTeammate(task) => task.notified = true,
+            TaskState::LocalShell(task) => task.notified = true,
+            TaskState::LocalAgent(task) => task.notified = true,
+            TaskState::Dream(task) => task.notified = true,
+            TaskState::Other(task) => task.notified = true,
+        }
+        std::sync::Arc::new(next)
+    });
+}
+
+/// Maps to CC `TaskOutputTool.tsx:135-167` `waitForTaskCompletion` — polls
+/// `getAppState()` every 100ms and returns the task object it saw: the
+/// terminal one, `None` once it is gone, or the last one at the timeout.
+async fn wait_for_task_completion(
+    task_id: &str,
+    get_app_state: &impl Fn() -> Arc<AppState>,
+    timeout: std::time::Duration,
+    abort_controller: &crate::tool::AbortController,
+) -> Result<Option<Arc<TaskState>>, String> {
+    let started = std::time::Instant::now();
+    while started.elapsed() < timeout {
+        if abort_controller.is_aborted() {
+            return Err("TaskOutput was aborted".to_string());
+        }
+        let Some(task) = get_app_state().tasks.get(task_id).cloned() else {
+            return Ok(None);
+        };
+        if !is_pending_or_running(task.status()) {
+            return Ok(Some(task));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    Ok(get_app_state().tasks.get(task_id).cloned())
 }
 
 /// Query a task's output, optionally waiting for a terminal state.
 ///
-/// Maps to CC `tools/TaskOutputTool/TaskOutputTool.tsx:71-164,240-330`.
-/// CC's abortable async `sleep(100)` polling loop maps directly to Tokio sleep;
-/// no retained/render thread is blocked. At the Rust `ToolCall -> ToolResult`
+/// Maps to CC `tools/TaskOutputTool/TaskOutputTool.tsx:240-330` (`call`).
+/// `get_app_state` and `set_app_state` are the context's pair; `None` is a
+/// `setAppState` that writes nothing (an async subagent's). CC's abortable
+/// async `sleep(100)` polling loop maps directly to Tokio sleep; no
+/// retained/render thread is blocked. At the Rust `ToolCall -> ToolResult`
 /// boundary, a surviving abort is represented as an error ToolResult string;
 /// the query actor normally consumes turn aborts before this fallback escapes.
 pub(crate) async fn task_output_output(
     input: &serde_json::Value,
-    app_store: Option<&crate::state::store::AppStore>,
+    get_app_state: impl Fn() -> Arc<AppState>,
+    set_app_state: Option<&crate::state::store::AppStore>,
     abort_controller: &crate::tool::AbortController,
     progress: Option<crate::tool::ToolCallProgressFn<'_>>,
     tool_use_id: Option<&str>,
 ) -> Result<Output, String> {
-    let Some(task_id) = input.get("task_id").and_then(|value| value.as_str()) else {
+    // CC `if (!task_id)` (`:217-218`): an empty id is missing.
+    let Some(task_id) = input
+        .get("task_id")
+        .and_then(|value| value.as_str())
+        .filter(|id| !id.is_empty())
+    else {
         return Err("Task ID is required".to_string());
     };
     let block = input
@@ -248,18 +243,20 @@ pub(crate) async fn task_output_output(
         .clamp(0.0, 600_000.0);
     let timeout = std::time::Duration::from_secs_f64(timeout_ms / 1000.0);
 
-    let Some(initial_task) = task_identity_snapshot(task_id, app_store) else {
+    // CC `:249-254`.
+    let Some(task) = get_app_state().tasks.get(task_id).cloned() else {
         return Err(format!("No task found with ID: {task_id}"));
     };
 
+    // CC `:256-277`.
     if !block {
-        let terminal = !is_pending_or_running(&initial_task.status);
+        let terminal = !is_pending_or_running(task.status());
         if terminal {
-            mark_task_notified(task_id, app_store);
+            mark_task_notified(task_id, set_app_state);
         }
         return Ok(Output {
             retrieval_status: if terminal { "success" } else { "not_ready" }.to_string(),
-            task: task_output_snapshot(task_id, app_store),
+            task: Some(get_task_output_data(&task)),
         });
     }
 
@@ -268,50 +265,31 @@ pub(crate) async fn task_output_output(
         // uses the parent tool-use ID so REPL can update the retained row.
         progress(crate::types::tools::ToolProgress::TaskOutputWaiting {
             tool_use_id: crate::types::ids::ToolUseId(tool_use_id.to_string()),
-            task_description: initial_task.description,
-            task_type: initial_task.task_type,
+            task_description: task.description().to_string(),
+            task_type: task.task_type().to_string(),
         });
     }
 
-    let started = std::time::Instant::now();
-    while started.elapsed() < timeout {
-        if abort_controller.is_aborted() {
-            return Err("TaskOutput was aborted".to_string());
-        }
-        let Some(task) = task_identity_snapshot(task_id, app_store) else {
-            return Ok(Output {
-                retrieval_status: "timeout".to_string(),
-                task: None,
-            });
-        };
-        if !is_pending_or_running(&task.status) {
-            mark_task_notified(task_id, app_store);
-            return Ok(Output {
-                retrieval_status: "success".to_string(),
-                task: task_output_snapshot(task_id, app_store),
-            });
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-
-    let Some(task) = task_identity_snapshot(task_id, app_store) else {
+    // CC `:291-330` — everything below reads the object the wait returned.
+    let Some(completed) =
+        wait_for_task_completion(task_id, &get_app_state, timeout, abort_controller).await?
+    else {
         return Ok(Output {
             retrieval_status: "timeout".to_string(),
             task: None,
         });
     };
-    if is_pending_or_running(&task.status) {
-        Ok(Output {
+    if is_pending_or_running(completed.status()) {
+        return Ok(Output {
             retrieval_status: "timeout".to_string(),
-            task: task_output_snapshot(task_id, app_store),
-        })
-    } else {
-        mark_task_notified(task_id, app_store);
-        Ok(Output {
-            retrieval_status: "success".to_string(),
-            task: task_output_snapshot(task_id, app_store),
-        })
+            task: Some(get_task_output_data(&completed)),
+        });
     }
+    mark_task_notified(task_id, set_app_state);
+    Ok(Output {
+        retrieval_status: "success".to_string(),
+        task: Some(get_task_output_data(&completed)),
+    })
 }
 
 /// Official `<retrieval_status>`/`<task_id>` model content assembly.
@@ -339,7 +317,8 @@ pub(crate) fn task_output_model_content(output: &Output) -> String {
             formatted.content.trim_end()
         ));
     }
-    if let Some(error) = &task.error {
+    // CC `:357-359` — `if (data.task.error)`: an empty error is falsy.
+    if let Some(error) = task.error.as_deref().filter(|error| !error.is_empty()) {
         parts.push(format!("<error>{error}</error>"));
     }
     parts.join("\n\n")
@@ -439,15 +418,16 @@ impl crate::tool::ToolCall for TaskOutputTool {
         args: &serde_json::Value,
         context: &crate::tool::ToolUseContext,
     ) -> crate::tool::ValidationResult {
-        let Some(task_id) = args.get("task_id").and_then(serde_json::Value::as_str) else {
+        // CC `:217-223` — `if (!task_id)`: an empty id is missing.
+        let Some(task_id) = args
+            .get("task_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
             return crate::tool::ValidationResult::error("Task ID is required", 1);
         };
-        let app_store = context
-            .app_store
-            .tasks_store
-            .as_ref()
-            .or(context.app_store.session_store());
-        if crate::tasks::stop_task::lookup_task(task_id, app_store).is_none() {
+        // CC `:226-235` — the context's `getAppState()`.
+        if !context.get_app_state().tasks.contains_key(task_id) {
             return crate::tool::ValidationResult::error(
                 format!("No task found with ID: {task_id}"),
                 2,
@@ -466,14 +446,17 @@ impl crate::tool::ToolCall for TaskOutputTool {
         on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
-            let app_store = context
+            // CC `:249`, `:293`, `:260`/`:320` — the context's `getAppState`
+            // and `setAppState`; an async subagent's `setAppState` writes
+            // nothing.
+            let set_app_state = context
                 .app_store
-                .tasks_store
-                .clone()
-                .or_else(|| context.app_store.session_store().cloned());
+                .writable
+                .then_some(&context.app_store.store);
             match task_output_output(
                 args,
-                app_store.as_ref(),
+                || context.get_app_state(),
+                set_app_state,
                 &context.abort_controller,
                 on_progress,
                 Some(&request.tool_use_id),
@@ -617,6 +600,7 @@ mod tests {
 
         let output = task_output_output(
             &serde_json::json!({"task_id": task_id}),
+            || store.get(),
             Some(&store),
             &crate::tool::AbortController::default(),
             None,
@@ -666,6 +650,7 @@ mod tests {
         abort.abort();
         let error = task_output_output(
             &serde_json::json!({"task_id": task_id, "timeout": 1000}),
+            || store.get(),
             Some(&store),
             &abort,
             Some(&progress),
@@ -695,6 +680,7 @@ mod tests {
         );
         let output = task_output_output(
             &serde_json::json!({"task_id": task_id, "block": false}),
+            || store.get(),
             Some(&store),
             &crate::tool::AbortController::default(),
             None,
@@ -744,7 +730,7 @@ mod tests {
         let args = serde_json::json!({"task_id": task_id.clone(), "timeout": 1000});
         let abort = crate::tool::AbortController::default();
         let (output, killed) = tokio::join!(
-            task_output_output(&args, Some(&store), &abort, None, None),
+            task_output_output(&args, || store.get(), Some(&store), &abort, None, None),
             async move {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 crate::tasks::local_agent_task::kill_async_agent(&task_id_for_kill, &store_for_kill)
@@ -755,6 +741,127 @@ mod tests {
         assert_eq!(output.retrieval_status, "success");
         assert_eq!(output.task.unwrap().status, "killed");
 
+        let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
+    }
+
+    /// CC `TaskOutputTool.tsx:131` — a task type with no branch of its own
+    /// (an in-process teammate) returns the base output: no `error`.
+    #[test]
+    fn teammate_output_is_the_base_output_like_official() {
+        let mut teammate =
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                "t-out", "worker", "team",
+            );
+        teammate.status = "failed".to_string();
+        teammate.error = Some("boom".to_string());
+        let output = get_task_output_data(&TaskState::InProcessTeammate(teammate));
+        assert_eq!(output.task_type, "in_process_teammate");
+        assert_eq!(output.status, "failed");
+        assert_eq!(output.description, "worker teammate");
+        assert_eq!(output.error, None);
+        assert_eq!(output.exit_code, None);
+    }
+
+    /// CC `:73-79` — a shell whose command is still attached reads its
+    /// in-memory output: stdout, then stderr, joined by a newline.
+    #[test]
+    fn a_live_shell_reads_its_command_output_like_official() {
+        let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
+        let mut command = std::process::Command::new("bash");
+        command
+            .args(["-c", "printf out; printf err >&2"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let shell_command = crate::utils::shell_command::wrap_spawn(
+            command.spawn().unwrap(),
+            crate::tool::AbortController::default(),
+            std::time::Duration::from_secs(30),
+            crate::utils::task::task_output::TaskOutput::new(&task_id, false),
+            false,
+            None,
+        );
+        shell_command.wait_result();
+        let task = TaskState::LocalShell(LocalShellTaskState {
+            id: task_id.clone(),
+            task_type: "local_bash".to_string(),
+            command: "printf".to_string(),
+            description: "print".to_string(),
+            status: "running".to_string(),
+            result: None,
+            notified: false,
+            shell_command: Some(shell_command),
+            unregister_cleanup: None,
+            last_reported_total_lines: 0,
+            is_backgrounded: true,
+            agent_id: None,
+            tool_use_id: None,
+            kind: None,
+            start_time_ms: 0,
+            end_time_ms: None,
+        });
+        assert_eq!(get_task_output_data(&task).output, "out\nerr");
+    }
+
+    /// CC `:320-323` writes `notified` through the context's `setAppState`,
+    /// which an async subagent's writes nothing with.
+    #[tokio::test]
+    async fn task_output_without_a_writer_leaves_notified_alone() {
+        let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        store.replace_with(|state| {
+            Arc::make_mut(&mut state.tasks).insert(
+                task_id.clone(),
+                Arc::new(TaskState::LocalShell(LocalShellTaskState {
+                    id: task_id.clone(),
+                    task_type: "local_bash".to_string(),
+                    command: "true".to_string(),
+                    description: "done".to_string(),
+                    status: "completed".to_string(),
+                    result: None,
+                    notified: false,
+                    shell_command: None,
+                    unregister_cleanup: None,
+                    last_reported_total_lines: 0,
+                    is_backgrounded: true,
+                    agent_id: None,
+                    tool_use_id: None,
+                    kind: None,
+                    start_time_ms: 0,
+                    end_time_ms: None,
+                })),
+            );
+        });
+        let notified = |store: &crate::state::store::AppStore| {
+            store.get().tasks.get(&task_id).unwrap().as_ref().clone()
+        };
+
+        let output = task_output_output(
+            &serde_json::json!({"task_id": task_id}),
+            || store.get(),
+            None,
+            &crate::tool::AbortController::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.retrieval_status, "success");
+        assert!(matches!(notified(&store), TaskState::LocalShell(task) if !task.notified));
+
+        task_output_output(
+            &serde_json::json!({"task_id": task_id}),
+            || store.get(),
+            Some(&store),
+            &crate::tool::AbortController::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(notified(&store), TaskState::LocalShell(task) if task.notified));
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
     }
 

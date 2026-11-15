@@ -50,6 +50,39 @@ impl TaskState {
             Self::Other(task) => task.id.as_str(),
         }
     }
+
+    /// CC `TaskStateBase.status` (`Task.ts`), read off any union member.
+    pub fn status(&self) -> &str {
+        match self {
+            Self::InProcessTeammate(task) => task.status.as_str(),
+            Self::LocalShell(task) => task.status.as_str(),
+            Self::LocalAgent(task) => task.status.as_str(),
+            Self::Dream(task) => task.status.as_str(),
+            Self::Other(task) => task.status.as_str(),
+        }
+    }
+
+    /// CC `TaskStateBase.type`.
+    pub fn task_type(&self) -> &str {
+        match self {
+            Self::InProcessTeammate(task) => task.task_type.as_str(),
+            Self::LocalShell(task) => task.task_type.as_str(),
+            Self::LocalAgent(task) => task.task_type.as_str(),
+            Self::Dream(task) => task.task_type.as_str(),
+            Self::Other(task) => task.task_type.as_str(),
+        }
+    }
+
+    /// CC `TaskStateBase.description`.
+    pub fn description(&self) -> &str {
+        match self {
+            Self::InProcessTeammate(task) => task.description.as_str(),
+            Self::LocalShell(task) => task.description.as_str(),
+            Self::LocalAgent(task) => task.description.as_str(),
+            Self::Dream(task) => task.description.as_str(),
+            Self::Other(task) => task.description.as_str(),
+        }
+    }
 }
 
 /// Maps to: CC `tasks/types.ts:37-46` `isBackgroundTask` — a task shows in the
@@ -59,13 +92,7 @@ impl TaskState {
 ///    are not yet "background tasks"; CC `:42` narrows with
 ///    `'isBackgrounded' in task`).
 pub fn is_background_task(task: &TaskState) -> bool {
-    let status = match task {
-        TaskState::InProcessTeammate(task) => task.status.as_str(),
-        TaskState::LocalShell(task) => task.status.as_str(),
-        TaskState::LocalAgent(task) => task.status.as_str(),
-        TaskState::Dream(task) => task.status.as_str(),
-        TaskState::Other(task) => task.status.as_str(),
-    };
+    let status = task.status();
     if status != "running" && status != "pending" {
         return false;
     }

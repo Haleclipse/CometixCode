@@ -334,11 +334,12 @@ pub fn BackgroundTasksDialog<'a>(
         "ctrl+x ctrl+k",
     );
     // CC's useAppState selectors read `AppState.tasks`, as the items below do.
-    // No filesystem I/O in this snapshot.
-    let live_store = props
-        .tool_use_context
-        .as_ref()
-        .and_then(|context| context.app_store.session_store().cloned())
+    // No filesystem I/O in this snapshot. The kills write through
+    // `useSetAppState()` (`:176-179`) — the provider's store; a mount with no
+    // provider (a fixture) uses the store it was handed.
+    let live_store = hooks
+        .try_use_context::<crate::state::store::AppStore>()
+        .map(|store| store.clone())
         .or_else(|| props.app_store.clone());
     let live = props.tool_use_context.is_some() || props.app_store.is_some();
     let subscribed =

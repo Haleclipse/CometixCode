@@ -817,10 +817,9 @@ fn register_out_of_process_teammate_task(params: RegisterOutOfProcessTeammateTas
     );
 
     // CC `:821-833` — when abort is signaled, kill the pane using the backend
-    // that created it. Without this the abort in
-    // `kill_in_process_teammate` (the target of TaskStop and the prompt-input
-    // kill) flipped the task status while the `cometix` process kept running in
-    // an orphan pane.
+    // that created it. Without this the abort in `kill_in_process_teammate`
+    // flipped the task status while the `cometix` process kept running in an
+    // orphan pane.
     let _ = register_pane_kill_on_abort(
         abort_controller,
         params.pane_id,
