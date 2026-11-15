@@ -14273,7 +14273,7 @@ mod tests {
         );
 
         assert_eq!(context.messages, messages);
-        assert!(context.app_store.attached);
+        assert!(context.app_store.store.same_instance(&store));
         assert!(context.main_loop_model.is_some());
         // CC `REPL.tsx:3244`, `:3254`, `:3303`: the REPL's own objects, not
         // copies.
@@ -14758,7 +14758,6 @@ mod tests {
         // context is not a field: both shapes read it through the session's
         // store, so what is pinned is that the shell seed was attached to the
         // SAME store rather than left on the private one it was built with.
-        assert!(shell.app_store.attached);
         assert!(
             shell
                 .app_store
@@ -22822,7 +22821,13 @@ mod tests {
                 );
                 assert!(params.tool_use_context.add_notification.0.is_some());
                 assert!(!params.tool_use_context.commands.is_empty());
-                assert!(params.tool_use_context.app_store.attached);
+                assert!(
+                    params
+                        .tool_use_context
+                        .app_store
+                        .store
+                        .same_instance(&store)
+                );
                 let api = crate::utils::messages::normalize_messages_for_api(
                     params.model_messages.clone(),
                 );

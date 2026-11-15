@@ -5681,7 +5681,7 @@ mod tests {
         );
         let mut seed =
             crate::tool::ToolUseContext::with_permission_context(ToolPermissionContext::default())
-                .with_app_store(store);
+                .with_app_store(store.clone());
         seed.agent_id = Some("agent-1".into());
         let replacement = crate::utils::tool_result_storage::SharedContentReplacementState::new(
             crate::utils::tool_result_storage::ContentReplacementState::new(),
@@ -5711,7 +5711,13 @@ mod tests {
                 .is_some_and(|state| state.same_identity(&replacement))
         );
         assert_eq!(params.tool_use_context.agent_id.as_deref(), Some("agent-1"));
-        assert!(params.tool_use_context.app_store.attached);
+        assert!(
+            params
+                .tool_use_context
+                .app_store
+                .store
+                .same_instance(&store)
+        );
     }
 
     #[test]

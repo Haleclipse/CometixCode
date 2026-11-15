@@ -85,8 +85,9 @@ pub fn create_subagent_context(
         avoid_permission_prompts_overlay,
     } = overrides;
     // CC `forkedAgent.ts:416-417` `setAppStateForTasks:
-    // parentContext.setAppStateForTasks ?? parentContext.setAppState`.
-    let root_store = Some(parent.app_store.store_for_tasks().clone());
+    // parentContext.setAppStateForTasks ?? parentContext.setAppState` needs
+    // no field here: the child keeps the parent's store, and
+    // `store_for_tasks()` is that store without the `writable` fence below.
     let has_get_app_state_override = get_app_state.is_some();
     let avoid_prompts = avoid_permission_prompts_overlay
         .unwrap_or(!has_get_app_state_override && !share_abort_controller);
@@ -135,7 +136,6 @@ pub fn create_subagent_context(
     // the no-op.
     child.app_store.writable = share_set_app_state && parent.app_store.writable;
     child.app_store.avoid_permission_prompts_overlay = avoid_prompts;
-    child.app_store.tasks_store = root_store;
     if let Some(get_app_state) = get_app_state {
         child.app_store.get_state_override = get_app_state;
     }
@@ -1029,18 +1029,9 @@ mod tests {
         // CC `forkedAgent.ts:413-417`: "Task registration/kill must always
         // reach the root store, even when setAppState is a no-op";
         // `setAppStateForTasks ?? setAppState` (`BashTool.tsx:886`).
-        // A subagent shares its parent's store and is fenced by `writable`,
-        // so the assertions read the for-tasks handle itself.
-        let root_handle = |context: &ToolUseContext| context.app_store.tasks_store.clone();
-
-        // A context with no session store behind it: its own store is the
-        // root, and its subagents are given it.
-        let own = ToolUseContext::default();
-        assert!(!own.app_store.attached);
-        assert!(own.app_store.store_for_tasks().same_instance(&own.app_store.store));
-        let child = create_subagent_context(&own, SubagentContextOverrides::default());
-        assert!(root_handle(&child).is_some_and(|store| store.same_instance(&own.app_store.store)));
-
+        // A subagent shares its parent's store and is fenced by `writable`;
+        // the for-tasks handle is that same store, which the fence does not
+        // cover.
         let root = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
@@ -1048,9 +1039,20 @@ mod tests {
         let parent = ToolUseContext::default().with_app_store(root.clone());
         let isolated = create_subagent_context(&parent, SubagentContextOverrides::default());
         assert!(!isolated.app_store.writable);
-        assert!(root_handle(&isolated).is_some_and(|store| store.same_instance(&root)));
+        assert!(isolated.app_store.store_for_tasks().same_instance(&root));
         let nested = create_subagent_context(&isolated, SubagentContextOverrides::default());
-        assert!(root_handle(&nested).is_some_and(|store| store.same_instance(&root)));
+        assert!(nested.app_store.store_for_tasks().same_instance(&root));
+
+        nested.set_app_state(|state| state.verbose = true);
+        assert!(
+            !root.get().verbose,
+            "the subagent's setAppState writes nothing"
+        );
+        nested.set_app_state_for_tasks(|state| state.verbose = true);
+        assert!(
+            root.get().verbose,
+            "its setAppStateForTasks reaches the root"
+        );
     }
 
     #[test]

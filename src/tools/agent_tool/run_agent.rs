@@ -458,10 +458,10 @@ fn select_agent_abort_controller(
 ///
 /// CC writes through `rootSetAppState` (`runAgent.ts:337-338`
 /// `toolUseContext.setAppStateForTasks ?? toolUseContext.setAppState`), so
-/// this uses the PARENT context's tasks-store-preferring setter rather than
-/// its plain store: nested async agents get an isolated `setAppState`, and
-/// `utils/forked_agent.rs` populates `tasks_store` precisely so task-shaped
-/// writes still reach the root.
+/// this uses the PARENT context's `store_for_tasks()` rather than its fenced
+/// `setAppState`: nested async agents get an isolated `setAppState`, and the
+/// for-tasks handle is the same store with the `writable` fence left off, so
+/// task-shaped writes still reach the root.
 ///
 /// CC's `unregisterPerfettoAgent` / MONITOR_TOOL steps have no Rust surface
 /// (profiling/monitoring rails are out of scope per the analytics ruling).

@@ -135,17 +135,8 @@ impl PartialEq for GetAppStateCallback {
 #[derive(Clone)]
 pub struct AppStoreRef {
     pub store: crate::state::store::AppStore,
-    /// Whether [`Self::store`] is a session's store (`true`) or the private one
-    /// a context starts with.
-    ///
-    /// Transitional. Task reads that are skipped when no session store is
-    /// attached read it through [`Self::session_store`]; it goes away with
-    /// it (`docs/research/sm6-store-handles-2026-11-14.md` §三).
-    pub attached: bool,
     /// Maps to: CC `shareSetAppState` (default true).
     pub writable: bool,
-    /// Root store for `setAppStateForTasks`; `None` falls back to [`Self::store`].
-    pub tasks_store: Option<crate::state::store::AppStore>,
     /// Maps to: CC async getAppState `shouldAvoidPermissionPrompts` overlay.
     pub avoid_permission_prompts_overlay: bool,
     /// Maps to CC `SubagentContextOverrides.getAppState`.
@@ -160,9 +151,7 @@ impl Default for AppStoreRef {
                 crate::state::app_state_store::AppState::default(),
                 None,
             ),
-            attached: false,
             writable: true,
-            tasks_store: None,
             avoid_permission_prompts_overlay: false,
             get_state_override: GetAppStateCallback::default(),
         }
@@ -170,12 +159,14 @@ impl Default for AppStoreRef {
 }
 
 impl AppStoreRef {
+    /// Handles for a root (main-thread) context: writable, no permission
+    /// overlay, no `getAppState` override. [`Self::store_for_tasks`] relies on
+    /// every context's store being the root store, so a derived context must
+    /// come from `create_subagent_context`, which keeps the parent's fence.
     pub fn new(store: crate::state::store::AppStore) -> Self {
         Self {
-            store: store.clone(),
-            attached: true,
+            store,
             writable: true,
-            tasks_store: Some(store),
             avoid_permission_prompts_overlay: false,
             get_state_override: GetAppStateCallback::default(),
         }
@@ -183,22 +174,15 @@ impl AppStoreRef {
 
     /// The store CC's `toolUseContext.setAppStateForTasks ??
     /// toolUseContext.setAppState` writes (`BashTool.tsx:886`,
-    /// `AgentTool.tsx:409-412`, `runAgent.ts:338`, `resumeAgent.ts:57-60`,
-    /// `forkedAgent.ts:416-417`): the root store a subagent was given, else
-    /// this context's own. It ignores [`Self::writable`]: a subagent whose
-    /// `setAppState` is a no-op still registers its tasks in the root store.
+    /// `PowerShellTool.tsx:622`, `AgentTool.tsx:409-412`, `runAgent.ts:338`,
+    /// `resumeAgent.ts:57-60`, `SendMessageTool.ts:813`, `attachments.ts:1093`,
+    /// `autoDream.ts:200-202`, `forkedAgent.ts:416-417`). A subagent keeps its
+    /// parent's store and is fenced only by [`Self::writable`], so CC's
+    /// root-reaching handle is this same store with the fence left off: a
+    /// subagent whose `setAppState` is a no-op still registers its tasks in
+    /// the root store.
     pub fn store_for_tasks(&self) -> &crate::state::store::AppStore {
-        self.tasks_store.as_ref().unwrap_or(&self.store)
-    }
-
-    /// [`Self::store`] when it is a session's store.
-    ///
-    /// Transitional, like [`Self::attached`]: the callers are the task reads
-    /// that reach into the store directly instead of going through CC's
-    /// `getAppState`/`setAppState`, and that skip it for a context with no
-    /// session behind it.
-    pub fn session_store(&self) -> Option<&crate::state::store::AppStore> {
-        self.attached.then_some(&self.store)
+        &self.store
     }
 
     /// Maps to: CC `ToolUseContext.getAppState()` — the handle-only body of
@@ -1611,7 +1595,8 @@ impl ToolUseContext {
     }
 
     /// Attach the live AppStore (CC getAppState/setAppState) and capture the
-    /// options CC's REPL builds from it.
+    /// options CC's REPL builds from it. Root contexts only: this resets the
+    /// handles through [`AppStoreRef::new`].
     pub fn with_app_store(mut self, store: crate::state::store::AppStore) -> Self {
         let snap = store.get();
         // CC `REPL.tsx:3200-3201` `mcpClients: mergeClients(initialMcpClients,
@@ -1697,10 +1682,14 @@ impl ToolUseContext {
         self.app_store.set_app_state_decided(updater);
     }
 
-    /// Maps to: CC `ToolUseContext.setAppStateForTasks`.
+    /// Maps to: CC `toolUseContext.setAppStateForTasks ??
+    /// toolUseContext.setAppState` — the field itself is only set by
+    /// `createSubagentContext` (`Tool.ts:184-192`), and every reader goes
+    /// through that fallback.
     ///
-    /// Always reaches the root/tasks store for session-scoped infrastructure,
-    /// even when [`Self::set_app_state`] is a no-op.
+    /// Writes [`AppStoreRef::store_for_tasks`]: this context's store outside
+    /// the [`AppStoreRef::writable`] fence, so task registration lands in the
+    /// root store even when [`Self::set_app_state`] is a no-op.
     pub fn set_app_state_for_tasks(
         &self,
         f: impl FnOnce(&mut crate::state::app_state_store::AppState),
@@ -3030,12 +3019,18 @@ mod tests {
 
     #[test]
     fn tool_use_context_set_app_state_respects_writable_flag() {
+        // CC `forkedAgent.ts:410-417`: an async subagent's `setAppState` is a
+        // no-op while its `setAppStateForTasks` still reaches the root.
         let mut initial = crate::state::app_state_store::AppState::default();
         initial.verbose = false;
         let store = crate::state::store::AppStore::new(initial, None);
-        let mut context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
+        let parent = ToolUseContext::with_permission_context(ToolPermissionContext::default())
             .with_app_store(store.clone());
-        context.app_store.writable = false;
+        let context = crate::utils::forked_agent::create_subagent_context(
+            &parent,
+            crate::utils::forked_agent::SubagentContextOverrides::default(),
+        );
+        assert!(!context.app_store.writable);
         context.set_app_state(|state| {
             state.verbose = true;
         });

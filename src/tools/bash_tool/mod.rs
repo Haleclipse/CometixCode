@@ -2477,7 +2477,6 @@ mod tests {
         let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
         let context = crate::tool::ToolUseContext::default();
         let _tasks = TaskStateGuard(context.app_store.store.clone());
-        assert!(!context.app_store.attached);
         let output = bash_output(
             &serde_json::json!({
                 "command": "sleep 30",
