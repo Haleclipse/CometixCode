@@ -425,6 +425,19 @@ pub fn Select(props: &SelectProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                     // retain their non-shrinking per-option columns. With
                     // `inlineDescriptions` the description follows the label
                     // inside its Text (:874-884).
+                    //
+                    // Deliberate deviation from `:857`
+                    // `<Box flexDirection="row" flexShrink={0}>`. Yoga sizes
+                    // that box at most the row's width, so a long label wraps
+                    // inside it and the option grows by the wrapped rows.
+                    // Taffy sizes a row item at its unwrapped width; kept
+                    // from shrinking, the label is laid out as one row and
+                    // its wrapped rows are drawn over the next option. So
+                    // the box gives way here, ahead of ListItem's indicator
+                    // and tick (CC's own `flexShrink={99}`, `:885`), and
+                    // inside it only the label shrinks: the label takes the
+                    // width left in the row and wraps in layout. PORTING.md
+                    // `Ink row box holding wrapping text`.
                     SelectLayout::Compact => element! {
                         SelectOption(
                             key: option.value.clone(),
@@ -433,9 +446,11 @@ pub fn Select(props: &SelectProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                             show_scroll_down: are_more_options_below && is_last_visible_option,
                             show_scroll_up: are_more_options_above && is_first_visible_option,
                         ) {
-                            View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
+                            View(flex_direction: FlexDirection::Row, flex_shrink: 99.0f32) {
                                 #(padded_index.clone().map(|index| element! {
-                                    Text(content: index, color: theme.inactive, wrap: TextWrap::Wrap)
+                                    View(flex_shrink: 0.0f32) {
+                                        Text(content: index, color: theme.inactive, wrap: TextWrap::Wrap)
+                                    }
                                 }))
                                 Text(
                                     segments: Some({
@@ -586,6 +601,88 @@ mod tests {
         // Exercise every layout even when the first differs; retain the exact
         // source comparison for each rather than hiding the later cases.
         assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    /// A Compact select as the permission prompt mounts it, `width` columns
+    /// wide: "Yes", a long always-allow label, "No". The label has no break
+    /// opportunity other than its spaces, so the rows do not depend on how
+    /// words are split (UI-013).
+    fn compact_rows_with_a_long_middle_label(width: u32, selected: Option<&str>) -> Vec<String> {
+        let canvas = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                View(width: width, flex_direction: FlexDirection::Column) {
+                    Select(
+                        options: vec![
+                            SelectOptionData { label: "Yes".to_string(), value: "yes".to_string(), ..Default::default() },
+                            SelectOptionData {
+                                label: "Yes, and don't ask again for SendMessage commands in a directory with a long name".to_string(),
+                                value: "always".to_string(),
+                                ..Default::default()
+                            },
+                            SelectOptionData { label: "No".to_string(), value: "no".to_string(), ..Default::default() },
+                        ],
+                        selected_value: selected.map(str::to_string),
+                        inline_descriptions: true,
+                        visible_option_count: 5usize,
+                        layout: SelectLayout::Compact,
+                    )
+                }
+            }
+        }
+        .render(Some(width as usize));
+        let mut lines = canvas_lines(&canvas);
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines
+    }
+
+    /// CC `select.tsx:857`: a Compact label too long for its row wraps inside
+    /// its own option, and the option below starts under the wrapped rows
+    /// (kitty capture of CC's FallbackPermissionRequest,
+    /// docs/research/yoga-flex-basis-2026-11-16.md). The wrapped rows used to
+    /// be drawn over the next option: the label was laid out as one row.
+    #[test]
+    fn compact_long_label_wraps_inside_its_own_option() {
+        assert_eq!(
+            compact_rows_with_a_long_middle_label(60, None),
+            [
+                "❯ 1. Yes",
+                "  2. Yes, and don't ask again for SendMessage commands in a",
+                "     directory with a long name",
+                "  3. No",
+            ]
+        );
+    }
+
+    /// The label alone gives way: however many rows it wraps onto, the
+    /// indicator keeps its column, the index its width, and a selected
+    /// option's tick its cell at the end of the row.
+    #[test]
+    fn compact_long_label_leaves_the_indicator_index_and_tick_their_columns() {
+        assert_eq!(
+            compact_rows_with_a_long_middle_label(30, None),
+            [
+                "❯ 1. Yes",
+                "  2. Yes, and don't ask again",
+                "     for SendMessage commands",
+                "     in a directory with a",
+                "     long name",
+                "  3. No",
+            ]
+        );
+        assert_eq!(
+            compact_rows_with_a_long_middle_label(60, Some("always")),
+            [
+                "❯ 1. Yes".to_string(),
+                format!(
+                    "{:<59}✔",
+                    "  2. Yes, and don't ask again for SendMessage commands in"
+                ),
+                "     a directory with a long name".to_string(),
+                "  3. No".to_string(),
+            ]
+        );
     }
 
     #[test]
