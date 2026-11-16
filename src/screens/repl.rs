@@ -22334,10 +22334,15 @@ mod tests {
         )
     }
 
-    /// CC `onCancel` with the permission dialog focused (`REPL.tsx:2832`,
-    /// `:2854-2857`): the queue clears and the aborted query runs on to its
-    /// interrupt marker. The port's pump, held while a permission row was
-    /// queued, must be woken to read it.
+    /// Esc in the Bash dialog during a turn. Its Select registers the
+    /// `select` overlay (CC `use-select-input.ts:99-101`), so the REPL's
+    /// `chat:cancel` stands aside and the dialog answers the row itself:
+    /// `onCancel={() => handleReject()}` (`BashPermissionRequest.tsx:590`) —
+    /// a deny without feedback, one escape — and the asker's `cancelAndAbort`
+    /// aborts the query's own controller (`PermissionContext.ts:166-171`),
+    /// which runs on to its interrupt marker. The port's pump, held while the
+    /// row was queued, must be woken to read it. The row used to stay
+    /// unanswered here: the dialog registered no overlay, the REPL took Esc.
     #[tokio::test]
     async fn cancel_in_a_permission_dialog_reads_the_interrupt_marker_like_official() {
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -22348,6 +22353,9 @@ mod tests {
             None,
         );
         let (handle, query_events, _query_commands) = held_query_handle("asking-query");
+        // The asker is the held query: its tool use context carries the
+        // query's controller, as CC's `toolUseContext` does.
+        let query_abort = handle.abort_controller.clone();
         let probe = ReplActiveQueryProbe {
             start_active: true,
             started_queries: Arc::new(Mutex::new(Vec::new())),
@@ -22383,17 +22391,28 @@ mod tests {
         frames.next().await.expect("the REPL ended");
         let setter = crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
             .expect("the mounted REPL registers its queue setter");
-        let asking_context =
+        let mut asking_context =
             crate::tool::ToolUseContext::default().with_app_store(store.clone());
-        let _ask = tokio::spawn(async move {
-            crate::hooks::tool_permission::handlers::interactive_handler::ask_through_permission_queue(
+        asking_context.abort_controller = query_abort.clone();
+        // The asker as `canUseTool` runs it: ask through the queue, then
+        // settle the dialog's answer (CC `onReject` → `cancelAndAbort`).
+        let ask = tokio::spawn(async move {
+            let request = racing_bash_request("toolu_asking");
+            let answer = crate::hooks::tool_permission::handlers::interactive_handler::ask_through_permission_queue(
                 &setter,
                 crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
-                    racing_bash_request("toolu_asking"),
+                    request.clone(),
                 )
                 .with_asking_tool_use_context(&asking_context),
             )
-            .await
+            .await?;
+            let decision = crate::hooks::use_can_use_tool::decision_for_dialog_answer(
+                answer.clone(),
+                &request,
+                &request.input,
+                &asking_context,
+            );
+            Some((answer, decision))
         });
         eprintln!("permission cancel: waiting for the dialog");
         loop {
@@ -22416,7 +22435,18 @@ mod tests {
                 break;
             }
         }
-        assert!(!state().0, "onCancel force-ends the guard");
+        let (answer, decision) = ask.await.unwrap().expect("the dialog answers the row");
+        assert_eq!(answer.choice, PermissionPromptChoice::Deny);
+        assert!(
+            matches!(
+                decision,
+                crate::utils::permissions::permission_result::PermissionDecision::Ask { .. }
+            ),
+            "{decision:?}"
+        );
+        assert_eq!(answer.feedback, None, "Esc drops any typed feedback");
+        assert!(query_abort.is_aborted(), "the asker aborts its query");
+        assert_eq!(store.get().attribution.escape_count, 1);
 
         query_events
             .send(QueryEvent::Message(Message::User(

@@ -11,8 +11,9 @@
 //! Registers the `select` overlay while cancellable (CC :99-101
 //! useRegisterOverlay) so the cancel-request handler leaves Escape alone.
 //!
-//! Not yet wired (their consumers don't exist): Tab input-mode toggling
-//! and image selection mode (CC :182-231).
+//! Tab reports the focused value for input-mode toggling (CC :181-184) when
+//! the caller has an `onInputModeToggle`. Not yet wired (no consumer):
+//! image selection mode (CC :185-231).
 //!
 //! Keybinding handlers must be Send + 'static, so accept/cancel surface as
 //! take-able events the consumer maps onto its callbacks in the component

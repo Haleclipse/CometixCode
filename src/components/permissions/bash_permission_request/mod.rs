@@ -13,8 +13,7 @@
 pub mod bash_tool_use_options;
 
 use self::bash_tool_use_options::{
-    BashPermissionOption, BashPermissionOptionKind, BashToolUseOptionValue,
-    BashToolUseOptionsInput, bash_tool_use_options,
+    BashPermissionOption, BashToolUseOptionValue, BashToolUseOptionsInput, bash_tool_use_options,
 };
 use super::permission_decision_debug_info::PermissionDecisionDebugInfo;
 use super::permission_dialog::PermissionDialog;
@@ -24,11 +23,14 @@ use super::permission_explanation::{
 };
 use super::permission_rule_explanation::{PermissionRuleExplanation, PermissionRuleToolType};
 use super::use_shell_permission_feedback::{
-    ShellPermissionFeedbackState, handle_shell_focus, handle_shell_input_mode_toggle,
+    ShellPermissionFeedbackState, count_shell_permission_escape, handle_shell_focus,
+    handle_shell_input_mode_toggle, handle_shell_reject,
 };
 use super::worker_badge::WorkerBadgeProps;
-use crate::components::design_system::list_item::ListItem;
-use crate::components::text_input::TextInput;
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectLayout, UseSelectInputOptions, UseSelectStateProps,
+    use_select_input, use_select_state,
+};
 use crate::constants::figures::MAIN_SYMBOLS;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
@@ -39,6 +41,7 @@ use crate::types::permissions::{
     PermissionRequest as PermissionRequestData, PermissionUpdate, PermissionUpdateDestination,
 };
 use crate::utils::permissions::bash_classifier::create_prompt_rule_content;
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use std::sync::Arc;
@@ -198,9 +201,10 @@ pub fn bash_tool_use_option_to_prompt_choice(
     }
 }
 
+/// CC `feedback.trim()`, JavaScript's whitespace set.
 fn trimmed_option(value: Option<&str>) -> Option<String> {
     value
-        .map(str::trim)
+        .map(JsTrim::js_trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
@@ -373,24 +377,16 @@ pub fn BashPermissionRequest<'a>(
         props.classifier_status,
         BashClassifierStatus::AutoApproved { .. }
     );
-    let feedback_state = hooks.use_state(ShellPermissionFeedbackState::default);
+    let app_store = hooks
+        .try_use_context::<crate::state::store::AppStore>()
+        .map(|store| store.clone());
+    let mut feedback_state = hooks.use_state(ShellPermissionFeedbackState::default);
     let accept_feedback = hooks.use_state(String::new);
-    let accept_feedback_cursor = hooks.use_state(|| 0usize);
     let reject_feedback = hooks.use_state(String::new);
-    let reject_feedback_cursor = hooks.use_state(|| 0usize);
     let editable_prefix_value =
         hooks.use_state(|| props.editable_prefix.clone().unwrap_or_default());
-    let editable_prefix_cursor =
-        hooks.use_state(|| props.editable_prefix.as_ref().map(|s| s.len()).unwrap_or(0));
     let classifier_description_value =
         hooks.use_state(|| props.classifier_description.clone().unwrap_or_default());
-    let classifier_description_cursor = hooks.use_state(|| {
-        props
-            .classifier_description
-            .as_ref()
-            .map(|s| s.len())
-            .unwrap_or(0)
-    });
 
     let feedback_snapshot = feedback_state.read().clone();
     let yes_input_mode = props.yes_input_mode || feedback_snapshot.yes_input_mode;
@@ -415,135 +411,100 @@ pub fn BashPermissionRequest<'a>(
             option.disabled = true;
         }
     }
-    let option_count = options.len().max(1);
-    let mut focused_index = hooks.use_state(|| 0usize);
-    let mut pending_select = hooks.use_state(|| Option::<BashToolUseOptionValue>::None);
-
-    for (action, direction) in [("select:previous", -1isize), ("select:next", 1isize)] {
-        let active_options = options.clone();
-        let handler_options = options.clone();
-        let mut feedback_state_for_handler = feedback_state;
-        crate::keybindings::use_keybinding::use_keybinding(
-            &mut hooks,
-            runtime.clone(),
-            action,
-            ContextName::Select,
-            move || {
-                !classifier_auto_approved
-                    && active_options
-                        .get(
-                            focused_index
-                                .get()
-                                .min(active_options.len().saturating_sub(1)),
-                        )
-                        .is_some_and(|option| {
-                            !matches!(option.kind, BashPermissionOptionKind::Input { .. })
-                        })
-            },
-            move || {
-                let len = handler_options.len();
-                if len == 0 {
-                    return true;
-                }
-                let current = focused_index.get().min(len - 1);
-                let next = if direction < 0 {
-                    if current == 0 { len - 1 } else { current - 1 }
-                } else {
-                    (current + 1) % len
-                };
-                if let Some(option) = handler_options.get(next) {
-                    let mut state = feedback_state_for_handler.read().clone();
-                    sync_feedback_text(
-                        &mut state,
-                        &accept_feedback.read(),
-                        &reject_feedback.read(),
-                    );
-                    handle_shell_focus(&mut state, option.value.as_str());
-                    feedback_state_for_handler.set(state);
-                }
-                focused_index.set(next);
-                true
-            },
-        );
+    // CC :574-593 `<Select options inlineDescriptions onChange={onSelect}
+    // onCancel={() => handleReject()} onFocus={handleFocus}
+    // onInputModeToggle={handleInputModeToggle}>`: the shared Select owns the
+    // keys (arrows, digits, Tab, Esc) and registers the `select` overlay.
+    // An input option starts from its `initialValue` (CC `select.tsx:231-239`);
+    // what the user types comes back through `on_input_change`.
+    let select_options = options
+        .iter()
+        .map(BashPermissionOption::to_select_option)
+        .collect::<Vec<_>>();
+    // CC mounts the Select only outside the debug view (`:533-545`): there its
+    // keys and its `select` overlay are gone, and Esc is the REPL's.
+    let debug_shown = show_permission_debug.get();
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: select_options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            is_disabled: classifier_auto_approved || debug_shown,
+            has_on_cancel: !debug_shown,
+            has_on_input_mode_toggle: true,
+            option_metas: select_options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    disabled: option.disabled,
+                    is_input: option.input.is_some(),
+                    input_has_value: option
+                        .input
+                        .as_ref()
+                        .is_some_and(|input| !input.value.js_trim().is_empty()),
+                    // `bashToolUseOptions.tsx`: every input option sets
+                    // `allowEmptySubmitToCancel: true`.
+                    allow_empty_submit_to_cancel: option.input.is_some(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    // The input option's Enter and Esc, relayed to this render.
+    let mut input_submitted = hooks.use_state(|| None::<String>);
+    let mut input_cancelled = hooks.use_state(|| false);
+    // Closing the debug view mounts CC's Select afresh: focus on the first
+    // option, whose `onFocus` then runs.
+    let mut debug_was_shown = hooks.use_ref(|| false);
+    if debug_was_shown.get()
+        && !debug_shown
+        && let Some(first) = select_options.first()
+    {
+        state.navigation.focus_option(&first.value);
     }
-    crate::keybindings::use_keybinding::use_keybinding(
-        &mut hooks,
-        runtime.clone(),
-        "select:accept",
-        ContextName::Select,
-        {
-            let options = options.clone();
-            move || {
-                !classifier_auto_approved
-                    && options
-                        .get(focused_index.get().min(options.len().saturating_sub(1)))
-                        .is_some_and(|option| {
-                            !matches!(option.kind, BashPermissionOptionKind::Input { .. })
-                        })
-            }
-        },
-        {
-            let options = options.clone();
-            move || {
-                if let Some(option) = options
-                    .get(focused_index.get().min(options.len().saturating_sub(1)))
-                    .filter(|option| !option.disabled)
-                {
-                    pending_select.set(Some(option.value));
-                }
-                true
-            }
-        },
-    );
-    crate::keybindings::use_keybinding::use_keybinding(
-        &mut hooks,
-        runtime,
-        "select:cancel",
-        ContextName::Select,
-        move || !classifier_auto_approved,
-        move || {
-            pending_select.set(Some(BashToolUseOptionValue::No));
-            true
-        },
-    );
+    debug_was_shown.set(debug_shown);
 
-    hooks.use_propagated_terminal_events({
-        let mut feedback_state = feedback_state;
-        let accept_feedback = accept_feedback;
-        let reject_feedback = reject_feedback;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event.event() else {
-                return;
-            };
-            if *kind == KeyEventKind::Release {
-                return;
-            }
-            let current = focused_index.get().min(options.len().saturating_sub(1));
-            match code {
-                KeyCode::Tab => {
-                    if let Some(option) = options.get(current) {
-                        let mut state = feedback_state.read().clone();
-                        sync_feedback_text(
-                            &mut state,
-                            &accept_feedback.read(),
-                            &reject_feedback.read(),
-                        );
-                        handle_shell_input_mode_toggle(&mut state, option.value.as_str());
-                        feedback_state.set(state);
-                        event.stop_propagation();
-                    }
-                }
-                // No Ctrl+C here: CC's is PermissionRequest's app:interrupt,
-                // and Cometix binds Ctrl+C to app:exit (2.0.x semantics).
-                _ => {}
-            }
-        }
+    // CC `useShellPermissionFeedback.ts:118-132` `handleFocus`.
+    if let Some(value) = state.navigation.take_focus_change() {
+        let mut next = feedback_state.read().clone();
+        sync_feedback_text(&mut next, &accept_feedback.read(), &reject_feedback.read());
+        handle_shell_focus(&mut next, &value);
+        feedback_state.set(next);
+    }
+    // CC `handleInputModeToggle`.
+    if let Some(value) = events.take_input_mode_toggle() {
+        let mut next = feedback_state.read().clone();
+        sync_feedback_text(&mut next, &accept_feedback.read(), &reject_feedback.read());
+        handle_shell_input_mode_toggle(&mut next, &value);
+        feedback_state.set(next);
+    }
+    let submitted = input_submitted.read().clone();
+    if submitted.is_some() {
+        input_submitted.set(None);
+    }
+    let accepted = events.take_accepted().or(submitted).and_then(|value| {
+        options
+            .iter()
+            .find(|option| option.value.as_str() == value)
+            .map(|option| option.value)
     });
-
-    let selected = { pending_select.read().clone() };
-    if let Some(value) = selected {
-        pending_select.set(None);
+    let cancelled = events.take_cancelled() || input_cancelled.get();
+    if input_cancelled.get() {
+        input_cancelled.set(false);
+    }
+    if let Some(value) = accepted {
         let mut selection = BashPermissionSelection::new(value);
         selection.accept_feedback = trimmed_option(Some(&accept_feedback.read()));
         selection.reject_feedback = trimmed_option(Some(&reject_feedback.read()));
@@ -555,10 +516,30 @@ pub fn BashPermissionRequest<'a>(
             .classifier_description
             .as_ref()
             .map(|_| classifier_description_value.read().clone());
+        // CC `case 'no': handleReject(rejectFeedback.trim())` — without
+        // feedback it counts as an escape (`useShellPermissionFeedback.ts:87-98`).
+        if value == BashToolUseOptionValue::No
+            && handle_shell_reject(
+                selection.reject_feedback.as_deref(),
+                props.explainer_visible,
+            )
+            .escape_without_feedback
+            && let Some(store) = app_store.as_ref()
+        {
+            count_shell_permission_escape(store);
+        }
         (props.on_select)(selection);
+    } else if cancelled {
+        // CC `onCancel={() => handleReject()}`: no feedback, whatever was
+        // typed, and an escape.
+        if let Some(store) = app_store.as_ref() {
+            count_shell_permission_escape(store);
+        }
+        (props.on_select)(BashPermissionSelection::new(BashToolUseOptionValue::No));
     }
 
-    let focused = focused_index.get().min(option_count - 1);
+    let navigation = state.navigation.snapshot();
+    let focused = navigation.focused_index().unwrap_or(0);
     let command_display = render_tool_use_message(
         &command,
         crate::components::messages::user_tool_result_message::utils::ToolRenderOptions {
@@ -658,93 +639,35 @@ pub fn BashPermissionRequest<'a>(
                         Text(content: warning.clone(), color: theme.warning, dim: classifier_auto_approved, wrap: TextWrap::Wrap)
                     }
                 }))
-                Text(content: "Do you want to proceed?".to_string(), dim: classifier_auto_approved, wrap: TextWrap::NoWrap)
-                View(flex_direction: FlexDirection::Column) {
-                    #(options.iter().enumerate().map(|(idx, option)| {
-                        let is_focused = !classifier_auto_approved && idx == focused;
-                        let option_color = if option.disabled {
-                            Some(theme.inactive)
-                        } else if is_focused {
-                            Some(theme.suggestion)
-                        } else {
-                            None
-                        };
-                        match &option.kind {
-                            BashPermissionOptionKind::Select => element! {
-                                ListItem(
-                                    is_focused: is_focused,
-                                    styled: Some(false),
-                                    disabled: option.disabled,
-                                ) {
-                                    Text(content: option.label.clone(), color: option_color, dim: option.disabled, wrap: TextWrap::NoWrap)
-                                }
-                            }.into_any(),
-                            BashPermissionOptionKind::Input {
-                                placeholder,
-                                initial_value: _,
-                                show_label_with_value: _,
-                                label_value_separator,
-                            } => {
-                                let (value_state, cursor_state) = match option.value {
-                                    BashToolUseOptionValue::Yes => (accept_feedback, accept_feedback_cursor),
-                                    BashToolUseOptionValue::No => (reject_feedback, reject_feedback_cursor),
-                                    BashToolUseOptionValue::YesClassifierReviewed => (
-                                        classifier_description_value,
-                                        classifier_description_cursor,
-                                    ),
-                                    _ => (editable_prefix_value, editable_prefix_cursor),
-                                };
-                                let value_for_static = value_state.read().clone();
-                                let separator = label_value_separator
-                                    .clone()
-                                    .unwrap_or_else(|| ", ".to_string());
-                                let option_value = option.value;
-                                let mut pending_select_for_submit = pending_select;
-                                let mut pending_select_for_exit = pending_select;
-                                element! {
-                                    ListItem(
-                                        is_focused: is_focused,
-                                        styled: Some(false),
-                                        disabled: option.disabled,
-                                        declare_cursor: Some(false),
-                                    ) {
-                                        View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
-                                            Text(content: option.label.clone(), color: option_color, dim: option.disabled, wrap: TextWrap::NoWrap)
-                                            #(if is_focused {
-                                                Some(element! {
-                                                    View(flex_direction: FlexDirection::Row) {
-                                                        Text(content: separator.clone(), color: option_color, wrap: TextWrap::NoWrap)
-                                                        TextInput(
-                                                            value: Some(value_state),
-                                                            cursor_offset: Some(cursor_state),
-                                                            focus: true,
-                                                            multiline: true,
-                                                            columns: 80usize,
-                                                            show_cursor: true,
-                                                            placeholder: Some(placeholder.clone()),
-                                                            on_submit: move |_| {
-                                                                pending_select_for_submit.set(Some(option_value));
-                                                            },
-                                                            on_exit: move |_| {
-                                                                pending_select_for_exit.set(Some(BashToolUseOptionValue::No));
-                                                            },
-                                                        )
-                                                    }
-                                                }.into_any())
-                                            } else if !value_for_static.is_empty() {
-                                                Some(element! {
-                                                    Text(content: format!("{}{}", separator, value_for_static), color: option_color, dim: option.disabled, wrap: TextWrap::NoWrap)
-                                                }.into_any())
-                                            } else {
-                                                None
-                                            })
-                                        }
-                                    }
-                                }.into_any()
-                            }
+                Text(content: "Do you want to proceed?".to_string(), dim: classifier_auto_approved, wrap: TextWrap::Wrap)
+                Select(
+                    options: select_options,
+                    inline_descriptions: true,
+                    focused_index: focused,
+                    visible_from_index: navigation.visible_from_index,
+                    visible_option_count: navigation.visible_option_count,
+                    selected_value: state.committed_value(),
+                    layout: SelectLayout::Compact,
+                    is_disabled: classifier_auto_approved,
+                    on_input_change: Handler::from(move |(key, text): (String, String)| {
+                        let (mut accept_feedback, mut reject_feedback, mut editable_prefix_value, mut classifier_description_value) =
+                            (accept_feedback, reject_feedback, editable_prefix_value, classifier_description_value);
+                        match key.as_str() {
+                            "yes" => accept_feedback.set(text),
+                            "no" => reject_feedback.set(text),
+                            "yes-classifier-reviewed" => classifier_description_value.set(text),
+                            _ => editable_prefix_value.set(text),
                         }
-                    }).collect::<Vec<_>>())
-                }
+                    }),
+                    on_input_submit: Handler::from(move |(key, _text): (String, String)| {
+                        let mut input_submitted = input_submitted;
+                        input_submitted.set(Some(key));
+                    }),
+                    on_cancel: Handler::from(move |()| {
+                        let mut input_cancelled = input_cancelled;
+                        input_cancelled.set(true);
+                    }),
+                )
             }
             View(justify_content: JustifyContent::SPACE_BETWEEN, margin_top: 1u32) {
                 Text(
@@ -1163,6 +1086,276 @@ mod tests {
                 .map(|selection| selection.value)
                 .collect::<Vec<_>>(),
             vec![BashToolUseOptionValue::No]
+        );
+    }
+
+    fn cargo_suggestions() -> Vec<PermissionUpdate> {
+        vec![PermissionUpdate::AddRules {
+            destination: PermissionUpdateDestination::LocalSettings,
+            behavior: PermissionBehavior::Allow,
+            rules: vec![PermissionRuleValue::new(
+                "Bash",
+                Some("cargo:*".to_string()),
+            )],
+        }]
+    }
+
+    /// The store's active overlays.
+    #[component]
+    fn OverlayProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let overlays = crate::state::app_state::use_app_state(&mut hooks, |state| {
+            let mut overlays = state.active_overlays.iter().cloned().collect::<Vec<_>>();
+            overlays.sort();
+            overlays.join(",")
+        });
+        element! { Text(content: format!("overlays=[{overlays}]")) }
+    }
+
+    #[derive(Default, Props)]
+    struct BashSelectHarnessProps {
+        /// The dispatcher's editable prefix for a simple command
+        /// (`permission_request.rs`), which makes option 2 an input.
+        editable_prefix: Option<String>,
+    }
+
+    /// Shows what `on_select` received, the store's escape count and its
+    /// overlays, so a test can wait for the frame that carries them.
+    #[component]
+    fn BashSelectHarness(
+        props: &BashSelectHarnessProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let store = hooks.use_const(|| {
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            )
+        });
+        let runtime = hooks.use_const(
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
+        );
+        let mut result = hooks.use_state(|| None::<BashPermissionSelection>);
+        let shown = result.read().as_ref().map(|selection| {
+            format!(
+                "selected={} accept={:?} reject={:?} prefix={:?} escapes={}",
+                selection.value.as_str(),
+                selection.accept_feedback,
+                selection.reject_feedback,
+                selection.editable_prefix,
+                store.get().attribution.escape_count,
+            )
+        });
+        let editable_prefix = props.editable_prefix.clone();
+        element! {
+            ContextProvider(value: Context::owned(store.clone())) {
+                ContextProvider(value: Context::owned(runtime.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        View(flex_direction: FlexDirection::Column) {
+                            BashPermissionRequest(
+                                request: Some(bash_request("cargo test --all", "Run the test suite")),
+                                suggestions: cargo_suggestions(),
+                                show_always_allow_options: true,
+                                editable_prefix_input_enabled: editable_prefix.is_some(),
+                                editable_prefix: editable_prefix,
+                                current_cwd: Some("/repo".to_string()),
+                                on_select: move |selection| result.set(Some(selection)),
+                            )
+                            OverlayProbe
+                            #(shown.map(|text| element! { Text(content: text) }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends each key once the previous step's frame has shown what it
+    /// waits for, and returns the last frame. Every step is a visible change.
+    fn drive_bash(steps: Vec<(TerminalEvent, &'static str)>) -> String {
+        drive_bash_with(None, steps)
+    }
+
+    fn drive_bash_with(
+        editable_prefix: Option<&str>,
+        steps: Vec<(TerminalEvent, &'static str)>,
+    ) -> String {
+        let editable_prefix = editable_prefix.map(str::to_string);
+        let (keys, events) = futures::channel::mpsc::unbounded();
+        futures::executor::block_on(async move {
+            let mut app = element!(BashSelectHarness(editable_prefix: editable_prefix));
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+            let mut last = String::new();
+            while !last.contains("Do you want to proceed?") {
+                last = frames.next().await.expect("a frame").to_string();
+            }
+            for (key, wanted) in steps {
+                keys.unbounded_send(key).expect("send the key");
+                while !last.contains(wanted) {
+                    last = frames.next().await.expect("a frame").to_string();
+                }
+            }
+            last
+        })
+    }
+
+    fn typed(text: &str, wanted: &'static str) -> Vec<(TerminalEvent, &'static str)> {
+        let count = text.chars().count();
+        text.chars()
+            .enumerate()
+            .map(|(index, ch)| {
+                (
+                    key(KeyCode::Char(ch)),
+                    if index + 1 == count { wanted } else { "" },
+                )
+            })
+            .collect()
+    }
+
+    /// CC `BashPermissionRequest.tsx:574`: the options are the shared
+    /// Select's, numbered (`hideIndexes` defaults to false; UI-025).
+    #[test]
+    fn bash_permission_options_are_numbered_like_the_shared_select() {
+        let text = render_bash(BashPermissionRequestProps {
+            request: Some(bash_request("cargo test --all", "Run the test suite")),
+            show_always_allow_options: true,
+            current_cwd: Some("/repo".to_string()),
+            suggestions: cargo_suggestions(),
+            ..BashPermissionRequestProps::default()
+        });
+        let rows = text.lines().map(str::trim_end).collect::<Vec<_>>();
+        assert!(rows.contains(&" ❯ 1. Yes"), "canvas=\n{text}");
+        assert!(
+            rows.contains(&"   2. Yes, and don't ask again for cargo commands in /repo"),
+            "canvas=\n{text}"
+        );
+        assert!(rows.contains(&"   3. No"), "canvas=\n{text}");
+    }
+
+    /// A digit picks its option; "No" without feedback counts as an escape
+    /// (CC `case 'no': handleReject(rejectFeedback.trim())`, `useShellPermissionFeedback.ts:87-98`).
+    #[test]
+    fn a_digit_picks_its_option() {
+        let last = drive_bash(vec![(key(KeyCode::Char('3')), "selected=")]);
+        assert!(
+            last.contains("selected=no accept=None reject=None prefix=None escapes=1"),
+            "frame=\n{last}"
+        );
+    }
+
+    /// Tab on "Yes" opens its feedback input (CC `handleInputModeToggle`);
+    /// Enter answers yes with what was typed.
+    #[test]
+    fn tab_amends_yes_with_feedback() {
+        let mut steps = vec![(key(KeyCode::Tab), "and tell Claude what to do next")];
+        steps.extend(typed("ok", "Yes, ok"));
+        steps.push((key(KeyCode::Enter), "selected="));
+        let last = drive_bash(steps);
+        assert!(
+            last.contains("selected=yes accept=Some(\"ok\") reject=None prefix=None escapes=0"),
+            "frame=\n{last}"
+        );
+    }
+
+    /// "No" with typed feedback carries it and is no escape.
+    #[test]
+    fn no_with_feedback_carries_it() {
+        let mut steps = vec![
+            (key(KeyCode::Down), "❯ 2."),
+            (key(KeyCode::Down), "❯ 3."),
+            (key(KeyCode::Tab), "and tell Claude what to do differently"),
+        ];
+        steps.extend(typed("use make", "No, use make"));
+        steps.push((key(KeyCode::Enter), "selected="));
+        let last = drive_bash(steps);
+        assert!(
+            last.contains(
+                "selected=no accept=None reject=Some(\"use make\") prefix=None escapes=0"
+            ),
+            "frame=\n{last}"
+        );
+    }
+
+    /// Esc is CC's `onCancel={() => handleReject()}`: no, without feedback,
+    /// and an escape.
+    #[test]
+    fn escape_rejects_without_feedback_and_counts() {
+        let last = drive_bash(vec![(key(KeyCode::Esc), "selected=")]);
+        assert!(
+            last.contains("selected=no accept=None reject=None prefix=None escapes=1"),
+            "frame=\n{last}"
+        );
+    }
+
+    /// Esc inside the open "No" input is the same `onCancel`: what was typed
+    /// is dropped.
+    #[test]
+    fn escape_in_the_no_input_drops_what_was_typed() {
+        let mut steps = vec![
+            (key(KeyCode::Down), "❯ 2."),
+            (key(KeyCode::Down), "❯ 3."),
+            (key(KeyCode::Tab), "and tell Claude what to do differently"),
+        ];
+        steps.extend(typed("use make", "No, use make"));
+        steps.push((key(KeyCode::Esc), "selected="));
+        let last = drive_bash(steps);
+        assert!(
+            last.contains("selected=no accept=None reject=None prefix=None escapes=1"),
+            "frame=\n{last}"
+        );
+    }
+
+    /// CC's Select registers the `select` overlay while it can cancel
+    /// (`use-select-input.ts:99-101`), which keeps the REPL's `chat:cancel`
+    /// off Esc during a turn. The dialog used to register none.
+    #[test]
+    fn the_dialog_registers_the_select_overlay() {
+        let last = drive_bash(vec![]);
+        assert!(last.contains("overlays=[select]"), "frame=\n{last}");
+    }
+
+    /// CC mounts the Select only outside the debug view (`:533-545`): there
+    /// no key reaches the options and the overlay is gone; closing it brings
+    /// both back.
+    #[test]
+    fn the_debug_view_takes_the_options_away() {
+        // The debug view here has no runtime decision to show; the overlay
+        // probe marks it.
+        let last = drive_bash(vec![
+            (ctrl_key(KeyCode::Char('d')), "overlays=[]"),
+            (key(KeyCode::Char('1')), ""),
+            (ctrl_key(KeyCode::Char('d')), "❯ 1. Yes"),
+        ]);
+        assert!(!last.contains("selected="), "frame=\n{last}");
+        assert!(last.contains("overlays=[select]"), "frame=\n{last}");
+    }
+
+    /// The dispatcher's simple-command layout: option 2 is the editable
+    /// prefix input (`bashToolUseOptions.tsx:107-118`). A digit submits it as
+    /// prefilled; an edit before Enter is what is saved.
+    #[test]
+    fn the_editable_prefix_option_submits_its_value() {
+        let last = drive_bash_with(
+            Some("cargo test:*"),
+            vec![(key(KeyCode::Char('2')), "selected=")],
+        );
+        assert!(
+            last.contains(
+                "selected=yes-prefix-edited accept=None reject=None prefix=Some(\"cargo test:*\")"
+            ),
+            "frame=\n{last}"
+        );
+
+        let mut steps = vec![(key(KeyCode::Down), "❯ 2.")];
+        steps.extend(typed("x", "cargo test:*x"));
+        steps.push((key(KeyCode::Enter), "selected="));
+        let last = drive_bash_with(Some("cargo test:*"), steps);
+        assert!(
+            last.contains(
+                "selected=yes-prefix-edited accept=None reject=None prefix=Some(\"cargo test:*x\")"
+            ),
+            "frame=\n{last}"
         );
     }
 

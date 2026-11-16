@@ -93,9 +93,8 @@ impl BashPermissionOption {
     }
 
     /// Maps to: CC options fed to `<Select>` (BashPermissionRequest.tsx:575)
-    /// — Input-kind options carry the CC `type: 'input'` display config.
-    /// Adapter for the host's migration onto the shared Select; the host
-    /// currently still self-renders via ListItem + TextInput.
+    /// — Input-kind options carry the CC `type: 'input'` display config,
+    /// starting from their `initialValue`.
     pub fn to_select_option(&self) -> SelectOptionData {
         let input = match &self.kind {
             BashPermissionOptionKind::Select => None,

@@ -9,8 +9,8 @@
 pub mod powershell_tool_use_options;
 
 use self::powershell_tool_use_options::{
-    PowerShellPermissionOption, PowerShellPermissionOptionKind, PowerShellToolUseOptionValue,
-    PowerShellToolUseOptionsInput, powershell_tool_use_options,
+    PowerShellPermissionOption, PowerShellToolUseOptionValue, PowerShellToolUseOptionsInput,
+    powershell_tool_use_options,
 };
 use super::permission_decision_debug_info::PermissionDecisionDebugInfo;
 use super::permission_dialog::PermissionDialog;
@@ -20,11 +20,14 @@ use super::permission_explanation::{
 };
 use super::permission_rule_explanation::{PermissionRuleExplanation, PermissionRuleToolType};
 use super::use_shell_permission_feedback::{
-    ShellPermissionFeedbackState, handle_shell_focus, handle_shell_input_mode_toggle,
+    ShellPermissionFeedbackState, count_shell_permission_escape, handle_shell_focus,
+    handle_shell_input_mode_toggle, handle_shell_reject,
 };
 use super::worker_badge::WorkerBadgeProps;
-use crate::components::design_system::list_item::ListItem;
-use crate::components::text_input::TextInput;
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectLayout, UseSelectInputOptions, UseSelectStateProps,
+    use_select_input, use_select_state,
+};
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
 use crate::types::message::Message;
@@ -32,6 +35,7 @@ use crate::types::permissions::{
     PermissionBehavior, PermissionPromptChoice, PermissionPromptResponse,
     PermissionRequest as PermissionRequestData, PermissionUpdate, PermissionUpdateDestination,
 };
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use std::sync::Arc;
@@ -138,9 +142,10 @@ pub fn powershell_tool_use_option_to_prompt_choice(
     }
 }
 
+/// CC `feedback.trim()`, JavaScript's whitespace set.
 fn trimmed_option(value: Option<&str>) -> Option<String> {
     value
-        .map(str::trim)
+        .map(JsTrim::js_trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
@@ -280,15 +285,14 @@ pub fn PowerShellPermissionRequest<'a>(
     props.explainer_load_state = explanation.load_state();
     let command = powershell_command_from_request(&request);
     let input_description = powershell_description_from_request(&request);
-    let feedback_state = hooks.use_state(ShellPermissionFeedbackState::default);
+    let app_store = hooks
+        .try_use_context::<crate::state::store::AppStore>()
+        .map(|store| store.clone());
+    let mut feedback_state = hooks.use_state(ShellPermissionFeedbackState::default);
     let accept_feedback = hooks.use_state(String::new);
-    let accept_feedback_cursor = hooks.use_state(|| 0usize);
     let reject_feedback = hooks.use_state(String::new);
-    let reject_feedback_cursor = hooks.use_state(|| 0usize);
     let editable_prefix_value =
         hooks.use_state(|| props.editable_prefix.clone().unwrap_or_default());
-    let editable_prefix_cursor =
-        hooks.use_state(|| props.editable_prefix.as_ref().map(|s| s.len()).unwrap_or(0));
 
     let feedback_snapshot = feedback_state.read().clone();
     let yes_input_mode = props.yes_input_mode || feedback_snapshot.yes_input_mode;
@@ -303,132 +307,99 @@ pub fn PowerShellPermissionRequest<'a>(
         no_input_mode,
         editable_prefix_for_options,
     );
-    let option_count = options.len().max(1);
-    let mut focused_index = hooks.use_state(|| 0usize);
-    let mut pending_select = hooks.use_state(|| Option::<PowerShellToolUseOptionValue>::None);
-
-    for (action, direction) in [("select:previous", -1isize), ("select:next", 1isize)] {
-        let active_options = options.clone();
-        let handler_options = options.clone();
-        let mut feedback_state_for_handler = feedback_state;
-        crate::keybindings::use_keybinding::use_keybinding(
-            &mut hooks,
-            runtime.clone(),
-            action,
-            ContextName::Select,
-            move || {
-                active_options
-                    .get(
-                        focused_index
-                            .get()
-                            .min(active_options.len().saturating_sub(1)),
-                    )
-                    .is_some_and(|option| {
-                        !matches!(option.kind, PowerShellPermissionOptionKind::Input { .. })
-                    })
-            },
-            move || {
-                let len = handler_options.len();
-                if len == 0 {
-                    return true;
-                }
-                let current = focused_index.get().min(len - 1);
-                let next = if direction < 0 {
-                    if current == 0 { len - 1 } else { current - 1 }
-                } else {
-                    (current + 1) % len
-                };
-                if let Some(option) = handler_options.get(next) {
-                    let mut state = feedback_state_for_handler.read().clone();
-                    sync_feedback_text(
-                        &mut state,
-                        &accept_feedback.read(),
-                        &reject_feedback.read(),
-                    );
-                    handle_shell_focus(&mut state, option.value.as_str());
-                    feedback_state_for_handler.set(state);
-                }
-                focused_index.set(next);
-                true
-            },
-        );
+    // CC `PowerShellPermissionRequest.tsx:286-293` `<Select options
+    // inlineDescriptions onChange={onSelect} onCancel={() => handleReject()}
+    // onFocus={handleFocus} onInputModeToggle={handleInputModeToggle}>`: the
+    // shared Select owns the keys and registers the `select` overlay.
+    // An input option starts from its `initialValue` (CC `select.tsx:231-239`);
+    // what the user types comes back through `on_input_change`.
+    let select_options = options
+        .iter()
+        .map(PowerShellPermissionOption::to_select_option)
+        .collect::<Vec<_>>();
+    // CC mounts the Select only outside the debug view (`:261-273`): there its
+    // keys and its `select` overlay are gone, and Esc is the REPL's.
+    let debug_shown = show_permission_debug.get();
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: select_options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            is_disabled: debug_shown,
+            has_on_cancel: !debug_shown,
+            has_on_input_mode_toggle: true,
+            option_metas: select_options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    is_input: option.input.is_some(),
+                    input_has_value: option
+                        .input
+                        .as_ref()
+                        .is_some_and(|input| !input.value.js_trim().is_empty()),
+                    // `powershellToolUseOptions.tsx`: every input option sets
+                    // `allowEmptySubmitToCancel: true`.
+                    allow_empty_submit_to_cancel: option.input.is_some(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    // The input option's Enter and Esc, relayed to this render.
+    let mut input_submitted = hooks.use_state(|| None::<String>);
+    let mut input_cancelled = hooks.use_state(|| false);
+    // Closing the debug view mounts CC's Select afresh: focus on the first
+    // option, whose `onFocus` then runs.
+    let mut debug_was_shown = hooks.use_ref(|| false);
+    if debug_was_shown.get()
+        && !debug_shown
+        && let Some(first) = select_options.first()
+    {
+        state.navigation.focus_option(&first.value);
     }
-    crate::keybindings::use_keybinding::use_keybinding(
-        &mut hooks,
-        runtime.clone(),
-        "select:accept",
-        ContextName::Select,
-        {
-            let options = options.clone();
-            move || {
-                options
-                    .get(focused_index.get().min(options.len().saturating_sub(1)))
-                    .is_some_and(|option| {
-                        !matches!(option.kind, PowerShellPermissionOptionKind::Input { .. })
-                    })
-            }
-        },
-        {
-            let options = options.clone();
-            move || {
-                if let Some(option) =
-                    options.get(focused_index.get().min(options.len().saturating_sub(1)))
-                {
-                    pending_select.set(Some(option.value));
-                }
-                true
-            }
-        },
-    );
-    crate::keybindings::use_keybinding::use_keybinding(
-        &mut hooks,
-        runtime,
-        "select:cancel",
-        ContextName::Select,
-        || true,
-        move || {
-            pending_select.set(Some(PowerShellToolUseOptionValue::No));
-            true
-        },
-    );
+    debug_was_shown.set(debug_shown);
 
-    hooks.use_propagated_terminal_events({
-        let mut feedback_state = feedback_state;
-        let accept_feedback = accept_feedback;
-        let reject_feedback = reject_feedback;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event.event() else {
-                return;
-            };
-            if *kind == KeyEventKind::Release {
-                return;
-            }
-            let current = focused_index.get().min(options.len().saturating_sub(1));
-            match code {
-                KeyCode::Tab => {
-                    if let Some(option) = options.get(current) {
-                        let mut state = feedback_state.read().clone();
-                        sync_feedback_text(
-                            &mut state,
-                            &accept_feedback.read(),
-                            &reject_feedback.read(),
-                        );
-                        handle_shell_input_mode_toggle(&mut state, option.value.as_str());
-                        feedback_state.set(state);
-                        event.stop_propagation();
-                    }
-                }
-                // No Ctrl+C here: CC's is PermissionRequest's app:interrupt,
-                // and Cometix binds Ctrl+C to app:exit (2.0.x semantics).
-                _ => {}
-            }
-        }
+    // CC `useShellPermissionFeedback.ts:118-132` `handleFocus`.
+    if let Some(value) = state.navigation.take_focus_change() {
+        let mut next = feedback_state.read().clone();
+        sync_feedback_text(&mut next, &accept_feedback.read(), &reject_feedback.read());
+        handle_shell_focus(&mut next, &value);
+        feedback_state.set(next);
+    }
+    // CC `handleInputModeToggle`.
+    if let Some(value) = events.take_input_mode_toggle() {
+        let mut next = feedback_state.read().clone();
+        sync_feedback_text(&mut next, &accept_feedback.read(), &reject_feedback.read());
+        handle_shell_input_mode_toggle(&mut next, &value);
+        feedback_state.set(next);
+    }
+    let submitted = input_submitted.read().clone();
+    if submitted.is_some() {
+        input_submitted.set(None);
+    }
+    let accepted = events.take_accepted().or(submitted).and_then(|value| {
+        options
+            .iter()
+            .find(|option| option.value.as_str() == value)
+            .map(|option| option.value)
     });
-
-    let selected = { pending_select.read().clone() };
-    if let Some(value) = selected {
-        pending_select.set(None);
+    let cancelled = events.take_cancelled() || input_cancelled.get();
+    if input_cancelled.get() {
+        input_cancelled.set(false);
+    }
+    if let Some(value) = accepted {
         let mut selection = PowerShellPermissionSelection::new(value);
         selection.accept_feedback = trimmed_option(Some(&accept_feedback.read()));
         selection.reject_feedback = trimmed_option(Some(&reject_feedback.read()));
@@ -436,10 +407,32 @@ pub fn PowerShellPermissionRequest<'a>(
             .editable_prefix
             .as_ref()
             .map(|_| editable_prefix_value.read().clone());
+        // CC `case 'no': handleReject(rejectFeedback.trim())` — without
+        // feedback it counts as an escape (`useShellPermissionFeedback.ts:87-98`).
+        if value == PowerShellToolUseOptionValue::No
+            && handle_shell_reject(
+                selection.reject_feedback.as_deref(),
+                props.explainer_visible,
+            )
+            .escape_without_feedback
+            && let Some(store) = app_store.as_ref()
+        {
+            count_shell_permission_escape(store);
+        }
         (props.on_select)(selection);
+    } else if cancelled {
+        // CC `onCancel={() => handleReject()}`: no, without feedback whatever
+        // was typed, and an escape.
+        if let Some(store) = app_store.as_ref() {
+            count_shell_permission_escape(store);
+        }
+        (props.on_select)(PowerShellPermissionSelection::new(
+            PowerShellToolUseOptionValue::No,
+        ));
     }
 
-    let focused = focused_index.get().min(option_count - 1);
+    let navigation = state.navigation.snapshot();
+    let focused = navigation.focused_index().unwrap_or(0);
     let command_display =
         crate::tools::powershell_tool::ui::render_tool_use_message(Some(&command), true)
             .unwrap_or_else(|| command.clone());
@@ -532,81 +525,33 @@ pub fn PowerShellPermissionRequest<'a>(
                         Text(content: warning.clone(), color: theme.warning, wrap: TextWrap::Wrap)
                     }
                 }))
-                Text(content: "Do you want to proceed?".to_string(), wrap: TextWrap::NoWrap)
-                View(flex_direction: FlexDirection::Column) {
-                    #(options.iter().enumerate().map(|(idx, option)| {
-                        let is_focused = idx == focused;
-                        let option_color = if is_focused { Some(theme.suggestion) } else { None };
-                        match &option.kind {
-                            PowerShellPermissionOptionKind::Select => element! {
-                                ListItem(
-                                    is_focused: is_focused,
-                                    styled: Some(false),
-                                ) {
-                                    Text(content: option.label.clone(), color: option_color, wrap: TextWrap::NoWrap)
-                                }
-                            }.into_any(),
-                            PowerShellPermissionOptionKind::Input {
-                                placeholder,
-                                initial_value: _,
-                                show_label_with_value: _,
-                                label_value_separator,
-                            } => {
-                                let (value_state, cursor_state) = match option.value {
-                                    PowerShellToolUseOptionValue::Yes => (accept_feedback, accept_feedback_cursor),
-                                    PowerShellToolUseOptionValue::No => (reject_feedback, reject_feedback_cursor),
-                                    _ => (editable_prefix_value, editable_prefix_cursor),
-                                };
-                                let value_for_static = value_state.read().clone();
-                                let separator = label_value_separator
-                                    .clone()
-                                    .unwrap_or_else(|| ", ".to_string());
-                                let option_value = option.value;
-                                let mut pending_select_for_submit = pending_select;
-                                let mut pending_select_for_exit = pending_select;
-                                element! {
-                                    ListItem(
-                                        is_focused: is_focused,
-                                        styled: Some(false),
-                                        declare_cursor: Some(false),
-                                    ) {
-                                        View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
-                                            Text(content: option.label.clone(), color: option_color, wrap: TextWrap::NoWrap)
-                                            #(if is_focused {
-                                                Some(element! {
-                                                    View(flex_direction: FlexDirection::Row) {
-                                                        Text(content: separator.clone(), color: option_color, wrap: TextWrap::NoWrap)
-                                                        TextInput(
-                                                            value: Some(value_state),
-                                                            cursor_offset: Some(cursor_state),
-                                                            focus: true,
-                                                            multiline: true,
-                                                            columns: 80usize,
-                                                            show_cursor: true,
-                                                            placeholder: Some(placeholder.clone()),
-                                                            on_submit: move |_| {
-                                                                pending_select_for_submit.set(Some(option_value));
-                                                            },
-                                                            on_exit: move |_| {
-                                                                pending_select_for_exit.set(Some(PowerShellToolUseOptionValue::No));
-                                                            },
-                                                        )
-                                                    }
-                                                }.into_any())
-                                            } else if !value_for_static.is_empty() {
-                                                Some(element! {
-                                                    Text(content: format!("{}{}", separator, value_for_static), color: option_color, wrap: TextWrap::NoWrap)
-                                                }.into_any())
-                                            } else {
-                                                None
-                                            })
-                                        }
-                                    }
-                                }.into_any()
-                            }
+                Text(content: "Do you want to proceed?".to_string(), wrap: TextWrap::Wrap)
+                Select(
+                    options: select_options,
+                    inline_descriptions: true,
+                    focused_index: focused,
+                    visible_from_index: navigation.visible_from_index,
+                    visible_option_count: navigation.visible_option_count,
+                    selected_value: state.committed_value(),
+                    layout: SelectLayout::Compact,
+                    on_input_change: Handler::from(move |(key, text): (String, String)| {
+                        let (mut accept_feedback, mut reject_feedback, mut editable_prefix_value) =
+                            (accept_feedback, reject_feedback, editable_prefix_value);
+                        match key.as_str() {
+                            "yes" => accept_feedback.set(text),
+                            "no" => reject_feedback.set(text),
+                            _ => editable_prefix_value.set(text),
                         }
-                    }).collect::<Vec<_>>())
-                }
+                    }),
+                    on_input_submit: Handler::from(move |(key, _text): (String, String)| {
+                        let mut input_submitted = input_submitted;
+                        input_submitted.set(Some(key));
+                    }),
+                    on_cancel: Handler::from(move |()| {
+                        let mut input_cancelled = input_cancelled;
+                        input_cancelled.set(true);
+                    }),
+                )
             }
             View(justify_content: JustifyContent::SPACE_BETWEEN, margin_top: 1u32) {
                 Text(
@@ -681,6 +626,110 @@ mod tests {
         }
         .render(Some(120))
         .to_string()
+    }
+
+    /// Shows what `on_select` received, and the store's escape count, so a
+    /// test can wait for the frame that carries them.
+    #[component]
+    fn PowerShellSelectHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let store = hooks.use_const(|| {
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            )
+        });
+        let runtime = hooks.use_const(
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
+        );
+        let mut result = hooks.use_state(|| None::<PowerShellPermissionSelection>);
+        let shown = result.read().as_ref().map(|selection| {
+            format!(
+                "selected={} accept={:?} reject={:?} escapes={}",
+                selection.value.as_str(),
+                selection.accept_feedback,
+                selection.reject_feedback,
+                store.get().attribution.escape_count,
+            )
+        });
+        element! {
+            ContextProvider(value: Context::owned(store.clone())) {
+                ContextProvider(value: Context::owned(runtime.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        View(flex_direction: FlexDirection::Column) {
+                            PowerShellPermissionRequest(
+                                request: Some(powershell_request("Get-Process", "List processes")),
+                                on_select: move |selection| result.set(Some(selection)),
+                            )
+                            #(shown.map(|text| element! { Text(content: text) }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends each key once the previous step's frame has shown what it
+    /// waits for, and returns the last frame. Every step is a visible change.
+    fn drive_powershell(steps: Vec<(TerminalEvent, &'static str)>) -> String {
+        let (keys, events) = futures::channel::mpsc::unbounded();
+        futures::executor::block_on(async move {
+            let mut app = element!(PowerShellSelectHarness);
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+            let mut last = String::new();
+            while !last.contains("Do you want to proceed?") {
+                last = frames.next().await.expect("a frame").to_string();
+            }
+            for (key, wanted) in steps {
+                keys.unbounded_send(key).expect("send the key");
+                while !last.contains(wanted) {
+                    last = frames.next().await.expect("a frame").to_string();
+                }
+            }
+            last
+        })
+    }
+
+    /// CC `PowerShellPermissionRequest.tsx:286`: the shared Select's numbered
+    /// options (UI-025).
+    #[test]
+    fn powershell_permission_options_are_numbered_like_the_shared_select() {
+        let text = render_powershell(PowerShellPermissionRequestProps {
+            request: Some(powershell_request("Get-Process", "List processes")),
+            ..PowerShellPermissionRequestProps::default()
+        });
+        let rows = text.lines().map(str::trim_end).collect::<Vec<_>>();
+        assert!(rows.contains(&" ❯ 1. Yes"), "canvas=\n{text}");
+        assert!(rows.contains(&"   2. No"), "canvas=\n{text}");
+    }
+
+    /// A digit picks its option; "No" without feedback is an escape. Tab
+    /// amends "Yes"; Esc rejects without feedback and counts.
+    #[test]
+    fn powershell_permission_keys_follow_the_shared_select() {
+        let last = drive_powershell(vec![(key(KeyCode::Char('2')), "selected=")]);
+        assert!(
+            last.contains("selected=no accept=None reject=None escapes=1"),
+            "frame=\n{last}"
+        );
+
+        let last = drive_powershell(vec![
+            (key(KeyCode::Tab), "and tell Claude what to do next"),
+            (key(KeyCode::Char('o')), ""),
+            (key(KeyCode::Char('k')), "Yes, ok"),
+            (key(KeyCode::Enter), "selected="),
+        ]);
+        assert!(
+            last.contains("selected=yes accept=Some(\"ok\") reject=None escapes=0"),
+            "frame=\n{last}"
+        );
+
+        let last = drive_powershell(vec![(key(KeyCode::Esc), "selected=")]);
+        assert!(
+            last.contains("selected=no accept=None reject=None escapes=1"),
+            "frame=\n{last}"
+        );
     }
 
     #[test]

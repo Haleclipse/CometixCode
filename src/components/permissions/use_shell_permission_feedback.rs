@@ -5,6 +5,8 @@
 //! the official yes/no feedback-mode, focus, and reject semantics reusable for
 //! Bash and PowerShell without emitting analytics.
 
+use crate::utils::string_utils::JsTrim;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellPermissionFeedbackState {
     pub yes_input_mode: bool,
@@ -93,11 +95,11 @@ pub fn handle_shell_focus(
         ..ShellFocusOutcome::default()
     };
 
-    if value != "yes" && state.yes_input_mode && state.accept_feedback.trim().is_empty() {
+    if value != "yes" && state.yes_input_mode && state.accept_feedback.js_trim().is_empty() {
         state.yes_input_mode = false;
         outcome.collapsed_yes_input = true;
     }
-    if value != "no" && state.no_input_mode && state.reject_feedback.trim().is_empty() {
+    if value != "no" && state.no_input_mode && state.reject_feedback.js_trim().is_empty() {
         state.no_input_mode = false;
         outcome.collapsed_no_input = true;
     }
@@ -107,13 +109,31 @@ pub fn handle_shell_focus(
 
 /// Maps to: CC `useShellPermissionFeedback.ts#handleReject`.
 pub fn handle_shell_reject(feedback: Option<&str>, explainer_visible: bool) -> ShellRejectOutcome {
-    let trimmed = feedback.map(str::trim).filter(|value| !value.is_empty());
+    let trimmed = feedback
+        .map(JsTrim::js_trim)
+        .filter(|value| !value.is_empty());
     ShellRejectOutcome {
         feedback: trimmed.map(str::to_string),
         has_feedback: trimmed.is_some(),
         escape_without_feedback: trimmed.is_none(),
         explainer_visible,
     }
+}
+
+/// Maps to: CC `useShellPermissionFeedback.ts:92-98` — the `escapeCount`
+/// half of `handleReject`, for an outcome with
+/// [`ShellRejectOutcome::escape_without_feedback`].
+pub fn count_shell_permission_escape(store: &crate::state::store::AppStore) {
+    store.set_state(|prev| {
+        let mut attribution = (*prev.attribution).clone();
+        attribution.escape_count += 1;
+        let mut next = (**prev).clone();
+        next.attribution = std::sync::Arc::new(attribution);
+        crate::state::store::UpdateDecision::Replace {
+            next: std::sync::Arc::new(next),
+            result: (),
+        }
+    });
 }
 
 #[cfg(test)]
