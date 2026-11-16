@@ -931,6 +931,7 @@ async fn maybe_compact_teammate_history(
     teammate_replacement_state: &mut Option<
         crate::utils::tool_result_storage::SharedContentReplacementState,
     >,
+    store: &crate::state::store::AppStore,
 ) -> anyhow::Result<()> {
     let token_count = crate::utils::tokens::token_count_with_estimation(all_messages);
     let model = teammate_compaction_model(tool_use_context);
@@ -947,8 +948,9 @@ async fn maybe_compact_teammate_history(
     );
 
     // Maps to CC's isolated ToolUseContext copy (`inProcessRunner.ts:1084-1089`):
-    // the teammate's context shares the leader's read cache (the spawn site
-    // copies the leader's context, `spawnMultiAgent.ts:927-931`), so the copy
+    // the teammate's context shares the spawning context's read cache (the
+    // spawn site copies that context, `spawnMultiAgent.ts:927-931`; the
+    // leader's when the main thread spawns), so the copy
     // gets a clone of it — compaction clears and refills the cache it is
     // handed — and none of the UI callbacks: CC unsets `onCompactProgress` and
     // `setStreamMode`; the port's tool progress sink goes too.
@@ -970,7 +972,7 @@ async fn maybe_compact_teammate_history(
     // `compact_conversation` cleared and refilled the copy's cache only; the
     // shared one is left as it was, as in CC. The nested memory paths are not
     // copied (`inProcessRunner.ts:1084-1089` spreads the context): they are the
-    // spawning context's Set, the leader's (`spawnMultiAgent.ts:927-931`), and
+    // spawning context's Set (`spawnMultiAgent.ts:927-931`), and
     // compaction cleared it (`compact.ts:522`).
     let context_messages =
         crate::services::compact::compact::build_post_compact_messages(&compacted);
@@ -995,7 +997,7 @@ async fn maybe_compact_teammate_history(
     let mut task_messages = context_messages;
     task_messages.push(current_user_message.clone());
     // CC `:1120-1124` — through the runner's `setAppState` (`:902`).
-    replace_teammate_messages(task_id, task_messages, &tool_use_context.app_store.store);
+    replace_teammate_messages(task_id, task_messages, store);
     Ok(())
 }
 
@@ -1019,9 +1021,10 @@ async fn maybe_compact_teammate_history(
 /// `createFileStateCacheWithSizeLimit(...)` over
 /// `cloneFileStateCache(toolUseContext.readFileState)`. So the arm flip between
 /// turn 1 and turn 2+ is CC's, not an accident of this port: turn 1 gets a fresh
-/// Read ledger, turn 2+ inherits a clone of the LEADER's (the runner's context
-/// is the leader's, and CC re-clones it every turn rather than carrying the
-/// teammate's own ledger forward).
+/// Read ledger, turn 2+ inherits a clone of the SPAWNER's (the runner's context
+/// is the spawning context — the leader's when the main thread spawns — and CC
+/// re-clones it every turn rather than carrying the teammate's own ledger
+/// forward).
 ///
 /// The snapshot is a copy (`[...contextMessages]`), not the live array, because
 /// the accumulator keeps growing during the turn (`:1222`) while `runAgent`
@@ -1255,25 +1258,45 @@ fn finish_teammate_turn(
         );
     }
 
+    // Maps to: CC `:1311-1315` — whether the task is idle already, read
+    // before the transition (`toolUseContext.getAppState()`; see the
+    // runner's `store` for why that read goes through it).
+    let was_already_idle = store
+        .get()
+        .tasks
+        .get(task_id)
+        .and_then(|task| crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task))
+        .is_some_and(|task| task.is_idle);
+
     // Maps to: CC `:1317-1326` — idle, NOT completed, and fire the waiters.
     mark_teammate_idle(task_id, store);
-    let peer_summary = crate::utils::teammate_mailbox::get_last_peer_dm_summary(all_messages);
-    send_idle_notification(
-        &identity.agent_name,
-        identity.color.as_deref(),
-        &identity.team_name,
-        // Maps to: CC `:1339` `idleReason: workWasAborted ? 'interrupted' :
-        // 'available'`. The `summary` beside it is outside that ternary and is
-        // sent on both branches.
-        Some(if work_was_aborted {
-            "interrupted"
-        } else {
-            "available"
-        }),
-        peer_summary.as_deref(),
-        None,
-        None,
-    );
+
+    // Maps to: CC `:1332-1347` — the leader hears only the transition to
+    // idle, not a teammate that was idle already.
+    if was_already_idle {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[inProcessRunner] Skipping duplicate idle notification for {}",
+            identity.agent_name
+        ));
+    } else {
+        let peer_summary = crate::utils::teammate_mailbox::get_last_peer_dm_summary(all_messages);
+        send_idle_notification(
+            &identity.agent_name,
+            identity.color.as_deref(),
+            &identity.team_name,
+            // Maps to: CC `:1339` `idleReason: workWasAborted ? 'interrupted' :
+            // 'available'`. The `summary` beside it is outside that ternary and
+            // is sent on both branches.
+            Some(if work_was_aborted {
+                "interrupted"
+            } else {
+                "available"
+            }),
+            peer_summary.as_deref(),
+            None,
+            None,
+        );
+    }
     Ok(TeammateTurnVerdict::Idle)
 }
 
@@ -1298,9 +1321,15 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         invoking_request_id,
     } = config;
     // CC `:902` `const { setAppState } = toolUseContext` — the spawning
-    // context's (`spawnMultiAgent.ts:931` passes `{ ...context }`), which is
-    // the leader's.
-    let store = tool_use_context.app_store.store.clone();
+    // context's (`spawnMultiAgent.ts:931` passes `{ ...context }`): the
+    // leader's, or an async subagent's no-op. Two of the runner's reads of
+    // its own task (`getAppState().tasks[taskId]`, `:706`, `:1312`) go
+    // through this store too; behind the fence the task is in neither it nor
+    // the root CC reads, since the spawn's registration was a no-op as well.
+    // The third, the permission mode (`:1145`), reads the root through
+    // `get_app_state()` ([`teammate_iteration_agent_definition`]) and finds
+    // no task there either.
+    let store = tool_use_context.app_store.store_for_set_app_state();
 
     // Maps to CC `inProcessRunner.ts:908-921`: ONE AgentContext object for the
     // teammate's whole life. Every iteration enters this same object
@@ -1368,6 +1397,7 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
             &user_message,
             &mut tool_use_context,
             &mut teammate_replacement_state,
+            &store,
         )
         .await
         {
@@ -1472,9 +1502,9 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
         // (`allowPermissionPrompts ?? true` — the option is not threaded
         // through the Rust spawn path yet, so the `?? true` default applies),
         // preserve tool use results for their viewable transcripts, and
-        // receive the LEADER's tool pool
-        // (`availableTools: toolUseContext.options.tools`), not a recomputed
-        // worker pool.
+        // receive the SPAWNER's tool pool (the leader's when the main thread
+        // spawns; `availableTools: toolUseContext.options.tools`), not a
+        // recomputed worker pool.
         let result = crate::utils::teammate_context::run_with_teammate_context(
             teammate_context.clone(),
             crate::utils::agent_context::run_with_agent_context(agent_context.clone(), || {
@@ -1870,7 +1900,8 @@ mod tests {
             .with_state(|state| state.seen_ids.insert("toolu_old".to_string()));
         let mut context = ToolUseContext::default()
             .with_main_loop_model(crate::utils::model::model::get_main_loop_model());
-        let task_id = register_task_in("compact", &context.app_store.store);
+        let store = context.app_store.store.clone();
+        let task_id = register_task_in("compact", &store);
         context.abort_controller.abort();
         let original_messages = all_messages.clone();
 
@@ -1881,6 +1912,7 @@ mod tests {
             &current_user_message,
             &mut context,
             &mut replacement_state,
+            &store,
         )
         .await
         .expect_err("aborted compaction must not synthesize a local summary");
@@ -1924,7 +1956,8 @@ mod tests {
         let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let mut context = ToolUseContext::default()
             .with_main_loop_model(crate::utils::model::model::get_main_loop_model());
-        let task_id = register_task_in("compact-progress", &context.app_store.store);
+        let store = context.app_store.store.clone();
+        let task_id = register_task_in("compact-progress", &store);
         let progress = reported.clone();
         context.on_compact_progress = crate::tool::CompactProgressCallback::new(move |event| {
             progress.lock().unwrap().push(format!("{event:?}"));
@@ -1943,6 +1976,7 @@ mod tests {
             &current_user_message,
             &mut context,
             &mut replacement_state,
+            &store,
         )
         .await
         .expect_err("the aborted compaction fails");
@@ -2101,6 +2135,7 @@ mod tests {
                 &current_user_message,
                 &mut teammate,
                 &mut replacement_state,
+                &leader.app_store.store,
             ),
         )
         .await
@@ -2869,6 +2904,43 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(
             !crate::hooks::use_swarm_permission_poller::has_permission_callback(&pending[0].id)
+        );
+    }
+
+    /// CC `:1311-1347`: a turn that ends while the task is idle already does
+    /// not tell the leader a second time.
+    #[test]
+    fn a_turn_ending_an_already_idle_teammate_sends_no_second_idle_notification() {
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+
+        let store = test_store();
+        let identity = identity("reviewer");
+        let task_id = register_task_in("reviewer", &store);
+        let (lifecycle, current_work, result) = escaped_turn(&task_id, Vec::new(), &store);
+        mark_teammate_idle(&task_id, &store);
+
+        let mut all_messages = vec![teammate_user_message("review this".to_string())];
+        finish_teammate_turn(
+            &identity,
+            &task_id,
+            &lifecycle,
+            &current_work,
+            result,
+            &mut all_messages,
+            &store,
+        )
+        .expect("a turn-only abort is CC's `break`");
+
+        assert!(task_in(&task_id, &store).is_some_and(|task| task.is_idle));
+        assert!(
+            crate::utils::teammate_mailbox::read_mailbox(
+                crate::utils::swarm::constants::TEAM_LEAD_NAME,
+                Some("alpha"),
+            )
+            .is_empty()
         );
     }
 

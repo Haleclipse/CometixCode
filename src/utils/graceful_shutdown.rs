@@ -286,6 +286,31 @@ pub fn exit_after_render_loop() -> ! {
 
 static SHUTDOWN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+/// Shutdowns recorded instead of run, for a test that reaches a
+/// `graceful_shutdown` call and must not end its own process.
+#[cfg(test)]
+static INTERCEPTED_SHUTDOWNS: std::sync::Mutex<Option<Vec<(i32, String)>>> =
+    std::sync::Mutex::new(None);
+
+/// Makes [`graceful_shutdown`] record `(exit_code, reason)` instead of
+/// shutting this test process down.
+#[cfg(test)]
+pub(crate) fn intercept_graceful_shutdown_for_test() {
+    *INTERCEPTED_SHUTDOWNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+}
+
+/// The shutdowns recorded since [`intercept_graceful_shutdown_for_test`].
+#[cfg(test)]
+pub(crate) fn intercepted_graceful_shutdowns_for_test() -> Vec<(i32, String)> {
+    INTERCEPTED_SHUTDOWNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or_default()
+}
+
 /// Maps to: CC `isShuttingDown()` (`gracefulShutdown.ts:366-368`).
 pub fn is_shutting_down() -> bool {
     SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)
@@ -300,6 +325,15 @@ pub fn is_shutting_down() -> bool {
 /// `main.tsx:887-895`); [`exit_after_render_loop`] parks after calling it.
 /// Does nothing when a shutdown is already in progress.
 pub fn graceful_shutdown(exit_code: i32, reason: &str) {
+    #[cfg(test)]
+    if let Some(requests) = INTERCEPTED_SHUTDOWNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        requests.push((exit_code, reason.to_string()));
+        return;
+    }
     if SHUTDOWN_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         return;
     }

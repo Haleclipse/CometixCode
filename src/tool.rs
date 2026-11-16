@@ -185,6 +185,31 @@ impl AppStoreRef {
         &self.store
     }
 
+    /// The store CC's `setAppState` writes when the context hands it on as a
+    /// value to code that takes it as a parameter:
+    /// `spawnInProcessTeammate(config, context)` (`spawnMultiAgent.ts:899`),
+    /// `registerOutOfProcessTeammateTask(setAppState, …)` (`:475`, `:689`),
+    /// the runner's `const { setAppState } = toolUseContext`
+    /// (`inProcessRunner.ts:902`). Behind a closed [`Self::writable`] fence
+    /// that `setAppState` is CC's no-op (`createSubagentContext` without
+    /// `shareSetAppState`), so the writes go to a store of their own that
+    /// nothing reads: a task registered there never reaches AppState, and an
+    /// update to a task that is not in it changes nothing, as with the no-op.
+    ///
+    /// Read back from it only the task entries written through it. That
+    /// store holds the default state, not the root CC's `getAppState()`
+    /// reads; every other read goes through [`Self::get_app_state`].
+    pub fn store_for_set_app_state(&self) -> crate::state::store::AppStore {
+        if self.writable {
+            self.store.clone()
+        } else {
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            )
+        }
+    }
+
     /// Maps to: CC `ToolUseContext.getAppState()` — the handle-only body of
     /// [`ToolUseContext::get_app_state`]. A `getAppState` wrapper holds "the
     /// previous getAppState" (`SkillTool.ts:781` `const previousGetAppState =
@@ -3245,6 +3270,34 @@ mod tests {
         context.set_app_state_for_tasks(|state| {
             state.verbose = true;
         });
+        assert!(store.get().verbose);
+    }
+
+    /// A `setAppState` handed on as a value (`spawnMultiAgent.ts:899`,
+    /// `inProcessRunner.ts:902`) writes the root only inside the fence; an
+    /// async subagent's is CC's no-op.
+    #[test]
+    fn store_for_set_app_state_reaches_the_root_only_inside_the_writable_fence() {
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let parent = ToolUseContext::default().with_app_store(store.clone());
+        parent
+            .app_store
+            .store_for_set_app_state()
+            .replace_with(|state| state.verbose = true);
+        assert!(store.get().verbose);
+
+        let child = crate::utils::forked_agent::create_subagent_context(
+            &parent,
+            crate::utils::forked_agent::SubagentContextOverrides::default(),
+        );
+        assert!(!child.app_store.writable);
+        child
+            .app_store
+            .store_for_set_app_state()
+            .replace_with(|state| state.verbose = false);
         assert!(store.get().verbose);
     }
 

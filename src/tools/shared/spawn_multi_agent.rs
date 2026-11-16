@@ -515,9 +515,10 @@ pub async fn handle_spawn_in_process(
             plan_mode_required,
             model: Some(model.clone()),
         },
-        // CC `:899` passes the tool's `context`; its `setAppState`.
+        // CC `:899` passes the tool's `context`; its `setAppState`, a no-op
+        // when an async subagent spawns the teammate.
         crate::utils::swarm::spawn_in_process::SpawnContext {
-            store: context.app_store.store.clone(),
+            store: context.app_store.store_for_set_app_state(),
             tool_use_id: tool_use_id.map(ToOwned::to_owned),
         },
     )
@@ -1013,9 +1014,9 @@ pub async fn handle_spawn_pane(
         },
     );
 
-    // CC `:475-486`.
+    // CC `:475-486`, through the context's `setAppState`.
     register_out_of_process_teammate_task(RegisterOutOfProcessTeammateTask {
-        store: &context.app_store.store,
+        store: &context.app_store.store_for_set_app_state(),
         teammate_id: &teammate_id,
         sanitized_name: &sanitized_name,
         team_name: &team_name,
@@ -1197,9 +1198,9 @@ pub async fn handle_spawn_separate_window(
 
     // CC `:687-700` — separate-window spawns are always outside tmux (external
     // swarm session), so `insideTmux: false` / `backendType: 'tmux'` are
-    // hard-coded there too.
+    // hard-coded there too. Through the context's `setAppState`.
     register_out_of_process_teammate_task(RegisterOutOfProcessTeammateTask {
-        store: &context.app_store.store,
+        store: &context.app_store.store_for_set_app_state(),
         teammate_id: &teammate_id,
         sanitized_name: &sanitized_name,
         team_name: &team_name,
@@ -1851,6 +1852,74 @@ mod tests {
         assert_eq!(teammate.tmux_session_name.as_deref(), Some("in-process"));
         assert_eq!(teammate.tmux_pane_id.as_deref(), Some("in-process"));
         assert!(teammate.color.is_some());
+
+        crate::utils::swarm::backends::registry::reset_backend_detection();
+        crate::utils::swarm::backends::teammate_mode_snapshot::reset_teammate_mode_snapshot_for_test();
+    }
+
+    /// CC `:899` and `:942`: the task registration and the `teamContext`
+    /// write both go through the tool context's `setAppState`, which an async
+    /// subagent's context makes a no-op (`createSubagentContext` without
+    /// `shareSetAppState`). The teammate still joins the team file, a disk
+    /// write, but never reaches AppState.
+    ///
+    /// Not covered: the team record write also refreshes `TEAM_TOOL_STATE`,
+    /// this port's process-wide stand-in for `teamContext` read by the inbox
+    /// poller and SendMessage's colors, and that write is not fenced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_teammate_spawned_behind_the_writable_fence_never_reaches_app_state() {
+        let _backend_lock = crate::utils::swarm::backends::registry::TEST_BACKEND_REGISTRY_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::swarm::backends::registry::reset_backend_detection();
+        crate::utils::swarm::backends::teammate_mode_snapshot::reset_teammate_mode_snapshot_for_test();
+        crate::utils::swarm::backends::teammate_mode_snapshot::set_cli_teammate_mode_override(
+            crate::utils::swarm::backends::teammate_mode_snapshot::TeammateMode::InProcess,
+        );
+        let _team_state_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _guards = reset_team("alpha");
+
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let mut context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        context.app_store.writable = false;
+
+        let output = spawn_teammate(
+            SpawnTeammateConfig {
+                name: "reviewer".to_string(),
+                prompt: "review the change".to_string(),
+                team_name: Some("alpha".to_string()),
+                cwd: None,
+                use_splitpane: Some(true),
+                plan_mode_required: None,
+                model: None,
+                agent_type: None,
+                description: None,
+                invoking_request_id: None,
+            },
+            &context,
+            None,
+            Some("toolu_spawn"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output.teammate_id, "reviewer@alpha");
+        let record = crate::utils::swarm::team_helpers::read_team_file("alpha").unwrap();
+        assert!(
+            record
+                .members
+                .iter()
+                .any(|member| member.agent_id == "reviewer@alpha")
+        );
+        let state = store.get();
+        assert!(state.tasks.is_empty(), "{:?}", state.tasks.keys());
+        assert!(state.team_context.is_none());
 
         crate::utils::swarm::backends::registry::reset_backend_detection();
         crate::utils::swarm::backends::teammate_mode_snapshot::reset_teammate_mode_snapshot_for_test();

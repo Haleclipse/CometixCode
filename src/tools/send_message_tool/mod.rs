@@ -469,6 +469,13 @@ fn send_message_output_for_context(
                     error,
                 );
             }
+            let mut reply = if approved {
+                format!(
+                    "Shutdown approved. Sent confirmation to team-lead. Agent {sender} is now exiting."
+                )
+            } else {
+                format!("Shutdown rejected. Reason: \"{reason}\". Continuing to work.")
+            };
             if approved {
                 // CC `:353-355`, `:368-370` — both branches look the task up in
                 // `context.getAppState().tasks`.
@@ -481,19 +488,47 @@ fn send_message_output_for_context(
                         )
                     },
                 );
-                if let Some(abort) = task.and_then(|task| task.abort_controller.as_ref()) {
+                let abort = task.and_then(|task| task.abort_controller.as_ref());
+                if own_backend_type.as_deref() == Some("in-process") {
+                    // CC `:348-366`: an in-process teammate stops through its
+                    // task's controller, and never shuts the process down: the
+                    // leader lives in it too.
+                    crate::utils::debug::log_for_debugging(&format!(
+                        "[SendMessageTool] In-process teammate {sender} approving shutdown - signaling abort"
+                    ));
+                    if let Some(abort) = abort {
+                        abort.abort();
+                        crate::utils::debug::log_for_debugging(&format!(
+                            "[SendMessageTool] Aborted controller for in-process teammate {sender}"
+                        ));
+                    } else if agent_id.is_some() {
+                        crate::utils::debug::log_for_debugging(&format!(
+                            "[SendMessageTool] Warning: Could not find task/abortController for {sender}"
+                        ));
+                    }
+                } else if let Some(abort) = abort {
+                    // CC `:367-385`: not recorded as in-process, but its task
+                    // is in AppState after all.
+                    crate::utils::debug::log_for_debugging(&format!(
+                        "[SendMessageTool] Fallback: Found in-process task for {sender} via AppState, aborting"
+                    ));
                     abort.abort();
+                    reply = format!(
+                        "Shutdown approved (fallback path). Agent {sender} is now exiting."
+                    );
+                } else {
+                    // CC `:387-389` `setImmediate(() => gracefulShutdown(0,
+                    // 'other'))`: a teammate in a process of its own (a pane)
+                    // ends that process. The shutdown runs on its own thread,
+                    // so this call returns first; the reply's transcript row
+                    // then races the shutdown's session flush, as CC's
+                    // `useLogMessages` effect races its `setImmediate`.
+                    crate::utils::graceful_shutdown::graceful_shutdown(0, "other");
                 }
             }
             SendMessageOutput {
                 success: true,
-                message: if approved {
-                    format!(
-                        "Shutdown approved. Sent confirmation to team-lead. Agent {sender} is now exiting."
-                    )
-                } else {
-                    format!("Shutdown rejected. Reason: \"{reason}\". Continuing to work.")
-                },
+                message: reply,
                 recipients: Vec::new(),
                 request_id: (!request_id.is_empty()).then(|| request_id.to_string()),
                 target: None,
@@ -1607,8 +1642,16 @@ mod tests {
         crate::utils::teammate::clear_dynamic_team_context();
     }
 
-    #[test]
-    fn shutdown_response_from_pane_teammate_includes_pane_backend_for_leader_lifecycle() {
+    /// `reviewer@alpha`, recorded in the team file with `backend` (pane `%7`),
+    /// approves a shutdown with `context`; returns the reply and the leader's
+    /// inbox. Shutdowns are intercepted, not run.
+    fn approve_shutdown_as_reviewer(
+        backend: &str,
+        context: Option<&crate::tool::ToolUseContext>,
+    ) -> (
+        super::SendMessageOutput,
+        Vec<crate::utils::teammate_mailbox::TeammateMessage>,
+    ) {
         let _lock = SEND_MESSAGE_TEAM_MAILBOX_TEST_LOCK.lock().unwrap();
         let _team_state_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
             .lock()
@@ -1620,6 +1663,7 @@ mod tests {
             .lock()
             .unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
         let _guards = seed_team_for_send_message("alpha");
         let mut record =
             crate::utils::swarm::team_helpers::memory_first_team_record("alpha").unwrap();
@@ -1629,7 +1673,7 @@ mod tests {
             .find(|member| member.agent_id == "reviewer@alpha")
         {
             member.tmux_pane_id = "%7".to_string();
-            member.backend_type = Some("tmux".to_string());
+            member.backend_type = Some(backend.to_string());
         }
         crate::utils::swarm::team_helpers::write_team_record(record);
         crate::utils::teammate::clear_dynamic_team_context();
@@ -1644,13 +1688,110 @@ mod tests {
             },
         ));
 
-        let output = super::send_message_output(&serde_json::json!({
-            "to": "team-lead",
-            "message": {"type":"shutdown_response", "request_id":"shutdown-1", "approve": true}
-        }));
+        let output = super::send_message_output_for_context(
+            &serde_json::json!({
+                "to": "team-lead",
+                "message": {"type":"shutdown_response", "request_id":"shutdown-1", "approve": true}
+            }),
+            context,
+        );
+        let inbox = crate::utils::teammate_mailbox::read_mailbox("team-lead", Some("alpha"));
+        crate::utils::teammate::clear_dynamic_team_context();
+        (output, inbox)
+    }
+
+    /// A context whose AppState holds `reviewer@alpha`'s in-process task,
+    /// with the controller its shutdown aborts.
+    fn context_with_reviewer_task() -> (crate::tool::ToolUseContext, crate::tool::AbortController) {
+        let abort = crate::tool::AbortController::default();
+        let mut task =
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                "task-reviewer",
+                "reviewer",
+                "alpha",
+            );
+        task.abort_controller = Some(abort.clone());
+        let mut state = crate::state::app_state_store::AppState::default();
+        std::sync::Arc::make_mut(&mut state.tasks).insert(
+            "task-reviewer".to_string(),
+            std::sync::Arc::new(crate::tasks::types::TaskState::InProcessTeammate(task)),
+        );
+        let context = crate::tool::ToolUseContext::default()
+            .with_app_store(crate::state::store::AppStore::new(state, None));
+        (context, abort)
+    }
+
+    /// CC `SendMessageTool.ts:387-389`: a teammate in a pane of its own, with
+    /// no task in AppState, ends its own process — `gracefulShutdown(0,
+    /// 'other')` — after the standard reply.
+    #[test]
+    fn a_pane_teammate_approving_shutdown_without_a_task_shuts_its_process_down() {
+        let context = crate::tool::ToolUseContext::default();
+        let (output, _) = approve_shutdown_as_reviewer("tmux", Some(&context));
+        assert!(output.success);
+        assert_eq!(
+            output.message,
+            "Shutdown approved. Sent confirmation to team-lead. Agent reviewer is now exiting."
+        );
+        assert_eq!(
+            crate::utils::graceful_shutdown::intercepted_graceful_shutdowns_for_test(),
+            [(0, "other".to_string())]
+        );
+    }
+
+    /// CC `:367-385`: not recorded as in-process, but its task is in AppState:
+    /// abort it and say so, without shutting the process down.
+    #[test]
+    fn a_teammate_found_in_app_state_after_all_takes_the_fallback_path() {
+        let (context, abort) = context_with_reviewer_task();
+        let (output, _) = approve_shutdown_as_reviewer("tmux", Some(&context));
+        assert_eq!(
+            output.message,
+            "Shutdown approved (fallback path). Agent reviewer is now exiting."
+        );
+        assert!(abort.is_aborted());
+        assert!(
+            crate::utils::graceful_shutdown::intercepted_graceful_shutdowns_for_test().is_empty()
+        );
+    }
+
+    /// CC `:348-366`: an in-process teammate stops through its controller,
+    /// with the standard reply.
+    #[test]
+    fn an_in_process_teammate_approving_shutdown_aborts_its_task() {
+        let (context, abort) = context_with_reviewer_task();
+        let (output, _) = approve_shutdown_as_reviewer("in-process", Some(&context));
+        assert_eq!(
+            output.message,
+            "Shutdown approved. Sent confirmation to team-lead. Agent reviewer is now exiting."
+        );
+        assert!(abort.is_aborted());
+        assert!(
+            crate::utils::graceful_shutdown::intercepted_graceful_shutdowns_for_test().is_empty()
+        );
+    }
+
+    /// CC `:361-365`: an in-process teammate whose task is not in AppState —
+    /// one spawned behind an async subagent's no-op `setAppState` — only
+    /// logs. Shutting the process down would end the leader with it.
+    #[test]
+    fn an_in_process_teammate_without_a_task_never_shuts_the_process_down() {
+        let context = crate::tool::ToolUseContext::default();
+        let (output, _) = approve_shutdown_as_reviewer("in-process", Some(&context));
+        assert_eq!(
+            output.message,
+            "Shutdown approved. Sent confirmation to team-lead. Agent reviewer is now exiting."
+        );
+        assert!(
+            crate::utils::graceful_shutdown::intercepted_graceful_shutdowns_for_test().is_empty()
+        );
+    }
+
+    #[test]
+    fn shutdown_response_from_pane_teammate_includes_pane_backend_for_leader_lifecycle() {
+        let (output, inbox) = approve_shutdown_as_reviewer("tmux", None);
 
         assert!(output.success);
-        let inbox = crate::utils::teammate_mailbox::read_mailbox("team-lead", Some("alpha"));
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].from, "reviewer");
         let parsed = crate::utils::teammate_mailbox::is_shutdown_approved(&inbox[0].text).unwrap();
@@ -1666,8 +1807,6 @@ mod tests {
             parsed.get("backendType").and_then(|value| value.as_str()),
             Some("tmux")
         );
-
-        crate::utils::teammate::clear_dynamic_team_context();
     }
 
     #[test]
