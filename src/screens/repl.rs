@@ -4095,6 +4095,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         &mut hooks,
         mcp_manager_store.clone(),
     );
+    // Maps to: CC `REPL.tsx:1169` `useTasksV2WithCollapseEffect()`: the
+    // REPL holds the task list store's subscription for the whole session, so
+    // the spinner mounting and unmounting every turn never stops the store,
+    // and it folds the expanded task view away once the list hides. Its value
+    // feeds the standalone task list (`:6279-6287`), not mounted yet.
+    let _tasks_v2 = crate::hooks::use_tasks_v2::use_tasks_v2_with_collapse_effect(&mut hooks);
     // The mount-only promote of the startup queue (CC
     // `context/notifications.tsx:292-296`) is NOT here: at the source that
     // effect lives inside `useNotifications`, so it rides every mount of every

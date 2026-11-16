@@ -630,16 +630,12 @@ struct SpinnerTasksSnapshot {
     next_pending_subject: Option<String>,
 }
 
-fn non_empty_task_text(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn task_spinner_verb(task: &crate::utils::tasks::TaskRecord) -> Option<String> {
-    non_empty_task_text(task.active_form.as_deref())
-        .or_else(|| non_empty_task_text(Some(task.subject.as_str())))
+/// CC `Spinner.tsx:207-209` `currentTodo?.activeForm ?? currentTodo?.subject`:
+/// a nullish fallback — an empty active form is still the verb.
+fn task_spinner_verb(task: &crate::utils::tasks::TaskRecord) -> String {
+    task.active_form
+        .clone()
+        .unwrap_or_else(|| task.subject.clone())
 }
 
 fn find_next_pending_task<'a>(
@@ -677,16 +673,11 @@ fn spinner_tasks_snapshot_from_tasks(
         current_verb: tasks
             .iter()
             .find(|task| task.status != "pending" && task.status != "completed")
-            .and_then(task_spinner_verb),
-        next_pending_subject: find_next_pending_task(tasks)
-            .and_then(|task| non_empty_task_text(Some(task.subject.as_str()))),
+            .map(task_spinner_verb),
+        // CC `:427-429`: a next task shows by its object's presence, whatever
+        // its subject holds.
+        next_pending_subject: find_next_pending_task(tasks).map(|task| task.subject.clone()),
     }
-}
-
-fn spinner_tasks_snapshot_from_store() -> SpinnerTasksSnapshot {
-    let task_list_id = crate::utils::tasks::get_task_list_id();
-    let tasks = crate::utils::tasks::list_tasks(&task_list_id);
-    spinner_tasks_snapshot_from_tasks(&tasks)
 }
 
 /// Row-level spinner used while a turn is in flight.
@@ -757,6 +748,9 @@ pub fn SpinnerWithVerb(
     // below: like React, iocraft requires the same hook sequence on every
     // render, and a hook after a return panics once the branch flips.
     let (columns, _) = hooks.use_terminal_size();
+    // CC `Spinner.tsx:150`: the shared task list store, not a disk read per
+    // render.
+    let tasks_v2 = crate::hooks::use_tasks_v2::use_tasks_v2(&mut hooks);
     let is_in_selection_mode = view_selection_mode.is_selecting();
     let selected_index = is_in_selection_mode.then_some(selected_ip_agent_index);
     // CC `Spinner.tsx:231-236`.
@@ -789,7 +783,11 @@ pub fn SpinnerWithVerb(
             .map(|progress| progress.token_count as usize)
             .sum::<usize>()
     };
-    let task_snapshot = spinner_tasks_snapshot_from_store();
+    // CC `Spinner.tsx:198-201`.
+    let task_snapshot = tasks_v2
+        .as_deref()
+        .map(|tasks| spinner_tasks_snapshot_from_tasks(tasks))
+        .unwrap_or_default();
     let random_spinner_verb = spinner_verb.read().clone();
     let leader_verb = if !props.message.trim().is_empty() {
         props.message.clone()
@@ -2047,6 +2045,66 @@ mod tests {
                 )
             }
         }
+    }
+
+    /// CC `Spinner.tsx:150`, `:198-201`, `:415-433`: the spinner takes the
+    /// task list from the shared store rather than reading the directory
+    /// itself — the current task's active form as its verb, the next pending
+    /// task below. The tasks are created after it mounts: the store's update
+    /// signal, not a render, brings them in.
+    #[tokio::test]
+    async fn spinner_reads_the_task_list_from_the_shared_store() {
+        use futures::StreamExt;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-spinner-tasks-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config_guard = crate::utils::test_env::EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _list_guard =
+            crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_TASK_LIST_ID", "spinner");
+        let _tasks_guard =
+            crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_ENABLE_TASKS", "1");
+        let mut app = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(|| element! {
+                        SpinnerWithVerb(reduced_motion: true)
+                    }.into_any()),
+                )
+            }
+        };
+        let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
+        let first = frames.next().await.expect("the spinner ended").to_string();
+        assert!(!first.contains("Next:"), "canvas=\n{first}");
+        for (subject, active_form, status) in [
+            ("Implement core", Some("Implementing core"), "in_progress"),
+            ("Write docs", None, "pending"),
+        ] {
+            crate::utils::tasks::create_task(
+                "spinner",
+                crate::utils::tasks::NewTaskData {
+                    subject: subject.to_string(),
+                    description: String::new(),
+                    active_form: active_form.map(str::to_string),
+                    status: status.to_string(),
+                    owner: None,
+                    blocks: Vec::new(),
+                    blocked_by: Vec::new(),
+                    metadata: None,
+                },
+            )
+            .unwrap();
+        }
+        loop {
+            let text = frames.next().await.expect("the spinner ended").to_string();
+            if text.contains("Implementing core…") && text.contains("Next: Write docs") {
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The REPL's turn clock: the turn began 100s ago, 10s of it already

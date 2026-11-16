@@ -92,9 +92,9 @@ pub(crate) fn team_delete_output(
                 });
             }
         }
-        // CC `await cleanupTeamDirectories(teamName)` (:101) — a failure
-        // throws into the generic tool error path, no soft-failure data.
-        cleanup_team_directories(team_name)?;
+        // CC `await cleanupTeamDirectories(teamName)` (:101), which logs a
+        // failed removal and does not throw (`teamHelpers.ts:660-682`).
+        cleanup_team_directories(team_name);
         crate::utils::swarm::team_helpers::unregister_team_for_session_cleanup(team_name);
         // CC clears colors only after a successful cleanup (:106).
         crate::utils::swarm::teammate_layout_manager::clear_teammate_colors();

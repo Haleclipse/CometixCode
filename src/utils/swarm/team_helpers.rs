@@ -634,7 +634,7 @@ pub(crate) async fn cleanup_session_teams() -> Vec<String> {
         kill_orphaned_teammate_panes(team_name).await;
     }
     for team_name in &teams {
-        let _ = cleanup_team_directories(team_name);
+        cleanup_team_directories(team_name);
     }
     crate::bootstrap::state::clear_session_created_teams();
     teams
@@ -644,7 +644,7 @@ pub(crate) async fn cleanup_session_teams() -> Vec<String> {
 /// worktree removal — `readTeamFile` (`:645`) "BEFORE deleting the team
 /// directory". Worktree paths land on disk when a teammate is spawned, so a
 /// stale leader snapshot would leak the worktrees it never saw.
-pub(crate) fn cleanup_team_directories(team_name: &str) -> Result<(), String> {
+pub(crate) fn cleanup_team_directories(team_name: &str) {
     let worktree_paths = read_team_file(team_name)
         .map(|record| {
             record
@@ -658,25 +658,36 @@ pub(crate) fn cleanup_team_directories(team_name: &str) -> Result<(), String> {
         destroy_worktree(&worktree_path);
     }
 
+    // CC `:660-669`, `:671-682`: each removal is `rm({ recursive: true,
+    // force: true })` — no directory is no error — and a failure is only
+    // logged; the cleanup goes on and never throws. The task directory's
+    // removal notifies the task list readers (`:677`).
+    let remove = |dir: &std::path::Path, what: &str| match std::fs::remove_dir_all(dir) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Failed to clean up {what} directory {}: {err}",
+                dir.display()
+            ));
+            false
+        }
+    };
     let team_dir = get_team_dir(team_name);
-    if team_dir.exists() {
-        std::fs::remove_dir_all(&team_dir).map_err(|err| {
-            format!(
-                "Failed to clean up team directory {}: {err}",
-                team_dir.display()
-            )
-        })?;
+    if remove(&team_dir, "team") {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[TeammateTool] Cleaned up team directory: {}",
+            team_dir.display()
+        ));
     }
     let task_dir = crate::utils::tasks::get_tasks_dir(&sanitize_name(team_name));
-    if task_dir.exists() {
-        std::fs::remove_dir_all(&task_dir).map_err(|err| {
-            format!(
-                "Failed to clean up tasks directory {}: {err}",
-                task_dir.display()
-            )
-        })?;
+    if remove(&task_dir, "tasks") {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[TeammateTool] Cleaned up tasks directory: {}",
+            task_dir.display()
+        ));
+        crate::utils::tasks::notify_tasks_updated();
     }
-    Ok(())
 }
 
 /// Maps to: CC AppState `teamContext.teamName` lookup in `resolveTeamName`.
@@ -1032,7 +1043,7 @@ mod tests {
         std::fs::create_dir_all(&task_dir).unwrap();
         std::fs::write(task_dir.join("1.json"), "{}").unwrap();
 
-        super::cleanup_team_directories("Team Work").unwrap();
+        super::cleanup_team_directories("Team Work");
 
         assert!(!root.join("teams").join("team-work").exists());
         assert!(!task_dir.exists());

@@ -40,6 +40,7 @@ pub mod use_scheduled_tasks;
 pub mod use_search_input;
 pub mod use_settings_change;
 pub mod use_swarm_permission_poller;
+pub mod use_tasks_v2;
 pub mod use_text_input;
 pub mod use_turn_diffs;
 pub mod use_typeahead;

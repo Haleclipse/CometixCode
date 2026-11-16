@@ -31,6 +31,29 @@ pub fn task_status_schema() -> &'static crate::utils::zod::Schema {
 
 static LEADER_TEAM_NAME: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
+/// Maps to: CC `utils/tasks.ts:18` `tasksUpdated = createSignal()`: listeners
+/// for task list updates in this process (immediate UI refresh).
+static TASKS_UPDATED: LazyLock<crate::utils::signal::Signal<()>> =
+    LazyLock::new(crate::utils::signal::create_signal);
+
+/// Maps to: CC `utils/tasks.ts:53` `onTasksUpdated`. Returns the
+/// unsubscribe function.
+pub fn on_tasks_updated(
+    listener: impl Fn() + Send + Sync + 'static,
+) -> impl FnOnce() + Send + Sync + 'static {
+    TASKS_UPDATED.subscribe(move |()| listener())
+}
+
+/// Maps to: CC `utils/tasks.ts:61-67` `notifyTasksUpdated`: called after
+/// every task list mutation, some under the task list lock. A listener's
+/// panic is swallowed, as CC's try/catch swallows a throw, so the mutation
+/// still succeeds for its caller and the lock is not poisoned.
+pub fn notify_tasks_updated() {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        TASKS_UPDATED.emit(&());
+    }));
+}
+
 /// Maps to: CC `utils/tasks.ts#sanitizePathComponent`.
 pub fn sanitize_path_component(input: &str) -> String {
     input
@@ -47,16 +70,24 @@ pub fn sanitize_path_component(input: &str) -> String {
 
 /// Maps to: CC `utils/tasks.ts#setLeaderTeamName`.
 pub fn set_leader_team_name(team_name: &str) {
-    let mut leader = LEADER_TEAM_NAME.lock().unwrap();
-    if leader.as_deref() == Some(team_name) {
-        return;
+    {
+        let mut leader = LEADER_TEAM_NAME.lock().unwrap();
+        if leader.as_deref() == Some(team_name) {
+            return;
+        }
+        *leader = Some(team_name.to_string());
     }
-    *leader = Some(team_name.to_string());
+    // CC `:34-36`: a new task list ID is a "tasks updated" event — the
+    // subscribers now look at another directory.
+    notify_tasks_updated();
 }
 
 /// Maps to: CC `utils/tasks.ts#clearLeaderTeamName`.
 pub fn clear_leader_team_name() {
-    *LEADER_TEAM_NAME.lock().unwrap() = None;
+    if LEADER_TEAM_NAME.lock().unwrap().take().is_none() {
+        return;
+    }
+    notify_tasks_updated();
 }
 
 /// Maps to: CC `utils/tasks.ts#getTaskListId`.
@@ -160,6 +191,7 @@ pub fn reset_task_list(task_list_id: &str) -> std::io::Result<()> {
             }
         }
     }
+    notify_tasks_updated();
     Ok(())
 }
 
@@ -236,6 +268,7 @@ pub(crate) fn create_task(task_list_id: &str, data: NewTaskData) -> std::io::Res
     let json = serde_json::to_string_pretty(&task)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(path, json)?;
+    notify_tasks_updated();
     Ok(id)
 }
 
@@ -246,12 +279,17 @@ pub(crate) fn get_task(task_list_id: &str, task_id: &str) -> Option<TaskRecord> 
     crate::utils::json::parse_json_as(&content).ok()
 }
 
+/// The write half of CC `updateTaskUnsafe` (`:354-368`), the one path every
+/// update takes (`updateTask`, `blockTask`, `claimTask`, the blocker cleanup
+/// of `deleteTask`), notifying once the file is written.
 fn write_task(task_list_id: &str, task: &TaskRecord) -> std::io::Result<()> {
     ensure_tasks_dir(task_list_id)?;
     let path = get_task_path(task_list_id, &task.id);
     let json = serde_json::to_string_pretty(task)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, json)
+    std::fs::write(path, json)?;
+    notify_tasks_updated();
+    Ok(())
 }
 
 /// Maps to: CC `utils/tasks.ts#listTasks`.
@@ -311,6 +349,11 @@ pub(crate) fn delete_task(task_list_id: &str, task_id: &str) -> bool {
                 cleanup_succeeded = false;
             }
         }
+    }
+    // CC `:435-437`: notified once the references are cleaned up; a failed
+    // cleanup lands in its catch, which returns false without notifying.
+    if cleanup_succeeded {
+        notify_tasks_updated();
     }
     cleanup_succeeded
 }
@@ -677,6 +720,73 @@ mod tests {
         crate::utils::process_env::set("CLAUDE_CODE_TASK_LIST_ID", "");
         crate::utils::teammate::clear_dynamic_team_context();
         clear_leader_team_name();
+    }
+
+    /// CC `utils/tasks.ts`: every mutation notifies this process's listeners
+    /// once it has landed — the leader's team name set or cleared (only when
+    /// it changes), a task created, updated, deleted, the list reset — and a
+    /// delete that finds no file does not.
+    #[test]
+    fn task_list_mutations_notify_like_official() {
+        let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-task-notify-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        clear_leader_team_name();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unsubscribe = on_tasks_updated({
+            let count = std::sync::Arc::clone(&count);
+            move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let notified = || count.swap(0, std::sync::atomic::Ordering::SeqCst);
+        let new_task = |subject: &str| NewTaskData {
+            subject: subject.to_string(),
+            description: String::new(),
+            active_form: None,
+            status: "pending".to_string(),
+            owner: None,
+            blocks: Vec::new(),
+            blocked_by: Vec::new(),
+            metadata: None,
+        };
+
+        set_leader_team_name("beta");
+        assert_eq!(notified(), 1);
+        set_leader_team_name("beta");
+        assert_eq!(notified(), 0);
+        clear_leader_team_name();
+        assert_eq!(notified(), 1);
+        clear_leader_team_name();
+        assert_eq!(notified(), 0);
+
+        let id = create_task("notify", new_task("first")).unwrap();
+        assert_eq!(notified(), 1);
+        update_task(
+            "notify",
+            &id,
+            TaskUpdatePatch {
+                status: Some("in_progress".to_string()),
+                ..TaskUpdatePatch::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(notified(), 1);
+        assert!(delete_task("notify", &id));
+        assert_eq!(notified(), 1);
+        assert!(!delete_task("notify", "404"));
+        assert_eq!(notified(), 0);
+        reset_task_list("notify").unwrap();
+        assert_eq!(notified(), 1);
+
+        unsubscribe();
+        create_task("notify", new_task("unheard")).unwrap();
+        assert_eq!(notified(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
