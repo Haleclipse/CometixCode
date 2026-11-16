@@ -1168,6 +1168,28 @@ impl crate::tool::ToolCall for BashTool {
         ))
     }
 
+    /// Maps to: CC `BashTool.tsx:730-737` `getActivityDescription(input)`.
+    /// Note the `??` (not `||`): unlike `getToolUseSummary`, an empty-string
+    /// `description` is kept rather than falling back to the truncated
+    /// command.
+    fn get_activity_description(&self, args: &serde_json::Value) -> Option<String> {
+        let Some(command) = args
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .filter(|command| !command.is_empty())
+        else {
+            return Some("Running command".to_string());
+        };
+        let description = match args.get("description") {
+            Some(serde_json::Value::String(description)) => description.clone(),
+            _ => crate::utils::truncate::truncate_to_width(
+                command,
+                crate::constants::tool_limits::TOOL_SUMMARY_MAX_LENGTH,
+            ),
+        };
+        Some(format!("Running {description}"))
+    }
+
     fn description(&self, args: &serde_json::Value) -> String {
         args.get("description")
             .and_then(serde_json::Value::as_str)
@@ -1475,6 +1497,43 @@ impl crate::tool::ToolCall for BashTool {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `BashTool.tsx:730-737`: the activity a teammate's tree line and a
+    /// background agent's progress show. The trait default was None, so a
+    /// teammate running Bash fell back to a random spinner verb.
+    #[test]
+    fn activity_description_matches_official_running_line() {
+        use crate::tool::ToolCall;
+        assert_eq!(
+            BashTool
+                .get_activity_description(&serde_json::json!({"command": "sleep 30"}))
+                .as_deref(),
+            Some("Running sleep 30")
+        );
+        assert_eq!(
+            BashTool
+                .get_activity_description(&serde_json::json!({
+                    "command": "sleep 30", "description": "Wait half a minute"
+                }))
+                .as_deref(),
+            Some("Running Wait half a minute")
+        );
+        assert_eq!(
+            BashTool
+                .get_activity_description(&serde_json::json!({}))
+                .as_deref(),
+            Some("Running command")
+        );
+        // `??` (not `||`) keeps an empty-string description.
+        assert_eq!(
+            BashTool
+                .get_activity_description(&serde_json::json!({
+                    "command": "sleep 30", "description": ""
+                }))
+                .as_deref(),
+            Some("Running ")
+        );
+    }
 
     /// CC `BashTool.tsx:1427-1456` and `:979-981`: once the run is past the
     /// threshold and has a `setToolJSX`, it registers as a foreground task

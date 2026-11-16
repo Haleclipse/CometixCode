@@ -1,3 +1,3 @@
 //! Maps to: CC `components/Spinner/teammateSelectHint.ts`.
 
-pub use super::teammate_tree::TEAMMATE_SELECT_HINT;
+pub const TEAMMATE_SELECT_HINT: &str = "shift + ↑/↓ to select";

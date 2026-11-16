@@ -24,6 +24,7 @@ pub mod use_command_queue;
 pub mod use_deferred_hook_messages;
 pub mod use_diff_data;
 pub mod use_double_press;
+pub mod use_elapsed_time;
 pub mod use_exit;
 pub mod use_global_keybindings;
 pub mod use_history_search;

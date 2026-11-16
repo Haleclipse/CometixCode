@@ -2,6 +2,7 @@
 //! CC `components/messages/SystemTextMessage.tsx`.
 
 use crate::constants::figures::TEARDROP_ASTERISK;
+use crate::constants::turn_completion_verbs::TURN_COMPLETION_VERBS;
 use crate::tasks::pill_label::PillTask;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
@@ -59,6 +60,12 @@ pub fn TurnDurationMessage(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
+    // Maps to: CC SystemTextMessage.tsx:350 — picked once, when the row mounts.
+    let verb = hooks.use_state(|| {
+        crate::utils::lodash::sample(TURN_COMPLETION_VERBS)
+            .copied()
+            .unwrap_or("Worked")
+    });
     // Maps to: CC SystemTextMessage.tsx:351-358 — a MOUNT-TIME snapshot
     // (useState initializer) of the running background tasks; the label is
     // frozen for the life of the transcript row.
@@ -100,7 +107,10 @@ pub fn TurnDurationMessage(
     let text = if duration.trim().is_empty() {
         format!("{budget_suffix}{summary_suffix}")
     } else {
-        format!("Worked for {duration}{budget_suffix}{summary_suffix}")
+        format!(
+            "{} for {duration}{budget_suffix}{summary_suffix}",
+            verb.get()
+        )
     };
 
     element! {
@@ -213,6 +223,19 @@ fn format_duration_ms(ms: u64) -> String {
 mod tests {
     use super::*;
 
+    /// The row's verb is drawn from `TURN_COMPLETION_VERBS` when it mounts.
+    fn says_for(rendered: &str, rest: &str) -> bool {
+        TURN_COMPLETION_VERBS
+            .iter()
+            .any(|verb| rendered.contains(&format!("{verb} for {rest}")))
+    }
+
+    #[test]
+    fn turn_duration_verb_is_one_of_the_turn_completion_verbs() {
+        let rendered = render_turn_duration("5s", None, None, None, 0);
+        assert!(says_for(&rendered, "5s"), "canvas=\n{rendered}");
+    }
+
     fn render_turn_duration(
         duration: &str,
         duration_ms: Option<u64>,
@@ -244,13 +267,16 @@ mod tests {
 
         let rendered = render_turn_duration("", Some(1_234), None, None, 0);
         assert!(rendered.contains("✻"));
-        assert!(rendered.contains("Worked for 1s"));
+        assert!(says_for(&rendered, "1s"), "canvas=\n{rendered}");
     }
 
     #[test]
     fn turn_duration_renders_budget_suffixes_from_official_fields() {
         let partial = render_turn_duration("5s", None, Some(1_200), Some(4_000), 1);
-        assert!(partial.contains("Worked for 5s · 1.2K / 4K (30%) · 1 nudge"));
+        assert!(
+            says_for(&partial, "5s · 1.2K / 4K (30%) · 1 nudge"),
+            "canvas=\n{partial}"
+        );
 
         let exhausted = render_turn_duration("5s", None, Some(4_200), Some(4_000), 2);
         assert!(exhausted.contains("4.2K used (4K min ✓) · 2 nudges"));
@@ -339,7 +365,7 @@ mod tests {
         .render(Some(100))
         .to_string();
         assert!(
-            rendered.contains("Worked for 5s · 1 local agent still running"),
+            says_for(&rendered, "5s · 1 local agent still running"),
             "canvas=\n{rendered}"
         );
     }

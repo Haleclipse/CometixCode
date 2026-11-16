@@ -103,7 +103,7 @@ impl crate::utils::collapse_read_search::RecentActivity for RecentActivity {
 /// `summarizeRecentActivities` from `utils/collapseReadSearch.js` and calling
 /// it at `:86-87`. This module previously carried a private copy that inlined
 /// its own three-arm summary text — the third such copy in the port, after
-/// `teammate_tree.rs`'s (removed in the same batch). Behaviour is unchanged
+/// the teammate spinner's (removed in the same batch). Behaviour is unchanged
 /// for the reachable cases; the shared helper additionally covers the
 /// memory/list/REPL segments and past tense CC's text has.
 fn recent_activity_summary(activities: &[RecentActivity]) -> Option<String> {

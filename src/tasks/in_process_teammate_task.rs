@@ -183,6 +183,10 @@ pub struct RegisterInProcessTeammateParams {
     pub tool_use_id: Option<String>,
     pub abort_controller: AbortController,
     pub unregister_cleanup: Option<Arc<crate::utils::cleanup_registry::CleanupRegistration>>,
+    /// CC `spawnInProcess.ts:171-172` picks both; the pane-backed creator
+    /// leaves them unset.
+    pub spinner_verb: Option<String>,
+    pub past_tense_verb: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -353,8 +357,8 @@ pub fn register_in_process_teammate_task(
         messages: Vec::new(),
         in_progress_tool_use_ids: Default::default(),
         pending_user_messages: Vec::new(),
-        spinner_verb: None,
-        past_tense_verb: None,
+        spinner_verb: params.spinner_verb,
+        past_tense_verb: params.past_tense_verb,
         is_idle: false,
         shutdown_requested: false,
         last_reported_tool_count: 0,
@@ -969,6 +973,8 @@ mod tests {
                 tool_use_id: None,
                 abort_controller: AbortController::default(),
                 unregister_cleanup: None,
+                spinner_verb: None,
+                past_tense_verb: None,
             },
             store,
         );
@@ -1018,7 +1024,7 @@ mod tests {
 
     /// Maps to: CC `inProcessRunner.ts:1182-1191` (`totalPausedMs:
     /// (task.totalPausedMs ?? 0) + waitMs`). The reader that subtracts it is
-    /// the spinner projection (`teammate_tree.rs`).
+    /// the tree line's frozen work time (`teammate_spinner_line.rs`).
     #[test]
     fn permission_wait_accumulates() {
         let store = test_store();

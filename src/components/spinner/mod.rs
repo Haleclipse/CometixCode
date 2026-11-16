@@ -12,15 +12,12 @@ pub mod spinner_glyph;
 pub mod teammate_select_hint;
 pub mod teammate_spinner_line;
 pub mod teammate_spinner_tree;
-pub mod teammate_tree;
 pub mod use_shimmer_animation;
 pub mod use_stalled_animation;
 pub mod utils;
 
 pub use spinner_glyph::SpinnerGlyph;
-pub use teammate_tree::{
-    TeammateRecentActivity, TeammateSpinnerColor, TeammateSpinnerTask, TeammateSpinnerTree,
-};
+pub use teammate_spinner_tree::TeammateSpinnerTree;
 
 use crate::components::message_response::MessageResponse;
 use crate::constants::figures::{DOWN_ARROW, TEARDROP_ASTERISK, UP_ARROW};
@@ -31,7 +28,6 @@ use crate::utils::theme::{Theme, ThemeColorKey};
 use glimmer_message::GlimmerMessage;
 use iocraft::prelude::*;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use teammate_tree::teammate_spinner_task;
 use unicode_width::UnicodeWidthStr;
 
 const THINKING_DELAY_MS: u64 = 3_000;
@@ -268,17 +264,36 @@ fn spinner_mode_glyph(mode: SpinnerMode) -> &'static str {
     }
 }
 
-fn foregrounded_teammate_color(color: TeammateSpinnerColor, theme: &Theme) -> Color {
-    match color {
-        TeammateSpinnerColor::Red => theme.agent_red,
-        TeammateSpinnerColor::Blue => theme.agent_blue,
-        TeammateSpinnerColor::Green => theme.agent_green,
-        TeammateSpinnerColor::Yellow => theme.agent_yellow,
-        TeammateSpinnerColor::Purple => theme.agent_purple,
-        TeammateSpinnerColor::Orange => theme.agent_orange,
-        TeammateSpinnerColor::Pink => theme.agent_pink,
-        TeammateSpinnerColor::Cyan => theme.agent_cyan,
+/// The root of every `SpinnerWithVerb` return.
+///
+/// CC's three returns (`Spinner.tsx:288-308`, `:310-332`, `:375-436`) all put
+/// the teammate tree at index 1 of the root `Box`, so React keeps the tree and
+/// its lines — their idle timers and frozen work time — when the spinner
+/// switches between them. iocraft keys an element by its `element!` call site
+/// rather than its position, so every return builds the root and the tree
+/// here. `below` fills index 1 when the tree is not shown.
+fn spinner_root(
+    first_row: AnyElement<'static>,
+    tree: Option<teammate_spinner_tree::TeammateSpinnerTreeProps>,
+    below: Vec<AnyElement<'static>>,
+) -> AnyElement<'static> {
+    element! {
+        View(flex_direction: FlexDirection::Column, width: 100pct, align_items: AlignItems::FLEX_START) {
+            #(Some(first_row))
+            #(tree.map(|tree| element! {
+                TeammateSpinnerTree(
+                    selected_index: tree.selected_index,
+                    is_in_selection_mode: tree.is_in_selection_mode,
+                    all_idle: tree.all_idle,
+                    leader_verb: tree.leader_verb,
+                    leader_token_count: tree.leader_token_count,
+                    leader_idle_text: tree.leader_idle_text,
+                )
+            }))
+            #(below)
+        }
     }
+    .into_any()
 }
 
 fn format_duration_ms(ms: u64) -> String {
@@ -707,15 +722,15 @@ pub fn SpinnerWithVerb(
     // CC `Spinner.tsx:138` `useAppState(s => s.tasks)`; everything teammate
     // below is derived from it at render, as CC's spinner, tree and lines do.
     let tasks = crate::state::app_state::use_app_state(&mut hooks, |state| state.tasks.clone());
-    // Maps to: CC TeammateSpinnerTree / Spinner reading selection + focus from
-    // AppState (`selectedIPAgentIndex`, `viewSelectionMode`,
-    // `viewingAgentTaskId`, `showTeammateMessagePreview`, `expandedView`).
+    // Maps to: CC Spinner reading selection + focus from AppState
+    // (`Spinner.tsx:139-143`: `viewingAgentTaskId`, `expandedView`,
+    // `selectedIPAgentIndex`, `viewSelectionMode`); the tree reads its own.
     // One hook per field, per CC `AppState.tsx:138-141`: "For multiple
-    // independent fields, call the hook multiple times". The five-field tuple
-    // this replaces was a CONSTRUCTED selector, which the same doc block
-    // forbids at `:143-148` — under `Object.is` it would report a change every
-    // render. Rust's `PartialEq` made it merely wasteful rather than wrong, but
-    // it is still the shape the source rules out.
+    // independent fields, call the hook multiple times". The tuple this
+    // replaced was a CONSTRUCTED selector, which the same doc block forbids at
+    // `:143-148` — under `Object.is` it would report a change every render.
+    // Rust's `PartialEq` made it merely wasteful rather than wrong, but it is
+    // still the shape the source rules out.
     let selected_ip_agent_index =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.selected_ip_agent_index);
     let view_selection_mode =
@@ -723,10 +738,6 @@ pub fn SpinnerWithVerb(
     let viewing_agent_task_id = crate::state::app_state::use_app_state(&mut hooks, |state| {
         state.viewing_agent_task_id.clone()
     });
-    let show_teammate_message_preview =
-        crate::state::app_state::use_app_state(&mut hooks, |state| {
-            state.show_teammate_message_preview
-        });
     let expanded_view =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.expanded_view);
     // Maps to: CC Spinner `spinnerTip` from AppState, with prop override for
@@ -751,25 +762,13 @@ pub fn SpinnerWithVerb(
         crate::state::app_state_store::ExpandedView::Teammates
     ) && has_running_teammates;
     let now_ms = crate::utils::task::framework::now_ms();
-    // The tree's rows, projected only while the tree is shown — CC's lines
-    // exist only inside a mounted `TeammateSpinnerTree`.
-    let teammate_tasks = if show_teammate_tree {
-        running_teammates
-            .iter()
-            .map(|task| teammate_spinner_task(task))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
     // CC `Spinner.tsx:146-148` — `getViewedTeammateTask`, whatever its status.
     let foregrounded_teammate = viewing_agent_task_id
         .as_deref()
         .and_then(|id| tasks.get(id))
         .and_then(|task| crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task));
     let foregrounded_idle_teammate = foregrounded_teammate.filter(|task| task.is_idle);
-    let foregrounded_active_teammate = foregrounded_teammate
-        .filter(|task| !task.is_idle)
-        .map(teammate_spinner_task);
+    let foregrounded_active_teammate = foregrounded_teammate.filter(|task| !task.is_idle);
     // CC `Spinner.tsx:238-248` — the running teammates' `progress.tokenCount`,
     // left out in tree mode, where each line shows its own.
     let teammate_token_count = if show_teammate_tree {
@@ -897,69 +896,55 @@ pub fn SpinnerWithVerb(
         )
     };
 
-    if leader_idle_row {
-        let idle_text = if all_teammates_idle {
+    // CC `:298-304`, `:321-328`, `:400-407`: the leader's verb while it
+    // works, "Idle" once it is idle (the leader-idle return is only reached
+    // idle, where CC passes the idle text alone).
+    let teammate_tree =
+        show_teammate_tree.then(|| teammate_spinner_tree::TeammateSpinnerTreeProps {
+            selected_index,
+            is_in_selection_mode,
+            all_idle: all_teammates_idle,
+            leader_verb: if leader_is_idle {
+                None
+            } else {
+                tree_leader_verb.clone()
+            },
+            leader_idle_text: leader_is_idle.then(|| "Idle".to_string()),
+            leader_token_count: Some(estimated_token_count_from_chars(current_response_length)),
+        });
+
+    // CC `Spinner.tsx:288-308` — the leader idle with teammates running;
+    // CC `:310-332` — a viewed idle teammate: "Worked for" its whole run
+    // (`Date.now() - startTime`) once every teammate is idle.
+    let idle_text = if leader_idle_row {
+        Some(if all_teammates_idle {
             format!("{TEARDROP_ASTERISK} Idle")
         } else {
             format!("{TEARDROP_ASTERISK} Idle · teammates running")
-        };
-        return element! {
-            View(flex_direction: FlexDirection::Column, width: 100pct, align_items: AlignItems::FLEX_START) {
+        })
+    } else {
+        foregrounded_idle_teammate.map(|foregrounded_teammate| {
+            if all_teammates_idle {
+                format!(
+                    "{TEARDROP_ASTERISK} Worked for {}",
+                    format_duration_ms(now_ms.saturating_sub(foregrounded_teammate.start_time_ms))
+                )
+            } else {
+                format!("{TEARDROP_ASTERISK} Idle")
+            }
+        })
+    };
+    if let Some(idle_text) = idle_text {
+        return spinner_root(
+            element! {
                 View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, margin_top: 1u32, width: 100pct) {
                     Text(content: idle_text, color: theme.inactive, wrap: TextWrap::NoWrap)
                 }
-                #(if show_teammate_tree {
-                    Some(element! {
-                        TeammateSpinnerTree(
-                            tasks: teammate_tasks.clone(),
-                            selected_index: selected_index,
-                            is_in_selection_mode: is_in_selection_mode,
-                            all_idle: all_teammates_idle,
-                            viewing_teammate_id: viewing_agent_task_id.clone(),
-                            leader_verb: None::<String>,
-                            leader_token_count: Some(estimated_token_count_from_chars(current_response_length)),
-                            leader_idle_text: Some("Idle".to_string()),
-                            show_preview: show_teammate_message_preview,
-                        )
-                    })
-                } else { None })
             }
-        };
-    }
-
-    // CC `Spinner.tsx:311-315` — a viewed idle teammate: "Worked for" its
-    // whole run (`Date.now() - startTime`) once every teammate is idle.
-    if let Some(foregrounded_teammate) = foregrounded_idle_teammate {
-        let idle_text = if all_teammates_idle {
-            format!(
-                "{TEARDROP_ASTERISK} Worked for {}",
-                format_duration_ms(now_ms.saturating_sub(foregrounded_teammate.start_time_ms))
-            )
-        } else {
-            format!("{TEARDROP_ASTERISK} Idle")
-        };
-        return element! {
-            View(flex_direction: FlexDirection::Column, width: 100pct, align_items: AlignItems::FLEX_START) {
-                View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, margin_top: 1u32, width: 100pct) {
-                    Text(content: idle_text, color: theme.inactive, wrap: TextWrap::NoWrap)
-                }
-                #(if show_teammate_tree {
-                    Some(element! {
-                        TeammateSpinnerTree(
-                            tasks: teammate_tasks.clone(),
-                            selected_index: selected_index,
-                            is_in_selection_mode: is_in_selection_mode,
-                            all_idle: all_teammates_idle,
-                            viewing_teammate_id: viewing_agent_task_id.clone(),
-                            leader_verb: if leader_is_idle { None } else { tree_leader_verb.clone() },
-                            leader_token_count: Some(estimated_token_count_from_chars(current_response_length)),
-                            leader_idle_text: if leader_is_idle { Some("Idle".to_string()) } else { None },
-                            show_preview: show_teammate_message_preview,
-                        )
-                    })
-                } else { None })
-            }
-        };
+            .into_any(),
+            teammate_tree,
+            Vec::new(),
+        );
     }
 
     let bare_message = if let Some(foregrounded_task) = foregrounded_active_teammate.as_ref() {
@@ -1023,9 +1008,14 @@ pub fn SpinnerWithVerb(
     let timer = format_duration_ms(elapsed_ms);
     let timer_width = UnicodeWidthStr::width(timer.as_str());
     let leader_token_count = estimated_token_count_from_chars(displayed_response_length);
+    // CC `SpinnerAnimationRow.tsx:186-189`.
     let token_count = foregrounded_active_teammate
-        .as_ref()
-        .map(|teammate| teammate.token_count)
+        .map(|teammate| {
+            teammate
+                .progress
+                .as_ref()
+                .map_or(0, |progress| progress.token_count as usize)
+        })
         .unwrap_or_else(|| leader_token_count + teammate_token_count);
     let token_count_text = format_number(token_count as u64);
     let tokens_for_width = if has_running_teammates {
@@ -1109,8 +1099,10 @@ pub fn SpinnerWithVerb(
         }
     }
 
-    if effective_thinking_text.is_some() {
-        let thinking_color = if reduced_motion || elapsed_ms < THINKING_DELAY_MS {
+    // Only a thinking part glows; without one (and so without
+    // `thinking_only`) the color goes unused.
+    let thinking_color =
+        if effective_thinking_text.is_none() || reduced_motion || elapsed_ms < THINKING_DELAY_MS {
             theme.inactive
         } else {
             utils::interpolate_terminal_color(
@@ -1119,140 +1111,69 @@ pub fn SpinnerWithVerb(
                 utils::sine_opacity(anim_ms, THINKING_DELAY_MS, THINKING_GLOW_PERIOD_MS),
             )
         };
-        let has_status = !status_parts.is_empty();
-        return element! {
-            View(flex_direction: FlexDirection::Column, width: 100pct, align_items: AlignItems::FLEX_START) {
-                View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, margin_top: 1u32, width: 100pct) {
-                    SpinnerGlyph(
-                        frame: (anim_ms / 120) as usize,
-                        color: Some(message_color),
-                        reduced_motion: reduced_motion,
-                        time_ms: anim_ms,
-                        stalled_intensity: stalled_intensity,
-                    )
-                    GlimmerMessage(
-                        message: message.clone(),
-                        mode: props.mode,
-                        message_color: Some(message_color),
-                        glimmer_index: glimmer_index,
-                        flash_opacity: flash_opacity,
-                        shimmer_color: Some(shimmer_color),
-                        stalled_intensity: stalled_intensity,
-                    )
-                    #({
-                        let byline: Option<AnyElement<'static>> = if let Some(teammate) = &foregrounded_active_teammate {
-                            Some(element! {
-                                View(flex_direction: FlexDirection::Row) {
-                                    Text(content: "(esc to interrupt ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                    Text(content: teammate.agent_name.clone(), color: foregrounded_teammate_color(teammate.color, &theme), wrap: TextWrap::NoWrap)
-                                    Text(content: ")".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                }
-                            }.into_any())
-                        } else if has_status {
-                            Some(element! {
-                                SpinnerStatusByline(
-                                    parts: status_parts.clone(),
-                                    thinking_color: Some(thinking_color),
-                                    thinking_only: thinking_only,
-                                )
-                            }.into_any())
-                        } else { None };
-                        byline
-                    })
-                }
-                #(if show_teammate_tree {
-                    Some(element! {
-                        TeammateSpinnerTree(
-                            tasks: teammate_tasks.clone(),
-                            selected_index: selected_index,
-                            is_in_selection_mode: is_in_selection_mode,
-                            all_idle: all_teammates_idle,
-                            viewing_teammate_id: viewing_agent_task_id.clone(),
-                            leader_verb: tree_leader_verb.clone(),
-                            leader_token_count: Some(estimated_token_count_from_chars(current_response_length)),
-                            leader_idle_text: if leader_is_idle { Some("Idle".to_string()) } else { None },
-                            show_preview: show_teammate_message_preview,
-                        )
-                    })
-                } else { None })
-                #(if let Some(budget) = &props.budget_text {
-                    Some(element! { MessageResponse(content: budget.clone(), color: Some(theme.inactive)) })
-                } else { None })
-                #(if let Some(next) = &effective_next_task {
-                    Some(element! { MessageResponse(content: format!("Next: {next}"), color: Some(theme.inactive)) })
-                } else if let Some(tip) = &effective_tip {
-                    Some(element! { MessageResponse(content: format!("Tip: {tip}"), color: Some(theme.inactive)) })
-                } else { None })
-            }
-        };
-    }
-
     let has_status = !status_parts.is_empty();
-    element! {
-        View(flex_direction: FlexDirection::Column, width: 100pct, align_items: AlignItems::FLEX_START) {
-            View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, margin_top: 1u32, width: 100pct) {
-                SpinnerGlyph(
-                    frame: (anim_ms / 120) as usize,
-                    color: Some(message_color),
-                    reduced_motion: reduced_motion,
-                    time_ms: anim_ms,
-                    stalled_intensity: stalled_intensity,
-                )
-                GlimmerMessage(
-                    message: message.clone(),
-                    mode: props.mode,
-                    message_color: Some(message_color),
-                    glimmer_index: glimmer_index,
-                    flash_opacity: flash_opacity,
-                    shimmer_color: Some(shimmer_color),
-                    stalled_intensity: stalled_intensity,
-                )
-                #({
-                    let byline: Option<AnyElement<'static>> = if let Some(teammate) = &foregrounded_active_teammate {
-                        Some(element! {
-                            View(flex_direction: FlexDirection::Row) {
-                                Text(content: "(esc to interrupt ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                                Text(content: teammate.agent_name.clone(), color: foregrounded_teammate_color(teammate.color, &theme), wrap: TextWrap::NoWrap)
-                                Text(content: ")".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                            }
-                        }.into_any())
-                    } else if has_status {
-                        Some(element! {
-                            SpinnerStatusByline(
-                                parts: status_parts.clone(),
-                                thinking_color: Some(theme.inactive),
-                                thinking_only: false,
-                            )
-                        }.into_any())
-                    } else { None };
-                    byline
-                })
-            }
-            #(if show_teammate_tree {
-                Some(element! {
-                    TeammateSpinnerTree(
-                        tasks: teammate_tasks.clone(),
-                        selected_index: selected_index,
-                        is_in_selection_mode: is_in_selection_mode,
-                        all_idle: all_teammates_idle,
-                        viewing_teammate_id: viewing_agent_task_id.clone(),
-                        leader_verb: tree_leader_verb.clone(),
-                        leader_token_count: Some(estimated_token_count_from_chars(current_response_length)),
-                        leader_idle_text: if leader_is_idle { Some("Idle".to_string()) } else { None },
-                        show_preview: show_teammate_message_preview,
-                    )
-                })
-            } else { None })
-            #(if let Some(budget) = &props.budget_text {
-                Some(element! { MessageResponse(content: budget.clone(), color: Some(theme.inactive)) })
-            } else { None })
-            #(if let Some(next) = &effective_next_task {
-                Some(element! { MessageResponse(content: format!("Next: {next}"), color: Some(theme.inactive)) })
-            } else if let Some(tip) = &effective_tip {
-                Some(element! { MessageResponse(content: format!("Tip: {tip}"), color: Some(theme.inactive)) })
-            } else { None })
+    let first_row = element! {
+        View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, margin_top: 1u32, width: 100pct) {
+            SpinnerGlyph(
+                frame: (anim_ms / 120) as usize,
+                color: Some(message_color),
+                reduced_motion: reduced_motion,
+                time_ms: anim_ms,
+                stalled_intensity: stalled_intensity,
+            )
+            GlimmerMessage(
+                message: message.clone(),
+                mode: props.mode,
+                message_color: Some(message_color),
+                glimmer_index: glimmer_index,
+                flash_opacity: flash_opacity,
+                shimmer_color: Some(shimmer_color),
+                stalled_intensity: stalled_intensity,
+            )
+            #({
+                let byline: Option<AnyElement<'static>> = if let Some(teammate) = &foregrounded_active_teammate {
+                    Some(element! {
+                        View(flex_direction: FlexDirection::Row) {
+                            Text(content: "(esc to interrupt ".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                            Text(content: teammate.identity.agent_name.clone(), color: crate::utils::iocraft_color::to_iocraft_color(teammate.identity.color.as_deref(), *theme), wrap: TextWrap::NoWrap)
+                            Text(content: ")".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                        }
+                    }.into_any())
+                } else if has_status {
+                    Some(element! {
+                        SpinnerStatusByline(
+                            parts: status_parts.clone(),
+                            thinking_color: Some(thinking_color),
+                            thinking_only: thinking_only,
+                        )
+                    }.into_any())
+                } else { None };
+                byline
+            })
         }
     }
+    .into_any();
+    // CC `:399-434`: index 1 is the tree, or else the budget and the next
+    // task or tip. (CC's expanded task list between them is not mounted
+    // here.)
+    let below = if teammate_tree.is_some() {
+        Vec::new()
+    } else {
+        let budget = props.budget_text.as_ref().map(|budget| {
+            element! { MessageResponse(content: budget.clone(), color: Some(theme.inactive)) }
+                .into_any()
+        });
+        let next_or_tip = if let Some(next) = &effective_next_task {
+            Some(format!("Next: {next}"))
+        } else {
+            effective_tip.as_ref().map(|tip| format!("Tip: {tip}"))
+        }
+        .map(|content| {
+            element! { MessageResponse(content: content, color: Some(theme.inactive)) }.into_any()
+        });
+        budget.into_iter().chain(next_or_tip).collect()
+    };
+    spinner_root(first_row, teammate_tree, below)
 }
 
 #[cfg(test)]
@@ -1579,6 +1500,88 @@ mod tests {
                 )
             }
         }
+    }
+
+    #[component]
+    fn LeaderIdleToggleHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let mut idler = teammate("task-idler", "idler");
+        idler.is_idle = true;
+        let snapshots = vec![idler, teammate("task-busy", "busy")];
+        let test_store = hooks.use_const(move || {
+            let mut initial = crate::state::app_state_store::AppState::default();
+            seed_teammate_tasks(&mut initial, snapshots, true);
+            crate::state::store::AppStore::new(initial, None)
+        });
+        let mut leader_is_idle = hooks.use_state(|| false);
+        hooks.use_terminal_events(move |event| {
+            if matches!(
+                event,
+                TerminalEvent::Key(KeyEvent {
+                    kind: KeyEventKind::Press,
+                    ..
+                })
+            ) {
+                leader_is_idle.set(true);
+            }
+        });
+        let leader_is_idle = leader_is_idle.get();
+        element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    prebuilt_store: Some(test_store.clone()),
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        SpinnerWithVerb(
+                            message: "Thinking".to_string(),
+                            reduced_motion: true,
+                            response_length: 400usize,
+                            leader_is_idle: leader_is_idle,
+                        )
+                    }.into_any()),
+                )
+            }
+        }
+    }
+
+    /// CC keeps the teammate tree at index 1 of every spinner return, so
+    /// React keeps each line — and its idle count — when the leader goes idle
+    /// (`Spinner.tsx:288` after `:375`). Frame-driven: once the idle
+    /// teammate's count has passed 0s with the leader working, a key turns
+    /// the leader idle, and the line must go on counting rather than restart.
+    #[test]
+    fn the_tree_lines_keep_their_state_when_the_leader_goes_idle() {
+        use futures::StreamExt;
+        let (keys, events) = futures::channel::mpsc::unbounded();
+        let frames = futures::executor::block_on(async move {
+            let mut app = element!(LeaderIdleToggleHarness);
+            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 20),
+            ));
+            let mut frames = Vec::new();
+            let mut sent = false;
+            while let Some(canvas) = render_loop.next().await {
+                let text = canvas.to_string();
+                let counted =
+                    text.contains("@idler: Idle for ") && !text.contains("@idler: Idle for 0s");
+                let leader_idle = text.contains("Idle · teammates running");
+                frames.push(text);
+                if !sent && counted && !leader_idle {
+                    keys.unbounded_send(TerminalEvent::Key(KeyEvent::new(
+                        KeyEventKind::Press,
+                        KeyCode::Char('x'),
+                    )))
+                    .expect("send the key");
+                    sent = true;
+                } else if sent && leader_idle {
+                    break;
+                }
+            }
+            frames
+        });
+        let last = frames.last().expect("a frame");
+        assert!(
+            last.contains("@idler: Idle for ") && !last.contains("@idler: Idle for 0s"),
+            "frames={frames:?}"
+        );
     }
 
     #[test]

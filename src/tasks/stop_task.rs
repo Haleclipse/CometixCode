@@ -268,6 +268,8 @@ mod tests {
                 tool_use_id: Some("toolu_teammate".to_string()),
                 abort_controller: abort_controller.clone(),
                 unregister_cleanup: None,
+                spinner_verb: None,
+                past_tense_verb: None,
             },
             &store,
         );

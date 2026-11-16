@@ -1670,6 +1670,8 @@ mod tests {
                 tool_use_id: None,
                 abort_controller: AbortController::default(),
                 unregister_cleanup: None,
+                spinner_verb: None,
+                past_tense_verb: None,
             },
             store,
         );

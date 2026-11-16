@@ -15,4 +15,5 @@ pub mod system;
 pub mod system_prompt_sections;
 pub mod tool_limits;
 pub mod tools;
+pub mod turn_completion_verbs;
 pub mod xml;

@@ -111,6 +111,18 @@ pub async fn spawn_in_process_teammate(
             tool_use_id: context.tool_use_id,
             abort_controller: abort_controller.clone(),
             unregister_cleanup: Some(unregister_cleanup),
+            // CC `:171-172` — `sample(getSpinnerVerbs())`, `getSpinnerVerbs`
+            // reading `getInitialSettings()`.
+            spinner_verb: crate::utils::lodash::sample(
+                &crate::constants::spinner_verbs::get_spinner_verbs(Some(
+                    &crate::utils::settings::get_initial_settings(),
+                )),
+            )
+            .cloned(),
+            past_tense_verb: crate::utils::lodash::sample(
+                crate::constants::turn_completion_verbs::TURN_COMPLETION_VERBS,
+            )
+            .map(|verb| verb.to_string()),
         },
         &context.store,
     );
@@ -191,6 +203,24 @@ mod tests {
         assert_eq!(task.tool_use_id.as_deref(), Some("toolu_spawn"));
         assert!(task.description.starts_with("researcher: investigate"));
         assert!(!task.output_file.is_empty());
+        // CC `:171-172` — the tree line's two verbs are picked here.
+        let spinner_verbs = crate::constants::spinner_verbs::get_spinner_verbs(Some(
+            &crate::utils::settings::get_initial_settings(),
+        ));
+        assert!(
+            task.spinner_verb
+                .as_ref()
+                .is_some_and(|verb| spinner_verbs.contains(verb)),
+            "{:?}",
+            task.spinner_verb
+        );
+        assert!(
+            task.past_tense_verb.as_deref().is_some_and(|verb| {
+                crate::constants::turn_completion_verbs::TURN_COMPLETION_VERBS.contains(&verb)
+            }),
+            "{:?}",
+            task.past_tense_verb
+        );
 
         let teammate_context = output.teammate_context.unwrap();
         assert!(teammate_context.is_in_process);

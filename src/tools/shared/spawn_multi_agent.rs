@@ -813,6 +813,9 @@ fn register_out_of_process_teammate_task(params: RegisterOutOfProcessTeammateTas
             tool_use_id: params.tool_use_id.map(ToOwned::to_owned),
             abort_controller: abort_controller.clone(),
             unregister_cleanup: None,
+            // CC `:791-817` sets neither verb.
+            spinner_verb: None,
+            past_tense_verb: None,
         },
         params.store,
     );

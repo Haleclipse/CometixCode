@@ -38,6 +38,23 @@ pub struct ToolActivity {
     pub is_read: bool,
 }
 
+/// CC's `summarizeRecentActivities` takes the structural
+/// `{activityDescription?, isSearch?, isRead?}`, which a `ToolActivity` is
+/// (the teammate tree line passes `progress.recentActivities` straight in).
+impl crate::utils::collapse_read_search::RecentActivity for ToolActivity {
+    fn is_search(&self) -> bool {
+        self.is_search
+    }
+
+    fn is_read(&self) -> bool {
+        self.is_read
+    }
+
+    fn activity_description(&self) -> Option<String> {
+        self.activity_description.clone()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentProgress {
     pub tool_use_count: usize,
