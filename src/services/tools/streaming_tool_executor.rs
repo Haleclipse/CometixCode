@@ -124,6 +124,17 @@ impl StreamingToolExecutor {
         self.discarded = true;
     }
 
+    /// Stops the tools this executor started, through the controller they
+    /// all descend from, leaving the turn's own controller alone. Port-only:
+    /// when a model error ends the turn after synthetic error results for its
+    /// streamed tool_uses (`yieldMissingToolResultBlocks`), the port stops
+    /// those tools instead of letting them run unconsumed. CC's catch
+    /// (`query.ts:955-996`) aborts nothing, so the turn does not read as
+    /// aborted to the REPL (`REPL.tsx:4006-4009`, `:2901-2918`).
+    pub(crate) fn abort_started_tools(&self) {
+        self.sibling_abort_controller.abort();
+    }
+
     /// Add a tool to the execution queue.
     /// Maps to: CC `StreamingToolExecutor.addTool(block, assistantMessage)`.
     pub fn add_tool(&mut self, block: ToolUseBlock, assistant_message: AssistantMessage) {

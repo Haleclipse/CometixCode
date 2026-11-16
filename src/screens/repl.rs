@@ -785,13 +785,18 @@ struct RunningQuery {
 /// query is already running: the turn does not start, and each non-meta user
 /// message's text is queued as a prompt instead, to run once the guard is
 /// free. Meta ones (expanded skill content, tick prompts) are not replayed as
-/// user-visible text.
+/// user-visible text. An admitted turn restarts the turn clock, the first
+/// thing `onQuery`'s `try` does (`:3900` `resetTimingRefs()`).
 fn try_start_query(
     query_guard: &crate::utils::query_guard::QueryGuard,
+    reset_timing_refs: &(dyn Fn() + Send + Sync),
     new_messages: &[RenderableMessage],
 ) -> Option<u64> {
     use crate::utils::messages::UserMessageCarrier;
     let generation = query_guard.try_start();
+    if generation.is_some() {
+        reset_timing_refs();
+    }
     if generation.is_none() {
         crate::services::analytics::log_event(
             "tengu_concurrent_onquery_detected",
@@ -823,7 +828,12 @@ fn try_start_query(
 /// Maps to CC `onQueryImpl` returning at `!shouldQuery` (`REPL.tsx:3657-3671`)
 /// and `onQuery`'s finally (`:3945-3954`), for a turn `try_start_query`
 /// admitted that does not query: the loading state resets, and again once
-/// the guard is released if this turn still owned it.
+/// the guard is released if this turn still owned it. The finally's turn
+/// duration (`:4001-4030`) never fires here while there is no token budget:
+/// admission restarted the turn clock (`:3900`) a moment ago, in this same
+/// synchronous step, so the turn cannot have run past 30s. A budget would
+/// record even this short turn (`budgetInfo !== undefined`), so this path
+/// takes the same tail once the budget's REPL side has a producer.
 fn end_query_without_querying(
     query_guard: &crate::utils::query_guard::QueryGuard,
     reset_loading_state: &(dyn Fn() + Send + Sync),
@@ -1132,7 +1142,7 @@ impl ReplStartupDialogSnapshot {
 /// producing state here yet; each joins at its CC position when that state is
 /// ported. (`init-onboarding` is in CC's union but the function never returns
 /// it.)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FocusedInputDialog {
     MessageSelector,
     SandboxPermission,
@@ -2046,6 +2056,46 @@ fn append_history_messages(
     let mut entries = history.as_ref().clone();
     entries.extend(messages.into_iter().map(HistoryEntry::Message));
     *history = Arc::new(entries);
+}
+
+/// Maps to CC `REPL.tsx:2144-2155` and `:4024-4030`: the turn duration
+/// message lands after the history, counting only what `recordTranscript`
+/// will persist (`count(prev, isLoggableMessage)`): here the model-history
+/// entries `use_log_messages` records, never render-only rows. That matches
+/// this port's own transcript; it differs from CC's count where the port
+/// still keeps a row CC persists as render-only (system rows other than
+/// local-command output). The budget half waits on the token budget's REPL
+/// side (`bootstrap/state.ts:724-741`), which has no producer yet.
+fn append_turn_duration_message(
+    history_state: &mut State<Arc<Vec<HistoryEntry>>>,
+    duration_ms: u64,
+) {
+    let Some(mut history) = history_state.try_write() else {
+        return;
+    };
+    let mut entries = history.as_ref().clone();
+    let entry = turn_duration_entry(&entries, duration_ms);
+    entries.push(entry);
+    *history = Arc::new(entries);
+}
+
+fn turn_duration_entry(entries: &[HistoryEntry], duration_ms: u64) -> HistoryEntry {
+    let message_count = entries
+        .iter()
+        .filter(|entry| match entry {
+            HistoryEntry::Message(message) | HistoryEntry::ModelOnly(message) => {
+                crate::utils::session_storage::is_loggable_message(message)
+            }
+            HistoryEntry::Row(_) => false,
+        })
+        .count();
+    HistoryEntry::Message(Message::System(
+        crate::utils::messages::create_turn_duration_message(
+            duration_ms,
+            None,
+            Some(message_count),
+        ),
+    ))
 }
 
 /// A local command's answer that does not query: CC `{ messages,
@@ -4334,6 +4384,40 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to CC `REPL.tsx` `streamMode` + `responseLengthRef`.
     let mut stream_mode = hooks.use_state(|| SpinnerMode::Responding);
     let mut response_length_ref = hooks.use_ref(|| 0usize);
+    // Maps to CC `REPL.tsx:1353-1360`: the turn's wall clock. The spinner
+    // reads it every frame (`:6227-6229`) and the turn's end measures the
+    // turn with it (`:4004-4005`).
+    let loading_start_time_ref = hooks.use_ref(|| 0u64);
+    let total_paused_ms_ref = hooks.use_ref(|| 0u64);
+    let pause_start_time_ref = hooks.use_ref(|| Option::<u64>::None);
+    let reset_timing_refs: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let (mut loading_start_time_ref, mut total_paused_ms_ref, mut pause_start_time_ref) = (
+            loading_start_time_ref,
+            total_paused_ms_ref,
+            pause_start_time_ref,
+        );
+        loading_start_time_ref.set(crate::utils::task::framework::now_ms());
+        total_paused_ms_ref.set(0);
+        pause_start_time_ref.set(None);
+    });
+    // Maps to CC `REPL.tsx:1371` `wasQueryActiveRef`, and the test runtime's
+    // loading queue alongside it (see the reset where both are read).
+    let mut was_query_active_ref = hooks.use_ref(|| false);
+    let mut was_external_loading_ref = hooks.use_ref(|| false);
+    // Maps to CC `REPL.tsx:1390-1392` `swarmStartTimeRef`: the start of the
+    // first long turn that ended while in-process teammates still ran.
+    // `swarmBudgetInfoRef` (`:1393-1395`) waits on the token budget's REPL
+    // side, which has no producer yet.
+    let swarm_start_time_ref = hooks.use_ref(|| Option::<u64>::None);
+    #[cfg(test)]
+    if let Some(observer) = hooks.try_use_context::<tests::ReplTurnClockObserver>() {
+        *observer.refs.lock().unwrap() = Some(tests::TurnClockRefs {
+            loading_start_time: loading_start_time_ref,
+            total_paused_ms: total_paused_ms_ref,
+            pause_start_time: pause_start_time_ref,
+            swarm_start_time: swarm_start_time_ref,
+        });
+    }
     // Maps to CC `REPL.tsx:2006-2010`: the spinner overrides only compaction
     // progress sets (`:3273-3295`).
     let spinner_message = hooks.use_state(|| Option::<String>::None);
@@ -4751,6 +4835,39 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             crate::tools::bash_tool::bash_permissions::clear_speculative_checks();
         })
     };
+    // Maps to CC `REPL.tsx:4001-4030`, in `onQuery`'s finally once the turn
+    // still owned the guard (after `resetLoadingState`): a turn longer than
+    // 30s that was not aborted gets its duration — now, or, while in-process
+    // teammates still run, once they are all done (the effect at
+    // `:2137-2160`, below), measured from the first such turn's start. The
+    // budget condition waits on the token budget's REPL side; `proactiveActive`
+    // is false, the PROACTIVE build feature being off (`utils/feature_flags.rs`).
+    let record_turn_duration: Arc<dyn Fn(bool) + Send + Sync> = {
+        let app_store = app_store.clone();
+        Arc::new(move |aborted: bool| {
+            let turn_duration_ms = crate::utils::task::framework::now_ms()
+                .saturating_sub(loading_start_time_ref.get())
+                .saturating_sub(total_paused_ms_ref.get());
+            if turn_duration_ms <= 30_000 || aborted {
+                return;
+            }
+            let has_running_swarm_agents =
+                crate::tasks::in_process_teammate_task::get_all_in_process_teammate_tasks(
+                    &app_store.get().tasks,
+                )
+                .iter()
+                .any(|task| task.status == "running");
+            if has_running_swarm_agents {
+                let mut swarm_start_time_ref = swarm_start_time_ref;
+                if swarm_start_time_ref.get().is_none() {
+                    swarm_start_time_ref.set(Some(loading_start_time_ref.get()));
+                }
+            } else {
+                let mut history_state = history_state;
+                append_turn_duration_message(&mut history_state, turn_duration_ms);
+            }
+        })
+    };
     let inbox_poller_state =
         hooks.use_state(crate::hooks::use_inbox_poller::InboxPollerState::default);
     let mut classifier_approvals = hooks.use_state(ClassifierApprovalsState::default);
@@ -4888,6 +5005,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let app_store = app_store.clone();
         let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
         let query_guard = Arc::clone(&query_guard);
+        let reset_timing_refs = Arc::clone(&reset_timing_refs);
         let mock_pump_tx = mock_pump_tx.clone();
         let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
         async move {
@@ -5055,7 +5173,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     };
                     // `onQuery([])`: the accepted turn is already in history,
                     // so a refusal has nothing to queue.
-                    if let Some(generation) = try_start_query(&query_guard, &[]) {
+                    if let Some(generation) =
+                        try_start_query(&query_guard, &*reset_timing_refs, &[])
+                    {
                         // `onQuery([])` prepares the IDE integration too, from
                         // the store's clients (`REPL.tsx:3566-3569`).
                         prepare_ide_integration_for_query(&app_store.get().mcp.clients);
@@ -5820,6 +5940,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let query_pump_profile = crate::utils::debug::query_pump_profile_enabled();
         let query_guard_for_pump = Arc::clone(&query_guard);
         let reset_loading_state = Arc::clone(&reset_loading_state);
+        let record_turn_duration = Arc::clone(&record_turn_duration);
         async move {
             let mut query_pump_burst = QueryPumpBurstProfile::default();
             // Line-mode preview coalescing (CC 2.1.280, 100ms). The timer is
@@ -6179,6 +6300,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 // completes the turn.
                                 if query_guard_for_pump.end(ended.generation) {
                                     reset_loading_state();
+                                    record_turn_duration(
+                                        ended.handle.abort_controller.is_aborted(),
+                                    );
                                 }
                             }
                         }
@@ -6737,6 +6861,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let await_pending_hooks_for_submit = await_pending_hooks.clone();
         let query_guard_for_submit = Arc::clone(&query_guard);
         let reset_loading_state_for_submit = Arc::clone(&reset_loading_state);
+        let reset_timing_refs_for_submit = Arc::clone(&reset_timing_refs);
         let mut running_queries = running_queries;
         let mut conversation_id = conversation_id;
         move |request: ExecuteUserInputParams| {
@@ -6758,6 +6883,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 && query_guard_for_submit.reserve();
             let query_guard_for_submit = Arc::clone(&query_guard_for_submit);
             let reset_loading_state = Arc::clone(&reset_loading_state_for_submit);
+            let reset_timing_refs = Arc::clone(&reset_timing_refs_for_submit);
             let await_pending_hooks = await_pending_hooks_for_submit.clone();
             let app_store_for_submit = app_store_for_submit.clone();
             let prompt_submit_for_submit = prompt_submit_for_submit.clone();
@@ -6937,7 +7063,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // rows become `Message` entries, so the model
                         // projection sees them without a separate write.
                         if let Some(generation) =
-                            try_start_query(&query_guard_for_submit, &processed.messages)
+                            try_start_query(&query_guard_for_submit, &*reset_timing_refs, &processed.messages)
                         {
                             append_history_rows(&mut history_state, processed.messages);
                             // `onQueryImpl` resets the command's allowed
@@ -7095,7 +7221,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             // `handlePromptSubmit.ts:546-552` `clearLocalJSX`.
                             active_local_command_ui.set(None);
                             if let Some(generation) =
-                                try_start_query(&query_guard_for_submit, &processed.messages)
+                                try_start_query(&query_guard_for_submit, &*reset_timing_refs, &processed.messages)
                             {
                                 append_history_rows(&mut history_state, processed.messages);
                                 apply_repl_command_allowed_tools(&app_store_for_submit, &[]);
@@ -7192,7 +7318,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .messages;
                     // The rows reach `onQuery` without a query. The queries
                     // were all dropped above, so the guard admits the turn.
-                    if let Some(generation) = try_start_query(&query_guard_for_submit, &rows) {
+                    if let Some(generation) = try_start_query(&query_guard_for_submit, &*reset_timing_refs, &rows) {
                         append_history_rows(&mut history_state, rows);
                         apply_repl_command_allowed_tools(&app_store_for_submit, &result.allowed_tools);
                         end_query_without_querying(
@@ -7556,7 +7682,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         clear_local_command_ui_shown();
                     } else if let Some(generation) = {
                         clear_local_command_ui_shown();
-                        try_start_query(&query_guard_for_submit, &result.messages)
+                        try_start_query(&query_guard_for_submit, &*reset_timing_refs, &result.messages)
                     } {
                         // CC `handlePromptSubmit.ts:546-566` → `onQuery`, admitted.
                         // A query that started meanwhile is not interrupted:
@@ -7762,6 +7888,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let pending_responses_for_submit = pending_responses;
     let active_query_for_submit = active_query;
     let query_guard_for_on_submit = Arc::clone(&query_guard);
+    let reset_timing_refs_for_on_submit = Arc::clone(&reset_timing_refs);
     let permission_queue_for_submit = permission_queue;
     let execute_user_input_for_submit = execute_user_input.clone();
     let mut on_submit = move |submission: PromptSubmission| {
@@ -7974,6 +8101,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         use crate::utils::string_utils::JsTrim;
         if !submission.text.starts_with('!') && !submission.text.js_trim().starts_with('/') {
             user_input_on_processing_for_submit.set(Some(submission.text.clone()));
+            // The spinner shows from this render on, so the turn clock
+            // restarts now rather than reading from 0 (`:4540-4544`).
+            reset_timing_refs_for_on_submit();
         }
 
         // CC `handlePromptSubmit.ts:359-366`: the typed input as one
@@ -8052,6 +8182,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let mut active_query = active_query;
             let query_guard_for_inbox = Arc::clone(&query_guard);
             let reset_loading_state = Arc::clone(&reset_loading_state);
+            let reset_timing_refs = Arc::clone(&reset_timing_refs);
             let mut running_queries = running_queries;
             let mut permission_queue = permission_queue;
             let permission_store = permission_store.clone();
@@ -8251,8 +8382,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // CC `handleIncomingPrompt` → `onQuery([userMessage])`
                 // (`REPL.tsx:5373`): the message is written once the guard
                 // admits the turn, and queued as a prompt otherwise.
-                let Some(generation) = try_start_query(&query_guard_for_inbox, &result.messages)
-                else {
+                let Some(generation) = try_start_query(
+                    &query_guard_for_inbox,
+                    &*reset_timing_refs,
+                    &result.messages,
+                ) else {
                     return;
                 };
                 let query_params = result.query_params.clone();
@@ -9018,6 +9152,23 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // isExternalLoading`; the port's delayed mock responses
     // (`pending_responses`) are an external loading source.
     let query_is_loading = query_guard.is_active() || !pending_responses.read().is_empty();
+    // Maps to CC `REPL.tsx:1362-1374` (INC-4549): the render that first sees
+    // the query active restarts the turn clock, so the spinner it shows
+    // never reads the clock's 0. CC's external loading sources
+    // (`setIsExternalLoading(true)`, `:1382-1388`: remote, direct-connect and
+    // SSH sessions, session backgrounding) are not ported; only the test
+    // runtime's `pending_responses` queue loads externally here, and it
+    // restarts the clock as it starts.
+    let is_query_active = query_guard.is_active();
+    if is_query_active && !was_query_active_ref.get() {
+        reset_timing_refs();
+    }
+    was_query_active_ref.set(is_query_active);
+    let is_external_loading = !pending_responses.read().is_empty();
+    if is_external_loading && !was_external_loading_ref.get() {
+        reset_timing_refs();
+    }
+    was_external_loading_ref.set(is_external_loading);
     let user_input_on_processing_active = user_input_on_processing
         .read()
         .as_ref()
@@ -9027,13 +9178,38 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // `showSpinner` (`REPL.tsx:2245-2263`).
     let is_loading = query_is_loading;
     let spinner_app_snapshot = app_store.get();
-    // CC `REPL.tsx:2132-2135`.
-    let has_running_teammates =
-        crate::tasks::in_process_teammate_task::get_all_in_process_teammate_tasks(
-            &spinner_app_snapshot.tasks,
-        )
-        .iter()
-        .any(|task| task.status == "running");
+    // CC `REPL.tsx:988` `useAppState(s => s.tasks)` with `hasRunningTeammates`
+    // derived from it (`:2132-2135`). That derivation is this REPL's only
+    // reader of the tasks, so it subscribes to the answer itself: a teammate
+    // finishing re-renders the REPL and reaches the deferred turn duration
+    // below, and other task writes (agent progress) do not re-render it.
+    let has_running_teammates = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        crate::tasks::in_process_teammate_task::get_all_in_process_teammate_tasks(&state.tasks)
+            .iter()
+            .any(|task| task.status == "running")
+    });
+    // Maps to CC `REPL.tsx:2137-2160`: once no in-process teammate runs, the
+    // turn duration a long turn deferred lands, measured from that turn's
+    // start to now.
+    hooks.use_effect(
+        {
+            let (mut swarm_start_time_ref, mut history_state) =
+                (swarm_start_time_ref, history_state);
+            move || {
+                if has_running_teammates {
+                    return;
+                }
+                let Some(swarm_start_time) = swarm_start_time_ref.get() else {
+                    return;
+                };
+                let total_ms =
+                    crate::utils::task::framework::now_ms().saturating_sub(swarm_start_time);
+                swarm_start_time_ref.set(None);
+                append_turn_duration_message(&mut history_state, total_ms);
+            }
+        },
+        has_running_teammates,
+    );
     let pending_worker_request = spinner_app_snapshot.pending_worker_request.is_some();
     let is_brief_only = spinner_app_snapshot.is_brief_only;
     let in_progress_tool_use_ids_value = in_progress_tool_use_ids.read().clone();
@@ -9239,6 +9415,32 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         show_desktop_upsell_startup: show_desktop_upsell_startup.get(),
     });
     focused_input_dialog_ref.set(focused_input_dialog);
+    // Maps to CC `REPL.tsx:2780-2797`: while loading, the turn clock stands
+    // still for as long as a tool permission dialog has focus, recorded the
+    // moment the focus changes.
+    hooks.use_effect(
+        {
+            let (mut total_paused_ms_ref, mut pause_start_time_ref) =
+                (total_paused_ms_ref, pause_start_time_ref);
+            move || {
+                if !is_loading {
+                    return;
+                }
+                let is_paused = focused_input_dialog == Some(FocusedInputDialog::ToolPermission);
+                let now = crate::utils::task::framework::now_ms();
+                match pause_start_time_ref.get() {
+                    None if is_paused => pause_start_time_ref.set(Some(now)),
+                    Some(pause_start) if !is_paused => {
+                        total_paused_ms_ref
+                            .set(total_paused_ms_ref.get() + now.saturating_sub(pause_start));
+                        pause_start_time_ref.set(None);
+                    }
+                    _ => {}
+                }
+            }
+        },
+        (focused_input_dialog, is_loading),
+    );
     // The dialog slots exist only in CC's prompt-screen return; the transcript
     // return (:5850-5989) has none. So the focused dialog is mounted only on
     // the prompt screen, each at its CC slot in the single tree below, inside
@@ -10053,6 +10255,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     SpinnerWithVerb(
                         mode: stream_mode.get(),
                         response_length_ref: Some(response_length_ref),
+                        // `REPL.tsx:6227-6229`.
+                        loading_start_time_ref: Some(loading_start_time_ref),
+                        total_paused_ms_ref: Some(total_paused_ms_ref),
+                        pause_start_time_ref: Some(pause_start_time_ref),
                         // `REPL.tsx:6224`, `:6230-6231`.
                         message: spinner_message.read().clone().unwrap_or_default(),
                         override_color: spinner_color.get(),
@@ -20487,6 +20693,341 @@ mod tests {
         (handle, events, command_rx)
     }
 
+    #[derive(Clone, Copy)]
+    pub(super) struct TurnClockRefs {
+        pub(super) loading_start_time: iocraft::hooks::Ref<u64>,
+        pub(super) total_paused_ms: iocraft::hooks::Ref<u64>,
+        pub(super) pause_start_time: iocraft::hooks::Ref<Option<u64>>,
+        pub(super) swarm_start_time: iocraft::hooks::Ref<Option<u64>>,
+    }
+
+    /// Hands a test the REPL's turn clock (CC `REPL.tsx:1353-1395`), so it
+    /// can move the clock back instead of waiting out a long turn.
+    #[derive(Clone, Default)]
+    pub(super) struct ReplTurnClockObserver {
+        pub(super) refs: Arc<Mutex<Option<TurnClockRefs>>>,
+    }
+
+    fn turn_durations(probe: &ReplActiveQueryProbe) -> Vec<u64> {
+        let snapshot = probe.snapshot.lock().unwrap();
+        snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .model_messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::System(SystemMessage::TurnDuration { duration_ms, .. }) => {
+                            Some(*duration_ms)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn query_active(probe: &ReplActiveQueryProbe) -> bool {
+        probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.query_active)
+    }
+
+    /// A REPL mounted with a held query already running — admitted the way a
+    /// probe admits it, without `onQuery`'s clock reset — and its clock.
+    fn repl_with_running_query(
+        id: &str,
+        store: &crate::state::store::AppStore,
+    ) -> (
+        ReplActiveQueryProbe,
+        ReplTurnClockObserver,
+        (
+            async_channel::Sender<QueryEvent>,
+            async_channel::Receiver<crate::query::QueryCommand>,
+        ),
+        crate::tool::AbortController,
+        AnyElement<'static>,
+    ) {
+        let (handle, query_events, query_commands) = held_query_handle(id);
+        let abort = handle.abort_controller.clone();
+        let probe = ReplActiveQueryProbe {
+            start_active: true,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let observer = ReplTurnClockObserver::default();
+        let app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(observer.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        IsolatedRepl(app_store: Some(store.clone()))
+                    }
+                }
+            }
+        }
+        .into_any();
+        (probe, observer, (query_events, query_commands), abort, app)
+    }
+
+    fn turn_clock(observer: &ReplTurnClockObserver) -> TurnClockRefs {
+        observer
+            .refs
+            .lock()
+            .unwrap()
+            .expect("the REPL hands over its turn clock")
+    }
+
+    /// CC `REPL.tsx:1362-1374` (INC-4549): the render that first sees the
+    /// query active restarts the turn clock, so a query admitted without
+    /// `onQuery`'s reset does not read it from 0. Then `:4001-4030`: a turn
+    /// that ran past 30s records its duration once it ends.
+    #[tokio::test]
+    async fn a_long_turn_records_its_duration_when_it_ends_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (probe, observer, (query_events, _query_commands), _abort, mut app) =
+            repl_with_running_query("long-turn", &store);
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if query_active(&probe) {
+                break;
+            }
+        }
+        let mut clock = turn_clock(&observer);
+        let now = crate::utils::task::framework::now_ms();
+        assert!(
+            now.saturating_sub(clock.loading_start_time.get()) < 60_000,
+            "the clock restarted when the query became active"
+        );
+        clock.loading_start_time.set(now - 45_000);
+        query_events
+            .send(QueryEvent::Terminal(
+                crate::query::transitions::Terminal::new("completed"),
+            ))
+            .await
+            .unwrap();
+        eprintln!("long turn: waiting for its duration");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            let durations = turn_durations(&probe);
+            if !durations.is_empty() && canvas_lines(&frame).join("\n").contains(" for 4") {
+                assert_eq!(durations.len(), 1);
+                assert!((45_000..60_000).contains(&durations[0]), "{durations:?}");
+                break;
+            }
+        }
+    }
+
+    /// CC `REPL.tsx:4006-4009`: an aborted turn records no duration, however
+    /// long it ran.
+    #[tokio::test]
+    async fn an_aborted_long_turn_records_no_duration_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (probe, observer, (query_events, _query_commands), abort, mut app) =
+            repl_with_running_query("aborted-turn", &store);
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if query_active(&probe) {
+                break;
+            }
+        }
+        let mut clock = turn_clock(&observer);
+        clock
+            .loading_start_time
+            .set(crate::utils::task::framework::now_ms() - 45_000);
+        abort.abort();
+        query_events
+            .send(QueryEvent::Terminal(
+                crate::query::transitions::Terminal::new("aborted_streaming"),
+            ))
+            .await
+            .unwrap();
+        eprintln!("aborted turn: waiting for it to end");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if !query_active(&probe) {
+                break;
+            }
+        }
+        assert_eq!(turn_durations(&probe), Vec::<u64>::new());
+    }
+
+    /// CC `REPL.tsx:4011-4022` and `:2137-2160`: a long turn that ends while
+    /// an in-process teammate still runs records nothing yet, only its
+    /// start; once no teammate runs, the duration from that start lands.
+    #[tokio::test]
+    async fn a_long_turn_ending_while_teammates_run_defers_its_duration_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        Arc::make_mut(&mut initial.tasks).insert(
+            "teammate-1".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "teammate-1",
+                    "alice",
+                    "team",
+                ),
+            )),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let (probe, observer, (query_events, _query_commands), _abort, mut app) =
+            repl_with_running_query("swarm-turn", &store);
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if query_active(&probe) {
+                break;
+            }
+        }
+        let mut clock = turn_clock(&observer);
+        let turn_start = crate::utils::task::framework::now_ms() - 45_000;
+        clock.loading_start_time.set(turn_start);
+        query_events
+            .send(QueryEvent::Terminal(
+                crate::query::transitions::Terminal::new("completed"),
+            ))
+            .await
+            .unwrap();
+        eprintln!("swarm turn: waiting for it to end");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if !query_active(&probe) {
+                break;
+            }
+        }
+        assert_eq!(turn_durations(&probe), Vec::<u64>::new());
+        assert_eq!(clock.swarm_start_time.get(), Some(turn_start));
+
+        store.replace_with(|state| {
+            if let Some(task) = Arc::make_mut(&mut state.tasks).get_mut("teammate-1") {
+                if let crate::tasks::types::TaskState::InProcessTeammate(teammate) =
+                    Arc::make_mut(task)
+                {
+                    teammate.status = "completed".to_string();
+                }
+            }
+        });
+        eprintln!("swarm turn: waiting for the deferred duration");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            let durations = turn_durations(&probe);
+            if !durations.is_empty() {
+                assert_eq!(durations.len(), 1);
+                assert!(durations[0] >= 45_000, "{durations:?}");
+                break;
+            }
+        }
+        assert_eq!(clock.swarm_start_time.get(), None);
+    }
+
+    /// CC `REPL.tsx:2780-2797`: while loading, the turn clock stands still
+    /// for as long as a tool permission dialog has focus — the pause starts
+    /// when the dialog takes focus and adds to the paused total when it
+    /// leaves.
+    #[tokio::test]
+    async fn a_permission_dialog_holds_the_turn_clock_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (_probe, observer, _query_channels, query_abort, mut app) =
+            repl_with_running_query("paused-turn", &store);
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        frames.next().await.expect("the REPL ended");
+        let setter =
+            crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
+                .expect("the mounted REPL registers its queue setter");
+        let mut asking_context =
+            crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        asking_context.abort_controller = query_abort;
+        let ask = tokio::spawn(async move {
+            crate::hooks::tool_permission::handlers::interactive_handler::ask_through_permission_queue(
+                &setter,
+                crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
+                    racing_bash_request("toolu_paused"),
+                )
+                .with_asking_tool_use_context(&asking_context),
+            )
+            .await
+        });
+        eprintln!("paused turn: waiting for the dialog");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if canvas_lines(&frame)
+                .join("\n")
+                .contains("Do you want to proceed?")
+            {
+                break;
+            }
+        }
+        let mut clock = turn_clock(&observer);
+        assert!(
+            clock.pause_start_time.get().is_some(),
+            "the dialog paused the clock"
+        );
+        assert_eq!(clock.total_paused_ms.get(), 0);
+        clock
+            .pause_start_time
+            .set(Some(crate::utils::task::framework::now_ms() - 5_000));
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        eprintln!("paused turn: waiting for the dialog to close");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if !canvas_lines(&frame)
+                .join("\n")
+                .contains("Do you want to proceed?")
+            {
+                break;
+            }
+        }
+        assert_eq!(clock.pause_start_time.get(), None);
+        assert!(
+            clock.total_paused_ms.get() >= 5_000,
+            "{}",
+            clock.total_paused_ms.get()
+        );
+        let _ = ask.await;
+    }
+
     /// CC runs each `onQuery` call to its own end (`REPL.tsx:3757-3767`)
     /// under its own generation (`:3877`, `:3948`): a prompt submitted after
     /// `onCancel` starts at once beside the aborted query, whose interrupt
@@ -22130,6 +22671,52 @@ mod tests {
         );
     }
 
+    /// CC `REPL.tsx:4024-4030`: the turn duration message counts only what
+    /// `recordTranscript` will persist — loggable model-history entries, so
+    /// neither a progress tick nor a render-only row.
+    #[test]
+    fn turn_duration_counts_only_the_messages_the_transcript_keeps() {
+        let progress = Message::Progress(crate::types::message::ProgressMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            tool_use_id: "toolu_progress".to_string(),
+            parent_tool_use_id: "toolu_progress".to_string(),
+            data: crate::types::message::ToolUseProgressMessage::BashProgress {
+                output: "tick".to_string(),
+                full_output: "tick".to_string(),
+                elapsed_time_seconds: 1,
+                total_lines: 1,
+                total_bytes: None,
+                task_id: None,
+                timeout_ms: None,
+            },
+        });
+        let entries = vec![
+            HistoryEntry::Message(Message::User(crate::utils::messages::create_user_message(
+                "hello".to_string(),
+            ))),
+            HistoryEntry::Message(progress),
+            HistoryEntry::Row(RenderableMessage::user("render only", "row-uuid")),
+            HistoryEntry::ModelOnly(Message::Assistant(
+                crate::utils::messages::create_assistant_message("answer".to_string()),
+            )),
+        ];
+        let HistoryEntry::Message(Message::System(SystemMessage::TurnDuration {
+            duration_ms,
+            message_count,
+            budget_limit,
+            base,
+            ..
+        })) = turn_duration_entry(&entries, 45_000)
+        else {
+            panic!("a turn duration message");
+        };
+        assert_eq!(duration_ms, 45_000);
+        assert_eq!(message_count, Some(2));
+        assert_eq!(budget_limit, None);
+        assert!(!base.is_meta);
+    }
+
     /// CC `onQuery` (`REPL.tsx:3878-3893`): a refused turn queues each
     /// non-meta user message's `getContentText` as a prompt, in order; meta
     /// user messages and the other kinds are not replayed.
@@ -22162,7 +22749,7 @@ mod tests {
             ),
         ];
 
-        assert_eq!(try_start_query(&guard, &new_messages), None);
+        assert_eq!(try_start_query(&guard, &|| {}, &new_messages), None);
         let queued = crate::utils::message_queue_manager::get_command_queue();
         assert_eq!(
             queued

@@ -1007,6 +1007,31 @@ pub fn create_permission_retry_message(
     }
 }
 
+/// The `budget` parameter of CC `createTurnDurationMessage`
+/// (`utils/messages.ts:4430`), an inline `{ tokens, limit, nudges }` there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurnDurationBudget {
+    pub tokens: u64,
+    pub limit: u64,
+    pub nudges: u64,
+}
+
+/// Maps to: CC `utils/messages.ts:4428-4445#createTurnDurationMessage`.
+pub fn create_turn_duration_message(
+    duration_ms: u64,
+    budget: Option<TurnDurationBudget>,
+    message_count: Option<usize>,
+) -> crate::types::message::SystemMessage {
+    crate::types::message::SystemMessage::TurnDuration {
+        base: crate::types::message::SystemBase::new(),
+        duration_ms,
+        budget_tokens: budget.map(|budget| budget.tokens),
+        budget_limit: budget.map(|budget| budget.limit),
+        budget_nudges: budget.map(|budget| budget.nudges),
+        message_count,
+    }
+}
+
 /// Maps to: CC `utils/messages.ts` `isCompactBoundaryMessage(...)`.
 pub fn is_compact_boundary_message(message: &crate::types::message::Message) -> bool {
     matches!(

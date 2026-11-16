@@ -78,6 +78,11 @@ pub fn TurnDurationMessage(
             .unwrap_or_default();
         (!running.is_empty()).then(|| crate::tasks::pill_label::get_pill_label(&running))
     });
+    // Maps to: CC SystemTextMessage.tsx:360 — the setting hides the duration
+    // half; a budget still shows on its own (`:379-381`).
+    let show_turn_duration = crate::utils::config::load_global_config()
+        .show_turn_duration
+        .unwrap_or(true);
     let duration = if props.duration.trim().is_empty() {
         props
             .duration_ms
@@ -90,10 +95,10 @@ pub fn TurnDurationMessage(
         props.budget_tokens,
         props.budget_limit,
         props.budget_nudges,
-        !duration.trim().is_empty(),
+        show_turn_duration,
     );
 
-    if duration.trim().is_empty() && budget_suffix.is_empty() {
+    if !show_turn_duration && props.budget_limit.is_none() {
         return element! { View }.into_any();
     }
 
@@ -104,7 +109,7 @@ pub fn TurnDurationMessage(
         .as_ref()
         .map(|summary| format!(" · {summary} still running"))
         .unwrap_or_default();
-    let text = if duration.trim().is_empty() {
+    let text = if !show_turn_duration {
         format!("{budget_suffix}{summary_suffix}")
     } else {
         format!(
@@ -132,7 +137,7 @@ fn budget_suffix(
     budget_tokens: Option<u64>,
     budget_limit: Option<u64>,
     budget_nudges: u64,
-    has_duration: bool,
+    show_turn_duration: bool,
 ) -> String {
     let Some(limit) = budget_limit else {
         return String::new();
@@ -169,7 +174,7 @@ fn budget_suffix(
     };
     format!(
         "{}{}{}",
-        if has_duration { " · " } else { "" },
+        if show_turn_duration { " · " } else { "" },
         usage,
         nudges
     )
@@ -280,6 +285,33 @@ mod tests {
 
         let exhausted = render_turn_duration("5s", None, Some(4_200), Some(4_000), 2);
         assert!(exhausted.contains("4.2K used (4K min ✓) · 2 nudges"));
+    }
+
+    /// CC `SystemTextMessage.tsx:360`, `:376-394`: with `showTurnDuration`
+    /// off the duration half is gone; a budget still shows, without its
+    /// leading separator, and a row with neither renders nothing.
+    #[test]
+    fn turn_duration_setting_off_leaves_only_the_budget() {
+        struct ConfigRestore(Option<crate::utils::config::GlobalConfig>);
+        impl Drop for ConfigRestore {
+            fn drop(&mut self) {
+                crate::utils::config::replace_test_global_config(self.0.take());
+            }
+        }
+        let mut config = crate::utils::config::GlobalConfig::default();
+        config.show_turn_duration = Some(false);
+        let _restore = ConfigRestore(crate::utils::config::replace_test_global_config(Some(
+            config,
+        )));
+
+        let plain = render_turn_duration("", Some(45_000), None, None, 0);
+        assert_eq!(plain.trim(), "", "canvas=\n{plain}");
+
+        let budget = render_turn_duration("", Some(45_000), Some(1_200), Some(4_000), 0);
+        assert!(budget.contains("✻"), "canvas=\n{budget}");
+        assert!(budget.contains("1.2K / 4K (30%)"), "canvas=\n{budget}");
+        assert!(!budget.contains("for 45s"), "canvas=\n{budget}");
+        assert!(!budget.contains("· 1.2K"), "canvas=\n{budget}");
     }
 
     fn agent_task(id: &str, status: &str, is_backgrounded: bool) -> crate::tasks::types::TaskState {

@@ -5203,7 +5203,7 @@ fn attachment_transcript_type(message: &crate::types::message::AttachmentMessage
 /// [`attachment_type_is_withheld`]. Checked before any conversion so
 /// `recordTranscript`'s dedup walk only ever sees loggable messages, as
 /// `cleanMessagesForLogging` runs first there (:1414).
-fn is_loggable_message(message: &crate::types::message::Message) -> bool {
+pub(crate) fn is_loggable_message(message: &crate::types::message::Message) -> bool {
     match message {
         crate::types::message::Message::Progress(_) => false,
         crate::types::message::Message::Attachment(attachment) => {

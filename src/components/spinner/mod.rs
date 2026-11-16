@@ -102,6 +102,15 @@ pub struct SpinnerWithVerbProps {
     /// Ref-backed live response length. Maps to CC `responseLengthRef`, which
     /// updates per stream delta without forcing `REPL`/`Messages` to rerender.
     pub response_length_ref: Option<Ref<usize>>,
+    /// Maps to CC `loadingStartTimeRef`, `totalPausedMsRef` and
+    /// `pauseStartTimeRef` (`Spinner.tsx:62-64`): the REPL's turn clock
+    /// (`REPL.tsx:1354-1360`), read on every frame, so the elapsed time
+    /// survives the spinner unmounting and stands still while a permission
+    /// dialog has focus. `None` only in harnesses without a REPL, which
+    /// count from this component's mount.
+    pub loading_start_time_ref: Option<Ref<u64>>,
+    pub total_paused_ms_ref: Option<Ref<u64>>,
+    pub pause_start_time_ref: Option<Ref<Option<u64>>>,
     pub has_active_tools: bool,
     pub spinner_suffix: Option<String>,
     /// Explicit tip override (tests / message rows). Production Spinner reads
@@ -836,9 +845,49 @@ pub fn SpinnerWithVerb(
     let loading_start = hooks.use_const(|| Instant::now());
     // Depend on the frame tick so each interval re-samples wall time.
     let _frame_tick = frame.time_ms;
-    let elapsed_ms = props
+    let elapsed_ms = props.time_ms_override.unwrap_or_else(|| {
+        match (
+            props.loading_start_time_ref,
+            props.total_paused_ms_ref,
+            props.pause_start_time_ref,
+        ) {
+            // CC `SpinnerAnimationRow.tsx:101-106` (and `Spinner.tsx:255-259`):
+            // a pause in progress freezes the clock at its start.
+            (Some(loading_start_time), Some(total_paused_ms), Some(pause_start_time)) => {
+                let end = pause_start_time
+                    .get()
+                    .unwrap_or_else(crate::utils::task::framework::now_ms);
+                end.saturating_sub(loading_start_time.get())
+                    .saturating_sub(total_paused_ms.get())
+            }
+            _ => loading_start.elapsed().as_millis() as u64,
+        }
+    });
+    // The turn clock above restarts with each turn and stands still in a
+    // pause, so it only drives the timer and the tips (`elapsedSnapshot`,
+    // `Spinner.tsx:251-259`). Thinking status (`Date.now()`, `:159-195`),
+    // stall detection (`useStalledAnimation`'s `time`) and the thinking
+    // glimmer delay (`SpinnerAnimationRow.tsx:251-256`) run on monotonic
+    // clocks; this mount clock is the port's.
+    let mount_elapsed_ms = props
         .time_ms_override
         .unwrap_or_else(|| loading_start.elapsed().as_millis() as u64);
+    // CC `SpinnerAnimationRow.tsx:107-117`: while teammates run, the leader's
+    // clock can jump back (a new turn restarts it, a pause holds it), so the
+    // timer anchors to the earliest start seen; otherwise the anchor just
+    // follows the clock.
+    let now_ms = crate::utils::task::framework::now_ms();
+    let derived_start = now_ms.saturating_sub(elapsed_ms);
+    let mut turn_start_ref = hooks.use_ref(|| derived_start);
+    if !has_running_teammates || derived_start < turn_start_ref.get() {
+        turn_start_ref.set(derived_start);
+    }
+    // CC `SpinnerAnimationRow.tsx:179-181`.
+    let effective_elapsed_ms = if has_running_teammates {
+        elapsed_ms.max(now_ms.saturating_sub(turn_start_ref.get()))
+    } else {
+        elapsed_ms
+    };
     let anim_anchor_ms = hooks.use_state(|| frame.time_ms as u64);
     let anim_ms = if anim_paused {
         0
@@ -846,7 +895,7 @@ pub fn SpinnerWithVerb(
         (frame.time_ms as u64).saturating_sub(anim_anchor_ms.get())
     };
     let next_thinking_status =
-        next_thinking_status_state(thinking_status_state.get(), props.mode, elapsed_ms);
+        next_thinking_status_state(thinking_status_state.get(), props.mode, mount_elapsed_ms);
     if next_thinking_status != thinking_status_state.get() {
         thinking_status_state.set(next_thinking_status);
     }
@@ -868,18 +917,18 @@ pub fn SpinnerWithVerb(
     }
 
     let mut next_stalled = stalled_state.get();
-    if next_stalled.mount_time_ms == 0 && elapsed_ms > 0 {
-        next_stalled.mount_time_ms = elapsed_ms;
-        next_stalled.last_token_time_ms = elapsed_ms;
+    if next_stalled.mount_time_ms == 0 && mount_elapsed_ms > 0 {
+        next_stalled.mount_time_ms = mount_elapsed_ms;
+        next_stalled.last_token_time_ms = mount_elapsed_ms;
     }
     if current_response_length > next_stalled.last_response_length {
         next_stalled.last_response_length = current_response_length;
-        next_stalled.last_token_time_ms = elapsed_ms;
+        next_stalled.last_token_time_ms = mount_elapsed_ms;
     }
     let has_stall_reset_activity =
         spinner_stall_reset_activity(props.has_active_tools, leader_is_idle);
     if has_stall_reset_activity {
-        next_stalled.last_active_tool_time_ms = elapsed_ms;
+        next_stalled.last_active_tool_time_ms = mount_elapsed_ms;
     }
     if next_stalled != stalled_state.get() {
         stalled_state.set(next_stalled);
@@ -890,7 +939,7 @@ pub fn SpinnerWithVerb(
     } else {
         compute_stalled_intensity(
             next_stalled,
-            elapsed_ms,
+            mount_elapsed_ms,
             current_response_length,
             has_stall_reset_activity,
         )
@@ -1005,7 +1054,7 @@ pub fn SpinnerWithVerb(
     // or `SHOW_TOKENS_AFTER_MS` (30s). We always offer them immediately; width
     // gating and `token_count > 0` still apply. Do not thread `verbose` here.
     let wants_timer_and_tokens = true;
-    let timer = format_duration_ms(elapsed_ms);
+    let timer = format_duration_ms(effective_elapsed_ms);
     let timer_width = UnicodeWidthStr::width(timer.as_str());
     let leader_token_count = estimated_token_count_from_chars(displayed_response_length);
     // CC `SpinnerAnimationRow.tsx:186-189`.
@@ -1101,16 +1150,18 @@ pub fn SpinnerWithVerb(
 
     // Only a thinking part glows; without one (and so without
     // `thinking_only`) the color goes unused.
-    let thinking_color =
-        if effective_thinking_text.is_none() || reduced_motion || elapsed_ms < THINKING_DELAY_MS {
-            theme.inactive
-        } else {
-            utils::interpolate_terminal_color(
-                theme.inactive,
-                theme.inactive_shimmer,
-                utils::sine_opacity(anim_ms, THINKING_DELAY_MS, THINKING_GLOW_PERIOD_MS),
-            )
-        };
+    let thinking_color = if effective_thinking_text.is_none()
+        || reduced_motion
+        || mount_elapsed_ms < THINKING_DELAY_MS
+    {
+        theme.inactive
+    } else {
+        utils::interpolate_terminal_color(
+            theme.inactive,
+            theme.inactive_shimmer,
+            utils::sine_opacity(anim_ms, THINKING_DELAY_MS, THINKING_GLOW_PERIOD_MS),
+        )
+    };
     let has_status = !status_parts.is_empty();
     let first_row = element! {
         View(flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, margin_top: 1u32, width: 100pct) {
@@ -1996,6 +2047,41 @@ mod tests {
                 )
             }
         }
+    }
+
+    /// The REPL's turn clock: the turn began 100s ago, 10s of it already
+    /// paused, and a pause began 30s ago.
+    #[component]
+    fn TurnClockSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let now = crate::utils::task::framework::now_ms();
+        let loading_start_time_ref = hooks.use_ref(move || now - 100_000);
+        let total_paused_ms_ref = hooks.use_ref(|| 10_000u64);
+        let pause_start_time_ref = hooks.use_ref(move || Some(now - 30_000));
+        element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        SpinnerWithVerb(
+                            message: "Working".to_string(),
+                            reduced_motion: true,
+                            loading_start_time_ref: Some(loading_start_time_ref),
+                            total_paused_ms_ref: Some(total_paused_ms_ref),
+                            pause_start_time_ref: Some(pause_start_time_ref),
+                        )
+                    }.into_any()),
+                )
+            }
+        }
+    }
+
+    /// CC `SpinnerAnimationRow.tsx:101-106`: the elapsed time comes from the
+    /// REPL's refs, not from when the spinner mounted, and a pause in
+    /// progress holds it at the pause's start: 100s - 30s - 10s = 1m 0s.
+    #[test]
+    fn spinner_reads_the_repl_turn_clock_and_holds_during_a_pause() {
+        let text = render_text(element!(TurnClockSpinnerHarness));
+
+        assert!(text.contains("1m 0s"), "canvas=\n{text}");
     }
 
     #[test]

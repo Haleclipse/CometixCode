@@ -2044,8 +2044,8 @@ where
                                 return Ok(transitions::Terminal::new("aborted_streaming"));
                             }
                         }
-                        if streaming_tool_executor.is_some() {
-                            abort_controller.abort();
+                        if let Some(executor) = streaming_tool_executor.as_ref() {
+                            executor.abort_started_tools();
                         }
                         for user_message in &tool_results {
                             if event_tx
