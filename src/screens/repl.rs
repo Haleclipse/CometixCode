@@ -4099,8 +4099,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // REPL holds the task list store's subscription for the whole session, so
     // the spinner mounting and unmounting every turn never stops the store,
     // and it folds the expanded task view away once the list hides. Its value
-    // feeds the standalone task list (`:6279-6287`), not mounted yet.
-    let _tasks_v2 = crate::hooks::use_tasks_v2::use_tasks_v2_with_collapse_effect(&mut hooks);
+    // feeds the standalone task list (`:6279-6287`).
+    let tasks_v2 = crate::hooks::use_tasks_v2::use_tasks_v2_with_collapse_effect(&mut hooks);
+    // Maps to: CC `REPL.tsx:984`.
+    let show_expanded_todos = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        state.expanded_view == crate::state::app_state_store::ExpandedView::Tasks
+    });
     // The mount-only promote of the startup queue (CC
     // `context/notifications.tsx:292-296`) is NOT here: at the source that
     // effect lives inside `useNotifications`, so it rides every mount of every
@@ -10467,6 +10471,23 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         )
                     }.into_any()),
                     LocalCommandPanel::It2Setup { .. } | LocalCommandPanel::BackgroundHint => None,
+                }
+            }))
+
+            // Maps to: CC `REPL.tsx:6279-6287`: with no spinner to carry it,
+            // the expanded task list stands on its own, unless a local
+            // command's UI is up.
+            #(tasks_v2.clone().filter(|tasks| {
+                !show_spinner
+                    && screen.get() == Screen::Prompt
+                    && !active_local_command_ui_snapshot
+                        .as_ref()
+                        .is_some_and(|active| active.is_local_command_ui)
+                    && show_expanded_todos
+                    && !tasks.is_empty()
+            }).map(|tasks| element! {
+                View(width: 100pct, flex_direction: FlexDirection::Column) {
+                    crate::components::task_list_v2::TaskListV2(tasks: tasks, is_standalone: true)
                 }
             }))
 
@@ -20786,6 +20807,68 @@ mod tests {
             .lock()
             .unwrap()
             .expect("the REPL hands over its turn clock")
+    }
+
+    /// CC `REPL.tsx:6279-6287`: with the task view expanded and no spinner
+    /// to carry it, the task list stands on its own, its counts first. The
+    /// view is expanded after the first frame: on mount the list has not
+    /// loaded yet, reads as hidden, and folds the expanded view away
+    /// (`useTasksV2WithCollapseEffect`, `REPL.tsx:1169`), as CC's does.
+    #[tokio::test]
+    async fn the_expanded_task_list_stands_alone_without_a_spinner_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let task_list_id = format!("standalone-{}", uuid::Uuid::new_v4().simple());
+        let _list_guard = EnvVarGuard::set("CLAUDE_CODE_TASK_LIST_ID", &task_list_id);
+        let _tasks_guard = EnvVarGuard::set("CLAUDE_CODE_ENABLE_TASKS", "1");
+        for (subject, status) in [("Outline", "completed"), ("Write docs", "pending")] {
+            crate::utils::tasks::create_task(
+                &task_list_id,
+                crate::utils::tasks::NewTaskData {
+                    subject: subject.to_string(),
+                    description: String::new(),
+                    active_form: None,
+                    status: status.to_string(),
+                    owner: None,
+                    blocks: Vec::new(),
+                    blocked_by: Vec::new(),
+                    metadata: None,
+                },
+            )
+            .unwrap();
+        }
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.expanded_view = crate::state::app_state_store::ExpandedView::Tasks;
+        let store = crate::state::store::AppStore::new(initial, None);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                IsolatedRepl(app_store: Some(store.clone()))
+            }
+        };
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        frames.next().await.expect("the REPL ended");
+        assert_eq!(
+            store.get().expanded_view,
+            crate::state::app_state_store::ExpandedView::None,
+            "the list read as hidden on mount and folded the view"
+        );
+        store.replace_with(|state| {
+            state.expanded_view = crate::state::app_state_store::ExpandedView::Tasks;
+        });
+        loop {
+            let text = canvas_lines(&frames.next().await.expect("the REPL ended")).join("\n");
+            if text.contains("2 tasks (") {
+                assert!(text.contains("2 tasks (1 done, 1 open)"), "canvas=\n{text}");
+                assert!(text.contains("Write docs"), "canvas=\n{text}");
+                break;
+            }
+        }
+        let _ = crate::utils::tasks::reset_task_list(&task_list_id);
     }
 
     /// CC `REPL.tsx:1362-1374` (INC-4549): the render that first sees the

@@ -1202,11 +1202,25 @@ pub fn SpinnerWithVerb(
         }
     }
     .into_any();
-    // CC `:399-434`: index 1 is the tree, or else the budget and the next
-    // task or tip. (CC's expanded task list between them is not mounted
-    // here.)
+    // CC `:399-434`: index 1 is the tree; or else the expanded task list
+    // (`:408-414`); or else the budget and the next task or tip.
+    let show_expanded_todos = expanded_view == crate::state::app_state_store::ExpandedView::Tasks;
+    let expanded_tasks = tasks_v2
+        .as_ref()
+        .filter(|tasks| show_expanded_todos && !tasks.is_empty());
     let below = if teammate_tree.is_some() {
         Vec::new()
+    } else if let Some(tasks) = expanded_tasks {
+        vec![
+            element! {
+                View(width: 100pct, flex_direction: FlexDirection::Column) {
+                    MessageResponse {
+                        crate::components::task_list_v2::TaskListV2(tasks: std::sync::Arc::clone(tasks))
+                    }
+                }
+            }
+            .into_any(),
+        ]
     } else {
         let budget = props.budget_text.as_ref().map(|budget| {
             element! { MessageResponse(content: budget.clone(), color: Some(theme.inactive)) }
@@ -1228,6 +1242,7 @@ pub fn SpinnerWithVerb(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     // CC `Spinner()` (Spinner.tsx:578) advances its glyph every 120ms on the
     // shared clock. The startup screens used to mount a static
@@ -2057,16 +2072,14 @@ mod tests {
         use futures::StreamExt;
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
-        let _env_guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
             "cometix-spinner-tasks-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let _config_guard = crate::utils::test_env::EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
-        let _list_guard =
-            crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_TASK_LIST_ID", "spinner");
-        let _tasks_guard =
-            crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_ENABLE_TASKS", "1");
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _list_guard = EnvVarGuard::set("CLAUDE_CODE_TASK_LIST_ID", "spinner");
+        let _tasks_guard = EnvVarGuard::set("CLAUDE_CODE_ENABLE_TASKS", "1");
         let mut app = element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                 crate::state::app_state::AppStateProvider(
@@ -2101,6 +2114,70 @@ mod tests {
         loop {
             let text = frames.next().await.expect("the spinner ended").to_string();
             if text.contains("Implementing core…") && text.contains("Next: Write docs") {
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CC `Spinner.tsx:408-414`: with the task view expanded, the spinner
+    /// carries the task list instead of the next task or a tip.
+    #[tokio::test]
+    async fn spinner_carries_the_expanded_task_list_like_official() {
+        use futures::StreamExt;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-spinner-expanded-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _list_guard = EnvVarGuard::set("CLAUDE_CODE_TASK_LIST_ID", "expanded");
+        let _tasks_guard = EnvVarGuard::set("CLAUDE_CODE_ENABLE_TASKS", "1");
+        for (subject, status) in [("Outline", "in_progress"), ("Write docs", "pending")] {
+            crate::utils::tasks::create_task(
+                "expanded",
+                crate::utils::tasks::NewTaskData {
+                    subject: subject.to_string(),
+                    description: String::new(),
+                    active_form: None,
+                    status: status.to_string(),
+                    owner: None,
+                    blocks: Vec::new(),
+                    blocked_by: Vec::new(),
+                    metadata: None,
+                },
+            )
+            .unwrap();
+        }
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.expanded_view = crate::state::app_state_store::ExpandedView::Tasks;
+        let store = crate::state::store::AppStore::new(initial, None);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    prebuilt_store: Some(store),
+                    children: crate::state::app_state::ProviderChildren::new(|| element! {
+                        SpinnerWithVerb(reduced_motion: true)
+                    }.into_any()),
+                )
+            }
+        };
+        let mut frames = Box::pin(
+            app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(120, 30)),
+        );
+        loop {
+            let text = frames.next().await.expect("the spinner ended").to_string();
+            if text.contains("Write docs") {
+                // The verb row reads "Outline…" too; the task row carries
+                // its icon.
+                let row = format!(
+                    "{} Outline",
+                    crate::constants::figures::get().square_small_filled
+                );
+                assert!(text.contains(&row), "canvas=\n{text}");
+                assert!(!text.contains("Next:"), "canvas=\n{text}");
                 break;
             }
         }

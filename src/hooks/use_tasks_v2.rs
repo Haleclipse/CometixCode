@@ -330,9 +330,13 @@ impl Drop for TasksV2Subscription {
     }
 }
 
-/// The snapshot's identity — `Object.is` on the array CC's store returns.
-fn snapshot_identity(snapshot: &Option<Arc<Vec<TaskRecord>>>) -> Option<usize> {
-    snapshot.as_ref().map(|tasks| Arc::as_ptr(tasks) as usize)
+/// `Object.is` on two snapshots of the store: the same list, or both hidden.
+fn same_snapshot(a: &Option<Arc<Vec<TaskRecord>>>, b: &Option<Arc<Vec<TaskRecord>>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Maps to: CC `useTasksV2()` (`:218-229`): the task list for the persistent
@@ -346,15 +350,17 @@ pub fn use_tasks_v2(hooks: &mut Hooks) -> Option<Arc<Vec<TaskRecord>>> {
             crate::utils::teammate::is_team_lead(Some(&team_context.lead_agent_id))
         });
     // `useSyncExternalStore`: a store change re-renders only when the
-    // snapshot differs from the one this component last rendered.
+    // snapshot differs from the one this component last rendered. That one is
+    // held, not its address, so a later list can never reuse the address and
+    // pass for it.
     let changes = hooks.use_const(|| Arc::new(async_channel::bounded::<()>(1)));
     let mut revision = hooks.use_state(|| 0u64);
-    let mut rendered_identity = hooks.use_ref(|| Option::<usize>::None);
+    let mut rendered_snapshot = hooks.use_ref(|| Option::<Arc<Vec<TaskRecord>>>::None);
     hooks.use_future({
         let receiver = changes.1.clone();
         async move {
             while receiver.recv().await.is_ok() {
-                if snapshot_identity(&store().get_snapshot()) != rendered_identity.get() {
+                if !same_snapshot(&store().get_snapshot(), &rendered_snapshot.read()) {
                     revision += 1;
                 }
             }
@@ -393,7 +399,7 @@ pub fn use_tasks_v2(hooks: &mut Hooks) -> Option<Arc<Vec<TaskRecord>>> {
     } else {
         None
     };
-    rendered_identity.set(snapshot_identity(&snapshot));
+    rendered_snapshot.set(snapshot.clone());
     snapshot
 }
 

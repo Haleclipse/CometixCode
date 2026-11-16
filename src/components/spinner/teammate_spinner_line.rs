@@ -344,11 +344,11 @@ pub fn TeammateSpinnerLine(
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use iocraft::prelude::*;
 
     #[derive(Default, Props)]
-    pub(in crate::components::spinner) struct ExitOnceSizedProps<'a> {
+    pub(crate) struct ExitOnceSizedProps<'a> {
         pub width: u16,
         pub children: Vec<AnyElement<'a>>,
     }
@@ -358,7 +358,7 @@ pub(super) mod test_support {
     /// frame still carries the host terminal's (crossterm's) size; the frame
     /// this ends on is the one laid out at `width`.
     #[component]
-    pub(in crate::components::spinner) fn ExitOnceSized<'a>(
+    pub(crate) fn ExitOnceSized<'a>(
         props: &mut ExitOnceSizedProps<'a>,
         mut hooks: Hooks,
     ) -> impl Into<AnyElement<'a>> {
