@@ -331,18 +331,34 @@ pub fn SelectInputOption(
     // own editing in their parent key handler. Keep their controlled display
     // until they provide CC's input callbacks; never create a second editor.
     let editable = !props.on_input_change.is_default() || !props.on_submit.is_default();
-    let content: AnyElement<'static> = if props.show_label_with_value {
-        // CC :263-308.
-        let mut row: Vec<AnyElement<'static>> = vec![
-            element! {
-                Text(content: props.label.clone(), color: label_color, wrap: TextWrap::NoWrap)
-            }
-            .into_any(),
-        ];
+    // CC :263-308 is a fragment: label, separator and input/value sit directly
+    // in the row box next to the index, so each wraps or truncates in its own
+    // column.
+    let content: Vec<AnyElement<'static>> = if props.show_label_with_value {
+        // Only the last text in the row shrinks. Yoga shares an overflow
+        // between label and value by basis; under taffy that share is a
+        // fractional width, which iocraft's Text measures floored and draws
+        // rounded, so the wrapped rows and the row's height disagree. A label
+        // followed by a separator or value keeps its width instead, so where
+        // CC also wraps the label to make room, only the value gives way here
+        // (UI-047).
+        let label = element! {
+            Text(content: props.label.clone(), color: label_color, wrap: TextWrap::Wrap)
+        };
+        let mut row: Vec<AnyElement<'static>> =
+            vec![if props.is_focused || !props.input_value.is_empty() {
+                element! { View(flex_shrink: 0.0f32) { #(Some(label)) } }.into_any()
+            } else {
+                label.into_any()
+            }];
         if props.is_focused {
+            // The separator is fixed width like the index: a shrinking ", "
+            // would lose its space before the input.
             row.push(
                 element! {
-                    Text(content: separator.clone(), color: theme.suggestion, wrap: TextWrap::NoWrap)
+                    View(flex_shrink: 0.0f32) {
+                        Text(content: separator.clone(), color: theme.suggestion, wrap: TextWrap::Wrap)
+                    }
                 }
                 .into_any(),
             );
@@ -360,22 +376,21 @@ pub fn SelectInputOption(
                     on_exit: { let exit = props.on_exit.clone(); move |_| exit(()) },
                 )
             }.into_any() } else { element! {
-                Text(content: if props.input_value.is_empty() { props.placeholder.clone().unwrap_or_default() } else { props.input_value.clone() }, dim: props.input_value.is_empty(), wrap: TextWrap::NoWrap)
+                // Stands in for the TextInput, whose text is `truncate-end`
+                // (BaseTextInput.tsx:144).
+                Text(content: if props.input_value.is_empty() { props.placeholder.clone().unwrap_or_default() } else { props.input_value.clone() }, dim: props.input_value.is_empty(), wrap: TextWrap::TruncateEnd)
             }.into_any() });
         } else if !props.input_value.is_empty() {
             row.push(
                 element! {
-                    Text(content: format!("{separator}{}", props.input_value), wrap: TextWrap::NoWrap)
+                    Text(content: format!("{separator}{}", props.input_value), wrap: TextWrap::Wrap)
                 }
                 .into_any(),
             );
         }
-        element! {
-            View(flex_direction: FlexDirection::Row) { #(row) }
-        }
-        .into_any()
+        row
     } else if props.is_focused && editable {
-        element! {
+        vec![element! {
                 crate::components::text_input::TextInput(
                     value: Some(input_value), cursor_offset: Some(cursor),
                     focus: props.is_focused && !props.images_selected,
@@ -388,7 +403,7 @@ pub fn SelectInputOption(
                     on_submit: { let submit = props.on_submit.clone(); move |value| submit(value) },
                     on_exit: { let exit = props.on_exit.clone(); move |_| exit(()) },
                 )
-            }.into_any()
+            }.into_any()]
     } else {
         // CC :341-345 — value, else placeholder/label in inactive.
         let has_value = !props.input_value.is_empty();
@@ -400,14 +415,16 @@ pub fn SelectInputOption(
                 .clone()
                 .unwrap_or_else(|| props.label.clone())
         };
-        element! {
-            Text(
-                content: display,
-                color: (!has_value).then_some(theme.inactive),
-                wrap: TextWrap::NoWrap,
-            )
-        }
-        .into_any()
+        vec![
+            element! {
+                Text(
+                    content: display,
+                    color: (!has_value).then_some(theme.inactive),
+                    wrap: TextWrap::Wrap,
+                )
+            }
+            .into_any(),
+        ]
     };
 
     // CC :245-246.
@@ -481,7 +498,11 @@ pub fn SelectInputOption(
     let is_focused = props.is_focused;
 
     element! {
-        View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32) {
+        // CC :249 `flexShrink={0}`. SelectMulti puts this box alone in a row
+        // (`<Box gap={1}>`), where Yoga measures its basis at most the row's
+        // width; taffy measures the unwrapped width, so cap it at the row.
+        // In Select's column the cap is the width it already stretches to.
+        View(flex_direction: FlexDirection::Column, flex_shrink: 0.0f32, max_width: 100pct) {
             SelectOption(
                 is_focused: props.is_focused,
                 is_selected: props.is_selected,
@@ -489,15 +510,28 @@ pub fn SelectInputOption(
                 show_scroll_up: props.show_scroll_up,
                 declare_cursor: Some(false),
             ) {
-                View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
-                    Text(content: padded_index, dim: true, wrap: TextWrap::NoWrap)
-                    #(children)
+                // CC :257-260 `flexShrink={layout === 'compact' ? 0 : undefined}`
+                // holding wrapping text: PORTING.md `Ink row box holding
+                // wrapping text`, in both layouts. Expanded's default shrink
+                // already leaves the pointer its column under Yoga (the box's
+                // basis outweighs it); compact's overflow squeezes the pointer
+                // there, which UI-046 does not reproduce. Only the label,
+                // value and input shrink.
+                View(flex_direction: FlexDirection::Row, flex_shrink: 99.0f32) {
+                    View(flex_shrink: 0.0f32) {
+                        Text(content: padded_index, dim: true, wrap: TextWrap::Wrap)
+                    }
+                    #((!children.is_empty()).then(|| element! {
+                        View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32) {
+                            #(children)
+                        }
+                    }))
                     #(content)
                 }
             }
             #(description.map(|desc| element! {
                 View(padding_left: desc_padding) {
-                    Text(content: desc, color: desc_color, dim: dim_description, wrap: TextWrap::NoWrap)
+                    Text(content: desc, color: desc_color, dim: dim_description, wrap: TextWrap::Wrap)
                 }
             }))
             #(if image_ids.is_empty() { None } else { Some(element! {

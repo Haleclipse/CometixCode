@@ -692,6 +692,95 @@ mod tests {
         );
     }
 
+    fn compact_rows_with_a_long_input_value(
+        width: u32,
+        focused_index: usize,
+        editable: bool,
+    ) -> Vec<String> {
+        // The editable input's TextInput reads the store and keybindings.
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let canvas = element! {
+            ContextProvider(value: Context::owned(store)) {
+            ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                View(width: width, flex_direction: FlexDirection::Column) {
+                    Select(
+                        options: vec![
+                            SelectOptionData { label: "First".to_string(), value: "x".to_string(), ..Default::default() },
+                            SelectOptionData {
+                                label: "Yes".to_string(),
+                                value: "in".to_string(),
+                                input: Some(SelectInputOptionData {
+                                    value: "and tell Claude to do something quite different next time around".to_string(),
+                                    show_label_with_value: true,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            SelectOptionData { label: "No".to_string(), value: "no".to_string(), ..Default::default() },
+                        ],
+                        focused_index: focused_index,
+                        inline_descriptions: true,
+                        visible_option_count: 5usize,
+                        layout: SelectLayout::Compact,
+                        on_input_change: if editable { Handler::from(|_: (String, String)| {}) } else { Handler::default() },
+                    )
+                }
+            }
+            }
+            }
+        }
+        .render(Some(width as usize));
+        let mut lines = canvas_lines(&canvas);
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines
+    }
+
+    /// CC `select-input-option.tsx:257-307`: an unfocused input option's
+    /// value is its own Text beside the label, so a value too long for the
+    /// row wraps under itself and the next option starts below it. It used
+    /// to run off the screen edge on one row.
+    #[test]
+    fn compact_input_value_wraps_under_itself_inside_its_own_option() {
+        assert_eq!(
+            compact_rows_with_a_long_input_value(40, 0, false),
+            [
+                "❯ 1. First",
+                "  2. Yes, and tell Claude to do",
+                "        something quite different next",
+                "        time around",
+                "  3. No",
+            ]
+        );
+    }
+
+    /// CC's focused input is a TextInput whose rows are `truncate-end`
+    /// (BaseTextInput.tsx:144): it ends at the row's edge instead of wrapping.
+    #[test]
+    fn compact_focused_input_value_stops_at_the_row_edge() {
+        assert_eq!(
+            compact_rows_with_a_long_input_value(40, 1, true),
+            [
+                "  1. First",
+                "❯ 2. Yes, and tell Claude to do somethin",
+                "  3. No",
+            ]
+        );
+        assert_eq!(
+            compact_rows_with_a_long_input_value(40, 1, false),
+            [
+                "  1. First",
+                "❯ 2. Yes, and tell Claude to do somethi…",
+                "  3. No",
+            ]
+        );
+    }
+
     #[test]
     fn select_matches_original_kitty_react_node_two_column_projection() {
         let current_theme = *theme::current();

@@ -510,7 +510,7 @@ pub fn SelectMulti<'a>(
                     // via SelectInputOption with the checkbox as children.
                     if let Some(input) = option.input.clone() {
                         return element! {
-                            View(key: option.value.clone(), flex_direction: FlexDirection::Row, flex_shrink: 0.0f32, column_gap: 1u32) {
+                            View(key: option.value.clone(), flex_direction: FlexDirection::Row, column_gap: 1u32) {
                                 SelectInputOption(
                                     label: option.label.clone(),
                                     index: i,
@@ -555,7 +555,7 @@ pub fn SelectMulti<'a>(
                         width = max_index_width,
                     );
                     element! {
-                        View(key: option.value.clone(), flex_direction: FlexDirection::Row, flex_shrink: 0.0f32, column_gap: 1u32) {
+                        View(key: option.value.clone(), flex_direction: FlexDirection::Row, column_gap: 1u32) {
                             SelectOption(
                                 is_focused: is_option_focused,
                                 // CC :169 — selection state is shown via the checkbox instead.
@@ -564,18 +564,26 @@ pub fn SelectMulti<'a>(
                                 show_scroll_up: are_more_options_above && is_first_visible_option,
                                 description: option.description.clone(),
                             ) {
-                                // CC ListItem row is gap={1} between all children; Cometix
-                                // ListItem only separates the indicator with an explicit
-                                // space, so this Row carries the inter-child gap.
-                                View(flex_direction: FlexDirection::Row, flex_shrink: 0.0f32, column_gap: 1u32) {
+                                // CC passes these three Texts straight into ListItem's
+                                // `gap={1}` row. Under taffy they need a row box taking
+                                // the shrink so the label wraps beside the index and
+                                // checkbox: PORTING.md `Ink row box holding wrapping
+                                // text` (the gap moves into the box with them).
+                                View(flex_direction: FlexDirection::Row, flex_shrink: 99.0f32, column_gap: 1u32) {
                                     #(if !props.hide_indexes {
                                         // CC :176-178.
-                                        Some(element! { Text(content: padded_index.clone(), dim: true, wrap: TextWrap::NoWrap) })
+                                        Some(element! {
+                                            View(flex_shrink: 0.0f32) {
+                                                Text(content: padded_index.clone(), dim: true, wrap: TextWrap::Wrap)
+                                            }
+                                        })
                                     } else { None })
                                     // CC :179-181 — checkbox carries the success color.
-                                    Text(content: format!("[{}]", if is_selected { TICK } else { " " }), color: checkbox_color, wrap: TextWrap::NoWrap)
+                                    View(flex_shrink: 0.0f32) {
+                                        Text(content: format!("[{}]", if is_selected { TICK } else { " " }), color: checkbox_color, wrap: TextWrap::Wrap)
+                                    }
                                     // CC :182-184 — label colors on focus only (not selection).
-                                    Text(content: option.label.clone(), color: is_option_focused.then_some(theme.suggestion), wrap: TextWrap::NoWrap)
+                                    Text(content: option.label.clone(), color: is_option_focused.then_some(theme.suggestion), wrap: TextWrap::Wrap)
                                 }
                             }
                         }
@@ -738,6 +746,73 @@ mod tests {
         assert_eq!(select_multi_toggle(Vec::new(), "a"), vec!["a".to_string()]);
         assert_eq!(select_multi_window_start(4, 3, 10), 2);
         assert_eq!(select_multi_window_start(1, 3, 2), 0);
+    }
+
+    fn rows_with_a_long_middle_option(width: u32, middle: SelectOptionData) -> Vec<String> {
+        let canvas = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                View(width: width, flex_direction: FlexDirection::Column) {
+                    SelectMulti(options: vec![option("alpha"), middle, option("gamma")])
+                }
+            }
+        }
+        .render(Some(width as usize));
+        let mut lines = canvas_lines(&canvas);
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines
+    }
+
+    /// CC SelectMulti.tsx:165-187: a label too long for its row wraps under
+    /// itself, and the option below starts under the wrapped rows. It used to
+    /// run off the screen edge on one row.
+    #[test]
+    fn select_multi_long_label_wraps_under_itself() {
+        assert_eq!(
+            rows_with_a_long_middle_option(
+                40,
+                option(
+                    "Yes, and don't ask again for SendMessage commands in a directory with a long name"
+                ),
+            ),
+            [
+                "❯ 1. [ ] alpha",
+                "  2. [ ] Yes, and don't ask again for",
+                "         SendMessage commands in a",
+                "         directory with a long name",
+                "  3. [ ] gamma",
+            ]
+        );
+    }
+
+    /// CC SelectMulti.tsx:124-163: the same for an input option's value, the
+    /// checkbox staying beside the index.
+    #[test]
+    fn select_multi_long_input_value_wraps_under_itself() {
+        assert_eq!(
+            rows_with_a_long_middle_option(
+                40,
+                SelectOptionData {
+                    label: "Yes".to_string(),
+                    value: "in".to_string(),
+                    input: Some(super::super::select::SelectInputOptionData {
+                        value: "and tell Claude to do something quite different next time around"
+                            .to_string(),
+                        show_label_with_value: true,
+                        ..Default::default()
+                    }),
+                    ..SelectOptionData::default()
+                },
+            ),
+            [
+                "❯ 1. [ ] alpha",
+                "  2. [ ] Yes, and tell Claude to do",
+                "            something quite different",
+                "            next time around",
+                "  3. [ ] gamma",
+            ]
+        );
     }
 
     #[test]
