@@ -384,11 +384,10 @@ mod tests {
         );
     }
 
-    // Long labels still differ between measured height and rendered wrapping
-    // under narrow constraints. User deferred research on 2026-09-13;
-    // keep complete label, status-color and retry assertions for later study.
+    // The long label wraps inside its own Compact option (PORTING.md
+    // `Ink row box holding wrapping text`); before that its layout height was
+    // one row and the wrapped rows were clipped.
     #[test]
-    #[ignore = "Deferred RecentDenials measurement/draw clipping; see research/layout-regressions-deferred-0913.md"]
     fn recent_denials_matches_official_wrapped_status_display_and_retry() {
         // CC :92-98 and Select :863: nested Text is one flow, including the
         // status icon and inactive retry suffix; long command labels must not clip.

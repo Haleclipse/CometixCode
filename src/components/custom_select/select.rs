@@ -428,16 +428,21 @@ pub fn Select(props: &SelectProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                     //
                     // Deliberate deviation from `:857`
                     // `<Box flexDirection="row" flexShrink={0}>`. Yoga sizes
-                    // that box at most the row's width, so a long label wraps
-                    // inside it and the option grows by the wrapped rows.
-                    // Taffy sizes a row item at its unwrapped width; kept
-                    // from shrinking, the label is laid out as one row and
-                    // its wrapped rows are drawn over the next option. So
-                    // the box gives way here, ahead of ListItem's indicator
-                    // and tick (CC's own `flexShrink={99}`, `:885`), and
-                    // inside it only the label shrinks: the label takes the
-                    // width left in the row and wraps in layout. PORTING.md
-                    // `Ink row box holding wrapping text`.
+                    // that box at most the row's whole width, so a long label
+                    // wraps inside it and the option grows by the wrapped
+                    // rows. Taffy sizes a row item at its unwrapped width;
+                    // kept from shrinking, the label is laid out as one row
+                    // and its wrapped rows are drawn over the next option.
+                    // So the box gives way here, ahead of ListItem's
+                    // indicator and tick (CC's own `flexShrink={99}`,
+                    // `:887`), and inside it only the label shrinks: the
+                    // label takes the width left in the row and wraps in
+                    // layout. Where Yoga's box overflows (its widest wrapped
+                    // line plus indicator, gap and index exceeds the row),
+                    // CC squeezes the indicator and the index's padding and
+                    // can keep a label on one row that this wraps; that
+                    // squeeze is not reproduced. PORTING.md `Ink row box
+                    // holding wrapping text`.
                     SelectLayout::Compact => element! {
                         SelectOption(
                             key: option.value.clone(),
@@ -657,7 +662,9 @@ mod tests {
 
     /// The label alone gives way: however many rows it wraps onto, the
     /// indicator keeps its column, the index its width, and a selected
-    /// option's tick its cell at the end of the row.
+    /// option's tick its cell at the end of the row. This pins the
+    /// deviation, not CC: at these widths Yoga's box overflows and CC
+    /// squeezes the indicator (and at 60 columns, selected, the tick).
     #[test]
     fn compact_long_label_leaves_the_indicator_index_and_tick_their_columns() {
         assert_eq!(
