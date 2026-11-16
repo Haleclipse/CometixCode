@@ -49,34 +49,24 @@ pub fn collect_context_data(request: &ContextCommandRequest) -> ContextData {
     })
 }
 
-/// Maps to CC `renderToAnsiString(<ContextVisualization data={data} />)`,
-/// whose render wraps the tree in ThemeProvider (`ink.ts:12-23`).
-pub fn render_context_to_ansi(data: ContextData, columns: u16) -> Result<String, String> {
-    let mut element = element! {
-        crate::components::design_system::theme_provider::ThemeProvider {
-            ContextVisualization(data: data)
-        }
-    };
-    let canvas = element.render(Some(columns.max(1) as usize));
-    let mut bytes = Vec::new();
-    canvas
-        .write_ansi(&mut bytes)
-        .map_err(|error| format!("failed to encode context visualization: {error}"))?;
-    let mut output = String::from_utf8(bytes)
-        .map_err(|error| format!("context visualization was not UTF-8: {error}"))?;
-    while output.ends_with('\n') || output.ends_with('\r') {
-        output.pop();
-    }
-    Ok(output)
-}
-
 /// Maps to: CC `commands/context/context.tsx#call`.
 ///
 /// The REPL invokes this on its command worker, so memory/config discovery and
 /// static rendering never execute in the retained update frame.
-pub fn call(request: &ContextCommandRequest) -> Result<String, String> {
-    let width = request.terminal_width.unwrap_or(80);
-    render_context_to_ansi(collect_context_data(request), width)
+///
+/// The terminal width sizes the grid (`analyzeContextUsage(…, terminalWidth)`,
+/// `:46-58`); the layout is 80 columns whatever the terminal:
+/// `renderToAnsiString(<ContextVisualization/>)` (`:65`) passes no width, so
+/// its PassThrough stream has no `columns` and Ink falls back to 80
+/// (`ink.tsx:257`, `staticRender.tsx:64-71`). The transcript then wraps the
+/// output to the terminal like any other command output.
+pub async fn call(request: &ContextCommandRequest) -> Result<String, String> {
+    let data = collect_context_data(request);
+    Ok(crate::utils::static_render::render_to_ansi_string(
+        element! { ContextVisualization(data: data) }.into_any(),
+        None,
+    )
+    .await)
 }
 
 #[cfg(test)]
@@ -104,7 +94,7 @@ mod tests {
         })];
         let mut request = ContextCommandRequest::new(&context);
         request.terminal_width = Some(100);
-        let output = call(&request).expect("context output");
+        let output = futures::executor::block_on(call(&request)).expect("context output");
         assert!(output.contains("Context Usage"), "output=\n{output}");
         assert!(
             output.contains("Estimated usage by category"),

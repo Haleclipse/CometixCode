@@ -32,7 +32,14 @@ pub async fn render_to_ansi_string(node: AnyElement<'static>, columns: Option<us
     if output.ends_with(b"\r\n") {
         output.truncate(output.len() - 2);
     }
-    String::from_utf8(output)
+    // renderFullFrame opens the frame with the first cell's own style diff;
+    // Canvas writes an SGR reset ahead of the first row. Drop it, so a
+    // caller's `trim()` reaches the frame's real leading whitespace
+    // (`UserLocalCommandOutputMessage.tsx:28` trims the /context output).
+    let output = output
+        .strip_prefix(b"\x1b[0m".as_slice())
+        .unwrap_or(&output);
+    String::from_utf8(output.to_vec())
         .expect("canvas emits UTF-8")
         .replace("\r\n", "\n")
 }
@@ -68,6 +75,29 @@ mod tests {
         let ansi =
             render_to_ansi_string(element! { Text(content: "one frame") }.into_any(), None).await;
         assert_eq!(strip_ansi_escapes::strip_str(ansi), "one frame");
+    }
+
+    /// CC ink/log-update.ts#renderFullFrame opens the frame with the first
+    /// cell's own style, so a padded first row starts with a plain space that
+    /// a caller's trim removes (`UserLocalCommandOutputMessage.tsx:28`).
+    #[tokio::test]
+    async fn static_render_starts_with_the_first_cell_like_official() {
+        let ansi = render_to_ansi_string(
+            element! {
+                View(padding_left: 1u32) {
+                    Text(content: "Context Usage", weight: Weight::Bold)
+                }
+            }
+            .into_any(),
+            None,
+        )
+        .await;
+        assert!(ansi.starts_with(' '), "{ansi:?}");
+        assert_eq!(
+            strip_ansi_escapes::strip_str(ansi.trim()).trim_end(),
+            "Context Usage",
+            "{ansi:?}"
+        );
     }
 
     /// CC ink/log-update.ts#renderFullFrame uses lines.join('\n').

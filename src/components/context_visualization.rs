@@ -260,8 +260,10 @@ pub fn ContextVisualization(
                                             Text(content: "Loaded".to_string(), dim: true, wrap: TextWrap::NoWrap)
                                             #(loaded.iter().map(|tool| element! {
                                                 View(flex_direction: FlexDirection::Row) {
-                                                    Text(content: format!("└ {}: ", tool.name), wrap: TextWrap::NoWrap)
-                                                    Text(content: format!("{} tokens", format_tokens(tool.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                                    Text(content: format!("└ {}: ", tool.name), wrap: TextWrap::Wrap)
+                                                    View(flex_shrink: 0.0f32) {
+                                                        Text(content: format!("{} tokens", format_tokens(tool.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                                    }
                                                 }
                                             }).collect::<Vec<_>>())
                                         }
@@ -272,7 +274,7 @@ pub fn ContextVisualization(
                                         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                                             Text(content: "Available".to_string(), dim: true, wrap: TextWrap::NoWrap)
                                             #(available.iter().map(|tool| element! {
-                                                Text(content: format!("└ {}", tool.name), dim: true, wrap: TextWrap::NoWrap)
+                                                Text(content: format!("└ {}", tool.name), dim: true, wrap: TextWrap::Wrap)
                                             }).collect::<Vec<_>>())
                                         }
                                     }.into_any());
@@ -281,8 +283,10 @@ pub fn ContextVisualization(
                             } else {
                                 data.mcp_tools.iter().map(|tool| element! {
                                     View(flex_direction: FlexDirection::Row) {
-                                        Text(content: format!("└ {}: ", tool.name), wrap: TextWrap::NoWrap)
-                                        Text(content: format!("{} tokens", format_tokens(tool.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                        Text(content: format!("└ {}: ", tool.name), wrap: TextWrap::Wrap)
+                                        View(flex_shrink: 0.0f32) {
+                                            Text(content: format!("{} tokens", format_tokens(tool.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                        }
                                     }
                                 }.into_any()).collect::<Vec<_>>()
                             })
@@ -302,8 +306,10 @@ pub fn ContextVisualization(
                                     Text(content: source, dim: true, wrap: TextWrap::NoWrap)
                                     #(agents.into_iter().map(|agent| element! {
                                         View(flex_direction: FlexDirection::Row) {
-                                            Text(content: format!("└ {}: ", agent.agent_type), wrap: TextWrap::NoWrap)
-                                            Text(content: format!("{} tokens", format_tokens(agent.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                            Text(content: format!("└ {}: ", agent.agent_type), wrap: TextWrap::Wrap)
+                                            View(flex_shrink: 0.0f32) {
+                                                Text(content: format!("{} tokens", format_tokens(agent.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                            }
                                         }
                                     }).collect::<Vec<_>>())
                                 }
@@ -319,10 +325,22 @@ pub fn ContextVisualization(
                                 Text(content: "Memory files".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
                                 Text(content: " · /memory".to_string(), dim: true, wrap: TextWrap::NoWrap)
                             }
+                            // CC `:387-390` `<Box><Text>└ {path}: </Text><Text
+                            // dimColor>{tokens} tokens</Text></Box>`: a path longer
+                            // than the row wraps under itself (PORTING.md `Ink row
+                            // box holding wrapping text`; the other name/count rows
+                            // here follow it). Yoga shrinks both texts by their
+                            // basis, so a name that nearly fills the row squeezes
+                            // the count onto two lines as well; here only the name
+                            // shrinks and the count keeps its width (UI-047). Two
+                            // NoWrap texts ran past the row, and the rows below drew
+                            // over what spilled.
                             #(data.memory_files.iter().map(|file| element! {
                                 View(flex_direction: FlexDirection::Row) {
-                                    Text(content: format!("└ {}: ", get_display_path(&file.path)), wrap: TextWrap::NoWrap)
-                                    Text(content: format!("{} tokens", format_tokens(file.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                    Text(content: format!("└ {}: ", get_display_path(&file.path)), wrap: TextWrap::Wrap)
+                                    View(flex_shrink: 0.0f32) {
+                                        Text(content: format!("{} tokens", format_tokens(file.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                    }
                                 }
                             }).collect::<Vec<_>>())
                         }
@@ -342,8 +360,10 @@ pub fn ContextVisualization(
                                         Text(content: source, dim: true, wrap: TextWrap::NoWrap)
                                         #(skills.into_iter().map(|skill| element! {
                                             View(flex_direction: FlexDirection::Row) {
-                                                Text(content: format!("└ {}: ", skill.name), wrap: TextWrap::NoWrap)
-                                                Text(content: format!("{} tokens", format_tokens(skill.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                                Text(content: format!("└ {}: ", skill.name), wrap: TextWrap::Wrap)
+                                                View(flex_shrink: 0.0f32) {
+                                                    Text(content: format!("{} tokens", format_tokens(skill.tokens)), dim: true, wrap: TextWrap::NoWrap)
+                                                }
                                             }
                                         }).collect::<Vec<_>>())
                                     }
@@ -555,5 +575,59 @@ mod tests {
         assert!(text.contains("Memory files"), "canvas=\n{text}");
         assert!(text.contains("Skills"), "canvas=\n{text}");
         assert!(text.contains("Suggestions"), "canvas=\n{text}");
+    }
+
+    /// CC `:387-390`: a memory file path longer than the row wraps under
+    /// itself; the next file starts below it. The count stays on the first
+    /// line at full width, where Yoga would also squeeze it once the name
+    /// nearly fills the row (UI-047). Two NoWrap texts used to run past the
+    /// row, and the next row drew over what spilled (kitty `/context` at 80
+    /// columns lost `tokens` and the path's tail). Where the path breaks is
+    /// UI-013's concern, so the assertions only fix what reaches the screen.
+    #[test]
+    fn a_long_memory_file_path_wraps_without_losing_its_count() {
+        let data = ContextData {
+            memory_files: vec![
+                ContextMemoryFileInfo {
+                    path: "/repo/one/two/three/four/five/six/seven/eight/nine/CLAUDE.md"
+                        .to_string(),
+                    file_type: "Project".to_string(),
+                    tokens: 738,
+                },
+                ContextMemoryFileInfo {
+                    path: "/repo/CLAUDE.md".to_string(),
+                    file_type: "Project".to_string(),
+                    tokens: 6_000,
+                },
+            ],
+            ..ContextData::default()
+        };
+        let text = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                View(width: 50u32) {
+                    ContextVisualization(data: data)
+                }
+            }
+        }
+        .render(Some(50))
+        .to_string();
+        let rows = text
+            .lines()
+            .map(str::trim_end)
+            .skip_while(|line| !line.contains("Memory files"))
+            .skip(1)
+            .take(3)
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 3, "canvas=\n{text}");
+        let head = rows[0]
+            .strip_suffix("738 tokens")
+            .unwrap_or_else(|| panic!("count on the first line, canvas=\n{text}"));
+        assert!(!rows[1].starts_with('└'), "canvas=\n{text}");
+        assert_eq!(
+            format!("{}{}", head.trim_end(), rows[1].trim()),
+            "└ /repo/one/two/three/four/five/six/seven/eight/nine/CLAUDE.md:",
+            "canvas=\n{text}"
+        );
+        assert_eq!(rows[2], "└ /repo/CLAUDE.md: 6k tokens", "canvas=\n{text}");
     }
 }

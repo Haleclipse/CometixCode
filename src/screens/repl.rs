@@ -7384,7 +7384,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             .map(Arc::unwrap_or_clone);
                         let sender = context_processing_tx_for_submit.clone();
                         std::thread::spawn(move || {
-                            let result = crate::commands::context::context::call(&request);
+                            let result = futures::executor::block_on(
+                                crate::commands::context::context::call(&request),
+                            );
                             let _ = sender.send_blocking((invocation, result, done));
                         });
                     }

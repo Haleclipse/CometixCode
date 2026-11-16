@@ -41,16 +41,27 @@ pub fn ContextSuggestions(props: &ContextSuggestionsProps) -> impl Into<AnyEleme
                         flex_direction: FlexDirection::Column,
                         margin_top: if index == 0 { 0u32 } else { 1u32 },
                     ) {
+                        // CC `:20-30`: a title longer than the row (an MCP tool
+                        // name, `contextSuggestions.ts:142`) wraps under itself;
+                        // only the title shrinks, the icon and savings keep their
+                        // width (PORTING.md `Ink row box holding wrapping text`,
+                        // UI-047).
                         View(flex_direction: FlexDirection::Row) {
-                            StatusIcon(
-                                status: match suggestion.severity {
-                                    SuggestionSeverity::Info => StatusIconStatus::Info,
-                                    SuggestionSeverity::Warning => StatusIconStatus::Warning,
-                                },
-                                with_space: true,
-                            )
-                            Text(content: suggestion.title, weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                            #(savings.map(|text| element! { Text(content: text, dim: true, wrap: TextWrap::NoWrap) }))
+                            View(flex_shrink: 0.0f32) {
+                                StatusIcon(
+                                    status: match suggestion.severity {
+                                        SuggestionSeverity::Info => StatusIconStatus::Info,
+                                        SuggestionSeverity::Warning => StatusIconStatus::Warning,
+                                    },
+                                    with_space: true,
+                                )
+                            }
+                            Text(content: suggestion.title, weight: Weight::Bold, wrap: TextWrap::Wrap)
+                            #(savings.map(|text| element! {
+                                View(flex_shrink: 0.0f32) {
+                                    Text(content: text, dim: true, wrap: TextWrap::NoWrap)
+                                }
+                            }))
                         }
                         View(margin_left: 2u32) {
                             Text(content: suggestion.detail, dim: true, wrap: TextWrap::Wrap)
@@ -109,6 +120,46 @@ mod tests {
         assert!(text.contains("save ~1.5k"), "canvas=\n{text}");
         assert!(
             text.contains("Remove stale memory files"),
+            "canvas=\n{text}"
+        );
+    }
+
+    /// CC `:20-30`: a title longer than the row wraps under itself, the
+    /// savings stay on its first line, and nothing is cut at the row's edge.
+    /// Where the title breaks is UI-013's concern, so the assertions only fix
+    /// what reaches the screen.
+    #[test]
+    fn a_long_suggestion_title_wraps_inside_the_row() {
+        let title = "mcp__playwright__browser_take_screenshot using 12.3k tokens (15%)";
+        let text = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                View(width: 40u32) {
+                    ContextSuggestions(suggestions: vec![ContextSuggestion {
+                        severity: SuggestionSeverity::Warning,
+                        title: title.to_string(),
+                        detail: "Remove stale results".to_string(),
+                        savings_tokens: Some(1_500),
+                    }])
+                }
+            }
+        }
+        .render(Some(40))
+        .to_string();
+        let rows = text
+            .lines()
+            .map(str::trim_end)
+            .skip_while(|line| !line.contains("Suggestions"))
+            .skip(1)
+            .take_while(|line| !line.contains("Remove stale results"))
+            .collect::<Vec<_>>();
+        assert!(rows.len() > 1, "canvas=\n{text}");
+        assert!(rows[0].ends_with("save ~1.5k"), "canvas=\n{text}");
+        let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+        let shown = rows
+            .concat()
+            .replace(&format!("{} save ~1.5k", MAIN_SYMBOLS.arrow_right), "");
+        assert!(
+            squeeze(&shown).ends_with(&squeeze(title)),
             "canvas=\n{text}"
         );
     }
