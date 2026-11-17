@@ -4709,7 +4709,11 @@ mod tests {
     /// appended, not spliced: the earlier turn stays in the history and
     /// `num_turns` counts it; the transcript's boundary starts a new chain;
     /// the next ask's request reads only past the boundary, one merged user
-    /// message (as CC's oracle sends it, Node and Bun).
+    /// message (as CC's oracle sends it, Node and Bun). Tool search is pinned
+    /// on: behind this 127.0.0.1 mock CC would otherwise turn it off from the
+    /// base URL, which the port does not (it follows ENABLE_TOOL_SEARCH
+    /// alone). With it on, CC's external request also opens with the
+    /// deferred-tool list (`claude.ts:1327-1344`).
     #[test]
     fn headless_compact_compacts_and_appends_like_official() {
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -4719,6 +4723,7 @@ mod tests {
         let fixture = PrintResumeFixture::new("headless-compact");
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _tool_search = EnvVarGuard::set("ENABLE_TOOL_SEARCH", "true");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -4830,7 +4835,20 @@ mod tests {
 
         let next_request = requests.lock().unwrap().last().cloned().unwrap();
         let next_messages = next_request["messages"].as_array().unwrap();
-        assert_eq!(next_messages.len(), 1, "{next_request:#}");
+        // Externally the deferred-tool list comes first; the internal
+        // audience announces the tools through the delta instead.
+        assert_eq!(
+            next_messages.len(),
+            if deferred_tools_delta { 1 } else { 2 },
+            "{next_request:#}"
+        );
+        assert_eq!(
+            next_messages[0]
+                .to_string()
+                .contains("<available-deferred-tools>"),
+            !deferred_tools_delta,
+            "{next_request:#}"
+        );
         assert!(next_request.to_string().contains("The user said hello."));
         assert!(!next_request.to_string().contains("Hi there."));
 

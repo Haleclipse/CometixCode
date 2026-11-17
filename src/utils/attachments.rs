@@ -1376,15 +1376,10 @@ pub(crate) fn get_deferred_tools_delta_attachment(
     model: &str,
     messages: &[Message],
 ) -> Option<AttachmentMessage> {
-    let delta_enabled = crate::utils::build_profile::has_internal_capability(
-        crate::utils::build_profile::InternalCapability::Prompts,
-    ) || crate::utils::feature_flags::feature_enabled(
-        crate::utils::feature_flags::FeatureFlag::DeferredToolsDelta,
-    );
-    if !delta_enabled
-        || !crate::tools::tool_search_tool::prompt::is_tool_search_enabled_optimistic()
-        || !crate::tools::tool_search_tool::prompt::model_supports_tool_reference(model)
-        || !crate::tools::tool_search_tool::prompt::is_tool_search_tool_available(tools)
+    if !crate::utils::tool_search::is_deferred_tools_delta_enabled()
+        || !crate::utils::tool_search::is_tool_search_enabled_optimistic()
+        || !crate::utils::tool_search::model_supports_tool_reference(model)
+        || !crate::utils::tool_search::is_tool_search_tool_available(tools)
     {
         return None;
     }
@@ -1495,9 +1490,9 @@ pub(crate) fn get_mcp_instructions_delta_attachment(
     // CC `:1567-1580`: the chrome ToolSearch hint is client-authored and
     // ToolSearch-conditional, passed into the diff as a synthesized entry.
     let mut client_side = Vec::<ClientSideInstruction>::new();
-    if crate::tools::tool_search_tool::prompt::is_tool_search_enabled_optimistic()
-        && crate::tools::tool_search_tool::prompt::model_supports_tool_reference(model)
-        && crate::tools::tool_search_tool::prompt::is_tool_search_tool_available(tools)
+    if crate::utils::tool_search::is_tool_search_enabled_optimistic()
+        && crate::utils::tool_search::model_supports_tool_reference(model)
+        && crate::utils::tool_search::is_tool_search_tool_available(tools)
     {
         client_side.push(ClientSideInstruction {
             server_name: crate::utils::claude_in_chrome::common::CLAUDE_IN_CHROME_MCP_SERVER_NAME

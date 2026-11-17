@@ -1996,6 +1996,43 @@ fn build_sdk_message_create_plan(
     let enable_prompt_caching = options
         .enable_prompt_caching
         .unwrap_or_else(|| get_prompt_caching_enabled(&options.model));
+    // Maps to CC `services/api/claude.ts:1117-1236`, which settles tool search
+    // before the messages are normalized: `isToolSearchEnabled(..., tools,
+    // ...)`, `deferredToolNames`, and `filteredTools` are all derived from
+    // the `tools` PARAMETER. `options.mcpTools` exists on CC's Options
+    // (`:694`) but has no reader anywhere in CC; chaining it in here appended
+    // the raw `appState.mcp.tools` on top of an already-assembled pool, which
+    // (a) bypassed `assembleToolPool`'s MCP deny filter (`tools.ts:352`) and
+    // (b) put a second copy of every MCP tool definition on the wire.
+    let request_tools = tools;
+    let mut tool_search_enabled = crate::utils::tool_search::is_tool_search_enabled_for_request(
+        &options.model,
+        request_tools,
+    );
+    let deferred_tool_names = if tool_search_enabled {
+        request_tools
+            .iter()
+            .filter(|tool| crate::tools::tool_search_tool::prompt::is_deferred_tool(tool))
+            .map(|tool| tool.name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    if tool_search_enabled
+        && deferred_tool_names.is_empty()
+        && !options.has_pending_mcp_servers.unwrap_or(false)
+    {
+        // Maps to CC: `Tool search disabled: no deferred tools available to search`
+        crate::utils::debug::log_for_debugging(
+            "Tool search disabled: no deferred tools available to search",
+        );
+        tool_search_enabled = false;
+    }
+    let discovered_tool_names = if tool_search_enabled {
+        crate::utils::tool_search::extract_discovered_tool_names(messages)
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let normalized_api_messages = crate::utils::messages::ensure_tool_result_pairing(
         crate::utils::messages::normalize_messages_for_api_with_model(
             messages.to_vec(),
@@ -2023,6 +2060,36 @@ fn build_sdk_message_create_plan(
     // (e.g. deferred tool names) so the fingerprint reflects the actual user
     // input.
     let fingerprint = crate::utils::fingerprint::compute_fingerprint_from_messages(&api_messages);
+    // Maps to CC `claude.ts:1327-1344`: unless the persisted
+    // `deferred_tools_delta` attachments announce them, the deferred tools
+    // are listed by name in a meta user message ahead of the conversation.
+    let api_messages =
+        if tool_search_enabled && !crate::utils::tool_search::is_deferred_tools_delta_enabled() {
+            let mut deferred_tool_list = request_tools
+                .iter()
+                .filter(|tool| deferred_tool_names.contains(&tool.name))
+                .map(crate::tools::tool_search_tool::prompt::format_deferred_tool_line)
+                .collect::<Vec<_>>();
+            // Tool names are ASCII, so byte order is JS's default sort order.
+            deferred_tool_list.sort();
+            if deferred_tool_list.is_empty() {
+                api_messages
+            } else {
+                std::iter::once(Message::User(
+                    crate::utils::messages::create_user_message_with_meta(
+                        format!(
+                            "<available-deferred-tools>\n{}\n</available-deferred-tools>",
+                            deferred_tool_list.join("\n")
+                        ),
+                        true,
+                    ),
+                ))
+                .chain(api_messages)
+                .collect()
+            }
+        } else {
+            api_messages
+        };
     let message_refs = api_messages
         .iter()
         .filter_map(|message| match message {
@@ -2077,43 +2144,6 @@ fn build_sdk_message_create_plan(
         anyhow::bail!("cannot query model without at least one user or assistant message");
     }
 
-    // Maps to CC `services/api/claude.ts:1120-1236`: `isToolSearchEnabled(...,
-    // tools, ...)`, `deferredToolNames`, and `filteredTools` are all derived
-    // from the `tools` PARAMETER. `options.mcpTools` exists on CC's Options
-    // (`:694`) but has no reader anywhere in CC; chaining it in here appended
-    // the raw `appState.mcp.tools` on top of an already-assembled pool, which
-    // (a) bypassed `assembleToolPool`'s MCP deny filter (`tools.ts:352`) and
-    // (b) put a second copy of every MCP tool definition on the wire.
-    let request_tools = tools;
-    let mut tool_search_enabled =
-        crate::tools::tool_search_tool::prompt::is_tool_search_enabled_for_request(
-            &options.model,
-            request_tools,
-        );
-    let deferred_tool_names = if tool_search_enabled {
-        request_tools
-            .iter()
-            .filter(|tool| crate::tools::tool_search_tool::prompt::is_deferred_tool(tool))
-            .map(|tool| tool.name.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-    } else {
-        std::collections::BTreeSet::new()
-    };
-    if tool_search_enabled
-        && deferred_tool_names.is_empty()
-        && !options.has_pending_mcp_servers.unwrap_or(false)
-    {
-        // Maps to CC: `Tool search disabled: no deferred tools available to search`
-        crate::utils::debug::log_for_debugging(
-            "Tool search disabled: no deferred tools available to search",
-        );
-        tool_search_enabled = false;
-    }
-    let discovered_tool_names = if tool_search_enabled {
-        crate::utils::tool_search::extract_discovered_tool_names(messages)
-    } else {
-        std::collections::BTreeSet::new()
-    };
     let filtered_tools = request_tools
         .iter()
         .filter(|tool| {
@@ -2459,11 +2489,10 @@ fn sdk_request_beta_capture_for_testing(
     // Same `tools`-parameter-only derivation as the production capture; see the
     // note in `build_sdk_message_create_plan` (CC `claude.ts:1120-1236`).
     let request_tools = tools;
-    let mut tool_search_enabled =
-        crate::tools::tool_search_tool::prompt::is_tool_search_enabled_for_request(
-            &options.model,
-            request_tools,
-        );
+    let mut tool_search_enabled = crate::utils::tool_search::is_tool_search_enabled_for_request(
+        &options.model,
+        request_tools,
+    );
     let deferred_tool_names = if tool_search_enabled {
         request_tools
             .iter()
@@ -2752,11 +2781,10 @@ pub async fn query_model_streaming_items(
         // It previously gated on `options.mcp_tools`, which no caller ever fills
         // and which CC never reads (`claude.ts:694` declared, zero readers).
         let request_tools: &[Tool] = &[];
-        let mut tool_search_enabled =
-            crate::tools::tool_search_tool::prompt::is_tool_search_enabled_for_request(
-                &options.model,
-                request_tools,
-            );
+        let mut tool_search_enabled = crate::utils::tool_search::is_tool_search_enabled_for_request(
+            &options.model,
+            request_tools,
+        );
         let deferred_tool_names = if tool_search_enabled {
             request_tools
                 .iter()
@@ -3292,11 +3320,10 @@ pub async fn query_model_with_streaming(
         // chain that used to be here re-added the raw (non-deny-filtered) MCP
         // set on top of the assembled pool.
         let request_tools = tools;
-        let mut tool_search_enabled =
-            crate::tools::tool_search_tool::prompt::is_tool_search_enabled_for_request(
-                &options.model,
-                request_tools,
-            );
+        let mut tool_search_enabled = crate::utils::tool_search::is_tool_search_enabled_for_request(
+            &options.model,
+            request_tools,
+        );
         let deferred_tool_names = if tool_search_enabled {
             request_tools
                 .iter()
@@ -8629,6 +8656,116 @@ mod tests {
                 tool.get("name").and_then(|value| value.as_str()) == Some("WebFetch")
             })
         );
+    }
+
+    /// CC `claude.ts:1327-1344`: with tool search on and no
+    /// `deferred_tools_delta` attachments, the request opens with a meta user
+    /// message of its own naming every deferred tool, sorted — discovered or
+    /// not, built-in or MCP. Internal builds announce them through the
+    /// attachments instead (`isDeferredToolsDeltaEnabled`); a model without
+    /// tool search gets no list; and with MCP servers still connecting but
+    /// nothing deferred yet, ToolSearch stays in the request with no list.
+    #[test]
+    fn sdk_params_announce_deferred_tools_ahead_of_the_conversation_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _betas = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
+        let _mode = EnvVarGuard::unset("ENABLE_TOOL_SEARCH");
+        let mut search = crate::utils::messages::create_assistant_message(String::new());
+        search.content = vec![crate::types::message::AssistantContent::ToolUse(
+            crate::types::message::ToolUseBlock {
+                id: crate::types::ids::ToolUseId("toolu_search".to_string()),
+                name: "ToolSearch".to_string(),
+                input: serde_json::json!({"query": "select:WebFetch", "max_results": 5}),
+            },
+        )];
+        let mut found = crate::utils::messages::create_user_message(String::new());
+        found.content = vec![crate::types::message::UserContent::ToolResult(
+            crate::types::message::ToolResult {
+                tool_use_id: crate::types::ids::ToolUseId("toolu_search".to_string()),
+                content: "{}".to_string(),
+                is_error: false,
+                content_blocks: vec![
+                    crate::types::message::ToolResultContentBlock::ToolReference {
+                        tool_name: "WebFetch".to_string(),
+                    },
+                ],
+                tool_use_result: None,
+            },
+        )];
+        let messages = vec![
+            Message::User(crate::utils::messages::create_user_message(
+                "use a deferred tool".to_string(),
+            )),
+            Message::Assistant(search),
+            Message::User(found),
+        ];
+        let tools = vec![
+            crate::tools::tool_search_tool::tool_search_tool_schema(),
+            crate::tools::web_search_tool::web_search_tool_schema(),
+            crate::tools::web_fetch_tool::web_fetch_tool_schema(),
+            wire_test_mcp_tool("srv", "ping"),
+        ];
+        let request = |model: &str, tools: &[Tool], pending_mcp_servers: bool| {
+            let mut options = Options::new(model.to_string(), "repl_main_thread".to_string());
+            options.has_pending_mcp_servers = Some(pending_mcp_servers);
+            let params = build_sdk_message_create_params(
+                &messages,
+                &Vec::new(),
+                &ThinkingConfig::Disabled,
+                tools,
+                &options,
+            )
+            .expect("SDK params build");
+            serde_json::to_value(params).expect("params serialize")
+        };
+        let lists = |value: &serde_json::Value| {
+            value["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter(|message| message.to_string().contains("available-deferred-tools"))
+                .count()
+        };
+
+        let value = request("claude-sonnet-4-20250514", &tools, false);
+        if crate::utils::tool_search::is_deferred_tools_delta_enabled() {
+            assert_eq!(lists(&value), 0, "messages={}", value["messages"]);
+        } else {
+            assert_eq!(
+                value["messages"][0],
+                serde_json::json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "<available-deferred-tools>\nWebFetch\nWebSearch\nmcp__srv__ping\n</available-deferred-tools>",
+                    }],
+                }),
+                "messages={}",
+                value["messages"]
+            );
+            assert_eq!(
+                value["messages"][1]["content"][0],
+                serde_json::json!({"type": "text", "text": "use a deferred tool"}),
+                "messages={}",
+                value["messages"]
+            );
+            assert_eq!(lists(&value), 1);
+        }
+
+        assert_eq!(lists(&request("claude-3-5-haiku-latest", &tools, false)), 0);
+
+        let only_search = [crate::tools::tool_search_tool::tool_search_tool_schema()];
+        let pending = request("claude-sonnet-4-20250514", &only_search, true);
+        assert!(
+            pending["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .any(|tool| tool["name"] == "ToolSearch"),
+            "tools={}",
+            pending["tools"]
+        );
+        assert_eq!(lists(&pending), 0, "messages={}", pending["messages"]);
     }
 
     #[test]

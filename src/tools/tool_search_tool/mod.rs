@@ -414,7 +414,7 @@ impl crate::tool::ToolCall for ToolSearchTool {
 
     /// Maps to: CC `ToolSearchTool.isEnabled()` → `isToolSearchEnabledOptimistic()`.
     fn is_enabled(&self) -> bool {
-        prompt::is_tool_search_enabled_optimistic()
+        crate::utils::tool_search::is_tool_search_enabled_optimistic()
     }
 
     /// Maps to: CC `ToolSearchTool.ts:308-310` `isConcurrencySafe()`.
@@ -499,8 +499,6 @@ impl crate::tool::ToolCall for ToolSearchTool {
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::test_env::TEST_ENV_LOCK;
-
     #[test]
     fn tool_search_schema_matches_official_input_shape() {
         let schema = super::tool_search_tool_schema();
@@ -521,46 +519,6 @@ mod tests {
             Some(5)
         );
         assert!(schema.description.contains("select:Read,Edit,Grep"));
-    }
-
-    #[test]
-    fn tool_search_request_gate_requires_model_support_and_tool_availability() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("ENABLE_TOOL_SEARCH");
-        crate::utils::process_env::remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
-        let tools = vec![
-            super::tool_search_tool_schema(),
-            crate::tools::web_fetch_tool::web_fetch_tool_schema(),
-        ];
-
-        assert!(super::prompt::is_tool_search_enabled_for_request(
-            "claude-sonnet-4-20250514",
-            &tools,
-        ));
-        assert!(!super::prompt::is_tool_search_enabled_for_request(
-            "claude-3-5-haiku-latest",
-            &tools,
-        ));
-        assert!(!super::prompt::is_tool_search_enabled_for_request(
-            "claude-sonnet-4-20250514",
-            &[crate::tools::web_fetch_tool::web_fetch_tool_schema()],
-        ));
-    }
-
-    #[test]
-    fn tool_search_optimistic_gate_respects_beta_kill_switch() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("ENABLE_TOOL_SEARCH");
-        crate::utils::process_env::remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
-        assert!(super::prompt::is_tool_search_enabled_optimistic());
-
-        crate::utils::process_env::set("ENABLE_TOOL_SEARCH", "false");
-        assert!(!super::prompt::is_tool_search_enabled_optimistic());
-        crate::utils::process_env::remove("ENABLE_TOOL_SEARCH");
-
-        crate::utils::process_env::set("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1");
-        assert!(!super::prompt::is_tool_search_enabled_optimistic());
-        crate::utils::process_env::remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
     }
 
     #[test]

@@ -74,48 +74,9 @@ pub fn is_deferred_tool(tool: &crate::types::tools::Tool) -> bool {
     )
 }
 
-/// Maps to CC `utils/toolSearch.ts` `isToolSearchToolAvailable(...)`.
-pub fn is_tool_search_tool_available(tools: &[crate::types::tools::Tool]) -> bool {
-    tools
-        .iter()
-        .any(|tool| crate::types::tools::tool_matches_name(tool, TOOL_SEARCH_TOOL_NAME))
-}
-
-/// Maps to CC `utils/toolSearch.ts` `modelSupportsToolReference(...)`.
-pub fn model_supports_tool_reference(model: &str) -> bool {
-    !model.to_ascii_lowercase().contains("haiku")
-}
-
-/// Maps to CC `utils/toolSearch.ts` `isToolSearchEnabled(...)` request-time gate.
-///
-/// Cometix keeps the official hard requirements (beta kill switch, model
-/// support, and ToolSearchTool availability). The upstream `tst-auto` token
-/// threshold path is approximated as enabled once explicitly requested; full
-/// token-count based auto mode belongs beside future context-analysis ports.
-pub fn is_tool_search_enabled_for_request(
-    model: &str,
-    tools: &[crate::types::tools::Tool],
-) -> bool {
-    is_tool_search_enabled_optimistic()
-        && model_supports_tool_reference(model)
-        && is_tool_search_tool_available(tools)
-}
-
-/// Maps to CC `utils/toolSearch.ts` `isToolSearchEnabledOptimistic()`.
-pub fn is_tool_search_enabled_optimistic() -> bool {
-    if crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS").as_deref(),
-    ) {
-        return false;
-    }
-    if let Some(value) = crate::utils::process_env::var("ENABLE_TOOL_SEARCH") {
-        let normalized = value.trim().to_ascii_lowercase();
-        if matches!(
-            normalized.as_str(),
-            "0" | "false" | "no" | "off" | "auto:100"
-        ) {
-            return false;
-        }
-    }
-    true
+/// Maps to CC `tools/ToolSearchTool/prompt.ts:111-117`
+/// `formatDeferredToolLine(tool)`: one line of the deferred-tool list — the
+/// tool's name; search hints are not rendered.
+pub fn format_deferred_tool_line(tool: &crate::types::tools::Tool) -> String {
+    tool.name.clone()
 }

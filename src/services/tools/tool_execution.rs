@@ -1220,10 +1220,10 @@ fn build_schema_not_sent_hint(
     messages: &[Message],
     tools: &[crate::types::tools::Tool],
 ) -> Option<String> {
-    if !crate::tools::tool_search_tool::prompt::is_tool_search_enabled_optimistic() {
+    if !crate::utils::tool_search::is_tool_search_enabled_optimistic() {
         return None;
     }
-    if !crate::tools::tool_search_tool::prompt::is_tool_search_tool_available(tools) {
+    if !crate::utils::tool_search::is_tool_search_tool_available(tools) {
         return None;
     }
     if !crate::tools::tool_search_tool::prompt::is_deferred_tool(tool) {

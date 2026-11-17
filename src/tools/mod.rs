@@ -270,7 +270,7 @@ pub fn get_all_base_tools() -> Vec<Tool> {
         crate::tools::list_mcp_resources_tool::list_mcp_resources_tool_schema(),
         crate::tools::read_mcp_resource_tool::read_mcp_resource_tool_schema(),
     ]);
-    if crate::tools::tool_search_tool::prompt::is_tool_search_enabled_optimistic() {
+    if crate::utils::tool_search::is_tool_search_enabled_optimistic() {
         tools.push(crate::tools::tool_search_tool::tool_search_tool_schema());
     }
     // The active schema definition is the unknown-tool/permission gate owner.
