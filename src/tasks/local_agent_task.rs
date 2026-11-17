@@ -701,8 +701,10 @@ pub fn enqueue_agent_notification(params: EnqueueAgentNotificationParams<'_>) {
 /// then `markAgentsNotified` (`:410-423`) over the running local_agent tasks
 /// of `store.getState().tasks`. Neither aborts speculation; the per-agent
 /// `enqueueAgentNotification` that would (`:317`) returns early at `:310`
-/// once the task is marked. Returns the running tasks as read before the
-/// kill, for the aggregate model-facing notification.
+/// once the task is marked. Returns the killed tasks as read before the kill,
+/// for the aggregate model-facing notification: an agent that finished on
+/// its own thread between the read and the kill is not among them, as it
+/// sends its own notification — in CC nothing can finish in between.
 pub fn kill_all_running_agent_tasks(store: &AppStore) -> Vec<LocalAgentTaskState> {
     let running: Vec<LocalAgentTaskState> = store
         .get()
@@ -712,17 +714,20 @@ pub fn kill_all_running_agent_tasks(store: &AppStore) -> Vec<LocalAgentTaskState
         .filter(|task| task.status == "running")
         .cloned()
         .collect();
-    for task in &running {
-        // Kill and mark per task rather than CC's two passes: CC runs both
-        // passes before any abort handler can enqueue, while here the agent
-        // thread's notification CAS races the mark from the moment of the
-        // kill.
-        if !kill_async_agent(&task.task_id, store) {
-            continue;
-        }
-        mark_agent_task_notified(&task.task_id, store);
-    }
     running
+        .into_iter()
+        .filter(|task| {
+            // Kill and mark per task rather than CC's two passes: CC runs
+            // both passes before any abort handler can enqueue, while here
+            // the agent thread's notification CAS races the mark from the
+            // moment of the kill.
+            if !kill_async_agent(&task.task_id, store) {
+                return false;
+            }
+            mark_agent_task_notified(&task.task_id, store);
+            true
+        })
+        .collect()
 }
 
 /// Maps to CC `LocalAgentTask.tsx#killAsyncAgent(taskId, setAppState)`

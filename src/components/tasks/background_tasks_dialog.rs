@@ -854,6 +854,7 @@ mod tests {
                 on_cancel: move || {
                     cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 },
+                on_agents_killed: std::sync::Arc::new(|| {}),
                 is_context_blocked: false,
             },
         );

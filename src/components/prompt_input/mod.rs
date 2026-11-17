@@ -488,6 +488,57 @@ fn hand_input_to_agent(
     });
 }
 
+/// Maps to CC `PromptInput.tsx:1845-1883`, `handleCycleMode`'s first branch:
+/// while a teammate is viewed with agent swarms on, its permission mode
+/// cycles instead of the leader's, from the leader's context with the
+/// teammate's mode. Returns whether it did.
+fn cycle_viewed_teammate_permission_mode(
+    app_store: Option<&crate::state::store::AppStore>,
+) -> bool {
+    let Some(store) = app_store else {
+        return false;
+    };
+    if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
+        return false;
+    }
+    let state = store.get();
+    let Some(teammate) = crate::state::selectors::get_viewed_teammate_task(&state) else {
+        return false;
+    };
+    let teammate_task_id = teammate.task_id.clone();
+    let mut teammate_context = (*state.tool_permission_context).clone();
+    teammate_context.mode = teammate.permission_mode;
+    let next_mode = crate::utils::permissions::get_next_permission_mode::get_next_permission_mode(
+        &teammate_context,
+    );
+    crate::services::analytics::log_event(
+        "tengu_mode_cycle",
+        serde_json::json!({ "to": next_mode }),
+    );
+    store.set_state(|prev| {
+        let Some(task) = prev.tasks.get(&teammate_task_id).and_then(|task| {
+            crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task)
+        }) else {
+            return crate::state::store::UpdateDecision::Same(());
+        };
+        if task.permission_mode == next_mode {
+            return crate::state::store::UpdateDecision::Same(());
+        }
+        let mut task = task.clone();
+        task.permission_mode = next_mode;
+        let mut next = (**prev).clone();
+        std::sync::Arc::make_mut(&mut next.tasks).insert(
+            teammate_task_id.clone(),
+            std::sync::Arc::new(crate::tasks::types::TaskState::InProcessTeammate(task)),
+        );
+        crate::state::store::UpdateDecision::Replace {
+            next: std::sync::Arc::new(next),
+            result: (),
+        }
+    });
+    true
+}
+
 /// Maps to CC `PromptInput.tsx:1444-1447`: a suggestion that was on screen is
 /// settled before the input is routed. `logOutcomeAtSubmission` logs its
 /// outcome, then `resetSuggestion()` aborts the speculation and clears it
@@ -655,6 +706,13 @@ pub struct PromptInputProps<'a> {
     /// permission prompts are queued but held back while the user types
     /// (REPL.tsx:2768-2775), so the prompt says it is waiting for them.
     pub has_suppressed_dialogs: bool,
+    /// Maps to: CC `PromptInputProps.showBashesDialog` and
+    /// `setShowBashesDialog` (PromptInput.tsx:271-272): the background tasks
+    /// dialog this renders, its state the REPL's (REPL.tsx:2050-2056), which
+    /// also opens it from Shift+Down. CC's string form, a task whose detail
+    /// opens first, has no opener here.
+    pub show_bashes_dialog: bool,
+    pub set_show_bashes_dialog: Handler<bool>,
 }
 
 /// Maps to: CC PromptInput.tsx:1148-1160 `onChange` — cancel pending prompt
@@ -744,6 +802,8 @@ pub fn PromptInput<'a>(
         use_app_state(&mut hooks, |state| state.prompt_suggestion.clone());
     let prompt_suggestion_viewing_agent =
         use_app_state(&mut hooks, |state| state.viewing_agent_task_id.is_some());
+    // CC `:443`.
+    let view_selection_mode = use_app_state(&mut hooks, |state| state.view_selection_mode);
     let initial_model = initial_app_state
         .as_ref()
         .and_then(|state| state.main_loop_model.clone());
@@ -844,7 +904,6 @@ pub fn PromptInput<'a>(
     let mut show_quick_open = hooks.use_state(|| false);
     let mut show_global_search = hooks.use_state(|| false);
     let mut show_history_picker = hooks.use_state(|| false);
-    let mut show_background_tasks = hooks.use_state(|| false);
     let mut show_teams_dialog = hooks.use_state(|| false);
     let mut show_bridge_dialog = hooks.use_state(|| false);
     // PromptInput-scoped footer layout wake (L1, PORTING.md): created before
@@ -1054,7 +1113,7 @@ pub fn PromptInput<'a>(
         || show_model_picker.get()
         || show_fast_mode_picker.get()
         || show_thinking_toggle.get()
-        || show_background_tasks.get()
+        || props.show_bashes_dialog
         || show_teams_dialog.get()
         || show_bridge_dialog.get()
         || is_external_editor_active.get();
@@ -1077,10 +1136,21 @@ pub fn PromptInput<'a>(
         if *kind == KeyEventKind::Release || modifiers.contains(KeyModifiers::CONTROL) {
             return;
         }
+        // CC's vim input stops no key: while an agent is being selected or
+        // viewed, the keys `useBackgroundTaskNavigation` acts on go on to it.
+        let for_navigation = view_selection_mode
+            != crate::state::app_state_store::ViewSelectionMode::None
+            && (matches!(code, KeyCode::Esc)
+                || (matches!(code, KeyCode::Up | KeyCode::Down)
+                    && modifiers.contains(KeyModifiers::SHIFT))
+                || (view_selection_mode.is_selecting()
+                    && matches!(code, KeyCode::Char('f' | 'k'))));
         if vim_mode.get() == VimMode::Insert {
             if matches!(code, KeyCode::Esc) {
                 vim_mode.set(VimMode::Normal);
-                event.stop_propagation();
+                if !for_navigation {
+                    event.stop_propagation();
+                }
             }
             return;
         }
@@ -1190,7 +1260,9 @@ pub fn PromptInput<'a>(
         if let Some(next) = next_cursor {
             cursor_offset.set(next.offset());
         }
-        event.stop_propagation();
+        if !for_navigation {
+            event.stop_propagation();
+        }
     });
 
     // Keep typed text separated from an image chip. Cursor movement already
@@ -1467,6 +1539,7 @@ pub fn PromptInput<'a>(
     {
         let store = app_store.clone();
         let select = select_footer_item.clone();
+        let set_show_bashes_dialog = props.set_show_bashes_dialog.clone();
         use_keybinding(
             &mut hooks,
             keybinding_runtime.clone(),
@@ -1483,8 +1556,17 @@ pub fn PromptInput<'a>(
                 }
             },
             move || {
+                // CC `:2307-2310`: while an agent is being selected the pill
+                // does not open; CC's handler returns without `false`, so the
+                // key is still consumed and the selection does not see it.
+                if store
+                    .as_ref()
+                    .is_some_and(|s| s.get().view_selection_mode.is_selecting())
+                {
+                    return true;
+                }
                 match store.as_ref().and_then(|s| s.get().footer_selection) {
-                    Some(FooterItem::Tasks) => show_background_tasks.set(true),
+                    Some(FooterItem::Tasks) => set_show_bashes_dialog(true),
                     Some(FooterItem::Teams) => show_teams_dialog.set(true),
                     Some(FooterItem::Bridge) => show_bridge_dialog.set(true),
                     Some(_) | None => return false,
@@ -1881,15 +1963,33 @@ pub fn PromptInput<'a>(
     );
     let deferred_submit_sender = deferred_action_channel.0.clone();
     let keybinding_runtime_for_submit = keybinding_runtime.clone();
+    let store_for_submit = app_store.clone();
     use_keybinding(
         &mut hooks,
         keybinding_runtime_for_submit,
         "chat:submit",
         ContextName::Chat,
+        // Registered while an agent is being selected too: the text input
+        // then leaves Enter alone instead of submitting it itself.
         move || {
-            prompt_actions_active && (!has_suggestions || typeahead_kind == SuggestionKind::Command)
+            prompt_actions_active
+                && (!has_suggestions
+                    || typeahead_kind == SuggestionKind::Command
+                    || view_selection_mode.is_selecting())
         },
         move || {
+            // CC `:1336-1342`: while an agent is being selected, Enter
+            // confirms the selection (`useBackgroundTaskNavigation`) and
+            // submits nothing. Read at the key: the submit lands later, after
+            // the selection has already opened a transcript. A suggestion
+            // that is not a command's keeps its own Enter.
+            if store_for_submit
+                .as_ref()
+                .is_some_and(|store| store.get().view_selection_mode.is_selecting())
+                || (has_suggestions && typeahead_kind != SuggestionKind::Command)
+            {
+                return false;
+            }
             let action = if has_suggestions {
                 PromptDeferredAction::SubmitSuggestion
             } else {
@@ -2038,6 +2138,14 @@ pub fn PromptInput<'a>(
                         return;
                     }
                     Some(crate::hooks::use_typeahead::KeyDownEffect::HandleEnter(action)) => {
+                        // CC `:1336-1342`: the submit an accepted suggestion
+                        // makes is skipped while an agent is being selected,
+                        // and the key goes on to confirm the selection (CC's
+                        // Enter only calls `preventDefault`,
+                        // `useTypeahead.tsx:1854-1857`).
+                        let selecting = app_store_for_suggestion_keys
+                            .as_ref()
+                            .is_some_and(|store| store.get().view_selection_mode.is_selecting());
                         match action {
                             Some(crate::hooks::use_typeahead::SuggestionAcceptance::Replace {
                                 input: value,
@@ -2050,7 +2158,7 @@ pub fn PromptInput<'a>(
                                 if dismiss {
                                     autocomplete_dismissed_input_for_events.set(Some(value));
                                 }
-                                if submit_action {
+                                if submit_action && !selecting {
                                     should_submit_action.set(true);
                                 }
                                 typeahead_selected.set(0);
@@ -2058,12 +2166,16 @@ pub fn PromptInput<'a>(
                             Some(
                                 crate::hooks::use_typeahead::SuggestionAcceptance::SubmitSuggestion,
                             ) => {
-                                should_submit_suggestion.set(true);
+                                if !selecting {
+                                    should_submit_suggestion.set(true);
+                                }
                             }
                             Some(
                                 crate::hooks::use_typeahead::SuggestionAcceptance::SubmitAction,
                             ) => {
-                                should_submit_action.set(true);
+                                if !selecting {
+                                    should_submit_action.set(true);
+                                }
                                 typeahead_selected.set(0);
                             }
                             Some(
@@ -2075,7 +2187,9 @@ pub fn PromptInput<'a>(
                             }
                             None => {}
                         }
-                        event.stop_propagation();
+                        if !selecting {
+                            event.stop_propagation();
+                        }
                         return;
                     }
                     None => {}
@@ -2121,8 +2235,10 @@ pub fn PromptInput<'a>(
                         }
                         event.stop_propagation();
                     }
-                    // `autocomplete:previous` / `autocomplete:next` fallbacks.
-                    KeyCode::Up if has_suggestions => {
+                    // `autocomplete:previous` / `autocomplete:next` fallbacks,
+                    // bound to the bare arrows as the matcher compares
+                    // modifiers exactly (Shift+arrows select agents).
+                    KeyCode::Up if has_suggestions && modifiers.is_empty() => {
                         let sel = typeahead_selected.get();
                         typeahead_selected.set(
                             crate::hooks::use_typeahead::handle_autocomplete_previous(
@@ -2132,7 +2248,7 @@ pub fn PromptInput<'a>(
                         );
                         event.stop_propagation();
                     }
-                    KeyCode::Down if has_suggestions => {
+                    KeyCode::Down if has_suggestions && modifiers.is_empty() => {
                         let sel = typeahead_selected.get();
                         typeahead_selected.set(
                             crate::hooks::use_typeahead::handle_autocomplete_next(
@@ -2241,7 +2357,11 @@ pub fn PromptInput<'a>(
                     history.reset();
                 }
             }),
-            escape_event_passthrough: false,
+            // CC's text input never consumes Escape; while an agent is being
+            // selected or viewed, the REPL's `useBackgroundTaskNavigation`
+            // acts on it after this input has.
+            escape_event_passthrough: view_selection_mode
+                != crate::state::app_state_store::ViewSelectionMode::None,
             select_navigation_passthrough: false,
             preceding_keybinding_contexts: Vec::new(),
             value: input,
@@ -2477,11 +2597,19 @@ pub fn PromptInput<'a>(
 
     if should_cycle_permission_mode.get() {
         should_cycle_permission_mode.set(false);
-        (props.on_permission_mode_cycle)(());
+        if !cycle_viewed_teammate_permission_mode(app_store.as_ref()) {
+            (props.on_permission_mode_cycle)(());
+        }
     }
 
     if let Some(text) = history_search.take_pending_submit() {
-        let agent_task = if text.js_trim().is_empty() {
+        // CC `:1336-1342`: nothing is submitted while an agent is being
+        // selected. History search keeps the Enter, so the selection is as
+        // it was at the key.
+        let selecting = app_store
+            .as_ref()
+            .is_some_and(|store| store.get().view_selection_mode.is_selecting());
+        let agent_task = if text.js_trim().is_empty() || selecting {
             None
         } else {
             active_agent_task(app_store.as_ref())
@@ -2500,7 +2628,7 @@ pub fn PromptInput<'a>(
                 input: text.js_trim_end().to_string(),
                 task,
             });
-        } else if !text.js_trim().is_empty() {
+        } else if !selecting && !text.js_trim().is_empty() {
             let text = input_modes::prepend_mode_character_to_input(&text, input_mode.get());
             let submitted_pasted_contents = pasted_contents.read().clone();
             prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
@@ -2661,7 +2789,7 @@ pub fn PromptInput<'a>(
     let input_child_unmounted = show_quick_open.get()
         || show_global_search.get()
         || show_history_picker.get()
-        || show_background_tasks.get()
+        || props.show_bashes_dialog
         || show_teams_dialog.get()
         || show_bridge_dialog.get()
         || show_fast_mode_picker.get()
@@ -2951,6 +3079,52 @@ pub fn PromptInput<'a>(
         ),
     );
 
+    // CC `:2778-2808`: the background tasks and teams dialogs come before the
+    // search dialogs.
+    if props.show_bashes_dialog {
+        let set_show_bashes_dialog = props.set_show_bashes_dialog.clone();
+        let app_store_for_tasks = hooks
+            .try_use_context::<crate::state::store::AppStore>()
+            .map(|store| store.clone());
+        return element! {
+            BackgroundTasksDialog(
+                app_store: app_store_for_tasks,
+                on_done: move |_| set_show_bashes_dialog(false),
+            )
+        }
+        .into_any();
+    }
+
+    if show_teams_dialog.get() {
+        let mut show_for_done = show_teams_dialog;
+        // CC TeamsDialog's `setAppState` is the REPL's.
+        let teams_store = app_store.clone();
+        return element! {
+            TeamsDialog(
+                data: teams_dialog_data,
+                on_done: move |_| show_for_done.set(false),
+                on_action: move |action: TeamsDialogAction| {
+                    let agent_id = match action {
+                        TeamsDialogAction::Kill(agent_id) => Some((agent_id, false)),
+                        TeamsDialogAction::Shutdown(agent_id) => Some((agent_id, true)),
+                        _ => None,
+                    };
+                    if let (Some((agent_id, shutdown)), Some(store)) = (agent_id, teams_store.as_ref()) {
+                        let state = store.get();
+                        if let Some(task) = crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(&agent_id, &state.tasks) {
+                            if shutdown {
+                                crate::tasks::in_process_teammate_task::request_teammate_shutdown(&task.task_id, store);
+                            } else {
+                                crate::tasks::in_process_teammate_task::kill_in_process_teammate(&task.task_id, store);
+                            }
+                        }
+                    }
+                },
+            )
+        }
+        .into_any();
+    }
+
     if show_quick_open.get() {
         let mut show_quick_open_for_done = show_quick_open;
         let input_for_insert = input;
@@ -3009,50 +3183,6 @@ pub fn PromptInput<'a>(
                     show_history_picker_for_select.set(false);
                 },
                 on_cancel: move |_| show_history_picker_for_cancel.set(false),
-            )
-        }
-        .into_any();
-    }
-
-    if show_background_tasks.get() {
-        let mut show_for_done = show_background_tasks;
-        let app_store_for_tasks = hooks
-            .try_use_context::<crate::state::store::AppStore>()
-            .map(|store| store.clone());
-        return element! {
-            BackgroundTasksDialog(
-                app_store: app_store_for_tasks,
-                on_done: move |_| show_for_done.set(false),
-            )
-        }
-        .into_any();
-    }
-
-    if show_teams_dialog.get() {
-        let mut show_for_done = show_teams_dialog;
-        // CC TeamsDialog's `setAppState` is the REPL's.
-        let teams_store = app_store.clone();
-        return element! {
-            TeamsDialog(
-                data: teams_dialog_data,
-                on_done: move |_| show_for_done.set(false),
-                on_action: move |action: TeamsDialogAction| {
-                    let agent_id = match action {
-                        TeamsDialogAction::Kill(agent_id) => Some((agent_id, false)),
-                        TeamsDialogAction::Shutdown(agent_id) => Some((agent_id, true)),
-                        _ => None,
-                    };
-                    if let (Some((agent_id, shutdown)), Some(store)) = (agent_id, teams_store.as_ref()) {
-                        let state = store.get();
-                        if let Some(task) = crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(&agent_id, &state.tasks) {
-                            if shutdown {
-                                crate::tasks::in_process_teammate_task::request_teammate_shutdown(&task.task_id, store);
-                            } else {
-                                crate::tasks::in_process_teammate_task::kill_in_process_teammate(&task.task_id, store);
-                            }
-                        }
-                    }
-                },
             )
         }
         .into_any();

@@ -14,13 +14,16 @@
 //!
 //! Coverage vs CC (useCancelRequest.ts):
 //! - Priority 1 (:97-103): active task → clear permission queue + on_cancel ✓
-//! - Priority 2 (:106-111): pop queued command — command queue does not
-//!   exist in Cometix yet; seam documented in options.
+//! - Priority 2 (:104-111): popping a queued command, and the
+//!   `hasQueuedCommands` terms of both gates (:152, :162), are not ported
+//!   although the queue (`utils::message_queue_manager`) is; nor is the
+//!   `tengu_cancel` event (:98, :113, :245).
 //! - isEscapeActive (:129-154): context guards are passed in by Repl as a
 //!   single `is_context_blocked` flag (CC receives the same facts as props);
-//!   overlay gate reads `context::overlay_context::is_overlay_active` ✓; the
-//!   special-mode-empty-input and teammate-view exclusions join when those
-//!   states are lifted out of PromptInput/swarm.
+//!   overlay gate reads `context::overlay_context::is_overlay_active` ✓;
+//!   while a teammate is viewed, Escape is `useBackgroundTaskNavigation`'s ✓;
+//!   the special-mode-empty-input exclusion joins when that state is lifted
+//!   out of PromptInput.
 //! - `app:interrupt` is CC's Ctrl+C. Cometix binds Ctrl+C to `app:exit`
 //!   (2.0.x semantics, `default_bindings.rs`), so the interrupt leg answers
 //!   only a key a user binds to it; Ctrl+C stays PromptInput's text-level
@@ -46,10 +49,56 @@ where
     /// Maps to: CC `onCancel` — clears the tool-use confirm queue and aborts
     /// the active query (REPL owns both, same as CC's REPL-provided props).
     pub on_cancel: OnCancel,
+    /// Maps to: CC `onAgentsKilled` — the REPL appends the agents-killed
+    /// system row (REPL.tsx:2905-2906).
+    pub on_agents_killed: Arc<dyn Fn() + Send + Sync>,
     /// Maps to: CC context guards (:141-148) — transcript screen, history
     /// search, message selector, local JSX command, help. Repl computes and
     /// passes the aggregate, mirroring CC's prop-driven inputs.
     pub is_context_blocked: bool,
+}
+
+/// Maps to: CC `:169-195 killAllAgentsAndNotify`: stops every running local
+/// agent with its own notification suppressed, queues one model-facing
+/// summary for them all, and tells the REPL. Returns whether anything was
+/// running.
+fn kill_all_agents_and_notify(
+    app_store: &AppStore,
+    on_agents_killed: &(dyn Fn() + Send + Sync),
+) -> bool {
+    // CC `:173-179` — read the running agents, kill them all, mark each
+    // notified.
+    let killed = crate::tasks::local_agent_task::kill_all_running_agent_tasks(app_store);
+    if killed.is_empty() {
+        return false;
+    }
+    // SEAM: CC `:184-187` emits `emitTaskTerminatedSdk` per agent; there is
+    // no SDK event queue (`local_main_session_task.rs` has the same seam).
+    let descriptions = killed
+        .iter()
+        .map(|task| format!("\"{}\"", task.description))
+        .collect::<Vec<_>>();
+    let summary = if descriptions.len() == 1 {
+        format!(
+            "Background agent {} was stopped by the user.",
+            descriptions[0]
+        )
+    } else {
+        format!(
+            "{} background agents were stopped by the user: {}.",
+            descriptions.len(),
+            descriptions.join(", ")
+        )
+    };
+    // CC `useCancelRequest.ts:192` passes only value + mode — priority falls
+    // to enqueuePendingNotification's `?? 'later'` and isMeta stays unset
+    // (the stop summary is visible).
+    let mut notification =
+        crate::utils::message_queue_manager::QueuedCommand::new(summary, "task-notification");
+    notification.priority = crate::utils::message_queue_manager::QueuePriority::Later;
+    crate::utils::message_queue_manager::enqueue_pending_notification(notification);
+    on_agents_killed();
+    true
 }
 
 /// Maps to: CC `CancelRequestHandler` mounting + the
@@ -65,6 +114,7 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
         app_store,
         can_cancel_running_task,
         on_cancel,
+        on_agents_killed,
         is_context_blocked,
     } = options;
 
@@ -73,6 +123,11 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
         .map(|runtime| runtime.clone());
     let notifications = crate::context::notifications::use_notifications(hooks);
     let mut last_kill_agents_press = hooks.use_state(|| Option::<Instant>::None);
+    // CC `:85`, `:137` — Escape and the interrupt both defer to
+    // `useBackgroundTaskNavigation` while a teammate's transcript is in view.
+    let is_viewing_teammate = crate::state::app_state::use_app_state(hooks, |state| {
+        state.view_selection_mode == crate::state::app_state_store::ViewSelectionMode::ViewingAgent
+    });
     let can_cancel_running_task = Arc::new(Mutex::new(can_cancel_running_task));
     let on_cancel = Arc::new(Mutex::new(on_cancel));
 
@@ -91,6 +146,7 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
                     && can_cancel_running_task
                         .lock()
                         .expect("cancel predicate lock")()
+                    && !is_viewing_teammate
             }
         },
         {
@@ -102,9 +158,10 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
         },
     );
 
-    // Maps to: CC `useKeybinding('app:interrupt', handleInterrupt, ...)`.
-    // Teammate-view and queued-command branches remain explicit task/queue
-    // seams; the current owner claims this action only for a live query.
+    // Maps to: CC `useKeybinding('app:interrupt', handleInterrupt, ...)`
+    // (`:160-162`, `:200-218`): while a teammate is viewed it stops every
+    // agent and returns to the leader, then cancels a live query. The queued
+    // command branch remains a queue seam.
     use_keybinding(
         hooks,
         runtime.clone(),
@@ -116,14 +173,29 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
             move || {
                 !is_context_blocked
                     && !crate::context::overlay_context::is_overlay_active(&app_store)
-                    && can_cancel_running_task
+                    && (can_cancel_running_task
                         .lock()
                         .expect("cancel predicate lock")()
+                        || is_viewing_teammate)
             }
         },
-        move || {
-            on_cancel.lock().expect("cancel handler lock")();
-            true
+        {
+            let app_store = app_store.clone();
+            let on_agents_killed = Arc::clone(&on_agents_killed);
+            let can_cancel_running_task = Arc::clone(&can_cancel_running_task);
+            move || {
+                if is_viewing_teammate {
+                    kill_all_agents_and_notify(&app_store, on_agents_killed.as_ref());
+                    crate::state::teammate_view_helpers::exit_teammate_view(&app_store);
+                }
+                if can_cancel_running_task
+                    .lock()
+                    .expect("cancel predicate lock")()
+                {
+                    on_cancel.lock().expect("cancel handler lock")();
+                }
+                true
+            }
         },
     );
 
@@ -161,39 +233,7 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
                 last_kill_agents_press.set(None);
                 notifications.remove_notification("kill-agents-confirm");
                 crate::utils::message_queue_manager::clear_command_queue();
-                // CC `useCancelRequest.ts:178` `killAllRunningAgentTasks(tasks,
-                // setAppState)`.
-                let killed =
-                    crate::tasks::local_agent_task::kill_all_running_agent_tasks(&app_store);
-                // CC `:177` — nothing running by now: no summary.
-                if killed.is_empty() {
-                    return true;
-                }
-                let descriptions = killed
-                    .iter()
-                    .map(|task| format!("\"{}\"", task.description))
-                    .collect::<Vec<_>>();
-                let summary = if descriptions.len() == 1 {
-                    format!(
-                        "Background agent {} was stopped by the user.",
-                        descriptions[0]
-                    )
-                } else {
-                    format!(
-                        "{} background agents were stopped by the user: {}.",
-                        descriptions.len(),
-                        descriptions.join(", ")
-                    )
-                };
-                // CC `useCancelRequest.ts:192` passes only value + mode —
-                // priority falls to enqueuePendingNotification's `?? 'later'`
-                // and isMeta stays unset (the stop summary is visible).
-                let mut notification = crate::utils::message_queue_manager::QueuedCommand::new(
-                    summary,
-                    "task-notification",
-                );
-                notification.priority = crate::utils::message_queue_manager::QueuePriority::Later;
-                crate::utils::message_queue_manager::enqueue_pending_notification(notification);
+                kill_all_agents_and_notify(&app_store, on_agents_killed.as_ref());
                 return true;
             }
 
@@ -225,6 +265,7 @@ pub fn use_cancel_request<CanCancel, OnCancel>(
 pub struct CancelRequestHandlerProps {
     pub can_cancel_running_task: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub on_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_agents_killed: Option<Arc<dyn Fn() + Send + Sync>>,
     pub is_context_blocked: bool,
 }
 
@@ -244,14 +285,88 @@ pub fn CancelRequestHandler(
         .on_cancel
         .clone()
         .expect("CancelRequestHandler on_cancel");
+    let on_agents_killed = props
+        .on_agents_killed
+        .clone()
+        .expect("CancelRequestHandler on_agents_killed");
     use_cancel_request(
         &mut hooks,
         UseCancelRequestOptions {
             app_store,
             can_cancel_running_task: move || can_cancel(),
             on_cancel: move || on_cancel(),
+            on_agents_killed,
             is_context_blocked: props.is_context_blocked,
         },
     );
     element!(View(width: 0u32, height: 0u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::types::TaskState;
+
+    /// CC `:169-195`: the running agents stop, one summary for them all goes
+    /// to the model, and the REPL hears of it once; with nothing running,
+    /// nothing happens.
+    #[test]
+    fn killing_the_agents_stops_them_with_one_summary_like_official() {
+        crate::utils::message_queue_manager::reset_pending_notifications();
+        let mut state = crate::state::app_state_store::AppState::default();
+        for (id, description, status) in [
+            ("agent-1", "lint", "running"),
+            ("agent-2", "test", "running"),
+            ("agent-3", "done", "completed"),
+        ] {
+            let mut task =
+                crate::tasks::local_agent_task::local_agent_task_state_for_test(id, status);
+            task.description = description.to_string();
+            Arc::make_mut(&mut state.tasks)
+                .insert(id.to_string(), Arc::new(TaskState::LocalAgent(task)));
+        }
+        let store = AppStore::new(state, None);
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let on_agents_killed: Arc<dyn Fn() + Send + Sync> = {
+            let told = told.clone();
+            Arc::new(move || {
+                told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+
+        assert!(kill_all_agents_and_notify(
+            &store,
+            on_agents_killed.as_ref()
+        ));
+        let statuses = ["agent-1", "agent-2", "agent-3"].map(|id| {
+            store
+                .get()
+                .tasks
+                .get(id)
+                .map(|task| task.status().to_string())
+        });
+        assert_eq!(
+            statuses,
+            [
+                Some("killed".to_string()),
+                Some("killed".to_string()),
+                Some("completed".to_string())
+            ]
+        );
+        let summaries = crate::utils::message_queue_manager::get_pending_notifications_snapshot()
+            .into_iter()
+            .map(|command| command.value)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summaries,
+            ["2 background agents were stopped by the user: \"lint\", \"test\"."]
+        );
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        assert!(!kill_all_agents_and_notify(
+            &store,
+            on_agents_killed.as_ref()
+        ));
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

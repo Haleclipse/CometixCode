@@ -1032,6 +1032,13 @@ pub fn create_turn_duration_message(
     }
 }
 
+/// Maps to: CC `utils/messages.ts:4473-4481` `createAgentsKilledMessage()`.
+pub fn create_agents_killed_message() -> crate::types::message::SystemMessage {
+    crate::types::message::SystemMessage::AgentsKilled {
+        base: crate::types::message::SystemBase::new(),
+    }
+}
+
 /// Maps to: CC `utils/messages.ts` `isCompactBoundaryMessage(...)`.
 pub fn is_compact_boundary_message(message: &crate::types::message::Message) -> bool {
     matches!(

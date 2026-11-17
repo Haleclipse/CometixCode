@@ -5,11 +5,6 @@
 //! Rust passes the `AppStore` itself, matching the shape `utils/task/framework.rs`
 //! already uses (`evict_terminal_task(task_id, app_store)`) — `setAppState` and
 //! the store are the same write channel.
-//!
-//! SEAM (analytics unported): CC calls `logEvent('tengu_transcript_view_enter')`
-//! at `:50` and `logEvent('tengu_transcript_view_exit')` at `:91`. There is no
-//! `log_event` in this tree yet; the call sites are marked below so they can be
-//! filled in one pass when analytics lands.
 
 use crate::state::app_state_store::ViewSelectionMode;
 use crate::state::store::{AppStore, UpdateDecision};
@@ -55,7 +50,8 @@ fn release(task: &LocalAgentTaskState) -> LocalAgentTaskState {
 /// eviction, enables stream-append, triggers disk bootstrap) while clearing
 /// `evictAfter`. Switching away from another retained agent releases it first.
 pub fn enter_teammate_view(task_id: &str, app_store: &AppStore) {
-    // SEAM: CC `:50` logEvent('tengu_transcript_view_enter', {}).
+    // CC `:50`.
+    crate::services::analytics::log_event("tengu_transcript_view_enter", serde_json::json!({}));
     app_store.set_state(|prev| {
         let prev_id = prev.viewing_agent_task_id.as_deref();
 
@@ -130,7 +126,8 @@ pub fn enter_teammate_view(task_id: &str, app_store: &AppStore) {
 /// Maps to: CC `:88-109 exitTeammateView` — back to the leader's view, dropping
 /// retain so a terminal row lingers only for the grace window.
 pub fn exit_teammate_view(app_store: &AppStore) {
-    // SEAM: CC `:91` logEvent('tengu_transcript_view_exit', {}).
+    // CC `:91`.
+    crate::services::analytics::log_event("tengu_transcript_view_exit", serde_json::json!({}));
     app_store.set_state(|prev| {
         // CC `:94-101` — nothing viewed: reset the mode, and only when it is
         // not already 'none' (otherwise `return prev`).

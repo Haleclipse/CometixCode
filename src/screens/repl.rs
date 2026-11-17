@@ -6053,15 +6053,42 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let on_cancel = Arc::clone(&cancel_request_on_cancel);
         move || on_cancel()
     };
+    // Maps to: CC REPL.tsx:2050-2056 `showBashesDialog` — the REPL's, so it
+    // survives PromptInput unmounting; PromptInput renders the dialog.
+    let mut show_bashes_dialog = hooks.use_state(|| false);
     // Maps to: CC isContextActive guards (useCancelRequest.ts:141-148).
     // Messages screen and local command panels own their own Escape. A tool's
     // UI does not: CC gates on `toolJSX?.isLocalJSXCommand` (`REPL.tsx:2912`),
-    // so Escape still cancels while a background hint is up.
+    // so Escape still cancels while a background hint is up. The background
+    // tasks dialog counts as the message selector (`REPL.tsx:2907`).
     let cancel_request_context_blocked = active_local_command_ui
         .read()
         .as_ref()
         .is_some_and(|active| active.is_local_command_ui)
-        || screen.get() == Screen::Transcript;
+        || screen.get() == Screen::Transcript
+        || show_bashes_dialog.get();
+    // Maps to: CC REPL.tsx:2905-2906 `onAgentsKilled`.
+    let cancel_request_on_agents_killed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let mut history_state = history_state;
+        append_history_messages(
+            &mut history_state,
+            [Message::System(
+                crate::utils::messages::create_agents_killed_message(),
+            )],
+        );
+    });
+    // Maps to: CC REPL.tsx:5793-5801: teammate navigation, which does not
+    // open the background tasks dialog over a local command's UI (a second
+    // dialog would deadlock input), then the auto-exit from a transcript.
+    crate::hooks::use_background_task_navigation::use_background_task_navigation(
+        &mut hooks,
+        (!active_local_command_ui
+            .read()
+            .as_ref()
+            .is_some_and(|active| active.is_local_command_ui))
+        .then_some(move || show_bashes_dialog.set(true)),
+    );
+    crate::hooks::use_teammate_view_auto_exit::use_teammate_view_auto_exit(&mut hooks);
 
     hooks.use_future({
         let has_interruptible_tool_in_progress =
@@ -10134,6 +10161,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         crate::hooks::use_cancel_request::CancelRequestHandler(
             can_cancel_running_task: Some(cancel_request_can_cancel.clone()),
             on_cancel: Some(cancel_request_on_cancel.clone()),
+            on_agents_killed: Some(cancel_request_on_agents_killed.clone()),
             is_context_blocked: cancel_request_context_blocked,
         )
         // Maps to: CC `REPL.tsx:6134-6138` — `<MCPConnectionManager
@@ -10834,6 +10862,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         swarm_banner_input: swarm_banner_input.clone(),
                         on_permission_mode_cycle: on_permission_mode_cycle,
                         has_suppressed_dialogs: has_suppressed_dialogs,
+                        // Maps to: CC `REPL.tsx:6852-6853`.
+                        show_bashes_dialog: show_bashes_dialog.get(),
+                        set_show_bashes_dialog: move |show| {
+                            let mut show_bashes_dialog = show_bashes_dialog;
+                            show_bashes_dialog.set(show);
+                        },
                     )
                     // CC REPL.tsx:6865: same visibility/lifetime as PromptInput,
                     // after it in sibling order; never a global Task context.
@@ -21061,6 +21095,184 @@ mod tests {
             _ => Vec::new(),
         };
         assert_eq!(pending, vec!["check the build".to_string()]);
+    }
+
+    /// CC `useBackgroundTaskNavigation.ts:181-225` and `PromptInput.tsx:
+    /// 1336-1342`: Shift+Down selects a running teammate; Enter opens its
+    /// transcript and submits nothing; the next Enter hands the input to it.
+    #[tokio::test]
+    async fn a_teammate_selected_with_shift_down_opens_and_takes_the_input_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-alpha",
+                    "alpha",
+                    "team",
+                ),
+            )),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        }
+        .into_any();
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        frames.next().await.expect("the REPL ended");
+        for event in typed_chars("draft") {
+            keys.try_send(event).unwrap();
+        }
+        while !input_row(&frames.next().await.expect("the REPL ended")).contains("draft") {}
+        let mut shift_down = KeyEvent::new(KeyEventKind::Press, KeyCode::Down);
+        shift_down.modifiers = KeyModifiers::SHIFT;
+        keys.try_send(TerminalEvent::Key(shift_down.clone()))
+            .unwrap();
+        keys.try_send(TerminalEvent::Key(shift_down)).unwrap();
+        while store.get().selected_ip_agent_index != 0 {
+            frames.next().await.expect("the REPL ended");
+        }
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if store.get().viewing_agent_task_id.is_some() {
+                assert!(
+                    input_row(&frame).contains("draft"),
+                    "Enter submitted nothing"
+                );
+                break;
+            }
+        }
+        // A submit the first Enter made would land after the view opened; the
+        // input is edited first, so only one message can match.
+        for event in typed_chars("!") {
+            keys.try_send(event).unwrap();
+        }
+        while !input_row(&frames.next().await.expect("the REPL ended")).contains("draft!") {}
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        while input_row(&frames.next().await.expect("the REPL ended")).contains("draft") {}
+        let pending = match store
+            .get()
+            .tasks
+            .get("task-alpha")
+            .map(|task| task.as_ref())
+        {
+            Some(crate::tasks::types::TaskState::InProcessTeammate(teammate)) => {
+                teammate.pending_user_messages.clone()
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(pending, vec!["draft!".to_string()]);
+    }
+
+    /// CC `PromptInput.tsx:1336-1342` with `useTypeahead.tsx:1854-1857`: an
+    /// agent suggestion accepted with Enter while a teammate is selected
+    /// completes the input, submits nothing and opens the transcript. Then
+    /// `PromptInput.tsx:1845-1883`: Shift+Tab in the transcript cycles the
+    /// teammate's permission mode, not the leader's.
+    #[tokio::test]
+    async fn enter_on_a_suggestion_while_selecting_and_shift_tab_in_a_transcript_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _swarms = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        let mut initial = crate::state::app_state_store::AppState::default();
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-alpha",
+                    "alpha",
+                    "team",
+                ),
+            )),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let teammate = || match store
+            .get()
+            .tasks
+            .get("task-alpha")
+            .map(|task| task.as_ref())
+        {
+            Some(crate::tasks::types::TaskState::InProcessTeammate(teammate)) => teammate.clone(),
+            _ => panic!("the teammate stays"),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        }
+        .into_any();
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        frames.next().await.expect("the REPL ended");
+        let mut shift_down = KeyEvent::new(KeyEventKind::Press, KeyCode::Down);
+        shift_down.modifiers = KeyModifiers::SHIFT;
+        keys.try_send(TerminalEvent::Key(shift_down.clone()))
+            .unwrap();
+        keys.try_send(TerminalEvent::Key(shift_down)).unwrap();
+        while store.get().selected_ip_agent_index != 0 {
+            frames.next().await.expect("the REPL ended");
+        }
+        for event in typed_chars("hi @al") {
+            keys.try_send(event).unwrap();
+        }
+        // The suggestion row joins the teammate tree's `@alpha` row.
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if input_row(&frame).contains("hi @al")
+                && canvas_lines(&frame).join("\n").matches("@alpha").count() >= 2
+            {
+                break;
+            }
+        }
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if store.get().viewing_agent_task_id.is_some() {
+                assert!(input_row(&frame).contains("hi @al"), "the input stays");
+                break;
+            }
+        }
+        assert!(teammate().pending_user_messages.is_empty());
+
+        let leader_mode = store.get().tool_permission_context.mode;
+        let mut teammate_context = (*store.get().tool_permission_context).clone();
+        teammate_context.mode = teammate().permission_mode;
+        let expected =
+            crate::utils::permissions::get_next_permission_mode::get_next_permission_mode(
+                &teammate_context,
+            );
+        let mut shift_tab = KeyEvent::new(KeyEventKind::Press, KeyCode::BackTab);
+        shift_tab.modifiers = KeyModifiers::SHIFT;
+        keys.try_send(TerminalEvent::Key(shift_tab)).unwrap();
+        // The cycle shows nothing here; the key typed after it shows it ran.
+        for event in typed_chars("x") {
+            keys.try_send(event).unwrap();
+        }
+        while !input_row(&frames.next().await.expect("the REPL ended")).contains('x') {}
+        assert_eq!(teammate().permission_mode, expected);
+        assert_eq!(store.get().tool_permission_context.mode, leader_mode);
     }
 
     /// CC `REPL.tsx:4761-4794`: input typed while a named local agent is in
