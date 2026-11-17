@@ -641,6 +641,10 @@ pub fn inject_user_message_to_teammate(
     let mut injected = false;
     update_task_state(task_id, store, |task| {
         if is_terminal_task_status(&task.status) {
+            crate::utils::debug::log_for_debugging(&format!(
+                "Dropping message for teammate task {task_id}: task status is \"{}\"",
+                task.status
+            ));
             return None;
         }
         let user_message = Message::User(UserMessage {

@@ -42,7 +42,7 @@ pub fn scheduled_task_fire_content() -> String {
 }
 
 /// Enqueue a fired cron prompt for the lead REPL.
-/// Maps to: CC `useScheduledTasks.ts` `enqueueForLead` (:72-76). CC also
+/// Maps to: CC `useScheduledTasks.ts` `enqueueForLead` (:71-82). CC also
 /// stamps `workload` for the billing-header attribution block — the Rust
 /// `QueuedCommand` has no workload field yet (billing-attribution seam).
 pub fn enqueue_cron_fire_prompt(prompt: &str) {
@@ -72,29 +72,143 @@ pub fn create_repl_cron_scheduler(assistant_mode: bool) -> CronScheduler {
     })
 }
 
-/// Handle a fired task the way REPL `onFireTask` does (no teammate routing).
-/// Returns the system-message text to append, or None when the task was dropped.
-pub fn handle_fired_task_for_lead(task: &CronTask) -> Option<String> {
-    if task.agent_id.is_some() {
-        // Teammate routing is deferred; drop orphaned teammate crons.
+/// Maps to: CC `useScheduledTasks.ts:92-115` `onFireTask`. A teammate's task
+/// goes to that teammate while it lives; one whose teammate is gone is
+/// removed, so a recurring task stops firing into nowhere. The lead's own
+/// task returns its fire notice: the caller appends it and then queues the
+/// prompt (`:113-114`, [`enqueue_cron_fire_prompt`]).
+pub fn on_fire_task(task: &CronTask, store: &crate::state::store::AppStore) -> Option<String> {
+    // `if (task.agentId)`: an empty id is the lead's.
+    if let Some(agent_id) = task.agent_id.as_deref().filter(|id| !id.is_empty()) {
+        let live_teammate = {
+            let state = store.get();
+            crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(
+                agent_id,
+                &state.tasks,
+            )
+            .filter(|teammate| !crate::task::is_terminal_task_status(&teammate.status))
+            .map(|teammate| teammate.task_id.clone())
+        };
+        // The teammate can end on its own thread between the read and the
+        // injection, which then drops the message; that is the teammate CC
+        // would have found gone.
+        if let Some(teammate_id) = live_teammate
+            && crate::tasks::in_process_teammate_task::inject_user_message_to_teammate(
+                &teammate_id,
+                task.prompt.clone(),
+                store,
+            )
+        {
+            return None;
+        }
+        crate::utils::debug::log_for_debugging(&format!(
+            "[ScheduledTasks] teammate {agent_id} gone, removing orphaned cron {}",
+            task.id
+        ));
         if let Err(error) = crate::utils::cron_tasks::remove_cron_tasks(&[task.id.clone()]) {
             crate::utils::debug::log_for_debugging(&format!(
                 "[ScheduledTasks] failed to remove orphaned cron {}: {error}",
                 task.id
             ));
         }
-        crate::utils::debug::log_for_debugging(&format!(
-            "[ScheduledTasks] teammate {} gone / unported, removing cron {}",
-            task.agent_id.as_deref().unwrap_or(""),
-            task.id
-        ));
         return None;
     }
-    let content = scheduled_task_fire_content();
-    enqueue_cron_fire_prompt(&task.prompt);
-    Some(content)
+    Some(scheduled_task_fire_content())
 }
 
 pub const fn check_interval_ms() -> u64 {
     CHECK_INTERVAL_MS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn teammate_cron(id: &str, agent_id: &str) -> CronTask {
+        CronTask {
+            id: id.to_string(),
+            cron: "*/5 * * * *".to_string(),
+            prompt: "check the build".to_string(),
+            created_at: 0,
+            last_fired_at: None,
+            recurring: true,
+            permanent: false,
+            durable: Some(false),
+            agent_id: Some(agent_id.to_string()),
+        }
+    }
+
+    /// CC `useScheduledTasks.ts:92-115`: a teammate's task goes to that
+    /// teammate while it runs, and is left in place; once the teammate is
+    /// gone or done the task is removed instead of firing into nowhere.
+    /// Neither adds a fire notice. The lead's own task returns the notice and
+    /// leaves the queueing to the caller, which appends the notice first.
+    #[test]
+    fn a_teammate_task_reaches_its_teammate_or_is_removed_like_official() {
+        crate::utils::cron_tasks::reset_cron_tasks_for_test();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        let mut finished =
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                "task-beta",
+                "beta",
+                "team",
+            );
+        finished.status = "completed".to_string();
+        for teammate in [
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                "task-alpha",
+                "alpha",
+                "team",
+            ),
+            finished,
+        ] {
+            Arc::make_mut(&mut initial.tasks).insert(
+                teammate.task_id.clone(),
+                Arc::new(crate::tasks::types::TaskState::InProcessTeammate(teammate)),
+            );
+        }
+        let store = crate::state::store::AppStore::new(initial, None);
+        let live = teammate_cron("cron-live", "alpha@team");
+        let orphaned = teammate_cron("cron-orphaned", "gone@team");
+        let finished_cron = teammate_cron("cron-finished", "beta@team");
+        crate::utils::cron_tasks::add_session_cron_task(live.clone());
+        crate::utils::cron_tasks::add_session_cron_task(orphaned.clone());
+        crate::utils::cron_tasks::add_session_cron_task(finished_cron.clone());
+
+        assert_eq!(on_fire_task(&live, &store), None);
+        let pending = match store
+            .get()
+            .tasks
+            .get("task-alpha")
+            .map(|task| task.as_ref())
+        {
+            Some(crate::tasks::types::TaskState::InProcessTeammate(teammate)) => {
+                teammate.pending_user_messages.clone()
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(pending, vec!["check the build".to_string()]);
+
+        assert_eq!(on_fire_task(&orphaned, &store), None);
+        assert_eq!(on_fire_task(&finished_cron, &store), None);
+        let remaining = crate::utils::cron_tasks::get_session_cron_tasks()
+            .into_iter()
+            .map(|task| task.id)
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, vec!["cron-live".to_string()]);
+
+        crate::utils::message_queue_manager::clear_command_queue();
+        let lead = CronTask {
+            agent_id: None,
+            ..teammate_cron("cron-lead", "")
+        };
+        let notice = on_fire_task(&lead, &store).expect("the lead's notice");
+        assert!(notice.starts_with("Running scheduled task ("), "{notice}");
+        assert_eq!(
+            crate::utils::message_queue_manager::get_command_queue_length(),
+            0,
+            "the caller queues the prompt after appending the notice"
+        );
+    }
 }

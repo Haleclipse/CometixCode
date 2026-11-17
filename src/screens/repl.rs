@@ -4095,6 +4095,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         &mut hooks,
         mcp_manager_store.clone(),
     );
+    // Maps to: CC `REPL.tsx:1151` `useTeammateLifecycleNotification()`.
+    crate::hooks::notifs::use_teammate_shutdown_notification::use_teammate_lifecycle_notification(
+        &mut hooks,
+    );
     // Maps to: CC `REPL.tsx:1169` `useTasksV2WithCollapseEffect()`: the
     // REPL holds the task list store's subscription for the whole session, so
     // the spinner mounting and unmounting every turn never stops the store,
@@ -8465,6 +8469,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let pending_responses = pending_responses;
             let query_guard_for_cron = Arc::clone(&query_guard);
             let permission_queue = permission_queue;
+            // CC `useScheduledTasks.ts:94-99` reads `store.getState().tasks`
+            // and writes through `setAppState`, the REPL's store.
+            let app_store_for_cron = app_store.clone();
             move || {
                 // Maps to: CC `useScheduledTasks` — cron only, ungated per
                 // tick: the cron gate is checked once at mount
@@ -8490,7 +8497,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 };
                 for task in fired {
                     if let Some(text) =
-                        crate::hooks::use_scheduled_tasks::handle_fired_task_for_lead(&task)
+                        crate::hooks::use_scheduled_tasks::on_fire_task(&task, &app_store_for_cron)
                     {
                         // Maps to: CC `useScheduledTasks.ts:110-114`
                         // `createScheduledTaskFireMessage(...)` +
@@ -8505,6 +8512,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             },
                         )));
                         history_state.set(Arc::new(entries));
+                        // `:114` `enqueueForLead(task.prompt)`, after the
+                        // notice.
+                        crate::hooks::use_scheduled_tasks::enqueue_cron_fire_prompt(&task.prompt);
                     }
                 }
             }
@@ -18679,6 +18689,24 @@ mod tests {
                 .any(|text| text.contains("Idle · teammates running")),
             "running teammates should retain SpinnerWithVerb while the leader is idle; canvases=\n{}",
             rendered.join("\n--- frame ---\n")
+        );
+    }
+
+    /// CC `REPL.tsx:1151` `useTeammateLifecycleNotification()`: the REPL
+    /// notices a running teammate, and its footer shows the notification.
+    #[test]
+    fn repl_notices_a_spawned_teammate_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let canvases = run_repl_script(
+            element!(ReplRunningTeammateSpinnerHarness).into_any(),
+            vec![script_step(&["1 agent spawned"], Vec::new())],
+        );
+        assert!(
+            canvases
+                .iter()
+                .map(|canvas| canvas_lines(canvas).join("\n"))
+                .any(|text| text.contains("1 agent spawned")),
+            "the footer shows the spawn notification"
         );
     }
 

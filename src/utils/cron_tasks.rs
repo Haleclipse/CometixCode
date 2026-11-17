@@ -272,9 +272,10 @@ pub fn add_cron_task(
         agent_id: None,
     };
     if !durable {
-        // Official attaches `agentId` only on the session branch; durable
+        // Official attaches `agentId` only on the session branch, and only a
+        // truthy one (`cronTasks.ts:212` `agentId ? { agentId } : {}`); durable
         // teammate crons are rejected upstream by `CronCreateTool.validateInput`.
-        task.agent_id = agent_id;
+        task.agent_id = agent_id.filter(|agent_id| !agent_id.is_empty());
         add_session_cron_task(task);
         return Ok(id);
     }

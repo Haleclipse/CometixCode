@@ -233,7 +233,7 @@ fn build_interactive_launch_with_system_prompts(
         &bootstrap::state::get_initial_main_loop_model()
             .unwrap_or_else(crate::utils::model::model::get_default_main_loop_model),
     );
-    let initial_state = build_initial_app_state_with_thinking(
+    let mut initial_state = build_initial_app_state_with_thinking(
         settings,
         settings_errors,
         workspace_trusted,
@@ -241,6 +241,10 @@ fn build_interactive_launch_with_system_prompts(
         thinking.enabled,
         &agents,
     )?;
+    // Interactive only: the headless state spreads `getDefaultAppState()`
+    // (`main.tsx:3701-3725`), whose view is none.
+    initial_state.expanded_view =
+        initial_expanded_view(&crate::utils::config::load_global_config());
     Ok(InteractiveLaunch {
         initial_state,
         repl_props: ReplProps {
@@ -268,6 +272,20 @@ pub fn build_initial_app_state(
     cli: &crate::cli::CliConfig,
 ) -> anyhow::Result<AppState> {
     Ok(build_interactive_launch(settings, settings_errors, workspace_trusted, cli)?.initial_state)
+}
+
+/// Maps to: CC `main.tsx:4058-4062`: the expanded view a past session left,
+/// the teammate tree before the task list.
+fn initial_expanded_view(
+    config: &crate::utils::config::GlobalConfig,
+) -> crate::state::app_state_store::ExpandedView {
+    if config.show_spinner_tree.unwrap_or(false) {
+        crate::state::app_state_store::ExpandedView::Teammates
+    } else if config.show_expanded_todos.unwrap_or(false) {
+        crate::state::app_state_store::ExpandedView::Tasks
+    } else {
+        crate::state::app_state_store::ExpandedView::None
+    }
 }
 
 /// The headless store's `AppState` (CC `main.tsx:3701-3731`
@@ -2111,6 +2129,35 @@ mod tests {
         std::iter::once("cometix".to_string())
             .chain(args.iter().map(|arg| arg.to_string()))
             .collect()
+    }
+
+    /// CC `main.tsx:4058-4062`: the teammate tree wins over the task list;
+    /// neither saved leaves the view none.
+    #[test]
+    fn initial_expanded_view_follows_the_saved_views_like_official() {
+        use crate::state::app_state_store::ExpandedView;
+        let config = |spinner_tree: Option<bool>, expanded_todos: Option<bool>| {
+            let mut config = crate::utils::config::GlobalConfig::default();
+            config.show_spinner_tree = spinner_tree;
+            config.show_expanded_todos = expanded_todos;
+            config
+        };
+        assert_eq!(
+            initial_expanded_view(&config(None, None)),
+            ExpandedView::None
+        );
+        assert_eq!(
+            initial_expanded_view(&config(Some(false), Some(true))),
+            ExpandedView::Tasks
+        );
+        assert_eq!(
+            initial_expanded_view(&config(Some(true), None)),
+            ExpandedView::Teammates
+        );
+        assert_eq!(
+            initial_expanded_view(&config(Some(true), Some(true))),
+            ExpandedView::Teammates
+        );
     }
 
     /// CC `main.tsx:3691-3699`: prompt commands that do not opt out and local

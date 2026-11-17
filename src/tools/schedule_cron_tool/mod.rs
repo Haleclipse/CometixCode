@@ -133,11 +133,11 @@ pub struct ListOutput {
 }
 
 /// Maps to: CC `getTeammateContext()?.agentId`
-/// (`utils/teammateContext.ts:47-49`). Rust has no `AsyncLocalStorage`; the
-/// dynamic team context is the ported carrier of teammate identity
-/// (`utils/teammate.rs:61`).
+/// (`utils/teammateContext.ts:47-49`): only an in-process teammate's task
+/// carries an agent id. A pane teammate runs its own process, where its crons
+/// are the lead's of that process and fire there.
 fn teammate_agent_id() -> Option<String> {
-    crate::utils::teammate::get_agent_id()
+    crate::utils::teammate_context::get_teammate_context().map(|context| context.agent_id)
 }
 
 fn cron_input_string(input: &serde_json::Value, field: &str) -> String {
