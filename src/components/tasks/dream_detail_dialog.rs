@@ -5,21 +5,20 @@ use crate::components::design_system::dialog::Dialog;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
+pub use crate::tasks::dream_task::DreamTurn;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
 pub const VISIBLE_TURNS: usize = 6;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DreamTurn {
-    pub text: String,
-    pub tool_use_count: usize,
-}
+/// The fields of CC `DreamTaskState` this dialog reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DreamDetailData {
     pub status: TaskStatus,
-    pub elapsed: String,
+    /// CC `task.startTime`, for `useElapsedTime` (`:29-34`).
+    pub start_time_ms: u64,
     pub sessions_reviewing: usize,
+    /// CC `task.filesTouched.length`.
     pub files_touched: usize,
     pub turns: Vec<DreamTurn>,
 }
@@ -43,6 +42,19 @@ pub fn DreamDetailDialog<'a>(
     props: &mut DreamDetailDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // CC `:29-34`. Runs before the absent-task return so the hook order never
+    // depends on the prop.
+    let elapsed_time = crate::hooks::use_elapsed_time::use_elapsed_time(
+        &mut hooks,
+        props.task.as_ref().map_or(0, |task| task.start_time_ms),
+        props
+            .task
+            .as_ref()
+            .is_some_and(|task| task.status == TaskStatus::Running),
+        1000,
+        0,
+        None,
+    );
     let Some(task) = props.task.clone() else {
         return element! { Fragment }.into_any();
     };
@@ -114,7 +126,7 @@ pub fn DreamDetailDialog<'a>(
     };
     let subtitle = format!(
         "{} · reviewing {} {}{}",
-        task.elapsed,
+        elapsed_time,
         task.sessions_reviewing,
         if task.sessions_reviewing == 1 {
             "session"
@@ -175,7 +187,7 @@ mod tests {
             .collect();
         let data = DreamDetailData {
             status: TaskStatus::Running,
-            elapsed: "5s".to_string(),
+            start_time_ms: crate::utils::task::framework::now_ms(),
             sessions_reviewing: 2,
             files_touched: 1,
             turns,

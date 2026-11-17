@@ -18,7 +18,6 @@ use crate::keybindings::use_keybinding::use_keybinding;
 use crate::types::command::LocalCommandUiDone;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Rust status representation adapter for CC `BackgroundTasksDialog.tsx#toListItem`.
@@ -32,21 +31,39 @@ fn task_status_from_runtime(value: &str) -> TaskStatus {
     }
 }
 
-/// Maps to CC `BackgroundTasksDialog.tsx:225-279,872-938`: native task projection.
-/// Remote, teammate, workflow, monitor-MCP and dream task projections remain unported.
-pub(crate) fn background_task_items(
-    tasks: &std::collections::BTreeMap<
-        String,
-        std::sync::Arc<crate::tasks::types::TaskState>,
-    >,
-) -> Vec<BackgroundTasksDialogItem> {
-    // CC BackgroundTaskStatus.tsx:49-57 and BackgroundTasksDialog.tsx:225-228
-    // read the same AppState tasks and exclude foreground/terminal shells.
-    let mut items: Vec<BackgroundTasksDialogItem> = tasks
-        .values()
-        .filter(|task| crate::tasks::types::is_background_task(task))
-        .filter_map(|task| crate::tasks::local_shell_task::guards::is_local_shell_task(task))
-        .map(|task| {
+/// Pre-computed `Tool.getActivityDescription` strings recorded at progress
+/// time. CC's detail dialogs re-render `userFacingName(args)` live through
+/// `renderToolActivity` (`AsyncAgentDetailDialog.tsx:164`,
+/// `InProcessTeammateDetailDialog.tsx:165`); the recorded description is the
+/// stable Rust stand-in, with the tool name as CC's own fallback.
+fn recent_activity_lines(
+    progress: Option<&crate::tasks::local_agent_task::AgentProgress>,
+) -> Vec<String> {
+    progress
+        .map(|progress| {
+            progress
+                .recent_activities
+                .iter()
+                .map(|activity| {
+                    activity
+                        .activity_description
+                        .clone()
+                        .unwrap_or_else(|| activity.tool_name.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Maps to CC `BackgroundTasksDialog.tsx:867-926` `toListItem`, with the
+/// row (`BackgroundTask.tsx`) and detail-dialog fields each task type renders.
+/// Remote agents, workflows and MCP monitors have no Rust runtime: nothing
+/// registers them in `AppState.tasks` outside tests (`TaskState::Other`), so
+/// they have no row.
+fn to_list_item(task: &crate::tasks::types::TaskState) -> Option<BackgroundTasksDialogItem> {
+    use crate::tasks::types::TaskState;
+    let item = match task {
+        TaskState::LocalShell(task) => {
             let status = task_status_from_runtime(&task.status);
             BackgroundTasksDialogItem {
                 id: task.id.clone(),
@@ -78,98 +95,152 @@ pub(crate) fn background_task_items(
                 }),
                 team_name: None,
             }
-        })
-        .collect();
-    // Maps to: CC `tasks/types.ts:37-46` `isBackgroundTask` over the
-    // local_agent entries (running|pending only; foreground agents with
-    // `isBackgrounded === false` excluded) + CC
-    // `BackgroundTasksDialog.tsx:885-892` `toListItem` for the local_agent
-    // shape.
-    let mut agent_tasks: Vec<_> = tasks
+        }
+        TaskState::LocalAgent(task) => {
+            let status = task_status_from_runtime(&task.status);
+            // CC `AsyncAgentDetailDialog.tsx:79-82` — result stats win over
+            // progress (result is always None on this running-only path).
+            let token_count = task
+                .result
+                .as_ref()
+                .map(|result| result.total_tokens)
+                .or_else(|| task.progress.as_ref().map(|progress| progress.token_count));
+            let tool_use_count = task
+                .result
+                .as_ref()
+                .map(|result| result.total_tool_use_count)
+                .or_else(|| {
+                    task.progress
+                        .as_ref()
+                        .map(|progress| progress.tool_use_count)
+                });
+            // CC `AsyncAgentDetailDialog.tsx:37-42` `useElapsedTime(startTime, …)`
+            // (totalPausedMs is not tracked on the Rust task state).
+            let elapsed = crate::utils::format::format_duration(
+                crate::utils::task::framework::now_ms().saturating_sub(task.start_time_ms),
+            );
+            BackgroundTasksDialogItem {
+                id: task.task_id.clone(),
+                category: BackgroundTaskCategory::LocalAgent,
+                label: task.description.clone(),
+                status,
+                start_time: task.start_time_ms,
+                row: Some(BackgroundTaskData::LocalAgent {
+                    description: task.description.clone(),
+                    status,
+                    notified: task.notified,
+                }),
+                detail: BackgroundTaskDetailData::Agent(AsyncAgentDetailData {
+                    agent_type: Some(task.agent_type.clone()),
+                    description: task.description.clone(),
+                    prompt: task.prompt.clone(),
+                    status,
+                    elapsed,
+                    token_count,
+                    tool_use_count,
+                    recent_activities: recent_activity_lines(task.progress.as_ref()),
+                    error: task.error.clone(),
+                }),
+                team_name: None,
+            }
+        }
+        TaskState::InProcessTeammate(task) => {
+            let status = task_status_from_runtime(&task.status);
+            let activity = super::task_status_utils::describe_teammate_activity(task);
+            BackgroundTasksDialogItem {
+                id: task.task_id.clone(),
+                category: BackgroundTaskCategory::Teammate,
+                label: format!("@{}", task.identity.agent_name),
+                status,
+                start_time: task.start_time_ms,
+                row: Some(BackgroundTaskData::InProcessTeammate {
+                    agent_name: task.identity.agent_name.clone(),
+                    color: task.identity.color.clone(),
+                    activity: activity.clone(),
+                }),
+                // CC `InProcessTeammateDetailDialog.tsx:35-73`.
+                detail: BackgroundTaskDetailData::Teammate(TeammateDetailData {
+                    agent_name: task.identity.agent_name.clone(),
+                    color: task.identity.color.clone(),
+                    activity,
+                    prompt: task.prompt.clone(),
+                    status,
+                    start_time_ms: task.start_time_ms,
+                    total_paused_ms: task.total_paused_ms.unwrap_or(0),
+                    token_count: task
+                        .result
+                        .as_ref()
+                        .and_then(|result| result.total_tokens)
+                        .or_else(|| task.progress.as_ref().map(|progress| progress.token_count)),
+                    tool_use_count: task
+                        .result
+                        .as_ref()
+                        .and_then(|result| result.total_tool_use_count)
+                        .or_else(|| {
+                            task.progress
+                                .as_ref()
+                                .map(|progress| progress.tool_use_count)
+                        }),
+                    recent_activities: recent_activity_lines(task.progress.as_ref()),
+                    error: task.error.clone(),
+                }),
+                // CC `TeammateTaskGroups` (`:974`) groups by `identity.teamName`.
+                team_name: Some(task.identity.team_name.clone()),
+            }
+        }
+        TaskState::Dream(task) => {
+            let status = task_status_from_runtime(&task.status);
+            BackgroundTasksDialogItem {
+                id: task.id.clone(),
+                category: BackgroundTaskCategory::Dream,
+                label: task.description.clone(),
+                status,
+                start_time: task.start_time,
+                row: Some(BackgroundTaskData::Dream {
+                    description: task.description.clone(),
+                    phase: task.phase.as_str().to_string(),
+                    files_touched: task.files_touched.len(),
+                    sessions_reviewing: task.sessions_reviewing,
+                    status,
+                    notified: task.notified,
+                }),
+                // CC `DreamDetailDialog.tsx:29-131`.
+                detail: BackgroundTaskDetailData::Dream(DreamDetailData {
+                    status,
+                    start_time_ms: task.start_time,
+                    sessions_reviewing: task.sessions_reviewing,
+                    files_touched: task.files_touched.len(),
+                    turns: task.turns.clone(),
+                }),
+                team_name: None,
+            }
+        }
+        TaskState::Other(_) => return None,
+    };
+    Some(item)
+}
+
+/// Maps to CC `BackgroundTasksDialog.tsx:225-237`: the background tasks
+/// (`isBackgroundTask`, `tasks/types.ts:37-46`) as list items, running first,
+/// then newest first.
+pub(crate) fn background_task_items(
+    tasks: &std::collections::BTreeMap<String, std::sync::Arc<crate::tasks::types::TaskState>>,
+) -> Vec<BackgroundTasksDialogItem> {
+    let mut items: Vec<BackgroundTasksDialogItem> = tasks
         .values()
         .filter(|task| crate::tasks::types::is_background_task(task))
-        .filter_map(|task| crate::tasks::local_agent_task::is_local_agent_task(task))
+        .filter_map(|task| to_list_item(task))
         .collect();
-    // Maps to: CC `BackgroundTasksDialog.tsx:229-236` — running first, then
-    // startTime desc. The trailing id tiebreak stands in for CC's stable sort
-    // over object insertion order, which the id-ordered map does not keep.
-    agent_tasks.sort_by(|a, b| {
-        let a_running = a.status == "running";
-        let b_running = b.status == "running";
+    // The trailing id tiebreak stands in for CC's stable sort over object
+    // insertion order, which the id-ordered map does not keep.
+    items.sort_by(|a, b| {
+        let a_running = a.status == TaskStatus::Running;
+        let b_running = b.status == TaskStatus::Running;
         b_running
             .cmp(&a_running)
-            .then(b.start_time_ms.cmp(&a.start_time_ms))
-            .then_with(|| a.task_id.cmp(&b.task_id))
+            .then(b.start_time.cmp(&a.start_time))
+            .then_with(|| a.id.cmp(&b.id))
     });
-    for task in agent_tasks {
-        let status = task_status_from_runtime(&task.status);
-        // CC `AsyncAgentDetailDialog.tsx:79-82` — result stats win over
-        // progress (result is always None on this running-only path).
-        let token_count = task
-            .result
-            .as_ref()
-            .map(|result| result.total_tokens)
-            .or_else(|| task.progress.as_ref().map(|progress| progress.token_count));
-        let tool_use_count = task
-            .result
-            .as_ref()
-            .map(|result| result.total_tool_use_count)
-            .or_else(|| {
-                task.progress
-                    .as_ref()
-                    .map(|progress| progress.tool_use_count)
-            });
-        // Pre-computed `Tool.getActivityDescription` strings recorded at
-        // progress time. CC's dialog re-renders `userFacingName(args)` live
-        // through `renderToolActivity` (AsyncAgentDetailDialog.tsx:164); the
-        // recorded description is the stable Rust stand-in, with the tool name
-        // as CC's own fallback.
-        let recent_activities = task
-            .progress
-            .as_ref()
-            .map(|progress| {
-                progress
-                    .recent_activities
-                    .iter()
-                    .map(|activity| {
-                        activity
-                            .activity_description
-                            .clone()
-                            .unwrap_or_else(|| activity.tool_name.clone())
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        // CC `AsyncAgentDetailDialog.tsx:37-42` `useElapsedTime(startTime, …)`
-        // (totalPausedMs is not tracked on the Rust task state).
-        let elapsed = crate::utils::format::format_duration(
-            crate::utils::task::framework::now_ms().saturating_sub(task.start_time_ms),
-        );
-        items.push(BackgroundTasksDialogItem {
-            id: task.task_id.clone(),
-            category: BackgroundTaskCategory::LocalAgent,
-            label: task.description.clone(),
-            status,
-            start_time: task.start_time_ms,
-            row: Some(BackgroundTaskData::LocalAgent {
-                description: task.description.clone(),
-                status,
-                notified: task.notified,
-            }),
-            detail: BackgroundTaskDetailData::Agent(AsyncAgentDetailData {
-                agent_type: Some(task.agent_type.clone()),
-                description: task.description.clone(),
-                prompt: task.prompt.clone(),
-                status,
-                elapsed,
-                token_count,
-                tool_use_count,
-                recent_activities,
-                error: task.error.clone(),
-            }),
-            team_name: None,
-        });
-    }
     items
 }
 
@@ -226,6 +297,26 @@ enum InputAction {
     Foreground,
 }
 
+/// CC `allSelectableItems`' order, which is also the render order
+/// (`BackgroundTasksDialog.tsx:271-283`).
+const CATEGORY_ORDER: [BackgroundTaskCategory; 8] = [
+    BackgroundTaskCategory::Leader,
+    BackgroundTaskCategory::Teammate,
+    BackgroundTaskCategory::Shell,
+    BackgroundTaskCategory::Monitor,
+    BackgroundTaskCategory::Remote,
+    BackgroundTaskCategory::LocalAgent,
+    BackgroundTaskCategory::Workflow,
+    BackgroundTaskCategory::Dream,
+];
+
+/// The id CC gives the leader entry (`:256`).
+const LEADER_ITEM_ID: &str = "__leader__";
+
+/// Maps to CC `BackgroundTasksDialog.tsx:223-285`: the items the list shows
+/// and the arrows walk — the foregrounded local agent left out, teammates left
+/// to the spinner tree when it is expanded, and the leader first whenever a
+/// teammate remains, so the user can foreground back to it.
 fn selectable_items(
     items: &[BackgroundTasksDialogItem],
     foregrounded: Option<&str>,
@@ -247,17 +338,22 @@ fn selectable_items(
             .cmp(&a_running)
             .then_with(|| b.start_time.cmp(&a.start_time))
     });
-    let order = [
-        BackgroundTaskCategory::Teammate,
-        BackgroundTaskCategory::Leader,
-        BackgroundTaskCategory::Shell,
-        BackgroundTaskCategory::Monitor,
-        BackgroundTaskCategory::Remote,
-        BackgroundTaskCategory::LocalAgent,
-        BackgroundTaskCategory::Workflow,
-        BackgroundTaskCategory::Dream,
-    ];
-    order
+    if items
+        .iter()
+        .any(|item| item.category == BackgroundTaskCategory::Teammate)
+    {
+        items.push(BackgroundTasksDialogItem {
+            id: LEADER_ITEM_ID.to_string(),
+            category: BackgroundTaskCategory::Leader,
+            label: format!("@{}", crate::utils::swarm::constants::TEAM_LEAD_NAME),
+            status: TaskStatus::Running,
+            start_time: 0,
+            row: None,
+            detail: BackgroundTaskDetailData::Unsupported,
+            team_name: None,
+        });
+    }
+    CATEGORY_ORDER
         .into_iter()
         .flat_map(|category| {
             items
@@ -266,6 +362,23 @@ fn selectable_items(
                 .cloned()
         })
         .collect()
+}
+
+/// Maps to CC `BackgroundTasksDialog.tsx:160-169`
+/// `getSelectableBackgroundTasks`: how many tasks the dialog opens on, to skip
+/// the list when there is exactly one (`:197-204`). Unlike the list it keeps
+/// spinner-tree teammates and has no leader entry.
+fn selectable_background_task_count(
+    items: &[BackgroundTasksDialogItem],
+    foregrounded: Option<&str>,
+) -> usize {
+    items
+        .iter()
+        .filter(|item| {
+            !(item.category == BackgroundTaskCategory::LocalAgent
+                && foregrounded == Some(item.id.as_str()))
+        })
+        .count()
 }
 
 /// `onDone(text, { display: 'system' })`, the shape of every close the
@@ -294,31 +407,57 @@ pub struct BackgroundTasksDialogProps<'a> {
     pub on_action: HandlerMut<'a, BackgroundTasksDialogAction>,
 }
 
-/// Maps to CC `BackgroundTasksDialog.tsx:392-410` local kill dispatch.
-/// Both live entries use the same runtime actor; fixture callbacks stay available.
+/// Maps to CC `BackgroundTasksDialog.tsx:298-308,329-413,517-523`: the kill
+/// each task type has, and entering or leaving a teammate's view
+/// (`state/teammateViewHelpers.ts`). Both live entries act on the store;
+/// fixtures, and a live mount with no store, get the action through
+/// `on_action`.
 fn dispatch_action(
     props: &mut BackgroundTasksDialogProps<'_>,
     action: BackgroundTasksDialogAction,
     store: Option<&crate::state::store::AppStore>,
 ) {
-    if props.tool_use_context.is_some() || props.app_store.is_some() {
-        if let BackgroundTasksDialogAction::Stop(id) = &action {
-            if let Some(store) = store {
-                let is_agent = store.get().tasks.get(id).is_some_and(|task| {
-                    crate::tasks::local_agent_task::is_local_agent_task(task).is_some()
-                });
-                if is_agent {
-                    crate::tasks::local_agent_task::kill_async_agent(id, store);
-                } else {
+    use crate::tasks::types::TaskState;
+    let live = props.tool_use_context.is_some() || props.app_store.is_some();
+    // Remote sessions have no runtime here; their detail actions stay with the
+    // caller, as every action does for a fixture.
+    if !live || matches!(action, BackgroundTasksDialogAction::Remote(_)) {
+        (props.on_action)(action);
+        return;
+    }
+    let Some(store) = store else {
+        (props.on_action)(action);
+        return;
+    };
+    match &action {
+        BackgroundTasksDialogAction::Stop(id) => {
+            let task = store.get().tasks.get(id).cloned();
+            match task.as_deref() {
+                Some(TaskState::LocalShell(_)) => {
                     crate::tasks::local_shell_task::kill_shell_tasks::kill_task(id, store);
                 }
+                Some(TaskState::LocalAgent(_)) => {
+                    crate::tasks::local_agent_task::kill_async_agent(id, store);
+                }
+                Some(TaskState::InProcessTeammate(_)) => {
+                    crate::tasks::in_process_teammate_task::kill_in_process_teammate(id, store);
+                }
+                Some(TaskState::Dream(_)) => {
+                    crate::tasks::dream_task::kill_dream_task(id, store);
+                }
+                // Remote agents, workflows and MCP monitors have no runtime
+                // here, so no row to stop.
+                Some(TaskState::Other(_)) | None => {}
             }
-            return;
         }
-        // Other task types are not produced by this batch's live projection.
-        // Preserve fixture/custom caller callbacks; no runtime support is claimed.
+        BackgroundTasksDialogAction::Foreground(id) => {
+            crate::state::teammate_view_helpers::enter_teammate_view(id, store);
+        }
+        BackgroundTasksDialogAction::ViewLeader => {
+            crate::state::teammate_view_helpers::exit_teammate_view(store);
+        }
+        BackgroundTasksDialogAction::Remote(_) => {}
     }
-    (props.on_action)(action);
 }
 
 #[component]
@@ -333,6 +472,8 @@ pub fn BackgroundTasksDialog<'a>(
         crate::keybindings::types::ContextName::Chat,
         "ctrl+x ctrl+k",
     );
+    // CC `Item`'s `useTerminalSize()` (`:935`), read here for every row.
+    let terminal_columns = hooks.use_terminal_size().0;
     // CC's useAppState selectors read `AppState.tasks`, as the items below do.
     // No filesystem I/O in this snapshot. The kills write through
     // `useSetAppState()` (`:176-179`) — the provider's store; a mount with no
@@ -379,10 +520,20 @@ pub fn BackgroundTasksDialog<'a>(
             )
         };
     let items = selectable_items(&source_items, foregrounded.as_deref(), spinner_tree);
-    let initial_id = props
-        .initial_detail_task_id
-        .clone()
-        .or_else(|| (items.len() == 1).then(|| items[0].id.clone()));
+    // CC `:192-206`: a caller's task, or the only task there is.
+    let initial_id = props.initial_detail_task_id.clone().or_else(|| {
+        (selectable_background_task_count(&source_items, foregrounded.as_deref()) == 1)
+            .then(|| {
+                source_items
+                    .iter()
+                    .find(|item| {
+                        !(item.category == BackgroundTaskCategory::LocalAgent
+                            && foregrounded.as_deref() == Some(item.id.as_str()))
+                    })
+                    .map(|item| item.id.clone())
+            })
+            .flatten()
+    });
     // CC skippedListOnMount is a ref, not a fresh decision after task changes.
     let mut skipped_list_on_mount = hooks.use_state(|| initial_id.is_some());
     let overlay_store = hooks
@@ -550,7 +701,9 @@ pub fn BackgroundTasksDialog<'a>(
     }
 
     if let ViewState::Detail(id) = current_view {
-        let Some(item) = items.iter().find(|item| item.id == id) else {
+        // CC `:460-465` reads the task itself, not the list: a teammate the
+        // expanded spinner tree keeps out of the list still has its details.
+        let Some(item) = source_items.iter().find(|item| item.id == id) else {
             // CC :419-445: vanished/finished details return to the original
             // list unless the caller entered directly into a single detail.
             if skipped_list_on_mount.get() {
@@ -571,15 +724,15 @@ pub fn BackgroundTasksDialog<'a>(
         return match &item.detail {
             BackgroundTaskDetailData::Shell(data) => element! { ShellDetailDialog(key: format!("shell-{}", item.id), shell: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.set(Some(InputAction::Back)), on_kill_shell: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
             BackgroundTaskDetailData::Agent(data) => element! { AsyncAgentDetailDialog(key: format!("agent-{}", item.id), agent: Some(data.clone()), on_done: move |_| done.set(Some(LocalCommandUiDone::default())), on_back: move |_| back.set(Some(InputAction::Back)), on_kill_agent: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
-            BackgroundTaskDetailData::Remote(data) => element! { RemoteSessionDetailDialog(session: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone()))), on_action: move |action| stop.set(Some(BackgroundTasksDialogAction::Remote(action)))) }.into_any(),
+            BackgroundTaskDetailData::Remote(data) => element! { RemoteSessionDetailDialog(key: format!("session-{}", item.id), session: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone()))), on_action: move |action| stop.set(Some(BackgroundTasksDialogAction::Remote(action)))) }.into_any(),
             BackgroundTaskDetailData::Teammate(data) => {
                 let kill_id = item_id.clone();
                 let foreground_id = item_id.clone();
                 // CC :517-523: foregrounding enters the teammate view, then
                 // `onDone('Viewing teammate', { display: 'system' })`.
-                element! { InProcessTeammateDetailDialog(teammate: Some(data.clone()), on_done: move |_| done.set(Some(LocalCommandUiDone::default())), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(kill_id.clone()))), on_foreground: move |_| { stop.set(Some(BackgroundTasksDialogAction::Foreground(foreground_id.clone()))); done.set(Some(system_done("Viewing teammate"))); }) }.into_any()
+                element! { InProcessTeammateDetailDialog(key: format!("teammate-{}", item.id), teammate: Some(data.clone()), on_done: move |_| done.set(Some(LocalCommandUiDone::default())), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(kill_id.clone()))), on_foreground: move |_| { stop.set(Some(BackgroundTasksDialogAction::Foreground(foreground_id.clone()))); done.set(Some(system_done("Viewing teammate"))); }) }.into_any()
             },
-            BackgroundTaskDetailData::Dream(data) => element! { DreamDetailDialog(task: Some(data.clone()), on_done: move |_| done.set(Some(system_done("Background tasks dialog dismissed"))), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
+            BackgroundTaskDetailData::Dream(data) => element! { DreamDetailDialog(key: format!("dream-{}", item.id), task: Some(data.clone()), on_done: move |_| done.set(Some(system_done("Background tasks dialog dismissed"))), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
             BackgroundTaskDetailData::Unsupported => { view.set(ViewState::List); element! { Fragment }.into_any() }
         };
     }
@@ -590,19 +743,27 @@ pub fn BackgroundTasksDialog<'a>(
             item.category == BackgroundTaskCategory::Shell && item.status == TaskStatus::Running
         })
         .count();
+    // CC `:589-593`: remote sessions count while running or pending, local
+    // agents only while running.
     let running_agents = items
+        .iter()
+        .filter(|item| match item.category {
+            BackgroundTaskCategory::Remote => {
+                matches!(item.status, TaskStatus::Running | TaskStatus::Pending)
+            }
+            BackgroundTaskCategory::LocalAgent => item.status == TaskStatus::Running,
+            _ => false,
+        })
+        .count();
+    // CC `:594` counts `teammateTasks`, whose leader entry is 'running': one
+    // running teammate reads "2 agents".
+    let running_teammates = items
         .iter()
         .filter(|item| {
             matches!(
                 item.category,
-                BackgroundTaskCategory::Remote | BackgroundTaskCategory::LocalAgent
-            ) && matches!(item.status, TaskStatus::Running | TaskStatus::Pending)
-        })
-        .count();
-    let running_teammates = items
-        .iter()
-        .filter(|item| {
-            item.category == BackgroundTaskCategory::Teammate && item.status == TaskStatus::Running
+                BackgroundTaskCategory::Leader | BackgroundTaskCategory::Teammate
+            ) && item.status == TaskStatus::Running
         })
         .count();
     let subtitle = [
@@ -641,55 +802,196 @@ pub fn BackgroundTasksDialog<'a>(
             ""
         }
     );
-    let mut groups = BTreeMap::<BackgroundTaskCategory, Vec<&BackgroundTasksDialogItem>>::new();
-    for item in &items {
-        groups.entry(item.category).or_default().push(item);
-    }
-    let order = [
-        BackgroundTaskCategory::Teammate,
-        BackgroundTaskCategory::Leader,
-        BackgroundTaskCategory::Shell,
-        BackgroundTaskCategory::Monitor,
-        BackgroundTaskCategory::Remote,
-        BackgroundTaskCategory::LocalAgent,
-        BackgroundTaskCategory::Workflow,
-        BackgroundTaskCategory::Dream,
-    ];
-    let mut rendered = Vec::<AnyElement<'static>>::new();
-    for category in order {
-        let Some(group) = groups.get(&category) else {
-            continue;
-        };
-        if category != BackgroundTaskCategory::Leader
-            && !(category == BackgroundTaskCategory::Dream && group.len() == 1)
-        {
-            let label = match category {
-                BackgroundTaskCategory::Teammate => "Agents",
-                BackgroundTaskCategory::Shell => "Shells",
-                BackgroundTaskCategory::Monitor => "Monitors",
-                BackgroundTaskCategory::Remote => "Remote agents",
-                BackgroundTaskCategory::LocalAgent => "Local agents",
-                BackgroundTaskCategory::Workflow => "Workflows",
-                BackgroundTaskCategory::Dream => "Dreams",
-                BackgroundTaskCategory::Leader => "",
-            };
-            rendered.push(element! { Text(content: format!("  {label} ({})", group.len()), weight: Weight::Bold, dim: true) }.into_any());
-        }
-        for item in group {
-            let selected_row = current.is_some_and(|current| current.id == item.id);
-            let row: AnyElement<'static> = if category == BackgroundTaskCategory::Leader {
-                element! { Text(content: "@team-lead".to_string()) }.into_any()
-            } else {
-                item.row.clone().map(|row| element! { BackgroundTask(task: Some(row), max_activity_width: Some(60usize)) }.into_any()).unwrap_or_else(|| element! { Text(content: item.label.clone()) }.into_any())
-            };
-            rendered.push(element! { View(flex_direction: FlexDirection::Row) { Text(content: if selected_row { "❯ ".to_string() } else { "  ".to_string() }, color: selected_row.then_some(hooks.use_context::<Theme>().suggestion)) #(vec![row]) } }.into_any());
-        }
-    }
     let theme = hooks.use_context::<Theme>();
+    let in_category = |category: BackgroundTaskCategory| {
+        items
+            .iter()
+            .filter(move |item| item.category == category)
+            .collect::<Vec<_>>()
+    };
+    let teammate_tasks = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.category,
+                BackgroundTaskCategory::Leader | BackgroundTaskCategory::Teammate
+            )
+        })
+        .collect::<Vec<_>>();
+    let bash_tasks = in_category(BackgroundTaskCategory::Shell);
+    let mcp_monitors = in_category(BackgroundTaskCategory::Monitor);
+    let remote_sessions = in_category(BackgroundTaskCategory::Remote);
+    let agent_tasks = in_category(BackgroundTaskCategory::LocalAgent);
+    let workflow_tasks = in_category(BackgroundTaskCategory::Workflow);
+    let dream_tasks = in_category(BackgroundTaskCategory::Dream);
+    let row_context = ItemRowContext {
+        current_id: current.map(|item| item.id.as_str()),
+        // CC `Item` (`:935-939`).
+        max_activity_width: (terminal_columns as usize).saturating_sub(26).max(30),
+        use_grey_pointer: crate::coordinator::coordinator_mode::is_coordinator_mode(),
+        theme: &theme,
+    };
+    // CC `:688-859`: each group's header (when it has one) and rows, a blank
+    // line above it when any group came before.
+    let mut groups = Vec::<AnyElement<'static>>::new();
+    let mut push_group = |header: Option<AnyElement<'static>>, rows: Vec<AnyElement<'static>>| {
+        let margin_top = if groups.is_empty() { 0u32 } else { 1u32 };
+        groups.push(
+            element! { View(flex_direction: FlexDirection::Column, margin_top: margin_top) {
+                #(header)
+                View(flex_direction: FlexDirection::Column) { #(rows) }
+            }}
+            .into_any(),
+        );
+    };
+    if !teammate_tasks.is_empty() {
+        let header =
+            (!bash_tasks.is_empty() || !remote_sessions.is_empty() || !agent_tasks.is_empty())
+                .then(|| {
+                    group_header(
+                        &theme,
+                        "Agents",
+                        teammate_tasks
+                            .iter()
+                            .filter(|item| item.category != BackgroundTaskCategory::Leader)
+                            .count(),
+                    )
+                });
+        push_group(header, teammate_task_groups(&teammate_tasks, &row_context));
+    }
+    if !bash_tasks.is_empty() {
+        let header =
+            (!teammate_tasks.is_empty() || !remote_sessions.is_empty() || !agent_tasks.is_empty())
+                .then(|| group_header(&theme, "Shells", bash_tasks.len()));
+        push_group(header, item_rows(&bash_tasks, &row_context));
+    }
+    for (label, group) in [
+        ("Monitors", &mcp_monitors),
+        ("Remote agents", &remote_sessions),
+        ("Local agents", &agent_tasks),
+        ("Workflows", &workflow_tasks),
+    ] {
+        if !group.is_empty() {
+            push_group(
+                Some(group_header(&theme, label, group.len())),
+                item_rows(group, &row_context),
+            );
+        }
+    }
+    if !dream_tasks.is_empty() {
+        push_group(None, item_rows(&dream_tasks, &row_context));
+    }
     let mut cancel = pending;
     element! { Dialog(title: "Background tasks".to_string(), subtitle: (!subtitle.is_empty()).then_some(subtitle), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| cancel.set(Some(InputAction::Back))) {
-        #(if rendered.is_empty() { vec![element! { Text(content: "No tasks currently running".to_string(), dim: true) }.into_any()] } else { rendered })
+        #(if items.is_empty() {
+            vec![element! { Text(content: "No tasks currently running".to_string(), color: theme.inactive) }.into_any()]
+        } else {
+            vec![element! { View(flex_direction: FlexDirection::Column) { #(groups) } }.into_any()]
+        })
     }}.into_any()
+}
+
+/// CC `<Text dimColor><Text bold>{'  '}Label</Text> ({count})</Text>`.
+/// `dimColor` is `ThemedText`'s `inactive` foreground
+/// (`design-system/ThemedText.tsx:108-113`), throughout this dialog.
+fn group_header(theme: &Theme, label: &str, count: usize) -> AnyElement<'static> {
+    let mut label = StyledSegment::new(format!("  {label}"));
+    label.styles.bold = Some(true);
+    element! { Text(
+        color: theme.inactive,
+        segments: Some(vec![label, StyledSegment::new(format!(" ({count})"))]),
+    ) }
+    .into_any()
+}
+
+/// What every row of the list reads besides its own item.
+struct ItemRowContext<'a> {
+    current_id: Option<&'a str>,
+    max_activity_width: usize,
+    use_grey_pointer: bool,
+    theme: &'a Theme,
+}
+
+fn item_rows(
+    items: &[&BackgroundTasksDialogItem],
+    context: &ItemRowContext<'_>,
+) -> Vec<AnyElement<'static>> {
+    items.iter().map(|item| item_row(item, context)).collect()
+}
+
+/// Maps to CC `BackgroundTasksDialog.tsx:928-958` `Item`: the pointer, dimmed
+/// in coordinator mode, then the row in a `<Text>` whose `suggestion` color
+/// the row's uncolored text inherits while it is selected — not its
+/// `dimColor` parts, which are `inactive` of their own.
+fn item_row(item: &BackgroundTasksDialogItem, context: &ItemRowContext<'_>) -> AnyElement<'static> {
+    let is_selected = context.current_id == Some(item.id.as_str());
+    let pointer = if is_selected {
+        format!("{} ", crate::constants::figures::get().pointer)
+    } else {
+        "  ".to_string()
+    };
+    let row_color = (is_selected && !context.use_grey_pointer).then_some(context.theme.suggestion);
+    let row: AnyElement<'static> = if item.category == BackgroundTaskCategory::Leader {
+        element! { Text(content: format!("@{}", crate::utils::swarm::constants::TEAM_LEAD_NAME), color: row_color) }.into_any()
+    } else {
+        match item.row.as_ref() {
+            Some(row) => match super::background_task::background_task_segments(
+                row,
+                Some(context.max_activity_width),
+                context.theme,
+            ) {
+                Some(segments) => element! { Text(segments: Some(segments), color: row_color) }.into_any(),
+                // A remote session's animated progress stays a component, so it
+                // takes no inherited color.
+                None => element! { BackgroundTask(task: Some(row.clone()), max_activity_width: Some(context.max_activity_width)) }.into_any(),
+            },
+            None => element! { Text(content: item.label.clone(), color: row_color) }.into_any(),
+        }
+    };
+    element! { View(flex_direction: FlexDirection::Row) {
+        Text(content: pointer, color: (context.use_grey_pointer && is_selected).then_some(context.theme.inactive))
+        #(vec![row])
+    }}
+    .into_any()
+}
+
+/// Maps to CC `BackgroundTasksDialog.tsx:960-1012` `TeammateTaskGroups`: the
+/// teammates by team, in the order each team first appears, every team headed
+/// by its member count and listing the leader first.
+fn teammate_task_groups(
+    teammate_tasks: &[&BackgroundTasksDialogItem],
+    context: &ItemRowContext<'_>,
+) -> Vec<AnyElement<'static>> {
+    let leader_items = teammate_tasks
+        .iter()
+        .copied()
+        .filter(|item| item.category == BackgroundTaskCategory::Leader)
+        .collect::<Vec<_>>();
+    let mut teams = Vec::<(String, Vec<&BackgroundTasksDialogItem>)>::new();
+    for item in teammate_tasks
+        .iter()
+        .copied()
+        .filter(|item| item.category == BackgroundTaskCategory::Teammate)
+    {
+        let team_name = item.team_name.clone().unwrap_or_default();
+        match teams.iter_mut().find(|(name, _)| *name == team_name) {
+            Some((_, group)) => group.push(item),
+            None => teams.push((team_name, vec![item])),
+        }
+    }
+    teams
+        .into_iter()
+        .map(|(team_name, members)| {
+            let member_count = members.len() + leader_items.len();
+            let mut rows = vec![
+                element! { Text(content: format!("  Team: {team_name} ({member_count})"), color: context.theme.inactive) }
+                    .into_any(),
+            ];
+            rows.extend(item_rows(&leader_items, context));
+            rows.extend(item_rows(&members, context));
+            element! { View(flex_direction: FlexDirection::Column) { #(rows) } }.into_any()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1114,13 +1416,15 @@ mod tests {
             // used to pass only on the 80→100 divider re-layout frame, not on
             // F3's effect. The list reached via Back proves F3 landed.
             send(KeyCode::Left);
+            // Shells alone have no group header (CC `:712-718`); the
+            // subtitle counts them.
             let list = wait_probe_frame(&mut frames, "Background tasks").await;
             assert!(
-                list.contains("Shells (2)"),
+                list.contains("2 active shells"),
                 "F3 task missing from list: {list}"
             );
             send(KeyCode::F(4));
-            wait_probe_frame(&mut frames, "Shells (1)").await;
+            wait_probe_frame(&mut frames, "1 active shell").await;
             send(KeyCode::Enter);
             wait_probe_frame(&mut frames, "Shell details").await;
             send(KeyCode::F(2));
@@ -1351,6 +1655,7 @@ mod tests {
     struct LiveDialogProbeProps {
         context: Option<Arc<crate::tool::ToolUseContext>>,
         store: Option<crate::state::store::AppStore>,
+        dones: std::sync::Arc<std::sync::Mutex<Vec<LocalCommandUiDone>>>,
     }
 
     #[component]
@@ -1359,13 +1664,334 @@ mod tests {
         mut hooks: Hooks,
     ) -> impl Into<AnyElement<'static>> {
         let mut open = hooks.use_state(|| true);
+        let dones = props.dones.clone();
         element! { View(flex_direction: FlexDirection::Column) {
             Text(content: if open.get() { "live-open" } else { "live-closed" })
             #(open.get().then(|| element! { BackgroundTasksDialog(
                 tool_use_context: props.context.clone(), app_store: props.store.clone(),
-                on_done: move |_| open.set(false),
+                on_done: move |done| {
+                    dones.lock().unwrap().push(done);
+                    open.set(false);
+                },
             ) }))
         }}
+    }
+
+    fn teammate(
+        task_id: &str,
+        name: &str,
+        team: &str,
+        start: u64,
+    ) -> crate::tasks::types::TaskState {
+        let mut task =
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                task_id, name, team,
+            );
+        task.start_time_ms = start;
+        crate::tasks::types::TaskState::InProcessTeammate(task)
+    }
+
+    fn dream(id: &str) -> crate::tasks::types::TaskState {
+        crate::tasks::types::TaskState::Dream(crate::tasks::dream_task::DreamTaskState {
+            id: id.to_string(),
+            task_type: "dream".to_string(),
+            status: "running".to_string(),
+            description: "dreaming".to_string(),
+            notified: false,
+            start_time: 1,
+            end_time: None,
+            phase: crate::tasks::dream_task::DreamPhase::Starting,
+            sessions_reviewing: 2,
+            files_touched: Vec::new(),
+            turns: Vec::new(),
+            abort_controller: None,
+            prior_mtime: 0,
+        })
+    }
+
+    /// The footer's live dialog over `store`.
+    fn live_dialog(
+        store: &crate::state::store::AppStore,
+        dones: std::sync::Arc<std::sync::Mutex<Vec<LocalCommandUiDone>>>,
+    ) -> AnyElement<'static> {
+        element! { ContextProvider(value: Context::owned(store.clone())) {
+            ContextProvider(value: Context::owned(KeybindingRuntime::with_default_bindings())) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    LiveDialogProbe(store: Some(store.clone()), dones: dones)
+                }
+            }
+        }}
+        .into_any()
+    }
+
+    fn mock_terminal() -> (async_channel::Sender<TerminalEvent>, MockTerminalConfig) {
+        let (tx, rx) = async_channel::unbounded();
+        (tx, MockTerminalConfig::with_events(rx).with_size(100, 30))
+    }
+
+    fn press(tx: &async_channel::Sender<TerminalEvent>, code: KeyCode) {
+        tx.try_send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code)))
+            .unwrap();
+    }
+
+    /// `needles` appear in `frame` in the order given, each found after the
+    /// one before it.
+    fn assert_in_order(frame: &str, needles: &[&str]) {
+        let mut from = 0;
+        for needle in needles {
+            let at = frame[from..].find(needle).unwrap_or_else(|| {
+                panic!("missing {needle:?} after byte {from} of {needles:?} in\n{frame}")
+            });
+            from += at + needle.len();
+        }
+    }
+
+    /// CC `BackgroundTasksDialog.tsx:229-262,594,688-705,960-1012`: the leader
+    /// first, then the teammates newest first, grouped by team in the order
+    /// each team first appears, every team counting and listing the leader —
+    /// so a selected leader is marked in each — the "Agents" header only
+    /// beside shells, remote or local agents, and the leader counted among the
+    /// running agents.
+    #[test]
+    fn teammates_list_by_team_after_the_leader_like_official() {
+        futures::executor::block_on(async {
+            for with_shell in [true, false] {
+                let store = crate::state::store::AppStore::new(Default::default(), None);
+                let register = |task| crate::utils::task::framework::register_task(task, &store);
+                // Newest first runs against both the id and the name order.
+                register(teammate("t-alpha", "alpha", "smoke", 1));
+                register(teammate("t-beta", "beta", "smoke", 2));
+                register(teammate("t-gamma", "gamma", "other", 0));
+                if with_shell {
+                    register(live_shell("live-a"));
+                }
+                let mut app = live_dialog(&store, Default::default());
+                let (_tx, config) = mock_terminal();
+                let mut frames = Box::pin(app.mock_terminal_render_loop(config));
+                let frame = wait_probe_frame(&mut frames, "Background tasks").await;
+                let selected_leader =
+                    format!("{} @team-lead", crate::constants::figures::get().pointer);
+                assert_in_order(
+                    &frame,
+                    &[
+                        "Team: smoke (3)",
+                        &selected_leader,
+                        "@beta: working",
+                        "@alpha: working",
+                        "Team: other (2)",
+                        &selected_leader,
+                        "@gamma: working",
+                    ],
+                );
+                assert_eq!(frame.matches(&selected_leader).count(), 2, "{frame}");
+                if with_shell {
+                    assert!(frame.contains("4 agents · 1 active shell"), "{frame}");
+                    assert_in_order(
+                        &frame,
+                        &[
+                            "  Agents (3)",
+                            "Team: smoke",
+                            "  Shells (1)",
+                            "command-live-a",
+                        ],
+                    );
+                } else {
+                    assert!(frame.contains("4 agents"), "{frame}");
+                    assert!(!frame.contains("Agents ("), "{frame}");
+                }
+            }
+        });
+    }
+
+    /// CC `:329-346,379-392,298-304`: x stops the selected teammate, f views
+    /// it, and Enter or f on the leader's entry leaves the view — each closing
+    /// the dialog with CC's system line where it does.
+    #[test]
+    fn teammate_rows_stop_view_and_return_to_the_leader_like_official() {
+        futures::executor::block_on(async {
+            let store = crate::state::store::AppStore::new(Default::default(), None);
+            let register = |task| crate::utils::task::framework::register_task(task, &store);
+            register(teammate("t-alpha", "alpha", "smoke", 2));
+            register(teammate("t-beta", "beta", "smoke", 1));
+            register(teammate("t-gamma", "gamma", "smoke", 0));
+            let dones = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut app = live_dialog(&store, dones.clone());
+            let (tx, config) = mock_terminal();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(config));
+            wait_probe_frame(&mut frames, "Team: smoke (4)").await;
+            let pointer = crate::constants::figures::get().pointer;
+            press(&tx, KeyCode::Down);
+            wait_probe_frame(&mut frames, &format!("{pointer} @alpha")).await;
+            press(&tx, KeyCode::Char('x'));
+            // A killed teammate is no longer a background task; the selection
+            // stays on the second row, now beta's.
+            let frame = wait_probe_frame(&mut frames, "Team: smoke (3)").await;
+            assert!(frame.contains(&format!("{pointer} @beta")), "{frame}");
+            let status = |id: &str| {
+                store
+                    .get()
+                    .tasks
+                    .get(id)
+                    .map(|task| task.status().to_string())
+            };
+            // Killed, or already evicted once its display time ran out.
+            assert!(matches!(
+                status("t-alpha").as_deref(),
+                Some("killed") | None
+            ));
+            assert_eq!(status("t-beta").as_deref(), Some("running"));
+            press(&tx, KeyCode::Char('f'));
+            wait_probe_frame(&mut frames, "live-closed").await;
+            assert_eq!(store.get().viewing_agent_task_id.as_deref(), Some("t-beta"));
+            assert_eq!(
+                *dones.lock().unwrap(),
+                vec![system_done("Viewing teammate")]
+            );
+
+            for key in [KeyCode::Enter, KeyCode::Char('f')] {
+                crate::state::teammate_view_helpers::enter_teammate_view("t-beta", &store);
+                dones.lock().unwrap().clear();
+                let mut app = live_dialog(&store, dones.clone());
+                let (tx, config) = mock_terminal();
+                let mut frames = Box::pin(app.mock_terminal_render_loop(config));
+                wait_probe_frame(&mut frames, &format!("{pointer} @team-lead")).await;
+                press(&tx, key);
+                wait_probe_frame(&mut frames, "live-closed").await;
+                assert_eq!(store.get().viewing_agent_task_id, None, "{key:?}");
+                assert_eq!(
+                    *dones.lock().unwrap(),
+                    vec![system_done("Viewing leader")],
+                    "{key:?}"
+                );
+            }
+        });
+    }
+
+    /// CC `:160-169,192-206,460-465`: the dialog opens on the only task even
+    /// when it is a teammate the expanded spinner tree keeps out of the list.
+    #[test]
+    fn a_lone_teammate_opens_its_details_even_under_the_spinner_tree_like_official() {
+        futures::executor::block_on(async {
+            let store = crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState {
+                    expanded_view: crate::state::app_state_store::ExpandedView::Teammates,
+                    ..Default::default()
+                },
+                None,
+            );
+            crate::utils::task::framework::register_task(
+                teammate("t-alpha", "alpha", "smoke", 1),
+                &store,
+            );
+            let mut app = live_dialog(&store, Default::default());
+            let (_tx, config) = mock_terminal();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(config));
+            let frame = wait_probe_frame(&mut frames, "@alpha (working)").await;
+            assert!(frame.contains("Prompt"), "{frame}");
+            assert!(!frame.contains("Background tasks"), "{frame}");
+        });
+    }
+
+    /// CC `BackgroundTask.tsx:121-143` and `:835-859`: a dream row has no
+    /// header, sits a line below the groups before it, and x stops it.
+    #[test]
+    fn dream_rows_list_headerless_and_stop_like_official() {
+        futures::executor::block_on(async {
+            let store = crate::state::store::AppStore::new(Default::default(), None);
+            crate::utils::task::framework::register_task(live_shell("live-a"), &store);
+            crate::utils::task::framework::register_task(dream("d-1"), &store);
+            let mut app = live_dialog(&store, Default::default());
+            let (tx, config) = mock_terminal();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(config));
+            let frame = wait_probe_frame(&mut frames, "Background tasks").await;
+            assert!(
+                frame.contains("dreaming · starting · 2 sessions (running)"),
+                "{frame}"
+            );
+            assert!(!frame.contains("Dream"), "{frame}");
+            let lines = frame.lines().collect::<Vec<_>>();
+            let shell_row = lines
+                .iter()
+                .position(|line| line.contains("command-live-a"))
+                .unwrap();
+            let dream_row = lines
+                .iter()
+                .position(|line| line.contains("dreaming"))
+                .unwrap();
+            assert_eq!(dream_row, shell_row + 2, "{frame}");
+            press(&tx, KeyCode::Down);
+            wait_probe_frame(
+                &mut frames,
+                &format!("{} dreaming", crate::constants::figures::get().pointer),
+            )
+            .await;
+            press(&tx, KeyCode::Char('x'));
+            // The stopped dream leaves the list; the selection falls back to
+            // the shell.
+            wait_probe_frame(
+                &mut frames,
+                &format!(
+                    "{} command-live-a",
+                    crate::constants::figures::get().pointer
+                ),
+            )
+            .await;
+            assert_eq!(
+                store
+                    .get()
+                    .tasks
+                    .get("d-1")
+                    .map(|task| task.status().to_string())
+                    .as_deref(),
+                Some("killed")
+            );
+        });
+    }
+
+    /// CC `Item` (`:942-956`): the selected row's uncolored text takes
+    /// `suggestion` through Ink's text-style inheritance; the status label,
+    /// `dimColor` and so `inactive` of its own (`ThemedText.tsx:108-113`),
+    /// keeps that on either row; the pointer stays uncolored.
+    #[test]
+    fn the_selected_row_colors_only_its_uncolored_text_like_official() {
+        let theme = *crate::utils::theme::current();
+        let shell = |id: &str| {
+            let mut value = shell_item(id);
+            value.row = Some(BackgroundTaskData::LocalBash {
+                command: format!("command-{id}"),
+                monitor_description: None,
+                status: TaskStatus::Running,
+            });
+            value
+        };
+        let canvas = element! { ContextProvider(value: Context::owned(theme)) {
+            BackgroundTasksDialog(items: vec![shell("a"), shell("b")])
+        } }
+        .render(Some(100));
+        let text = canvas.to_string();
+        let cell = |needle: &str| {
+            text.lines()
+                .enumerate()
+                .find_map(|(row, line)| {
+                    line.find(needle)
+                        .map(|byte| (unicode_width::UnicodeWidthStr::width(&line[..byte]), row))
+                })
+                .unwrap_or_else(|| panic!("missing {needle:?} in\n{text}"))
+        };
+        let style =
+            |(column, row): (usize, usize)| canvas.resolved_text_style(column, row).unwrap();
+        let (column, row) = cell("command-a");
+        assert_eq!(style((column, row)).color, Some(theme.suggestion));
+        assert_eq!(style((column - 2, row)).color, None, "the pointer");
+        assert_eq!(style(cell("command-b")).color, None);
+        for command in ["command-a", "command-b"] {
+            let (_, row) = cell(command);
+            let line = text.lines().nth(row).unwrap();
+            let byte = line.find("(running)").unwrap();
+            let status = style((unicode_width::UnicodeWidthStr::width(&line[..byte]), row));
+            assert_eq!(status.color, Some(theme.inactive), "{command}");
+            assert!(!status.dim, "{command}");
+        }
     }
 
     #[test]

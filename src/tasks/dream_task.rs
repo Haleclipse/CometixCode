@@ -4,18 +4,17 @@
 //!
 //! Live surface today: the turn-duration transcript line projects Dream
 //! entries into its pill label (`components/messages/turn_duration_message.rs`
-//! → `PillTask::Dream`), and TaskStopTool / the SDK stop_task dispatch can
-//! kill a dream (`tasks/stop_task.rs` "dream" arm → [`kill_dream_task`]).
+//! → `PillTask::Dream`), the footer's tasks pill counts a running dream, the
+//! background tasks dialog lists it, shows its details and stops it on `x`
+//! (`components/tasks/background_tasks_dialog.rs`), and TaskStopTool / the
+//! SDK stop_task dispatch can kill a dream (`tasks/stop_task.rs` "dream" arm
+//! → [`kill_dream_task`]).
 //!
 //! SEAMS:
 //! - driver missing: CC's producer is `services/autoDream/autoDream.ts`
 //!   (fork + onMessage feed), not ported (auto-dream TODO in
-//!   `query/stop_hooks.rs`) — `register_dream_task` has no production caller.
-//! - pill/dialog projection unwired: `background_task_items()` builds
-//!   only Shell + LocalAgent items, so dream tasks reach neither the footer
-//!   pill nor the Shift+Down dialog yet.
-//! - dialog `x` kill unwired: CC BackgroundTasksDialog.tsx:359-362
-//!   (`killDreamTask` on `x`) has no Rust dialog arm.
+//!   `query/stop_hooks.rs`) — `register_dream_task` has no production caller,
+//!   so none of the surfaces above sees a dream yet.
 //! - `rollbackConsolidationLock` unported: CC DreamTask.ts:150-155 rewinds
 //!   the lock mtime on kill via services/autoDream/consolidationLock.ts:91;
 //!   `prior_mtime` is carried for that wiring but no lock file exists yet.

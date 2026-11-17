@@ -66,62 +66,34 @@ pub fn get_task_status_color(
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecentActivity {
-    pub activity_description: Option<String>,
-    pub is_search: bool,
-    pub is_read: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TeammateActivityProjection {
-    pub shutdown_requested: bool,
-    pub awaiting_plan_approval: bool,
-    pub is_idle: bool,
-    pub recent_activities: Vec<RecentActivity>,
-    pub last_activity_description: Option<String>,
-}
-
-/// CC's `summarizeRecentActivities` takes the structural
-/// `{activityDescription?, isSearch?, isRead?}`; this is that shape for the
-/// task-status row type.
-impl crate::utils::collapse_read_search::RecentActivity for RecentActivity {
-    fn is_search(&self) -> bool {
-        self.is_search
-    }
-
-    fn is_read(&self) -> bool {
-        self.is_read
-    }
-
-    fn activity_description(&self) -> Option<String> {
-        self.activity_description.clone()
-    }
-}
-
-/// Maps to: CC `components/tasks/taskStatusUtils.tsx:11` importing
-/// `summarizeRecentActivities` from `utils/collapseReadSearch.js` and calling
-/// it at `:86-87`. This module previously carried a private copy that inlined
-/// its own three-arm summary text — the third such copy in the port, after
-/// the teammate spinner's (removed in the same batch). Behaviour is unchanged
-/// for the reachable cases; the shared helper additionally covers the
-/// memory/list/REPL segments and past tense CC's text has.
-fn recent_activity_summary(activities: &[RecentActivity]) -> Option<String> {
-    crate::utils::collapse_read_search::summarize_recent_activities(activities)
-}
-
-pub fn describe_teammate_activity(task: &TeammateActivityProjection) -> String {
+/// Maps to: CC `components/tasks/taskStatusUtils.tsx:79-91`
+/// `describeTeammateActivity` — the summary comes from `summarizeRecentActivities`
+/// (`utils/collapseReadSearch.ts`), imported at `:11`.
+pub fn describe_teammate_activity(
+    task: &crate::tasks::in_process_teammate_task::InProcessTeammateTaskState,
+) -> String {
     if task.shutdown_requested {
-        "stopping".to_string()
-    } else if task.awaiting_plan_approval {
-        "awaiting approval".to_string()
-    } else if task.is_idle {
-        "idle".to_string()
-    } else {
-        recent_activity_summary(&task.recent_activities)
-            .or_else(|| task.last_activity_description.clone())
-            .unwrap_or_else(|| "working".to_string())
+        return "stopping".to_string();
     }
+    if task.awaiting_plan_approval {
+        return "awaiting approval".to_string();
+    }
+    if task.is_idle {
+        return "idle".to_string();
+    }
+    let progress = task.progress.as_ref();
+    progress
+        .and_then(|progress| {
+            crate::utils::collapse_read_search::summarize_recent_activities(
+                &progress.recent_activities,
+            )
+        })
+        .or_else(|| {
+            progress
+                .and_then(|progress| progress.last_activity.as_ref())
+                .and_then(|activity| activity.activity_description.clone())
+        })
+        .unwrap_or_else(|| "working".to_string())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -192,33 +164,67 @@ mod tests {
 
     #[test]
     fn teammate_activity_fallback_order_matches_official() {
+        use crate::tasks::local_agent_task::{AgentProgress, ToolActivity};
+        let base = crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+            "t1", "alpha", "team",
+        );
+        let with = |edit: &dyn Fn(
+            &mut crate::tasks::in_process_teammate_task::InProcessTeammateTaskState,
+        )| {
+            let mut task = base.clone();
+            edit(&mut task);
+            describe_teammate_activity(&task)
+        };
+        let activity = |description: &str, is_read: bool| ToolActivity {
+            tool_name: "Read".to_string(),
+            input: serde_json::json!({}),
+            activity_description: Some(description.to_string()),
+            is_search: false,
+            is_read,
+        };
+        // CC `:82-84`: shutdown, then plan approval, then idle win in turn.
         assert_eq!(
-            describe_teammate_activity(&TeammateActivityProjection {
-                shutdown_requested: true,
-                ..Default::default()
+            with(&|task| {
+                task.shutdown_requested = true;
+                task.awaiting_plan_approval = true;
+                task.is_idle = true;
             }),
             "stopping"
         );
         assert_eq!(
-            describe_teammate_activity(&TeammateActivityProjection {
-                awaiting_plan_approval: true,
-                ..Default::default()
+            with(&|task| {
+                task.awaiting_plan_approval = true;
+                task.is_idle = true;
             }),
             "awaiting approval"
         );
+        assert_eq!(with(&|task| task.is_idle = true), "idle");
+        // CC `:85-90`: the recent-activity summary, then the last activity's
+        // description, then 'working'.
+        assert_eq!(with(&|_| {}), "working");
         assert_eq!(
-            describe_teammate_activity(&TeammateActivityProjection {
-                is_idle: true,
-                ..Default::default()
+            with(&|task| {
+                task.progress = Some(AgentProgress {
+                    last_activity: Some(activity("Editing a.rs", false)),
+                    ..Default::default()
+                })
             }),
-            "idle"
+            "Editing a.rs"
         );
-        assert_eq!(
-            describe_teammate_activity(&TeammateActivityProjection {
-                last_activity_description: Some("editing".to_string()),
+        let recent = vec![
+            activity("Reading a.rs", true),
+            activity("Reading b.rs", true),
+        ];
+        let summarized = with(&|task| {
+            task.progress = Some(AgentProgress {
+                last_activity: Some(activity("Editing a.rs", false)),
+                recent_activities: recent.clone(),
                 ..Default::default()
-            }),
-            "editing"
+            })
+        });
+        assert_eq!(
+            Some(summarized),
+            crate::utils::collapse_read_search::summarize_recent_activities(&recent)
         );
     }
 
